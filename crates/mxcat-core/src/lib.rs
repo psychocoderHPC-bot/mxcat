@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! Core model, error contract, authorization boundary, lease state machine and
-//! deterministic session-machine skeleton.
+//! deterministic session admission machine.
 //!
 //! The crate is self-contained: it has no CLI, Matrix, Android, wire-schema or
 //! `mxcat-protocol` dependencies. The reducer composes these pure types with
@@ -26,8 +26,10 @@ pub use lease::{
     MonotonicClock, MonotonicMs, Ping, PingNonce, Pong, PongOutcome,
 };
 pub use machine::{
-    ActiveSession, CancelReason, CloseReason, Command, Completion, CompletionPayload, Effect,
-    Input, PendingAttempt, RegisteredService, SessionMachine, StopTarget, Tick, TimerTick,
+    ActiveSession, AdmissionState, AuthorizerDecision, BUSY_RETRY_DELAY, CancelReason, CloseReason,
+    Command, Completion, CompletionPayload, Effect, Event, INITIAL_RECEIVE_CREDIT_BYTES, Input,
+    MAX_STREAMS_PER_SESSION, PendingAttempt, RegisteredService, SessionAdmission, SessionMachine,
+    StopTarget, StreamError, StreamInfo, StreamPhase, TargetConnectOutcome, Tick, TimerTick,
 };
 pub use model::{
     AttemptId, BindSpec, ChallengeHandle, ChallengeId, ConnectSpec, DeviceId, DurationMs,
