@@ -114,7 +114,13 @@ fn public_signaling_explicit_recipient_failure_and_rejection_contract() {
     let peer = DeviceId::parse("PEER").unwrap();
     let key = DeviceKey::parse("curve-key-peer").unwrap();
     let mut directory = DeviceDirectory::new();
-    directory.update_device(peer.clone(), Some("Phone".into()), Some(key.clone()), false);
+    directory.update_device(
+        peer.clone(),
+        Some("Phone".into()),
+        Some(key.clone()),
+        false,
+        false,
+    );
     directory.mark_verified(&peer, &key, true).unwrap();
     directory.trust_device(&peer, &key, 10).unwrap();
     assert!(
@@ -205,7 +211,7 @@ fn public_enrollment_state_machine_contract() {
     let requester_key = DeviceKey::parse("requester-key").unwrap();
     let mut directory = DeviceDirectory::new();
     for (id, key) in [(&admin, &admin_key), (&requester, &requester_key)] {
-        directory.update_device(id.clone(), None, Some(key.clone()), false);
+        directory.update_device(id.clone(), None, Some(key.clone()), false, false);
         directory.mark_verified(id, key, true).unwrap();
     }
     directory.trust_device(&admin, &admin_key, 1).unwrap();

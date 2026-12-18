@@ -306,6 +306,7 @@ impl MatrixBackend for MockLoginBackend {
                 label: Some("mxcat".into()),
                 key: identity.device_key,
                 verified: true,
+                cross_signed_by_owner: true,
             }])
         })
     }

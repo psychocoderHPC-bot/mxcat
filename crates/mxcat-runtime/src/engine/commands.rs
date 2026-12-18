@@ -711,9 +711,10 @@ async fn verify_start(
         .ok_or_else(|| {
             EngineError::NotFound("target device is not known in this account".into())
         })?;
-    if !target.verified {
+    if !target.verified && !target.cross_signed_by_owner {
         return Err(EngineError::VerificationDenied(
-            "target device is not Matrix-verified; verify it in Element first".into(),
+            "target device is not Matrix-verified or cross-signed by its owner; verify it in Element first"
+                .into(),
         ));
     }
     let initial = inner.backend.verification_start(device.to_owned()).await?;

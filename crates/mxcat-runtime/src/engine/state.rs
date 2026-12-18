@@ -426,6 +426,7 @@ impl AuthState {
                 device.label.clone(),
                 key.clone(),
                 device.verified,
+                device.cross_signed_by_owner,
             );
             if device.verified
                 && let Some(key) = &key

@@ -174,6 +174,7 @@ pub struct LoopbackDevice {
     pub label: Option<String>,
     pub key: String,
     pub verified: bool,
+    pub cross_signed_by_owner: bool,
 }
 
 struct PendingRtc {
@@ -268,6 +269,7 @@ impl LoopbackHub {
                 label: label.map(str::to_owned),
                 key: key.to_owned(),
                 verified,
+                cross_signed_by_owner: false,
             },
         );
     }
@@ -275,6 +277,12 @@ impl LoopbackHub {
     pub fn set_verified(&self, device_id: &str, verified: bool) {
         if let Some(device) = self.inner.lock().unwrap().devices.get_mut(device_id) {
             device.verified = verified;
+        }
+    }
+
+    pub fn set_cross_signed_by_owner(&self, device_id: &str, cross_signed_by_owner: bool) {
+        if let Some(device) = self.inner.lock().unwrap().devices.get_mut(device_id) {
+            device.cross_signed_by_owner = cross_signed_by_owner;
         }
     }
 
@@ -563,6 +571,7 @@ impl LoopbackHub {
                 label: device.label.clone(),
                 key: Some(device.key.clone()),
                 verified: device.verified,
+                cross_signed_by_owner: device.cross_signed_by_owner,
             })
             .collect()
     }

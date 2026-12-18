@@ -1100,6 +1100,10 @@ pub struct DeviceRecord {
     pub pinned_key: Option<DeviceKey>,
     pub approval: ApprovalState,
     pub session_revoked: bool,
+    /// Whether the current key is cross-signed by the account owner. This is
+    /// tracked separately from [`Self::verification`] and never grants trust.
+    #[serde(default)]
+    pub cross_signed_by_owner: bool,
 }
 
 impl DeviceRecord {
@@ -1152,6 +1156,7 @@ pub struct DeviceSummary {
     pub device_id: DeviceId,
     pub label: Option<String>,
     pub verified: bool,
+    pub cross_signed_by_owner: bool,
     pub verification_reset: bool,
     pub approved: bool,
     pub delegated: bool,
@@ -1208,6 +1213,7 @@ impl DeviceDirectory {
                 device_id: record.device_id.clone(),
                 label: record.label.clone(),
                 verified: record.verification == VerificationState::Verified,
+                cross_signed_by_owner: record.cross_signed_by_owner,
                 verification_reset: record.verification == VerificationState::Reset,
                 approved: record.approval.is_approved(),
                 delegated: matches!(record.approval, ApprovalState::DelegatedApproved { .. }),
@@ -1228,6 +1234,7 @@ impl DeviceDirectory {
         label: Option<String>,
         key: Option<DeviceKey>,
         verified_by_matrix: bool,
+        cross_signed_by_owner: bool,
     ) -> DeviceUpdate {
         let mut update = DeviceUpdate {
             device_id: Some(device_id.clone()),
@@ -1258,9 +1265,11 @@ impl DeviceDirectory {
             pinned_key: None,
             approval: ApprovalState::None,
             session_revoked: false,
+            cross_signed_by_owner: false,
         });
         record.label = label;
         record.key = key;
+        record.cross_signed_by_owner = cross_signed_by_owner && !record.session_revoked;
         if key_changed || verification_reset {
             if record.approval.is_approved() || record.pinned_key.is_some() {
                 update.approval_removed = true;
@@ -1436,6 +1445,7 @@ impl DeviceDirectory {
         record.approval = ApprovalState::None;
         record.pinned_key = None;
         record.verification = VerificationState::Reset;
+        record.cross_signed_by_owner = false;
         update.verification_reset = true;
         update.session_revoked = true;
         update.epoch = self.bump_epoch();
@@ -1507,6 +1517,8 @@ impl DeviceDirectory {
             pinned_key: Option<String>,
             approval: RawApproval,
             session_revoked: bool,
+            #[serde(default)]
+            cross_signed_by_owner: bool,
         }
         #[derive(Deserialize)]
         #[serde(tag = "kind", rename_all = "snake_case")]
@@ -1582,6 +1594,7 @@ impl DeviceDirectory {
                     pinned_key,
                     approval,
                     session_revoked: raw.session_revoked,
+                    cross_signed_by_owner: raw.cross_signed_by_owner,
                 },
             );
         }
@@ -1899,6 +1912,7 @@ mod tests {
             Some("Phone".into()),
             Some(key1.clone()),
             false,
+            false,
         );
         // Unverified cannot be trusted.
         assert!(matches!(
@@ -1924,6 +1938,7 @@ mod tests {
             Some("Phone".into()),
             Some(key1.clone()),
             true,
+            false,
         );
         // Reset state requires explicit fresh verification.
         directory.mark_verified(&device, &key1, true).unwrap();
@@ -1935,6 +1950,7 @@ mod tests {
             Some("Phone".into()),
             Some(key2.clone()),
             true,
+            false,
         );
         assert!(update.key_changed);
         assert!(update.verification_reset);
@@ -1964,6 +1980,70 @@ mod tests {
     }
 
     #[test]
+    fn cross_signed_state_is_tracked_without_trust_or_approval() {
+        let mut directory = DeviceDirectory::new();
+        let device = DeviceId::parse("ELEMENT").unwrap();
+        let key = DeviceKey::parse("curve-key-element").unwrap();
+
+        // Owner-cross-signed but not yet Matrix-verified: recorded, but still
+        // unverified and unapprovable.
+        let update = directory.update_device(
+            device.clone(),
+            Some("Element".into()),
+            Some(key.clone()),
+            false,
+            true,
+        );
+        assert!(!update.verification_reset);
+        let record = directory.get(&device).unwrap();
+        assert!(record.cross_signed_by_owner);
+        assert_eq!(record.verification, VerificationState::Unverified);
+        assert!(matches!(
+            directory.trust_device(&device, &key, 10),
+            Err(IdentityError::NotVerified)
+        ));
+        let summary = directory
+            .list()
+            .into_iter()
+            .find(|summary| summary.device_id == device)
+            .unwrap();
+        assert!(!summary.verified);
+        assert!(summary.cross_signed_by_owner);
+        assert!(!summary.approved);
+
+        // The cross-signing flag survives persistence without granting trust.
+        let restored = DeviceDirectory::from_json(&directory.to_json().unwrap()).unwrap();
+        assert!(restored.get(&device).unwrap().cross_signed_by_owner);
+        assert!(!restored.is_verified_with_key(&device, &key));
+
+        // The flag follows the refreshed Matrix state in both directions.
+        directory.update_device(
+            device.clone(),
+            Some("Element".into()),
+            Some(key.clone()),
+            false,
+            false,
+        );
+        assert!(!directory.get(&device).unwrap().cross_signed_by_owner);
+        directory.update_device(
+            device.clone(),
+            Some("Element".into()),
+            Some(key.clone()),
+            true,
+            true,
+        );
+        let record = directory.get(&device).unwrap();
+        assert!(record.cross_signed_by_owner);
+        assert_eq!(record.verification, VerificationState::Verified);
+
+        // Revoking the Matrix session clears the cross-signing state.
+        directory.revoke_matrix_session(&device).unwrap();
+        let record = directory.get(&device).unwrap();
+        assert!(record.session_revoked);
+        assert!(!record.cross_signed_by_owner);
+    }
+
+    #[test]
     fn delegated_grants_are_revoked_by_approver_but_local_approvals_remain() {
         let mut directory = DeviceDirectory::new();
         let approver = DeviceId::parse("ADMIN").unwrap();
@@ -1977,7 +2057,7 @@ mod tests {
             (&local, &local_key),
             (&peer, &peer_key),
         ] {
-            directory.update_device(id.clone(), None, Some(key.clone()), false);
+            directory.update_device(id.clone(), None, Some(key.clone()), false, false);
             directory.mark_verified(id, key, true).unwrap();
         }
         directory.trust_device(&local, &local_key, 1).unwrap();

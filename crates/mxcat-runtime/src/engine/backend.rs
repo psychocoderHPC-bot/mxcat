@@ -34,6 +34,10 @@ pub struct DirectoryDevice {
     pub key: Option<String>,
     /// Whether Matrix verification succeeded for this key.
     pub verified: bool,
+    /// Whether the current key is cross-signed by the account owner. This can
+    /// be true before our own identity is trusted and only permits starting
+    /// SAS verification; it never satisfies trust or approval checks.
+    pub cross_signed_by_owner: bool,
 }
 
 /// Own installation identity reported by the backend.
@@ -1112,6 +1116,7 @@ mod production {
                     device.label,
                     device.key,
                     device.verified,
+                    device.cross_signed_by_owner,
                 ));
             }
             let mut missing = Vec::new();
@@ -1903,11 +1908,15 @@ mod production {
                         record.verification == VerificationState::Verified
                             && !record.session_revoked
                     });
+                    let cross_signed_by_owner = record.is_some_and(|record| {
+                        record.cross_signed_by_owner && !record.session_revoked
+                    });
                     devices.push(DirectoryDevice {
                         device_id: summary.device_id.as_str().to_owned(),
                         label: summary.label,
                         key: key.map(|key| key.as_str().to_owned()),
                         verified,
+                        cross_signed_by_owner,
                     });
                 }
                 Ok(devices)
@@ -2848,7 +2857,7 @@ mod production {
             let key = DeviceKey::parse("curve-key-peer").unwrap();
             let fingerprint = key.short_fingerprint();
             let mut directory = DeviceDirectory::new();
-            directory.update_device(device_id.clone(), None, Some(key.clone()), true);
+            directory.update_device(device_id.clone(), None, Some(key.clone()), true, false);
             let approvals = ApprovalState {
                 schema_version: 1,
                 approved_devices: vec![ApprovedDevice {
@@ -2871,6 +2880,7 @@ mod production {
                 device_id.clone(),
                 None,
                 Some(DeviceKey::parse("curve-key-new").unwrap()),
+                false,
                 false,
             );
             apply_approvals_to_directory(&mut directory, &approvals);

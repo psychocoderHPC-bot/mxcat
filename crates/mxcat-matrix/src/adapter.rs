@@ -857,10 +857,15 @@ impl MatrixAdapter {
         label: Option<String>,
         key: Option<DeviceKey>,
         verified_by_matrix: bool,
+        cross_signed_by_owner: bool,
     ) -> DeviceUpdate {
-        let update = self
-            .directory
-            .update_device(device_id, label, key, verified_by_matrix);
+        let update = self.directory.update_device(
+            device_id,
+            label,
+            key,
+            verified_by_matrix,
+            cross_signed_by_owner,
+        );
         let _ = self.enrollment.handle_device_update(&update);
         update
     }
@@ -976,7 +981,7 @@ mod tests {
         let new_key = DeviceKey::parse("new-key").unwrap();
         let mut directory = DeviceDirectory::new();
         for (id, key) in [(&admin, &admin_key), (&new_pc, &new_key)] {
-            directory.update_device(id.clone(), None, Some(key.clone()), false);
+            directory.update_device(id.clone(), None, Some(key.clone()), false, false);
             directory.mark_verified(id, key, true).unwrap();
         }
         directory.trust_device(&admin, &admin_key, 1).unwrap();
@@ -1121,7 +1126,7 @@ mod tests {
         let (mut directory, mut manager, admin, new_pc, admin_key, new_key) = setup();
         let other = DeviceId::parse("OTHER").unwrap();
         let other_key = DeviceKey::parse("other-key").unwrap();
-        directory.update_device(other.clone(), None, Some(other_key.clone()), false);
+        directory.update_device(other.clone(), None, Some(other_key.clone()), false, false);
         directory.mark_verified(&other, &other_key, true).unwrap();
         directory.trust_device(&other, &other_key, 2).unwrap();
 
@@ -1155,8 +1160,13 @@ mod tests {
 
         // Swap: requester key changes after request; approval must fail and grant nothing.
         let replaced_key = DeviceKey::parse("replaced-key").unwrap();
-        let update =
-            directory.update_device(new_pc.clone(), None, Some(replaced_key.clone()), true);
+        let update = directory.update_device(
+            new_pc.clone(),
+            None,
+            Some(replaced_key.clone()),
+            true,
+            false,
+        );
         manager.handle_device_update(&update);
         assert_eq!(manager.pending_count(), 0);
         assert_eq!(
@@ -1173,7 +1183,7 @@ mod tests {
         assert!(!directory.is_approved_with_key(&new_pc, &replaced_key));
 
         // Restore requester verified key with old key for new request.
-        directory.update_device(new_pc.clone(), None, Some(new_key.clone()), true);
+        directory.update_device(new_pc.clone(), None, Some(new_key.clone()), true, false);
         directory.mark_verified(&new_pc, &new_key, true).unwrap();
         let second = manager
             .request_access(&directory, &new_pc, &admin, 3_000)
@@ -1223,7 +1233,7 @@ mod tests {
         let admin = DeviceId::parse("ADMIN").unwrap();
         let admin_key = DeviceKey::parse("admin-key").unwrap();
         let mut directory = DeviceDirectory::new();
-        directory.update_device(admin.clone(), None, Some(admin_key.clone()), false);
+        directory.update_device(admin.clone(), None, Some(admin_key.clone()), false, false);
         directory.mark_verified(&admin, &admin_key, true).unwrap();
         directory.trust_device(&admin, &admin_key, 1).unwrap();
         let config = EnrollmentConfig {
@@ -1239,7 +1249,7 @@ mod tests {
         for i in 0..3u8 {
             let id = DeviceId::parse(&format!("REQ{i}")).unwrap();
             let key = DeviceKey::parse(&format!("key-{i}")).unwrap();
-            directory.update_device(id.clone(), None, Some(key.clone()), false);
+            directory.update_device(id.clone(), None, Some(key.clone()), false, false);
             directory.mark_verified(&id, &key, true).unwrap();
             requesters.push((id, key));
         }
@@ -1329,7 +1339,7 @@ mod tests {
             Box::new(SequenceRandom::new(1)),
         );
         for (id, key) in [(&admin, &admin_key), (&requester, &requester_key)] {
-            adapter.update_device(id.clone(), None, Some(key.clone()), false);
+            adapter.update_device(id.clone(), None, Some(key.clone()), false, false);
             adapter.directory.mark_verified(id, key, true).unwrap();
         }
         adapter.trust_device(&admin, &admin_key, 1).unwrap();
@@ -1343,7 +1353,8 @@ mod tests {
             .unwrap();
         assert_eq!(adapter.enrollment.pending_count(), 1);
         let new_key = DeviceKey::parse("replacement-key").unwrap();
-        let update = adapter.update_device(requester.clone(), None, Some(new_key.clone()), true);
+        let update =
+            adapter.update_device(requester.clone(), None, Some(new_key.clone()), true, false);
         assert!(update.key_changed);
         assert!(update.verification_reset);
         assert_eq!(adapter.enrollment.pending_count(), 0);
@@ -1366,7 +1377,7 @@ mod tests {
         let local = DeviceId::parse("WORK").unwrap();
         let device = DeviceId::parse("PEER").unwrap();
         let key = DeviceKey::parse("peer-key").unwrap();
-        directory.update_device(device.clone(), None, Some(key.clone()), false);
+        directory.update_device(device.clone(), None, Some(key.clone()), false, false);
         let mut manager = EnrollmentManager::with_os_random(local, 1);
         assert_eq!(
             manager.add_approver(&directory, &device),

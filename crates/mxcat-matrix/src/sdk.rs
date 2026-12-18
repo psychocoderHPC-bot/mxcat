@@ -467,6 +467,21 @@ pub struct FetchedDevice {
     pub label: Option<String>,
     pub key: Option<DeviceKey>,
     pub verified: bool,
+    /// Whether the device key is cross-signed by its owner. This can be true
+    /// before our own user identity is trusted, so it only enables starting
+    /// SAS verification and never grants mxcat access.
+    pub cross_signed_by_owner: bool,
+}
+
+fn device_trust(
+    is_own: bool,
+    verified_with_cross_signing: bool,
+    is_verified: bool,
+    cross_signed_by_owner: bool,
+) -> (bool, bool) {
+    let verified =
+        (verified_with_cross_signing && cross_signed_by_owner) || (is_own && is_verified);
+    (verified, cross_signed_by_owner)
 }
 
 /// Logged-in account confirmation from `whoami`.
@@ -963,14 +978,19 @@ impl SdkMatrix {
                 .map(|key| key.to_base64())
                 .and_then(|key| DeviceKey::parse(&key).ok());
             let is_own = own_device.as_deref() == Some(device.device_id().as_str());
-            let verified = (device.is_verified_with_cross_signing()
-                && device.is_cross_signed_by_owner())
-                || (is_own && device.is_verified());
+            let cross_signed_by_owner = device.is_cross_signed_by_owner();
+            let (verified, cross_signed_by_owner) = device_trust(
+                is_own,
+                device.is_verified_with_cross_signing(),
+                device.is_verified(),
+                cross_signed_by_owner,
+            );
             fetched.push(FetchedDevice {
                 device_id,
                 label,
                 key,
                 verified,
+                cross_signed_by_owner,
             });
         }
         Ok(fetched)
@@ -990,6 +1010,7 @@ impl SdkMatrix {
                 device.label,
                 device.key,
                 device.verified,
+                device.cross_signed_by_owner,
             ));
         }
         Ok(updates)
@@ -1666,6 +1687,21 @@ mod tests {
     use matrix_sdk::ruma::OwnedUserId;
     use matrix_sdk::ruma::api::client::filter::FilterDefinition;
     use matrix_sdk::ruma::events::AnyToDeviceEvent;
+
+    #[test]
+    fn device_trust_keeps_owner_cross_signing_separate_from_verified() {
+        // An owner-cross-signed device is exposed even when our own identity
+        // is not yet trusted and Matrix verification still reports false.
+        assert_eq!(device_trust(false, false, false, true), (false, true));
+        // Arbitrary unverified devices are not cross-signed by the owner.
+        assert_eq!(device_trust(false, false, false, false), (false, false));
+        // Full cross-signing trust still computes verified as before.
+        assert_eq!(device_trust(false, true, false, true), (true, true));
+        assert_eq!(device_trust(false, true, false, false), (false, false));
+        // The own-device compatibility rule is unchanged.
+        assert_eq!(device_trust(true, false, true, false), (true, false));
+        assert_eq!(device_trust(true, false, false, true), (false, true));
+    }
 
     #[test]
     fn verification_cancel_codes_map_to_bounded_categories() {
