@@ -12,6 +12,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::auth::{Admission, AuthorizationMethod, AuthorizedSession, DenialCode, StreamPermit};
+use crate::discovery::{
+    ConnectPhase, DiscoveryOffer, DiscoveryOffers, DiscoveryResolution, MAX_STALE_REDISCOVERIES,
+    ReserveRefusal, busy_retry_jitter,
+};
 use crate::error::{CoreError, ErrorCode};
 use crate::lease::{
     ControlPlaneGate, ControlPlaneState, Lease, LeaseCloseReason, LeaseConfig, LeaseState,
@@ -240,6 +244,46 @@ pub enum Event {
         /// Verified requesting peer.
         peer: VerifiedPeer,
     },
+    /// Listener answers a discover-only list request for all active matches.
+    ListServices {
+        /// Request identifier.
+        request_id: RequestId,
+        /// Verified requesting peer.
+        peer: VerifiedPeer,
+    },
+    /// Connector received an adapter-verified offer for its current request.
+    DiscoveryOffer {
+        /// Verified offer candidate; untrusted or invalid offers are ignored.
+        offer: DiscoveryOffer,
+    },
+    /// Connector received a busy or reject reply for one reservation.
+    ReserveRefused {
+        /// Service name.
+        service: ServiceName,
+        /// Correlated reservation request identifier.
+        request_id: RequestId,
+        /// Listener generation echoed by the reply.
+        generation: Generation,
+        /// Verified replying peer.
+        peer: VerifiedPeer,
+        /// Stable refusal reason.
+        reason: ReserveRefusal,
+        /// Optional advertised retry delay.
+        retry_after: Option<DurationMs>,
+    },
+    /// Connector received a grant for its current reservation.
+    ReserveGranted {
+        /// Service name.
+        service: ServiceName,
+        /// Correlated reservation request identifier.
+        request_id: RequestId,
+        /// Listener generation echoed by the grant.
+        generation: Generation,
+        /// Granted session identifier.
+        session_id: SessionId,
+        /// Verified granting peer.
+        peer: VerifiedPeer,
+    },
     /// Connector reserves one selected offer.
     Reserve {
         /// Service name.
@@ -455,6 +499,95 @@ pub enum Effect {
         selected_device: Option<DeviceId>,
         /// Why the attempt was removed.
         reason: CancelReason,
+    },
+    /// Send a retry or post-restart discover request with a fresh RequestId.
+    SendDiscover {
+        /// Attempt identifier.
+        attempt_id: AttemptId,
+        /// Fresh request identifier for this discover round.
+        request_id: RequestId,
+        /// Assigned local job identifier.
+        job_id: JobId,
+        /// Service name.
+        service: ServiceName,
+        /// Pinned device, or `None` for open discovery.
+        selected_device: Option<DeviceId>,
+    },
+    /// Send a reservation for one selected verified offer.
+    SendReserve {
+        /// Attempt identifier.
+        attempt_id: AttemptId,
+        /// Fresh reservation request identifier.
+        request_id: RequestId,
+        /// Assigned local job identifier.
+        job_id: JobId,
+        /// Service name.
+        service: ServiceName,
+        /// Selected owner device.
+        peer: DeviceId,
+        /// Selected listener generation.
+        generation: Generation,
+        /// Offered target port.
+        port: Port,
+        /// Offered capacity mode.
+        mode: Mode,
+        /// Whether the owner advertised available capacity.
+        available: bool,
+    },
+    /// Busy reply received; the connector waits for a fresh reservation.
+    WaitBusy {
+        /// Attempt identifier.
+        attempt_id: AttemptId,
+        /// Last reservation request identifier.
+        request_id: RequestId,
+        /// Assigned local job identifier.
+        job_id: JobId,
+        /// Service name.
+        service: ServiceName,
+        /// Selected owner device.
+        peer: DeviceId,
+        /// Selected listener generation.
+        generation: Generation,
+        /// Earliest monotonic time for the next fresh reservation.
+        retry_at: Tick,
+        /// Absolute busy wait budget deadline.
+        wait_deadline: Tick,
+        /// Busy retries scheduled so far.
+        retries: u32,
+    },
+    /// A grant bound to the current reservation was accepted.
+    ConnectGranted {
+        /// Attempt identifier.
+        attempt_id: AttemptId,
+        /// Correlated reservation request identifier.
+        request_id: RequestId,
+        /// Assigned local job identifier.
+        job_id: JobId,
+        /// Service name.
+        service: ServiceName,
+        /// Granted session identifier.
+        session_id: SessionId,
+        /// Granted listener generation.
+        generation: Generation,
+        /// Selected owner device.
+        peer: DeviceId,
+    },
+    /// A connect attempt ended with a stable error code.
+    ConnectFailed {
+        /// Attempt identifier.
+        attempt_id: AttemptId,
+        /// Last request identifier correlated with the attempt.
+        request_id: RequestId,
+        /// Assigned local job identifier.
+        job_id: JobId,
+        /// Service name.
+        service: ServiceName,
+        /// Stable error code including exit status mapping.
+        code: ErrorCode,
+        /// Deterministic diagnostic detail.
+        detail: String,
+        /// Relevant ambiguous or selected device identifiers.
+        device_ids: Vec<DeviceId>,
     },
     /// Send an offer response for a live listener generation.
     SendOffer {
@@ -1024,7 +1157,10 @@ impl SessionAdmission {
     }
 }
 
-/// Pending connect attempt tracked before discovery and admission exist.
+/// Pending connect attempt tracked across discovery, reservation and busy wait.
+///
+/// Attempts are in-memory only. Busy retries race without fairness and never
+/// preempt an active owner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingAttempt {
     attempt_id: AttemptId,
@@ -1033,6 +1169,10 @@ pub struct PendingAttempt {
     spec: ConnectSpec,
     selected_device: Option<DeviceId>,
     started_at: Tick,
+    wait_deadline: Tick,
+    phase: ConnectPhase,
+    busy_retries: u32,
+    rediscoveries: u8,
 }
 
 impl PendingAttempt {
@@ -1041,7 +1181,7 @@ impl PendingAttempt {
         &self.attempt_id
     }
 
-    /// Request identifier.
+    /// Current or most recent request identifier.
     pub const fn request_id(&self) -> &RequestId {
         &self.request_id
     }
@@ -1064,6 +1204,36 @@ impl PendingAttempt {
     /// Time the attempt was registered.
     pub const fn started_at(&self) -> Tick {
         self.started_at
+    }
+
+    /// Absolute busy wait budget deadline.
+    pub const fn wait_deadline(&self) -> Tick {
+        self.wait_deadline
+    }
+
+    /// Current discover, reserve or busy-wait phase.
+    pub const fn phase(&self) -> &ConnectPhase {
+        &self.phase
+    }
+
+    /// Number of busy retries scheduled so far.
+    pub const fn busy_retries(&self) -> u32 {
+        self.busy_retries
+    }
+
+    /// Number of stale-generation rediscovery rounds started.
+    pub const fn rediscoveries(&self) -> u8 {
+        self.rediscoveries
+    }
+
+    /// Selected offer while reserving or waiting busy.
+    pub fn selected_offer(&self) -> Option<&DiscoveryOffer> {
+        match &self.phase {
+            ConnectPhase::Discovering { .. } => None,
+            ConnectPhase::Reserving { offer, .. } | ConnectPhase::WaitingBusy { offer, .. } => {
+                Some(offer)
+            }
+        }
     }
 
     fn service_name(&self) -> &ServiceName {
@@ -1363,6 +1533,8 @@ impl SessionMachine {
             Err(error) => return error_effect(&error),
         };
         let selected_device = spec.peer.clone();
+        let wait_deadline = now.saturating_add(spec.wait);
+        let discovery_deadline = now.saturating_add(spec.discovery_timeout);
         self.attempts.insert(
             attempt_id.clone(),
             PendingAttempt {
@@ -1372,6 +1544,15 @@ impl SessionMachine {
                 spec: spec.clone(),
                 selected_device: selected_device.clone(),
                 started_at: now,
+                wait_deadline,
+                phase: ConnectPhase::Discovering {
+                    request_id: request_id.clone(),
+                    deadline: discovery_deadline,
+                    retry_used: false,
+                    offers: DiscoveryOffers::new(),
+                },
+                busy_retries: 0,
+                rediscoveries: 0,
             },
         );
         vec![Effect::StartConnect {
@@ -1556,6 +1737,11 @@ impl SessionMachine {
             .collect();
         for attempt_id in attempt_ids {
             effects.extend(self.cancel_attempt(&attempt_id, CancelReason::PeerRevoked));
+        }
+        for attempt in self.attempts.values_mut() {
+            if let ConnectPhase::Discovering { offers, .. } = &mut attempt.phase {
+                offers.remove_device(device);
+            }
         }
         effects
     }
@@ -1778,6 +1964,7 @@ impl SessionMachine {
         if self.control_plane.state() == ControlPlaneState::GraceExpired {
             let _ = self.control_plane.acknowledge_grace_expired(monotonic_now);
         }
+        effects.extend(self.handle_attempt_ticks(now));
         effects
     }
 
@@ -1789,6 +1976,33 @@ impl SessionMachine {
                 generation,
                 peer,
             } => self.handle_offer(service, request_id, generation, peer),
+            Event::ListServices { request_id, peer } => {
+                self.handle_list_services(request_id, &peer)
+            }
+            Event::DiscoveryOffer { offer } => self.handle_discovery_offer(now, offer),
+            Event::ReserveRefused {
+                service,
+                request_id,
+                generation,
+                peer,
+                reason,
+                retry_after,
+            } => self.handle_reserve_refused(
+                now,
+                service,
+                request_id,
+                generation,
+                peer,
+                reason,
+                retry_after,
+            ),
+            Event::ReserveGranted {
+                service,
+                request_id,
+                generation,
+                session_id,
+                peer,
+            } => self.handle_reserve_granted(service, request_id, generation, session_id, &peer),
             Event::Reserve {
                 service,
                 request_id,
@@ -1900,6 +2114,242 @@ impl SessionMachine {
             port: record.spec.target.port(),
             mode: record.spec.mode,
             available,
+        }]
+    }
+
+    fn handle_list_services(&self, request_id: RequestId, peer: &VerifiedPeer) -> Vec<Effect> {
+        if !peer.is_verified() || !peer.is_approved() {
+            return error_effect_detail(
+                ErrorCode::AuthDenied,
+                "list discovery requires a verified and explicitly approved peer",
+            );
+        }
+        let mut effects = Vec::new();
+        for record in self.services.values() {
+            let available = self.occupied_slots(&record.spec.name, record.generation)
+                < record.spec.mode.max_clients();
+            effects.push(Effect::SendOffer {
+                service: record.spec.name.clone(),
+                request_id: request_id.clone(),
+                generation: record.generation,
+                peer: peer.device_id().clone(),
+                port: record.spec.target.port(),
+                mode: record.spec.mode,
+                available,
+            });
+        }
+        effects
+    }
+
+    fn handle_discovery_offer(&mut self, now: Tick, offer: DiscoveryOffer) -> Vec<Effect> {
+        if offer.validate().is_err() {
+            return Vec::new();
+        }
+        let Some(attempt) = self.attempts.values_mut().find(|attempt| {
+            if attempt.spec.name.as_str() != offer.service().as_str() {
+                return false;
+            }
+            if attempt
+                .selected_device
+                .as_ref()
+                .is_some_and(|pinned| pinned != offer.device_id())
+            {
+                return false;
+            }
+            matches!(
+                &attempt.phase,
+                ConnectPhase::Discovering { request_id, deadline, .. }
+                    if request_id == offer.request_id() && now < *deadline
+            )
+        }) else {
+            return Vec::new();
+        };
+        if let ConnectPhase::Discovering { offers, .. } = &mut attempt.phase {
+            offers.insert(offer);
+        }
+        Vec::new()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_reserve_refused(
+        &mut self,
+        now: Tick,
+        service: ServiceName,
+        request_id: RequestId,
+        generation: Generation,
+        peer: VerifiedPeer,
+        reason: ReserveRefusal,
+        retry_after: Option<DurationMs>,
+    ) -> Vec<Effect> {
+        if !peer.is_verified() || !peer.is_approved() {
+            return Vec::new();
+        }
+        let Some(attempt_id) = self
+            .attempts
+            .values()
+            .find(|attempt| {
+                attempt.spec.name.as_str() == service.as_str()
+                    && attempt.selected_device.as_ref() == Some(peer.device_id())
+                    && matches!(
+                        &attempt.phase,
+                        ConnectPhase::Reserving {
+                            request_id: current,
+                            offer,
+                        } if *current == request_id
+                            && (reason == ReserveRefusal::StaleInstance
+                                || offer.generation() == generation)
+                    )
+            })
+            .map(|attempt| attempt.attempt_id.clone())
+        else {
+            return Vec::new();
+        };
+        let Some(snapshot) = self.attempts.get(&attempt_id).cloned() else {
+            return Vec::new();
+        };
+        let Some(selected_offer) = snapshot.selected_offer().cloned() else {
+            return Vec::new();
+        };
+        if reason.is_busy() {
+            let wait_disabled = snapshot.spec.wait.is_zero() || now >= snapshot.wait_deadline;
+            if wait_disabled {
+                self.attempts.remove(&attempt_id);
+                return vec![connect_failed_effect(
+                    &snapshot,
+                    snapshot.request_id.clone(),
+                    ErrorCode::Busy,
+                    "exclusive service is busy",
+                    vec![peer.device_id().clone()],
+                )];
+            }
+            let base = retry_after
+                .filter(|delay| !delay.is_zero())
+                .map_or(BUSY_RETRY_DELAY, |delay| delay.max(BUSY_RETRY_DELAY));
+            let jitter = busy_retry_jitter(&snapshot.attempt_id, snapshot.busy_retries);
+            let delay =
+                DurationMs::from_millis(base.as_millis().saturating_add(jitter.as_millis()));
+            let retry_at = now.saturating_add(delay);
+            let retries = snapshot.busy_retries.saturating_add(1);
+            if let Some(attempt) = self.attempts.get_mut(&attempt_id) {
+                attempt.busy_retries = retries;
+                attempt.phase = ConnectPhase::WaitingBusy {
+                    request_id: snapshot.request_id.clone(),
+                    offer: selected_offer,
+                    retry_at,
+                    retries,
+                };
+            }
+            return vec![Effect::WaitBusy {
+                attempt_id,
+                request_id: snapshot.request_id.clone(),
+                job_id: snapshot.job_id.clone(),
+                service: snapshot.spec.name.clone(),
+                peer: peer.device_id().clone(),
+                generation,
+                retry_at,
+                wait_deadline: snapshot.wait_deadline,
+                retries,
+            }];
+        }
+        if reason == ReserveRefusal::StaleInstance {
+            let next_rediscoveries = snapshot.rediscoveries.saturating_add(1);
+            if next_rediscoveries > MAX_STALE_REDISCOVERIES {
+                self.attempts.remove(&attempt_id);
+                return vec![connect_failed_effect(
+                    &snapshot,
+                    snapshot.request_id.clone(),
+                    ErrorCode::NegotiationFailed,
+                    "listener generation changed too many times",
+                    vec![peer.device_id().clone()],
+                )];
+            }
+            let fresh_request = match self.next_request_id() {
+                Ok(id) => id,
+                Err(error) => return error_effect(&error),
+            };
+            let deadline = now.saturating_add(snapshot.spec.discovery_timeout);
+            if let Some(attempt) = self.attempts.get_mut(&attempt_id) {
+                attempt.request_id = fresh_request.clone();
+                attempt.selected_device = Some(peer.device_id().clone());
+                attempt.rediscoveries = next_rediscoveries;
+                attempt.phase = ConnectPhase::Discovering {
+                    request_id: fresh_request.clone(),
+                    deadline,
+                    retry_used: false,
+                    offers: DiscoveryOffers::new(),
+                };
+            }
+            return vec![Effect::SendDiscover {
+                attempt_id,
+                request_id: fresh_request,
+                job_id: snapshot.job_id.clone(),
+                service: snapshot.spec.name.clone(),
+                selected_device: Some(peer.device_id().clone()),
+            }];
+        }
+        let (code, detail) = match reason {
+            ReserveRefusal::Denied => (ErrorCode::AuthDenied, "reservation denied"),
+            ReserveRefusal::Unsupported => (ErrorCode::AuthUnsupported, "reservation unsupported"),
+            ReserveRefusal::NoSuchService | ReserveRefusal::Unavailable => {
+                (ErrorCode::NoResponse, "service unavailable")
+            }
+            ReserveRefusal::Protocol | ReserveRefusal::Cancelled => {
+                (ErrorCode::NegotiationFailed, "reservation rejected")
+            }
+            ReserveRefusal::Busy | ReserveRefusal::Capacity | ReserveRefusal::StaleInstance => {
+                return Vec::new();
+            }
+        };
+        self.attempts.remove(&attempt_id);
+        vec![connect_failed_effect(
+            &snapshot,
+            snapshot.request_id.clone(),
+            code,
+            detail,
+            vec![peer.device_id().clone()],
+        )]
+    }
+
+    fn handle_reserve_granted(
+        &mut self,
+        service: ServiceName,
+        request_id: RequestId,
+        generation: Generation,
+        session_id: SessionId,
+        peer: &VerifiedPeer,
+    ) -> Vec<Effect> {
+        if !peer.is_verified() || !peer.is_approved() {
+            return Vec::new();
+        }
+        let Some(attempt_id) = self
+            .attempts
+            .values()
+            .find(|attempt| {
+                attempt.spec.name.as_str() == service.as_str()
+                    && attempt.selected_device.as_ref() == Some(peer.device_id())
+                    && matches!(
+                        &attempt.phase,
+                        ConnectPhase::Reserving { request_id: current, offer }
+                            if *current == request_id
+                                && offer.generation() == generation
+                                && offer.device_id() == peer.device_id()
+                    )
+            })
+            .map(|attempt| attempt.attempt_id.clone())
+        else {
+            return Vec::new();
+        };
+        let Some(snapshot) = self.attempts.remove(&attempt_id) else {
+            return Vec::new();
+        };
+        vec![Effect::ConnectGranted {
+            attempt_id,
+            request_id,
+            job_id: snapshot.job_id.clone(),
+            service: snapshot.spec.name.clone(),
+            session_id,
+            generation,
+            peer: peer.device_id().clone(),
         }]
     }
 
@@ -2890,6 +3340,159 @@ impl SessionMachine {
         }
     }
 
+    fn handle_attempt_ticks(&mut self, now: Tick) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        let attempt_ids: Vec<AttemptId> = self.attempts.keys().cloned().collect();
+        for attempt_id in attempt_ids {
+            let Some(snapshot) = self.attempts.get(&attempt_id).cloned() else {
+                continue;
+            };
+            match &snapshot.phase {
+                ConnectPhase::Discovering {
+                    request_id,
+                    deadline,
+                    retry_used,
+                    offers,
+                } => {
+                    if now < *deadline {
+                        continue;
+                    }
+                    match offers.resolve(&snapshot.spec.name, snapshot.selected_device.as_ref()) {
+                        DiscoveryResolution::Single(offer) => {
+                            let reserve_request = match self.next_request_id() {
+                                Ok(id) => id,
+                                Err(error) => {
+                                    effects.extend(error_effect(&error));
+                                    continue;
+                                }
+                            };
+                            if let Some(attempt) = self.attempts.get_mut(&attempt_id) {
+                                attempt.request_id = reserve_request.clone();
+                                attempt.selected_device = Some(offer.device_id().clone());
+                                attempt.phase = ConnectPhase::Reserving {
+                                    request_id: reserve_request.clone(),
+                                    offer: offer.clone(),
+                                };
+                            }
+                            effects.push(Effect::SendReserve {
+                                attempt_id,
+                                request_id: reserve_request,
+                                job_id: snapshot.job_id.clone(),
+                                service: snapshot.spec.name.clone(),
+                                peer: offer.device_id().clone(),
+                                generation: offer.generation(),
+                                port: offer.port(),
+                                mode: offer.mode(),
+                                available: offer.available(),
+                            });
+                        }
+                        DiscoveryResolution::Ambiguous { devices, .. } => {
+                            self.attempts.remove(&attempt_id);
+                            effects.push(Effect::ConnectFailed {
+                                attempt_id,
+                                request_id: request_id.clone(),
+                                job_id: snapshot.job_id.clone(),
+                                service: snapshot.spec.name.clone(),
+                                code: ErrorCode::Ambiguous,
+                                detail: format!(
+                                    "multiple verified owners for {}: {}",
+                                    snapshot.spec.name,
+                                    format_device_ids(&devices)
+                                ),
+                                device_ids: devices,
+                            });
+                        }
+                        DiscoveryResolution::Empty => {
+                            if !*retry_used && now < snapshot.wait_deadline {
+                                let fresh_request = match self.next_request_id() {
+                                    Ok(id) => id,
+                                    Err(error) => {
+                                        effects.extend(error_effect(&error));
+                                        continue;
+                                    }
+                                };
+                                let deadline = now
+                                    .saturating_add(snapshot.spec.discovery_timeout)
+                                    .min(snapshot.wait_deadline);
+                                if let Some(attempt) = self.attempts.get_mut(&attempt_id) {
+                                    attempt.request_id = fresh_request.clone();
+                                    attempt.phase = ConnectPhase::Discovering {
+                                        request_id: fresh_request.clone(),
+                                        deadline,
+                                        retry_used: true,
+                                        offers: DiscoveryOffers::new(),
+                                    };
+                                }
+                                effects.push(Effect::SendDiscover {
+                                    attempt_id,
+                                    request_id: fresh_request,
+                                    job_id: snapshot.job_id.clone(),
+                                    service: snapshot.spec.name.clone(),
+                                    selected_device: snapshot.selected_device.clone(),
+                                });
+                            } else {
+                                self.attempts.remove(&attempt_id);
+                                effects.push(Effect::ConnectFailed {
+                                    attempt_id,
+                                    request_id: request_id.clone(),
+                                    job_id: snapshot.job_id.clone(),
+                                    service: snapshot.spec.name.clone(),
+                                    code: ErrorCode::NoResponse,
+                                    detail: "no live matching response".to_owned(),
+                                    device_ids: Vec::new(),
+                                });
+                            }
+                        }
+                    }
+                }
+                ConnectPhase::WaitingBusy {
+                    offer, retry_at, ..
+                } => {
+                    if now >= snapshot.wait_deadline {
+                        self.attempts.remove(&attempt_id);
+                        effects.push(Effect::ConnectFailed {
+                            attempt_id,
+                            request_id: snapshot.request_id.clone(),
+                            job_id: snapshot.job_id.clone(),
+                            service: snapshot.spec.name.clone(),
+                            code: ErrorCode::Busy,
+                            detail: "busy wait budget elapsed".to_owned(),
+                            device_ids: vec![offer.device_id().clone()],
+                        });
+                    } else if now >= *retry_at {
+                        let fresh_request = match self.next_request_id() {
+                            Ok(id) => id,
+                            Err(error) => {
+                                effects.extend(error_effect(&error));
+                                continue;
+                            }
+                        };
+                        if let Some(attempt) = self.attempts.get_mut(&attempt_id) {
+                            attempt.request_id = fresh_request.clone();
+                            attempt.phase = ConnectPhase::Reserving {
+                                request_id: fresh_request.clone(),
+                                offer: offer.clone(),
+                            };
+                        }
+                        effects.push(Effect::SendReserve {
+                            attempt_id,
+                            request_id: fresh_request,
+                            job_id: snapshot.job_id.clone(),
+                            service: snapshot.spec.name.clone(),
+                            peer: offer.device_id().clone(),
+                            generation: offer.generation(),
+                            port: offer.port(),
+                            mode: offer.mode(),
+                            available: offer.available(),
+                        });
+                    }
+                }
+                ConnectPhase::Reserving { .. } => {}
+            }
+        }
+        effects
+    }
+
     fn close_admission(
         &mut self,
         session_id: &SessionId,
@@ -3141,6 +3744,32 @@ fn encoded_request_id(sequence: u64) -> RequestId {
     bytes[0] = 1;
     bytes[8..].copy_from_slice(&sequence.to_be_bytes());
     RequestId::from_bytes(bytes)
+}
+
+fn connect_failed_effect(
+    attempt: &PendingAttempt,
+    request_id: RequestId,
+    code: ErrorCode,
+    detail: impl Into<String>,
+    device_ids: Vec<DeviceId>,
+) -> Effect {
+    Effect::ConnectFailed {
+        attempt_id: attempt.attempt_id.clone(),
+        request_id,
+        job_id: attempt.job_id.clone(),
+        service: attempt.spec.name.clone(),
+        code,
+        detail: detail.into(),
+        device_ids,
+    }
+}
+
+fn format_device_ids(devices: &[DeviceId]) -> String {
+    devices
+        .iter()
+        .map(DeviceId::as_str)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn error_effect(error: &CoreError) -> Vec<Effect> {
