@@ -1,0 +1,782 @@
+// SPDX-FileCopyrightText: 2026 mxcat contributors
+// SPDX-License-Identifier: MPL-2.0
+
+//! End-to-end tests for the `mxcat` binary: offline help/completions, exit
+//! status mapping, daemon foreground and auto-start lifecycle, profile
+//! isolation, foreground listen/connect cancellation and mocked IPC results.
+
+mod common;
+
+use std::fs;
+use std::io::Read;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::process::{Command, Output as ProcessOutput, Stdio};
+use std::time::Duration;
+
+use common::*;
+use mxcat_runtime::{IpcClient, IpcResult};
+use serde_json::Value;
+
+fn build_rt() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("build tokio runtime")
+}
+
+fn assert_status_json(output: &ProcessOutput) -> Value {
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "status failed: {}",
+        output_text(output).1
+    );
+    let (stdout, stderr) = output_text(output);
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+    let events = json_lines(&stdout);
+    assert_eq!(events.len(), 1, "stdout: {stdout}");
+    let event = events[0].clone();
+    assert_eq!(event["schema"].as_u64(), Some(1));
+    assert_eq!(event["event"].as_str(), Some("status"));
+    assert!(event["jobs"].is_array(), "missing jobs: {event}");
+    event
+}
+
+fn assert_result_json(output: &ProcessOutput, action: &str) -> Value {
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "command failed: {}",
+        output_text(output).1
+    );
+    let (stdout, stderr) = output_text(output);
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+    let events = json_lines(&stdout);
+    assert_eq!(events.len(), 1, "stdout: {stdout}");
+    let event = events[0].clone();
+    assert_eq!(event["schema"].as_u64(), Some(1));
+    assert_eq!(event["event"].as_str(), Some("result"));
+    assert_eq!(event["action"].as_str(), Some(action));
+    assert!(event["message"].as_str().is_some_and(|m| !m.is_empty()));
+    event
+}
+
+fn assert_error_json(output: &ProcessOutput, code: &str, exit: i32) -> Value {
+    assert_eq!(
+        output.status.code(),
+        Some(exit),
+        "unexpected exit: {}",
+        output_text(output).1
+    );
+    let (stdout, stderr) = output_text(output);
+    assert!(stdout.is_empty(), "unexpected stdout on error: {stdout}");
+    let events = json_lines(&stderr);
+    assert_eq!(events.len(), 1, "stderr: {stderr}");
+    let event = events[0].clone();
+    assert_eq!(event["schema"].as_u64(), Some(1));
+    assert_eq!(event["event"].as_str(), Some("error"));
+    assert_eq!(event["code"].as_str(), Some(code));
+    assert_eq!(event["exit_status"].as_i64(), Some(i64::from(exit)));
+    assert!(
+        event["message"]
+            .as_str()
+            .is_some_and(|message| !message.is_empty())
+    );
+    assert!(
+        event["recovery"]
+            .as_str()
+            .is_some_and(|recovery| !recovery.is_empty())
+    );
+    event
+}
+
+fn assert_no_secret(text: &str) {
+    for marker in [
+        "SECRETVALUE123",
+        "access_token",
+        "Bearer ",
+        "a=fingerprint:",
+        "a=candidate:",
+    ] {
+        assert!(
+            !text.contains(marker),
+            "unexpected secret marker {marker:?} in output: {text}"
+        );
+    }
+}
+
+#[test]
+fn help_version_and_completions_are_offline() {
+    let env = TestEnv::new();
+    let out = env.run_with_env(
+        &["--help"],
+        &[
+            ("MXCAT_STUN", "not-a-stun-uri"),
+            ("MXCAT_ACCESS_TOKEN", "SECRETVALUE123"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let (stdout, stderr) = output_text(&out);
+    assert!(stderr.is_empty(), "help stderr: {stderr}");
+    assert!(stdout.contains("Usage"));
+    assert!(stdout.contains("listen"));
+    assert!(stdout.contains("connect"));
+
+    let version = env.run_with_env(&["--version"], &[("MXCAT_ACCESS_TOKEN", "SECRETVALUE123")]);
+    assert_eq!(version.status.code(), Some(0));
+    let (stdout, stderr) = output_text(&version);
+    assert!(stderr.is_empty());
+    assert!(stdout.contains(env!("CARGO_PKG_VERSION")));
+
+    for args in [
+        vec!["listen", "--help"],
+        vec!["connect", "--help"],
+        vec!["approver", "add", "--help"],
+    ] {
+        let out = env.run(&args);
+        assert_eq!(out.status.code(), Some(0));
+        let (stdout, stderr) = output_text(&out);
+        assert!(stderr.is_empty());
+        assert!(stdout.contains("Usage"));
+    }
+
+    let mut scripts = Vec::new();
+    for shell in ["bash", "zsh", "fish"] {
+        let out = env.run(&["completions", "--shell", shell]);
+        assert_eq!(out.status.code(), Some(0), "shell {shell}");
+        let (stdout, stderr) = output_text(&out);
+        assert!(stderr.is_empty(), "shell {shell} stderr: {stderr}");
+        assert!(!stdout.trim().is_empty(), "shell {shell} empty");
+        assert!(stdout.contains("mxcat"));
+        scripts.push(stdout);
+    }
+    assert_ne!(scripts[0], scripts[1]);
+    assert_ne!(scripts[0], scripts[2]);
+    assert_ne!(scripts[1], scripts[2]);
+    assert!(!env.runtime_dir.join("mxcat").exists());
+}
+
+#[test]
+fn invalid_input_and_old_two_positional_exit_2() {
+    let env = TestEnv::new();
+
+    let old_listen = env.run(&["listen", "foo", "4096"]);
+    assert_eq!(old_listen.status.code(), Some(2));
+    let (stdout, stderr) = output_text(&old_listen);
+    assert!(stdout.is_empty());
+    assert!(stderr.contains("INVALID_ARGUMENT"));
+    assert!(stderr.contains("retired two-positional"));
+    assert!(stderr.contains("mxcat listen foo --target"));
+    assert!(stderr.contains("recovery:"));
+
+    let old_connect_json = env.run(&["--json", "connect", "foo", "8080"]);
+    let event = assert_error_json(&old_connect_json, "INVALID_ARGUMENT", 2);
+    let message = event["message"].as_str().expect("message");
+    assert!(message.contains("retired two-positional"));
+    assert!(message.contains("mxcat connect foo --bind"));
+
+    let port_zero = env.run(&["--json", "listen", "foo", "-p", "0"]);
+    let event = assert_error_json(&port_zero, "INVALID_ENDPOINT", 2);
+    assert!(event["message"].as_str().unwrap().contains("port"));
+
+    let zero_duration = env.run(&["--json", "listen", "foo", "-p", "4096", "--heartbeat", "0s"]);
+    assert_error_json(&zero_duration, "INVALID_DURATION", 2);
+
+    let missing_target = env.run(&["--json", "listen", "foo"]);
+    assert_error_json(&missing_target, "INVALID_ARGUMENT", 2);
+
+    let unknown_flag = env.run(&["--json", "--definitely-not-a-flag"]);
+    assert_error_json(&unknown_flag, "INVALID_ARGUMENT", 2);
+
+    let bad_log_level = env.run(&["-v", "--log-level", "debug", "status"]);
+    assert_eq!(bad_log_level.status.code(), Some(2));
+    let (stdout, stderr) = output_text(&bad_log_level);
+    assert!(stdout.is_empty());
+    assert!(stderr.contains("INVALID_ARGUMENT"));
+
+    let forbidden = env.run_with_env(&["status"], &[("MXCAT_ACCESS_TOKEN", "SECRETVALUE123")]);
+    assert_eq!(forbidden.status.code(), Some(2));
+    let (stdout, stderr) = output_text(&forbidden);
+    assert!(stdout.is_empty());
+    assert!(stderr.contains("ENV_FORBIDDEN"));
+    assert!(stderr.contains("MXCAT_ACCESS_TOKEN"));
+    assert!(!stderr.contains("SECRETVALUE123"));
+    assert_no_secret(&stderr);
+    assert!(!env.runtime_dir.join("mxcat").exists());
+}
+
+#[test]
+fn log_file_safety_is_validated_before_daemon_start() {
+    let env = TestEnv::new();
+    let target = env.base.join("log-target");
+    fs::write(&target, b"").expect("target log");
+    set_mode(&target, 0o600);
+    let link = env.base.join("log-link");
+    symlink(&target, &link).expect("symlink log");
+
+    let symlink_out = env.run(&[
+        "--profile",
+        "logtest",
+        "--log-file",
+        link.to_str().unwrap(),
+        "--json",
+        "status",
+    ]);
+    let event = assert_error_json(&symlink_out, "STORAGE_FAILURE", 9);
+    assert!(
+        event["message"]
+            .as_str()
+            .unwrap()
+            .contains("refusing symlink")
+    );
+    assert!(!env.runtime_dir.join("mxcat").exists());
+
+    let unsafe_file = env.base.join("unsafe.log");
+    fs::write(&unsafe_file, b"").expect("write unsafe log");
+    set_mode(&unsafe_file, 0o644);
+    let unsafe_out = env.run(&[
+        "--profile",
+        "logtest",
+        "--log-file",
+        unsafe_file.to_str().unwrap(),
+        "--json",
+        "status",
+    ]);
+    assert_error_json(&unsafe_out, "STORAGE_FAILURE", 9);
+    assert!(!env.runtime_dir.join("mxcat").exists());
+}
+
+#[test]
+fn foreground_daemon_ping_status_doctor_and_graceful_shutdown() {
+    let env = TestEnv::new();
+    let rt = build_rt();
+    let paths = env.paths("default");
+
+    let mut command = Command::new(mxcat_bin());
+    env.configure_command(&mut command);
+    let mut child = command
+        .args(["--profile", "default", "daemon"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn foreground daemon");
+    let mut guard = PidGuard::new(child.id());
+    assert!(
+        wait_for_socket(&paths, Duration::from_secs(5)),
+        "daemon socket not ready"
+    );
+
+    let pong = rt.block_on(async {
+        let mut client = IpcClient::connect(&paths.socket_path)
+            .await
+            .expect("connect daemon");
+        mxcat_cli::client::ping(&mut client).await.expect("ping")
+    });
+    match pong {
+        IpcResult::Pong {
+            server_version,
+            protocol,
+            supported_features,
+        } => {
+            assert_eq!(protocol, 1);
+            assert_eq!(server_version, env!("CARGO_PKG_VERSION"));
+            assert!(supported_features.iter().any(|f| f == "forwarding.v1"));
+            assert!(supported_features.iter().any(|f| f == "enrollment.v1"));
+        }
+        other => panic!("expected Pong, got {other:?}"),
+    }
+
+    let status = env.run(&["--profile", "default", "--json", "status"]);
+    let status_event = assert_status_json(&status);
+    assert!(status_event["jobs"].as_array().unwrap().is_empty());
+
+    let doctor = env.run(&["--profile", "default", "--json", "doctor"]);
+    let doctor_event = assert_result_json(&doctor, "doctor");
+    let message = doctor_event["message"].as_str().unwrap();
+    assert!(message.contains("ok profile"));
+    assert!(message.contains("state_directory"));
+    assert!(message.contains("network: skipped"));
+
+    let second = env.run(&["--profile", "default", "daemon"]);
+    assert_eq!(second.status.code(), Some(9));
+    let (stdout, stderr) = output_text(&second);
+    assert!(stdout.is_empty());
+    assert!(stderr.contains("DAEMON_ALREADY_RUNNING"));
+    assert!(stderr.contains("recovery:"));
+    assert!(wait_for_socket(&paths, Duration::from_secs(2)));
+
+    send_signal(child.id(), "TERM");
+    let status = wait_child(&mut child, Duration::from_secs(5)).expect("daemon did not exit");
+    assert!(status.success(), "daemon exit status: {status:?}");
+    guard.disarm();
+
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut stdout)
+        .unwrap();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(stdout.is_empty(), "daemon stdout: {stdout}");
+    assert!(stderr.is_empty(), "daemon stderr: {stderr}");
+    assert!(
+        wait_until(Duration::from_secs(2), || !paths.socket_path.exists()),
+        "daemon socket was not removed"
+    );
+    assert!(wait_until(Duration::from_secs(2), || !pid_running(
+        child.id()
+    )));
+}
+
+#[test]
+fn auto_start_creates_one_daemon_per_profile_and_cleans_up() {
+    let env = TestEnv::new();
+    let rt = build_rt();
+    let alpha = env.paths("alpha");
+    let beta = env.paths("beta");
+
+    let first = env.run(&["--profile", "alpha", "--json", "status"]);
+    let event = assert_status_json(&first);
+    assert!(event["jobs"].as_array().unwrap().is_empty());
+    assert!(wait_for_socket(&alpha, Duration::from_secs(2)));
+
+    let pid_alpha = daemon_pid(&rt, &alpha);
+    let mut guard_alpha = PidGuard::new(pid_alpha);
+    let pong = rt.block_on(async {
+        let mut client = IpcClient::connect(&alpha.socket_path)
+            .await
+            .expect("connect alpha daemon");
+        mxcat_cli::client::ping(&mut client).await.expect("ping")
+    });
+    assert!(matches!(pong, IpcResult::Pong { .. }));
+
+    let second = env.run(&["--profile", "alpha", "--json", "status"]);
+    assert_status_json(&second);
+    assert_eq!(daemon_pid(&rt, &alpha), pid_alpha);
+
+    let beta_status = env.run(&["--profile", "beta", "--json", "doctor"]);
+    let beta_event = assert_result_json(&beta_status, "doctor");
+    assert!(
+        beta_event["message"]
+            .as_str()
+            .unwrap()
+            .contains("ok profile")
+    );
+    assert!(wait_for_socket(&beta, Duration::from_secs(2)));
+    let pid_beta = daemon_pid(&rt, &beta);
+    let mut guard_beta = PidGuard::new(pid_beta);
+    assert_ne!(pid_alpha, pid_beta);
+    assert_ne!(alpha.socket_path, beta.socket_path);
+    assert_ne!(alpha.profile_state_dir, beta.profile_state_dir);
+    assert!(pid_running(pid_alpha));
+    assert!(pid_running(pid_beta));
+
+    send_signal(pid_alpha, "TERM");
+    send_signal(pid_beta, "TERM");
+    assert!(
+        wait_until(Duration::from_secs(5), || !alpha.socket_path.exists()),
+        "alpha socket was not removed"
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || !beta.socket_path.exists()),
+        "beta socket was not removed"
+    );
+    assert!(wait_until(Duration::from_secs(3), || !pid_running(
+        pid_alpha
+    )));
+    assert!(wait_until(Duration::from_secs(3), || !pid_running(
+        pid_beta
+    )));
+    guard_alpha.disarm();
+    guard_beta.disarm();
+}
+
+#[test]
+fn mock_daemon_commands_json_human_and_exit_mapping() {
+    let env = TestEnv::new();
+    let rt = build_rt();
+    let daemon = start_mock_daemon(&rt, &env, "default");
+    let paths = daemon.paths.clone();
+
+    let log_path = env.base.join("mxcat.log");
+    let logged = env.run(&[
+        "--log-level",
+        "debug",
+        "--log-file",
+        log_path.to_str().unwrap(),
+        "--json",
+        "status",
+    ]);
+    assert_status_json(&logged);
+    let metadata = fs::symlink_metadata(&log_path).expect("log file metadata");
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+
+    let login = env.run(&["--json", "login", "--user", "@you:example.org"]);
+    let event = assert_result_json(&login, "login");
+    let message = event["message"].as_str().unwrap();
+    assert!(message.contains("@you:example.org"));
+    assert!(message.contains("not exposed"));
+    assert!(!message.contains("token"));
+    assert_no_secret(message);
+
+    let login_human = env.run(&["login", "--user", "@you:example.org"]);
+    assert_eq!(login_human.status.code(), Some(0));
+    let (stdout, stderr) = output_text(&login_human);
+    assert!(stderr.is_empty());
+    assert!(stdout.contains("login:"));
+    assert!(stdout.contains("@you:example.org"));
+    assert!(stdout.contains("verification URL"));
+
+    let login_fail = env.run(&["--json", "login", "--user", "@fail:example.org"]);
+    assert_error_json(&login_fail, "MATRIX_BACKEND_UNAVAILABLE", 7);
+
+    let devices = env.run(&["--json", "devices"]);
+    let event = assert_result_json(&devices, "devices");
+    let message = event["message"].as_str().unwrap();
+    assert!(message.contains("WORK_ID"));
+    assert!(message.contains("HOME_ID"));
+    assert!(message.contains("ABCD 1234"));
+    let devices_human = env.run(&["devices"]);
+    assert_eq!(devices_human.status.code(), Some(0));
+    let (stdout, stderr) = output_text(&devices_human);
+    assert!(stderr.is_empty());
+    assert!(stdout.contains("devices:"));
+    assert!(stdout.contains("WORK_ID"));
+
+    let trust = env.run(&["--json", "trust", "--device", "WORK_ID"]);
+    let event = assert_result_json(&trust, "trust");
+    assert!(event["message"].as_str().unwrap().contains("WORK_ID"));
+    let trust_fail = env.run(&["--json", "trust", "--device", "UNVERIFIED"]);
+    assert_error_json(&trust_fail, "TRUST_REQUIRED", 3);
+    let trust_human = env.run(&["trust", "--device", "UNVERIFIED"]);
+    assert_eq!(trust_human.status.code(), Some(3));
+    let (stdout, stderr) = output_text(&trust_human);
+    assert!(stdout.is_empty());
+    assert!(stderr.contains("error [TRUST_REQUIRED]"));
+    assert!(stderr.contains("recovery:"));
+
+    let revoke = env.run(&["--json", "revoke", "--device", "WORK_ID"]);
+    let event = assert_result_json(&revoke, "revoke");
+    assert!(event["message"].as_str().unwrap().contains("WORK_ID"));
+    let revoke_missing = env.run(&["--json", "revoke", "--device", "UNKNOWN"]);
+    assert_error_json(&revoke_missing, "NOT_FOUND", 2);
+
+    let discover = env.run(&["--json", "discover", "foo"]);
+    let event = assert_result_json(&discover, "discover");
+    let message = event["message"].as_str().unwrap();
+    assert!(message.contains("foo"));
+    assert!(message.contains("WORK_ID"));
+    assert!(message.contains("available"));
+    let discover_all = env.run(&["--json", "discover"]);
+    let event = assert_result_json(&discover_all, "discover");
+    let message = event["message"].as_str().unwrap();
+    assert!(message.contains("bar") && message.contains("HOME_ID") && message.contains("busy"));
+    let discover_dup = env.run(&["--json", "discover", "dup"]);
+    let event = assert_result_json(&discover_dup, "discover");
+    let message = event["message"].as_str().unwrap();
+    assert!(
+        message.contains("WORK_ID") && message.contains("HOME_ID") && message.contains("ambiguous")
+    );
+    let discover_offline = env.run(&["--json", "discover", "offline"]);
+    assert_error_json(&discover_offline, "NO_RESPONSE", 4);
+    let discover_human = env.run(&["discover", "foo"]);
+    assert_eq!(discover_human.status.code(), Some(0));
+    let (stdout, stderr) = output_text(&discover_human);
+    assert!(stderr.is_empty());
+    assert!(stdout.contains("discover:") && stdout.contains("foo"));
+
+    let logout = env.run(&["--json", "logout"]);
+    let event = assert_result_json(&logout, "logout");
+    assert!(event["message"].as_str().unwrap().contains("incomplete"));
+
+    let doctor = env.run(&["--json", "doctor"]);
+    let event = assert_result_json(&doctor, "doctor");
+    let message = event["message"].as_str().unwrap();
+    assert!(message.contains("ok profile"));
+    assert!(message.contains("network: skipped"));
+    let doctor_network = env.run(&["--json", "doctor", "--network"]);
+    let event = assert_result_json(&doctor_network, "doctor");
+    assert!(
+        event["message"]
+            .as_str()
+            .unwrap()
+            .contains("network probe completed")
+    );
+    let doctor_human = env.run(&["doctor"]);
+    assert_eq!(doctor_human.status.code(), Some(0));
+    let (stdout, stderr) = output_text(&doctor_human);
+    assert!(stderr.is_empty());
+    assert!(stdout.contains("doctor:") && stdout.contains("ok profile"));
+
+    let approver_add = env.run(&["--json", "approver", "add", "--device", "ADMIN1"]);
+    let event = assert_result_json(&approver_add, "approver-add");
+    assert!(event["message"].as_str().unwrap().contains("ADMIN1"));
+    let approver_fail = env.run(&["--json", "approver", "add", "--device", "UNTRUSTED"]);
+    assert_error_json(&approver_fail, "TRUST_REQUIRED", 3);
+    let approver_list = env.run(&["--json", "approver", "list"]);
+    let event = assert_result_json(&approver_list, "approver-list");
+    assert!(event["message"].as_str().unwrap().contains("ADMIN1"));
+    let approver_list_human = env.run(&["approver", "list"]);
+    assert_eq!(approver_list_human.status.code(), Some(0));
+    let (stdout, stderr) = output_text(&approver_list_human);
+    assert!(stderr.is_empty());
+    assert!(stdout.contains("approver-list:") && stdout.contains("ADMIN1"));
+    let approver_remove = env.run(&["--json", "approver", "remove", "--device", "ADMIN1"]);
+    let event = assert_result_json(&approver_remove, "approver-remove");
+    assert!(event["message"].as_str().unwrap().contains("ADMIN1"));
+
+    let request = env.run(&["--json", "request-access", "--device", "WORK_ID"]);
+    let event = assert_result_json(&request, "request-access");
+    let message = event["message"].as_str().unwrap();
+    assert!(message.contains("req-123") && message.contains("WORK_ID"));
+    let approvals = env.run(&["--json", "approvals"]);
+    let event = assert_result_json(&approvals, "approvals");
+    let message = event["message"].as_str().unwrap();
+    assert!(message.contains("req-123") && message.contains("NEW_ID"));
+    let approve = env.run(&["--json", "approve", "--request", "req-123"]);
+    let event = assert_result_json(&approve, "approve");
+    assert!(event["message"].as_str().unwrap().contains("req-123"));
+    let deny = env.run(&["--json", "deny", "--request", "req-123"]);
+    let event = assert_result_json(&deny, "deny");
+    assert!(event["message"].as_str().unwrap().contains("req-123"));
+    let approve_fail = env.run(&["--json", "approve", "--request", "bad"]);
+    assert_error_json(&approve_fail, "AUTHORIZATION_DENIED", 10);
+
+    let report = daemon.finish(&rt);
+    assert!(report.socket_removed);
+    assert!(!paths.socket_path.exists());
+}
+
+#[test]
+fn mock_foreground_listen_connect_sigint_and_status_stop() {
+    let env = TestEnv::new();
+    let rt = build_rt();
+    let daemon = start_mock_daemon(&rt, &env, "default");
+    let paths = daemon.paths.clone();
+
+    let listen = ChildSession::spawn(&env, &["--json", "listen", "foo", "-p", "4096"]);
+    let line = listen.wait_line(Duration::from_secs(5));
+    let ready: Value = serde_json::from_str(&line).expect("ready json");
+    assert_eq!(ready["schema"].as_u64(), Some(1));
+    assert_eq!(ready["event"].as_str(), Some("ready"));
+    assert_eq!(ready["name"].as_str(), Some("foo"));
+    assert_eq!(ready["job"].as_str(), Some("l1"));
+    assert!(
+        ready["local"]
+            .as_str()
+            .is_some_and(|local| local.contains("4096")),
+        "listener ready local: {ready}"
+    );
+    send_signal(listen.child.id(), "INT");
+    let (status, stdout_rest, stderr) = listen.finish(Duration::from_secs(5));
+    assert_eq!(status.code(), Some(130));
+    assert!(stdout_rest.trim().is_empty(), "extra stdout: {stdout_rest}");
+    let errors = json_lines(&stderr);
+    assert_eq!(errors.len(), 1, "stderr: {stderr}");
+    assert_eq!(errors[0]["event"].as_str(), Some("error"));
+    assert_eq!(errors[0]["code"].as_str(), Some("INTERRUPTED"));
+    assert_eq!(errors[0]["exit_status"].as_i64(), Some(130));
+    assert!(
+        errors[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("listener remains active")
+    );
+
+    let jobs = status_jobs(&rt, &paths);
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].name, "foo");
+    assert_eq!(jobs[0].role, "listener");
+    assert_eq!(jobs[0].state, "listening");
+    assert_eq!(jobs[0].service_port, Some(4096));
+
+    let status_human = env.run(&["status"]);
+    assert_eq!(status_human.status.code(), Some(0));
+    let (stdout, stderr) = output_text(&status_human);
+    assert!(stderr.is_empty());
+    assert!(stdout.contains("JOB") && stdout.contains("foo") && stdout.contains("listener"));
+
+    let stop_human = env.run(&["stop", "--name", "foo"]);
+    assert_eq!(stop_human.status.code(), Some(0));
+    let (stdout, stderr) = output_text(&stop_human);
+    assert!(stderr.is_empty());
+    assert!(stdout.contains("stop:") && stdout.contains("stopped job"));
+    assert!(status_jobs(&rt, &paths).is_empty());
+
+    let connect = ChildSession::spawn(&env, &["--json", "--quiet", "connect", "foo", "-p", "8080"]);
+    let line = connect.wait_line(Duration::from_secs(5));
+    let ready: Value = serde_json::from_str(&line).expect("ready json");
+    assert_eq!(ready["schema"].as_u64(), Some(1));
+    assert_eq!(ready["event"].as_str(), Some("ready"));
+    assert_eq!(ready["name"].as_str(), Some("foo"));
+    assert_eq!(ready["local"].as_str(), Some("127.0.0.1:8080"));
+    assert_eq!(ready["peer"].as_str(), Some("WORK_ID"));
+    assert_eq!(ready["path"].as_str(), Some("direct"));
+    assert!(
+        ready["job"]
+            .as_str()
+            .is_some_and(|job| job.starts_with('c')),
+        "connect job id: {ready}"
+    );
+    send_signal(connect.child.id(), "INT");
+    let (status, stdout_rest, stderr) = connect.finish(Duration::from_secs(5));
+    assert_eq!(status.code(), Some(130));
+    assert!(stdout_rest.trim().is_empty(), "extra stdout: {stdout_rest}");
+    let errors = json_lines(&stderr);
+    assert_eq!(errors.len(), 1, "stderr: {stderr}");
+    assert_eq!(errors[0]["code"].as_str(), Some("INTERRUPTED"));
+    assert_eq!(errors[0]["exit_status"].as_i64(), Some(130));
+    assert!(errors[0]["message"].as_str().unwrap().contains("cancelled"));
+    assert!(
+        wait_until(Duration::from_secs(3), || status_jobs(&rt, &paths)
+            .is_empty()),
+        "connect job was not cancelled"
+    );
+
+    let busy = env.run(&["--json", "connect", "busy", "-p", "8080"]);
+    assert_error_json(&busy, "BUSY", 6);
+    let addr_in_use = env.run(&["--json", "connect", "addr-in-use", "-p", "8080"]);
+    assert_error_json(&addr_in_use, "ADDRESS_IN_USE", 8);
+    let busy_human = env.run(&["connect", "busy", "-p", "8080"]);
+    assert_eq!(busy_human.status.code(), Some(6));
+    let (stdout, stderr) = output_text(&busy_human);
+    assert!(stdout.is_empty());
+    assert!(stderr.contains("error [BUSY]") && stderr.contains("recovery:"));
+
+    let human = ChildSession::spawn(&env, &["connect", "bar", "-p", "8081"]);
+    let line = human.wait_output_line(Duration::from_secs(5), |line| line.contains("ready:"));
+    assert!(line.contains("bar") && line.contains("127.0.0.1:8081"));
+    send_signal(human.child.id(), "INT");
+    let (status, _stdout_rest, stderr) = human.finish(Duration::from_secs(5));
+    assert_eq!(status.code(), Some(130));
+    assert!(stderr.contains("error [INTERRUPTED]") && stderr.contains("cancelled"));
+    assert!(
+        wait_until(Duration::from_secs(3), || status_jobs(&rt, &paths)
+            .is_empty()),
+        "human connect job was not cancelled"
+    );
+
+    let lan = ChildSession::spawn(
+        &env,
+        &[
+            "--json",
+            "--quiet",
+            "connect",
+            "lan",
+            "--bind",
+            "192.168.50.10:8080",
+            "--allow-from",
+            "192.168.50.21/32",
+        ],
+    );
+    let line = lan.wait_line(Duration::from_secs(5));
+    let ready: Value = serde_json::from_str(&line).expect("lan ready json");
+    assert_eq!(ready["event"].as_str(), Some("ready"));
+    assert_eq!(ready["local"].as_str(), Some("192.168.50.10:8080"));
+    send_signal(lan.child.id(), "INT");
+    let (status, stdout_rest, stderr) = lan.finish(Duration::from_secs(5));
+    assert_eq!(status.code(), Some(130));
+    let warning_lines = json_lines(&stdout_rest);
+    assert_eq!(warning_lines.len(), 1, "warning stdout: {stdout_rest}");
+    assert_eq!(warning_lines[0]["event"].as_str(), Some("result"));
+    assert_eq!(warning_lines[0]["action"].as_str(), Some("warning"));
+    let warning = warning_lines[0]["message"].as_str().unwrap();
+    assert!(warning.contains("LAN sharing warning"));
+    assert!(warning.contains("Effective bind: 192.168.50.10:8080"));
+    let errors = json_lines(&stderr);
+    assert_eq!(errors.len(), 1, "lan stderr: {stderr}");
+    assert_eq!(errors[0]["code"].as_str(), Some("INTERRUPTED"));
+    assert!(
+        wait_until(Duration::from_secs(3), || status_jobs(&rt, &paths)
+            .is_empty()),
+        "lan connect job was not cancelled"
+    );
+
+    let report = daemon.finish(&rt);
+    assert!(report.socket_removed);
+    assert!(!paths.socket_path.exists());
+}
+
+#[test]
+fn ambiguous_stop_exits_5_with_ids_and_recovery() {
+    let env = TestEnv::new();
+    let rt = build_rt();
+    let (socket, task) = spawn_ambiguous_stop_server(&rt, &env, "default");
+    assert!(socket.exists());
+    let output = env.run(&["--json", "stop", "--name", "foo"]);
+    let event = assert_error_json(&output, "AMBIGUOUS_JOB", 5);
+    let message = event["message"].as_str().unwrap();
+    assert!(message.contains("c2") && message.contains("l1"));
+    let recovery = event["recovery"].as_str().unwrap();
+    assert!(recovery.contains("--job") && recovery.contains("c2") && recovery.contains("l1"));
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("fake server timeout")
+            .expect("fake server join");
+    });
+    let _ = fs::remove_file(&socket);
+
+    let (socket, task) = spawn_ambiguous_stop_server(&rt, &env, "human");
+    let output = env.run(&["--profile", "human", "stop", "--name", "foo"]);
+    assert_eq!(output.status.code(), Some(5));
+    let (stdout, stderr) = output_text(&output);
+    assert!(stdout.is_empty());
+    assert!(stderr.contains("AMBIGUOUS_JOB"));
+    assert!(stderr.contains("c2") && stderr.contains("l1"));
+    assert!(stderr.contains("exit status: 5"));
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("fake server timeout")
+            .expect("fake server join");
+    });
+    let _ = fs::remove_file(&socket);
+}
+
+#[test]
+fn production_live_matrix_errors_are_clean() {
+    let env = TestEnv::new();
+    let rt = build_rt();
+    let paths = env.paths("default");
+
+    let login = env.run(&["--json", "login", "--user", "@you:example.org"]);
+    let event = assert_error_json(&login, "MATRIX_BACKEND_UNAVAILABLE", 7);
+    assert_no_secret(event["message"].as_str().unwrap());
+    assert_no_secret(event["recovery"].as_str().unwrap());
+    let (_, stderr) = output_text(&login);
+    assert_no_secret(&stderr);
+    assert!(wait_for_socket(&paths, Duration::from_secs(2)));
+
+    let pid = daemon_pid(&rt, &paths);
+    let mut guard = PidGuard::new(pid);
+
+    let doctor = env.run(&["--json", "doctor"]);
+    let event = assert_result_json(&doctor, "doctor");
+    let message = event["message"].as_str().unwrap();
+    assert!(message.contains("ok profile"));
+    assert!(message.contains("network: skipped"));
+
+    let devices = env.run(&["--json", "devices"]);
+    assert_error_json(&devices, "LOGIN_REQUIRED", 3);
+
+    let listen = env.run(&["--json", "listen", "foo", "-p", "4096"]);
+    assert_error_json(&listen, "LOGIN_REQUIRED", 3);
+
+    send_signal(pid, "TERM");
+    assert!(
+        wait_until(Duration::from_secs(5), || !paths.socket_path.exists()),
+        "production daemon socket was not removed"
+    );
+    assert!(wait_until(Duration::from_secs(3), || !pid_running(pid)));
+    guard.disarm();
+}

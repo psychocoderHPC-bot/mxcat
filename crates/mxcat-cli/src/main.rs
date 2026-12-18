@@ -6,5 +6,5 @@
 #![forbid(unsafe_code)]
 
 fn main() {
-    // Command dispatch and IPC wiring are implemented by the CLI stream.
+    std::process::exit(mxcat_cli::run::entry_from_env());
 }

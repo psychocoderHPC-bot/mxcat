@@ -1,0 +1,276 @@
+// SPDX-FileCopyrightText: 2026 mxcat contributors
+// SPDX-License-Identifier: MPL-2.0
+
+//! Rendering of IPC results and errors into the versioned output model.
+//!
+//! Only bounded, secret-free fields are rendered. Login start results report
+//! the current IPC limitation instead of inventing prompt values, and doctor
+//! failures surface as a storage/daemon exit status after the check list.
+
+use mxcat_runtime::{IpcError, IpcResult};
+
+use crate::output::{
+    ErrorEvent, ReadyEvent, ResultEvent, StatusEvent, StatusJob, recovery_for_error_code,
+};
+
+/// Rendered event ready to be written through [`crate::output::Output`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutputEvent {
+    /// Local ready event.
+    Ready(ReadyEvent),
+    /// Status table event.
+    Status(StatusEvent),
+    /// Generic result event.
+    Result(ResultEvent),
+}
+
+/// Result of rendering one IPC result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandOutcome {
+    /// Primary stdout event, if any.
+    pub event: Option<OutputEvent>,
+    /// Process exit status for the command.
+    pub exit_status: i32,
+    /// Optional error event emitted to stderr after the primary event.
+    pub trailing_error: Option<ErrorEvent>,
+}
+
+impl CommandOutcome {
+    fn result(action: &str, message: impl Into<String>) -> Self {
+        Self {
+            event: Some(OutputEvent::Result(ResultEvent::new(action, message))),
+            exit_status: 0,
+            trailing_error: None,
+        }
+    }
+}
+
+/// Convert a structured IPC error preserving its code, message, exit status
+/// and recovery action, without logging or printing secret material.
+#[must_use]
+pub fn error_event_from_ipc(error: &IpcError) -> ErrorEvent {
+    let mut event = ErrorEvent::new(&error.code, &error.message);
+    event.exit_status = error.exit_code();
+    event.recovery = error
+        .recovery
+        .clone()
+        .unwrap_or_else(|| recovery_for_error_code(&error.code).to_owned());
+    event
+}
+
+/// Render one typed IPC result into output events and exit status.
+#[must_use]
+pub fn render_ipc_result(result: IpcResult) -> CommandOutcome {
+    match result {
+        IpcResult::Pong {
+            server_version,
+            protocol,
+            supported_features,
+        } => CommandOutcome::result(
+            "ping",
+            format!(
+                "daemon version {server_version}, IPC protocol {protocol}, features {}",
+                supported_features.join(", ")
+            ),
+        ),
+        IpcResult::LoginStarted {
+            user,
+            homeserver,
+            state,
+        } => {
+            let mut message = format!(
+                "login started for {user} (state {state}); verification URL and user code are not exposed by this IPC protocol version and interactive completion is not yet wired into the CLI"
+            );
+            if let Some(homeserver) = homeserver {
+                message.push_str(&format!("; homeserver {homeserver}"));
+            }
+            CommandOutcome::result("login", message)
+        }
+        IpcResult::Devices { devices } => {
+            let message = if devices.is_empty() {
+                "no devices".to_owned()
+            } else {
+                devices
+                    .iter()
+                    .map(|device| {
+                        format!(
+                            "{} verified={} approved={} label={} fingerprint={}",
+                            device.device_id,
+                            device.verified,
+                            device.approved,
+                            device.label.as_deref().unwrap_or("-"),
+                            device.fingerprint.as_deref().unwrap_or("-"),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            CommandOutcome::result("devices", message)
+        }
+        IpcResult::Trusted { device } => {
+            CommandOutcome::result("trust", format!("trusted device {device}"))
+        }
+        IpcResult::Revoked { device } => {
+            CommandOutcome::result("revoke", format!("revoked device {device}"))
+        }
+        IpcResult::Discovered { services } => {
+            let message = if services.is_empty() {
+                "no services discovered".to_owned()
+            } else {
+                services
+                    .iter()
+                    .map(|offer| {
+                        format!(
+                            "{} availability={} device={} port={} mode={}",
+                            offer.service, offer.availability, offer.device, offer.port, offer.mode,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            CommandOutcome::result("discover", message)
+        }
+        IpcResult::JobAccepted { job, name, role } => {
+            CommandOutcome::result("job", format!("accepted job {job} name {name} role {role}"))
+        }
+        IpcResult::Status { jobs } => {
+            let jobs = jobs
+                .into_iter()
+                .map(|job| StatusJob {
+                    job: job.job,
+                    role: job.role,
+                    name: job.name,
+                    local_port: job.local_port,
+                    service_port: job.service_port,
+                    peer: job.peer,
+                    path: job.path,
+                    state: job.state,
+                    age_seconds: job.age_seconds,
+                    streams: job.streams,
+                    bytes_in: job.bytes_in,
+                    bytes_out: job.bytes_out,
+                })
+                .collect();
+            CommandOutcome {
+                event: Some(OutputEvent::Status(StatusEvent::new(jobs))),
+                exit_status: 0,
+                trailing_error: None,
+            }
+        }
+        IpcResult::Stopped { job } => CommandOutcome::result("stop", format!("stopped job {job}")),
+        IpcResult::DaemonInfo {
+            pid,
+            profile,
+            protocol,
+            supported_features,
+            active_jobs,
+            idle_exit_ms,
+        } => CommandOutcome::result(
+            "daemon",
+            format!(
+                "pid {pid} profile {profile} protocol {protocol} active_jobs {active_jobs} idle_exit_ms {idle_exit_ms} features {}",
+                supported_features.join(", ")
+            ),
+        ),
+        IpcResult::LoggedOut {
+            remote_invalidation_incomplete,
+        } => {
+            let message = if remote_invalidation_incomplete {
+                "local Matrix credentials erased and profile jobs cancelled; remote server invalidation could not be confirmed and remains incomplete"
+            } else {
+                "local Matrix credentials erased and profile jobs cancelled; remote server invalidation completed"
+            };
+            CommandOutcome::result("logout", message)
+        }
+        IpcResult::Doctor { checks } => {
+            let failed: Vec<&str> = checks
+                .iter()
+                .filter(|check| !check.ok)
+                .map(|check| check.name.as_str())
+                .collect();
+            let message = if checks.is_empty() {
+                "no checks ran".to_owned()
+            } else {
+                checks
+                    .iter()
+                    .map(|check| {
+                        format!(
+                            "{} {}: {}",
+                            if check.ok { "ok" } else { "FAIL" },
+                            check.name,
+                            check.detail
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let exit_status = if failed.is_empty() { 0 } else { 9 };
+            let trailing_error = if failed.is_empty() {
+                None
+            } else {
+                let mut event = ErrorEvent::new(
+                    "STORAGE_FAILURE",
+                    format!("doctor checks failed: {}", failed.join(", ")),
+                );
+                event.recovery =
+                    "Fix the failing checks reported by `mxcat doctor` and retry.".to_owned();
+                Some(event)
+            };
+            CommandOutcome {
+                event: Some(OutputEvent::Result(ResultEvent::new("doctor", message))),
+                exit_status,
+                trailing_error,
+            }
+        }
+        IpcResult::ApproverList { approvers } => {
+            let message = if approvers.is_empty() {
+                "no approvers configured".to_owned()
+            } else {
+                approvers.join("\n")
+            };
+            CommandOutcome::result("approver-list", message)
+        }
+        IpcResult::ApproverAdded { device } => {
+            CommandOutcome::result("approver-add", format!("added approver {device}"))
+        }
+        IpcResult::ApproverRemoved { device } => {
+            CommandOutcome::result("approver-remove", format!("removed approver {device}"))
+        }
+        IpcResult::AccessRequested { request, device } => CommandOutcome::result(
+            "request-access",
+            format!("requested access from {device} with request id {request}"),
+        ),
+        IpcResult::Approvals { requests } => {
+            let message = if requests.is_empty() {
+                "no pending approval requests".to_owned()
+            } else {
+                requests
+                    .iter()
+                    .map(|request| {
+                        let expires = request
+                            .expires_in_ms
+                            .map_or_else(|| "-".to_owned(), |ms| ms.to_string());
+                        format!(
+                            "{} device={} expires_in_ms={expires}",
+                            request.request, request.device
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            CommandOutcome::result("approvals", message)
+        }
+        IpcResult::Approved { request } => {
+            CommandOutcome::result("approve", format!("approved request {request}"))
+        }
+        IpcResult::Denied { request } => {
+            CommandOutcome::result("deny", format!("denied request {request}"))
+        }
+        IpcResult::Attached { job } => {
+            CommandOutcome::result("attach", format!("attached to job {job}"))
+        }
+        IpcResult::Detached { job } => {
+            CommandOutcome::result("detach", format!("detached from job {job}"))
+        }
+    }
+}

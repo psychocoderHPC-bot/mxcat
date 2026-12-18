@@ -5,17 +5,19 @@
 //!
 //! This crate owns the clap command model (`args`), validation and
 //! normalization into typed invocation values (`cli`), per-invocation
-//! configuration/environment resolution (`config`), and versioned output,
-//! error mapping, completions and man page generation (`output`). IPC client
-//! wiring, daemon dispatch and the executable entry point arrive in later
-//! slices.
+//! configuration/environment resolution (`config`), versioned output, error
+//! mapping, completions and man page generation (`output`), and the IPC
+//! client/daemon dispatch layers (`client`, `render`, `run`).
 
 #![forbid(unsafe_code)]
 
 pub mod args;
 pub mod cli;
+pub mod client;
 pub mod config;
 pub mod output;
+pub mod render;
+pub mod run;
 
 /// Installed binary name.
 pub const BINARY_NAME: &str = "mxcat";
@@ -43,3 +45,5 @@ pub use output::{
     exit_status_for_error_code, man_page, prompt_destination, recovery_for_error_code,
     write_completion, write_man_page, write_prompt,
 };
+
+pub use run::entry as run_entry;

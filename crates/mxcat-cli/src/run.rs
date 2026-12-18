@@ -1,0 +1,712 @@
+// SPDX-FileCopyrightText: 2026 mxcat contributors
+// SPDX-License-Identifier: MPL-2.0
+
+//! Executable entry flow, daemon dispatch and IPC command orchestration.
+//!
+//! Offline help/version are handled by clap before any configuration or
+//! daemon activity. Shell completions are generated and written directly.
+//! Every other action resolves configuration/environment precedence, installs
+//! redacted logging, and either runs the foreground profile daemon or talks to
+//! it over the per-user Unix socket, auto-starting it on demand.
+
+use std::ffi::OsString;
+use std::io::{self, Write};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use clap::Parser;
+use mxcat_runtime::{
+    ConnectRequest, Daemon, DaemonConfig, EngineHandler, IcePolicyWire, IpFamilyWire, IpcClient,
+    IpcEvent, IpcRequest, ListenerModeWire, LogError, LogLevel as RuntimeLogLevel, LogOptions,
+    ProfileStateStore, RuntimeEngine, StateStore, StopSelectorWire, TurnModeWire, WirePath,
+    init_logging,
+};
+
+use crate::args::Cli;
+use crate::cli::{
+    Action, ApproverAction, BindSpec, ConnectJob, IceFamily, IcePolicy, ListenerJob, ListenerMode,
+    LogLevel as CliLogLevel, ServiceName, StopSelector, StunEndpoint, StunHost, StunScheme,
+    TargetEndpoint, TargetHost, TurnMode, normalize,
+};
+use crate::client::{self, DaemonSpawnOptions};
+use crate::config::{ResolvedSettings, resolve_invocation};
+use crate::output::{EXIT_INTERRUPTED, EXIT_SUCCESS, ErrorEvent, Output, ReadyEvent, ResultEvent};
+use crate::render::{self, CommandOutcome, OutputEvent};
+
+/// Execute the binary using the process arguments and environment.
+#[must_use]
+pub fn entry_from_env() -> i32 {
+    entry(std::env::args_os())
+}
+
+/// Execute one command line. Returns the process exit status.
+pub fn entry<I, T>(args: I) -> i32
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    let raw_args = args.clone();
+    let cli = match Cli::try_parse_from(args) {
+        Ok(cli) => cli,
+        Err(error) => {
+            if matches!(
+                error.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) {
+                let _ = error.print();
+                return error.exit_code();
+            }
+            let json = raw_args.iter().any(|arg| arg.to_str() == Some("--json"));
+            let no_color = raw_args
+                .iter()
+                .any(|arg| arg.to_str() == Some("--no-color"));
+            let output = Output::detect(json, no_color);
+            let event = ErrorEvent::new("INVALID_ARGUMENT", error.to_string().trim_end());
+            return write_stderr_error(&output, &event);
+        }
+    };
+
+    let raw_json = cli.json;
+    let raw_no_color = cli.no_color;
+    let invocation = match normalize(cli) {
+        Ok(invocation) => invocation,
+        Err(error) => {
+            let output = Output::detect(raw_json, raw_no_color);
+            let event = ErrorEvent::new(error.code(), error.message());
+            return write_stderr_error(&output, &event);
+        }
+    };
+
+    let resolved = match resolve_invocation(&invocation) {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            let output = Output::detect(invocation.log.json, invocation.log.no_color);
+            let event = ErrorEvent::new(error.code(), error.message());
+            return write_stderr_error(&output, &event);
+        }
+    };
+    let output = Output::detect(resolved.settings.log.json, resolved.settings.log.no_color);
+
+    let log_options = LogOptions {
+        verbose: 0,
+        quiet: false,
+        level: Some(map_log_level(resolved.settings.log.level)),
+        log_file: resolved.settings.log.log_file.clone(),
+    };
+    match init_logging(&log_options) {
+        Ok(()) | Err(LogError::AlreadyInitialized) => {}
+        Err(LogError::InvalidOptions(message)) => {
+            let event = ErrorEvent::new("INVALID_ARGUMENT", message);
+            return write_stderr_error(&output, &event);
+        }
+        Err(LogError::UnsafeLogFile(error)) => {
+            let mut event = ErrorEvent::new("STORAGE_FAILURE", format!("unsafe log file: {error}"));
+            event.recovery = "Use a private 0600 log file inside a 0700 directory owned by your user; symlinks and unsafe permissions are refused.".to_owned();
+            return write_stderr_error(&output, &event);
+        }
+    }
+
+    let action = resolved.effective_action();
+    let settings = resolved.settings;
+    if let Action::Completions { shell } = &action {
+        let mut stdout = io::stdout().lock();
+        let result =
+            crate::output::write_completion(&mut stdout, *shell).and_then(|()| stdout.flush());
+        if let Err(error) = result {
+            let event = ErrorEvent::new(
+                "OUTPUT_FAILURE",
+                format!("failed to write completion script: {}", error.kind()),
+            );
+            return write_stderr_error(&output, &event);
+        }
+        return EXIT_SUCCESS;
+    }
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            let event = ErrorEvent::new(
+                "DAEMON_FAILURE",
+                format!("failed to start async runtime: {error}"),
+            );
+            return write_stderr_error(&output, &event);
+        }
+    };
+
+    runtime.block_on(async move {
+        match action {
+            Action::Daemon => run_daemon(settings, output).await,
+            action => run_client_action(action, settings, output).await,
+        }
+    })
+}
+
+fn map_log_level(level: CliLogLevel) -> RuntimeLogLevel {
+    match level {
+        CliLogLevel::Error => RuntimeLogLevel::Error,
+        CliLogLevel::Warn => RuntimeLogLevel::Warn,
+        CliLogLevel::Info => RuntimeLogLevel::Info,
+        CliLogLevel::Debug => RuntimeLogLevel::Debug,
+        CliLogLevel::Trace => RuntimeLogLevel::Trace,
+    }
+}
+
+fn write_stderr_error(output: &Output, event: &ErrorEvent) -> i32 {
+    let text = output.error_text(event);
+    let mut stderr = io::stderr().lock();
+    let _ = stderr.write_all(text.as_bytes());
+    let _ = stderr.flush();
+    event.exit_status
+}
+
+fn emit_stdout(_output: &Output, text: &str) -> Result<(), ErrorEvent> {
+    let mut stdout = io::stdout().lock();
+    match stdout
+        .write_all(text.as_bytes())
+        .and_then(|()| stdout.flush())
+    {
+        Ok(()) => Ok(()),
+        Err(error) => Err(ErrorEvent::new(
+            "OUTPUT_FAILURE",
+            format!("failed to write output: {}", error.kind()),
+        )),
+    }
+}
+
+fn emit_outcome(output: &Output, outcome: CommandOutcome) -> i32 {
+    if let Some(event) = outcome.event {
+        let text = match &event {
+            OutputEvent::Ready(event) => output.ready_text(event),
+            OutputEvent::Status(event) => output.status_text(event),
+            OutputEvent::Result(event) => output.result_text(event),
+        };
+        if let Err(error) = emit_stdout(output, &text) {
+            return write_stderr_error(output, &error);
+        }
+    }
+    let mut status = outcome.exit_status;
+    if let Some(error) = outcome.trailing_error {
+        let code = write_stderr_error(output, &error);
+        if status == 0 {
+            status = code;
+        }
+    }
+    status
+}
+
+async fn run_daemon(settings: ResolvedSettings, output: Output) -> i32 {
+    let paths = match client::profile_paths(&settings.profile) {
+        Ok(paths) => paths,
+        Err(error) => {
+            let event = render::error_event_from_ipc(&error);
+            return write_stderr_error(&output, &event);
+        }
+    };
+    let store = match ProfileStateStore::open(&paths, Arc::new(client::FailClosedKeyProvider)) {
+        Ok(store) => store,
+        Err(error) => {
+            let ipc = client::store_error_to_ipc(&error);
+            let event = render::error_event_from_ipc(&ipc);
+            return write_stderr_error(&output, &event);
+        }
+    };
+    let config = match DaemonConfig::foreground(paths) {
+        Ok(config) => config,
+        Err(error) => {
+            let ipc = client::daemon_error_to_ipc(error);
+            let event = render::error_event_from_ipc(&ipc);
+            return write_stderr_error(&output, &event);
+        }
+    };
+    let engine: Arc<dyn EngineHandler> = Arc::new(RuntimeEngine::production());
+    let store: Arc<dyn StateStore> = Arc::new(store);
+    tracing::debug!(profile = %settings.profile, "starting foreground profile daemon");
+    let daemon = Daemon::new(config, engine, store);
+    match daemon.run().await {
+        Ok(_report) => EXIT_SUCCESS,
+        Err(error) => {
+            let ipc = client::daemon_error_to_ipc(error);
+            let event = render::error_event_from_ipc(&ipc);
+            write_stderr_error(&output, &event)
+        }
+    }
+}
+
+async fn run_client_action(action: Action, settings: ResolvedSettings, output: Output) -> i32 {
+    let spawn_options = DaemonSpawnOptions {
+        profile: settings.profile.clone(),
+        config_path: if settings.config_explicit {
+            settings.config_path.clone()
+        } else {
+            None
+        },
+        log_level: Some(map_log_level(settings.log.level)),
+        log_file: settings.log.log_file.clone(),
+    };
+    let paths = match client::profile_paths(&settings.profile) {
+        Ok(paths) => paths,
+        Err(error) => {
+            let event = render::error_event_from_ipc(&error);
+            return write_stderr_error(&output, &event);
+        }
+    };
+    let mut client = match client::connect_or_start_daemon(
+        &paths,
+        &spawn_options,
+        client::DEFAULT_DAEMON_START_TIMEOUT,
+    )
+    .await
+    {
+        Ok(client) => client,
+        Err(error) => {
+            let event = render::error_event_from_ipc(&error);
+            return write_stderr_error(&output, &event);
+        }
+    };
+
+    match action {
+        Action::Login(spec) => {
+            send_single(
+                &mut client,
+                IpcRequest::Login {
+                    user: spec.user,
+                    homeserver: spec.homeserver,
+                },
+                &output,
+            )
+            .await
+        }
+        Action::Devices => send_single(&mut client, IpcRequest::Devices, &output).await,
+        Action::Trust { device } => {
+            send_single(&mut client, IpcRequest::Trust { device }, &output).await
+        }
+        Action::Revoke { device } => {
+            send_single(&mut client, IpcRequest::Revoke { device }, &output).await
+        }
+        Action::Discover(spec) => {
+            let request = IpcRequest::Discover {
+                name: spec
+                    .name
+                    .as_ref()
+                    .map(ServiceName::as_str)
+                    .map(str::to_owned),
+                discovery_timeout_ms: Some(spec.discovery_timeout.as_millis()),
+            };
+            send_single(&mut client, request, &output).await
+        }
+        Action::Listen(job) => {
+            let local_hint = Some(format!("port {}", job.target.port.get()));
+            let request = IpcRequest::Listen {
+                job: listen_request(&job),
+            };
+            run_foreground(
+                &mut client,
+                request,
+                ForegroundKind::Listen { local_hint },
+                &output,
+                settings.log.quiet,
+                settings.log.verbose,
+            )
+            .await
+        }
+        Action::Connect(job) => {
+            let request = IpcRequest::Connect {
+                job: connect_request(&job),
+            };
+            run_foreground(
+                &mut client,
+                request,
+                ForegroundKind::Connect,
+                &output,
+                settings.log.quiet,
+                settings.log.verbose,
+            )
+            .await
+        }
+        Action::Status => send_single(&mut client, IpcRequest::Status { job: None }, &output).await,
+        Action::Stop { selector } => {
+            let selector = match selector {
+                StopSelector::Name(name) => StopSelectorWire::Name {
+                    name: name.as_str().to_owned(),
+                },
+                StopSelector::Job(job) => StopSelectorWire::Job { job },
+            };
+            send_single(&mut client, IpcRequest::Stop { selector }, &output).await
+        }
+        Action::Logout => send_single(&mut client, IpcRequest::Logout, &output).await,
+        Action::Doctor { network } => {
+            let config_path = if settings.config_explicit {
+                match settings
+                    .config_path
+                    .as_deref()
+                    .map(WirePath::from_path)
+                    .transpose()
+                {
+                    Ok(path) => path,
+                    Err(error) => {
+                        let event = render::error_event_from_ipc(&error);
+                        return write_stderr_error(&output, &event);
+                    }
+                }
+            } else {
+                None
+            };
+            send_single(
+                &mut client,
+                IpcRequest::Doctor {
+                    network,
+                    config_path,
+                },
+                &output,
+            )
+            .await
+        }
+        Action::Approver(action) => {
+            let request = match action {
+                ApproverAction::Add { device } => IpcRequest::ApproverAdd { device },
+                ApproverAction::List => IpcRequest::ApproverList,
+                ApproverAction::Remove { device } => IpcRequest::ApproverRemove { device },
+            };
+            send_single(&mut client, request, &output).await
+        }
+        Action::RequestAccess { device } => {
+            send_single(&mut client, IpcRequest::RequestAccess { device }, &output).await
+        }
+        Action::Approvals => send_single(&mut client, IpcRequest::Approvals, &output).await,
+        Action::Approve { request } => {
+            send_single(&mut client, IpcRequest::Approve { request }, &output).await
+        }
+        Action::Deny { request } => {
+            send_single(&mut client, IpcRequest::Deny { request }, &output).await
+        }
+        Action::Completions { .. } => unreachable!("completions are handled before the daemon"),
+        Action::Daemon => unreachable!("daemon is handled separately"),
+    }
+}
+
+async fn send_single(client: &mut IpcClient, request: IpcRequest, output: &Output) -> i32 {
+    match client.call(request).await {
+        Ok(result) => emit_outcome(output, render::render_ipc_result(result)),
+        Err(error) => {
+            let event = render::error_event_from_ipc(&error);
+            write_stderr_error(output, &event)
+        }
+    }
+}
+
+enum ForegroundKind {
+    Listen { local_hint: Option<String> },
+    Connect,
+}
+
+impl ForegroundKind {
+    fn is_listener(&self) -> bool {
+        matches!(self, Self::Listen { .. })
+    }
+}
+
+async fn run_foreground(
+    client: &mut IpcClient,
+    request: IpcRequest,
+    kind: ForegroundKind,
+    output: &Output,
+    quiet: bool,
+    verbose: u8,
+) -> i32 {
+    let (job, _name, _role) = match client.call(request).await {
+        Ok(mxcat_runtime::IpcResult::JobAccepted { job, name, role }) => (job, name, role),
+        Ok(other) => return emit_outcome(output, render::render_ipc_result(other)),
+        Err(error) => {
+            let event = render::error_event_from_ipc(&error);
+            return write_stderr_error(output, &event);
+        }
+    };
+
+    let mut attached = false;
+    match client::attach(client, &job).await {
+        Ok(_) => attached = true,
+        Err(error) if error.code == "NOT_FOUND" => {}
+        Err(error) => {
+            let event = render::error_event_from_ipc(&error);
+            return write_stderr_error(output, &event);
+        }
+    }
+
+    let mut signals = ForegroundSignals::install();
+    let mut ready_seen = false;
+    loop {
+        let next = tokio::select! {
+            () = signals.recv() => {
+                if attached {
+                    let _ = tokio::time::timeout(Duration::from_secs(1), client::detach(client, &job)).await;
+                }
+                let message = if kind.is_listener() {
+                    format!("interrupted; detached from listener job {job}; the listener remains active in the daemon")
+                } else {
+                    format!("interrupted; connector job {job} was cancelled")
+                };
+                let mut event = ErrorEvent::new("INTERRUPTED", message);
+                event.exit_status = EXIT_INTERRUPTED;
+                return write_stderr_error(output, &event);
+            }
+            event = client.next_event() => event,
+        };
+
+        match next {
+            Ok(IpcEvent::Ready {
+                job: event_job,
+                name,
+                role: _,
+                local,
+                peer,
+                path,
+            }) => {
+                let local = local
+                    .or_else(|| match &kind {
+                        ForegroundKind::Listen { local_hint } => local_hint.clone(),
+                        ForegroundKind::Connect => None,
+                    })
+                    .unwrap_or_else(|| "-".to_owned());
+                let peer = peer.unwrap_or_else(|| "-".to_owned());
+                let path = path.unwrap_or_else(|| "-".to_owned());
+                let ready = ReadyEvent::new(event_job, name, local.clone(), peer, path);
+                let text = output.ready_text(&ready);
+                if let Err(error) = emit_stdout(output, &text) {
+                    return write_stderr_error(output, &error);
+                }
+                if matches!(kind, ForegroundKind::Connect) {
+                    emit_lan_warning(&local, output);
+                }
+                ready_seen = true;
+            }
+            Ok(IpcEvent::JobState {
+                job: state_job,
+                name,
+                role,
+                state,
+            }) => {
+                if !quiet && verbose > 0 {
+                    let mut message = format!("job {state_job} state {state}");
+                    if let Some(name) = name {
+                        message.push_str(&format!(" name {name}"));
+                    }
+                    if let Some(role) = role {
+                        message.push_str(&format!(" role {role}"));
+                    }
+                    let event = ResultEvent::new("job_state", message);
+                    let text = output.result_text(&event);
+                    if let Err(error) = emit_stdout(output, &text) {
+                        return write_stderr_error(output, &error);
+                    }
+                }
+            }
+            Ok(IpcEvent::Stats { .. }) => {
+                if verbose >= 2 {
+                    tracing::debug!("ignoring periodic foreground stats event; use `mxcat status`");
+                }
+            }
+            Ok(IpcEvent::JobEnded {
+                job: ended_job,
+                status,
+                error,
+            }) => {
+                if let Some(error) = error {
+                    let event = render::error_event_from_ipc(&error);
+                    return write_stderr_error(output, &event);
+                }
+                if ready_seen {
+                    let event = ResultEvent::new(
+                        "job_ended",
+                        format!("job {ended_job} ended with status {status}"),
+                    );
+                    let text = output.result_text(&event);
+                    if let Err(error) = emit_stdout(output, &text) {
+                        return write_stderr_error(output, &error);
+                    }
+                    return EXIT_SUCCESS;
+                }
+                let mut event = ErrorEvent::new(
+                    "DAEMON_FAILURE",
+                    format!("job {ended_job} ended before ready with status {status}"),
+                );
+                event.recovery = "Inspect `mxcat doctor` and retry the foreground command.".into();
+                return write_stderr_error(output, &event);
+            }
+            Ok(IpcEvent::ApprovalPending {
+                request,
+                device,
+                expires_in_ms,
+            }) => {
+                if !quiet {
+                    let expires = expires_in_ms.map_or_else(|| "-".to_owned(), |ms| ms.to_string());
+                    let event = ResultEvent::new(
+                        "approval_pending",
+                        format!("request {request} device {device} expires_in_ms {expires}"),
+                    );
+                    let text = output.result_text(&event);
+                    if let Err(error) = emit_stdout(output, &text) {
+                        return write_stderr_error(output, &error);
+                    }
+                }
+            }
+            Ok(IpcEvent::DaemonShutdown) => {
+                let event = ErrorEvent::new("DAEMON_FAILURE", "daemon is shutting down");
+                return write_stderr_error(output, &event);
+            }
+            Err(error) => {
+                let event = render::error_event_from_ipc(&error);
+                return write_stderr_error(output, &event);
+            }
+        }
+    }
+}
+
+fn emit_lan_warning(local: &str, output: &Output) {
+    let Ok(addr) = local.parse::<SocketAddr>() else {
+        return;
+    };
+    if addr.ip().is_loopback() {
+        return;
+    }
+    let warning = format!(
+        "LAN sharing warning: this connector socket is reachable from other devices on the local network. Those devices share this workstation's authorized mxcat session and are not individually authenticated by mxcat; rely on source filtering, host firewall rules, application authentication and application TLS. Effective bind: {addr}."
+    );
+    if output.json() {
+        let event = ResultEvent::new("warning", warning);
+        let _ = emit_stdout(output, &output.result_text(&event));
+    } else {
+        let _ = crate::output::write_prompt(&warning);
+    }
+}
+
+struct ForegroundSignals {
+    #[cfg(unix)]
+    interrupt: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    terminate: Option<tokio::signal::unix::Signal>,
+}
+
+impl ForegroundSignals {
+    fn install() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            Self {
+                interrupt: signal(SignalKind::interrupt()).ok(),
+                terminate: signal(SignalKind::terminate()).ok(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
+    }
+
+    async fn recv(&mut self) {
+        #[cfg(unix)]
+        {
+            match (self.interrupt.as_mut(), self.terminate.as_mut()) {
+                (Some(interrupt), Some(terminate)) => {
+                    tokio::select! {
+                        _ = interrupt.recv() => {}
+                        _ = terminate.recv() => {}
+                    }
+                }
+                (Some(interrupt), None) => {
+                    let _ = interrupt.recv().await;
+                }
+                (None, Some(terminate)) => {
+                    let _ = terminate.recv().await;
+                }
+                (None, None) => std::future::pending::<()>().await,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
+}
+
+fn listen_request(job: &ListenerJob) -> mxcat_runtime::ListenRequest {
+    mxcat_runtime::ListenRequest {
+        name: job.name.as_str().to_owned(),
+        target: format_target(&job.target),
+        mode: match job.mode {
+            ListenerMode::Exclusive => ListenerModeWire::Exclusive,
+            ListenerMode::Multi => ListenerModeWire::Multi,
+        },
+        max_clients: Some(u16::from(job.max_clients)),
+        heartbeat_ms: job.heartbeat.as_millis(),
+        timeout_ms: job.timeout.as_millis(),
+        handshake_timeout_ms: job.handshake_timeout.as_millis(),
+        ice: ice_policy_wire(&job.ice),
+    }
+}
+
+fn connect_request(job: &ConnectJob) -> ConnectRequest {
+    let (bind, interface, port) = match &job.bind {
+        BindSpec::Loopback { port } => (None, None, *port),
+        BindSpec::Socket(addr) => (Some(addr.to_string()), None, None),
+        BindSpec::Interface { name, port } => (None, Some(name.clone()), *port),
+    };
+    ConnectRequest {
+        name: job.name.as_str().to_owned(),
+        bind,
+        interface,
+        port,
+        allow_from: job
+            .allow_from
+            .iter()
+            .map(|prefix| format!("{}/{}", prefix.addr, prefix.prefix_len))
+            .collect(),
+        device: job.device.clone(),
+        wait_ms: job.wait.as_millis(),
+        discovery_timeout_ms: job.discovery_timeout.as_millis(),
+        ice: ice_policy_wire(&job.ice),
+    }
+}
+
+fn format_target(target: &TargetEndpoint) -> String {
+    let host = match &target.host {
+        TargetHost::Ip(IpAddr::V6(addr)) => format!("[{addr}]"),
+        TargetHost::Ip(addr) => addr.to_string(),
+        TargetHost::Dns(name) => name.clone(),
+    };
+    format!("{host}:{}", target.port)
+}
+
+fn format_stun(endpoint: &StunEndpoint) -> String {
+    let scheme = match endpoint.scheme {
+        StunScheme::Stun => "stun",
+        StunScheme::Stuns => "stuns",
+    };
+    let host = match &endpoint.host {
+        StunHost::Ip(IpAddr::V6(addr)) => format!("[{addr}]"),
+        StunHost::Ip(addr) => addr.to_string(),
+        StunHost::Dns(name) => name.clone(),
+    };
+    format!("{scheme}:{host}:{}", endpoint.port)
+}
+
+fn ice_policy_wire(ice: &IcePolicy) -> IcePolicyWire {
+    IcePolicyWire {
+        stun: ice.stun.iter().map(format_stun).collect(),
+        no_stun: ice.stun.is_empty(),
+        turn: match ice.turn {
+            TurnMode::Off => TurnModeWire::Off,
+            TurnMode::Matrix => TurnModeWire::Matrix,
+        },
+        relay_only: ice.relay_only,
+        ip_family: match ice.family {
+            IceFamily::Auto => IpFamilyWire::Auto,
+            IceFamily::Ipv4 => IpFamilyWire::Ipv4,
+            IceFamily::Ipv6 => IpFamilyWire::Ipv6,
+        },
+    }
+}

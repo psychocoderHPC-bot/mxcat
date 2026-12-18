@@ -1,0 +1,662 @@
+// SPDX-FileCopyrightText: 2026 mxcat contributors
+// SPDX-License-Identifier: MPL-2.0
+
+#![allow(dead_code)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output as ProcessOutput};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use mxcat_core::ExitStatus;
+use mxcat_runtime::{
+    Daemon, DaemonConfig, DaemonError, DaemonExitReport, EngineCommand, EngineContext,
+    EngineFuture, EngineHandler, IpcClient, IpcError, IpcRequest, IpcResponse, IpcResult,
+    JobContext, JobEventSender, JobInfo, JobSpec, MemoryStateStore, PathEnv, ProfilePaths,
+    RequestFrame, ResponseFrame, StateStore, encode_frame, read_frame_bytes, wait_for_ready,
+};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+pub fn mxcat_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_mxcat")
+}
+
+pub struct TestEnv {
+    pub base: PathBuf,
+    pub home: PathBuf,
+    pub config_home: PathBuf,
+    pub state_home: PathBuf,
+    pub runtime_dir: PathBuf,
+}
+
+impl TestEnv {
+    pub fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!("mxcat-t9b-{}-{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("create base");
+        set_mode(&base, 0o700);
+        let home = base.join("home");
+        let config_home = base.join("config");
+        let state_home = base.join("state");
+        let runtime_dir = base.join("runtime");
+        for path in [&home, &config_home, &state_home, &runtime_dir] {
+            fs::create_dir_all(path).expect("create env dir");
+            set_mode(path, 0o700);
+        }
+        Self {
+            base,
+            home,
+            config_home,
+            state_home,
+            runtime_dir,
+        }
+    }
+
+    pub fn path_env(&self) -> PathEnv {
+        PathEnv {
+            home: Some(self.home.clone()),
+            xdg_config_home: Some(self.config_home.clone()),
+            xdg_state_home: Some(self.state_home.clone()),
+            xdg_runtime_dir: Some(self.runtime_dir.clone()),
+        }
+    }
+
+    pub fn paths(&self, profile: &str) -> ProfilePaths {
+        self.path_env()
+            .resolve(profile)
+            .expect("resolve profile paths")
+    }
+
+    pub fn configure_command(&self, command: &mut Command) {
+        command.env_clear();
+        command.env("HOME", &self.home);
+        command.env("XDG_CONFIG_HOME", &self.config_home);
+        command.env("XDG_STATE_HOME", &self.state_home);
+        command.env("XDG_RUNTIME_DIR", &self.runtime_dir);
+    }
+
+    pub fn run(&self, args: &[&str]) -> ProcessOutput {
+        let mut command = Command::new(mxcat_bin());
+        self.configure_command(&mut command);
+        command.args(args).output().expect("run mxcat")
+    }
+
+    pub fn run_with_env(&self, args: &[&str], extra: &[(&str, &str)]) -> ProcessOutput {
+        let mut command = Command::new(mxcat_bin());
+        self.configure_command(&mut command);
+        for (key, value) in extra {
+            command.env(key, value);
+        }
+        command.args(args).output().expect("run mxcat")
+    }
+}
+
+impl Drop for TestEnv {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.base);
+    }
+}
+
+pub fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("set permissions");
+}
+
+pub fn output_text(output: &ProcessOutput) -> (String, String) {
+    (
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+pub fn json_lines(text: &str) -> Vec<serde_json::Value> {
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            serde_json::from_str(line)
+                .unwrap_or_else(|err| panic!("invalid JSON line {line:?}: {err}"))
+        })
+        .collect()
+}
+
+pub fn wait_for_socket(paths: &ProfilePaths, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if std::os::unix::net::UnixStream::connect(&paths.socket_path).is_ok() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
+pub fn send_signal(pid: u32, signal: &str) {
+    let status = Command::new("kill")
+        .arg(format!("-{signal}"))
+        .arg(pid.to_string())
+        .status()
+        .expect("run kill");
+    assert!(status.success(), "kill -{signal} {pid} failed");
+}
+
+pub fn pid_alive(pid: u32) -> bool {
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+
+pub fn wait_until<F: Fn() -> bool>(timeout: Duration, condition: F) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if condition() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    condition()
+}
+
+pub struct MockEngine;
+
+fn ipc_error(code: &str, message: &str, status: ExitStatus, recovery: &str) -> IpcError {
+    let mut error = IpcError::new(code, message, status, false);
+    error.recovery = Some(recovery.to_owned());
+    error
+}
+
+impl EngineHandler for MockEngine {
+    fn restore<'a>(
+        &'a self,
+        _state: mxcat_runtime::RestoredState,
+    ) -> EngineFuture<'a, Result<(), IpcError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn handle_command<'a>(
+        &'a self,
+        _ctx: &'a EngineContext,
+        command: EngineCommand,
+    ) -> EngineFuture<'a, Result<IpcResult, IpcError>> {
+        Box::pin(async move {
+            match command {
+                EngineCommand::Login { user, homeserver } => {
+                    if user == "@fail:example.org" {
+                        return Err(ipc_error(
+                            "MATRIX_BACKEND_UNAVAILABLE",
+                            "live Matrix backend is unavailable",
+                            ExitStatus::NegotiationOrNetwork,
+                            "Attach a live Matrix session and retry.",
+                        ));
+                    }
+                    Ok(IpcResult::LoginStarted {
+                        user,
+                        homeserver,
+                        state: "device_code_pending".into(),
+                    })
+                }
+                EngineCommand::Devices => Ok(IpcResult::Devices {
+                    devices: vec![
+                        mxcat_runtime::DeviceInfo {
+                            device_id: "WORK_ID".into(),
+                            label: Some("mxcat@work".into()),
+                            verified: true,
+                            approved: true,
+                            fingerprint: Some("ABCD 1234".into()),
+                        },
+                        mxcat_runtime::DeviceInfo {
+                            device_id: "HOME_ID".into(),
+                            label: None,
+                            verified: false,
+                            approved: false,
+                            fingerprint: None,
+                        },
+                    ],
+                }),
+                EngineCommand::Trust { device } => {
+                    if device == "UNVERIFIED" {
+                        return Err(ipc_error(
+                            "TRUST_REQUIRED",
+                            "device key is not Matrix-verified",
+                            ExitStatus::LoginOrTrustRequired,
+                            "Verify the peer and retry `mxcat trust --device ID`.",
+                        ));
+                    }
+                    Ok(IpcResult::Trusted { device })
+                }
+                EngineCommand::Revoke { device } => {
+                    if device == "UNKNOWN" {
+                        return Err(ipc_error(
+                            "NOT_FOUND",
+                            "device is not approved",
+                            ExitStatus::InvalidInput,
+                            "Check the device ID and retry.",
+                        ));
+                    }
+                    Ok(IpcResult::Revoked { device })
+                }
+                EngineCommand::Discover { name, .. } => match name.as_deref() {
+                    Some("offline") => Err(ipc_error(
+                        "NO_RESPONSE",
+                        "no live response arrived",
+                        ExitStatus::NoResponse,
+                        "Check that the peer is online, trusted and reachable.",
+                    )),
+                    Some("dup") => Ok(IpcResult::Discovered {
+                        services: vec![
+                            mxcat_runtime::DiscoveryOffer {
+                                service: "foo".into(),
+                                device: "WORK_ID".into(),
+                                port: 4096,
+                                mode: "exclusive".into(),
+                                availability: "available".into(),
+                            },
+                            mxcat_runtime::DiscoveryOffer {
+                                service: "foo".into(),
+                                device: "HOME_ID".into(),
+                                port: 4096,
+                                mode: "exclusive".into(),
+                                availability: "ambiguous".into(),
+                            },
+                        ],
+                    }),
+                    Some("foo") => Ok(IpcResult::Discovered {
+                        services: vec![mxcat_runtime::DiscoveryOffer {
+                            service: "foo".into(),
+                            device: "WORK_ID".into(),
+                            port: 4096,
+                            mode: "exclusive".into(),
+                            availability: "available".into(),
+                        }],
+                    }),
+                    Some(_) => Ok(IpcResult::Discovered {
+                        services: Vec::new(),
+                    }),
+                    None => Ok(IpcResult::Discovered {
+                        services: vec![
+                            mxcat_runtime::DiscoveryOffer {
+                                service: "foo".into(),
+                                device: "WORK_ID".into(),
+                                port: 4096,
+                                mode: "exclusive".into(),
+                                availability: "available".into(),
+                            },
+                            mxcat_runtime::DiscoveryOffer {
+                                service: "bar".into(),
+                                device: "HOME_ID".into(),
+                                port: 8888,
+                                mode: "multi".into(),
+                                availability: "busy".into(),
+                            },
+                        ],
+                    }),
+                },
+                EngineCommand::Logout => Ok(IpcResult::LoggedOut {
+                    remote_invalidation_incomplete: true,
+                }),
+                EngineCommand::Doctor { network, .. } => Ok(IpcResult::Doctor {
+                    checks: vec![
+                        mxcat_runtime::DoctorCheck {
+                            name: "profile".into(),
+                            ok: true,
+                            detail: "valid profile name".into(),
+                        },
+                        mxcat_runtime::DoctorCheck {
+                            name: "state_directory".into(),
+                            ok: true,
+                            detail: "private state directory present".into(),
+                        },
+                        mxcat_runtime::DoctorCheck {
+                            name: "network".into(),
+                            ok: true,
+                            detail: if network {
+                                "network probe completed".into()
+                            } else {
+                                "skipped (offline doctor)".into()
+                            },
+                        },
+                    ],
+                }),
+                EngineCommand::ApproverAdd { device } => {
+                    if device == "UNTRUSTED" {
+                        return Err(ipc_error(
+                            "TRUST_REQUIRED",
+                            "approver device is not trusted",
+                            ExitStatus::LoginOrTrustRequired,
+                            "Trust the device before adding it as approver.",
+                        ));
+                    }
+                    Ok(IpcResult::ApproverAdded { device })
+                }
+                EngineCommand::ApproverList => Ok(IpcResult::ApproverList {
+                    approvers: vec!["ADMIN1".into()],
+                }),
+                EngineCommand::ApproverRemove { device } => {
+                    Ok(IpcResult::ApproverRemoved { device })
+                }
+                EngineCommand::RequestAccess { device } => Ok(IpcResult::AccessRequested {
+                    request: "req-123".into(),
+                    device,
+                }),
+                EngineCommand::Approvals => Ok(IpcResult::Approvals {
+                    requests: vec![mxcat_runtime::ApprovalRequestInfo {
+                        request: "req-123".into(),
+                        device: "NEW_ID".into(),
+                        expires_in_ms: Some(60_000),
+                    }],
+                }),
+                EngineCommand::Approve { request } => {
+                    if request == "bad" {
+                        return Err(ipc_error(
+                            "AUTHORIZATION_DENIED",
+                            "requesting device failed authorization checks",
+                            ExitStatus::AuthorizationDenied,
+                            "Verify the requesting device and retry.",
+                        ));
+                    }
+                    Ok(IpcResult::Approved { request })
+                }
+                EngineCommand::Deny { request } => Ok(IpcResult::Denied { request }),
+            }
+        })
+    }
+
+    fn start_job<'a>(
+        &'a self,
+        _ctx: &'a EngineContext,
+        job: JobContext,
+        spec: JobSpec,
+        cancel: CancellationToken,
+        events: JobEventSender,
+    ) -> EngineFuture<'a, Result<(), IpcError>> {
+        Box::pin(async move {
+            match spec {
+                JobSpec::Listen(_) => {
+                    events.state("starting");
+                    events.ready(None, None, None);
+                    events.state("listening");
+                    cancel.cancelled().await;
+                    Ok(())
+                }
+                JobSpec::Connect(request) => {
+                    if job.name == "busy" {
+                        return Err(ipc_error(
+                            "BUSY",
+                            "exclusive listener is busy",
+                            ExitStatus::Busy,
+                            "Wait with `--wait DURATION` or use `--multi`.",
+                        ));
+                    }
+                    if job.name == "addr-in-use" {
+                        return Err(ipc_error(
+                            "ADDRESS_IN_USE",
+                            "local bind address is already in use",
+                            ExitStatus::LocalSocket,
+                            "Choose another local port with `-p PORT`.",
+                        ));
+                    }
+                    events.state("discovering");
+                    if job.name == "no-ready" {
+                        cancel.cancelled().await;
+                        return Ok(());
+                    }
+                    let local = if job.name == "lan" {
+                        "192.168.50.10:8080".to_owned()
+                    } else if let Some(bind) = request.bind {
+                        bind
+                    } else {
+                        format!("127.0.0.1:{}", request.port.unwrap_or(8080))
+                    };
+                    events.ready(Some(local), Some("WORK_ID".into()), Some("direct".into()));
+                    events.state("active");
+                    events.stats(1, 10, 20);
+                    cancel.cancelled().await;
+                    Ok(())
+                }
+            }
+        })
+    }
+
+    fn shutdown<'a>(&'a self) -> EngineFuture<'a, ()> {
+        Box::pin(async {})
+    }
+}
+
+pub struct MockDaemon {
+    pub paths: ProfilePaths,
+    pub cancel: CancellationToken,
+    handle: JoinHandle<Result<DaemonExitReport, DaemonError>>,
+}
+
+impl MockDaemon {
+    pub fn finish(self, rt: &tokio::runtime::Runtime) -> DaemonExitReport {
+        self.cancel.cancel();
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), self.handle)
+                .await
+                .expect("mock daemon shutdown timed out")
+                .expect("mock daemon join")
+        })
+        .expect("mock daemon run")
+    }
+}
+
+pub fn start_mock_daemon(rt: &tokio::runtime::Runtime, env: &TestEnv, profile: &str) -> MockDaemon {
+    let paths = env.paths(profile);
+    let config = DaemonConfig::new(paths.clone()).expect("daemon config");
+    let engine: Arc<dyn EngineHandler> = Arc::new(MockEngine);
+    let store: Arc<dyn StateStore> = Arc::new(MemoryStateStore::new());
+    let cancel = CancellationToken::new();
+    let token = cancel.clone();
+    let handle = rt.spawn(Daemon::new(config, engine, store).run_until(token));
+    rt.block_on(async { wait_for_ready(&paths, Duration::from_secs(3)).await })
+        .expect("mock daemon ready");
+    MockDaemon {
+        paths,
+        cancel,
+        handle,
+    }
+}
+
+pub fn spawn_ambiguous_stop_server(
+    rt: &tokio::runtime::Runtime,
+    env: &TestEnv,
+    profile: &str,
+) -> (PathBuf, JoinHandle<()>) {
+    let paths = env.paths(profile);
+    paths.prepare_runtime().expect("prepare runtime");
+    let socket_path = paths.socket_path.clone();
+    let _ = fs::remove_file(&socket_path);
+    let listener = rt
+        .block_on(async { tokio::net::UnixListener::bind(&socket_path) })
+        .expect("bind fake ipc socket");
+    let task = rt.spawn(async move {
+        use tokio::io::AsyncWriteExt;
+        if let Ok((mut stream, _)) = listener.accept().await
+            && let Ok(body) = read_frame_bytes(&mut stream).await
+            && let Ok(frame) = serde_json::from_slice::<RequestFrame>(&body)
+        {
+            let response = ResponseFrame {
+                protocol: 1,
+                id: frame.id,
+                response: IpcResponse::Error {
+                    error: IpcError::ambiguous_job("foo", &["c2".to_owned(), "l1".to_owned()]),
+                },
+            };
+            if let Ok(bytes) = encode_frame(&response) {
+                let _ = stream.write_all(&bytes).await;
+                let _ = stream.flush().await;
+            }
+        }
+    });
+    (socket_path, task)
+}
+
+pub struct PidGuard {
+    pub pid: u32,
+    armed: bool,
+}
+
+impl PidGuard {
+    pub fn new(pid: u32) -> Self {
+        Self { pid, armed: true }
+    }
+
+    pub fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PidGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = Command::new("kill")
+                .arg("-KILL")
+                .arg(self.pid.to_string())
+                .status();
+        }
+    }
+}
+
+pub fn pid_running(pid: u32) -> bool {
+    match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => {
+            let state = stat
+                .rsplit_once(')')
+                .and_then(|(_, rest)| rest.split_whitespace().next());
+            state != Some("Z")
+        }
+        Err(_) => false,
+    }
+}
+
+pub fn wait_child(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> Option<std::process::ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait().expect("try_wait") {
+            Some(status) => return Some(status),
+            None if Instant::now() >= deadline => return None,
+            None => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+}
+
+pub struct ChildSession {
+    pub child: std::process::Child,
+    pub lines: std::sync::mpsc::Receiver<String>,
+    stdout_reader: Option<std::thread::JoinHandle<()>>,
+    stderr_pipe: Option<std::process::ChildStderr>,
+}
+
+impl ChildSession {
+    pub fn spawn(env: &TestEnv, args: &[&str]) -> Self {
+        use std::io::{BufRead, BufReader};
+        use std::process::Stdio;
+        let mut command = Command::new(mxcat_bin());
+        env.configure_command(&mut command);
+        command
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().expect("spawn mxcat");
+        let stdout = child.stdout.take().expect("stdout pipe");
+        let stderr = child.stderr.take().expect("stderr pipe");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else {
+                    break;
+                };
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            child,
+            lines: rx,
+            stdout_reader: Some(reader),
+            stderr_pipe: Some(stderr),
+        }
+    }
+
+    pub fn wait_line(&self, timeout: Duration) -> String {
+        self.lines
+            .recv_timeout(timeout)
+            .expect("timed out waiting for child output line")
+    }
+
+    pub fn wait_output_line<F>(&self, timeout: Duration, predicate: F) -> String
+    where
+        F: Fn(&str) -> bool,
+    {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for matching output line"
+            );
+            let line = self.lines.recv_timeout(remaining).expect("read line");
+            if predicate(&line) {
+                return line;
+            }
+        }
+    }
+
+    pub fn finish(mut self, timeout: Duration) -> (std::process::ExitStatus, String, String) {
+        use std::io::Read;
+        let status = wait_child(&mut self.child, timeout).expect("child did not exit in time");
+        let mut stderr_text = String::new();
+        if let Some(mut stderr) = self.stderr_pipe.take() {
+            let _ = stderr.read_to_string(&mut stderr_text);
+        }
+        if let Some(reader) = self.stdout_reader.take() {
+            let _ = reader.join();
+        }
+        let mut stdout_lines = Vec::new();
+        while let Ok(line) = self.lines.try_recv() {
+            stdout_lines.push(line);
+        }
+        let stdout_text = if stdout_lines.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", stdout_lines.join("\n"))
+        };
+        (status, stdout_text, stderr_text)
+    }
+}
+
+pub fn daemon_pid(rt: &tokio::runtime::Runtime, paths: &ProfilePaths) -> u32 {
+    rt.block_on(async {
+        let mut client = IpcClient::connect(&paths.socket_path)
+            .await
+            .expect("connect daemon");
+        match client.call(IpcRequest::Daemon).await.expect("daemon info") {
+            IpcResult::DaemonInfo { pid, .. } => pid,
+            other => panic!("expected DaemonInfo, got {other:?}"),
+        }
+    })
+}
+
+pub fn status_jobs(rt: &tokio::runtime::Runtime, paths: &ProfilePaths) -> Vec<JobInfo> {
+    rt.block_on(async {
+        let mut client = IpcClient::connect(&paths.socket_path)
+            .await
+            .expect("connect daemon");
+        match client
+            .call(IpcRequest::Status { job: None })
+            .await
+            .expect("status")
+        {
+            IpcResult::Status { jobs } => jobs,
+            other => panic!("expected Status, got {other:?}"),
+        }
+    })
+}
