@@ -285,22 +285,43 @@ rechecked with `cargo tree --locked --all-features -e features -i matrix-sdk`,
 `pkg-config` and `vcpkg`; `rusqlite` resolves `bundled`, `modern_sqlite`,
 `cache`, `fallible_uint`, `hashlink` and `limits`.
 
-### Android probe (blocked)
+### Android probe
 
-With the `aarch64-linux-android` rust-std installed, the local host ran
+T2b first attempted the probe on a host without an NDK. With the
+`aarch64-linux-android` rust-std installed,
 `cargo check --workspace --all-features --locked --target aarch64-linux-android`
-and failed after 13.84 s (peak RSS 391,096 KiB, exit 101) in the `ring`
-0.17.14 build script:
+failed after 13.84 s (peak RSS 391,096 KiB, exit 101) in the `ring` 0.17.14
+build script:
 
 ```text
 error occurred in cc-rs: failed to find tool "aarch64-linux-android-clang": No such file or directory (os error 2)
 ```
 
-The host has no Android NDK/toolchain, so native C/assembly build scripts
-cannot compile for Android and no codegen or linkage occurred.
 `cargo metadata --locked --all-features --filter-platform aarch64-linux-android`
-succeeds with 465 packages. Android arm64 compile and link probes remain pending
-an NDK-equipped CI runner in the Android milestone.
+succeeds with 465 packages.
+
+T2c repeated the probe on the local host with Android NDK r27c
+(`27.2.12479018`), the NDK LLVM toolchain on `PATH`, and the Android API 24
+clang wrappers:
+
+```bash
+NDK=/path/to/android-ndk-r27c
+TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
+export PATH="$TOOLCHAIN/bin:$PATH"
+export ANDROID_NDK_HOME="$NDK" ANDROID_NDK_ROOT="$NDK" ANDROID_NDK="$NDK"
+export CC_aarch64_linux_android="$TOOLCHAIN/bin/aarch64-linux-android24-clang"
+export CXX_aarch64_linux_android="$TOOLCHAIN/bin/aarch64-linux-android24-clang++"
+export AR_aarch64_linux_android="$TOOLCHAIN/bin/llvm-ar"
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/bin/aarch64-linux-android24-clang"
+cargo check --workspace --all-features --locked --target aarch64-linux-android
+```
+
+The workspace all-features compile check exited 0 in 1m04s on the partially
+warm target directory, after the individual `mxcat-rtc` and `mxcat-matrix`
+Android checks passed. The CI `android-arm64` job repeats this compile probe
+with `nttld/setup-ndk` pinned to v1.6.0 and NDK r27c. This is a compile-only
+probe; Android runtime, JNI and APK linkage tests remain for the Android
+milestone.
 
 ## Licenses and notices
 
@@ -410,10 +431,10 @@ build graph:
 
 ## Minimum supported Rust version
 
-The workspace uses edition 2024 and Cargo resolver 3. `Cargo.toml` does not yet
-set `[workspace.package] rust-version`, and the member manifests do not inherit
-a `rust-version.workspace = true` field. The highest explicit `rust-version`
-among the resolved packages is **1.96**:
+The workspace uses edition 2024, Cargo resolver 3 and
+`[workspace.package] rust-version = "1.96"`. Every workspace member, including
+`tools/feasibility`, inherits `rust-version.workspace = true`. The highest
+explicit `rust-version` among the resolved packages is **1.96**:
 
 - `matrix-sdk`, `matrix-sdk-base`, `matrix-sdk-common`, `matrix-sdk-crypto`,
   `matrix-sdk-sqlite`, `matrix-sdk-indexeddb`,
@@ -422,21 +443,57 @@ among the resolved packages is **1.96**:
   and related Ruma crates declare 1.89.
 - `libsqlite3-sys` 0.40.0 declares 1.88; `tokio` 1.54.2 declares 1.85.
 
-The candidate minimum **1.96.0** recorded by T1 is consistent with these
-declarations, and the lockfile contains no package declaring a higher minimum.
-T2b installed rustup toolchain 1.96.0 (`rustc 1.96.0 (ac68faa20 2026-05-25)`)
-and ran on the local host with target directory `target-local-196`:
+The minimum **1.96** recorded by T1 is consistent with these declarations, and
+the lockfile contains no package declaring a higher minimum. T2b installed
+rustup toolchain 1.96.0 (`rustc 1.96.0 (ac68faa20 2026-05-25)`) and ran on the
+local host with target directory `target-local-196`:
 
 - `cargo +1.96.0 check --workspace --all-features --locked`: pass in 2:12.24,
   peak RSS 1,217,256 KiB, zero warnings.
 - `cargo +1.96.0 test --workspace --locked`: pass in 0:24.56, peak RSS
   487,188 KiB, zero warnings; the three scaffold unit tests passed.
 
-Setting `rust-version = "1.96"` in `[workspace.package]` and adding
-`rust-version.workspace = true` to every crate manifest (including
-`tools/feasibility`) remains a follow-up for the integrator, because T2b's
-authorized path scope did not include the other crate manifests. The
-minimum-rust CI job currently names 1.96.0.
+T2c added `rust-version = "1.96"` to `[workspace.package]` and
+`rust-version.workspace = true` to all eight member manifests, then repeated
+the minimum-toolchain checks from the workspace root on rustc 1.96.0:
+
+- `cargo +1.96.0 check --workspace --locked`: pass in 11.34 s, zero warnings.
+- `cargo +1.96.0 test --workspace --locked`: pass in 16.80 s.
+- `cargo +1.96.0 check --workspace --all-features --locked`: pass in 2m40.64 s,
+  zero warnings.
+
+The CI `minimum-rust` job pins Rust 1.96.0 and runs the default check, default
+tests and all-features check.
+
+### CI coverage
+
+`.github/workflows/ci.yml` pins every action to a reviewed commit SHA, keeps
+`permissions: contents: read`, disables checkout credential persistence and
+runs validation from the workspace root:
+
+- `stable`: formatting, default workspace check, clippy with `-D warnings`,
+  workspace tests, rustdoc with `-D warnings`, Rust example check and release
+  `mxcat` build.
+- `minimum-rust`: Rust 1.96.0 default check, default tests and all-features
+  check.
+- `all-features`: all-features check, clippy, tests, isolated feature tests for
+  `mxcat-matrix`, `mxcat-rtc` and `mxcat-feasibility`, and workspace release
+  build. The job installs `build-essential`, `cmake`, `pkg-config` and `perl`;
+  bundled SQLite needs no `libsqlite3-dev` package.
+- `protocol`: `cargo test -p mxcat-protocol --locked`, also covered by the
+  workspace test command.
+- `docs`: `bash scripts/check-docs.sh`, a pinned lychee 0.24.2 offline Markdown
+  link check and a local HTTP example smoke check.
+- `secret-scan`: pinned gitleaks 8.30.1 directory scan of the checkout.
+- `android-arm64`: pinned `nttld/setup-ndk` v1.6.0 with NDK r27c and
+  `cargo check --workspace --all-features --locked --target aarch64-linux-android`.
+- `reuse`: pinned REUSE 6.3.0 `reuse lint`.
+- `deny`: pinned cargo-deny 0.22.3 `cargo deny check`.
+
+Protocol fuzzing is not yet in CI: `mxcat-protocol` has deterministic
+malformed, oversized and corrupt fixture tests, but the workspace has no
+cargo-fuzz target or bounded fuzz-style harness. Add a reviewed harness and
+pinned fuzzing job when that work lands.
 
 ## Benchmark and backend-change policy
 
@@ -529,7 +586,8 @@ The only warnings were Cargo manifest warnings for unused scaffold dependencies
 and the four unused workspace dependencies (5 warning lines in the default
 release build, 31 in all-features build/test/clippy logs), plus the 20
 duplicate-version and four unmatched-allowance warnings from cargo-deny noted
-above. Android arm64 compilation and linkage are blocked at the `ring` build
-script by the missing Android NDK toolchain; live Matrix homeserver, sync,
-device-verification and TURN/network tests were not part of T2b and remain for
-later milestones.
+above. T2c set the workspace MSRV to 1.96, extended CI with all-features,
+minimum-Rust, documentation, secret-scan and Android arm64 compile jobs, and
+verified the Android arm64 all-features compile probe locally with NDK r27c.
+Live Matrix homeserver, sync, device-verification, TURN/network and Android
+runtime tests remain for later milestones.

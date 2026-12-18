@@ -42,6 +42,7 @@ jobs:
       - name: Lint with Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Run workspace tests
+        # mxcat-protocol tests run here and in the dedicated protocol job.
         run: cargo test --workspace --locked
       - name: Build documentation
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
@@ -56,23 +57,74 @@ jobs:
         run: cargo build --release --locked -p mxcat-cli --bin mxcat
 
   minimum-rust:
-    name: Minimum Rust candidate (1.96.0)
+    name: Minimum supported Rust (1.96.0)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install candidate minimum Rust toolchain
+      - name: Install native build dependencies
+        # Bundled SQLite uses cc; AWS-LC needs CMake and Perl. No libsqlite3-dev.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config perl
+      - name: Install Rust 1.96.0 toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: "1.96.0"
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Check workspace on candidate minimum Rust
-        run: cargo check --workspace --locked
-      - name: Run workspace tests on candidate minimum Rust
-        run: cargo test --workspace --locked
+        env:
+          RUSTUP_TOOLCHAIN: "1.96.0"
+      - name: Verify Rust 1.96.0 toolchain
+        # Explicit +1.96.0 overrides rust-toolchain.toml channel = stable.
+        run: |
+          version="$(rustc +1.96.0 --version)"
+          echo "$version"
+          [[ "$version" == rustc\ 1.96.0\ * ]]
+      - name: Check workspace on Rust 1.96.0
+        run: cargo +1.96.0 check --workspace --locked
+      - name: Run workspace tests on Rust 1.96.0
+        run: cargo +1.96.0 test --workspace --locked
+      - name: Check all features on Rust 1.96.0
+        run: cargo +1.96.0 check --workspace --all-features --locked
+
+  all-features:
+    name: All features and backend builds
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install native build dependencies
+        # Bundled SQLite compiles through cc, so no libsqlite3-dev is needed.
+        # Leave LIBSQLITE3_SYS_USE_PKG_CONFIG unset to keep the bundled path.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config perl
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: clippy
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Check workspace with all features
+        run: cargo check --workspace --all-features --locked
+      - name: Lint workspace with all features
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Run workspace tests with all features
+        run: cargo test --workspace --all-features --locked
+      - name: Test isolated feature combinations
+        run: |
+          cargo test -p mxcat-matrix --features sdk --locked
+          cargo test -p mxcat-rtc --features webrtc-backend --locked
+          cargo test -p mxcat-feasibility --features backends --locked
+      - name: Build workspace release with all features
+        run: cargo build --release --workspace --all-features --locked
 
   protocol:
     name: Protocol tests
@@ -89,7 +141,107 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Run protocol crate tests
+        # The stable workspace test command also covers this crate.
         run: cargo test -p mxcat-protocol --locked
+    # Protocol fuzzing is pending: the protocol crate currently has
+    # deterministic malformed, oversized and corrupt fixture tests, but no
+    # reviewed cargo-fuzz target exists in the workspace. Add a pinned fuzzing
+    # job once a reviewed harness is committed; do not treat fixture tests as
+    # coverage for fuzzing.
+
+  docs:
+    name: Documentation and links
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check documentation
+        # Also validates local Markdown links and heading anchors.
+        run: bash scripts/check-docs.sh
+      - name: Check Markdown links with lychee
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/lychee.tar.gz" \
+            https://github.com/lycheeverse/lychee/releases/download/lychee-v0.24.2/lychee-x86_64-unknown-linux-gnu.tar.gz
+          echo "1f4e0ef7f6554a6ed33dd7ac144fb2e1bbed98598e7af973042fc5cd43951c9a  $RUNNER_TEMP/lychee.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/lychee.tar.gz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/lychee-x86_64-unknown-linux-gnu/lychee" --offline --no-progress --verbose './**/*.md'
+      - name: Check local HTTP example
+        run: |
+          set -euo pipefail
+          bash -n examples/local-http-demo.sh
+          port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
+          setsid bash examples/local-http-demo.sh "$port" >"$RUNNER_TEMP/local-http-demo.log" 2>&1 &
+          demo_pid=$!
+          trap 'kill -- -"$demo_pid" 2>/dev/null || true; wait "$demo_pid" 2>/dev/null || true' EXIT
+          body="$RUNNER_TEMP/local-http-demo.out"
+          for attempt in $(seq 1 50); do
+            if curl --fail --silent "http://127.0.0.1:${port}/" >"$body"; then
+              break
+            fi
+            sleep 0.1
+          done
+          grep -qx 'mxcat-ok' "$body"
+
+  secret-scan:
+    name: Secret scan (gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned gitleaks
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/gitleaks.tar.gz" \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
+      - name: Scan checked-out repository for secrets
+        run: '"$RUNNER_TEMP/gitleaks" dir --no-banner --redact --exit-code 1 .'
+
+  android-arm64:
+    name: Android arm64 compile probe
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Android NDK r27c
+        id: setup-ndk
+        uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1.6.0
+        with:
+          ndk-version: r27c
+      - name: Configure Android NDK environment
+        run: |
+          ndk="${{ steps.setup-ndk.outputs.ndk-path }}"
+          toolchain="$ndk/toolchains/llvm/prebuilt/linux-x86_64"
+          echo "$toolchain/bin" >> "$GITHUB_PATH"
+          {
+            echo "ANDROID_NDK_HOME=$ndk"
+            echo "ANDROID_NDK_ROOT=$ndk"
+            echo "ANDROID_NDK=$ndk"
+            echo "CC_aarch64_linux_android=$toolchain/bin/aarch64-linux-android24-clang"
+            echo "CXX_aarch64_linux_android=$toolchain/bin/aarch64-linux-android24-clang++"
+            echo "AR_aarch64_linux_android=$toolchain/bin/llvm-ar"
+            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$toolchain/bin/aarch64-linux-android24-clang"
+          } >> "$GITHUB_ENV"
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config perl
+      - name: Install stable Rust toolchain with Android arm64 target
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Check Android arm64 all-features compile
+        run: cargo check --workspace --all-features --locked --target aarch64-linux-android
 
   reuse:
     name: REUSE lint
@@ -104,7 +256,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install pinned REUSE tool
-        run: python -m pip install --disable-pip-version-check reuse==6.3.0
+        run: python -m pip install --disable-pip-version-check 'reuse[charset-normalizer]==6.3.0'
       - name: Lint license metadata
         run: reuse lint
 
@@ -116,7 +268,16 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Check advisories, licenses, bans and sources
-        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          command: check
+          toolchain: stable
+      - name: Install pinned cargo-deny
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/cargo-deny.tar.gz" \
+            https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz
+          echo "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c  $RUNNER_TEMP/cargo-deny.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/cargo-deny.tar.gz" -C "$RUNNER_TEMP"
+          sudo install -m 0755 "$RUNNER_TEMP/cargo-deny-0.22.3-x86_64-unknown-linux-musl/cargo-deny" /usr/local/bin/cargo-deny
+      - name: Check advisories, licenses, bans and sources
+        run: cargo deny check
