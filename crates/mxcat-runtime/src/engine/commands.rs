@@ -15,17 +15,19 @@ use mxcat_matrix::identity::{
 };
 use mxcat_protocol::EnrollmentKind;
 use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 
 use super::actor::{ActorMsg, CoreCommand};
 use super::backend::{
     LoginConfirmation, LoginPollOutcome, LoginStartRequest, OwnIdentity, RestoreSessionRequest,
-    validate_homeserver_override,
+    VerificationOutcome, VerificationSnapshot, VerificationStatus, validate_homeserver_override,
 };
 use super::login::{PendingLogin, map_device_code_error};
 use super::state::{AuthState, PendingApproval, approver_record_for};
+use super::verify::{status_error, status_label};
 use super::{EngineError, EngineInner, proto};
 use crate::daemon::{EngineCommand, EngineContext};
-use crate::ipc::{DeviceInfo, DoctorCheck, IpcResult};
+use crate::ipc::{DeviceInfo, DoctorCheck, IpcResult, SasEmojiInfo};
 use crate::store::{
     ApprovalState, ApprovedDevice, ApproverRecord, AuditDecision, AuditRecord, SecretText,
     ServicePolicyState, StoredCredentials,
@@ -59,6 +61,15 @@ pub async fn handle_command(
         EngineCommand::Devices => devices(inner, ctx).await,
         EngineCommand::Trust { device } => trust(inner, ctx, &device).await,
         EngineCommand::Revoke { device } => revoke(inner, actor_tx, ctx, &device).await,
+        EngineCommand::Verify { device } => verify_start(inner, actor_tx, ctx, &device).await,
+        EngineCommand::VerifyPoll {
+            device,
+            include_symbols,
+        } => verify_poll(inner, actor_tx, ctx, &device, include_symbols).await,
+        EngineCommand::VerifyRespond { device, confirm } => {
+            verify_respond(actor_tx, ctx, &device, confirm).await
+        }
+        EngineCommand::VerifyCancel { device } => verify_cancel(actor_tx, ctx, &device).await,
         EngineCommand::Discover {
             name,
             discovery_timeout_ms,
@@ -639,6 +650,221 @@ async fn unlock(
         user: Some(credentials.user_id),
         device: Some(credentials.device_id),
         homeserver: Some(credentials.homeserver),
+    })
+}
+
+fn validate_verify_device(device: &str) -> Result<MatrixDeviceId, EngineError> {
+    MatrixDeviceId::parse(device)
+        .map_err(|err| EngineError::InvalidRequest(format!("invalid device id: {err}")))
+}
+
+async fn query_verification(
+    actor_tx: &mpsc::Sender<ActorMsg>,
+    connection_id: u64,
+    device: &str,
+) -> Result<VerificationOutcome, EngineError> {
+    let (reply_tx, reply_rx) = oneshot::channel();
+    actor_tx
+        .send(ActorMsg::VerificationQuery {
+            connection_id,
+            device: device.to_owned(),
+            reply: reply_tx,
+        })
+        .await
+        .map_err(|_| EngineError::Daemon("engine actor stopped".into()))?;
+    reply_rx
+        .await
+        .map_err(|_| EngineError::Daemon("engine actor stopped".into()))?
+}
+
+async fn finish_verification(actor_tx: &mpsc::Sender<ActorMsg>, connection_id: u64) {
+    let _ = actor_tx
+        .send(ActorMsg::VerificationFinish { connection_id })
+        .await;
+}
+
+fn snapshot_error(snapshot: &VerificationSnapshot) -> Option<EngineError> {
+    status_error(&snapshot.status)
+}
+
+async fn verify_start(
+    inner: &Arc<EngineInner>,
+    actor_tx: &mpsc::Sender<ActorMsg>,
+    ctx: &EngineContext,
+    device: &str,
+) -> Result<IpcResult, EngineError> {
+    let _matrix_device = validate_verify_device(device)?;
+    let (devices, _) = refresh_devices(inner, ctx).await?;
+    let own_device = {
+        let auth = inner.auth.lock().expect("auth mutex poisoned");
+        auth.own_device_id()
+    };
+    if own_device.as_deref() == Some(device) {
+        return Err(EngineError::InvalidRequest(
+            "cannot verify the current device itself".into(),
+        ));
+    }
+    let target = devices
+        .iter()
+        .find(|entry| entry.device_id == device)
+        .cloned()
+        .ok_or_else(|| {
+            EngineError::NotFound("target device is not known in this account".into())
+        })?;
+    if !target.verified {
+        return Err(EngineError::VerificationDenied(
+            "target device is not Matrix-verified; verify it in Element first".into(),
+        ));
+    }
+    let initial = inner.backend.verification_start(device.to_owned()).await?;
+    if let Some(error) = snapshot_error(&initial) {
+        return Err(error);
+    }
+    let (decisions_tx, decisions_rx) = mpsc::unbounded_channel();
+    let cancel = CancellationToken::new();
+    let (reply_tx, reply_rx) = oneshot::channel();
+    actor_tx
+        .send(ActorMsg::VerificationStarted {
+            connection_id: ctx.connection_id,
+            device: device.to_owned(),
+            snapshot: initial.clone(),
+            cancel,
+            decisions_tx,
+            decisions_rx,
+            timeout_ms: inner.verification_timeout_ms,
+            reply: reply_tx,
+        })
+        .await
+        .map_err(|_| EngineError::Daemon("engine actor stopped".into()))?;
+    reply_rx
+        .await
+        .map_err(|_| EngineError::Daemon("engine actor stopped".into()))??;
+    Ok(IpcResult::VerifyWaiting {
+        device: device.to_owned(),
+        state: status_label(&initial.status).to_owned(),
+    })
+}
+
+async fn verify_poll(
+    inner: &Arc<EngineInner>,
+    actor_tx: &mpsc::Sender<ActorMsg>,
+    ctx: &EngineContext,
+    device: &str,
+    include_symbols: bool,
+) -> Result<IpcResult, EngineError> {
+    let _matrix_device = validate_verify_device(device)?;
+    let outcome = query_verification(actor_tx, ctx.connection_id, device).await?;
+    match outcome {
+        VerificationOutcome::Failed(failure) => {
+            finish_verification(actor_tx, ctx.connection_id).await;
+            Err(failure.into_engine_error())
+        }
+        VerificationOutcome::Snapshot(snapshot) => match &snapshot.status {
+            VerificationStatus::Requested
+            | VerificationStatus::Accepted
+            | VerificationStatus::Confirmed => Ok(IpcResult::VerifyWaiting {
+                device: device.to_owned(),
+                state: status_label(&snapshot.status).to_owned(),
+            }),
+            VerificationStatus::Prompt(prompt) => {
+                if include_symbols {
+                    Ok(IpcResult::VerifyPrompt {
+                        device: device.to_owned(),
+                        emojis: prompt
+                            .emojis
+                            .iter()
+                            .map(|emoji| SasEmojiInfo {
+                                symbol: emoji.symbol.clone(),
+                                description: emoji.description.clone(),
+                            })
+                            .collect(),
+                        decimals: prompt.decimals.to_vec(),
+                    })
+                } else {
+                    Ok(IpcResult::VerifyPromptReady {
+                        device: device.to_owned(),
+                    })
+                }
+            }
+            VerificationStatus::Done => {
+                refresh_devices(inner, ctx).await?;
+                finish_verification(actor_tx, ctx.connection_id).await;
+                Ok(IpcResult::VerifyCompleted {
+                    device: device.to_owned(),
+                })
+            }
+            VerificationStatus::Cancelled { .. } | VerificationStatus::TimedOut => {
+                finish_verification(actor_tx, ctx.connection_id).await;
+                Err(status_error(&snapshot.status).unwrap_or_else(|| {
+                    EngineError::VerificationCancelled("verification was cancelled".into())
+                }))
+            }
+        },
+    }
+}
+
+async fn verify_respond(
+    actor_tx: &mpsc::Sender<ActorMsg>,
+    ctx: &EngineContext,
+    device: &str,
+    confirm: bool,
+) -> Result<IpcResult, EngineError> {
+    let _matrix_device = validate_verify_device(device)?;
+    let (reply_tx, reply_rx) = oneshot::channel();
+    actor_tx
+        .send(ActorMsg::VerificationRespond {
+            connection_id: ctx.connection_id,
+            device: device.to_owned(),
+            confirm,
+            reply: reply_tx,
+        })
+        .await
+        .map_err(|_| EngineError::Daemon("engine actor stopped".into()))?;
+    let result = reply_rx
+        .await
+        .map_err(|_| EngineError::Daemon("engine actor stopped".into()))?;
+    match result {
+        Ok(VerificationOutcome::Failed(failure)) => {
+            finish_verification(actor_tx, ctx.connection_id).await;
+            Err(failure.into_engine_error())
+        }
+        Ok(VerificationOutcome::Snapshot(snapshot)) => {
+            if let Some(error) = snapshot_error(&snapshot) {
+                finish_verification(actor_tx, ctx.connection_id).await;
+                return Err(error);
+            }
+            Ok(IpcResult::VerifyWaiting {
+                device: device.to_owned(),
+                state: status_label(&snapshot.status).to_owned(),
+            })
+        }
+        Err(error) => {
+            finish_verification(actor_tx, ctx.connection_id).await;
+            Err(error)
+        }
+    }
+}
+
+async fn verify_cancel(
+    actor_tx: &mpsc::Sender<ActorMsg>,
+    ctx: &EngineContext,
+    device: &str,
+) -> Result<IpcResult, EngineError> {
+    let _matrix_device = validate_verify_device(device)?;
+    let (reply_tx, reply_rx) = oneshot::channel();
+    actor_tx
+        .send(ActorMsg::VerificationCancel {
+            connection_id: ctx.connection_id,
+            device: device.to_owned(),
+            reply: reply_tx,
+        })
+        .await
+        .map_err(|_| EngineError::Daemon("engine actor stopped".into()))?;
+    reply_rx
+        .await
+        .map_err(|_| EngineError::Daemon("engine actor stopped".into()))??;
+    Ok(IpcResult::VerifyCancelled {
+        device: device.to_owned(),
     })
 }
 

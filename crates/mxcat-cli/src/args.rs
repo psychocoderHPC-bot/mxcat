@@ -89,6 +89,8 @@ pub enum ActionCommand {
     Trust(DeviceSelectorArgs),
     /// Revoke local approval for a device.
     Revoke(DeviceSelectorArgs),
+    /// Verify this device with an existing verified Matrix device.
+    Verify(DeviceSelectorArgs),
     /// Ask trusted peers for available services.
     #[command(group(
         ArgGroup::new("discover_name")

@@ -51,6 +51,8 @@ pub const FEATURE_ENROLLMENT_V1: &str = "enrollment.v1";
 pub const FEATURE_ATTACH_V1: &str = "attach.v1";
 /// Mandatory capability for interactive device-code login, polling and unlock.
 pub const FEATURE_LOGIN_DEVICE_CODE_V1: &str = "login.device-code.v1";
+/// Mandatory capability for interactive SAS device verification commands.
+pub const FEATURE_VERIFY_SAS_V1: &str = "verify.sas.v1";
 
 /// Default features supported by the runtime daemon.
 pub const DEFAULT_SUPPORTED_FEATURES: &[&str] = &[
@@ -59,6 +61,7 @@ pub const DEFAULT_SUPPORTED_FEATURES: &[&str] = &[
     FEATURE_ENROLLMENT_V1,
     FEATURE_ATTACH_V1,
     FEATURE_LOGIN_DEVICE_CODE_V1,
+    FEATURE_VERIFY_SAS_V1,
 ];
 
 /// Validate a capability feature token.
@@ -494,6 +497,31 @@ pub enum IpcRequest {
         /// Remote device ID.
         device: String,
     },
+    /// Start Matrix SAS verification with an existing same-account device.
+    Verify {
+        /// Target Matrix device ID.
+        device: String,
+    },
+    /// Poll one active SAS verification flow.
+    VerifyPoll {
+        /// Target Matrix device ID.
+        device: String,
+        /// Include SAS symbols in the result for local terminal display.
+        #[serde(default, skip_serializing_if = "is_false")]
+        include_symbols: bool,
+    },
+    /// Submit the explicit local SAS confirmation or mismatch decision.
+    VerifyRespond {
+        /// Target Matrix device ID.
+        device: String,
+        /// True confirms matching symbols; false reports a mismatch/cancel.
+        confirm: bool,
+    },
+    /// Cancel one active SAS verification flow.
+    VerifyCancel {
+        /// Target Matrix device ID.
+        device: String,
+    },
     /// Discover available services.
     Discover {
         /// Optional service filter.
@@ -602,6 +630,10 @@ impl IpcRequest {
             | Self::LoginPoll { .. }
             | Self::LoginCancel { .. }
             | Self::Unlock { .. } => vec![FEATURE_LOGIN_DEVICE_CODE_V1.to_owned()],
+            Self::Verify { .. }
+            | Self::VerifyPoll { .. }
+            | Self::VerifyRespond { .. }
+            | Self::VerifyCancel { .. } => vec![FEATURE_VERIFY_SAS_V1.to_owned()],
             _ => Vec::new(),
         }
     }
@@ -634,6 +666,10 @@ impl IpcRequest {
             }
             Self::Trust { device }
             | Self::Revoke { device }
+            | Self::Verify { device }
+            | Self::VerifyPoll { device, .. }
+            | Self::VerifyRespond { device, .. }
+            | Self::VerifyCancel { device }
             | Self::ApproverAdd { device }
             | Self::ApproverRemove { device }
             | Self::RequestAccess { device } => {
@@ -691,6 +727,10 @@ impl IpcRequest {
         }
         Ok(())
     }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn validate_short_text(value: &str, max: usize, what: &'static str) -> Result<(), IpcError> {
@@ -1103,6 +1143,16 @@ pub struct JobInfo {
     pub bytes_out: u64,
 }
 
+/// One SAS emoji symbol in a verification prompt result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SasEmojiInfo {
+    /// Emoji glyph.
+    pub symbol: String,
+    /// Human description.
+    pub description: String,
+}
+
 /// Successful typed result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -1205,6 +1255,37 @@ pub enum IpcResult {
     /// Device approval revoked.
     Revoked {
         /// Device ID.
+        device: String,
+    },
+    /// SAS verification is waiting for the peer or SAS key exchange.
+    VerifyWaiting {
+        /// Target device ID.
+        device: String,
+        /// Safe state label: requested, accepted, or confirmed.
+        state: String,
+    },
+    /// SAS symbols are ready and included for local terminal display.
+    VerifyPrompt {
+        /// Target device ID.
+        device: String,
+        /// Seven emoji symbols when supported.
+        emojis: Vec<SasEmojiInfo>,
+        /// Three decimal numbers.
+        decimals: Vec<u16>,
+    },
+    /// SAS symbols are ready but omitted from the wire result.
+    VerifyPromptReady {
+        /// Target device ID.
+        device: String,
+    },
+    /// SAS verification completed and device state was refreshed.
+    VerifyCompleted {
+        /// Target device ID.
+        device: String,
+    },
+    /// SAS verification was cancelled.
+    VerifyCancelled {
+        /// Target device ID.
         device: String,
     },
     /// Discovery matches.

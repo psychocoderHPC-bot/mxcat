@@ -158,6 +158,30 @@ pub enum EngineCommand {
         /// Device ID.
         device: String,
     },
+    /// Start SAS verification toward an existing same-account device.
+    Verify {
+        /// Target Matrix device ID.
+        device: String,
+    },
+    /// Poll one active SAS verification flow.
+    VerifyPoll {
+        /// Target Matrix device ID.
+        device: String,
+        /// Include SAS symbols for local terminal display.
+        include_symbols: bool,
+    },
+    /// Submit explicit confirmation or mismatch for SAS verification.
+    VerifyRespond {
+        /// Target Matrix device ID.
+        device: String,
+        /// True confirms matching symbols; false reports mismatch.
+        confirm: bool,
+    },
+    /// Cancel one active SAS verification flow.
+    VerifyCancel {
+        /// Target Matrix device ID.
+        device: String,
+    },
     /// Discover services.
     Discover {
         /// Optional service filter.
@@ -264,6 +288,12 @@ pub trait EngineHandler: Send + Sync + 'static {
 
     /// Stop engine internals during graceful shutdown. Default is a no-op.
     fn shutdown<'a>(&'a self) -> EngineFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    /// Notify the engine that one client connection closed so connection-owned
+    /// interactive work (such as SAS verification) can be cancelled.
+    fn connection_closed<'a>(&'a self, _connection_id: u64) -> EngineFuture<'a, ()> {
         Box::pin(async {})
     }
 }
@@ -1137,6 +1167,20 @@ impl IpcConnectionHandler for DaemonHandler {
                         IpcRequest::Devices => EngineCommand::Devices,
                         IpcRequest::Trust { device } => EngineCommand::Trust { device },
                         IpcRequest::Revoke { device } => EngineCommand::Revoke { device },
+                        IpcRequest::Verify { device } => EngineCommand::Verify { device },
+                        IpcRequest::VerifyPoll {
+                            device,
+                            include_symbols,
+                        } => EngineCommand::VerifyPoll {
+                            device,
+                            include_symbols,
+                        },
+                        IpcRequest::VerifyRespond { device, confirm } => {
+                            EngineCommand::VerifyRespond { device, confirm }
+                        }
+                        IpcRequest::VerifyCancel { device } => {
+                            EngineCommand::VerifyCancel { device }
+                        }
                         IpcRequest::Discover {
                             name,
                             discovery_timeout_ms,
@@ -1200,6 +1244,7 @@ impl IpcConnectionHandler for DaemonHandler {
                     "cancelled client-owned jobs on disconnect"
                 );
             }
+            self.state.engine.connection_closed(ctx.connection_id).await;
         })
     }
 }

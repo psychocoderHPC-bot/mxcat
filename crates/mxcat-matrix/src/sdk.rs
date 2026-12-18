@@ -44,7 +44,9 @@ use matrix_sdk::authentication::oauth::{
 };
 use matrix_sdk::config::SyncSettings;
 use matrix_sdk::deserialized_responses::{AlgorithmInfo, EncryptionInfo, VerificationState};
-use matrix_sdk::encryption::verification::VerificationRequest;
+use matrix_sdk::encryption::verification::{
+    SasState, SasVerification, Verification, VerificationRequest, VerificationRequestState,
+};
 use matrix_sdk::encryption::{BackupDownloadStrategy, EncryptionSettings};
 use matrix_sdk::reqwest;
 use matrix_sdk::ruma::api::client::discovery::get_authorization_server_metadata;
@@ -52,6 +54,7 @@ use matrix_sdk::ruma::api::client::filter::{Filter as EventFilter, FilterDefinit
 use matrix_sdk::ruma::api::client::sync::sync_events;
 use matrix_sdk::ruma::api::client::voip::get_turn_server_info;
 use matrix_sdk::ruma::events::key::verification::VerificationMethod;
+use matrix_sdk::ruma::events::key::verification::cancel::CancelCode;
 use matrix_sdk::ruma::events::{AnyToDeviceEventContent, ToDeviceEventType};
 use matrix_sdk::ruma::presence::PresenceState;
 use matrix_sdk::ruma::serde::Raw;
@@ -80,6 +83,9 @@ use crate::signaling::{
     encode_protocol_payload,
 };
 use crate::turn::{TurnError, TurnServerWire};
+use crate::verification::{
+    CancelKind, SasEmoji, SasSymbols, VerificationPhase, VerificationSnapshot,
+};
 
 /// SDK adapter errors. Messages avoid token material.
 #[derive(Debug, Error)]
@@ -140,6 +146,14 @@ pub enum SdkError {
     UnsupportedLogin(String),
     #[error("verification request failed")]
     Verification,
+    #[error("cannot verify the current device itself")]
+    VerificationOwnDevice,
+    #[error("target device is not known to the current Matrix session")]
+    VerificationTargetUnknown,
+    #[error("verification is not supported: {0}")]
+    VerificationUnsupported(String),
+    #[error("verification was denied: {0}")]
+    VerificationDenied(String),
     #[error("message encoding failed")]
     Encoding,
     #[error(transparent)]
@@ -1063,6 +1077,11 @@ impl SdkMatrix {
     ) -> Result<VerificationRequest, SdkError> {
         let user = RumaUserId::parse(user.as_str())
             .map_err(|_| SdkError::Identity(IdentityError::InvalidUserId))?;
+        if let Some(own) = self.client.device_id()
+            && own.as_str() == device_id.as_str()
+        {
+            return Err(SdkError::VerificationOwnDevice);
+        }
         let device = OwnedDeviceId::from(device_id.as_str());
         let device = self
             .client
@@ -1070,11 +1089,24 @@ impl SdkMatrix {
             .get_device(&user, &device)
             .await
             .map_err(|_| SdkError::Sdk("crypto store error".into()))?
-            .ok_or(SdkError::Verification)?;
+            .ok_or(SdkError::VerificationTargetUnknown)?;
         device
             .request_verification_with_methods(vec![VerificationMethod::SasV1])
             .await
-            .map_err(|_| SdkError::Verification)
+            .map_err(map_sdk_error)
+    }
+
+    /// Starts a device SAS verification flow and returns its controllable
+    /// handle. Uses the existing SDK client owned by this adapter.
+    pub async fn start_device_sas_verification(
+        &self,
+        user: &UserId,
+        device_id: &DeviceId,
+    ) -> Result<SdkVerification, SdkError> {
+        let request = self
+            .request_device_sas_verification(user, device_id)
+            .await?;
+        Ok(SdkVerification::new(request, device_id.as_str().to_owned()))
     }
 
     /// Requests SAS verification of the account's own user identity (needed to
@@ -1116,6 +1148,274 @@ impl SdkMatrix {
     /// Logs out/revokes the Matrix session.
     pub async fn logout(&self) -> Result<(), SdkError> {
         self.client.logout().await.map_err(map_sdk_error)
+    }
+}
+
+/// Controllable SAS verification flow owned by the live SDK adapter.
+///
+/// Protocol handshake steps (`start_sas` and SAS `accept`) are advanced by
+/// [`Self::poll`]. Confirmation is deliberately separate in [`Self::confirm`]
+/// so callers can never confirm symbols without an explicit user decision.
+#[derive(Debug, Clone)]
+pub struct SdkVerification {
+    request: VerificationRequest,
+    sas: Option<SasVerification>,
+    target_device: String,
+    started_sas: bool,
+    accepted_sas: bool,
+    own_confirmation_sent: bool,
+}
+
+impl SdkVerification {
+    /// Wraps a freshly requested device verification flow.
+    pub fn new(request: VerificationRequest, target_device: String) -> Self {
+        Self {
+            request,
+            sas: None,
+            target_device,
+            started_sas: false,
+            accepted_sas: false,
+            own_confirmation_sent: false,
+        }
+    }
+
+    /// Matrix verification flow identifier.
+    #[must_use]
+    pub fn flow_id(&self) -> String {
+        self.request.flow_id().to_owned()
+    }
+
+    /// Target Matrix device identifier.
+    #[must_use]
+    pub fn target_device(&self) -> &str {
+        &self.target_device
+    }
+
+    fn refresh_sas(&mut self) {
+        if self.sas.is_some() {
+            return;
+        }
+        if let VerificationRequestState::Transitioned { verification } = self.request.state()
+            && let Verification::SasV1(sas) = verification
+        {
+            self.sas = Some(sas);
+        }
+    }
+
+    fn snapshot_inner(&self) -> VerificationSnapshot {
+        let flow_id = self.flow_id();
+        match self.request.state() {
+            VerificationRequestState::Done => done_snapshot(flow_id),
+            VerificationRequestState::Cancelled(info) => cancelled_snapshot(flow_id, &info),
+            _ => {
+                if let Some(sas) = &self.sas {
+                    return sas_snapshot(flow_id, &sas.state());
+                }
+                match self.request.state() {
+                    VerificationRequestState::Created { .. }
+                    | VerificationRequestState::Requested { .. } => requested_snapshot(flow_id),
+                    VerificationRequestState::Ready { .. }
+                    | VerificationRequestState::Transitioned { .. } => accepted_snapshot(flow_id),
+                    VerificationRequestState::Done => done_snapshot(flow_id),
+                    VerificationRequestState::Cancelled(info) => cancelled_snapshot(flow_id, &info),
+                }
+            }
+        }
+    }
+
+    /// Current state snapshot without performing network I/O.
+    pub fn snapshot(&mut self) -> VerificationSnapshot {
+        self.refresh_sas();
+        self.snapshot_inner()
+    }
+
+    /// Observes the request and advances protocol-level SAS handshake steps.
+    ///
+    /// This may send `m.key.verification.start` or accept an incoming SAS
+    /// method. It never confirms matching symbols; that requires an explicit
+    /// [`Self::confirm`] call.
+    pub async fn poll(&mut self) -> Result<VerificationSnapshot, SdkError> {
+        self.refresh_sas();
+        match self.request.state() {
+            VerificationRequestState::Ready { .. } if !self.started_sas => {
+                self.started_sas = true;
+                if let Some(sas) = self.request.start_sas().await.map_err(map_sdk_error)? {
+                    self.sas = Some(sas);
+                }
+            }
+            VerificationRequestState::Transitioned { verification } => {
+                if self.sas.is_none()
+                    && let Verification::SasV1(sas) = verification
+                {
+                    self.sas = Some(sas);
+                }
+            }
+            _ => {}
+        }
+        if let Some(sas) = self.sas.as_ref()
+            && matches!(sas.state(), SasState::Started { .. })
+            && !self.accepted_sas
+        {
+            sas.accept().await.map_err(map_sdk_error)?;
+            self.accepted_sas = true;
+        }
+        Ok(self.snapshot())
+    }
+
+    /// Confirms matching SAS symbols after an explicit human decision.
+    ///
+    /// Refuses to confirm unless the SAS state is exactly `KeysExchanged`.
+    pub async fn confirm(&mut self) -> Result<VerificationSnapshot, SdkError> {
+        self.refresh_sas();
+        if self.own_confirmation_sent {
+            return Ok(self.snapshot());
+        }
+        let sas = self.sas.as_ref().ok_or_else(|| {
+            SdkError::VerificationUnsupported("SAS symbols are not ready for confirmation".into())
+        })?;
+        match sas.state() {
+            SasState::KeysExchanged { .. } => {}
+            SasState::Confirmed | SasState::Done { .. } => return Ok(self.snapshot()),
+            _ => {
+                return Err(SdkError::VerificationUnsupported(
+                    "SAS symbols are not ready for confirmation".into(),
+                ));
+            }
+        }
+        sas.confirm().await.map_err(map_sdk_error)?;
+        self.own_confirmation_sent = true;
+        Ok(self.snapshot())
+    }
+
+    /// Reports mismatched SAS symbols and cancels the flow.
+    pub async fn mismatch(&mut self) -> Result<VerificationSnapshot, SdkError> {
+        self.refresh_sas();
+        if let Some(sas) = self.sas.as_ref() {
+            sas.mismatch().await.map_err(map_sdk_error)?;
+        } else {
+            self.request.cancel().await.map_err(map_sdk_error)?;
+        }
+        Ok(self.snapshot())
+    }
+
+    /// Cancels the flow (timeout, local Ctrl+C or client disconnect).
+    pub async fn cancel(&mut self) -> Result<(), SdkError> {
+        self.refresh_sas();
+        if let Some(sas) = self.sas.as_ref() {
+            sas.cancel().await.map_err(map_sdk_error)?;
+        } else {
+            self.request.cancel().await.map_err(map_sdk_error)?;
+        }
+        Ok(())
+    }
+}
+
+fn requested_snapshot(flow_id: String) -> VerificationSnapshot {
+    VerificationSnapshot {
+        flow_id,
+        phase: VerificationPhase::Requested,
+        symbols: None,
+        cancel_kind: None,
+        reason: None,
+    }
+}
+
+fn accepted_snapshot(flow_id: String) -> VerificationSnapshot {
+    VerificationSnapshot {
+        flow_id,
+        phase: VerificationPhase::Accepted,
+        symbols: None,
+        cancel_kind: None,
+        reason: None,
+    }
+}
+
+fn done_snapshot(flow_id: String) -> VerificationSnapshot {
+    VerificationSnapshot {
+        flow_id,
+        phase: VerificationPhase::Done,
+        symbols: None,
+        cancel_kind: None,
+        reason: None,
+    }
+}
+
+fn cancelled_snapshot(
+    flow_id: String,
+    info: &matrix_sdk::encryption::verification::CancelInfo,
+) -> VerificationSnapshot {
+    let cancel_kind = cancel_kind_from_code(info.cancel_code(), info.cancelled_by_us());
+    VerificationSnapshot {
+        flow_id,
+        phase: VerificationPhase::Cancelled,
+        symbols: None,
+        cancel_kind: Some(cancel_kind),
+        reason: Some(info.reason().to_owned()),
+    }
+}
+
+fn cancel_kind_from_code(code: &CancelCode, cancelled_by_us: bool) -> CancelKind {
+    match code {
+        CancelCode::MismatchedSas | CancelCode::KeyMismatch | CancelCode::MismatchedCommitment => {
+            CancelKind::Mismatch
+        }
+        CancelCode::Timeout => CancelKind::Timeout,
+        CancelCode::UnknownMethod => CancelKind::Unsupported,
+        CancelCode::User => {
+            if cancelled_by_us {
+                CancelKind::User
+            } else {
+                CancelKind::Denied
+            }
+        }
+        CancelCode::Accepted
+        | CancelCode::UserMismatch
+        | CancelCode::UnexpectedMessage
+        | CancelCode::InvalidMessage
+        | CancelCode::UnknownTransaction => CancelKind::Denied,
+        _ => CancelKind::Other,
+    }
+}
+
+fn sas_snapshot(flow_id: String, state: &SasState) -> VerificationSnapshot {
+    match state {
+        SasState::Created { .. } | SasState::Started { .. } | SasState::Accepted { .. } => {
+            accepted_snapshot(flow_id)
+        }
+        SasState::KeysExchanged { emojis, decimals } => {
+            let emoji_symbols = emojis
+                .as_ref()
+                .map(|list| {
+                    list.emojis
+                        .iter()
+                        .map(|emoji| SasEmoji {
+                            symbol: emoji.symbol.to_owned(),
+                            description: emoji.description.to_owned(),
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let symbols = SasSymbols {
+                emojis: emoji_symbols,
+                decimals: [decimals.0, decimals.1, decimals.2],
+            };
+            VerificationSnapshot {
+                flow_id,
+                phase: VerificationPhase::Prompt,
+                symbols: Some(symbols),
+                cancel_kind: None,
+                reason: None,
+            }
+        }
+        SasState::Confirmed => VerificationSnapshot {
+            flow_id,
+            phase: VerificationPhase::Confirmed,
+            symbols: None,
+            cancel_kind: None,
+            reason: None,
+        },
+        SasState::Done { .. } => done_snapshot(flow_id),
+        SasState::Cancelled(info) => cancelled_snapshot(flow_id, info),
     }
 }
 
@@ -1425,6 +1725,52 @@ mod tests {
     use matrix_sdk::ruma::OwnedUserId;
     use matrix_sdk::ruma::api::client::filter::FilterDefinition;
     use matrix_sdk::ruma::events::AnyToDeviceEvent;
+
+    #[test]
+    fn verification_cancel_codes_map_to_bounded_categories() {
+        assert_eq!(
+            cancel_kind_from_code(&CancelCode::Timeout, false),
+            CancelKind::Timeout
+        );
+        assert_eq!(
+            cancel_kind_from_code(&CancelCode::MismatchedSas, false),
+            CancelKind::Mismatch
+        );
+        assert_eq!(
+            cancel_kind_from_code(&CancelCode::KeyMismatch, false),
+            CancelKind::Mismatch
+        );
+        assert_eq!(
+            cancel_kind_from_code(&CancelCode::User, false),
+            CancelKind::Denied
+        );
+        assert_eq!(
+            cancel_kind_from_code(&CancelCode::User, true),
+            CancelKind::User
+        );
+        assert_eq!(
+            cancel_kind_from_code(&CancelCode::UnknownMethod, false),
+            CancelKind::Unsupported
+        );
+        let symbols = SasSymbols {
+            emojis: (0..7)
+                .map(|_| SasEmoji {
+                    symbol: "x".into(),
+                    description: "x".into(),
+                })
+                .collect(),
+            decimals: [1, 2, 3],
+        };
+        assert!(symbols.is_valid());
+        let invalid = SasSymbols {
+            emojis: vec![SasEmoji {
+                symbol: "x".into(),
+                description: "x".into(),
+            }],
+            decimals: [1, 2, 3],
+        };
+        assert!(!invalid.is_valid());
+    }
 
     #[test]
     fn sdk_privacy_filter_excludes_rooms_presence_and_account_data() {

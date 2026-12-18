@@ -35,12 +35,14 @@ pub mod proto;
 pub mod rtc;
 pub mod state;
 pub mod sync;
+pub mod verify;
 
 pub use backend::{
     BackendFuture, DirectoryDevice, InboundEnrollment, InboundEvent, InboundProtocol,
     LoginConfirmation, LoginPollOutcome, LoginStart, LoginStartRequest, MatrixBackend, OwnIdentity,
-    ProductionMatrixBackend, RefreshOutcome, RestoreSessionRequest, SharedBackend,
-    TurnCredentialsLease,
+    ProductionMatrixBackend, RefreshOutcome, RestoreSessionRequest, SasEmojiPrompt, SasPrompt,
+    SharedBackend, TurnCredentialsLease, VerificationCancelKind, VerificationFailure,
+    VerificationFailureKind, VerificationOutcome, VerificationSnapshot, VerificationStatus,
 };
 pub use control::{ControlError, ControlMessage};
 pub use rtc::{
@@ -139,6 +141,21 @@ pub enum EngineError {
     /// Live Matrix backend operation failed.
     #[error("Matrix backend failure: {0}")]
     Backend(String),
+    /// SAS verification was denied or rejected by the peer or local policy.
+    #[error("verification denied: {0}")]
+    VerificationDenied(String),
+    /// SAS verification is unsupported for this target or backend.
+    #[error("verification unsupported: {0}")]
+    VerificationUnsupported(String),
+    /// SAS symbols did not match and verification was cancelled.
+    #[error("verification mismatch: {0}")]
+    VerificationMismatch(String),
+    /// SAS verification was cancelled.
+    #[error("verification cancelled: {0}")]
+    VerificationCancelled(String),
+    /// SAS verification deadline elapsed without completion.
+    #[error("verification timed out: {0}")]
+    VerificationTimeout(String),
     /// Internal daemon/engine failure.
     #[error("daemon failure: {0}")]
     Daemon(String),
@@ -319,6 +336,41 @@ impl EngineError {
                 true,
                 "Check homeserver connectivity and retry.",
             ),
+            Self::VerificationDenied(message) => ipc(
+                "VERIFICATION_DENIED",
+                message,
+                ExitStatus::AuthorizationDenied,
+                false,
+                "Compare the SAS symbols with the existing verified device and retry `mxcat verify --device DEVICE_ID`; never approve an unexpected request.",
+            ),
+            Self::VerificationUnsupported(message) => ipc(
+                "VERIFICATION_UNSUPPORTED",
+                message,
+                ExitStatus::AuthorizationDenied,
+                false,
+                "Use an existing same-account device that supports Matrix SAS (emoji/decimal) verification.",
+            ),
+            Self::VerificationMismatch(message) => ipc(
+                "VERIFICATION_MISMATCH",
+                message,
+                ExitStatus::AuthorizationDenied,
+                false,
+                "The SAS symbols did not match; run `mxcat verify --device DEVICE_ID` again only when both devices are under your control.",
+            ),
+            Self::VerificationCancelled(message) => ipc(
+                "VERIFICATION_CANCELLED",
+                message,
+                ExitStatus::AuthorizationDenied,
+                false,
+                "Run `mxcat verify --device DEVICE_ID` again and complete the prompt on both devices.",
+            ),
+            Self::VerificationTimeout(message) => ipc(
+                "VERIFICATION_TIMEOUT",
+                message,
+                ExitStatus::NegotiationOrNetwork,
+                true,
+                "Check that the other device is online and retry `mxcat verify --device DEVICE_ID`.",
+            ),
             Self::Daemon(message) => ipc(
                 "DAEMON_FAILURE",
                 message,
@@ -374,6 +426,7 @@ pub struct EngineInner {
     refresh_lock: tokio::sync::Mutex<()>,
     clock: Arc<dyn mxcat_matrix::Clock>,
     pub(crate) store: Arc<Mutex<Option<Arc<dyn crate::store::StateStore>>>>,
+    pub(crate) verification_timeout_ms: u64,
 }
 
 impl EngineInner {
@@ -480,6 +533,22 @@ impl RuntimeEngine {
         rtc: SharedRtcBackend,
         clock: Arc<dyn mxcat_matrix::Clock>,
     ) -> Self {
+        Self::with_backends_clock_and_verification_timeout(
+            backend,
+            rtc,
+            clock,
+            Duration::from_millis(verify::DEFAULT_VERIFICATION_TIMEOUT_MS),
+        )
+    }
+
+    /// Compose a test engine with explicit backend, RTC adapter, clock and
+    /// bounded SAS verification timeout.
+    pub fn with_backends_clock_and_verification_timeout(
+        backend: SharedBackend,
+        rtc: SharedRtcBackend,
+        clock: Arc<dyn mxcat_matrix::Clock>,
+        verification_timeout: Duration,
+    ) -> Self {
         Self {
             inner: Arc::new(EngineInner {
                 backend,
@@ -493,8 +562,26 @@ impl RuntimeEngine {
                 refresh_lock: tokio::sync::Mutex::new(()),
                 clock,
                 store: Arc::new(Mutex::new(None)),
+                verification_timeout_ms: u64::try_from(verification_timeout.as_millis())
+                    .unwrap_or(u64::MAX)
+                    .max(1),
             }),
         }
+    }
+
+    /// Compose a test engine with explicit backend, RTC adapter and bounded
+    /// SAS verification timeout using the system clock.
+    pub fn with_backends_verification_timeout(
+        backend: SharedBackend,
+        rtc: SharedRtcBackend,
+        verification_timeout: Duration,
+    ) -> Self {
+        Self::with_backends_clock_and_verification_timeout(
+            backend,
+            rtc,
+            Arc::new(SystemClock),
+            verification_timeout,
+        )
     }
 
     /// Compose an engine with explicit backends and keep a shared handle for
@@ -715,6 +802,17 @@ impl EngineHandler for RuntimeEngine {
                 .take();
             if let Some(handle) = handle {
                 let _ = handle.await;
+            }
+        })
+    }
+
+    fn connection_closed<'a>(&'a self, connection_id: u64) -> EngineFuture<'a, ()> {
+        Box::pin(async move {
+            let tx = self.inner.actor_tx.lock().expect("actor tx mutex").clone();
+            if let Some(tx) = tx {
+                let _ = tx
+                    .send(actor::ActorMsg::ConnectionClosed { connection_id })
+                    .await;
             }
         })
     }

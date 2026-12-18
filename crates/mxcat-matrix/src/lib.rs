@@ -20,6 +20,7 @@ pub mod sdk;
 pub mod secure_store;
 pub mod signaling;
 pub mod turn;
+pub mod verification;
 
 /// Whether this build links the production Matrix SDK adapter.
 pub const PRODUCTION_MATRIX: bool = cfg!(feature = "sdk");

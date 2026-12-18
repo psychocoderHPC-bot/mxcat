@@ -31,12 +31,14 @@ use super::backend::{
     DirectoryDevice, InboundEnrollment, InboundEvent, InboundProtocol, SharedBackend,
     TurnCredentialsLease,
 };
+use super::backend::{VerificationOutcome, VerificationSnapshot, VerificationStatus};
 use super::control::{ControlMessage, validate_binding};
 use super::rtc::{
     ManagedTurnProvider, RtcPeer, RtcRole, RtcSessionRequest, RtcStreamTransport, SharedRtcBackend,
     StreamByteStats,
 };
 use super::state::{AuthState, PendingApproval};
+use super::verify::{VerificationDecision, run_verification_driver};
 use super::{EngineError, ipc_error_from_core_code, proto};
 use crate::daemon::{EngineContext, JobContext, JobEventSender, JobRole, JobSpec};
 use crate::ipc::{DiscoveryOffer as IpcDiscoveryOffer, IpcError, IpcResult};
@@ -88,6 +90,42 @@ pub enum ActorMsg {
     ReserveSendFailed {
         attempt_id: core::AttemptId,
         detail: String,
+    },
+    VerificationStarted {
+        connection_id: u64,
+        device: String,
+        snapshot: VerificationSnapshot,
+        cancel: CancellationToken,
+        decisions_tx: mpsc::UnboundedSender<VerificationDecision>,
+        decisions_rx: mpsc::UnboundedReceiver<VerificationDecision>,
+        timeout_ms: u64,
+        reply: oneshot::Sender<Result<(), EngineError>>,
+    },
+    VerificationUpdate {
+        connection_id: u64,
+        outcome: VerificationOutcome,
+    },
+    VerificationQuery {
+        connection_id: u64,
+        device: String,
+        reply: oneshot::Sender<Result<VerificationOutcome, EngineError>>,
+    },
+    VerificationRespond {
+        connection_id: u64,
+        device: String,
+        confirm: bool,
+        reply: oneshot::Sender<Result<VerificationOutcome, EngineError>>,
+    },
+    VerificationCancel {
+        connection_id: u64,
+        device: String,
+        reply: oneshot::Sender<Result<(), EngineError>>,
+    },
+    VerificationFinish {
+        connection_id: u64,
+    },
+    ConnectionClosed {
+        connection_id: u64,
     },
     Tick,
     Shutdown {
@@ -314,6 +352,13 @@ struct ListenerInit {
 }
 
 /// Engine actor owning mutable core/job/session state.
+struct ActiveVerification {
+    device: String,
+    outcome: VerificationOutcome,
+    decisions: mpsc::UnboundedSender<VerificationDecision>,
+    cancel: CancellationToken,
+}
+
 pub struct Actor {
     backend: SharedBackend,
     rtc: SharedRtcBackend,
@@ -333,6 +378,7 @@ pub struct Actor {
     reserve_info: BTreeMap<String, (core::Port, CoreMode)>,
     grant_params: BTreeMap<CoreSessionId, GrantParams>,
     pending_discoveries: BTreeMap<String, PendingDiscovery>,
+    verifications: BTreeMap<u64, ActiveVerification>,
 }
 
 fn session_config() -> SessionConfig {
@@ -375,6 +421,7 @@ impl Actor {
             reserve_info: BTreeMap::new(),
             grant_params: BTreeMap::new(),
             pending_discoveries: BTreeMap::new(),
+            verifications: BTreeMap::new(),
         }
     }
 
@@ -474,12 +521,185 @@ impl Actor {
             ActorMsg::ReserveSendFailed { attempt_id, detail } => {
                 self.fail_attempt(attempt_id, EngineError::Network(detail));
             }
+            ActorMsg::VerificationStarted {
+                connection_id,
+                device,
+                snapshot,
+                cancel,
+                decisions_tx,
+                decisions_rx,
+                timeout_ms,
+                reply,
+            } => self.handle_verification_started(
+                connection_id,
+                device,
+                snapshot,
+                cancel,
+                decisions_tx,
+                decisions_rx,
+                timeout_ms,
+                reply,
+            ),
+            ActorMsg::VerificationUpdate {
+                connection_id,
+                outcome,
+            } => {
+                if let Some(entry) = self.verifications.get_mut(&connection_id) {
+                    entry.outcome = outcome;
+                }
+            }
+            ActorMsg::VerificationQuery {
+                connection_id,
+                device,
+                reply,
+            } => {
+                let result = match self.verifications.get(&connection_id) {
+                    None => Err(EngineError::NotFound(
+                        "no active verification request for this connection".into(),
+                    )),
+                    Some(entry) if entry.device != device => Err(EngineError::InvalidRequest(
+                        "device does not match the active verification request".into(),
+                    )),
+                    Some(entry) => Ok(entry.outcome.clone()),
+                };
+                let _ = reply.send(result);
+            }
+            ActorMsg::VerificationRespond {
+                connection_id,
+                device,
+                confirm,
+                reply,
+            } => self.handle_verification_respond(connection_id, device, confirm, reply),
+            ActorMsg::VerificationCancel {
+                connection_id,
+                device,
+                reply,
+            } => {
+                let result = match self.verifications.remove(&connection_id) {
+                    None => Ok(()),
+                    Some(entry) if entry.device != device => {
+                        self.verifications.insert(connection_id, entry);
+                        Err(EngineError::InvalidRequest(
+                            "device does not match the active verification request".into(),
+                        ))
+                    }
+                    Some(entry) => {
+                        entry.cancel.cancel();
+                        Ok(())
+                    }
+                };
+                let _ = reply.send(result);
+            }
+            ActorMsg::VerificationFinish { connection_id } => {
+                self.verifications.remove(&connection_id);
+            }
+            ActorMsg::ConnectionClosed { connection_id } => {
+                if let Some(entry) = self.verifications.remove(&connection_id) {
+                    entry.cancel.cancel();
+                }
+            }
             ActorMsg::Tick => self.on_tick(),
             ActorMsg::Shutdown { .. } => {}
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn handle_verification_started(
+        &mut self,
+        connection_id: u64,
+        device: String,
+        snapshot: VerificationSnapshot,
+        cancel: CancellationToken,
+        decisions_tx: mpsc::UnboundedSender<VerificationDecision>,
+        decisions_rx: mpsc::UnboundedReceiver<VerificationDecision>,
+        timeout_ms: u64,
+        reply: oneshot::Sender<Result<(), EngineError>>,
+    ) {
+        if let Some(old) = self.verifications.remove(&connection_id) {
+            old.cancel.cancel();
+        }
+        let entry = ActiveVerification {
+            device,
+            outcome: VerificationOutcome::Snapshot(snapshot.clone()),
+            decisions: decisions_tx,
+            cancel: cancel.clone(),
+        };
+        self.verifications.insert(connection_id, entry);
+        let backend = self.backend.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(run_verification_driver(
+            backend,
+            tx,
+            connection_id,
+            snapshot,
+            decisions_rx,
+            cancel,
+            timeout_ms,
+        ));
+        let _ = reply.send(Ok(()));
+    }
+
+    fn handle_verification_respond(
+        &mut self,
+        connection_id: u64,
+        device: String,
+        confirm: bool,
+        reply: oneshot::Sender<Result<VerificationOutcome, EngineError>>,
+    ) {
+        let Some(entry) = self.verifications.get(&connection_id) else {
+            let _ = reply.send(Err(EngineError::NotFound(
+                "no active verification request for this connection".into(),
+            )));
+            return;
+        };
+        if entry.device != device {
+            let _ = reply.send(Err(EngineError::InvalidRequest(
+                "device does not match the active verification request".into(),
+            )));
+            return;
+        }
+        if confirm
+            && !matches!(
+                &entry.outcome,
+                VerificationOutcome::Snapshot(VerificationSnapshot {
+                    status: VerificationStatus::Prompt(_),
+                    ..
+                })
+            )
+        {
+            let _ = reply.send(Err(EngineError::VerificationUnsupported(
+                "SAS symbols are not ready for confirmation".into(),
+            )));
+            return;
+        }
+        let (ack_tx, ack_rx) = oneshot::channel();
+        if entry
+            .decisions
+            .send(VerificationDecision {
+                confirm,
+                ack: ack_tx,
+            })
+            .is_err()
+        {
+            let _ = reply.send(Err(EngineError::Daemon(
+                "verification task is no longer running".into(),
+            )));
+            return;
+        }
+        tokio::spawn(async move {
+            let result = ack_rx.await.unwrap_or_else(|_| {
+                Err(EngineError::Daemon(
+                    "verification task stopped before replying".into(),
+                ))
+            });
+            let _ = reply.send(result);
+        });
+    }
+
     fn cleanup_all(&mut self) {
+        for (_, entry) in std::mem::take(&mut self.verifications) {
+            entry.cancel.cancel();
+        }
         let services: Vec<core::ServiceName> = self.listeners.keys().cloned().collect();
         for service in services {
             self.apply_input(

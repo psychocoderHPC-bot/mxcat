@@ -345,6 +345,18 @@ impl EngineHandler for MockEngine {
                 }),
                 EngineCommand::Approve { request } => Ok(IpcResult::Approved { request }),
                 EngineCommand::Deny { request } => Ok(IpcResult::Denied { request }),
+                EngineCommand::Verify { device } => Ok(IpcResult::VerifyWaiting {
+                    device,
+                    state: "requested".into(),
+                }),
+                EngineCommand::VerifyPoll { device, .. } => {
+                    Ok(IpcResult::VerifyCompleted { device })
+                }
+                EngineCommand::VerifyRespond { device, .. } => Ok(IpcResult::VerifyWaiting {
+                    device,
+                    state: "confirmed".into(),
+                }),
+                EngineCommand::VerifyCancel { device } => Ok(IpcResult::VerifyCancelled { device }),
                 EngineCommand::LoginPoll { login_id } => Ok(IpcResult::LoginPending {
                     login_id,
                     user: "@test:example.org".into(),
