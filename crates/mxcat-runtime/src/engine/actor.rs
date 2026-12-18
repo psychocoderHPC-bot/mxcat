@@ -41,6 +41,7 @@ use super::rtc::{
 use super::state::{AuthState, PendingApproval};
 use super::verify::{VerificationDecision, run_verification_driver};
 use super::{EngineError, ipc_error_from_core_code, proto};
+use crate::clock::{MonotonicInstant, SuspendAwareClock, sleep_until_monotonic};
 use crate::daemon::{EngineContext, JobContext, JobEventSender, JobRole, JobSpec};
 use crate::ipc::{DiscoveryOffer as IpcDiscoveryOffer, IpcError, IpcResult};
 use crate::store::{ApprovalState, AuditDecision, AuditLog, StateStore};
@@ -336,7 +337,7 @@ struct SessionEntry {
 struct PendingDiscovery {
     offers: BTreeMap<(String, String), IpcDiscoveryOffer>,
     reply: oneshot::Sender<Result<IpcResult, EngineError>>,
-    deadline: tokio::time::Instant,
+    deadline: Tick,
 }
 
 struct ConnectorInit {
@@ -378,8 +379,9 @@ pub struct Actor {
     shutdown: CancellationToken,
     tx: mpsc::Sender<ActorMsg>,
     clock: Arc<dyn mxcat_matrix::Clock>,
+    monotonic_clock: Arc<dyn SuspendAwareClock>,
+    monotonic_origin_ms: u64,
     store: Arc<Mutex<Option<Arc<dyn StateStore>>>>,
-    started_at: tokio::time::Instant,
     last_tick_ms: u64,
     machine: SessionMachine,
     jobs: BTreeMap<String, JobEntry>,
@@ -458,9 +460,11 @@ impl Actor {
         shutdown: CancellationToken,
         tx: mpsc::Sender<ActorMsg>,
         clock: Arc<dyn mxcat_matrix::Clock>,
+        monotonic_clock: Arc<dyn SuspendAwareClock>,
         store: Arc<Mutex<Option<Arc<dyn StateStore>>>>,
         machine: SessionMachine,
     ) -> Self {
+        let monotonic_origin_ms = monotonic_clock.now_millis();
         Self {
             backend,
             rtc,
@@ -469,8 +473,9 @@ impl Actor {
             shutdown,
             tx,
             clock,
+            monotonic_clock,
+            monotonic_origin_ms,
             store,
-            started_at: tokio::time::Instant::now(),
             last_tick_ms: 0,
             machine,
             jobs: BTreeMap::new(),
@@ -487,10 +492,9 @@ impl Actor {
 
     fn now_tick(&mut self) -> Tick {
         let millis = self
-            .started_at
-            .elapsed()
-            .as_millis()
-            .min(u128::from(u64::MAX)) as u64;
+            .monotonic_clock
+            .now_millis()
+            .saturating_sub(self.monotonic_origin_ms);
         let monotonic = millis.max(self.last_tick_ms);
         self.last_tick_ms = monotonic;
         Tick::from_millis(monotonic)
@@ -530,6 +534,9 @@ impl Actor {
     }
 
     async fn handle_message(&mut self, message: ActorMsg) {
+        if !matches!(&message, ActorMsg::Tick | ActorMsg::Shutdown { .. }) {
+            self.expire_overdue_before_dispatch();
+        }
         match message {
             ActorMsg::StartJob {
                 ctx,
@@ -705,6 +712,7 @@ impl Actor {
             decisions_rx,
             cancel,
             timeout_ms,
+            self.monotonic_clock.clone(),
         ));
         let _ = reply.send(Ok(()));
     }
@@ -1617,6 +1625,7 @@ impl Actor {
             self.tx.clone(),
             self.shutdown.child_token(),
             self.clock.clone(),
+            self.monotonic_clock.clone(),
             init,
             cmd_rx,
         );
@@ -1811,7 +1820,34 @@ impl Actor {
     }
 
     fn on_tick(&mut self) {
-        let now = tokio::time::Instant::now();
+        let now = self.now_tick();
+        self.run_timers(now);
+    }
+
+    /// Check overdue sessions and timers before dispatching or admitting work.
+    ///
+    /// A suspend/resume jump advances the suspend-aware clock without waking
+    /// tokio timers. Running the timer tick synchronously first ensures an
+    /// expired lease frees capacity and closes streams before a new
+    /// reservation, discovery offer, or other work is handled.
+    fn expire_overdue_before_dispatch(&mut self) {
+        let now = self.now_tick();
+        let discovery_overdue = self
+            .pending_discoveries
+            .values()
+            .any(|pending| pending.deadline <= now);
+        if discovery_overdue || self.machine.has_overdue_timers(now) {
+            self.run_timers(now);
+        }
+    }
+
+    fn run_timers(&mut self, now: Tick) {
+        self.expire_pending_discoveries(now);
+        self.schedule_turn_refreshes();
+        self.apply_input(Input::Timer(TimerTick::Tick), None);
+    }
+
+    fn expire_pending_discoveries(&mut self, now: Tick) {
         let expired: Vec<String> = self
             .pending_discoveries
             .iter()
@@ -1824,8 +1860,6 @@ impl Actor {
                 let _ = pending.reply.send(Ok(IpcResult::Discovered { services }));
             }
         }
-        self.schedule_turn_refreshes();
-        self.apply_input(Input::Timer(TimerTick::Tick), None);
     }
 
     fn schedule_turn_refreshes(&mut self) {
@@ -1913,12 +1947,13 @@ impl Actor {
                 self.spawn_send_protocol(&recipient, message, None);
             }
         }
+        let deadline = Tick::from_millis(self.now_tick().as_millis().saturating_add(timeout_ms));
         self.pending_discoveries.insert(
             request_id.as_str().to_owned(),
             PendingDiscovery {
                 offers: BTreeMap::new(),
                 reply,
-                deadline: tokio::time::Instant::now() + Duration::from_millis(timeout_ms),
+                deadline,
             },
         );
     }
@@ -2964,6 +2999,7 @@ impl Actor {
             self.tx.clone(),
             self.shutdown.child_token(),
             self.clock.clone(),
+            self.monotonic_clock.clone(),
             init,
             cmd_rx,
         );
@@ -4595,26 +4631,40 @@ async fn apply_remote_candidates(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_connector_driver(
     backend: SharedBackend,
     rtc: SharedRtcBackend,
     tx: mpsc::Sender<ActorMsg>,
     shutdown: CancellationToken,
     clock: Arc<dyn mxcat_matrix::Clock>,
+    monotonic_clock: Arc<dyn SuspendAwareClock>,
     init: ConnectorInit,
     cmd_rx: mpsc::Receiver<SessionCmd>,
 ) {
     tokio::spawn(async move {
-        run_connector_driver(backend, rtc, tx, shutdown, clock, init, cmd_rx).await;
+        run_connector_driver(
+            backend,
+            rtc,
+            tx,
+            shutdown,
+            clock,
+            monotonic_clock,
+            init,
+            cmd_rx,
+        )
+        .await;
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_connector_driver(
     backend: SharedBackend,
     rtc: SharedRtcBackend,
     tx: mpsc::Sender<ActorMsg>,
     shutdown: CancellationToken,
     clock: Arc<dyn mxcat_matrix::Clock>,
+    monotonic_clock: Arc<dyn SuspendAwareClock>,
     init: ConnectorInit,
     mut cmd_rx: mpsc::Receiver<SessionCmd>,
 ) {
@@ -4754,7 +4804,7 @@ async fn run_connector_driver(
         generation,
         init.attempt_id.clone(),
     );
-    let deadline = tokio::time::Instant::now() + init.handshake_timeout;
+    let deadline = MonotonicInstant::after(monotonic_clock.as_ref(), init.handshake_timeout);
     tracing::debug!(
         session_id = %session_id,
         generation = generation.get(),
@@ -4814,7 +4864,7 @@ async fn run_connector_driver(
                 | Some(SessionCmd::SendPong { .. })
                 | Some(SessionCmd::RefreshTurn { .. }) => {}
             },
-            () = tokio::time::sleep_until(deadline) => {
+            _ = sleep_until_monotonic(monotonic_clock.clone(), deadline) => {
                 tracing::debug!(
                     session_id = %session_id,
                     generation = generation.get(),
@@ -4898,17 +4948,15 @@ async fn run_connector_driver(
                 | Some(SessionCmd::SendPong { .. })
                 | Some(SessionCmd::RefreshTurn { .. }) => {}
             },
-            result = tokio::time::timeout_at(deadline, peer.wait_connected()) => break match result {
-                Ok(result) => result,
-                Err(_) => {
-                    tracing::debug!(
-                        session_id = %session_id,
-                        generation = generation.get(),
-                        peer_device = %init.peer_device,
-                        "handshake deadline reached waiting for RTC transport connection"
-                    );
-                    Err(EngineError::Negotiation("handshake timed out".into()))
-                }
+            result = peer.wait_connected() => break result,
+            _ = sleep_until_monotonic(monotonic_clock.clone(), deadline) => {
+                tracing::debug!(
+                    session_id = %session_id,
+                    generation = generation.get(),
+                    peer_device = %init.peer_device,
+                    "handshake deadline reached waiting for RTC transport connection"
+                );
+                break Err(EngineError::Negotiation("handshake timed out".into()));
             },
         }
     };
@@ -5049,17 +5097,15 @@ async fn run_connector_driver(
                 | Some(SessionCmd::SendPong { .. })
                 | Some(SessionCmd::RefreshTurn { .. }) => {}
             },
-            result = tokio::time::timeout_at(deadline, peer.control_channel()) => break match result {
-                Ok(result) => result,
-                Err(_) => {
-                    tracing::debug!(
-                        session_id = %session_id,
-                        generation = generation.get(),
-                        peer_device = %init.peer_device,
-                        "handshake deadline reached waiting for control channel"
-                    );
-                    Err(EngineError::Negotiation("control channel timed out".into()))
-                }
+            result = peer.control_channel() => break result,
+            _ = sleep_until_monotonic(monotonic_clock.clone(), deadline) => {
+                tracing::debug!(
+                    session_id = %session_id,
+                    generation = generation.get(),
+                    peer_device = %init.peer_device,
+                    "handshake deadline reached waiting for control channel"
+                );
+                break Err(EngineError::Negotiation("control channel timed out".into()));
             },
         }
     };
@@ -5265,7 +5311,7 @@ async fn run_connector_driver(
                     return;
                 }
             },
-            () = tokio::time::sleep_until(deadline) => {
+            _ = sleep_until_monotonic(monotonic_clock.clone(), deadline) => {
                 tracing::debug!(
                     session_id = %session_id,
                     generation = generation.get(),
@@ -5530,26 +5576,40 @@ async fn run_connector_driver(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_listener_driver(
     backend: SharedBackend,
     rtc: SharedRtcBackend,
     tx: mpsc::Sender<ActorMsg>,
     shutdown: CancellationToken,
     clock: Arc<dyn mxcat_matrix::Clock>,
+    monotonic_clock: Arc<dyn SuspendAwareClock>,
     init: ListenerInit,
     cmd_rx: mpsc::Receiver<SessionCmd>,
 ) {
     tokio::spawn(async move {
-        run_listener_driver(backend, rtc, tx, shutdown, clock, init, cmd_rx).await;
+        run_listener_driver(
+            backend,
+            rtc,
+            tx,
+            shutdown,
+            clock,
+            monotonic_clock,
+            init,
+            cmd_rx,
+        )
+        .await;
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_listener_driver(
     backend: SharedBackend,
     rtc: SharedRtcBackend,
     tx: mpsc::Sender<ActorMsg>,
     shutdown: CancellationToken,
     clock: Arc<dyn mxcat_matrix::Clock>,
+    monotonic_clock: Arc<dyn SuspendAwareClock>,
     init: ListenerInit,
     mut cmd_rx: mpsc::Receiver<SessionCmd>,
 ) {
@@ -5715,7 +5775,7 @@ async fn run_listener_driver(
         generation,
         init.attempt_id.clone(),
     );
-    let deadline = tokio::time::Instant::now() + init.handshake_timeout;
+    let deadline = MonotonicInstant::after(monotonic_clock.as_ref(), init.handshake_timeout);
     tracing::debug!(
         session_id = %session_id,
         generation = generation.get(),
@@ -5764,17 +5824,15 @@ async fn run_listener_driver(
                 | Some(SessionCmd::SendPong { .. })
                 | Some(SessionCmd::RefreshTurn { .. }) => {}
             },
-            result = tokio::time::timeout_at(deadline, peer.wait_connected()) => break match result {
-                Ok(result) => result,
-                Err(_) => {
-                    tracing::debug!(
-                        session_id = %session_id,
-                        generation = generation.get(),
-                        peer_device = %init.peer,
-                        "handshake deadline reached waiting for RTC transport connection"
-                    );
-                    Err(EngineError::Negotiation("handshake timed out".into()))
-                }
+            result = peer.wait_connected() => break result,
+            _ = sleep_until_monotonic(monotonic_clock.clone(), deadline) => {
+                tracing::debug!(
+                    session_id = %session_id,
+                    generation = generation.get(),
+                    peer_device = %init.peer,
+                    "handshake deadline reached waiting for RTC transport connection"
+                );
+                break Err(EngineError::Negotiation("handshake timed out".into()));
             },
         }
     };
@@ -5915,17 +5973,15 @@ async fn run_listener_driver(
                 | Some(SessionCmd::SendPong { .. })
                 | Some(SessionCmd::RefreshTurn { .. }) => {}
             },
-            result = tokio::time::timeout_at(deadline, peer.control_channel()) => break match result {
-                Ok(result) => result,
-                Err(_) => {
-                    tracing::debug!(
-                        session_id = %session_id,
-                        generation = generation.get(),
-                        peer_device = %init.peer,
-                        "handshake deadline reached waiting for control channel"
-                    );
-                    Err(EngineError::Negotiation("control channel timed out".into()))
-                }
+            result = peer.control_channel() => break result,
+            _ = sleep_until_monotonic(monotonic_clock.clone(), deadline) => {
+                tracing::debug!(
+                    session_id = %session_id,
+                    generation = generation.get(),
+                    peer_device = %init.peer,
+                    "handshake deadline reached waiting for control channel"
+                );
+                break Err(EngineError::Negotiation("control channel timed out".into()));
             },
         }
     };
@@ -6090,7 +6146,7 @@ async fn run_listener_driver(
                     return;
                 }
             },
-            () = tokio::time::sleep_until(deadline) => {
+            _ = sleep_until_monotonic(monotonic_clock.clone(), deadline) => {
                 tracing::debug!(
                     session_id = %session_id,
                     generation = generation.get(),

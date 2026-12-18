@@ -86,7 +86,10 @@ current crate dependency and Cargo may report it as unused. The removed Go
 implementations and the excluded Rust candidates do not appear in `Cargo.lock`.
 Later milestones did not change the pinned `matrix-sdk` or `webrtc` versions;
 they rely on the existing `nix` 0.31.4, `clap_complete` 4.6.12,
-`clap_mangen` 0.3.4 and `roff` 1.1.1 lock entries.
+`clap_mangen` 0.3.4 and `roff` 1.1.1 lock entries. `mxcat-runtime` enables
+the existing `nix` 0.31.4 `time` feature for `ClockId::CLOCK_BOOTTIME`; this
+adds no package or version and keeps `#![forbid(unsafe_code)]` without custom
+FFI.
 
 `tools/feasibility` is an original MPL-2.0 workspace crate (`mxcat-feasibility`)
 with no default dependencies. Its non-default `backends` feature pulls the

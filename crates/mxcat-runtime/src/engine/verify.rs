@@ -7,6 +7,7 @@
 //! snapshots to the actor and never calls `confirm` without an explicit user
 //! decision.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
@@ -18,6 +19,7 @@ use super::backend::{
     SharedBackend, VerificationCancelKind, VerificationFailure, VerificationFailureKind,
     VerificationOutcome, VerificationSnapshot, VerificationStatus,
 };
+use crate::clock::{MonotonicInstant, SuspendAwareClock, sleep_until_monotonic};
 
 /// Default bounded verification deadline (120 s).
 pub const DEFAULT_VERIFICATION_TIMEOUT_MS: u64 = 120_000;
@@ -117,14 +119,15 @@ async fn poll_with_deadline(
     backend: &SharedBackend,
     verification_id: &str,
     cancel: &CancellationToken,
-    deadline: tokio::time::Instant,
+    clock: Arc<dyn SuspendAwareClock>,
+    deadline: MonotonicInstant,
 ) -> Result<VerificationSnapshot, EngineError> {
     tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(EngineError::VerificationCancelled(
             "verification cancelled by the local client".into(),
         )),
-        _ = tokio::time::sleep_until(deadline) => Err(EngineError::VerificationTimeout(
+        _ = sleep_until_monotonic(clock, deadline) => Err(EngineError::VerificationTimeout(
             "verification timed out waiting for the other device".into(),
         )),
         result = backend.verification_poll(verification_id.to_owned()) => result,
@@ -135,14 +138,15 @@ async fn confirm_with_deadline(
     backend: &SharedBackend,
     verification_id: &str,
     cancel: &CancellationToken,
-    deadline: tokio::time::Instant,
+    clock: Arc<dyn SuspendAwareClock>,
+    deadline: MonotonicInstant,
 ) -> Result<VerificationSnapshot, EngineError> {
     tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(EngineError::VerificationCancelled(
             "verification cancelled by the local client".into(),
         )),
-        _ = tokio::time::sleep_until(deadline) => Err(EngineError::VerificationTimeout(
+        _ = sleep_until_monotonic(clock, deadline) => Err(EngineError::VerificationTimeout(
             "verification timed out waiting for confirmation".into(),
         )),
         result = backend.verification_confirm(verification_id.to_owned()) => result,
@@ -153,14 +157,15 @@ async fn mismatch_with_deadline(
     backend: &SharedBackend,
     verification_id: &str,
     cancel: &CancellationToken,
-    deadline: tokio::time::Instant,
+    clock: Arc<dyn SuspendAwareClock>,
+    deadline: MonotonicInstant,
 ) -> Result<VerificationSnapshot, EngineError> {
     tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(EngineError::VerificationCancelled(
             "verification cancelled by the local client".into(),
         )),
-        _ = tokio::time::sleep_until(deadline) => Err(EngineError::VerificationTimeout(
+        _ = sleep_until_monotonic(clock, deadline) => Err(EngineError::VerificationTimeout(
             "verification timed out while cancelling a mismatch".into(),
         )),
         result = backend.verification_mismatch(verification_id.to_owned()) => result,
@@ -168,6 +173,7 @@ async fn mismatch_with_deadline(
 }
 
 /// Runs one verification flow until terminal state, cancellation or timeout.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_verification_driver(
     backend: SharedBackend,
     tx: mpsc::Sender<ActorMsg>,
@@ -176,9 +182,13 @@ pub(crate) async fn run_verification_driver(
     mut decisions: mpsc::UnboundedReceiver<VerificationDecision>,
     cancel: CancellationToken,
     timeout_ms: u64,
+    monotonic_clock: Arc<dyn SuspendAwareClock>,
 ) {
     let poll_interval = Duration::from_millis(VERIFICATION_POLL_INTERVAL_MS);
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms.max(1));
+    let deadline = MonotonicInstant::after(
+        monotonic_clock.as_ref(),
+        Duration::from_millis(timeout_ms.max(1)),
+    );
     let outcome = loop {
         let _ = tx
             .send(ActorMsg::VerificationUpdate {
@@ -217,6 +227,7 @@ pub(crate) async fn run_verification_driver(
                                 &backend,
                                 &verification_id,
                                 &cancel,
+                                monotonic_clock.clone(),
                                 deadline,
                             )
                             .await
@@ -254,6 +265,7 @@ pub(crate) async fn run_verification_driver(
                                 &backend,
                                 &verification_id,
                                 &cancel,
+                                monotonic_clock.clone(),
                                 deadline,
                             )
                             .await
@@ -280,7 +292,14 @@ pub(crate) async fn run_verification_driver(
                         }
                     }
                     _ = tokio::time::sleep(poll_interval) => {
-                        match poll_with_deadline(&backend, &verification_id, &cancel, deadline).await
+                        match poll_with_deadline(
+                            &backend,
+                            &verification_id,
+                            &cancel,
+                            monotonic_clock.clone(),
+                            deadline,
+                        )
+                        .await
                         {
                             Ok(next) => snapshot = next,
                             Err(error) => {
@@ -290,7 +309,7 @@ pub(crate) async fn run_verification_driver(
                             }
                         }
                     }
-                    _ = tokio::time::sleep_until(deadline) => {
+                    _ = sleep_until_monotonic(monotonic_clock.clone(), deadline) => {
                         cancel_backend(&backend, &verification_id).await;
                         break VerificationOutcome::Failed(timeout_failure(
                             "verification timed out waiting for confirmation",
@@ -328,6 +347,7 @@ pub(crate) async fn run_verification_driver(
                             &backend,
                             &verification_id,
                             &cancel,
+                            monotonic_clock.clone(),
                             deadline,
                         )
                         .await;
@@ -340,7 +360,14 @@ pub(crate) async fn run_verification_driver(
                         break VerificationOutcome::Failed(failure);
                     }
                     _ = tokio::time::sleep(poll_interval) => {
-                        match poll_with_deadline(&backend, &verification_id, &cancel, deadline).await
+                        match poll_with_deadline(
+                            &backend,
+                            &verification_id,
+                            &cancel,
+                            monotonic_clock.clone(),
+                            deadline,
+                        )
+                        .await
                         {
                             Ok(next) => snapshot = next,
                             Err(error) => {
@@ -350,7 +377,7 @@ pub(crate) async fn run_verification_driver(
                             }
                         }
                     }
-                    _ = tokio::time::sleep_until(deadline) => {
+                    _ = sleep_until_monotonic(monotonic_clock.clone(), deadline) => {
                         cancel_backend(&backend, &verification_id).await;
                         break VerificationOutcome::Failed(timeout_failure(
                             "verification timed out waiting for the other device",

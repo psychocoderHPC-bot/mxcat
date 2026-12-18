@@ -23,7 +23,7 @@ mxcat-rtc = { path = "../mxcat-rtc" }
 mxcat-tcp = { path = "../mxcat-tcp" }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 hex.workspace = true
-nix = { version = "=0.31.4", features = ["fs", "net", "user"] }
+nix = { version = "=0.31.4", features = ["fs", "net", "time", "user"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

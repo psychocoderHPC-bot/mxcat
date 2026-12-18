@@ -20,6 +20,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use crate::clock::{self, SuspendAwareClock};
 use crate::daemon::{
     EngineCommand, EngineContext, EngineFuture, EngineHandler, JobContext, JobEventSender, JobSpec,
 };
@@ -427,6 +428,7 @@ pub struct EngineInner {
     start_lock: tokio::sync::Mutex<()>,
     refresh_lock: tokio::sync::Mutex<()>,
     clock: Arc<dyn mxcat_matrix::Clock>,
+    monotonic_clock: Arc<dyn SuspendAwareClock>,
     pub(crate) store: Arc<Mutex<Option<Arc<dyn crate::store::StateStore>>>>,
     pub(crate) verification_timeout_ms: u64,
 }
@@ -467,6 +469,7 @@ impl EngineInner {
             self.shutdown_token.clone(),
             tx.clone(),
             self.clock.clone(),
+            self.monotonic_clock.clone(),
             self.store.clone(),
             mxcat_core::SessionMachine::with_request_namespace(namespace),
         );
@@ -537,27 +540,57 @@ impl RuntimeEngine {
         Self::with_backends_and_clock(backend, rtc, Arc::new(SystemClock))
     }
 
-    /// Compose an engine with explicit backends and an injected clock for
+    /// Compose an engine with explicit backends and an injected wall clock for
     /// deterministic login scheduling tests.
     pub fn with_backends_and_clock(
         backend: SharedBackend,
         rtc: SharedRtcBackend,
         clock: Arc<dyn mxcat_matrix::Clock>,
     ) -> Self {
-        Self::with_backends_clock_and_verification_timeout(
+        Self::with_backends_and_clocks(backend, rtc, clock, Arc::new(clock::SystemSuspendClock))
+    }
+
+    /// Compose an engine with explicit backends and injected wall and
+    /// suspend-aware monotonic clocks for deterministic timer tests.
+    pub fn with_backends_and_clocks(
+        backend: SharedBackend,
+        rtc: SharedRtcBackend,
+        clock: Arc<dyn mxcat_matrix::Clock>,
+        monotonic_clock: Arc<dyn SuspendAwareClock>,
+    ) -> Self {
+        Self::with_backends_clocks_and_verification_timeout(
             backend,
             rtc,
             clock,
+            monotonic_clock,
             Duration::from_millis(verify::DEFAULT_VERIFICATION_TIMEOUT_MS),
         )
     }
 
-    /// Compose a test engine with explicit backend, RTC adapter, clock and
-    /// bounded SAS verification timeout.
+    /// Compose a test engine with explicit backend, RTC adapter, wall clock and
+    /// bounded SAS verification timeout using the system suspend-aware clock.
     pub fn with_backends_clock_and_verification_timeout(
         backend: SharedBackend,
         rtc: SharedRtcBackend,
         clock: Arc<dyn mxcat_matrix::Clock>,
+        verification_timeout: Duration,
+    ) -> Self {
+        Self::with_backends_clocks_and_verification_timeout(
+            backend,
+            rtc,
+            clock,
+            Arc::new(clock::SystemSuspendClock),
+            verification_timeout,
+        )
+    }
+
+    /// Compose a test engine with explicit backend, RTC adapter, wall and
+    /// suspend-aware monotonic clocks and bounded SAS verification timeout.
+    pub fn with_backends_clocks_and_verification_timeout(
+        backend: SharedBackend,
+        rtc: SharedRtcBackend,
+        clock: Arc<dyn mxcat_matrix::Clock>,
+        monotonic_clock: Arc<dyn SuspendAwareClock>,
         verification_timeout: Duration,
     ) -> Self {
         Self {
@@ -573,6 +606,7 @@ impl RuntimeEngine {
                 start_lock: tokio::sync::Mutex::new(()),
                 refresh_lock: tokio::sync::Mutex::new(()),
                 clock,
+                monotonic_clock,
                 store: Arc::new(Mutex::new(None)),
                 verification_timeout_ms: u64::try_from(verification_timeout.as_millis())
                     .unwrap_or(u64::MAX)

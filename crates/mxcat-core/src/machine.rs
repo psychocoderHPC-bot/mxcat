@@ -1410,6 +1410,68 @@ impl SessionMachine {
         Some(record.spec.mode.max_clients().saturating_sub(occupied))
     }
 
+    /// Whether any reducer timer is overdue at `now`.
+    ///
+    /// Adapters use this after a monotonic clock jump, such as suspend/resume,
+    /// to run a timer tick before dispatching or admitting new work.
+    pub fn has_overdue_timers(&self, now: Tick) -> bool {
+        if self
+            .control_plane
+            .grace_deadline()
+            .is_some_and(|deadline| now.as_millis() >= deadline.as_millis())
+        {
+            return true;
+        }
+        for admission in self.admissions.values() {
+            match admission.state {
+                AdmissionState::Reserved | AdmissionState::Negotiating => {
+                    if admission
+                        .handshake_deadline
+                        .is_some_and(|deadline| now >= deadline)
+                    {
+                        return true;
+                    }
+                }
+                AdmissionState::Authorizing => {
+                    if admission
+                        .authorizing_deadline
+                        .is_some_and(|deadline| now >= deadline)
+                    {
+                        return true;
+                    }
+                }
+                AdmissionState::Active => {
+                    if let Some(lease) = admission.lease.as_ref() {
+                        let now_ms = now.as_millis();
+                        if now_ms >= lease.release_deadline().as_millis()
+                            || now_ms >= lease.suspect_deadline().as_millis()
+                            || now_ms >= lease.next_ping_at().as_millis()
+                        {
+                            return true;
+                        }
+                    }
+                }
+                AdmissionState::Available | AdmissionState::Closed => {}
+            }
+        }
+        for attempt in self.attempts.values() {
+            match &attempt.phase {
+                ConnectPhase::Discovering { deadline, .. } => {
+                    if now >= *deadline {
+                        return true;
+                    }
+                }
+                ConnectPhase::WaitingBusy { retry_at, .. } => {
+                    if now >= *retry_at || now >= attempt.wait_deadline {
+                        return true;
+                    }
+                }
+                ConnectPhase::Reserving { .. } => {}
+            }
+        }
+        false
+    }
+
     /// Pending connect attempts keyed by attempt identifier.
     pub const fn attempts(&self) -> &BTreeMap<AttemptId, PendingAttempt> {
         &self.attempts

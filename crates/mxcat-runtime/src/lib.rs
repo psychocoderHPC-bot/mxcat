@@ -10,12 +10,17 @@
 
 #![forbid(unsafe_code)]
 
+pub mod clock;
 pub mod daemon;
 pub mod engine;
 pub mod ipc;
 pub mod shutdown;
 pub mod store;
 
+pub use clock::{
+    MonotonicInstant, SUSPEND_WAKE_SLICE, SuspendAwareClock, SystemSuspendClock,
+    sleep_until_monotonic, system_now_millis,
+};
 pub use daemon::{
     Daemon, DaemonConfig, DaemonError, DaemonExitReason, DaemonExitReport, DaemonLock,
     EngineCommand, EngineContext, EngineFuture, EngineHandler, JobContext, JobEventSender,
