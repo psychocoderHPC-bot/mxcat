@@ -94,7 +94,7 @@ For non-commentable files, use adjacent `.license` sidecars or a narrow annotati
 
 Documentation should:
 
-- Describe current status honestly, including implemented mechanisms (filtered sync loop, login method selection, homeserver override, TURN refresh scheduling, encrypted enrollment transport and bounded audit log), pending live Matrix/sync/enrollment/STUN/TURN verification, the post-sync privacy guard and unmet persistence-before-callback check, passphrase-store/no-keyring behavior, unrendered broad-scope warning and doctor privacy-mode gap, and Android app deferral with the passed arm64 workspace compile probe.
+- Describe current status honestly, including implemented mechanisms (filtered sync loop, login method selection, homeserver override, TURN refresh scheduling, encrypted enrollment transport and bounded audit log), pending live Matrix/sync/enrollment/STUN/TURN verification, the post-sync privacy guard with verified local persistence-before-callback harness tests and the remaining hostile-content-to-SQLite limitation (live server/store inspection and restart timeline pending, dedicated account recommended), passphrase-store/no-keyring behavior, unrendered broad-scope warning and doctor privacy-mode gap, and Android app deferral with the passed arm64 workspace compile probe.
 - Use the exact CLI commands, options, defaults, exit codes, and field names from the implementation and [docs/cli.md](docs/cli.md). Do not present an unimplemented flag or live path as working.
 - Avoid real homeserver names, credentials, tokens, private addresses, actual QR codes, or captured personal data in examples.
 - Keep Markdown links relative and valid. Add new pages to the README documentation list when appropriate.
