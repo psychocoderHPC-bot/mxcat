@@ -58,6 +58,14 @@ pub use sync::{
 
 use state::AuthState;
 
+/// Canonical strict-isolation refusal message shared by the daemon and engine.
+pub(crate) const STRICT_ISOLATION_REFUSED_MESSAGE: &str = "strict server-enforced isolation was requested, but mxcat can only obtain broad Matrix Client-Server login tokens (for example urn:matrix:client:api:*) and cannot verify server-side to-device-only enforcement; use a dedicated Matrix account without personal rooms for account-level isolation";
+
+/// Build the exact fail-closed strict-isolation refusal IPC error.
+pub(crate) fn strict_isolation_refusal() -> IpcError {
+    EngineError::StrictIsolationRefused(STRICT_ISOLATION_REFUSED_MESSAGE.to_owned()).to_ipc_error()
+}
+
 /// Engine failure carrying a stable IPC code and exit status mapping.
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {

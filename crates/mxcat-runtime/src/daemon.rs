@@ -245,6 +245,9 @@ pub struct EngineContext {
     pub connection_id: u64,
     /// Verified peer UID.
     pub peer_uid: u32,
+    /// Daemon-configured strict-isolation login policy (authoritative even
+    /// when a legacy/raw Login frame omits its request field).
+    pub strict_isolation: bool,
 }
 
 impl fmt::Debug for EngineContext {
@@ -253,6 +256,7 @@ impl fmt::Debug for EngineContext {
             .field("profile", &self.profile)
             .field("connection_id", &self.connection_id)
             .field("peer_uid", &self.peer_uid)
+            .field("strict_isolation", &self.strict_isolation)
             .finish()
     }
 }
@@ -736,6 +740,9 @@ pub struct DaemonConfig {
     pub shutdown_timeout: Duration,
     /// Install SIGINT/SIGTERM handlers (explicit foreground daemon mode).
     pub install_signal_handlers: bool,
+    /// Authoritative daemon policy: refuse broad-scope login tokens whenever
+    /// strict isolation is configured, including for raw/legacy IPC frames.
+    pub strict_isolation: bool,
 }
 
 impl fmt::Debug for DaemonConfig {
@@ -748,6 +755,7 @@ impl fmt::Debug for DaemonConfig {
             .field("event_buffer", &self.event_buffer)
             .field("shutdown_timeout", &self.shutdown_timeout)
             .field("install_signal_handlers", &self.install_signal_handlers)
+            .field("strict_isolation", &self.strict_isolation)
             .finish()
     }
 }
@@ -768,6 +776,7 @@ impl DaemonConfig {
             event_buffer: crate::ipc::CONNECTION_EVENT_BUFFER,
             shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
             install_signal_handlers: false,
+            strict_isolation: false,
         })
     }
 
@@ -793,6 +802,14 @@ impl DaemonConfig {
     /// Override idle timeout.
     pub fn with_idle_timeout(mut self, timeout: Duration) -> Self {
         self.idle_timeout = timeout;
+        self
+    }
+
+    /// Set the authoritative strict-isolation login policy from resolved
+    /// profile configuration.
+    #[must_use]
+    pub fn with_strict_isolation(mut self, strict_isolation: bool) -> Self {
+        self.strict_isolation = strict_isolation;
         self
     }
 }
@@ -930,6 +947,7 @@ impl DaemonState {
             store: self.store.clone(),
             connection_id: ctx.connection_id,
             peer_uid: ctx.peer_uid,
+            strict_isolation: self.config.strict_isolation,
         }
     }
 
@@ -1107,6 +1125,11 @@ impl IpcConnectionHandler for DaemonHandler {
                             ExitStatus::InvalidInput,
                             false,
                         ))
+                    } else if strict_isolation || self.state.config.strict_isolation {
+                        // Daemon config is authoritative: a legacy/raw Login
+                        // frame omitting the field defaults to false and must
+                        // still be refused before store unlock or authorization.
+                        Err(crate::engine::strict_isolation_refusal())
                     } else {
                         self.state
                             .engine
@@ -1116,7 +1139,7 @@ impl IpcConnectionHandler for DaemonHandler {
                                     user,
                                     homeserver,
                                     passphrase,
-                                    strict_isolation,
+                                    strict_isolation: false,
                                 },
                             )
                             .await

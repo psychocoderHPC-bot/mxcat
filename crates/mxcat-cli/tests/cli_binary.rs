@@ -14,7 +14,9 @@ use std::process::{Command, Output as ProcessOutput, Stdio};
 use std::time::Duration;
 
 use common::*;
-use mxcat_runtime::{IpcClient, IpcResult};
+use mxcat_runtime::{
+    IpcClient, IpcResponse, IpcResult, ResponseFrame, read_frame_bytes, write_frame_body,
+};
 use serde_json::Value;
 
 fn build_rt() -> tokio::runtime::Runtime {
@@ -372,6 +374,154 @@ fn foreground_daemon_ping_status_doctor_and_graceful_shutdown() {
     assert!(wait_until(Duration::from_secs(2), || !pid_running(
         child.id()
     )));
+}
+
+#[test]
+fn daemon_privacy_config_strict_isolation_is_authoritative_for_legacy_ipc_and_doctor() {
+    let env = TestEnv::new();
+    let rt = build_rt();
+    let paths = env.paths("default");
+    let config_dir = env.config_home.join("mxcat");
+    fs::create_dir_all(&config_dir).expect("create config dir");
+    set_mode(&config_dir, 0o700);
+    let config_path = config_dir.join("config.toml");
+    fs::write(&config_path, "[privacy]\nstrict_isolation = true\n").expect("write config");
+    set_mode(&config_path, 0o600);
+
+    let mut command = Command::new(mxcat_bin());
+    env.configure_command(&mut command);
+    let mut child = command
+        .args(["--profile", "default", "daemon"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn foreground daemon");
+    let mut guard = PidGuard::new(child.id());
+    assert!(
+        wait_for_socket(&paths, Duration::from_secs(5)),
+        "daemon socket not ready"
+    );
+
+    let raw_paths = paths.clone();
+    let error = rt.block_on(async move {
+        let legacy = serde_json::json!({
+            "protocol": 1,
+            "id": "legacy-config-strict-login",
+            "required_features": ["login.device-code.v1"],
+            "request": {"op": "login", "user": "@you:example.org"},
+        });
+        let body = serde_json::to_vec(&legacy).expect("encode legacy frame");
+        let mut stream = tokio::net::UnixStream::connect(&raw_paths.socket_path)
+            .await
+            .expect("connect raw IPC");
+        write_frame_body(&mut stream, &body)
+            .await
+            .expect("write legacy frame");
+        let response_body = read_frame_bytes(&mut stream)
+            .await
+            .expect("read legacy response");
+        let response: ResponseFrame =
+            serde_json::from_slice(&response_body).expect("decode response frame");
+        match response {
+            ResponseFrame {
+                response: IpcResponse::Error { error },
+                ..
+            } => error,
+            other => panic!("expected error response, got {other:?}"),
+        }
+    });
+    assert_eq!(error.code, "STRICT_ISOLATION_REFUSED");
+    assert_eq!(error.exit_code(), 10);
+    assert!(
+        error.message.contains("dedicated Matrix account"),
+        "message: {}",
+        error.message
+    );
+    assert!(
+        error
+            .recovery
+            .as_deref()
+            .is_some_and(|recovery| recovery.contains("dedicated Matrix account"))
+    );
+
+    let doctor = env.run(&["--profile", "default", "--json", "doctor"]);
+    let event = assert_result_json(&doctor, "doctor");
+    let message = event["message"].as_str().unwrap();
+    assert!(
+        message.contains("isolation_mode: strict_isolation_refused"),
+        "message: {message}"
+    );
+    assert!(message.contains("strict_isolation=unsupported_refused"));
+
+    send_signal(child.id(), "TERM");
+    let status = wait_child(&mut child, Duration::from_secs(5)).expect("daemon did not exit");
+    assert!(status.success(), "daemon exit status: {status:?}");
+    guard.disarm();
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut stdout)
+        .unwrap();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(stdout.is_empty(), "daemon stdout: {stdout}");
+    assert!(stderr.is_empty(), "daemon stderr: {stderr}");
+    assert!(wait_until(Duration::from_secs(2), || !paths
+        .socket_path
+        .exists()));
+}
+
+#[test]
+fn daemon_login_explicit_strict_isolation_refuses_without_config_policy() {
+    let env = TestEnv::new();
+    let rt = build_rt();
+    let paths = env.paths("default");
+    let output = env.run(&[
+        "--json",
+        "login",
+        "--user",
+        "@you:example.org",
+        "--strict-isolation",
+    ]);
+    assert_eq!(
+        output.status.code(),
+        Some(10),
+        "stderr: {}",
+        output_text(&output).1
+    );
+    let (stdout, stderr) = output_text(&output);
+    let events = json_lines(&stdout);
+    assert_eq!(events.len(), 1, "stdout: {stdout}");
+    assert_eq!(events[0]["action"].as_str(), Some("warning"));
+    let errors = json_lines(&stderr);
+    assert_eq!(errors.len(), 1, "stderr: {stderr}");
+    assert_eq!(errors[0]["code"].as_str(), Some("STRICT_ISOLATION_REFUSED"));
+    assert_eq!(errors[0]["exit_status"].as_i64(), Some(10));
+    assert!(
+        errors[0]["recovery"]
+            .as_str()
+            .is_some_and(|recovery| recovery.contains("dedicated Matrix account"))
+    );
+    assert!(
+        wait_for_socket(&paths, Duration::from_secs(2)),
+        "auto-started daemon socket missing"
+    );
+    let pid = daemon_pid(&rt, &paths);
+    let mut guard = PidGuard::new(pid);
+    send_signal(pid, "TERM");
+    assert!(wait_until(Duration::from_secs(5), || !paths
+        .socket_path
+        .exists()));
+    assert!(wait_until(Duration::from_secs(3), || !pid_running(pid)));
+    guard.disarm();
 }
 
 #[test]

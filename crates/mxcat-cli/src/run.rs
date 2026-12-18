@@ -217,7 +217,7 @@ async fn run_daemon(settings: ResolvedSettings, output: Output) -> i32 {
             }
         };
     let config = match DaemonConfig::foreground(paths) {
-        Ok(config) => config,
+        Ok(config) => config.with_strict_isolation(settings.privacy.strict_isolation),
         Err(error) => {
             let ipc = client::daemon_error_to_ipc(error);
             let event = render::error_event_from_ipc(&ipc);

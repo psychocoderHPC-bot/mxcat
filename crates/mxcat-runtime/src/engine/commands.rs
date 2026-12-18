@@ -247,10 +247,9 @@ async fn login(
         ),
         None => None,
     };
-    if strict_isolation {
+    if strict_isolation || ctx.strict_isolation {
         return Err(EngineError::StrictIsolationRefused(
-            "strict server-enforced isolation was requested, but mxcat can only obtain broad Matrix Client-Server login tokens (for example urn:matrix:client:api:*) and cannot verify server-side to-device-only enforcement; use a dedicated Matrix account without personal rooms for account-level isolation"
-                .into(),
+            super::STRICT_ISOLATION_REFUSED_MESSAGE.to_owned(),
         ));
     }
     if let Some(passphrase) = passphrase {
@@ -1355,7 +1354,11 @@ async fn doctor(
     });
     let report = mxcat_matrix::privacy::PrivacyReport::default_report();
     let privacy_mode = "filtered_sync_only".to_owned();
-    let isolation_mode = "standard".to_owned();
+    let isolation_mode = if ctx.strict_isolation {
+        "strict_isolation_refused".to_owned()
+    } else {
+        "standard".to_owned()
+    };
     let token_mode = "broad_oauth_client_scope".to_owned();
     checks.push(DoctorCheck {
         name: "privacy_mode".into(),

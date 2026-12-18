@@ -49,9 +49,13 @@ level = "warn"
 
 [privacy]
 # When true, mxcat login refuses the general broad-scope Matrix token with
-# STRICT_ISOLATION_REFUSED and explains the dedicated-account option. mxcat
-# cannot obtain or verify a server-enforced to-device-only token; use a
-# dedicated Matrix account without personal rooms for account-level isolation.
+# STRICT_ISOLATION_REFUSED and explains the dedicated-account option before
+# store unlock or backend authorization. The daemon loads the selected
+# profile's value at startup as authoritative login policy, so legacy/raw IPC
+# Login frames omitting the field cannot bypass it; restart a running daemon
+# after changing this value. mxcat cannot obtain or verify a server-enforced
+# to-device-only token; use a dedicated Matrix account without personal rooms
+# for account-level isolation.
 strict_isolation = false
 
 [profiles.work]

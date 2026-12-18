@@ -431,11 +431,41 @@ struct Fixture {
 }
 
 async fn start_fixture(label: &str) -> Fixture {
+    start_policy_fixture(label, false, false).await
+}
+
+async fn start_policy_fixture(
+    label: &str,
+    strict_isolation: bool,
+    seed_locked_credentials: bool,
+) -> Fixture {
     let env = EngineEnv::new(label);
     let paths = env.paths("default");
-    let provider = Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1));
-    let store_impl = ProfileStateStore::open(&paths, provider).expect("open store");
-    let store: Arc<dyn StateStore> = Arc::new(store_impl);
+    let store: Arc<dyn StateStore> = if seed_locked_credentials {
+        {
+            let provider = Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1));
+            let seed = ProfileStateStore::open(&paths, provider).expect("open seed store");
+            seed.unlock("STORE-PASSPHRASE-SECRET-E")
+                .expect("unlock seed store");
+            seed.save_credentials(&StoredCredentials {
+                schema_version: CREDENTIALS_SCHEMA_VERSION,
+                user_id: "@alice:example.org".into(),
+                device_id: "DEV1".into(),
+                homeserver: "https://matrix.example.org".into(),
+                access_token: SecretText::new("SEED-ACCESS-TOKEN"),
+                refresh_token: None,
+                oauth_session_json: None,
+                saved_at_ms: 1,
+            })
+            .expect("seed credentials");
+        }
+        let provider = Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1));
+        Arc::new(ProfileStateStore::open(&paths, provider).expect("reopen locked store"))
+    } else {
+        let provider = Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1));
+        let store_impl = ProfileStateStore::open(&paths, provider).expect("open store");
+        Arc::new(store_impl)
+    };
     let clock = Arc::new(TestClock::new(1_000_000));
     let backend = Arc::new(MockLoginBackend::new());
     let backend_trait: SharedBackend = backend.clone();
@@ -445,7 +475,9 @@ async fn start_fixture(label: &str) -> Fixture {
         clock.clone(),
     ));
     let cancel = CancellationToken::new();
-    let config = DaemonConfig::new(paths.clone()).expect("daemon config");
+    let config = DaemonConfig::new(paths.clone())
+        .expect("daemon config")
+        .with_strict_isolation(strict_isolation);
     let handle = spawn_engine_daemon(config, engine.clone(), store.clone(), cancel.clone()).await;
     let client = ready_client(&paths).await;
     Fixture {
@@ -458,6 +490,30 @@ async fn start_fixture(label: &str) -> Fixture {
         handle,
         client,
     }
+}
+
+async fn send_legacy_login_frame(
+    paths: &ProfilePaths,
+    id: &str,
+    user: &str,
+) -> mxcat_runtime::ResponseFrame {
+    let legacy = serde_json::json!({
+        "protocol": 1,
+        "id": id,
+        "required_features": ["login.device-code.v1"],
+        "request": {"op": "login", "user": user},
+    });
+    let body = serde_json::to_vec(&legacy).expect("encode legacy login frame");
+    let mut stream = tokio::net::UnixStream::connect(&paths.socket_path)
+        .await
+        .expect("connect raw legacy IPC");
+    write_frame_body(&mut stream, &body)
+        .await
+        .expect("write legacy login frame");
+    let response_body = read_frame_bytes(&mut stream)
+        .await
+        .expect("read legacy login response");
+    serde_json::from_slice(&response_body).expect("decode response frame")
 }
 
 async fn stop_fixture(fixture: Fixture) {
@@ -1398,6 +1454,7 @@ async fn refresh_single_owner_and_terminal_revocation() {
         store: store.clone(),
         connection_id: 1,
         peer_uid: 1000,
+        strict_isolation: false,
     };
 
     // Transient failure keeps stored credentials.
@@ -1720,6 +1777,172 @@ async fn browser_pkce_mismatch_expiry_and_unsupported_fail_closed() {
             .contains("homeserver advertises neither OAuth device-code nor PKCE")
     );
     assert!(fixture.store.load_credentials().unwrap().is_none());
+    stop_fixture(fixture).await;
+}
+
+fn legacy_strict_isolation_error(
+    response: mxcat_runtime::ResponseFrame,
+) -> mxcat_runtime::IpcError {
+    match response {
+        mxcat_runtime::ResponseFrame {
+            response: mxcat_runtime::IpcResponse::Error { error },
+            ..
+        } => error,
+        other => panic!("expected error response, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_strict_isolation_policy_refuses_legacy_login_before_unlock_and_authorization() {
+    let mut fixture = start_policy_fixture("strict-policy-legacy", true, true).await;
+    assert!(
+        fixture.store.is_locked(),
+        "fixture must start with locked stored credentials"
+    );
+    let response =
+        send_legacy_login_frame(&fixture.paths, "legacy-strict-login", "@alice:example.org").await;
+    let error = legacy_strict_isolation_error(response);
+    assert_eq!(error.code, "STRICT_ISOLATION_REFUSED");
+    assert_eq!(error.exit_code(), 10);
+    assert!(
+        error.message.contains("dedicated Matrix account"),
+        "message: {}",
+        error.message
+    );
+    assert!(
+        error
+            .recovery
+            .as_deref()
+            .is_some_and(|recovery| recovery.contains("dedicated Matrix account"))
+    );
+    assert!(
+        fixture.store.is_locked(),
+        "configured strict isolation must refuse before store unlock"
+    );
+    {
+        let guard = fixture.backend.state.lock().unwrap();
+        assert!(
+            guard.start_requests.is_empty(),
+            "authorization must not start for legacy Login frame under configured policy"
+        );
+        assert_eq!(guard.poll_calls, 0);
+    }
+    match fixture
+        .client
+        .call(IpcRequest::Doctor {
+            network: false,
+            config_path: None,
+        })
+        .await
+        .expect("doctor")
+    {
+        IpcResult::Doctor {
+            checks,
+            isolation_mode,
+            ..
+        } => {
+            assert_eq!(isolation_mode.as_deref(), Some("strict_isolation_refused"));
+            let isolation = checks
+                .iter()
+                .find(|check| check.name == "isolation_mode")
+                .expect("isolation check");
+            assert!(isolation.detail.contains("strict_isolation_refused"));
+            assert!(
+                isolation
+                    .detail
+                    .contains("strict_isolation=unsupported_refused")
+            );
+        }
+        other => panic!("expected doctor, got {other:?}"),
+    }
+    stop_fixture(fixture).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_config_false_explicit_strict_isolation_request_still_refuses() {
+    let mut fixture = start_policy_fixture("explicit-strict-config-false", false, true).await;
+    assert!(fixture.store.is_locked());
+    let error = fixture
+        .client
+        .call(IpcRequest::Login {
+            user: "@alice:example.org".into(),
+            homeserver: None,
+            passphrase: Some(SecretText::new("STORE-PASSPHRASE-SECRET-E")),
+            strict_isolation: true,
+        })
+        .await
+        .expect_err("explicit strict isolation must still refuse with config false");
+    assert_eq!(error.code, "STRICT_ISOLATION_REFUSED");
+    assert_eq!(error.exit_code(), 10);
+    assert!(error.message.contains("dedicated Matrix account"));
+    assert!(
+        error
+            .recovery
+            .as_deref()
+            .is_some_and(|recovery| recovery.contains("dedicated Matrix account"))
+    );
+    assert!(
+        fixture.store.is_locked(),
+        "explicit strict isolation must refuse before store unlock"
+    );
+    {
+        let guard = fixture.backend.state.lock().unwrap();
+        assert!(guard.start_requests.is_empty());
+        assert_eq!(guard.poll_calls, 0);
+    }
+    stop_fixture(fixture).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_config_false_allows_normal_login_and_reports_standard_doctor() {
+    let mut fixture = start_fixture("normal-config-false").await;
+    match fixture
+        .client
+        .call(IpcRequest::Doctor {
+            network: false,
+            config_path: None,
+        })
+        .await
+        .expect("doctor")
+    {
+        IpcResult::Doctor {
+            checks,
+            isolation_mode,
+            ..
+        } => {
+            assert_eq!(isolation_mode.as_deref(), Some("standard"));
+            let isolation = checks
+                .iter()
+                .find(|check| check.name == "isolation_mode")
+                .expect("isolation check");
+            assert!(isolation.detail.contains("standard"));
+            assert!(
+                isolation
+                    .detail
+                    .contains("strict_isolation=unsupported_refused")
+            );
+        }
+        other => panic!("expected doctor, got {other:?}"),
+    }
+    let result = fixture
+        .client
+        .call(IpcRequest::Login {
+            user: "@alice:example.org".into(),
+            homeserver: None,
+            passphrase: Some(SecretText::new("STORE-PASSPHRASE-SECRET-E")),
+            strict_isolation: false,
+        })
+        .await
+        .expect("normal login must start when config is false");
+    assert!(matches!(
+        result,
+        IpcResult::LoginStarted { ref user, .. } if user == "@alice:example.org"
+    ));
+    {
+        let guard = fixture.backend.state.lock().unwrap();
+        assert_eq!(guard.start_requests.len(), 1);
+        assert_eq!(guard.start_requests[0].user, "@alice:example.org");
+    }
     stop_fixture(fixture).await;
 }
 
