@@ -7,7 +7,7 @@
 
 No release has been tagged and no binary artifact exists yet. Security fixes target the `main` branch during development. Version support windows will be recorded here once v1 releases are published.
 
-The repository snapshot now contains the Linux v1 CLI, daemon, protocol, TCP session layer, Matrix/WebRTC adapters, passphrase-encrypted login/session store, and deterministic/loopback tests, but it is pre-release and unaudited. Live Matrix account enrollment/verification, public STUN, Matrix TURN relay/refresh, two-host validation, and Android remain pending. Do not treat this policy, the tests, or the design as an audit result. Known implementation gaps include pending live delegated-enrollment transport, unscheduled TURN credential refresh, the explicit `--homeserver` override mismatch, device-code-only login, and a self-contained passphrase-store construction with no OS keyring backend; see [docs/security.md](docs/security.md#residual-risks).
+The repository snapshot now contains the Linux v1 CLI, daemon, protocol, TCP session layer, Matrix/WebRTC adapters, passphrase-encrypted login/session store, filtered sync loop, auth-metadata login selection with browser PKCE loopback fallback, explicit homeserver override, pre-expiry TURN refresh scheduling, encrypted enrollment transport with remote approver flow and bounded audit log, and deterministic/loopback tests, but it is pre-release and unaudited. Live Matrix account login/verification/sync/enrollment, public STUN, Matrix TURN relay, two-host validation, and the Android app remain pending; the Android arm64 workspace compile probe passed locally with NDK r27c and the CI job repeats it. Do not treat this policy, the tests, or the design as an audit result. Known implementation gaps include unverified live Matrix/TURN paths, the self-contained passphrase-store construction with no OS keyring backend, no automatic OAuth token refresh scheduler, a login CLI that does not render the broad-scope warning, no doctor account/privacy-mode report or server-enforced isolation option, and a post-sync privacy guard without a persistence-before-callback test; see [docs/security.md](docs/security.md#residual-risks).
 
 ## Reporting a vulnerability
 
@@ -34,7 +34,7 @@ Never send live Matrix passwords, access tokens, device codes, store passphrases
 
 ## Scope and safe testing
 
-In scope: mxcat source and documentation in this repository, its default configurations and network policy, CLI and daemon boundaries, protocol v1, login/device-code IPC, encrypted profile store and session restore, approval and revocation flows, logging, and packaged artifacts when they exist.
+In scope: mxcat source and documentation in this repository, its default configurations and network policy, CLI and daemon boundaries, protocol v1, login (device-code/browser PKCE) IPC, filtered sync loop, encrypted profile store and session restore, encrypted enrollment/approval and revocation flows, audit logging, logging, and packaged artifacts when they exist.
 
 Out of scope or requiring separate coordination: upstream Matrix SDK, WebRTC, crypto, or system library vulnerabilities should also be reported to the relevant upstream project. Do not test against accounts, services, or machines you do not own or lack explicit permission to test. Do not access, exfiltrate, or modify other people's data. Avoid denial-of-service testing against shared infrastructure, production homeservers, or public STUN/TURN services. Public STUN/TURN tests are opt-in developer checks only.
 
@@ -46,6 +46,6 @@ Maintainers will acknowledge and triage reports on a best-effort basis through t
 
 - [Security](docs/security.md): threat model, controls, and residual risks and pending live gaps.
 - [Authentication and approval](docs/authentication.md): login, verification, approval, passphrase storage, revocation, and privacy limits.
-- [Protocol v1](docs/protocol-v1.md): event schemas, admission states, wire limits, and live enrollment/TURN gaps.
+- [Protocol v1](docs/protocol-v1.md): event schemas, admission states, wire limits, and pending live Matrix/enrollment/TURN verification.
 - [Networking](docs/networking.md): binds, source restrictions, DNS pinning, STUN, and TURN.
 - [CLI reference](docs/cli.md): exit codes, JSON error events, passphrase/unlock flow, and IPC behavior.

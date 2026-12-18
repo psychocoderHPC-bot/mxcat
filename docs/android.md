@@ -8,8 +8,8 @@ Android support is a later milestone and is not implemented as an application in
 ## Status
 
 - Future milestone: no Android app or downloadable artifact; no Android lifecycle, Keystore, or UI code exists.
-- Shared Rust workspace: CI includes an Android arm64 compile probe using NDK r27c and `cargo check --workspace --all-features --locked --target aarch64-linux-android`. A local NDK r27c compile probe was reported passing during development; this is a compile check only, not an Android runtime or app test. See [dependencies](dependencies.md#android-probe).
-- Live Matrix login/verification/trust, public STUN, Matrix TURN relay/refresh, and Android device behavior remain unverified in this environment. Loopback WebRTC/TCP and engine tests are verified on Linux.
+- Shared Rust workspace: CI includes an Android arm64 compile probe using NDK r27c and `cargo check --workspace --all-features --locked --target aarch64-linux-android`. The same all-features compile probe passed locally with NDK r27c during T2c; it is a compile check only, not an Android runtime, JNI, APK, or app test. See [dependencies](dependencies.md#android-probe).
+- Live Matrix login/verification/trust/sync/enrollment, public STUN, Matrix TURN relay, and Android device behavior remain unverified in this environment. TURN pre-expiry refresh scheduling, filtered sync loop, login method selection, and encrypted enrollment transport are wired and covered by Linux loopback/mock tests; loopback WebRTC/TCP and engine tests are verified on Linux.
 - Target architecture: Kotlin with Jetpack Compose and UniFFI, using a Rust library built for `arm64-v8a` plus `x86_64` emulator tests.
 - Priority: `connect` and device approval first. The app must reuse the same protocol fixtures and engine as Linux and interoperate with an unmodified released Linux listener; no such release exists yet.
 - v1 parity: the `device-v1` authorization boundary; TOTP remains deferred and reserved identifiers/flags are rejected until implemented.
@@ -32,7 +32,7 @@ Rust engine (mxcat-core, mxcat-protocol, mxcat-matrix, mxcat-rtc, mxcat-tcp)
 - No polling loops, access tokens, device codes, OTPs, or crypto material in UI state snapshots. Show only user-facing state such as account, device ID, verification state, pending request, service, local port, state, and path.
 - Keep the same state machine and authorization capability boundary as Linux: Matrix grant reserves capacity, encrypted WebRTC control confirmation and HELLO are verified, local policy authorizes, READY is sent, and only then may a local listener socket bind and accept streams.
 - Preserve protocol v1 limits, deduplication, lease timers, and error codes. Android uses elapsed realtime for suspend-aware deadlines; Linux runtime suspend-aware clock integration and live timing are still being validated. Capabilities and error codes map to the same recovery guidance as the Linux CLI.
-- The existing Linux login path is interactive device-code over local IPC with a passphrase-encrypted profile store and no OS keyring backend. Android needs its own native login/session surface and secure-store integration; it cannot reuse the Linux `/dev/tty` prompt.
+- The existing Linux login path selects device authorization (preferred) or browser PKCE (loopback callback fallback) from `auth_metadata` over local IPC, with a passphrase-encrypted profile store and no OS keyring backend. Android needs its own native login/session surface and secure-store integration; it cannot reuse the Linux `/dev/tty` prompt. Live auth-metadata/PKCE/device-code behavior is unverified.
 
 ## Engine lifecycle and background limits
 
@@ -53,12 +53,12 @@ Rust engine (mxcat-core, mxcat-protocol, mxcat-matrix, mxcat-rtc, mxcat-tcp)
 
 ## Screens and approval UI (future)
 
-The planned Android UI covers:
+The future Android UI covers:
 
-- Account choice and device-code or supported native login, with a clear distinction between Matrix sign-in, cross-signing device verification, and mxcat approval. The current CLI has device-code login only, no PKCE/SSO fallback, and live account login is unverified.
+- Account choice and device-code or supported native login, with a clear distinction between Matrix sign-in, cross-signing device verification, and mxcat approval. The current Linux CLI selects device-code preferred with browser PKCE loopback fallback from `auth_metadata`, rejects legacy SSO with a diagnostic, and live account login is unverified; Android needs a native surface for these flows.
 - SAS verification with local symbol comparison and cancellation/expiry handling. Do not approve unexpected or mismatched requests.
 - Trusted device management, including labels, device IDs, verification, approval state, and short fingerprints.
-- Pending approval review: list bounded requests with requester, expiry, and short confirmation phrase; approve or deny explicitly. Approver privileges are not transitive. Live delegated enrollment transport is not wired in the production backend yet, so this cannot be claimed end to end for Android until the shared backend gap is fixed.
+- Pending approval review: list bounded requests with requester, expiry, and short confirmation phrase; approve or deny explicitly. Approver privileges are not transitive. The shared backend now has wired encrypted enrollment transport with remote approver flow, audit logging, and loopback tests, but live homeserver delivery is unverified, so Android end-to-end approval remains pending live validation.
 - Service discovery with device IDs and ambiguity handling; pin a device for sensitive services.
 - Custom local port, connection status, direct or relayed path, Open browser, and Disconnect.
 - Clear error and recovery messages for missing trust, ambiguous names, busy leases, clock errors, blocked UDP, missing TURN, port collisions, and storage or key errors, without exposing secrets or remote network details.
@@ -78,9 +78,9 @@ Approval prompts require the app to be running with a live engine session or ope
 
 Required before claiming Android support:
 
-- Build and link the Rust library for `arm64-v8a`; run protocol and engine tests on `x86_64` emulator. (Current CI/local coverage is only a workspace compile probe.)
+- Build and link the Rust library for `arm64-v8a`; run protocol and engine tests on `x86_64` emulator. (Current CI/local coverage is only a workspace compile probe, which passed locally with NDK r27c and is repeated by the CI job.)
 - Verify interoperation with an unmodified released Linux listener: discovery, approval, connect, multiple streams, TCP half-close, bounded queues, and graceful stop. No Linux release exists yet and live Matrix/TURN paths are pending.
-- Exercise device-code login, SAS verification, approval/deny, approval expiry, revoked credentials, stale sessions, and reinstall with a new device ID; delegated approval requires the live enrollment transport gap to be closed first.
+- Exercise device-code and browser PKCE login, SAS verification, approval/deny, approval expiry, revoked credentials, stale sessions, and reinstall with a new device ID; delegated approval uses wired encrypted enrollment transport but requires live homeserver validation first.
 - Test a browser and a native client through a forwarded local port, including multiple profiles and local port collision.
 - Test app background, locked screen, Doze, process death, mobile/Wi-Fi transition, foreground notification Disconnect, and battery consumption.
 - Verify that reconnect after lease expiry closes old streams and requires fresh intent, and that an old session never transfers to another device.
@@ -88,4 +88,4 @@ Required before claiming Android support:
 - Confirm UI state, logs, notifications, and crash output contain no credentials, tokens, OTPs, SDP, raw payloads, or persistent private addresses.
 - Record device models, Android versions, target SDK, server versions, and measured battery/connectivity behavior with actual results. Mark unavailable hardware or provider checks as pending.
 
-See [Protocol v1](protocol-v1.md), [Authentication](authentication.md), and [Security](security.md) for the shared engine contract. All Android implementation and live Matrix/TURN/Android verification remain pending.
+See [Protocol v1](protocol-v1.md), [Authentication](authentication.md), and [Security](security.md) for the shared engine contract. All Android implementation and live Matrix/TURN/Android device verification remain pending; the arm64 workspace compile probe passed locally with NDK r27c and is repeated by the CI job.
