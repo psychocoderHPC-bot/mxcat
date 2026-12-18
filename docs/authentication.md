@@ -3,9 +3,9 @@
 
 # Authentication and approval
 
-mxcat uses a Matrix account to identify installations and to deliver encrypted control messages. Authentication in mxcat is deliberately split into three decisions that succeed independently: signing in to Matrix, verifying the new Matrix device, and approving that verified device for mxcat access. A successful login never grants service access by itself, and a service name never carries authority.
+mxcat uses a Matrix account to identify installations and to deliver encrypted control messages. Authentication is deliberately split into three decisions that succeed independently: signing in to Matrix, verifying the new Matrix device, and approving that verified device for mxcat access. A successful login never grants service access by itself, and a service name never carries authority.
 
-The Linux v1 protocol and authorization boundary are specified here and in the design; live Matrix and Element compatibility results are pending verification with a disposable account. No production credentials are required for development.
+The Linux v1 login IPC flow, encrypted credential store schema v2, passphrase unlock/restore, trust/revocation, delegated enrollment state machine, and single-owner refresh primitive are implemented and covered by mock/loopback tests. Live Matrix account login, Element cross-signing verification, device-directory refresh, and live encrypted signaling with a disposable homeserver are not verified end to end in this environment; no live compatibility result is claimed here. See the [CLI reference](cli.md) for command and exit-code details.
 
 ## Three separate decisions
 
@@ -13,30 +13,30 @@ The Linux v1 protocol and authorization boundary are specified here and in the d
 |---|---|---|
 | Sign in to Matrix | Existing phone or laptop browser on the provider's approval page | An independent, revocable Matrix device session for this installation |
 | Confirm device identity | Existing verified Matrix client such as Element using supported emoji/decimal SAS or QR verification | The new device becomes verifiable through account cross-signing |
-| Permit mxcat access | Existing trusted mxcat installation or the listener itself, using `mxcat trust` or delegated approval | Approval bound to exact verified peer keys and the selected listener installation |
+| Permit mxcat access | Existing trusted mxcat installation or the listener itself, using `mxcat trust` (delegated live approval transport is pending) | Approval bound to exact verified peer keys and the selected listener installation |
 
 The three operations use different mechanisms:
 
-- OAuth or Matrix login establishes the device session and credentials.
+- OAuth device authorization establishes the device session and credentials.
 - Matrix cross-signing verification establishes that the new device belongs to the account and is trusted by the existing verified client.
 - mxcat approval records a local, explicit pin of the peer's verified device key for service access. It is stored separately from Matrix session credentials and is not synchronized as unsigned account data.
 
 ## Matrix sign-in with OAuth device authorization
 
-`mxcat login --user @you:example.org` performs the sign-in flow:
+`mxcat login --user @you:example.org` performs the implemented device-code flow:
 
-1. The homeserver is discovered through `https://<server-name>/.well-known/matrix/client` unless `--homeserver https://matrix.example.org` is supplied. The resolved `m.homeserver.base_url` is validated over HTTPS and its authority is displayed. Credentials are sent only to the approved homeserver or its authenticated authorization service.
-2. mxcat checks `GET /_matrix/client/v1/auth_metadata` and prefers OAuth device authorization when the grant, endpoint, and usable client registration are available. It follows RFC 8628 polling intervals, slow-down, cancellation, and expiry.
-3. The verification URL and user code are displayed. A QR code may encode the provider's complete verification URL. The internal device code and tokens are never printed. Browser approval may require SSO.
-4. If device authorization is unavailable, mxcat uses supported SDK browser login with PKCE or legacy Matrix SSO where available and shows a diagnostic if no supported method exists. It does not copy Element's session token into another process and does not scrape passwords.
-5. The returned account and device ID are checked against the requested account, for example with `GET /_matrix/client/v3/account/whoami`. A mismatched account is cancelled. Refreshed credentials are stored atomically with a single refresh owner; terminal revocation requires a fresh login.
-6. The new device is verified through Matrix cross-signing using another verified client or the supported recovery flow. Device verification is a separate step from sign-in and from mxcat approval.
+1. The CLI prompts `Matrix profile store passphrase:` on `/dev/tty` with echo disabled and sends the passphrase only over peer-verified local IPC. An empty entry or unavailable controlling terminal sends no passphrase, and a fresh production login without one fails because the SDK store requires the passphrase. Passphrases, tokens, and device codes are never accepted on the command line or from environment variables.
+2. The homeserver is resolved through `https://<server-name>/.well-known/matrix/client`. If `--homeserver https://matrix.example.org` is supplied, it is validated as HTTPS without credentials, query, or fragment and normalized. The linked SDK adapter currently resolves well-known itself; if the explicit base URL differs from that resolution, login fails with a clear backend error instead of overriding the base URL. Credentials are sent only to the resolved homeserver or its authenticated authorization service.
+3. The daemon starts OAuth device authorization through the Matrix SDK and exposes only user-safe prompt fields: verification URL, optional complete verification URL, user code, poll interval, expiry, expected device ID, and resolved homeserver. The internal device code and tokens stay inside the SDK.
+4. The verification URL and user code are displayed. Open the URL and enter the code in a browser; approve the request, which may require SSO. The internal device code and tokens are never printed. The production backend currently reports a fixed 5-second display poll interval; the scheduler enforces wait/slow-down/expiry transitions (covered with mock-clock tests) and the SDK handles the token endpoint exchange.
+5. The returned account and device ID are checked against the requested account, expected device ID, and resolved homeserver. A guest account, mismatch, denial, expiry, or cancellation cancels the attempt and leaves no stored session. Refreshed credentials are stored atomically after validation; terminal revocation deletes stored credentials and requires fresh login.
+6. On success the credentials, including serialized SDK OAuth session material, are persisted in encrypted credential schema version 2 and the live backend session is installed. The new device is still unverified for Matrix cross-signing; device verification is a separate step from sign-in and from mxcat approval.
 
-For managed installations, a secure import is allowed only for an independent, complete mxcat session together with its matching crypto store. A bearer token alone cannot reconstruct lost encryption keys and is not accepted as an mxcat enrollment shortcut.
+The current CLI login path uses device authorization only. There is no wired browser PKCE or legacy Matrix SSO fallback in this path, and there is no password scraping. For managed installations, a secure import is allowed only for an independent, complete mxcat session together with its matching crypto store. A bearer token alone cannot reconstruct lost encryption keys and is not accepted as an mxcat enrollment shortcut.
 
 ### Scope warning
 
-The portable Matrix OAuth scope `urn:matrix:client:api:*` grants broad Client-Server access; the device scope identifies the device. Standard Matrix login provides no reliable to-device-only token. Show the scope warning before authorization and report the effective account and privacy mode in `mxcat doctor`. A server-specific narrower grant may be preferred only after its full workflow has been tested; mxcat never silently broadens requested privileges. See [Strict privacy limitations](#strict-privacy-limitations).
+The portable Matrix OAuth scope `urn:matrix:client:api:*` grants broad Client-Server access; the device scope identifies the device. Standard Matrix login provides no reliable to-device-only token. The broad-scope warning text is defined in the privacy module and documented here, but the current login CLI does not display it before starting device authorization; add that consent step before release. Report the effective account and privacy mode in `mxcat doctor` when that diagnostic is added. A server-specific narrower grant may be preferred only after its full workflow has been tested; mxcat never silently broadens requested privileges. See [Strict privacy limitations](#strict-privacy-limitations).
 
 ## Device verification with an existing Matrix client
 
@@ -45,9 +45,9 @@ Logging in creates an unverified Matrix device session. Use an existing verified
 - Compare the emoji or decimal SAS symbols on both clients. Do not approve a request you did not initiate.
 - Use the QR flow only when the homeserver, SDK, and approving client support it.
 - A mismatched code, cancellation, expiry, or unexpected request must leave the device unauthorized.
-- `mxcat trust` never overrides failed verification. It selects an already verified device and asks you to confirm its short fingerprint before pinning it.
+- `mxcat trust` never overrides failed verification. It requires a known Matrix-verified device key and pins its short fingerprint.
 
-Run `mxcat devices` to see own device IDs, labels, verification status, mxcat approval state, and short fingerprints. Display names such as `mxcat@laptop` are labels only. Select peers by device ID, never by display name.
+Run `mxcat devices` to see own device IDs, labels, verification status, mxcat approval state, and short fingerprints. Display names such as `mxcat@laptop` are labels only. Select peers by device ID, never by display name. If the profile store is locked after a daemon restart, these commands prompt for the passphrase on `/dev/tty` and unlock/restore the session first.
 
 ## mxcat peer approval
 
@@ -61,9 +61,9 @@ mxcat trust --device HOME_ID
 mxcat trust --device WORK_ID
 ```
 
-The fingerprint confirmation pins the verified device key once per installation. The first installation authority must be configured locally on the work machine before it is left unattended; no remote grants are accepted by default. A first installation with only Element available can use Element to verify identity, then perform the local trust step on the machine you control.
+The approval records the verified device key's short fingerprint once per installation. `trust` refreshes the device directory, rejects unknown or unverified devices or key mismatches, persists `approvals.json` privately, and syncs local approval into the Matrix adapter. The first installation authority must be configured locally on the work machine before it is left unattended; no remote grants are accepted by default. A first installation with only Element available can use Element to verify identity, then perform the local trust step on the machine you control.
 
-Credential storage and approval records live in the profile state directory and an encrypted store. A daemon owns the Matrix session for the profile; the CLI attaches over a private local socket and cannot supply a different account or store. See [Credential storage and keyring](#credential-storage-and-keyring).
+Credential storage and approval records live in the profile state directory; credentials are in the encrypted file store and approval/policy metadata are separate private files. A daemon owns the Matrix session for the profile; the CLI attaches over a private local socket and cannot supply a different account or store. See [Credential storage and passphrase unlock](#credential-storage-and-passphrase-unlock).
 
 ## Element compatibility
 
@@ -72,47 +72,35 @@ An ordinary Matrix client such as Element can verify a new device through standa
 Therefore:
 
 - Do not expect Element to show a push notification or in-app prompt asking to approve an mxcat service access request. OAuth browser approval may require SSO; that is separate from Matrix device verification.
-- Native cross-device QR login is enabled only when the server, SDK, and approving client support it. Otherwise mxcat displays a short-lived URL and code, waits for approval, and then starts Matrix SAS verification.
-- After verification, mxcat approval uses `mxcat trust` or the delegated approver commands. Existing mxcat installations are the approvers; Element is not.
-- Exact homeserver and Element compatibility has not yet been recorded in this repository. Treat live compatibility as pending until tested on a disposable account and record server and client versions with the result.
+- Native cross-device QR login is enabled only when the server, SDK, and approving client support it. The current CLI path displays a verification URL and code and starts device authorization; it does not implement password login.
+- After verification, mxcat approval uses `mxcat trust` or the delegated approver commands once live enrollment transport is wired. Existing mxcat installations are the approvers; Element is not.
+- Exact homeserver and Element compatibility has not yet been recorded in this repository. Live login, verification, and device-directory behavior must be tested on a disposable account and server/client versions recorded with the result.
 
 ## Delegated approver workflow
 
 Delegated approval lets you add a new machine later without touching the work machine. It is separate from ordinary service access and is granted only by explicit local configuration.
 
-```bash
-# Once on WORK, entrust an existing trusted mxcat installation
-mxcat approver add --device ADMIN_ID
-mxcat approver list
+The local enrollment state machine and commands are implemented and tested against a loopback/mock backend:
 
-# Later on the new machine, after Matrix login and verification
-mxcat devices
-mxcat trust --device WORK_ID
-mxcat request-access --device WORK_ID
+- `mxcat approver add --device ADMIN_ID` requires the approver to be Matrix-verified and already trusted locally, then persists an approver record.
+- `mxcat approver list` lists configured approver IDs.
+- `mxcat request-access --device DEVICE_ID` requires login and a locally trusted target device and a local device key; it builds a validated enrollment request message.
+- `mxcat approvals`, `mxcat approve --request REQUEST_ID`, and `mxcat deny --request REQUEST_ID` manage bounded pending requests on the approver/listener side.
+- Approval rechecks that the requester is still listed, verified, and has the recorded key fingerprint before persisting a non-delegable peer grant and sending confirmation. Requests expire after 120 seconds, are capped at 16 pending, allow 5 requests per 60 seconds per requester, and are consumed once.
+- `mxcat approver remove --device ADMIN_ID` invalidates the approver's pending requests and revokes derived grants by default.
 
-# Existing trusted ADMIN device
-mxcat approvals
-mxcat approve --request REQUEST_ID
-# Or decline the request
-mxcat deny --request REQUEST_ID
+**Live transport limitation:** the production Matrix backend's `send_enrollment` currently returns `MATRIX_BACKEND_UNAVAILABLE` because the protocol enrollment message schema and the Matrix enrollment envelope schema are not aligned and wired, and inbound live enrollment events are quarantined rather than delivered to the engine. As a result, remote delegated enrollment between two real machines does not work yet; use local `mxcat trust --device ID` on each peer. The loopback tests verify the state model, expiry/rate limits, challenge/phrase generation, and approve/deny semantics, not live encrypted delivery.
 
-# On the new machine after approval
-mxcat connect foo -p 8080
-```
-
-The approver must be running mxcat for the Linux milestone; a future Android app exposes the same approve/deny operation. The enrollment exchange uses a separate encrypted enrollment event family. The sole exception to ordinary preapproval is a rate-limited enrollment request from an already Matrix-verified, same-account device; that exception never permits discovery, service names, candidate data, or forwarding.
-
-The listener creates a random 128-bit challenge bound to its boot generation, the requesting Matrix device and key, and the named authorized approver. A short confirmation phrase is sent to the requester and approver over separate encrypted device messages; compare both displays locally. Requests expire after 120 seconds, have a bounded pending cap, and are consumed exactly once. The listener verifies fresh key state, the approver's pinned identity and authority, and the challenge and requester binding before persisting a non-delegable peer grant, then returns confirmation to the requester. Approval requires explicit human acceptance and never triggers from an ordinary chat message or room activity.
-
-Approver privileges are not transitive. The requester cannot become an approver. `mxcat approver remove --device ADMIN_ID` removes the approver, invalidates its outstanding requests, and revokes derived access by default. Local approval on the listener remains possible. Losing every approver means you must approve new devices locally on a machine you control; a newly logged-in account session alone cannot silently recover administrative access to an unattended listener.
+The enrollment design requires a separate encrypted enrollment event family. The sole exception to ordinary preapproval is a rate-limited enrollment request from an already Matrix-verified, same-account device; that exception never permits discovery, service names, candidate data, or forwarding. A short confirmation phrase is computed from the challenge and bindings for comparison on requester and approver displays. Approval requires explicit human acceptance and never triggers from an ordinary chat message or room activity. Approver privileges are not transitive. Grant provenance excludes secrets. Losing every approver means you must approve new devices locally on a machine you control; a newly logged-in account session alone cannot silently recover administrative access to an unattended listener.
 
 ## Revocation and logout
 
-- `mxcat revoke --device HOME_ID` revokes local mxcat approval for that device, cancels pending attempts, and closes active sessions immediately. It is distinct from deleting a Matrix device session.
+- `mxcat revoke --device HOME_ID` revokes local mxcat approval for that device, persists approvals, cancels pending attempts, and closes active sessions immediately. It is distinct from deleting a Matrix device session.
 - `mxcat logout` cancels profile jobs, attempts server logout, erases local Matrix credentials for the profile, and reports incomplete remote invalidation. It does not erase independent service secrets or policies.
 - A Matrix verification reset or changed peer key removes approvals for that peer and requires fresh verification and approval.
 - On a homeserver, revoke the Matrix device session separately when a machine is lost or retired. If remote invalidation cannot be confirmed, mxcat reports that limitation rather than claiming the server revoked it.
 - Removing an approver revokes derived access by default and leaves the service's configured policies and local approval intact.
+- The single-owner refresh helper is implemented and tested: concurrent callers perform one backend refresh; refreshed credentials must keep the same user, device, and non-guest identity or local credentials are deleted; terminal revocation deletes credentials and requires login. Automatic scheduling of refresh before token expiry is not yet wired into the daemon.
 
 ## Strict privacy limitations
 
@@ -120,26 +108,27 @@ The default privacy behavior minimizes what mxcat reads while retaining required
 
 - **Dedicated account recommended.** Use one Matrix account for all mxcat devices with no personal chat rooms, where the provider allows it, and verify it from a separate session of that same account. Do not invite it to private rooms. The user's ordinary Matrix account remains separate. A separate account per computer or service is not required. If a dedicated account is unavailable, account filtering remains supported with the limitations below.
 - **Broad token scope.** The portable OAuth scope `urn:matrix:client:api:*` grants broad Client-Server access, and standard login provides no reliable to-device-only token. An ordinary login cannot guarantee that a modified client or stolen bearer token cannot request room data. Encrypted history also depends on possessing room keys. A sync filter is data minimization, never a permission boundary. Never claim filtered sync makes the underlying credential least-privileged.
-- **Filtered classic sync.** mxcat uses a classic filtered sync from the very first request, including restart and reconnect, with at least:
+- **Filtered classic sync.** The privacy module defines and validates the classic filtered sync request from the first request, including restart and reconnect, with at least:
 
   ```json
   {"room":{"rooms":[],"include_leave":false},"presence":{"types":[]}}
   ```
 
-  Other sync implementations use equivalent room exclusion and test the actual network responses. If SDK initialization performs unfiltered sync, release is blocked or the initialization path is replaced.
-- **Minimum event processing.** mxcat keeps to-device processing, identity checks, and required device-list and key updates, plus the minimum global account metadata needed for verification. It does not enumerate rooms, change membership, fetch timelines, search, send receipts, restore backups, request history, or request room keys. It does not mark messages read, create rooms, publish state, send chat messages, or use the wildcard recipient.
-- **SDK automatic behavior.** Verified sessions may be offered secrets or room keys by other clients. Automatic historical backup recovery, room key forwarding, and unnecessary secret imports are disabled where the SDK permits. Unrelated key material is not persisted where exclusion is possible. Olm session handling and verification are never disabled to achieve filtering. If the SDK cannot enforce isolation, mxcat discloses the limitation and requires a dedicated account for strict isolation.
-- **Fail closed on room content.** If room content is returned contrary to policy, mxcat never displays, logs, indexes, or stores it. Tests check automatic SDK persistence before application callbacks; a callback that drops data after storage is insufficient.
-- **No server-enforced isolation claim.** Filtered sync is a client-side request and data-minimization control. Requesting strict server-enforced isolation refuses a general personal-account token and explains the dedicated-account option.
+  The SDK settings also request no account-data types, disable event cache, automatic backup pagination, backup download, automatic backup enablement, and share-history-on-invite, and use `.well-known` only through explicit homeserver resolution. The privacy guard fails closed on room, presence, or account-data content returned in a sync response. Live homeserver behavior with this filter is not verified.
+- **Minimum event processing.** mxcat keeps to-device processing, identity checks, and required device-list and key updates. It does not enumerate rooms, change membership, fetch timelines, search, send receipts, restore backups, request history, or request room keys. It does not mark messages read, create rooms, publish state, send chat messages, or use the wildcard recipient.
+- **SDK automatic behavior.** The Matrix SDK is built without `automatic-room-key-forwarding`; automatic historical backup recovery, backup download, and auto-enable backups are disabled. Verified sessions may still be offered secrets or room keys by other clients; encrypted room-key sharing offered by other clients cannot be fully rejected without breaking SDK crypto. A hostile homeserver that ignores the filter could have content processed by SDK storage before the response guard rejects it. Use a dedicated account without rooms for strict isolation.
+- **Fail closed on room content.** If room content is returned contrary to policy, the guard rejects the response and never displays, logs, indexes, or stores it at the application layer; tests check the guard and sanitized summaries. This is not a server permission boundary.
+- **No server-enforced isolation claim.** Filtered sync is a client-side request and data-minimization control. There is no server-enforced isolation mode in this snapshot; strict isolation requires a dedicated Matrix account without rooms.
 
-## Credential storage and keyring
+## Credential storage and passphrase unlock
 
-- The Matrix SDK store is protected by a random key in Linux Secret Service or by a passphrase-backed encrypted store for headless use.
-- There is no plaintext fallback when a keyring is unavailable. If the keyring is locked or missing, unlock it or configure the passphrase-backed store; see `mxcat doctor`.
-- Private state directories use mode `0700`, files use `0600`, and writes are atomic. Tokens are kept out of arguments, logs, crash reports, fixture recordings, environment dumps, and version control.
+- The profile credential record is stored in an encrypted file (`credentials.enc`) by a fail-closed passphrase-backed file store. It is currently a self-contained construction: PBKDF2-HMAC-SHA256 (at least 100,000 production iterations) derives keys from a per-entry salt, an HMAC-SHA256 counter-mode keystream provides confidentiality, and HMAC-SHA256 provides encrypt-then-MAC integrity. It is not a reviewed AEAD/keyring backend, and no Linux Secret Service/keyring backend is implemented in this workspace.
+- Credential schema version 2 adds serialized SDK OAuth session material (`oauth_session_json`) so unlock/restart can restore the live session without manual token copying. Version 1 records without that field remain readable and are normalized to version 2 on save. Validation requires HTTPS homeserver URLs and bounded fields; `Debug` output redacts all tokens and session material.
+- There is no plaintext fallback when the passphrase is absent or wrong. The daemon opens the profile store locked; a command that needs the store receives `STORE_LOCKED` (exit 3), prompts on `/dev/tty` with echo disabled, sends the passphrase over peer-verified local IPC, verifies existing encrypted credentials, and restores the session. A wrong passphrase returns `STORE_UNLOCK_FAILED` (exit 3) and keeps the store locked. Empty input, a missing controlling terminal, or a non-interactive invocation fails closed. The daemon holds the derived key material in memory until it exits.
+- Private state directories use mode `0700`, files use `0600`, and writes are atomic. Approvals and service policies are separate private metadata files (`approvals.json`, `policies.json`) that contain no secrets. Tokens, device codes, OTPs, passphrases, and keys are kept out of arguments, logs, crash reports, fixture recordings, environment dumps, and version control.
 - The per-user daemon is the single owner of the Matrix session and sync loop. The runtime directory is `0700`, the IPC socket is `0600`, and peer UID is checked with `SO_PEERCRED`. There is no unauthenticated localhost management API.
-- Identity grants, OTPs, secrets, device pins, and access tokens are never read from environment variables. `MXCAT_` environment overrides cover non-secret settings only.
-- `mxcat logout` reports incomplete remote invalidation; verify device session removal at the homeserver when it cannot confirm server-side logout.
+- Identity grants, OTPs, secrets, device pins, and access tokens are never read from environment variables. Any secret-like `MXCAT_*` environment name is rejected (`ENV_FORBIDDEN`); `MXCAT_` environment overrides cover non-secret settings only.
+- `mxcat logout` reports incomplete remote invalidation; verify device session removal at the homeserver when it cannot confirm server-side logout. `mxcat doctor` checks private state paths and reports a locked store as a failed credentials check until the profile is unlocked.
 
 ## Account recovery
 
@@ -148,6 +137,7 @@ The default privacy behavior minimizes what mxcat reads while retaining required
 - If every verified Matrix session and recovery material are lost, recovery depends on the account provider's Matrix recovery procedure. mxcat cannot recover keys or sessions from a bearer token alone.
 - Losing every mxcat approver does not lock out local control permanently: you can still approve locally on the listener machine after reverifying, but no new account login silently recovers administrative access to an unattended listener.
 - Revoke a lost device's Matrix session and mxcat approval. Until revocation reaches a listener, the session lease and bounded sync grace period limit how long stale access can continue.
+- Losing the profile store passphrase cannot be bypassed with a keyring or plaintext fallback; the encrypted credentials and SDK store cannot be recovered without the passphrase and matching state, so reverify and log in again on that machine, then clean up obsolete approvals.
 
 ## Security boundaries
 
@@ -155,6 +145,7 @@ The default privacy behavior minimizes what mxcat reads while retaining required
 - No Element push promise. Matrix clients do not deliver mxcat approval prompts; only mxcat approvers handle mxcat approvals.
 - No reliance on an embedded JSON sender field, cleartext events, display names, room messages, or service names for authorization. The authenticated Matrix user, encryption provenance, verified device key, and explicit local approval are checked.
 - No service access from a Matrix grant alone. The listener reserves capacity on grant, then evaluates the local authorization policy after authenticating the encrypted WebRTC control channel and HELLO, before sending READY or opening any target socket. In v1 the only policy is `device-v1`; TOTP flags and `totp-v1` are reserved and rejected until implemented.
+- The live Matrix signaling adapter sends encrypted custom to-device events to one explicit recipient and checks authenticated incoming events, but real-account delivery and live enrollment transport remain unverified.
 - No broader retry. Failed or unknown required methods end the attempt; a weaker method is never selected on retry.
 
-See [Security](security.md) for the threat model, examples of compromised accounts or devices, and residual risks. See [Getting started](getting-started.md) for the full first-use walkthrough and troubleshooting table.
+See [Security](security.md) for the threat model, residual risks, and examples of compromised accounts or devices. See [Getting started](getting-started.md) for the full first-use walkthrough and troubleshooting table.

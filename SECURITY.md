@@ -7,7 +7,7 @@
 
 No release has been tagged and no binary artifact exists yet. Security fixes target the `main` branch during development. Version support windows will be recorded here once v1 releases are published.
 
-The mxcat repository snapshot is an early scaffold with the CLI and engine under implementation. The controls in [docs/security.md](docs/security.md) are design requirements; end-to-end Matrix, WebRTC, STUN, TURN, and packaging verification remains pending. Do not treat this policy or the design as an audit result.
+The repository snapshot now contains the Linux v1 CLI, daemon, protocol, TCP session layer, Matrix/WebRTC adapters, passphrase-encrypted login/session store, and deterministic/loopback tests, but it is pre-release and unaudited. Live Matrix account enrollment/verification, public STUN, Matrix TURN relay/refresh, two-host validation, and Android remain pending. Do not treat this policy, the tests, or the design as an audit result. Known implementation gaps include pending live delegated-enrollment transport, unscheduled TURN credential refresh, the explicit `--homeserver` override mismatch, device-code-only login, and a self-contained passphrase-store construction with no OS keyring backend; see [docs/security.md](docs/security.md#residual-risks).
 
 ## Reporting a vulnerability
 
@@ -26,17 +26,17 @@ Provide only what is needed to reproduce and triage:
 - A concise description of the issue and its security impact.
 - Affected commit or branch, operating system, toolchain, and dependency versions if relevant.
 - Reproduction steps using disposable data, synthetic fixtures, and test accounts you own.
-- Relevant logs with tokens, device codes, SDP, raw payloads, secrets, and persistent private addresses removed.
+- Relevant logs with tokens, device codes, OTPs, passphrases, SDP, raw payloads, secrets, and persistent private addresses removed.
 - Any suggested fix or mitigation, if available.
-- Whether the issue affects the Linux CLI, Matrix adapter, WebRTC or TCP layer, protocol v1, documentation, or packaging.
+- Whether the issue affects the Linux CLI, login/passphrase store and unlock flow, Matrix adapter, WebRTC or TCP layer, protocol v1, documentation, or packaging.
 
-Never send live Matrix passwords, access tokens, device codes, TOTP secrets, private keys, or production service data.
+Never send live Matrix passwords, access tokens, device codes, store passphrases, TOTP secrets, private keys, or production service data.
 
 ## Scope and safe testing
 
-In scope: mxcat source and documentation in this repository, its default configurations and network policy, CLI and daemon boundaries, protocol v1, approval and revocation flows, storage handling, logging, and packaged artifacts when they exist.
+In scope: mxcat source and documentation in this repository, its default configurations and network policy, CLI and daemon boundaries, protocol v1, login/device-code IPC, encrypted profile store and session restore, approval and revocation flows, logging, and packaged artifacts when they exist.
 
-Out of scope or requiring separate coordination: upstream Matrix SDK, WebRTC, crypto, or system library vulnerabilities should also be reported to the relevant upstream project. Do not test against accounts, services, or machines you do not own or lack explicit permission to test. Do not access, exfiltrate, or modify other people's data. Avoid denial-of-service testing against shared infrastructure, production homeservers, or public STUN/TURN services.
+Out of scope or requiring separate coordination: upstream Matrix SDK, WebRTC, crypto, or system library vulnerabilities should also be reported to the relevant upstream project. Do not test against accounts, services, or machines you do not own or lack explicit permission to test. Do not access, exfiltrate, or modify other people's data. Avoid denial-of-service testing against shared infrastructure, production homeservers, or public STUN/TURN services. Public STUN/TURN tests are opt-in developer checks only.
 
 ## Handling and disclosure
 
@@ -44,7 +44,8 @@ Maintainers will acknowledge and triage reports on a best-effort basis through t
 
 ## Related documentation
 
-- [Security](docs/security.md): threat model, controls, and residual risks.
-- [Authentication and approval](docs/authentication.md): login, verification, approval, revocation, and privacy limits.
-- [Protocol v1](docs/protocol-v1.md): event schemas, admission states, and wire limits.
+- [Security](docs/security.md): threat model, controls, and residual risks and pending live gaps.
+- [Authentication and approval](docs/authentication.md): login, verification, approval, passphrase storage, revocation, and privacy limits.
+- [Protocol v1](docs/protocol-v1.md): event schemas, admission states, wire limits, and live enrollment/TURN gaps.
 - [Networking](docs/networking.md): binds, source restrictions, DNS pinning, STUN, and TURN.
+- [CLI reference](docs/cli.md): exit codes, JSON error events, passphrase/unlock flow, and IPC behavior.

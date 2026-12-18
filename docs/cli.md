@@ -1,0 +1,300 @@
+<!-- SPDX-FileCopyrightText: 2026 mxcat contributors -->
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
+# Command-line reference
+
+This page documents the actual `mxcat` command model implemented in `mxcat-cli` at commit `96d21e1`: help, completions, man-page generation functions, command and option reference, ordering rules, configuration precedence, exit statuses, JSON schema 1 events, daemon/IPC behavior, login and unlock flows, and configuration examples. The final release binary, two-host behavior, and these examples must be rechecked by T11 against the final build; live Matrix/account/TURN behavior is not verified in this environment.
+
+## Generated help, man pages, and completions
+
+The single clap command model in `crates/mxcat-cli/src/args.rs` generates help, shell completions, and the man page. `help` and `version` are handled by clap before configuration, environment, or daemon activity and work offline. Subcommand help works offline the same way.
+
+```text
+mxcat --help
+mxcat listen --help
+mxcat connect --help
+mxcat --version
+```
+
+Actual top-level `--help` output (captured from the source-compatible local prebuilt binary; no command-line arguments changed in the login commit; recheck on the final binary):
+
+```text
+Reach a named TCP service on another computer through MXCAT
+
+Usage: mxcat [OPTIONS] <COMMAND>
+
+Commands:
+  login           Sign in to Matrix using device authorization or SSO
+  devices         List this account's Matrix devices and mxcat approvals
+  trust           Trust and pin a verified peer device
+  revoke          Revoke local approval for a device
+  discover        Ask trusted peers for available services
+  listen          Offer a persistent named service to trusted clients
+  connect         Open a local TCP socket backed by a remote service session
+  status          Show local jobs and session statistics
+  stop            Stop one unique local job in this profile
+  daemon          Run the per-user engine in the foreground
+  logout          Cancel profile jobs and erase local Matrix credentials
+  doctor          Run offline configuration, store and permission checks
+  completions     Generate shell completions to stdout
+  approver        Manage delegated enrollment approvers
+  request-access  Request delegated enrollment from an approver
+  approvals       List outstanding enrollment requests
+  approve         Approve a pending enrollment request
+  deny            Decline a pending enrollment request
+
+Options:
+  -v, --verbose...         Increase verbosity: -v info, -vv debug, -vvv trace
+  -q, --quiet              Suppress informational chatter
+      --log-level <LEVEL>  Explicit log level: error, warn, info, debug or trace [possible values: error, warn, info, debug, trace]
+      --log-file <PATH>    Append redacted diagnostics to a private file
+  -c, --config <PATH>      Select a TOML configuration file
+      --profile <NAME>     Select a Matrix installation profile (default: default)
+      --json               Emit versioned newline-delimited JSON on stdout
+      --no-color           Disable ANSI formatting
+  -h, --help               Print help
+  -V, --version            Print version
+```
+
+Shell completions are generated to stdout without login or daemon startup. Normal configuration/environment resolution and logging setup still run first, so an explicitly missing or malformed config file or malformed `MXCAT_` setting can still fail before completions are written.
+
+```bash
+# Print to stdout and inspect.
+mxcat completions --shell bash
+mxcat completions --shell zsh
+mxcat completions --shell fish
+
+# Typical user-local install examples.
+mxcat completions --shell bash > ~/.local/share/bash-completion/completions/mxcat
+source <(mxcat completions --shell bash)
+mxcat completions --shell zsh > "${fpath[1]}/_mxcat"
+mxcat completions --shell fish > ~/.config/fish/completions/mxcat.fish
+```
+
+There is no `mxcat man` subcommand. The man page is generated from the same clap model through the library functions `mxcat_cli::output::man_page()` and `mxcat_cli::output::write_man_page()`, which are exercised by the CLI tests. Packaging or documentation builds can call those functions to write `mxcat.1`; do not expect a binary flag for man generation.
+
+## Command reference
+
+Global options apply before or after the subcommand:
+
+| Option | Behavior |
+|---|---|
+| `-v, --verbose` | Count: once info, twice debug, three times trace. More than three is invalid (`INVALID_ARGUMENT`, exit 2). Conflicts with `-q/--quiet` and `--log-level`. |
+| `-q, --quiet` | Suppress informational chatter; keeps required prompts, errors, and requested results. Conflicts with verbose and `--log-level`. |
+| `--log-level LEVEL` | `error`, `warn`, `info`, `debug`, or `trace`. Conflicts with verbose and quiet. |
+| `--log-file PATH` | Append redacted diagnostics to a private user-owned file; symlinks and unsafe permissions are refused. |
+| `-c, --config PATH` | Select a TOML config file. An explicitly selected missing file is `CONFIG_NOT_FOUND` (exit 2). |
+| `--profile NAME` | Select a Matrix installation profile, default `default`; same name grammar as service names. |
+| `--json` | Emit schema-1 newline-delimited JSON on stdout; errors go to stderr as JSON error events; prompts stay on the terminal. |
+| `--no-color` | Disable ANSI formatting; also disabled for JSON and redirected/non-terminal output. |
+| `-h, --help`, `-V, --version` | Offline help/version; exit 0. |
+
+Command-specific arguments and options:
+
+| Command | Arguments and options |
+|---|---|
+| `login` | Required `-u/--user MATRIX_ID` (full `@local:server` Matrix ID). Optional `--homeserver HTTPS_URL` (HTTPS only, no credentials/query/fragment). Starts device-code login over IPC. |
+| `devices` | No command options. Lists own device IDs, labels, verification, mxcat approval state, and short fingerprints. |
+| `trust` | Required `-d/--device ID`. Requires a known Matrix-verified device and pins its key after the local user selects the device ID. |
+| `revoke` | Required `-d/--device ID`. Revokes local approval, persists approvals, and closes active sessions for that peer. |
+| `discover` | Optional positional `NAME` or `-n/--name NAME`, never both; neither lists all available services. Optional `--discovery-timeout DURATION` (default `3s`). |
+| `listen` | Exactly one of positional `NAME` or `-n/--name NAME`. Required target selector: `-T/--target HOST:PORT` or `-p/--port PORT` (expands to `127.0.0.1:PORT`); the two conflict. Mode: `-m/--multi` or `--exclusive` (default exclusive; mutually exclusive). `--max-clients N` (only with multi; 1..16; default 4). Timers: `--heartbeat DURATION` (default `20s`), `-t/--timeout DURATION` (default `120s`, at least 3x heartbeat), `--handshake-timeout DURATION` (default `30s`). Network policy: repeatable `-s/--stun URI` (replaces default list), `--no-stun` (conflicts with `--stun`), `--turn off|matrix` (default `off`), `--relay-only` (conflicts with `--stun`, requires effective `turn = matrix`), `-4/--ipv4` or `-6/--ipv6` (mutually exclusive). |
+| `connect` | Exactly one of positional `NAME` or `-n/--name NAME`. Local socket: `-p/--port PORT` (loopback port), `-b/--bind IP:PORT` (conflicts with `--interface` and `--port`), or `-i/--interface IFNAME` (with optional `-p PORT`). `--allow-from CIDR` is repeatable and required for non-loopback binds; rejected for loopback. Optional `-d/--device ID`; if omitted, ambiguity fails. `-w/--wait DURATION` (default `150s`, zero allowed) or `--no-wait` (= `0s`, conflicts with `--wait`). `--discovery-timeout DURATION`. Network policy options are the same as `listen`: `--stun`, `--no-stun`, `--turn`, `--relay-only`, `-4`, `-6`. |
+| `status` | No command options. Prints job table or JSON status event. |
+| `stop` | Exactly one of `-n/--name NAME` or `--job JOB`; never both. Ambiguous name selection lists job IDs and exits 5. |
+| `daemon` | No command options. Runs the per-profile engine in the foreground. |
+| `logout` | No command options. Cancels profile jobs, attempts server logout, erases local credentials, and reports incomplete remote invalidation. |
+| `doctor` | Optional `--network`. Offline checks by default: profile, state directory, credentials/locked store, approvals, authorization policy, config path, and skipped network line. `--network` attempts an authenticated Matrix homeserver probe (`whoami`) through a live session; it does not probe STUN/TURN. |
+| `completions` | Required `--shell bash|zsh|fish`. Writes the completion script to stdout. |
+| `approver add` | Required `-d/--device ID`. Requires an already locally trusted, Matrix-verified device. |
+| `approver list` | No subcommand options. Lists configured approver device IDs. |
+| `approver remove` | Required `-d/--device ID`. Removes the approver, invalidates its pending requests, and revokes grants derived from it by default. |
+| `request-access` | Required `-d/--device ID`. Local state test requires the target device to be trusted locally and a local device key; live send is not wired in the production backend yet. |
+| `approvals` | Lists bounded pending enrollment requests with expiry. |
+| `approve` | Required `--request REQUEST_ID`. Rechecks requester verification and key fingerprint before persisting a non-delegable grant. |
+| `deny` | Required `--request REQUEST_ID`. Removes a pending request and attempts a denial message. |
+
+The retired two-positional syntax such as `mxcat listen foo 4096` or `mxcat connect foo 8080` is rejected by a hidden legacy positional with an actionable error and exit status 2. No compatibility alias is provided.
+
+## Ordering, spelling, and validation rules
+
+- Exactly one action subcommand is required. Global options may precede or follow the action; action-specific options follow the action and may appear in any order around the service name. All of the design's listener permutations normalize to the same job.
+- Long options accept `--option value` and `--option=value`. Short options are documented in space-separated form (for example `-p 4096`, `-d DEVICE_ID`). Long-option abbreviation is disabled (`infer_long_args = false`).
+- `--` terminates option parsing, so paths and values starting with `-` can follow it. `-c/--config` and `--log-file` keep OS-string paths where the platform supports non-UTF-8 paths.
+- Singleton options are rejected if repeated, even with equal values. Only explicit list/count options repeat: `-v/--verbose` (count up to 3), `-s/--stun URI`, and `--allow-from CIDR`.
+- Service names and profile names are case-sensitive and match `^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`. Device, request, and job selectors are 1..256 printable ASCII non-whitespace characters.
+- Names use an argument group: positional name and `-n/--name` are mutually exclusive; `listen`/`connect` require exactly one; `discover` allows zero or one; `stop` requires exactly one of `-n/--name` and `--job`.
+- Durations are unsigned integers with exactly one unit: `ms`, `s`, `m`, or `h`. Bare numbers, negative values, zero where not allowed, and overflow are rejected (`INVALID_DURATION`, exit 2). Only `--wait`/`wait_seconds`/`MXCAT_WAIT` allow zero.
+- Ports are decimal 1..65535. `--timeout` must be at least three heartbeat intervals (`--timeout` 120s default with 20s heartbeat).
+- Listener targets accept canonical dotted IPv4, bracketed IPv6, and DNS names including single-label container names, always with an explicit port. Reject abbreviated numeric hosts such as `127.0.01`, raw unbracketed IPv6, zone IDs, URLs, credentials, paths, CIDR targets, and wildcards. Literal target addresses must be loopback, RFC 1918 IPv4, or IPv6 unique-local.
+- Explicit binds require a literal currently assigned local IP; DNS names are rejected for bind. `--interface` resolves to exactly one eligible IPv4 address in the daemon namespace; zero or several fail with `BIND_ADDRESS_REQUIRED` and suggest `--bind`.
+- Non-loopback binds require at least one `--allow-from CIDR` matching the bind address family and lying within RFC 1918 or IPv6 unique-local ranges. Catch-all prefixes are rejected; `--allow-from` is rejected for loopback binds.
+- Conflict rules enforced before side effects: `--target` vs `-p`; `--bind` vs `-p` and vs `--interface`; `--multi` vs `--exclusive`; `--max-clients` outside multi; `--stun` vs `--no-stun`; `--relay-only` with explicit `--stun` or without effective `--turn matrix`; `-4` vs `-6`; `--wait` vs `--no-wait`; log verbosity options with each other; `login --homeserver` must be HTTPS without credentials, query, or fragment.
+- `--stun` accepts URI syntax `stun:HOST:PORT` or `stuns:HOST:PORT` with an explicit port and no embedded credentials in the CLI/config parser. The current WebRTC network policy validates only `stun:` URIs and rejects other schemes before use; use `stun:`.
+
+## Configuration and precedence
+
+Settings are resolved per invocation in increasing priority:
+
+1. built-in defaults;
+2. selected TOML profile;
+3. allow-listed `MXCAT_` environment overrides;
+4. explicit command-line options.
+
+Config path and profile are selected before reading configuration: `-c/--config` overrides `MXCAT_CONFIG`, otherwise `$XDG_CONFIG_HOME/mxcat/config.toml` (or `$HOME/.config/mxcat/config.toml`); `--profile` overrides `MXCAT_PROFILE`, otherwise `default`. An explicitly selected missing config file is an error; a missing default config file is ignored. Malformed TOML, unknown fields, invalid values, and a malformed effective timer combination are rejected with exit 2.
+
+Top-level `[ice]`, `[session]`, `[discovery]`, and `[log]` define the built-in `default` profile. Named profiles live under `[profiles.<name>]` with the same nested tables. A named profile does not inherit top-level tables; include its desired fields explicitly. Defining both top-level tables and `[profiles.default]` is an error.
+
+Environment overrides allowed by the resolver:
+
+| Variable | Value |
+|---|---|
+| `MXCAT_CONFIG` | Config file path (must be non-empty). |
+| `MXCAT_PROFILE` | Profile name. |
+| `MXCAT_STUN` | Comma-separated replacement STUN list; empty disables STUN; malformed entries rejected. |
+| `MXCAT_TURN` | `off` or `matrix`. |
+| `MXCAT_HEARTBEAT` | Duration, positive. |
+| `MXCAT_TIMEOUT` | Duration, positive. |
+| `MXCAT_HANDSHAKE_TIMEOUT` | Duration, positive. |
+| `MXCAT_WAIT` | Duration, zero allowed. |
+| `MXCAT_DISCOVERY_TIMEOUT` | Duration, positive. |
+| `MXCAT_LOG_LEVEL` | `error`, `warn`, `info`, `debug`, or `trace`. |
+| `MXCAT_NO_COLOR` | Boolean: `true/false`, `1/0`, `yes/no`, or `on/off`. |
+
+Any `MXCAT_` variable whose underscore-separated name contains a secret-like segment such as `TOKEN`, `SECRET`, `PASSWORD`, `PASSPHRASE`, `OTP`, `TOTP`, `PIN`, `GRANT`, `KEY`, `CREDENTIAL`, `AUTH`, or `AUTHORIZATION` is rejected with `ENV_FORBIDDEN` (exit 2). Identity grants, device pins, OTPs, and tokens are never read from the environment. A malformed relevant value is `ENV_INVALID`.
+
+For an exclusive option group, a higher-priority explicit choice replaces the entire lower-priority group rather than merging it. This applies to the STUN list and TURN mode; an explicit CLI choice also survives config/env resolution. Conflicting choices at the same level are rejected. `--relay-only` always requires an effective `matrix` TURN policy and empty standalone STUN after resolution. Settings resolve per invocation even when an existing daemon is reused; the daemon owns profile identity and secrets, and no full configuration or process environment is serialized over IPC.
+
+Configuration example with the default profile, named profile, and all supported tables:
+
+```toml
+[ice]
+# Complete replacement list; empty array disables standalone STUN.
+stun = ["stun:stun.cloudflare.com:3478"]
+# "off" (default) or "matrix".
+turn = "off"
+
+[session]
+# Integer seconds. timeout_seconds must be at least 3 * heartbeat_seconds.
+heartbeat_seconds = 20
+timeout_seconds = 120
+handshake_seconds = 30
+wait_seconds = 150
+
+[discovery]
+timeout_seconds = 3
+
+[log]
+# error, warn, info, debug, or trace.
+level = "warn"
+
+[profiles.work]
+# Named profiles are independent of the top-level tables.
+[profiles.work.ice]
+stun = ["stun:stun.example.org:3478"]
+turn = "matrix"
+
+[profiles.work.session]
+heartbeat_seconds = 30
+timeout_seconds = 180
+handshake_seconds = 30
+wait_seconds = 60
+
+[profiles.work.discovery]
+timeout_seconds = 5
+
+[profiles.work.log]
+level = "info"
+```
+
+TOML fields ending in `_seconds` take integer seconds and must be positive except `wait_seconds`, which may be zero. Unknown tables or fields are rejected. Secrets, device pins, and tokens do not belong in configuration files or environment variables. See [examples/config.toml](../examples/config.toml).
+
+## Exit statuses and stable error codes
+
+| Exit | Meaning | Typical codes and recovery |
+|---:|---|---|
+| 0 | Clean stop, help/version, successful result | `OK`; completions/help/version. |
+| 2 | Invalid input or configuration | `INVALID_ARGUMENT`, `INVALID_ENDPOINT`, `INVALID_DURATION`, `TARGET_ADDRESS_DENIED`, `SOURCE_POLICY_REQUIRED`, `UNIMPLEMENTED_AUTH_FLAG`, `INVALID_SELECTOR`, `CONFIG_NOT_FOUND`, `CONFIG_INVALID`, `ENV_INVALID`, `ENV_FORBIDDEN`, `INVALID_SETTINGS`. Correct syntax, endpoint policy, or config/env values. |
+| 3 | Login or trust required | `LOGIN_REQUIRED`, `TRUST_REQUIRED`, `DEVICE_UNTRUSTED`, `VERIFICATION_REQUIRED`, `ENROLLMENT_REQUIRED`, `STORE_LOCKED`, `STORE_UNLOCK_FAILED`, `LOGIN_EXPIRED`. Run `mxcat login`, enter the correct store passphrase, or verify and `mxcat trust` the peer. |
+| 4 | No live matching response | `NO_LIVE_RESPONSE`, `NO_RESPONSE`, `PEER_UNREACHABLE`. Check peer online/trusted/reachable; a missing reply does not identify which condition applies. |
+| 5 | Ambiguous selection | `AMBIGUOUS`, `AMBIGUOUS_SELECTION`, `AMBIGUOUS_SERVICE`, `AMBIGUOUS_JOB`. Run `mxcat discover NAME` or `mxcat status` and select a device ID or job ID. |
+| 6 | Busy or queue deadline | `BUSY`, `BUSY_DEADLINE`, `QUEUE_DEADLINE`. Retry with `--wait`, enable `--multi`, or stop the existing job. |
+| 7 | Negotiation or network failure | `NO_ICE_PATH`, `NEGOTIATION_FAILED`, `NETWORK_FAILURE`, `TARGET_RESOLUTION_FAILED`, `TURN_UNAVAILABLE`, `ICE_FAILED`. Permit configured UDP/TURN, fix listener DNS, or test on a LAN with `--no-stun --turn off`. |
+| 8 | Local socket failure | `ADDRESS_IN_USE`, `BIND_ADDRESS_REQUIRED`, `BIND_NOT_LOCAL`, `LOCAL_SOCKET_FAILURE`. Choose another local port, explicit `--bind`, or correct local address/interface. |
+| 9 | Daemon or storage failure | `DAEMON_FAILURE`, `STORAGE_FAILURE`, `IPC_FAILURE`, `RUNTIME_FAILURE`, unknown codes; also `doctor` check failures. Run `mxcat doctor`, fix private path ownership/permissions (0700/0600), or restart the daemon. |
+| 10 | Session authorization denied or unsupported | `AUTHORIZATION_DENIED`, `SESSION_AUTHORIZATION_DENIED`, `AUTHORIZATION_METHOD_UNSUPPORTED`, `UNSUPPORTED_AUTH_METHOD`, `TOTP_UNSUPPORTED`, `LOGIN_DENIED`, `LOGIN_ACCOUNT_MISMATCH`. Verify/approve the device; v1 supports only `device-v1` and login denial stores no session. |
+| 130 | Interrupted foreground command | `INTERRUPTED`, `CANCELLED` (Ctrl+C/SIGTERM on foreground command, login, or attach flow). Rerun when ready. |
+
+Errors print a stable code, message, recovery action, and exit status. In JSON mode the error is an `error` event on stderr with the same `exit_status` field. Unknown error codes fall back to exit 9.
+
+## JSON schema 1
+
+`--json` produces one newline-terminated JSON object per event with `"schema":1` and an `"event"` discriminator. Prompts never go to stdout; errors go to stderr; color is disabled. Events never carry tokens, passphrases, device codes, SDP, or raw payload bytes.
+
+| Event | Fields |
+|---|---|
+| `ready` | `schema` (1), `event` (`"ready"`), `job` (string), `name` (string), `local` (string, bound address or port hint), `peer` (string, selected device ID or `-`), `path` (string: `direct`, `relay`, `unknown`, or `-`). Emitted after local bind succeeds. |
+| `status` | `schema`, `event` (`"status"`), `jobs` (array). Each job object has `job`, `role` (`listener` or `connect`), `name`, `local_port` (number or null), `service_port` (number or null), `peer` (string or null), `path` (string or null), `state` (string), `age_seconds` (number), `streams` (number), `bytes_in` (number), `bytes_out` (number). |
+| `result` | `schema`, `event` (`"result"`), `action` (string such as `login`, `login_completed`, `login_pending`, `login_cancelled`, `unlocked`, `devices`, `trust`, `revoke`, `discover`, `stop`, `daemon`, `logout`, `doctor`, `approver-list`, `approver-add`, `approver-remove`, `request-access`, `approvals`, `approve`, `deny`, `job`, `job_state`, `job_ended`, `attach`, `detach`, `warning`), `message` (safe text). |
+| `error` | `schema`, `event` (`"error"`), `code` (stable string), `message` (safe text), `recovery` (action text), `exit_status` (number). Written to stderr, never stdout. |
+
+Examples matching the implemented serializer:
+
+```json
+{"schema":1,"event":"ready","job":"c7","name":"foo","local":"127.0.0.1:8080","peer":"WORK_ID","path":"direct"}
+{"schema":1,"event":"status","jobs":[{"job":"c7","role":"connect","name":"foo","local_port":8080,"service_port":4096,"peer":"WORK_ID","path":"direct","state":"active","age_seconds":42,"streams":2,"bytes_in":100,"bytes_out":200}]}
+{"schema":1,"event":"result","action":"stop","message":"stopped job c7"}
+{"schema":1,"event":"error","code":"BUSY","message":"exclusive listener is busy","recovery":"Wait with `--wait DURATION`, use `--multi` on the listener, or stop the existing job.","exit_status":6}
+```
+
+Login in JSON mode emits a `result` event with `action: "login"` containing the safe verification URL, user code, optional complete URL, poll interval and expiry, then `login_completed` on success. Pending polls are not emitted as separate events by the CLI loop. The internal device code, tokens, OAuth session JSON, and store passphrase are never placed in any event or log.
+
+## Concurrent jobs, profiles, daemon, and IPC
+
+One daemon runs per Linux user and validated profile. Paths are profile-isolated:
+
+- Config: `$XDG_CONFIG_HOME/mxcat/config.toml` or `~/.config/mxcat/config.toml`.
+- State: `$XDG_STATE_HOME/mxcat/<profile>/` or `~/.local/state/mxcat/<profile>/`; encrypted credentials (`credentials.enc`, schema v2 including OAuth session material; v1 readable) plus private `approvals.json` and `policies.json` metadata.
+- Runtime: `$XDG_RUNTIME_DIR/mxcat/<profile>/` with `daemon.sock` (`0600`) and `daemon.lock`; `HOME` must be absolute and `XDG_RUNTIME_DIR` must already exist as a private directory owned by the user.
+
+The daemon holds an exclusive profile lock, verifies local IPC peer UID with `SO_PEERCRED`, and rejects symlinks, foreign owners, and unsafe modes. IPC uses 4-byte big-endian length-prefixed JSON frames with a 64 KiB limit, protocol version 1, required capability features (`forwarding.v1`, `authz.device-v1`, `enrollment.v1`, `attach.v1`, `login.device-code.v1`), request IDs with duplicate detection, and bounded event queues. Unknown fields, unknown required features, and protocol mismatches fail closed.
+
+Any client action that is not `daemon` auto-starts the daemon from the current executable when no daemon is reachable (5 s startup wait), forwarding `--profile`, explicit `--config`, effective `--log-level`, and `--log-file`. Concurrent callers serialize on the profile lock and connect to the winner. `help`, `version`, and `completions` do not start a daemon. An idle daemon without jobs exits after 60 seconds; credentials and approvals persist, but live jobs/sessions do not.
+
+Job ownership and foreground behavior:
+
+- `listen` jobs are daemon-owned and survive client disconnect. A foreground `listen` command attaches for events; SIGINT/SIGTERM detaches it, reports `INTERRUPTED` with exit 130, and leaves the listener active in the daemon. Stop it explicitly with `mxcat stop`.
+- `connect` jobs are foreground client-owned. If the CLI connection ends (normal exit, crash, or Ctrl+C detach followed by process exit), the daemon cancels that connect job and removes its registration; it never terminates listeners. Closing the connector closes its local listener socket.
+- `mxcat stop -n/--name NAME` stops the unique local job with that name; if several jobs match, it lists job IDs and returns `AMBIGUOUS_JOB` (exit 5) without stopping any. `mxcat stop --job JOB` requires an exact unique job ID. Stopping a listener cancels pending attempts, closes its sessions, and invalidates the generation; stopping a connector closes the local socket.
+- `status` reports local jobs and counters. A foreground `ready` event is emitted only after the local bind succeeds; `connect` prints a LAN-sharing warning to the terminal (or a `warning` result event in JSON) for non-loopback binds.
+- A running profile is bound to its account and state directory. Attempting to attach another account or state directory is rejected. `logout` cancels profile jobs, attempts server logout, erases local Matrix credentials, and reports if remote invalidation could not be confirmed.
+- Per-invocation config/env/CLI settings resolve before the request is sent; the daemon receives typed validated options and revalidates them. Logs are redacted and exclude tokens, passphrases, device codes, SDP, raw payloads, and persistent private addresses. `--log-file` refuses symlinks and files not owned privately with `0600` permissions.
+
+## Login, device code, passphrase, and unlock flows
+
+`mxcat login --user MATRIX_ID [--homeserver HTTPS_URL]`:
+
+1. The CLI prompts for the profile store passphrase on `/dev/tty` with echo disabled (`Matrix profile store passphrase:`) and sends it only over peer-verified local IPC. An empty entry or unavailable `/dev/tty` sends no passphrase; a fresh production login without a passphrase fails because the SDK store needs a passphrase.
+2. The daemon validates the full Matrix ID and optional HTTPS homeserver URL. The explicit URL is validated/normalized, but the current SDK adapter resolves `/.well-known/matrix/client`; if the explicit base URL differs from well-known resolution, login fails with `BACKEND_UNAVAILABLE` instead of overriding the base URL.
+3. The production Matrix backend starts OAuth device authorization and returns only user-safe fields: verification URL, optional complete verification URL, user code, polling interval, expiry, expected device ID, and resolved homeserver. The internal device code and tokens stay inside the SDK. There is no wired browser PKCE or legacy SSO fallback; a homeserver without usable device authorization fails with a diagnostic. Password scraping and Element token import are not implemented.
+4. The CLI prints a `login` result (or human line) with the URL and user code; open the URL on a browser-capable device and enter the code. Browser approval may require SSO. The internal device code is never displayed.
+5. The CLI polls over IPC according to the reported interval (the production backend currently reports a fixed 5000 ms display interval; the scheduler enforces RFC 8628 wait/slow-down/expiry transitions and is covered with mock-clock tests). Ctrl+C cancels the pending flow and exits 130 (`INTERRUPTED`); denial exits 10 (`LOGIN_DENIED`); expiry exits 3 (`LOGIN_EXPIRED`); account/device/homeserver mismatch cancels and deletes any local session with exit 10 (`LOGIN_ACCOUNT_MISMATCH`). Denial, expiry, cancellation, and mismatch leave no stored session.
+6. On success, the validated credentials (including serialized SDK OAuth session JSON) are saved atomically to the encrypted profile store in schema v2, and the live SDK session is installed. The result is `login_completed` with confirmed user, device, and homeserver.
+
+Unlock and restore:
+
+- When encrypted credentials exist, a newly started daemon opens the profile store locked. Any command that needs the store and receives `STORE_LOCKED` (exit 3) prompts on `/dev/tty` with echo off and sends an `Unlock` request over peer-verified IPC, then retries the original request. There is no separate `mxcat unlock` command.
+- A wrong passphrase returns `STORE_UNLOCK_FAILED` (exit 3) and keeps the store locked; storage falls back to no plaintext. With no controlling terminal or an empty passphrase, non-interactive use fails closed rather than reading secrets from stdin, arguments, or environment.
+- Unlock verifies any existing encrypted credentials, then restores the live SDK session using the encrypted state directory and passphrase, without copying tokens manually. The daemon keeps the derived key in memory until it exits; `logout` removes local credentials and `lock` support exists in the key-provider layer.
+- No Linux Secret Service/keyring backend is implemented in the workspace. The passphrase-backed encrypted file store uses PBKDF2-HMAC-SHA256 (at least 100,000 production iterations), an HMAC-SHA256 counter-mode keystream, and encrypt-then-MAC with HMAC-SHA256, with per-entry salt and nonce. The store primitive is private-file only: directories `0700`, files `0600`, atomic replacement.
+- The single-owner `refresh_session` primitive is implemented and tested (one refresh for concurrent callers; terminal revocation deletes credentials; mismatch deletes credentials and requires login), but it is not yet scheduled automatically by the daemon/CLI.
+
+## Doctor, daemon, and auto-start
+
+`mxcat daemon` runs the engine in the foreground for debugging or service management. It opens the profile store with a locked deferred passphrase provider, starts the daemon singleton lock/socket, restores approvals, policies, and (only after unlock) credentials, and exits on signal or after 60 seconds idle without jobs. It does not install systemd units.
+
+`mxcat doctor` sends offline checks to the daemon: valid profile name, private state directory, credentials status (locked store is reported as a failed check), approvals validity, authorization policy validity (`device-v1`; unknown/TOTP policy fails), explicit config path existence/private permissions when selected, and a network line. Without `--network`, the network check is marked skipped. With `--network`, the backend attempts an authenticated homeserver operation (`whoami`) through a live Matrix session; it does not probe STUN or TURN. Any failed check yields exit status 9 with a trailing `STORAGE_FAILURE` error event; all checks passing yields 0. A locked store fails `doctor` until the profile is unlocked by a command that prompts for the passphrase or by logging in.
+
+## T11 recheck note
+
+The final release binary built during T11 must be used to re-run `--help` for every command, `--version`, `completions --shell bash|zsh|fish`, man-page generation, JSON/human output samples, exit-code samples, login failure paths, daemon auto-start/doctor/status/stop, and two-host setup. This document was written from the source and clap model at `96d21e1`; any drift found must be corrected before release.

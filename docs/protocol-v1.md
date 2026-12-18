@@ -3,23 +3,30 @@
 
 # Protocol v1
 
-This document specifies the mxcat v1 control and TCP framing contract. It follows the design specification for encrypted Matrix to-device signaling, listener admission, WebRTC setup, and TCP stream forwarding. Values and identifiers in examples are illustrative unless stated otherwise.
+This document specifies the mxcat v1 control and TCP framing contract and records what is implemented in the current snapshot. It follows the design specification for encrypted Matrix to-device signaling, listener admission, WebRTC setup, and TCP stream forwarding. Values and identifiers in examples are illustrative unless stated otherwise; field names match the implemented protocol types.
 
 ## Implementation status
 
-This repository snapshot is an early Cargo workspace scaffold. The protocol crate types are not yet implemented, and the CLI and engine are under active implementation in parallel work. The schemas, state transitions, timings, limits, and wire formats below are the required v1 contract; codec implementation, synthetic trace fixtures, and the full test matrix are pending. No live Matrix, STUN, TURN, or OpenCode interoperation results are claimed by this document.
+The `mxcat-protocol` crate now implements validated service message types, the separate enrollment message family, SDP inline/fragment validation and reassembly, DTLS fingerprint validation, the binary WebRTC DataChannel frame codec, credit accounting, bounded limits, and JSON/frame fixtures. `mxcat-core`, `mxcat-tcp`, `mxcat-rtc`, `mxcat-runtime`, and `mxcat-matrix` implement the deterministic state machine, stream/session forwarding with half-close and credit, the WebRTC adapter with loopback and negative-DTLS tests, runtime loopback E2E forwarding, and authenticated Matrix signaling envelopes. Worker logs at commit `96d21e1` record `mxcat-cli` 41 tests and `mxcat-runtime` 51 tests passing (default and all-features), including loopback engine E2E and protocol/TCP behavior transitively; an earlier full-workspace log at `cbe5c24` recorded 319 passed and 4 live-gated ignored tests. Final full-workspace/two-host release validation remains pending.
 
-Use an application-owned reverse-DNS prefix before release. The examples in this document reserve `org.example.mxcat.v1` for development; the production prefix replaces it before the first release.
+Live Matrix signaling, real-account device verification, public STUN, Matrix TURN relay, relay-only, and Android behavior are not verified in this environment. Known live gaps:
+
+- The production backend's `send_enrollment` currently returns `MATRIX_BACKEND_UNAVAILABLE` because the protocol `EnrollmentMessage` schema and the Matrix `EnrollmentEnvelope` schema are not aligned/wired, and inbound live enrollment events are quarantined. Delegated enrollment works in loopback/mock tests only.
+- Matrix TURN credentials are fetched once per session from `GET /_matrix/client/v3/voip/turnServer`; the RTC adapter exposes `refresh_turn_credentials`, but the runtime does not yet schedule refresh before TTL expiry.
+- The explicit `--homeserver` URL is validated and normalized, but the SDK adapter resolves `/.well-known/matrix/client` and rejects a differing explicit base URL instead of overriding it.
+- The CLI login path implements OAuth device authorization only; browser PKCE/SSO fallback is not wired.
+
+Use an application-owned reverse-DNS prefix before release. The development prefix in this snapshot is `org.example.mxcat.v1` for `org.example.mxcat.v1.signal` and `org.example.mxcat.v1.enrollment`; the production prefix replaces it before the first release.
 
 ## Transport and trust checks
 
-- Custom events travel inside Matrix SDK-encrypted to-device messages. The visible Matrix event is encrypted. A single subscription is installed before starting sync.
-- mxcat never creates a room, publishes state, sends chat messages, or uses the wildcard recipient. Each encrypted payload is sent to one approved recipient; the local device is ignored.
-- Before acting on any event, verify the authenticated Matrix user and encryption metadata for the exact sending device, its pinned key, and its verification status. A sender field embedded in JSON proves nothing.
-- Reject cleartext events, unknown encryption provenance, untrusted devices, wrong recipients, unknown major versions, malformed values, and expired events. Never respond to untrusted probes.
+- Custom events travel inside Matrix SDK-encrypted to-device messages (`send_encrypted_to_device` with one explicit recipient device). The visible Matrix event is encrypted. A single subscription to the custom event families is installed before starting filtered sync.
+- mxcat never creates a room, publishes state, sends chat messages, or uses the wildcard recipient. Each encrypted payload is sent to one approved recipient; the local device is ignored/rejected.
+- Before acting on any event, verify the authenticated Matrix user and encryption metadata for the exact sending device, its pinned key, and its verification status. A sender field embedded in JSON proves nothing. Cleartext events, unknown encryption provenance, unverified or unapproved devices, wrong recipients, unknown major versions, malformed values, and expired events are rejected. Never respond to untrusted probes.
 - A service name selects a forwarding rule and carries no authority. Construct the explicit recipient map after checking local pins. An outer success with failed recipients does not prove delivery; track failed recipients individually and require authenticated protocol replies. Never broaden delivery on retry.
 - Control payloads are limited to 16 KiB before encryption. SDP is limited to 64 KiB total. A larger-than-single-message SDP uses at most eight numbered fragments of at most 12 KiB raw each with a common transfer ID, part count, and SHA-256 digest. Verify limits before allocation, assemble once per session within the handshake deadline, and reject conflicting duplicates.
 - Cap candidate count at 64 per peer per generation and enforce a separate maximum on the final encrypted request. Report provider size errors. Never send TCP data through Matrix.
+- The privacy layer requests a filtered classic sync excluding rooms, presence, and account data and guards sync responses fail-closed. This is data minimization, not a server permission boundary; live homeserver behavior remains unverified.
 
 ## Common event fields
 
@@ -30,12 +37,12 @@ All service messages except list discovery include:
 | `v` | integer | Protocol major version, `1` for this contract |
 | `kind` | string | Message kind from the table below |
 | `id` | string | Independent random 128-bit message ID as lowercase hex |
-| `to` | string | Intended Matrix device ID |
+| `to` | string | Intended Matrix device ID (opaque safe token, at most 255 bytes) |
 | `service` | string | Case-sensitive service name matching `^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$` |
 | `sent_ms` | integer | Wall-clock send time in milliseconds since the Unix epoch |
-| `ttl_ms` | integer | Freshness lifetime in milliseconds, at most 30000 for discovery and negotiation |
+| `ttl_ms` | integer | Freshness lifetime in milliseconds, 1..=30000 for discovery and negotiation |
 
-List discovery omits only `service`. The listener generation is carried in `instance`; a reply carries `request_id`; one connect attempt carries `attempt`; `session` appears after admission. Each logical message gets a new ID. Preserve the logical event ID across retries; let the Matrix SDK own transport transaction IDs and HTTP retries. Never assume a second SDK call reuses a previous HTTP transaction ID; use a new ID for new intent. Include the peer key in all correlation and deduplication keys.
+List discovery omits only `service`. The listener generation is carried in `instance`; a reply carries `request_id`; one connect attempt carries `attempt`; `session` appears after admission. Each logical message gets a new ID. Preserve the logical event ID across retries; let the Matrix SDK own transport transaction IDs and HTTP retries. Never assume a second SDK call reuses a previous HTTP transaction ID; use a new ID for new intent. Include the peer key in all correlation and deduplication keys. Unknown fields are rejected by serde and explicit per-kind presence validation.
 
 ## Service messages
 
@@ -44,9 +51,9 @@ List discovery omits only `service`. The listener generation is carried in `inst
 | `discover` | Trusted mxcat peers or a selected peer. Omit service only for a list request. Reply only for active matches |
 | `offer` | Requester only. Include request ID, listener instance, service name, configured service port, mode, and availability. This is a service response, separate from SDP |
 | `reserve` | One selected owner. Echo the listener instance and offer reference. Never supply a destination address or port |
-| `busy`, `reject` | Return a stable reason and optional retry delay. No sensitive network details |
-| `grant` | Selected requester. Generate a session ID and reserve capacity for the handshake deadline, default 30 seconds. Include required authorization method, handshake limit, heartbeat and lease settings |
-| `rtc_offer`, `rtc_answer` | Bound pair only. Carry local SDP with DTLS fingerprints and the granted session ID |
+| `busy`, `reject` | Return a stable reason (`busy`, `no-such-service`, `denied`, `unsupported`, `stale-instance`, `capacity`, `protocol`, `cancelled`, `unavailable`) and optional retry delay. No sensitive network details |
+| `grant` | Selected requester. Generate a session ID and reserve capacity for the handshake deadline, default 30 seconds. Include required authorization method (`device-v1`), handshake limit, heartbeat and lease settings |
+| `rtc_offer`, `rtc_answer` | Bound pair only. Carry local SDP or SDP fragments with DTLS fingerprints and the granted session ID |
 | `ice`, `ice_done` | Same pair and ICE generation. Batch small candidate updates, bound early arrivals, and discard after close |
 | `cancel`, `close` | Best-effort notification for the matching attempt or session. Always rely on local cleanup as well |
 
@@ -54,7 +61,7 @@ Replies add `request_id` referencing the message being answered. Negotiation mes
 
 ## Event examples
 
-The following examples are illustrative. Field names follow the v1 contract; implementation codec fixtures are pending. Timestamps and identifiers are synthetic.
+The following examples are illustrative; field names follow the implemented protocol types and fixtures. Timestamps and identifiers are synthetic.
 
 ```json
 {
@@ -120,23 +127,26 @@ The following examples are illustrative. Field names follow the v1 contract; imp
 }
 ```
 
-`rtc_offer` and `rtc_answer` carry the local SDP and DTLS fingerprints bound to `session`; `ice` batches candidate updates for the same pair and ICE generation. Exact SDP and candidate field names are finalized with the protocol codec fixtures. Service messages never carry a target host or port, bind address, interface name, or source prefix.
+`rtc_offer` and `rtc_answer` carry the local SDP (inline up to 12 KiB or `sdp_fragment`) and DTLS fingerprints bound to `session` and `attempt`; `ice` batches candidate updates for the same pair and `ice_generation`. Service messages never carry a target host or port, bind address, interface name, or source prefix.
 
 ## Enrollment event family
 
-Delegated enrollment uses a separate encrypted event family, not the service messages above. Section 4.2 of the design defines the required bindings; the codec schema is finalized with the approval implementation. Required properties:
+Delegated enrollment uses a separate encrypted event family (`org.example.mxcat.v1.enrollment`), not the service messages above. The protocol crate defines `EnrollmentMessage` with no `service` field, a 120-second TTL ceiling, bounded 16 KiB control payload, 128-bit challenge, requester device/key bindings, approver device, confirmation phrase, `single_use: true` validation, and kinds `enrollment_request`, `enrollment_challenge`, `enrollment_approval`, `enrollment_denial`, `enrollment_confirmed`, `approver_add`, and `approver_remove`.
+
+Implemented local behavior and tests:
 
 - A rate-limited enrollment request from an already Matrix-verified, same-account device is the sole exception to ordinary preapproval. It never permits discovery, service names, candidate data, or forwarding.
 - The listener creates a random 128-bit challenge bound to its boot generation, the requesting Matrix device and key, and the named authorized approver.
-- A short confirmation phrase is sent to requester and approver over separate encrypted device messages. The user compares both displays.
-- Requests expire after 120 seconds, have a bounded pending cap, and are consumed exactly once.
-- The listener verifies fresh key state, the approver's pinned identity and authority, and the challenge and requester binding before persisting a non-delegable peer grant, then returns confirmation.
+- A short confirmation phrase is derived for requester and approver displays; the user compares both displays. Requests expire after 120 seconds, are capped at 16 pending, allow 5 requests per 60 seconds per requester, and are consumed exactly once.
+- On approval, the listener rechecks fresh device listing/verification and the requester key fingerprint before persisting a non-delegable peer grant, then constructs a confirmation message.
 - Approval requires explicit human acceptance and never triggers from an ordinary chat message or room activity. Approver privileges are not transitive.
-- Grant provenance is recorded without secrets, and revoking an approver invalidates outstanding requests and revokes derived access by default.
+- Grant provenance is recorded without secrets, and removing an approver invalidates outstanding requests and revokes derived access by default.
+
+**Live transport gap:** the production backend does not yet send or receive this enrollment family: `send_enrollment` fails with `MATRIX_BACKEND_UNAVAILABLE` due to the protocol/envelope schema mismatch, and live inbound enrollment events are quarantined. The loopback tests exercise the engine's enrollment state machine and approve/deny path; live delegated approval requires the transport wiring work before it can be claimed.
 
 ## Discovery and conflict handling
 
-1. The client collects encrypted discovery replies for 3 seconds by default (`--discovery-timeout` adjusts this on slow homeservers).
+1. The client collects encrypted discovery replies for 3 seconds by default (`--discovery-timeout` adjusts this, or `[discovery] timeout_seconds`).
 2. A single verified match proceeds. Multiple verified matches, including busy instances, fail with `AMBIGUOUS` and display device IDs. Resolve with `mxcat connect foo --device WORK_ID`.
 3. If no peer answers, retry once with a fresh ID within the user's wait budget.
 4. Duplicate names on one local daemon are rejected. Because there is no distributed registry, global uniqueness cannot be guaranteed during partitions.
@@ -157,15 +167,14 @@ Home client        Matrix             Work listener      Other device
 
 ## Timing and deduplication
 
-- Use wall time only for event freshness. Discovery and negotiation require TTL at most 30 seconds, allow at most 10 seconds clock skew, and report large local clock errors.
+- Use wall time only for event freshness. Discovery and negotiation require TTL at most 30 seconds, allow at most 10 seconds clock skew, and report large local clock errors. Enrollment uses a 120-second TTL ceiling.
 - Deduplicate authenticated messages for at least 2 minutes with a bounded cache keyed by authenticated peer and logical event identity. TTL alone cannot prevent replay.
 - Require a live outstanding request and a current random listener generation. A fresh grant and channel confirmation are mandatory before any target socket opens. An offline device waking hours later must not replay old commands.
 - The listener's admission serializes `reserve` events. It confirms the service generation and peer before atomically claiming capacity. An identical live reservation returns the same live grant idempotently.
 - Count negotiating and authorizing sessions toward capacity. The configured handshake deadline starts at grant and ends on validated `HELLO`. A pending policy decision has a separate bounded deadline. Every exit path frees capacity exactly once.
 - Busy waiting happens on the new client. In exclusive mode the listener returns `BUSY` with a retry delay. The client retries the selected owner with fresh requests every 5 seconds plus small bounded jitter until the 150 second default deadline. `--wait 0s` allows one attempt and no busy retry. Cancel immediately on Ctrl+C. Waiting creates no durable queue.
 - If the owner restarts while a client waits, the client rediscovers the same trusted device and new instance before reserving. It never silently chooses a different owner. Concurrent waiters race for the next slot with no fairness guarantee. V1 has no forced takeover.
-- Send a control `PING` with a fresh nonce every 20 seconds in each direction and answer immediately with `PONG`. Advance a session lease only for an outstanding, unexpired nonce on that session. Ignore duplicate, stale, and cross-session replies; expire old nonces.
-- Use elapsed monotonic time, including suspend where available. Linux uses a suspend-aware clock such as `CLOCK_BOOTTIME` for deadlines and checks overdue leases before dispatch after resume. Android uses elapsed realtime. Derive suspect time as half the configured timeout.
+- Send a control `PING` with a fresh nonce every 20 seconds in each direction and answer immediately with `PONG`. Advance a session lease only for an outstanding, unexpired nonce on that session. Ignore duplicate, stale, and cross-session replies; expire old nonces. The core reducer uses injected monotonic milliseconds; deterministic fake-clock tests cover suspect/recovery/expiry and sync grace behavior. Linux suspend-aware OS clock integration and live timing remain to be verified end to end.
 - A terminal transport failure may release a session earlier, but a transient disconnected state alone does not. WebRTC consent freshness remains mandatory and independent of application timers.
 - If Matrix sync fails, stop new admissions, allow an existing healthy session a bounded 120 second control-plane grace period, then close if trust cannot be refreshed. On sync restoration refresh trust before admitting peers. Never auto-reconnect a client whose previously active session expired; only an explicit new connect creates fresh intent.
 
@@ -202,7 +211,7 @@ Closed -> [*]
 
 The v1 authorization boundary details:
 
-1. Resolve the service policy at listener startup from trusted local state keyed by profile and service. Persist a versioned policy record when a future feature imposes stronger requirements. Reject unknown schema versions, inaccessible stores, unrecognized mandatory requirements, and missing required keys. Check daemon and CLI versions so a new CLI never sends a protected job to an older daemon that could ignore security fields.
+1. Resolve the service policy at listener startup from trusted local state keyed by profile and service. Persist a versioned policy record when a future feature imposes stronger requirements. Reject unknown schema versions, inaccessible stores, unrecognized mandatory requirements, and missing required keys. Check daemon and CLI versions/capability features so a new CLI never sends a protected job to an older daemon that could ignore security fields.
 2. Advertise the required method in the authenticated Matrix `grant`. The connector sends `HELLO` on the established encrypted control channel with supported method IDs, bound to protocol version, instance, session, and authenticated peer. Preserve the same required method. A missing, conflicting, or unknown method ends the attempt; never pick a weaker method on retry.
 3. In Authorizing, permit HELLO, matching authorization control messages, cancellation, and close only. Reserve `AUTH_CHALLENGE`, `AUTH_RESPONSE`, and `AUTH_DENIED` as critical message types. Unknown required messages fail closed. V1 rejects challenge messages it cannot execute. Ordinary device-only approval completes immediately after rechecking trust.
 4. Send `READY` only after approval. Recheck the live generation and authorization at each stream open. Reject early stream channels and close on attempted bypass. Start heartbeat accounting after authorization. On failure invalidate capabilities, cancel tasks, and release capacity exactly once. Active session loss requires fresh admission. One authorized session can carry multiple TCP connections.
@@ -211,12 +220,12 @@ The v1 authorization boundary details:
 ## Data channel and WebRTC setup
 
 - The connector is always the WebRTC offerer. SDP and candidates are exchanged exclusively inside authenticated encrypted Matrix events scoped to the current grant.
-- Bind DTLS fingerprints from that exchange to the actual transport through the WebRTC implementation. Require successful fingerprint verification and reject mismatches before opening any stream.
-- Restrict negotiation to a data-only session. Reject unsolicited reoffers and unsupported protocol versions. Validate ICE credentials and candidate parsing through the stack. Drop mismatched generations and bound early candidates until the remote description is installed.
+- Bind DTLS fingerprints from that exchange to the actual transport through the WebRTC implementation. Require successful fingerprint verification and reject mismatches before opening any stream; negative DTLS fingerprint tests run against the real loopback WebRTC stack.
+- Restrict negotiation to a data-only session. Reject unsolicited reoffers and unsupported protocol versions. Validate ICE credentials and candidate parsing through the stack. Drop mismatched generations and bound early candidates until the remote description is installed (bounded at 64 early candidates).
 - Create one ordered reliable control channel named `mxcat.v1.control` before the offer. Confirm session ID, service generation, protocol version, and negotiated limits in `HELLO` and `READY` on that channel. Reject duplicates and data channels opened before confirmation.
 - Only the connector may create TCP channels. Bind and accept on the client only after the listener sends READY and the client verifies it against the current session and policy. On bind failure close the session immediately. Report the local ready event only after the bind succeeds.
-- One reliable ordered in-band DataChannel named `mxcat.v1.tcp.<id>` carries one stream, with a unique stream ID within the session. Never reuse IDs within a session.
-- One writer per channel awaits send capacity with cancellation and a separate event pump. Configure the per-channel send buffer limit (start at 128 KiB; both default and zero mean unbounded in webrtc-rs 0.21.4). Never drop or duplicate TCP bytes. If `try_send` is used, retain the exact pending frame and retry only when writable.
+- One reliable ordered in-band DataChannel named `mxcat.v1.tcp.<id>` carries one stream, with a unique stream ID within the session. Never reuse IDs within a session; the adapter caps stream IDs at 4096 with 4096 tracked IDs.
+- One writer per channel awaits send capacity with cancellation and a separate event pump. The per-channel send buffer limit is 128 KiB (zero is rejected because the pinned `webrtc` stack treats zero as unbounded); there are bounded outbound/inbound queues (64 frames outbound, 32 frames / 256 KiB inbound defaults), a 1 MiB SCTP receive-buffer bound, and a reserved control-traffic budget. Never drop or duplicate TCP bytes. If `try_send` is used, retain the exact pending frame and retry only when writable.
 
 ## Wire opcodes
 
@@ -243,7 +252,7 @@ On channel open, the connector sends OPEN on that channel. The listener checks t
 - A sender may reduce advertised credit to fit available capacity. Advertise an initial receive window in OPEN and OPEN_OK, add `WINDOW_UPDATE` with a big-endian u32 increment, and replenish credit only after writing bytes to TCP.
 - Validate overflow, refuse DATA beyond remaining credit, and reserve capacity before granting it. Enable credit in both directions for v1.
 - One DataChannel message carries exactly one frame. Reject unknown opcodes or malformed sizes before allocation. A zero-byte TCP read is EOF; an empty WebRTC message is invalid.
-- Reserve outstanding advertised credit until used or reclaimed on teardown. Track transport queue bytes separately from receiver credit. Pause reads at high water and resume below half. Avoid blocking the WebRTC event loop on a slow socket. Keep the control event loop independent of stream writers; cancel awaiters when the stream or session closes.
+- Reserve outstanding advertised credit until used or reclaimed on teardown. Track transport queue bytes separately from receiver credit. Pause reads at high water (3/4 of queue budget) and resume below half; reserve 256 KiB of control budget in the TCP queue budget layer. Avoid blocking the WebRTC event loop on a slow socket. Keep the control event loop independent of stream writers; cancel awaiters when the stream or session closes.
 - Split DATA at `min(16 KiB, negotiated maximum minus header, library receive limit minus header)`. Do not rely on TCP read boundaries.
 
 ## Limits
@@ -251,26 +260,26 @@ On channel open, the connector sends OPEN on that channel. The listener checks t
 | Resource | Limit |
 |---|---|
 | Control event payload | 16 KiB before encryption |
-| SDP total | 64 KiB; up to 8 fragments of at most 12 KiB raw each with transfer ID, part count, SHA-256 digest |
-| ICE candidates | 64 per peer per generation |
-| Initial receive credit | 64 KiB per direction per stream |
-| Open streams | 32 per session |
+| SDP total | 64 KiB; up to 8 fragments of at most 12 KiB raw each with transfer ID, part count, SHA-256 digest; inline SDP at most 12 KiB |
+| ICE candidates | 64 per peer per generation; candidate line at most 1024 bytes; at most 64 early candidates |
+| Initial receive credit | 64 KiB per direction per stream; adapter max receive credit 256 KiB |
+| Open streams | 32 per session; stream IDs unique, max 4096 |
 | Application queue | 256 KiB queued per stream per direction; 8 MiB per session; 64 MiB per daemon |
-| Outbound DataChannel buffer | Start at 128 KiB per channel; measured with transport bytes and one frame overshoot per writer |
+| Outbound DataChannel buffer | 128 KiB per channel; measured with transport bytes and one frame overshoot per writer |
 | Data frame chunk | At most 16 KiB and bounded by negotiated and library limits |
 | Stream ID | Unique within a session, never reused |
 | Discovery window | 3 seconds default |
-| Event TTL and clock skew | At most 30 seconds TTL, at most 10 seconds skew |
+| Event TTL and clock skew | At most 30 seconds TTL for service messages, 120 seconds ceiling for enrollment, at most 10 seconds skew |
 | Message deduplication | At least 2 minutes, bounded cache |
-| Handshake deadline | 30 seconds default from grant through validated HELLO |
-| Heartbeat interval | 20 seconds default each direction |
-| Lease timeout | 120 seconds default; suspect at half; at least three heartbeats |
+| Handshake deadline | 30 seconds default from grant through validated HELLO; grant accepts up to 300 seconds |
+| Heartbeat interval | 20 seconds default each direction; grant accepts up to 120 seconds |
+| Lease timeout | 120 seconds default; suspect at half; at least three heartbeats; grant accepts up to 1 hour |
 | Busy wait | 150 seconds default; retry every 5 seconds with bounded jitter |
-| Enrollment request | 120 seconds expiry; bounded pending cap; single use |
+| Enrollment request | 120 seconds expiry; 16 pending cap; 5 per 60 seconds per requester; single use |
 | Matrix sync grace | 120 seconds before closing a healthy session if trust cannot refresh |
 | Idle daemon | Exit after 60 seconds without jobs |
 
-Limits count application queues separately from stack buffering. At 32 streams, 128 KiB per outbound channel gives a nominal 4 MiB plus control traffic, in-flight frames, and stack overhead. Measure peak resident memory under sustained load and never rely on application counters alone.
+Limits count application queues separately from stack buffering. At 32 streams, 128 KiB per outbound channel gives a nominal 4 MiB plus control traffic, in-flight frames, and stack overhead. Peak resident memory under sustained load and two-host performance are not measured here and remain a validation task.
 
 ## Half-close and teardown
 
@@ -279,18 +288,19 @@ Limits count application queues separately from stack buffering. At 32 streams, 
 - Unexpected channel close or socket error resets only that stream. Failure of an individual stream has no effect on the session lease.
 - On session loss, close all streams and local listener sockets for that connector, cancel queued writes, and never replay partially transmitted requests or silently reattach a TCP stream to a new session.
 - No synthetic bytes are injected for generic TCP streams. Application protocols own their own framing and errors.
+- TCP half-close with delayed reverse response, byte-exact loopback E2E transfer, credit exhaustion, cancellation, and bounded limit behaviors are covered by deterministic TCP/core/runtime tests; live Matrix/WebRTC/E2E two-host runs remain pending.
 
 ## Compatibility
 
 - `v` identifies the protocol major version. Reject unknown major versions and malformed or missing required fields. V1 carries only the `device-v1` authorization method; `2fa` and `totp-v1` are reserved and rejected until implemented.
 - Unknown required message types fail closed. `AUTH_CHALLENGE`, `AUTH_RESPONSE`, and `AUTH_DENIED` are reserved as critical types. Never downgrade methods or fall back to plaintext, rooms, or another crypto implementation.
-- The service event prefix is an application-owned reverse-DNS prefix chosen before release; the development examples use `org.example.mxcat.v1`.
+- The service event prefix is an application-owned reverse-DNS prefix; this snapshot uses `org.example.mxcat.v1` and must finalize the production prefix before release.
 - CLI option spellings and ordering are a separate contract from the wire protocol. There is no compatibility alias required for the old two-positional CLI before release.
 - Matrix SDK changes in the experimental custom to-device send API are adapter maintenance; a change must never trigger plaintext delivery, room fallback, or a second crypto implementation. Reject changing backend pins unless the lock, policy gates, and compatibility tests rerun.
 
 ## Synthetic traces
 
-Synthetic traces use deterministic fake clocks and seeded loss/reordering in the core tests. They are specifications for fixtures, not captured live runs; fixtures and test execution remain pending in this snapshot.
+Synthetic traces use deterministic fake clocks and seeded loss/reordering in core tests. Protocol JSON/frame fixtures and deterministic state-machine, TCP, WebRTC-loopback, and engine-loopback tests are implemented; live-account traces remain unverified.
 
 ### Normal discovery and forwarding trace
 
@@ -360,4 +370,4 @@ C       closes stream or session; reserved credit reclaimed, writer wakes with
         cancellation/close error, no bytes silently dropped or duplicated
 ```
 
-Failure and limit traces must cover duplicate, expired, reordered, oversized, and corrupt events, invalid frames, zero credit, credit overflow, early data channels before READY, unknown required methods, replayed grants, and stale listener generations. Results are pending actual fixture execution in this repository.
+Failure and limit traces cover duplicate, expired, reordered, oversized, and corrupt events, invalid frames, zero credit, credit overflow, early data channels before READY, unknown required methods, replayed grants, and stale listener generations in the deterministic protocol/core/TCP/engine tests; live-account and public-network execution remains pending.

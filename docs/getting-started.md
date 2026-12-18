@@ -3,14 +3,15 @@
 
 # Getting started
 
-This guide covers first use of the Linux v1 workflow: signing in with a Matrix account, verifying each new device, approving peers, forwarding a TCP service, switching machines, and recovering from common failures. Commands follow the v1 CLI contract. In the current repository snapshot the CLI and engine are still being implemented, and live Matrix, STUN, and TURN behavior remains pending verification with a disposable account.
+This guide covers first use of the Linux v1 workflow: signing in with a Matrix account, verifying each new device, approving peers, forwarding a TCP service, switching machines, and recovering from common failures. The CLI, daemon, protocol, TCP session layer, and loopback engine are implemented and covered by targeted tests; final release-binary and two-host validation is pending, and live Matrix enrollment/cross-signing, public STUN, Matrix TURN, and Android behavior remain unverified in this environment. See the [CLI reference](cli.md) for every option, default, exit code, and JSON event.
 
 ## Prerequisites
 
 - Two Linux machines for the basic workflow. The service machine runs `listen`; the client machine runs `connect`. Either role can run on a laptop, workstation, or container.
-- One Matrix account with a homeserver that supports device authorization or a supported SSO fallback, plus an existing verified Matrix client such as Element for cross-signing verification.
+- One Matrix account with a homeserver that supports OAuth device authorization and device verification, plus an existing verified Matrix client such as Element for cross-signing verification. The current `login` path implements device authorization only; there is no wired browser PKCE or legacy SSO fallback.
 - One independent Matrix device session per mxcat installation. Do not copy a session token or crypto store between machines.
-- Rust stable and the build prerequisites in [dependencies](dependencies.md). A C/C++ compiler and CMake are needed for native crypto crates; the Matrix SDK backend also requires system SQLite 3.45.3 or newer.
+- Rust stable (workspace MSRV 1.96), a C/C++ compiler, CMake, `pkg-config`, and `perl` for native crates. SQLite 3.54.1 is compiled statically from the bundled `libsqlite3-sys` source through `cc`; no system SQLite development package is required unless `LIBSQLITE3_SYS_USE_PKG_CONFIG` is set. See [dependencies](dependencies.md).
+- No OS keyring/Secret Service backend is implemented. The profile store is protected by a passphrase you enter on `/dev/tty` with echo off; keep it available for unlock after daemon restart.
 - Permission from the network owner to reach the selected service and use the chosen STUN or TURN provider. A Matrix account alone does not authorize exposing a work service.
 - Unprivileged TCP ports are sufficient; plan for a port above 1024 unless your system explicitly allows otherwise.
 
@@ -20,7 +21,7 @@ Use one Matrix account for all mxcat devices.
 
 For strict isolation, use a dedicated Matrix account with no personal chat rooms, verified from a separate session of the same account. Do not invite that account to private rooms. The dedicated account still uses one account for every computer and service; it does not require one account per machine.
 
-Using your ordinary Matrix account is supported, with an important limitation: standard Matrix login grants broad Client-Server access, and no portable login reliably restricts a token to to-device events. A modified client or stolen bearer token could request room data if the server allows it. A sync filter reduces what mxcat processes, but it is not a server-enforced permission boundary. See [Authentication](authentication.md) for the detailed privacy limits.
+Using your ordinary Matrix account is supported, with an important limitation: standard Matrix login grants broad Client-Server access, and no portable login reliably restricts a token to to-device events only. A modified client or stolen bearer token could request room data if the server allows it. A sync filter reduces what mxcat processes, but it is not a server-enforced permission boundary, and the broad-scope warning text is not yet displayed by the login CLI. See [Authentication](authentication.md) for the detailed privacy limits.
 
 ## Build from source
 
@@ -31,11 +32,11 @@ cargo build --release --locked -p mxcat-cli --bin mxcat
 ./target/release/mxcat --help
 ```
 
-The binary is `./target/release/mxcat`. You can copy it to a directory on your `PATH`, or invoke it by path. No release binary or package exists yet.
+The binary is `./target/release/mxcat`. You can copy it to a directory on your `PATH`, or invoke it by path. No release binary, archive, package, or tag exists yet.
 
 ## First login and device verification
 
-Complete these steps on both machines before trusting each other. Keep an existing verified Matrix client available from the same account.
+Complete these steps on both machines before trusting each other. Keep an existing verified Matrix client available from the same account. Live Matrix login and Element verification are covered by mocked/loopback tests but have not been exercised on a real account in this environment.
 
 ### Sign in with device authorization
 
@@ -43,9 +44,13 @@ Complete these steps on both machines before trusting each other. Keep an existi
 ./target/release/mxcat login --user @you:example.org
 ```
 
-Replace the Matrix ID with your own. If your homeserver requires an explicit URL instead of discovery through `https://<server-name>/.well-known/matrix/client`, add `--homeserver https://matrix.example.org`.
+Replace the Matrix ID with your own. The command first prompts `Matrix profile store passphrase:` on `/dev/tty` with echo disabled. Enter a non-empty passphrase for the encrypted profile store; the passphrase is sent only over peer-verified local IPC, never through arguments or environment variables. A fresh login requires the passphrase to configure the SDK store, and an empty entry or missing controlling terminal fails closed.
 
-When the homeserver supports OAuth device authorization, the command displays a verification URL and a user code. Open the URL on your phone or a browser, approve the request, and wait for mxcat to finish. Browser approval may require SSO. The internal device code and tokens are not printed. If device authorization is unavailable, use the supported login method described by the diagnostic; if no supported method exists, login fails rather than scraping a password or copying an Element session token.
+The homeserver is resolved through `https://<server-name>/.well-known/matrix/client`. You may pass `--homeserver https://matrix.example.org` as an explicit HTTPS URL without credentials, query, or fragment. That URL is validated and normalized, but the current SDK adapter resolves well-known itself and rejects a mismatch instead of overriding the base URL; pass the URL matching well-known or wait for the override hook.
+
+When the homeserver supports OAuth device authorization, the command displays a verification URL and a user code. Open the URL on your phone or a browser, enter the user code, approve the request, and wait for mxcat to finish. Browser approval may require SSO. The internal device code and tokens are never printed. The production backend currently reports a fixed 5-second display poll interval; the scheduler honors pending/slow-down/expiry transitions. If device authorization is unavailable, login fails with a diagnostic rather than scraping a password or copying an Element session token; browser PKCE/SSO fallback is not wired into this CLI path.
+
+On success, the confirmed account, device ID, homeserver, and serialized SDK OAuth session are stored atomically in the encrypted profile store using credential schema version 2. On denial (exit 10), expiry (exit 3), account/device mismatch (exit 10), or Ctrl+C cancellation (exit 130), no session is stored. If the returned account or device differs from the requested one, the incomplete session is cancelled and deleted.
 
 ### Verify the new device
 
@@ -57,7 +62,7 @@ Then inspect the local device ID, label, verification, approval, and short finge
 ./target/release/mxcat devices
 ```
 
-Run this on both machines. Copy the device ID from Machine B to use on Machine A, and the device ID from Machine A to use on Machine B. Display names such as `mxcat@laptop` are labels only and never select a peer.
+Run this on both machines. If the profile store was locked after a daemon restart, the command prompts for the passphrase on `/dev/tty`, unlocks the profile, and restores the stored Matrix session before listing devices. Copy the device ID from Machine B to use on Machine A, and the device ID from Machine A to use on Machine B. Display names such as `mxcat@laptop` are labels only and never select a peer.
 
 Optional diagnostics before network use:
 
@@ -66,7 +71,7 @@ Optional diagnostics before network use:
 ./target/release/mxcat doctor --network
 ```
 
-`doctor` checks offline configuration, store, and permissions. `--network` explicitly probes configured infrastructure only; run it only when you intend to contact those configured services.
+`doctor` checks the profile, private state directory, credentials (a locked store is reported as a failed check), approvals, authorization policy, and explicit config permissions. `--network` attempts an authenticated Matrix homeserver probe through a live session; it does not probe STUN or TURN, and fails if no live Matrix session is available. Run it only when you intend to contact the configured homeserver. Any failed check exits with status 9.
 
 ### Approve devices for mxcat access
 
@@ -80,40 +85,41 @@ Device verification, mxcat peer approval, and service authorization are separate
 ./target/release/mxcat trust --device WORK_ID
 ```
 
-Compare the displayed fingerprint locally before confirming. `mxcat trust` selects an already verified device and pins its key; it must never override a failed verification. A first installation needs a local trust decision on the work machine before leaving it unattended. Remote grants are not accepted by default.
+Compare the displayed fingerprint locally before confirming the device ID. `mxcat trust` requires a known Matrix-verified device key and pins that key's short fingerprint; it rejects an unverified device or changed key and never overrides failed verification. A first installation needs a local trust decision on the work machine before leaving it unattended. Remote grants are not accepted by default.
 
 ### Delegated approval from a trusted mxcat device
 
-To let a new machine join later without touching the listener machine, designate an existing trusted mxcat installation as an approver once:
+The approver/request/approve/deny command model, local enrollment state, bounded pending requests, rate limits, challenge/phrase generation, expiry, and approve/deny logic are implemented and covered by mock-backend tests. The live Matrix encrypted enrollment transport is not wired in the production backend yet: `request-access`/`approve`/`deny` cannot deliver messages between real devices, and inbound live enrollment events are quarantined. Until that lands, keep local `mxcat trust` on both peers; the commands below describe the implemented local state model, not a verified live flow.
 
 ```bash
-# On the listener or another admin machine
+# On the listener or another admin machine: designate an already trusted,
+# Matrix-verified device as approver and inspect configured approvers.
 ./target/release/mxcat approver add --device ADMIN_ID
 ./target/release/mxcat approver list
 
-# Later on the new machine, after Matrix login and verification
+# Later on the new machine, after Matrix login and verification.
 ./target/release/mxcat devices
 ./target/release/mxcat trust --device WORK_ID
 ./target/release/mxcat request-access --device WORK_ID
 
-# On the trusted ADMIN device
+# On the trusted ADMIN device: list and decide pending requests.
 ./target/release/mxcat approvals
 ./target/release/mxcat approve --request REQUEST_ID
-# Or decline
+# Or decline.
 ./target/release/mxcat deny --request REQUEST_ID
 ```
 
-After approval, the new machine can connect. Compare the short confirmation phrase shown on both the requester and the approver. Requests expire after 120 seconds, are rate-limited and capped, are bound to the boot generation, requesting device key, and named approver, and are consumed once. Approvers never inherit authority transitively. Remove an approver with:
+The implemented enrollment model binds a random 128-bit challenge to the listener boot generation, requesting device key, and named approver; compares a short confirmation phrase; expires requests after 120 seconds; caps pending requests at 16; permits 5 requests per 60 seconds per requester; requires explicit acceptance; rechecks current verification and key state on approval; and consumes each request once. Approvers never inherit authority transitively. Removing an approver invalidates its outstanding requests and revokes derived access by default:
 
 ```bash
 ./target/release/mxcat approver remove --device ADMIN_ID
 ```
 
-Removing an approver invalidates its outstanding requests and revokes derived access by default. Local approval remains possible. No approval action is triggered by an ordinary Matrix chat message.
+Local approval remains possible. No approval action is triggered by an ordinary Matrix chat message or room activity.
 
 ## Forward a port between two machines
 
-The examples use a service on Machine A at `127.0.0.1:4096` and a local client socket on Machine B at `127.0.0.1:8080`. Substitute your own service port and local port. The service name `foo` is case-sensitive and local to your account; it is not a secret.
+The examples use a service on Machine A at `127.0.0.1:4096` and a local client socket on Machine B at `127.0.0.1:8080`. Substitute your own service port and local port. The service name `foo` is case-sensitive and local to your account; it is not a secret. Loopback engine end-to-end forwarding, half-close, status, revocation, and client-disconnect behavior are verified in tests; live Matrix discovery/WebRTC between two hosts is still pending real-account verification.
 
 ### Service side Machine A
 
@@ -121,7 +127,7 @@ The examples use a service on Machine A at `127.0.0.1:4096` and a local client s
 ./target/release/mxcat listen foo -p 4096
 ```
 
-`-p 4096` expands to `--target 127.0.0.1:4096`. The listener waits for Matrix requests and connects outward to the target only when an authorized client stream opens. It never binds port 4096 itself. The target is fixed for one listener generation; changing the target requires restarting the listener and fresh admission.
+`-p 4096` expands to `--target 127.0.0.1:4096`. The listener waits for Matrix requests and connects outward to the target only when an authorized client stream opens. It never binds port 4096 itself. The target is fixed for one listener generation; changing the target requires restarting the listener and fresh admission. A foreground `listen` command stays attached while running; Ctrl+C detaches it without stopping the daemon-owned listener.
 
 If a TCP HTTP fixture is useful for a first try, start the repository example in another terminal on Machine A:
 
@@ -137,7 +143,7 @@ The fixture serves a temporary directory containing `mxcat-ok` on loopback. It i
 ./target/release/mxcat connect foo -p 8080
 ```
 
-`-p 8080` expands to `--bind 127.0.0.1:8080`. The connector owns this local TCP listening socket. Without `-p` or `--bind`, the local port defaults to the authenticated offer's target port, which in this example would be `4096`. `connect` binds locally only after the listener sends `READY` and the client verifies the session against the current policy; a bind failure closes the session immediately.
+`-p 8080` expands to `--bind 127.0.0.1:8080`. The connector owns this local TCP listening socket. Without `-p` or `--bind`, the local port defaults to the authenticated offer's target port, which in this example would be `4096`. `connect` binds locally only after the listener sends `READY` and the client verifies the session against the current policy; a bind failure closes the session immediately. The foreground command emits the ready event only after the bind succeeds. If the CLI connection ends, the daemon cancels that connector job.
 
 ### Test the forward
 
@@ -148,9 +154,9 @@ curl --fail --silent --show-error http://127.0.0.1:8080/
 ./target/release/mxcat status
 ```
 
-With the synthetic fixture, the response body is `mxcat-ok` followed by a newline. `status` reports the job ID, role, name, ports, peer IDs, direct or relayed path, state, age, stream counts, and byte totals. Browser and HTTP clients may create several TCP sockets for assets, streaming updates, and terminal traffic; all belong to one authorized mxcat session.
+With the synthetic fixture, the response body is `mxcat-ok` followed by a newline. `status` reports the job ID, role, name, local/service ports, peer ID, direct or relayed path, state, age, stream counts, and byte totals. Browser and HTTP clients may create several TCP sockets for assets, streaming updates, and terminal traffic; all belong to one authorized mxcat session.
 
-The client connects to `127.0.0.1:8080`; confirm the listening socket stays bound to loopback unless you explicitly shared it on a LAN address.
+The client connects to `127.0.0.1:8080`; confirm the listening socket stays bound to loopback unless you explicitly shared it on a LAN address. A non-loopback bind requires `--allow-from CIDR`, and the daemon prints a LAN-sharing warning locally before accepting clients.
 
 ## Parallel services and switching machines
 
@@ -168,7 +174,7 @@ Run separate service names for separate jobs; each has its own owner and timeout
 ./target/release/mxcat connect dashboard -p 3001
 ```
 
-With an omitted local port, `connect` uses the offered target port. Closing `jupyter` must not affect `opencode`. In multi mode, the default capacity is four client sessions and `--max-clients N` sets a value from 1 to 16; capacity counts mxcat client sessions, not individual browser sockets. Exclusive mode rejects `--max-clients`.
+With an omitted local port, `connect` uses the offered target port. Closing `jupyter` must not affect `opencode`. In multi mode, the default capacity is four client sessions and `--max-clients N` sets a value from 1 to 16; capacity counts mxcat client sessions, not individual browser sockets. Exclusive mode rejects `--max-clients`. Bounded queues, 32 open streams per session, 64 KiB initial credit, TCP half-close, and per-stream/session/daemon queue limits are implemented in the protocol/TCP layers and covered by tests.
 
 If Machine B loses power while the session is active, start a fresh client on another trusted machine:
 
@@ -178,21 +184,21 @@ If Machine B loses power while the session is active, start a fresh client on an
 
 The listener stays up. The new client waits for release (default busy budget 150 seconds), then performs a fresh handshake. An old browser session, HTTP request, or TCP stream never migrates; reopen the UI on the new machine. A recovered old client cannot evict the replacement. Waiting clients retry every five seconds with small bounded jitter; a waiting owner restart requires rediscovery of the same trusted device and a new instance, never a silent switch to another owner. Concurrent waiters race for the next slot with no fairness guarantee, and forced takeover is not supported.
 
-The design's power-loss timeline, assuming default timers: last valid reply at 21:00:00, power loss at 21:00:05, a new request at 21:00:45 receives busy, the listener marks the session suspect at 21:01:00, and releases the lease by 21:02:00 while still running. Those times describe slot release, not guaranteed internet connectivity.
+The power-loss timeline, assuming default timers: last valid reply at 21:00:00, power loss at 21:00:05, a new request at 21:00:45 receives busy, the listener marks the session suspect at 21:01:00, and releases the lease by 21:02:00 while still running. Those times describe slot release, not guaranteed internet connectivity.
 
 ## Stopping work gracefully
 
 - On Machine B, stop a connector with `mxcat stop --name foo`. If more than one job matches the name, the command lists job IDs and requires `mxcat stop --job c7`; it never stops several jobs by accident.
-- Ctrl+C interrupts a foreground command with exit status 130 and cancels that job. A client disconnect never stops a listener.
+- Ctrl+C or SIGTERM interrupts a foreground command with exit status 130. For `listen`, the CLI detaches and the listener remains active in the daemon; for `connect`, the connector job is cancelled when the client disconnects. A client disconnect never stops a listener. A pending `login` is cancelled with exit 130.
 - On Machine A, stop a listener with `mxcat stop --name foo`. Stopping a listener cancels pending work, closes all sessions for that service, and invalidates the listener generation.
-- If the CLI disappears, the daemon cancels that CLI's job and removes its registration. An idle daemon without jobs can exit after 60 seconds; credentials and approvals remain, but stale sessions do not.
+- If the CLI disappears, the daemon cancels that CLI's connector job and removes its registration. An idle daemon without jobs can exit after 60 seconds; credentials and approvals remain, but live jobs and sessions do not.
 - Close browser tabs or clients when finished. A stopped connector closes its local listener; the service on Machine A remains untouched.
 
 Use `mxcat status` to see jobs before stopping. Do not kill the daemon to stop one service: use `mxcat stop` so other jobs and registrations stay intact. `mxcat logout` cancels profile jobs, tries server logout, and erases local Matrix credentials; it reports incomplete remote invalidation and does not erase independent service secrets or policies.
 
 ## Switching and reusing machines
 
-- Reinstalling mxcat creates a new Matrix device ID and keys. Verify the new device in Element, approve it on the peer with `mxcat trust` or delegated approval, then revoke the obsolete device with `mxcat revoke --device OLD_ID`.
+- Reinstalling mxcat creates a new Matrix device ID and keys. Verify the new device in Element, approve it on the peer with `mxcat trust` or delegated approval once live transport is available, then revoke the obsolete device with `mxcat revoke --device OLD_ID`.
 - The old service name can then be reused without recovering a separate service secret; service names select forwarding rules and carry no authority.
 - When you switch client machines, expect a fresh handshake and reopen application sessions. Active TCP streams are not migrated.
 - If a Matrix verification reset or peer key change occurs, local approvals for that peer are removed and fresh verification and approval are required.
@@ -200,9 +206,10 @@ Use `mxcat status` to see jobs before stopping. Do not kill the daemon to stop o
 
 ## Recovery and revocation
 
-- Immediate local approval revocation: `mxcat revoke --device HOME_ID`. This revokes local approval, cancels pending attempts, and closes active sessions for that peer immediately.
+- Immediate local approval revocation: `mxcat revoke --device HOME_ID`. This revokes local approval, persists approvals, and closes active sessions for that peer immediately.
 - Revocation is distinct from deleting a Matrix session. To invalidate the Matrix login itself, use the homeserver or client session management after local revocation as appropriate.
 - `mxcat logout` erases local Matrix credentials for the profile, tries server logout, cancels jobs, and reports if remote invalidation was incomplete.
+- Unlocking a restarted profile requires the profile store passphrase on `/dev/tty`. A wrong passphrase fails with `STORE_UNLOCK_FAILED` (exit 3) and leaves the store locked; there is no plaintext fallback and no OS keyring backend. Run `mxcat doctor` to inspect store permissions and profile checks.
 - If every verified session and recovery material are lost, recovery depends on the account provider's Matrix recovery procedure. Losing every approver leaves local approval possible on a machine you control, but a newly logged-in session alone cannot silently recover administrative access to an unattended listener.
 - If a machine was lost while holding an active session, revoke its Matrix device and mxcat approval. The listener also releases a dead session by the lease timeout (default 120 seconds) while running.
 
@@ -210,23 +217,26 @@ Use `mxcat status` to see jobs before stopping. Do not kill the daemon to stop o
 
 | Symptom or error | Likely cause | What to do |
 |---|---|---|
-| Unsupported device login | Homeserver lacks OAuth device authorization, usable client registration, or the expected SSO flow | Follow the diagnostic's supported login or SSO method. Do not scrape passwords, paste tokens, or copy an Element session token. If no supported flow exists, enroll on a supported homeserver or wait for adapter support. |
+| Unsupported device login | Homeserver lacks OAuth device authorization or usable client registration | Read the diagnostic. The current login path has no wired PKCE/SSO fallback. Do not scrape passwords, paste tokens, or copy an Element session token. Use a homeserver/account with usable device authorization or wait for adapter support. |
+| Homeserver URL error or backend rejection | `--homeserver` is not HTTPS, contains credentials/query/fragment, or differs from `/.well-known/matrix/client` | Pass a clean HTTPS URL that matches the well-known resolution; overriding a differing base URL is not wired yet. |
 | Missing trust or exit status 3 | Peer device is unverified, not approved for mxcat, or the approval was revoked after a key change | Run `mxcat devices` on both machines, verify the new device in Element, compare fingerprints, and run `mxcat trust --device ID` on each side. Re-approve after any reset. |
 | Ambiguous service name or exit status 5 | Several verified listeners advertise the name, or a client selection is missing | Run `mxcat discover foo` and read the device IDs, then use `mxcat connect foo --device WORK_ID`. Pin the device for sensitive services. Duplicate names on one daemon are rejected. |
 | Stale devices or old name conflict | Reinstall created a new device ID and keys, or a lost device is still approved | Verify and approve the new device, then `mxcat revoke --device OLD_ID`. Reuse the service name after the obsolete approval is gone. Display names are labels and require confirmation. |
 | Busy lease or exit status 6 | Exclusive listener already has an active or negotiating session, or the queue deadline expired | Wait with `mxcat connect foo --wait 150s`, enable `--multi --max-clients N` on the listener for independent clients, or stop the old job. A crashed owner releases after the lease timeout; forced takeover is not supported. |
 | Clock skew or expired events | Local clock differs from wall time used for event freshness or TTL | Enable time synchronization such as NTP, check the clock, and retry with a fresh discovery. Freshness requires TTL at most 30 seconds with at most 10 seconds skew; large local clock errors are reported. |
 | Wrong local port or address already in use | `connect` bound the offered target port because `-p` was omitted, or another process already owns the requested port | Check `mxcat status` for the effective local port and run `connect foo -p 8080`. On `ADDRESS_IN_USE`, choose a free local port; mxcat never silently selects another port. |
-| Blocked UDP or `NO_ICE_PATH` | Network blocks STUN/TURN UDP, NAT blocks a direct path, or host candidates cannot reach each other | Allow configured STUN/TURN traffic under the network owner's policy, test a LAN with `--no-stun --turn off`, or use an authorized relay with `--turn matrix` on both peers. Verify selected path in `mxcat status`; never assume a call in Element proves the relay works. |
-| Missing TURN relay failure | Homeserver lacks `/voip/turnServer`, credentials expired, transport is unsupported, or relay policy cannot be satisfied | In ordinary `--turn matrix` mode, mxcat warns and continues only with configured direct candidates. In `--relay-only` mode, it fails closed with `NO_ICE_PATH`; configure a working authorized relay on both peers or relax the explicit relay-only policy. |
+| Blocked UDP or `NO_ICE_PATH` | Network blocks STUN/TURN UDP, NAT blocks a direct path, or host candidates cannot reach each other | Allow configured STUN/TURN traffic under the network owner's policy, test a LAN with `--no-stun --turn off`, or use an authorized relay with `--turn matrix` on both peers. Verify selected path in `mxcat status`; live TURN is not verified in this environment. |
+| Missing TURN relay failure | Homeserver lacks `/voip/turnServer`, credentials expired, transport is unsupported, or relay policy cannot be satisfied | In ordinary `--turn matrix` mode, mxcat warns and continues only with configured direct candidates. In `--relay-only` mode, it fails closed with `NO_ICE_PATH`; configure a working authorized relay on both peers or relax the explicit relay-only policy. TURN TTL refresh is not scheduled by the runtime yet. |
 | Browser origin or Host failures | The application rejects `http://127.0.0.1:8080` because its redirects, origin allowlist, cookies, or certificate names assume another port or hostname | Try the same port on both ends, configure the application's supported origin or redirect settings, and use application TLS with a matching verified hostname for sensitive services. Do not disable browser protections or relax CORS globally. |
-| Keyring lock or storage failure | Secret Service is locked or unavailable, or a headless passphrase store is not unlocked | Unlock the keyring or provide the passphrase-backed encrypted store for headless use. There is no plaintext fallback. Run `mxcat doctor` and fix private directory or file permissions and ownership; never make the store world-readable. |
-| Login succeeds but discovery gets no reply | Peer is offline, untrusted, unreachable, or its listener stopped | A missing reply does not prove which cause applies. Check both machines with `mxcat status`, verify trust, confirm the listener is running with the same profile and account, and retry. `mxcat doctor --network` explicitly probes configured infrastructure. |
+| Locked store, wrong passphrase, or storage failure | The profile store is locked after restart, the passphrase was wrong, `/dev/tty` is unavailable, or private permissions are unsafe | Run a command that prompts for the passphrase on `/dev/tty`, enter the correct passphrase, and fix ownership/permissions: directories `0700`, files `0600`, no symlinks. There is no keyring or plaintext fallback. `mxcat doctor` reports a locked store as failed until unlocked; a wrong passphrase returns `STORE_UNLOCK_FAILED`. |
+| Login succeeds but discovery gets no reply | Peer is offline, untrusted, unreachable, or its listener stopped; live Matrix discovery is also not verified here | A missing reply does not prove which cause applies. Check both machines with `mxcat status`, verify trust, confirm the listener is running with the same profile and account, and retry. `mxcat doctor --network` only probes the homeserver through a live session; it does not probe STUN/TURN. |
+| Delegated approval request or approval fails | Live encrypted enrollment transport is not wired in the production backend | Use local `mxcat trust --device ID` on each peer until the live enrollment transport lands. Local approver bookkeeping still works and can be inspected with `mxcat approver list`. |
 | Service target fails after restart | Listener-side DNS name moved to a new container address, target is denied by address policy, or target is down | Inspect local-only diagnostics on the listener, fix the service, and restart the listener so DNS resolves and validates a new pinned generation. Remote clients see generic stream errors. |
 
 ## Next steps
 
-- [Authentication and approval](authentication.md) for OAuth, verification, delegated approval, revocation, and privacy limits.
-- [Networking](networking.md) for Podman, Home Assistant, LAN sharing, STUN, and TURN details.
+- [CLI reference](cli.md) for every option, ordering rule, precedence, exit status, JSON schema, login/unlock flow, and config example.
+- [Authentication and approval](authentication.md) for device authorization, verification, delegated approval status, revocation, and privacy limits.
+- [Networking](networking.md) for Podman, Home Assistant, LAN sharing, STUN, and TURN details and live gaps.
 - [Security](security.md) for the threat model and residual risks.
 - [Protocol v1](protocol-v1.md) for event and stream details, and [examples/config.toml](../examples/config.toml) for configuration.
