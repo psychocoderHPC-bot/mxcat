@@ -340,6 +340,7 @@ fn session_config() -> SessionConfig {
 
 impl Actor {
     /// Create an actor from engine backend handles.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         backend: SharedBackend,
         rtc: SharedRtcBackend,
