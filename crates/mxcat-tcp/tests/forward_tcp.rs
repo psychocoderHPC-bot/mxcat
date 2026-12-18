@@ -88,16 +88,60 @@ async fn finish_task(
     joined
 }
 
-fn hash_bytes(bytes: &[u8]) -> (u64, u64) {
-    let mut first = 0xcbf2_9ce4_8422_2325u64;
-    let mut second = 0x8422_2325_cbf2_9ce4u64;
-    for &byte in bytes {
-        let value = u64::from(byte);
-        first ^= value;
-        first = first.wrapping_mul(0x0000_0100_0000_01b3);
-        second = second.wrapping_add(value).rotate_left(5) ^ first;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StreamHash {
+    first: u64,
+    second: u64,
+    len: u64,
+}
+
+impl StreamHash {
+    fn new() -> Self {
+        Self {
+            first: 0xcbf2_9ce4_8422_2325u64,
+            second: 0x8422_2325_cbf2_9ce4u64,
+            len: 0,
+        }
     }
-    (first ^ bytes.len() as u64, second)
+
+    fn update(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            let value = u64::from(byte);
+            self.first ^= value;
+            self.first = self.first.wrapping_mul(0x0000_0100_0000_01b3);
+            self.second = self.second.wrapping_add(value).rotate_left(5) ^ self.first;
+        }
+        self.len += bytes.len() as u64;
+    }
+
+    fn finish(self) -> (u64, u64) {
+        (self.first ^ self.len, self.second)
+    }
+}
+
+fn hash_bytes(bytes: &[u8]) -> (u64, u64) {
+    let mut hash = StreamHash::new();
+    hash.update(bytes);
+    hash.finish()
+}
+
+struct DeterministicStream {
+    state: u64,
+}
+
+impl DeterministicStream {
+    fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    fn fill(&mut self, out: &mut [u8]) {
+        for slot in out {
+            self.state ^= self.state << 13;
+            self.state ^= self.state >> 7;
+            self.state ^= self.state << 17;
+            *slot = ((self.state >> 24) & 0xff) as u8;
+        }
+    }
 }
 
 fn pseudo_random(len: usize, mut state: u64) -> Vec<u8> {
@@ -182,6 +226,137 @@ async fn relay_is_byte_exact_for_1b_16k_16k_plus_1_and_zeros() {
 async fn relay_8mib_matches_hash() {
     let payload = pseudo_random(8 * 1024 * 1024, 0x1234_5678_9abc_def0);
     echo_case(payload, false).await;
+}
+
+const T13_TRANSFER_BYTES: usize = 64 * 1024 * 1024;
+const T13_CHUNK_BYTES: usize = 64 * 1024;
+const T13_SEED: u64 = 0x1313_6433_2026_0a7c;
+
+#[tokio::test]
+async fn t13_relay_64mib_byte_exact_with_half_close() {
+    // Stream both directions through fixed-size chunks: the target drains the
+    // complete request, then sends the response only after request EOF, so the
+    // 64 MiB payload never needs to be held in memory on either side.
+    let Relay {
+        app,
+        target,
+        local_task,
+        remote_task,
+        local_cancel,
+        remote_cancel,
+    } = spawn_relay(StreamConfig::default()).await;
+    let (mut app_read, mut app_write) = app.into_split();
+    let (mut target_read, mut target_write) = target.into_split();
+
+    let writer = async move {
+        let mut generator = DeterministicStream::new(T13_SEED);
+        let mut hash = StreamHash::new();
+        let mut buf = vec![0u8; T13_CHUNK_BYTES];
+        let mut remaining = T13_TRANSFER_BYTES;
+        while remaining > 0 {
+            let chunk_len = remaining.min(T13_CHUNK_BYTES);
+            let chunk = &mut buf[..chunk_len];
+            generator.fill(chunk);
+            hash.update(chunk);
+            app_write.write_all(chunk).await.expect("app write request");
+            remaining -= chunk_len;
+        }
+        app_write.shutdown().await.expect("app shutdown write half");
+        hash
+    };
+
+    let target_responder = async move {
+        let mut request_generator = DeterministicStream::new(T13_SEED);
+        let mut request_hash = StreamHash::new();
+        let mut buf = vec![0u8; T13_CHUNK_BYTES];
+        let mut expected = vec![0u8; T13_CHUNK_BYTES];
+        let mut total = 0usize;
+        loop {
+            let read = target_read
+                .read(&mut buf)
+                .await
+                .expect("target read request");
+            if read == 0 {
+                break;
+            }
+            request_generator.fill(&mut expected[..read]);
+            assert!(
+                buf[..read] == expected[..read],
+                "target request bytes differ at offset {total}"
+            );
+            request_hash.update(&buf[..read]);
+            total += read;
+            assert!(
+                total <= T13_TRANSFER_BYTES,
+                "target received more than 64 MiB"
+            );
+        }
+        assert_eq!(total, T13_TRANSFER_BYTES, "target request length changed");
+
+        let mut response_generator = DeterministicStream::new(T13_SEED);
+        let mut sent_hash = StreamHash::new();
+        let mut remaining = T13_TRANSFER_BYTES;
+        while remaining > 0 {
+            let chunk_len = remaining.min(T13_CHUNK_BYTES);
+            let chunk = &mut buf[..chunk_len];
+            response_generator.fill(chunk);
+            sent_hash.update(chunk);
+            target_write
+                .write_all(chunk)
+                .await
+                .expect("target write response");
+            remaining -= chunk_len;
+        }
+        target_write
+            .shutdown()
+            .await
+            .expect("target shutdown write half");
+        (request_hash, sent_hash)
+    };
+
+    let app_reader = async move {
+        let mut response_generator = DeterministicStream::new(T13_SEED);
+        let mut response_hash = StreamHash::new();
+        let mut buf = vec![0u8; T13_CHUNK_BYTES];
+        let mut expected = vec![0u8; T13_CHUNK_BYTES];
+        let mut total = 0usize;
+        loop {
+            let read = app_read.read(&mut buf).await.expect("app read response");
+            if read == 0 {
+                break;
+            }
+            response_generator.fill(&mut expected[..read]);
+            assert!(
+                buf[..read] == expected[..read],
+                "response bytes differ at offset {total}"
+            );
+            response_hash.update(&buf[..read]);
+            total += read;
+            assert!(total <= T13_TRANSFER_BYTES, "response exceeded 64 MiB");
+        }
+        assert_eq!(total, T13_TRANSFER_BYTES, "response length changed");
+        response_hash
+    };
+
+    let (expected_hash, (request_hash, sent_hash), response_hash) =
+        tokio::time::timeout(Duration::from_secs(120), async {
+            tokio::join!(writer, target_responder, app_reader)
+        })
+        .await
+        .expect("T13 64 MiB transfer timed out");
+    finish_task(local_task, "local forwarder").await.unwrap();
+    finish_task(remote_task, "remote forwarder").await.unwrap();
+    assert!(!local_cancel.is_cancelled());
+    assert!(!remote_cancel.is_cancelled());
+
+    assert_eq!(expected_hash.len, T13_TRANSFER_BYTES as u64);
+    assert_eq!(request_hash.len, T13_TRANSFER_BYTES as u64);
+    assert_eq!(sent_hash.len, T13_TRANSFER_BYTES as u64);
+    assert_eq!(response_hash.len, T13_TRANSFER_BYTES as u64);
+    let expected = expected_hash.finish();
+    assert_eq!(request_hash.finish(), expected, "request hash changed");
+    assert_eq!(sent_hash.finish(), expected, "target response hash changed");
+    assert_eq!(response_hash.finish(), expected, "response hash changed");
 }
 
 struct SingleForwarder {
