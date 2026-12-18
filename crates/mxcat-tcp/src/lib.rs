@@ -2,17 +2,23 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! TCP endpoint adapter: endpoint parsing, interface selection, source checks,
-//! listener-side DNS pinning and canonical local socket construction.
+//! listener-side DNS pinning, canonical local socket construction and
+//! authorization-gated target dialing.
 //!
-//! Authorization-gated dialing, frame forwarding, half-close and credit flow
-//! control belong to the TCP stream stage. This crate currently exposes the
-//! validated endpoint, pin and local bind types that stage consumes.
+//! Frame forwarding, half-close and credit flow control belong to the TCP
+//! stream stage. This crate exposes the validated endpoint, pin, local bind
+//! and pinned-dial types that stage consumes.
 
 #![forbid(unsafe_code)]
 
+pub mod dial;
 pub mod endpoint;
 pub mod policy;
 
+pub use dial::{
+    DialContext, DialError, OPEN_ERR_LIMIT, OPEN_ERR_LOCAL_IO, OPEN_ERR_PROTOCOL, OPEN_ERR_REFUSED,
+    OPEN_ERR_TIMEOUT, OpenErrCode, dial_pinned_target, dial_pinned_target_at,
+};
 pub use endpoint::{
     EndpointSelectors, TcpError, TcpErrorCode, TcpResult, normalize_ip, parse_allow_from,
     parse_bind_endpoint, parse_port_value, parse_target_endpoint, resolve_connect_bind,
