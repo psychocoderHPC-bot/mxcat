@@ -1,0 +1,47 @@
+# SPDX-FileCopyrightText: 2026 mxcat contributors
+# SPDX-License-Identifier: MPL-2.0
+#
+# Example systemd user service that keeps one explicitly configured listener
+# running and re-registers it after a daemon restart. Copy this file to
+# ~/.config/systemd/user/mxcat-listen-<name>.service and edit the profile,
+# service name, target, and optional flags. mxcat never installs unit files.
+#
+#   install -Dm644 examples/systemd/mxcat-listen-example.service \
+#       ~/.config/systemd/user/mxcat-listen-example.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now mxcat-listen-example.service
+#
+# The foreground "mxcat listen" process attaches to the daemon and stays
+# active while the listener runs. If the daemon exits unexpectedly, the CLI
+# fails and Restart=on-failure starts it again; the CLI auto-starts the
+# daemon when needed and re-registers the listener. ExecStop runs
+# "mxcat stop" because a CLI SIGTERM only detaches and leaves the daemon-owned
+# listener active.
+#
+# Headless limitation: --no-stun --turn off is used because external STUN or
+# Matrix TURN requires interactive disclosure confirmation on /dev/tty; a
+# unit without a controlling terminal fails closed with
+# NETWORK_DISCLOSURE_REQUIRED. A systemd unit also cannot type the profile
+# passphrase: if the daemon restarts locked, run an interactive command such
+# as "mxcat devices" to unlock it; RestartSec gives the listener time to retry
+# after unlock.
+
+[Unit]
+Description=mxcat listener example (default profile)
+Documentation=man:mxcat(1)
+After=mxcat-daemon@default.service
+Wants=mxcat-daemon@default.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/mxcat --profile default listen example --target 127.0.0.1:4096 --no-stun --turn off
+ExecStop=/usr/bin/mxcat --profile default stop --name example
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+UMask=0077
+
+[Install]
+WantedBy=default.target
