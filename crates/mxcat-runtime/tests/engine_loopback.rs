@@ -3458,7 +3458,7 @@ async fn trust_changed_first_cannot_be_undone_by_stale_approver_add() {
     let user = "@alice:example.org";
     let listener_key = "curve-key-LISTENER1";
     let connector_key = "curve-key-CONNECTOR1";
-    let spoof_key = "curve-key-SPOOF1";
+    let spoof_key = "test-fixture-spoof";
     hub.add_device(user, "LISTENER1", listener_key, Some("work"), true);
     hub.add_device(user, "CONNECTOR1", connector_key, Some("home"), true);
     hub.add_device(user, "SPOOF", spoof_key, Some("spoof"), true);

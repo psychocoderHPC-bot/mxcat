@@ -604,8 +604,8 @@ async fn restore_removes_reset_approver_derived_grant_on_disk_memory_and_backend
     let user = "@alice:example.org";
     let listener_key = "curve-key-LISTENER1";
     let admin_key = "curve-key-ADMIN1";
-    let derived_key = "curve-key-DERIVED1";
-    let keep_key = "curve-key-KEEP1";
+    let derived_key = "test-fixture-derived";
+    let keep_key = "test-fixture-keep";
     let approver_key = "curve-key-APPROVER2";
     hub.add_device(user, "LISTENER1", listener_key, Some("listener"), true);
     hub.add_device(user, "ADMIN1", admin_key, Some("admin"), true);
