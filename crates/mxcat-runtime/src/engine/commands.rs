@@ -119,6 +119,15 @@ fn save_audit(
         .map_err(|error| report_approval_failure(inner, error))
 }
 
+fn save_device_trust(
+    inner: &Arc<EngineInner>,
+    ctx: &EngineContext,
+    trust: &crate::store::DeviceTrustState,
+) -> Result<(), EngineError> {
+    approval::persist_device_trust(&inner.approval_gate, Some(ctx.store.as_ref()), trust)
+        .map_err(|error| report_approval_failure(inner, error))
+}
+
 async fn sync_approvals(
     inner: &Arc<EngineInner>,
     ctx: &EngineContext,
@@ -785,6 +794,37 @@ async fn verify_start(
     })
 }
 
+async fn complete_explicit_verification(
+    inner: &Arc<EngineInner>,
+    ctx: &EngineContext,
+    device: &str,
+) -> Result<(), EngineError> {
+    let _operation = inner.approval_gate.lock().await?;
+    {
+        let auth = inner.auth.lock().expect("auth mutex poisoned");
+        auth.credentials()?;
+    }
+    inner
+        .backend
+        .mark_device_verified(device.to_owned())
+        .await?;
+    let trust_update = {
+        let mut auth = inner.auth.lock().expect("auth mutex poisoned");
+        auth.credentials()?;
+        auth.mark_device_verified(device)?;
+        if auth.take_device_trust_dirty() {
+            Some(auth.device_trust_snapshot())
+        } else {
+            None
+        }
+    };
+    if let Some(trust) = &trust_update {
+        save_device_trust(inner, ctx, trust)?;
+    }
+    drop(_operation);
+    Ok(())
+}
+
 async fn verify_poll(
     inner: &Arc<EngineInner>,
     actor_tx: &mpsc::Sender<ActorMsg>,
@@ -827,6 +867,7 @@ async fn verify_poll(
                 }
             }
             VerificationStatus::Done => {
+                complete_explicit_verification(inner, ctx, device).await?;
                 let _ = refresh_devices(inner, ctx).await?;
                 finish_verification(actor_tx, ctx.connection_id).await;
                 Ok(IpcResult::VerifyCompleted {
@@ -927,6 +968,7 @@ async fn refresh_devices(
     let _operation = inner.approval_gate.lock().await?;
     let changed;
     let approvals;
+    let trust_update;
     let epoch;
     {
         let mut auth = inner.auth.lock().expect("auth mutex poisoned");
@@ -938,10 +980,18 @@ async fn refresh_devices(
         changed = auth.reconcile_approvals(&devices);
         auth.sync_devices(&devices, now)?;
         approvals = auth.approvals.clone();
+        trust_update = if auth.take_device_trust_dirty() {
+            Some(auth.device_trust_snapshot())
+        } else {
+            None
+        };
         epoch = auth.trust_epoch;
     }
     if changed {
         save_approvals(inner, ctx, &approvals)?;
+    }
+    if let Some(trust) = &trust_update {
+        save_device_trust(inner, ctx, trust)?;
     }
     sync_approvals(inner, ctx, &approvals).await?;
     drop(_operation);
@@ -1176,16 +1226,27 @@ async fn logout(
     actor_tx: &mpsc::Sender<ActorMsg>,
     ctx: &EngineContext,
 ) -> Result<IpcResult, EngineError> {
+    // Invalidate session-bound trust and pending enrollment state under the
+    // approval gate before actor cleanup or remote network I/O. An in-flight
+    // decision fetch can then only observe a stale epoch or missing
+    // credentials and must drop its result.
+    let had_credentials = {
+        let _operation = inner.approval_gate.lock_raw().await;
+        let mut auth = inner.auth.lock().expect("auth mutex poisoned");
+        let had = auth.credentials.take().is_some();
+        auth.own_identity = None;
+        auth.devices.clear();
+        auth.adapter = None;
+        auth.clear_transient_enrollment_state();
+        auth.bump_trust_epoch();
+        had
+    };
     let (reply_tx, reply_rx) = oneshot::channel();
     actor_tx
         .send(ActorMsg::Logout { reply: reply_tx })
         .await
         .map_err(|_| EngineError::Daemon("engine actor stopped".into()))?;
     let _ = reply_rx.await;
-    let had_credentials = {
-        let mut auth = inner.auth.lock().expect("auth mutex poisoned");
-        auth.credentials.take().is_some()
-    };
     let mut remote_invalidation_incomplete = true;
     if had_credentials {
         match inner.backend.logout().await {
@@ -1616,6 +1677,7 @@ fn validate_local_approver(
     auth: &AuthState,
     pending: &PendingApproval,
 ) -> Result<(String, String), EngineError> {
+    auth.credentials()?;
     let own_device = auth
         .own_device_id()
         .ok_or_else(|| EngineError::LoginRequired("Matrix login is required".into()))?;
@@ -1921,6 +1983,11 @@ pub fn validate_restored(state: &crate::store::RestoredState) -> Result<(), Engi
             EngineError::Storage(err)
         }
     })?;
+    state.audit_log.validate().map_err(EngineError::Storage)?;
+    state
+        .device_trust
+        .validate()
+        .map_err(EngineError::Storage)?;
     Ok(())
 }
 

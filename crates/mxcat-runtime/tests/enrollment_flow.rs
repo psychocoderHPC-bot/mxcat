@@ -576,6 +576,224 @@ async fn enrollment_decision_refetches_when_trust_changes_during_device_fetch() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn enrollment_decision_stale_retry_exhaustion_drops_without_grant() {
+    let mut trio = setup_trio(true).await;
+    let admin_prompt = request_new_access(&mut trio).await;
+    let request_id = admin_prompt.request.clone();
+    wait_for_approval(&mut trio.work.client, "NEW", Some(&request_id)).await;
+    let calls_before = trio.hub.list_devices_calls_for("WORK");
+    let blocks: Vec<_> = (0..3)
+        .map(|_| trio.hub.block_next_list_devices("WORK"))
+        .collect();
+    let extra_block = trio.hub.block_next_list_devices("WORK");
+    let admin_paths = trio.admin.paths.clone();
+    let request_for_approve = request_id.clone();
+    let approve_task = tokio::spawn(async move {
+        let mut client = ready_client(&admin_paths).await;
+        client
+            .call(IpcRequest::Approve {
+                request: request_for_approve,
+            })
+            .await
+    });
+    for (attempt, block) in blocks.iter().enumerate() {
+        assert!(
+            block.wait_entered(Duration::from_secs(3)).await,
+            "WORK decision fetch attempt {} must pause in list_devices",
+            attempt + 1
+        );
+        let sync_before = trio.hub.approvals_sync_count("WORK");
+        trio.hub.deliver_sync_control(
+            "WORK",
+            mxcat_runtime::SyncControl::TrustChanged {
+                revoked_devices: Vec::new(),
+                changed_devices: vec!["SPOOF".into()],
+            },
+        );
+        wait_until(Duration::from_secs(3), || async {
+            trio.hub.approvals_sync_count("WORK") > sync_before
+        })
+        .await;
+        block.release();
+    }
+    assert!(
+        !extra_block.wait_entered(Duration::from_millis(250)).await,
+        "stale enrollment decision must not schedule a fourth fetch attempt"
+    );
+    let approved = approve_task.await.unwrap().unwrap();
+    assert!(matches!(approved, IpcResult::Approved { .. }));
+    let approvals = trio.work.store.load_approvals().unwrap();
+    assert!(
+        !approvals
+            .approved_devices
+            .iter()
+            .any(|entry| entry.device_id == "NEW"),
+        "exhausted stale retries must not persist a grant"
+    );
+    let audit = trio.work.store.load_audit_log().unwrap();
+    assert!(
+        !audit.records.iter().any(|record| {
+            record.request_id.as_deref() == Some(request_id.as_str())
+                && record.decision == AuditDecision::Approved
+        }),
+        "exhausted stale retries must not audit an approval"
+    );
+    assert!(
+        !trio.hub.sent_enrollments().iter().any(|(_, _, message)| {
+            message.kind == EnrollmentKind::EnrollmentConfirmed
+                && message.request_id.as_ref().map(|id| id.as_str()) == Some(request_id.as_str())
+        }),
+        "exhausted stale retries must not send a confirmation"
+    );
+    match trio.work.client.call(IpcRequest::Approvals).await.unwrap() {
+        IpcResult::Approvals { requests } => assert!(
+            requests.iter().any(|request| request.request == request_id),
+            "dropped stale decision must leave the pending request available"
+        ),
+        other => panic!("expected approvals, got {other:?}"),
+    }
+    assert_eq!(trio.hub.list_devices_calls_for("WORK"), calls_before + 3);
+    trio.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn logout_during_held_decision_fetch_never_grants_or_audits() {
+    let mut trio = setup_trio(true).await;
+    let admin_prompt = request_new_access(&mut trio).await;
+    let request_id = admin_prompt.request.clone();
+    wait_for_approval(&mut trio.new.client, "WORK", Some(&request_id)).await;
+    wait_for_approval(&mut trio.work.client, "NEW", Some(&request_id)).await;
+    let block = trio.hub.block_next_list_devices("WORK");
+    let admin_paths = trio.admin.paths.clone();
+    let request_for_approve = request_id.clone();
+    let approve_task = tokio::spawn(async move {
+        let mut client = ready_client(&admin_paths).await;
+        client
+            .call(IpcRequest::Approve {
+                request: request_for_approve,
+            })
+            .await
+    });
+    assert!(
+        block.wait_entered(Duration::from_secs(3)).await,
+        "WORK decision fetch must pause before logout"
+    );
+    let logout = trio.work.client.call(IpcRequest::Logout).await.unwrap();
+    assert!(matches!(
+        logout,
+        IpcResult::LoggedOut {
+            remote_invalidation_incomplete: false
+        }
+    ));
+    assert!(
+        trio.work.store.load_credentials().unwrap().is_none(),
+        "logout must remove stored credentials"
+    );
+    block.release();
+    let approved = approve_task.await.unwrap().unwrap();
+    assert!(matches!(approved, IpcResult::Approved { .. }));
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let approvals = trio.work.store.load_approvals().unwrap();
+    assert!(
+        !approvals
+            .approved_devices
+            .iter()
+            .any(|entry| entry.device_id == "NEW"),
+        "in-flight decision after logout must not persist a grant"
+    );
+    let audit = trio.work.store.load_audit_log().unwrap();
+    assert!(
+        !audit.records.iter().any(|record| {
+            record.request_id.as_deref() == Some(request_id.as_str())
+                && record.decision == AuditDecision::Approved
+        }),
+        "in-flight decision after logout must not audit an approval"
+    );
+    assert!(
+        !trio
+            .hub
+            .sent_enrollments()
+            .iter()
+            .any(|(sender, recipient, message)| {
+                sender == "WORK"
+                    && recipient == "NEW"
+                    && message.kind == EnrollmentKind::EnrollmentConfirmed
+            }),
+        "in-flight decision after logout must not send a confirmation"
+    );
+    match trio.work.client.call(IpcRequest::Approvals).await.unwrap() {
+        IpcResult::Approvals { requests } => assert!(
+            requests.is_empty(),
+            "logout must clear pending enrollment requests and prompts"
+        ),
+        other => panic!("expected approvals, got {other:?}"),
+    }
+    trio.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_denial_clears_requester_prompt_and_audits_denied() {
+    let mut trio = setup_trio(true).await;
+    let admin_prompt = request_new_access(&mut trio).await;
+    let request_id = admin_prompt.request.clone();
+    wait_for_approval(&mut trio.new.client, "WORK", Some(&request_id)).await;
+    trio.admin
+        .client
+        .call(IpcRequest::Deny {
+            request: request_id.clone(),
+        })
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        match trio.new.client.call(IpcRequest::Approvals).await.unwrap() {
+            IpcResult::Approvals { requests } if requests.is_empty() => break,
+            IpcResult::Approvals { .. } => {}
+            other => panic!("expected approvals, got {other:?}"),
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "requester denial must clear the requester prompt"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let contested = trio.work.store.load_audit_log().unwrap();
+    assert!(contested.records.iter().any(|record| {
+        record.request_id.as_deref() == Some(request_id.as_str())
+            && record.decision == AuditDecision::Denied
+    }));
+    assert!(
+        !contested.records.iter().any(|record| {
+            record.request_id.as_deref() == Some(request_id.as_str())
+                && record.decision == AuditDecision::Approved
+        }),
+        "denial must not audit an approval"
+    );
+    let requester_audit = trio.new.store.load_audit_log().unwrap();
+    let denied = requester_audit
+        .records
+        .iter()
+        .find(|record| {
+            record.request_id.as_deref() == Some(request_id.as_str())
+                && record.decision == AuditDecision::Denied
+        })
+        .expect("requester must audit the denial");
+    assert_eq!(denied.actor_device, "ADMIN");
+    assert_eq!(denied.approver_device.as_deref(), Some("ADMIN"));
+    assert_eq!(denied.listener_device.as_deref(), Some("WORK"));
+    let approvals = trio.work.store.load_approvals().unwrap();
+    assert!(
+        !approvals
+            .approved_devices
+            .iter()
+            .any(|entry| entry.device_id == "NEW"),
+        "denial must not persist a grant"
+    );
+    trio.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn swapped_requester_key_invalidates_pending_request() {
     let mut trio = setup_trio(true).await;
     let admin_prompt = request_new_access(&mut trio).await;

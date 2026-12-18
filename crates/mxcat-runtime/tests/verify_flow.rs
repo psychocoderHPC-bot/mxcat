@@ -237,6 +237,83 @@ async fn successful_sas_prompt_requires_explicit_confirm_and_refreshes_devices()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explicit_sas_verification_clears_reset_and_persists() {
+    let mut runtime = VerifyEnv::new("verify-explicit-reset", Duration::from_secs(30)).await;
+    let rotated_key = "curve-key-ELEMENT1-rotated";
+    let rotated_fp = key_fingerprint(rotated_key);
+    // Initial sync records the original key and verified state.
+    runtime.client.call(IpcRequest::Devices).await.unwrap();
+    runtime.hub.set_device_key("ELEMENT1", rotated_key, true);
+    match runtime.client.call(IpcRequest::Devices).await.unwrap() {
+        IpcResult::Devices { devices } => {
+            let peer = devices
+                .iter()
+                .find(|device| device.device_id == "ELEMENT1")
+                .expect("rotated device listed");
+            assert_eq!(peer.fingerprint.as_deref(), Some(rotated_fp.as_str()));
+        }
+        other => panic!("unexpected devices result: {other:?}"),
+    }
+    let trust_error = runtime
+        .client
+        .call(IpcRequest::Trust {
+            device: "ELEMENT1".into(),
+        })
+        .await
+        .expect_err("key rotation must require fresh verification before trust");
+    assert_eq!(trust_error.code, "TRUST_REQUIRED");
+    let store = runtime.env.store(&runtime.env.paths("verify"));
+    assert!(
+        store.load_device_trust().unwrap().is_reset("ELEMENT1"),
+        "key rotation must persist Reset"
+    );
+
+    runtime.hub.script_verification_polls(
+        "ELEMENT1",
+        vec![
+            VerificationStatus::Accepted,
+            VerificationStatus::Prompt(sample_sas_prompt()),
+        ],
+    );
+    runtime
+        .client
+        .call(IpcRequest::Verify {
+            device: "ELEMENT1".into(),
+        })
+        .await
+        .unwrap();
+    let _ = wait_for_prompt(&mut runtime.client, "ELEMENT1").await;
+    runtime
+        .client
+        .call(IpcRequest::VerifyRespond {
+            device: "ELEMENT1".into(),
+            confirm: true,
+        })
+        .await
+        .unwrap();
+    poll_until_completed(&mut runtime.client, "ELEMENT1").await;
+    let trust_state = store.load_device_trust().unwrap();
+    let record = trust_state.get("ELEMENT1").expect("persisted trust record");
+    assert!(record.verified);
+    assert!(!record.verification_reset);
+    assert_eq!(record.key.as_deref(), Some(rotated_key));
+    runtime
+        .client
+        .call(IpcRequest::Trust {
+            device: "ELEMENT1".into(),
+        })
+        .await
+        .expect("explicit verification must allow local trust");
+    let approvals = store.load_approvals().unwrap();
+    assert!(
+        approvals.approved_devices.iter().any(|device| {
+            device.device_id == "ELEMENT1" && device.key_fingerprint == rotated_fp
+        })
+    );
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cross_signed_unverified_target_starts_sas_without_auto_confirm_or_access() {
     let mut runtime = VerifyEnv::new("verify-cross-signed", Duration::from_secs(30)).await;
     runtime.hub.script_verification_polls(

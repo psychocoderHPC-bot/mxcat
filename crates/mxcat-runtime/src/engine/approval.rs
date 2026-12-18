@@ -10,16 +10,37 @@
 //! backend synchronization in commit order without holding the gate across
 //! network or SDK waits.
 
+use std::future::Future;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::Poll;
+use std::time::Duration;
+
+use tokio::sync::Notify;
 
 use super::EngineError;
 use super::backend::SharedBackend;
-use crate::store::{ApprovalState, AuditLog, StateStore, StoreError};
+use crate::store::{ApprovalState, AuditLog, DeviceTrustState, StateStore, StoreError};
+
+struct WaitRegistration<'a> {
+    gate: &'a ApprovalGate,
+    active: bool,
+}
+
+impl Drop for WaitRegistration<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.gate.waiting.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
 
 /// Shared fail-closed coordinator for approval and audit state changes.
 pub(crate) struct ApprovalGate {
     operation: tokio::sync::Mutex<()>,
     poisoned: Mutex<Option<String>>,
+    waiting: AtomicUsize,
+    waiters_notify: Notify,
 }
 
 impl ApprovalGate {
@@ -28,6 +49,8 @@ impl ApprovalGate {
         Self {
             operation: tokio::sync::Mutex::new(()),
             poisoned: Mutex::new(None),
+            waiting: AtomicUsize::new(0),
+            waiters_notify: Notify::new(),
         }
     }
 
@@ -60,7 +83,44 @@ impl ApprovalGate {
     /// Acquire the raw operation lock for callers that need to inspect poison
     /// state before mutating actor-owned admission state.
     pub(crate) async fn lock_raw(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.operation.lock().await
+        let mut lock = std::pin::pin!(self.operation.lock());
+        let mut waiter = WaitRegistration {
+            gate: self,
+            active: false,
+        };
+        std::future::poll_fn(|cx| match lock.as_mut().poll(cx) {
+            Poll::Ready(guard) => Poll::Ready(guard),
+            Poll::Pending => {
+                if !waiter.active {
+                    waiter.active = true;
+                    self.waiting.fetch_add(1, Ordering::SeqCst);
+                    self.waiters_notify.notify_waiters();
+                }
+                Poll::Pending
+            }
+        })
+        .await
+    }
+
+    /// Number of operations currently queued on the gate (test/diagnostics).
+    pub(crate) fn waiting_count(&self) -> usize {
+        self.waiting.load(Ordering::SeqCst)
+    }
+
+    /// Wait until at least one operation is queued on the gate.
+    pub(crate) async fn wait_until_waiting(&self, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.waiters_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.waiting.load(Ordering::SeqCst) > 0 {
+                return true;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return self.waiting.load(Ordering::SeqCst) > 0;
+            }
+        }
     }
 
     /// Mark approval state poisoned and return the first recorded reason.
@@ -122,6 +182,22 @@ pub(crate) fn persist_audit(
     };
     if let Err(error) = store.save_audit_log(audit) {
         let detail = format!("failed to persist enrollment audit log: {error}");
+        return Err(gate.fail(detail, Some(store)));
+    }
+    Ok(())
+}
+
+/// Persist device trust continuity/reset state or poison the gate.
+pub(crate) fn persist_device_trust(
+    gate: &ApprovalGate,
+    store: Option<&dyn StateStore>,
+    trust: &DeviceTrustState,
+) -> Result<(), EngineError> {
+    let Some(store) = store else {
+        return Ok(());
+    };
+    if let Err(error) = store.save_device_trust(trust) {
+        let detail = format!("failed to persist device trust state: {error}");
         return Err(gate.fail(detail, Some(store)));
     }
     Ok(())

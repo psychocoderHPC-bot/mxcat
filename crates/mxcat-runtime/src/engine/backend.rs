@@ -619,6 +619,15 @@ pub trait MatrixBackend: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
+    /// Mark a target device verified after the runtime observed an explicit
+    /// SAS confirmation reach terminal `Done`.
+    ///
+    /// Backends that keep no local pinned directory inherit a no-op; the
+    /// production backend clears its local Reset state for the current key.
+    fn mark_device_verified<'a>(&'a self, _device: String) -> BackendFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Stop background Matrix tasks (sync, subscriptions, pending login).
     ///
     /// This is a local cancellation only; it does not revoke the Matrix
@@ -988,6 +997,18 @@ impl MatrixBackend for ProductionMatrixBackend {
         #[cfg(not(feature = "matrix-sdk"))]
         {
             let _ = verification_id;
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn mark_device_verified<'a>(&'a self, device: String) -> BackendFuture<'a, ()> {
+        #[cfg(feature = "matrix-sdk")]
+        {
+            self.inner.mark_device_verified(device)
+        }
+        #[cfg(not(feature = "matrix-sdk"))]
+        {
+            let _ = device;
             Box::pin(async { Ok(()) })
         }
     }
@@ -2560,6 +2581,32 @@ mod production {
                     let mut verification = entry.handle.lock().await;
                     let _ = verification.cancel().await;
                 }
+                Ok(())
+            })
+        }
+
+        pub fn mark_device_verified<'a>(&'a self, device: String) -> BackendFuture<'a, ()> {
+            Box::pin(async move {
+                let device_id = MatrixDeviceId::parse(&device).map_err(|err| {
+                    EngineError::InvalidRequest(format!("invalid device id: {err}"))
+                })?;
+                let live = self.ensure_live()?;
+                let mut directory = live.directory.lock().expect("directory mutex poisoned");
+                let record = directory
+                    .get(&device_id)
+                    .cloned()
+                    .ok_or_else(|| EngineError::NotFound("target device is not known".into()))?;
+                if record.session_revoked {
+                    return Err(EngineError::TrustRequired(
+                        "device session was revoked; verification cannot restore trust".into(),
+                    ));
+                }
+                let key = record.key.ok_or_else(|| {
+                    EngineError::TrustRequired("device has no key to verify".into())
+                })?;
+                directory
+                    .mark_verified(&device_id, &key, true)
+                    .map_err(|err| EngineError::TrustRequired(err.to_string()))?;
                 Ok(())
             })
         }

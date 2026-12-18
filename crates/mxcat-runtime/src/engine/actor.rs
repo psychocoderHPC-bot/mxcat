@@ -3231,10 +3231,20 @@ impl Actor {
                     return;
                 }
                 let now = proto::now_ms();
-                let (approvals, audit, outcome) = {
+                let (approvals, audit, trust_update, outcome) = {
                     let mut auth = self.auth.lock().expect("auth mutex poisoned");
                     let outcome = auth.apply_trust_change(&affected, now);
-                    (auth.approvals.clone(), auth.audit_log.clone(), outcome)
+                    let trust_update = if auth.take_device_trust_dirty() {
+                        Some(auth.device_trust_snapshot())
+                    } else {
+                        None
+                    };
+                    (
+                        auth.approvals.clone(),
+                        auth.audit_log.clone(),
+                        trust_update,
+                        outcome,
+                    )
                 };
                 tracing::debug!(
                     approvals_changed = outcome.approvals_changed,
@@ -3253,6 +3263,13 @@ impl Actor {
                     && outcome.audit_changed
                     && let Err(error) =
                         approval::persist_audit(&self.approval_gate, store.as_deref(), &audit)
+                {
+                    failure = Some(error);
+                }
+                if failure.is_none()
+                    && let Some(trust) = &trust_update
+                    && let Err(error) =
+                        approval::persist_device_trust(&self.approval_gate, store.as_deref(), trust)
                 {
                     failure = Some(error);
                 }
@@ -3754,10 +3771,15 @@ impl Actor {
             self.stop_admissions_for_approval_failure(&error);
             return;
         }
-        let stale_snapshot = {
+        let (credentials_ok, stale_snapshot) = {
             let auth = self.auth.lock().expect("auth mutex poisoned");
-            auth.trust_epoch != trust_epoch
+            (auth.credentials().is_ok(), auth.trust_epoch != trust_epoch)
         };
+        if !credentials_ok {
+            tracing::debug!("dropping enrollment decision after logout or missing credentials");
+            drop(operation);
+            return;
+        }
         if stale_snapshot {
             drop(operation);
             if attempts + 1 < MAX_ENROLLMENT_DECISION_FETCH_ATTEMPTS {
@@ -3891,11 +3913,15 @@ impl Actor {
             },
             None,
         }
+        let mut trust_update = None;
         let decision = {
             let mut auth = self.auth.lock().expect("auth mutex poisoned");
             if let Err(error) = auth.sync_devices(&devices, now) {
                 tracing::debug!(%error, "failed to sync device snapshot for enrollment decision");
                 return;
+            }
+            if auth.take_device_trust_dirty() {
+                trust_update = Some(auth.device_trust_snapshot());
             }
             let requester_ok = auth
                 .devices
@@ -3919,13 +3945,22 @@ impl Actor {
                     AuditDecision::Cancelled,
                 ));
                 drop(auth);
-                let persist_result = approval::persist_audit(
+                let trust_result = if let Some(trust) = &trust_update {
+                    approval::persist_device_trust(
+                        &self.approval_gate,
+                        self.store_handle().as_deref(),
+                        trust,
+                    )
+                } else {
+                    Ok(())
+                };
+                let audit_result = approval::persist_audit(
                     &self.approval_gate,
                     self.store_handle().as_deref(),
                     &audit,
                 );
                 drop(operation);
-                if let Err(error) = persist_result {
+                if let Err(error) = trust_result.and(audit_result) {
                     self.stop_admissions_for_approval_failure(&error);
                 }
                 return;
@@ -3961,13 +3996,22 @@ impl Actor {
                     AuditDecision::Cancelled,
                 ));
                 drop(auth);
-                let persist_result = approval::persist_audit(
+                let trust_result = if let Some(trust) = &trust_update {
+                    approval::persist_device_trust(
+                        &self.approval_gate,
+                        self.store_handle().as_deref(),
+                        trust,
+                    )
+                } else {
+                    Ok(())
+                };
+                let audit_result = approval::persist_audit(
                     &self.approval_gate,
                     self.store_handle().as_deref(),
                     &audit,
                 );
                 drop(operation);
-                if let Err(error) = persist_result {
+                if let Err(error) = trust_result.and(audit_result) {
                     self.stop_admissions_for_approval_failure(&error);
                 }
                 return;
@@ -4002,6 +4046,17 @@ impl Actor {
                 _ => DecisionPersist::None,
             }
         };
+        if let Some(trust) = &trust_update
+            && let Err(error) = approval::persist_device_trust(
+                &self.approval_gate,
+                self.store_handle().as_deref(),
+                trust,
+            )
+        {
+            drop(operation);
+            self.stop_admissions_for_approval_failure(&error);
+            return;
+        }
         match decision {
             DecisionPersist::Approval {
                 approved,

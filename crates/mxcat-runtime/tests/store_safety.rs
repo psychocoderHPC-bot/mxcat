@@ -522,6 +522,81 @@ fn xdg_defaults_and_profile_validation() {
 }
 
 #[test]
+fn device_trust_state_is_versioned_validated_and_restored() {
+    use mxcat_runtime::store::{
+        DEVICE_TRUST_FILE, DeviceTrustRecord, DeviceTrustState, MAX_DEVICE_TRUST_RECORDS,
+        STATE_SCHEMA_VERSION,
+    };
+
+    let env = TestEnv::new();
+    let paths = env.paths("trust");
+    let store = ProfileStateStore::open(&paths, Arc::new(FastKeyProvider)).unwrap();
+    let state = DeviceTrustState {
+        schema_version: STATE_SCHEMA_VERSION,
+        devices: vec![
+            DeviceTrustRecord {
+                device_id: "PEER".into(),
+                key: Some("curve-key-peer".into()),
+                verified: true,
+                verification_reset: false,
+            },
+            DeviceTrustRecord {
+                device_id: "ROTATED".into(),
+                key: Some("curve-key-rotated".into()),
+                verified: false,
+                verification_reset: true,
+            },
+        ],
+    };
+    store.save_device_trust(&state).unwrap();
+    let path = paths.profile_state_dir.join(DEVICE_TRUST_FILE);
+    assert_eq!(file_mode(&path), 0o600);
+    let parsed: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(parsed["schema_version"], 1);
+    assert_eq!(parsed["devices"][1]["verification_reset"], true);
+    assert_eq!(store.load_device_trust().unwrap(), state);
+    assert_eq!(store.load_restored().unwrap().device_trust, state);
+
+    let mut bad_schema = state.clone();
+    bad_schema.schema_version = 2;
+    assert_eq!(
+        store.save_device_trust(&bad_schema),
+        Err(StoreError::UnsupportedSchema(2))
+    );
+    let mut bad_key = state.clone();
+    bad_key.devices[0].key = Some("bad key".into());
+    assert!(matches!(
+        store.save_device_trust(&bad_key),
+        Err(StoreError::InvalidMetadata(_))
+    ));
+    let mut duplicate = state.clone();
+    duplicate.devices[1].device_id = "PEER".into();
+    assert!(matches!(
+        store.save_device_trust(&duplicate),
+        Err(StoreError::InvalidMetadata(_))
+    ));
+    let mut unsorted = state.clone();
+    unsorted.devices.reverse();
+    assert!(matches!(
+        store.save_device_trust(&unsorted),
+        Err(StoreError::InvalidMetadata(_))
+    ));
+    let mut oversized = DeviceTrustState::empty();
+    for index in 0..=MAX_DEVICE_TRUST_RECORDS {
+        oversized.devices.push(DeviceTrustRecord {
+            device_id: format!("D{index:05}"),
+            key: None,
+            verified: false,
+            verification_reset: true,
+        });
+    }
+    assert!(matches!(
+        store.save_device_trust(&oversized),
+        Err(StoreError::InvalidMetadata(_))
+    ));
+}
+
+#[test]
 fn audit_log_is_versioned_bounded_atomic_and_excludes_secrets() {
     use mxcat_runtime::store::{
         AUDIT_FILE, AuditDecision, AuditLog, AuditRecord, MAX_AUDIT_RECORDS,

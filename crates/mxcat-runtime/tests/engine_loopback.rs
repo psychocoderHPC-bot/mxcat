@@ -2608,6 +2608,20 @@ async fn key_changed_device_revokes_approval_and_persists_across_restart() {
             .all(|device| device.device_id != "CONNECTOR1"),
         "stale approval for rotated key must not survive restart"
     );
+    // The key-rotation Reset must survive restart: a verified snapshot alone
+    // must not clear it and allow local trust before fresh SAS verification.
+    let trust_error = client2
+        .call(IpcRequest::Trust {
+            device: "CONNECTOR1".into(),
+        })
+        .await
+        .expect_err("rotated key must require explicit verification after restart");
+    assert_eq!(trust_error.code, "TRUST_REQUIRED");
+    let trust_state = env.store(&paths).load_device_trust().unwrap();
+    assert!(
+        trust_state.is_reset("CONNECTOR1"),
+        "rotation reset marker must persist across restart"
+    );
     drop(client2);
     cancel2.cancel();
     let report2 = handle2.await.unwrap().unwrap();
@@ -2895,6 +2909,83 @@ async fn trust_change_persistence_failure_poisons_and_stops_admissions() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn device_trust_persistence_failure_poisons_and_fails_closed() {
+    let env = EngineEnv::new("device-trust-poison");
+    let hub = LoopbackHub::new();
+    let user = "@alice:example.org";
+    let listener_key = "curve-key-LISTENER1";
+    let connector_key = "curve-key-CONNECTOR1";
+    hub.add_device(user, "LISTENER1", listener_key, Some("work"), true);
+    hub.add_device(user, "CONNECTOR1", connector_key, Some("home"), true);
+    let paths = env.paths("listener");
+    let inner_store = env.store(&paths);
+    inner_store
+        .save_credentials(&credentials_for(user, "LISTENER1"))
+        .unwrap();
+    let controlled = ControlledStore::new(inner_store.clone());
+    controlled.set_fail_device_trust_save(true);
+    let engine = Arc::new(RuntimeEngine::with_backends(
+        LoopbackBackend::new(
+            hub.clone(),
+            loopback_identity(user, "LISTENER1", listener_key),
+        ),
+        LoopbackRtcBackend::new(hub.clone(), "LISTENER1"),
+    ));
+    let cancel = CancellationToken::new();
+    let handle = spawn_engine_daemon(
+        DaemonConfig::new(paths.clone()).unwrap(),
+        engine,
+        controlled.clone(),
+        cancel.clone(),
+    )
+    .await;
+    let mut client = ready_client(&paths).await;
+    let error = client.call(IpcRequest::Devices).await.unwrap_err();
+    assert_eq!(error.code, "STORAGE_FAILURE");
+    assert_eq!(error.exit_code(), 9);
+    assert!(
+        inner_store.approval_poison_reason().unwrap().is_some(),
+        "device trust save failure must write the durable fail-closed poison marker"
+    );
+    assert!(matches!(
+        inner_store.load_approvals(),
+        Err(mxcat_runtime::StoreError::ApprovalStatePoisoned(_))
+    ));
+    drop(client);
+    cancel.cancel();
+    let report = handle.await.unwrap().unwrap();
+    assert_eq!(report.remaining_tasks, 0);
+    wait_for_socket_removal(&paths).await;
+
+    let restarted = Arc::new(RuntimeEngine::with_backends(
+        LoopbackBackend::new(
+            hub.clone(),
+            loopback_identity(user, "LISTENER1", listener_key),
+        ),
+        LoopbackRtcBackend::new(hub.clone(), "LISTENER1"),
+    ));
+    let cancel2 = CancellationToken::new();
+    let handle2 = spawn_engine_daemon(
+        DaemonConfig::new(paths.clone()).unwrap(),
+        restarted,
+        env.store(&paths),
+        cancel2.clone(),
+    )
+    .await;
+    let startup = handle2.await.unwrap();
+    assert!(
+        matches!(
+            startup,
+            Err(mxcat_runtime::DaemonError::Store(
+                mxcat_runtime::StoreError::ApprovalStatePoisoned(_)
+            ))
+        ),
+        "restart must fail closed after device trust persistence poison"
+    );
+    let _ = env;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pre_connected_ice_failure_maps_to_no_ice_path() {
     let setup = PairSetup::new(true).await;
     let mut listener_client = setup.listener_client().await;
@@ -3162,6 +3253,7 @@ async fn trust_changed_first_cannot_be_undone_by_stale_trust_command() {
         ),
         LoopbackRtcBackend::new(hub.clone(), "LISTENER1"),
     ));
+    let engine_handle = Arc::clone(&engine);
     let cancel = CancellationToken::new();
     let handle = spawn_engine_daemon(
         DaemonConfig::new(paths.clone()).unwrap(),
@@ -3196,7 +3288,12 @@ async fn trust_changed_first_cannot_be_undone_by_stale_trust_command() {
             changed_devices: vec!["CONNECTOR1".into()],
         },
     );
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        engine_handle
+            .wait_for_approval_gate_waiter(Duration::from_secs(3))
+            .await,
+        "TrustChanged must queue on the approval gate before the blocked save releases"
+    );
     controlled.release_blocked_approval_save();
     let trust_result = trust_task.await.unwrap();
     let trust_error = trust_result.expect_err("stale trust snapshot must fail closed");
@@ -3386,6 +3483,7 @@ async fn trust_changed_first_cannot_be_undone_by_stale_approver_add() {
         ),
         LoopbackRtcBackend::new(hub.clone(), "LISTENER1"),
     ));
+    let engine_handle = Arc::clone(&engine);
     let cancel = CancellationToken::new();
     let handle = spawn_engine_daemon(
         DaemonConfig::new(paths.clone()).unwrap(),
@@ -3420,7 +3518,12 @@ async fn trust_changed_first_cannot_be_undone_by_stale_approver_add() {
             changed_devices: vec!["SPOOF".into()],
         },
     );
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        engine_handle
+            .wait_for_approval_gate_waiter(Duration::from_secs(3))
+            .await,
+        "TrustChanged must queue on the approval gate before releasing approver add"
+    );
     controlled.release_blocked_approval_save();
     let error = add_task
         .await

@@ -115,6 +115,7 @@ pub struct ControlledStore {
     inner: Arc<dyn StateStore>,
     fail_approval_save: AtomicBool,
     fail_audit_save: AtomicBool,
+    fail_device_trust_save: AtomicBool,
     block: Arc<(Mutex<ControlledStoreBlock>, Condvar)>,
 }
 
@@ -124,6 +125,7 @@ impl ControlledStore {
             inner,
             fail_approval_save: AtomicBool::new(false),
             fail_audit_save: AtomicBool::new(false),
+            fail_device_trust_save: AtomicBool::new(false),
             block: Arc::new((Mutex::new(ControlledStoreBlock::default()), Condvar::new())),
         })
     }
@@ -134,6 +136,10 @@ impl ControlledStore {
 
     pub fn set_fail_audit_save(&self, fail: bool) {
         self.fail_audit_save.store(fail, Ordering::SeqCst);
+    }
+
+    pub fn set_fail_device_trust_save(&self, fail: bool) {
+        self.fail_device_trust_save.store(fail, Ordering::SeqCst);
     }
 
     pub fn arm_block_next_approval_save(&self) {
@@ -241,6 +247,17 @@ impl StateStore for ControlledStore {
 
     fn is_locked(&self) -> bool {
         self.inner.is_locked()
+    }
+
+    fn load_device_trust(&self) -> Result<mxcat_runtime::DeviceTrustState, StoreError> {
+        self.inner.load_device_trust()
+    }
+
+    fn save_device_trust(&self, trust: &mxcat_runtime::DeviceTrustState) -> Result<(), StoreError> {
+        if self.fail_device_trust_save.load(Ordering::SeqCst) {
+            return Err(StoreError::Io("injected device trust save failure".into()));
+        }
+        self.inner.save_device_trust(trust)
     }
 
     fn load_restored(&self) -> Result<RestoredState, StoreError> {
@@ -1359,6 +1376,18 @@ impl MatrixBackend for LoopbackBackend {
                 device,
                 status,
             })
+        })
+    }
+
+    fn mark_device_verified<'a>(&'a self, device: String) -> BackendFuture<'a, ()> {
+        Box::pin(async move {
+            let mut guard = self.hub.inner.lock().unwrap();
+            let entry = guard
+                .devices
+                .get_mut(&device)
+                .ok_or_else(|| EngineError::NotFound("target device is not known".into()))?;
+            entry.verified = true;
+            Ok(())
         })
     }
 

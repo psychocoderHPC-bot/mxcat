@@ -45,10 +45,14 @@ pub const APPROVALS_FILE: &str = "approvals.json";
 pub const POLICIES_FILE: &str = "policies.json";
 /// Bounded enrollment audit log file name.
 pub const AUDIT_FILE: &str = "audit.json";
+/// Device trust continuity metadata file name (keys, verification, resets).
+pub const DEVICE_TRUST_FILE: &str = "device_trust.json";
 /// Durable fail-closed poison marker written after approval persistence fails.
 pub const APPROVALS_POISON_FILE: &str = "approvals.poison";
 /// Maximum retained audit records in the bounded in-profile audit log.
 pub const MAX_AUDIT_RECORDS: usize = 512;
+/// Maximum retained device trust continuity records.
+pub const MAX_DEVICE_TRUST_RECORDS: usize = 4096;
 /// Diagnostics log file name used by helper text.
 pub const DEFAULT_LOG_FILE_NAME: &str = "mxcat.log";
 
@@ -1067,6 +1071,128 @@ impl Default for ServicePolicyState {
     }
 }
 
+/// Persisted trust continuity for one same-account device.
+///
+/// This records only the public key token and verification/reset flags needed
+/// to preserve key-change and Matrix-verification-reset semantics across a
+/// daemon restart. It never records sessions, message contents or secrets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceTrustRecord {
+    /// Matrix device identifier.
+    pub device_id: String,
+    /// Last observed public device key token, when the directory reported one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// Whether the local adapter last held this device as Verified.
+    #[serde(default)]
+    pub verified: bool,
+    /// Whether explicit SAS verification is required before trust.
+    #[serde(default)]
+    pub verification_reset: bool,
+}
+
+impl DeviceTrustRecord {
+    /// Validate bounded identifier and public key fields.
+    pub fn validate(&self) -> Result<(), StoreError> {
+        validate_audit_device("device trust id", &self.device_id)?;
+        if let Some(key) = &self.key
+            && (key.is_empty()
+                || key.len() > 512
+                || key.chars().any(|c| c.is_control() || c.is_whitespace())
+                || mxcat_matrix::identity::DeviceKey::parse(key).is_err())
+        {
+            return Err(StoreError::InvalidMetadata("device trust key"));
+        }
+        Ok(())
+    }
+}
+
+/// Persisted device trust continuity state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceTrustState {
+    /// Schema version.
+    pub schema_version: u32,
+    /// Per-device continuity records ordered by device id.
+    pub devices: Vec<DeviceTrustRecord>,
+}
+
+impl DeviceTrustState {
+    /// Empty schema-versioned state.
+    pub fn empty() -> Self {
+        Self {
+            schema_version: STATE_SCHEMA_VERSION,
+            devices: Vec::new(),
+        }
+    }
+
+    /// Validate schema, bounds, identifiers, keys and uniqueness.
+    pub fn validate(&self) -> Result<(), StoreError> {
+        if self.schema_version != STATE_SCHEMA_VERSION {
+            return Err(StoreError::UnsupportedSchema(self.schema_version));
+        }
+        if self.devices.len() > MAX_DEVICE_TRUST_RECORDS {
+            return Err(StoreError::InvalidMetadata("device trust retention"));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut previous: Option<&str> = None;
+        for record in &self.devices {
+            record.validate()?;
+            if !seen.insert(record.device_id.as_str()) {
+                return Err(StoreError::InvalidMetadata("duplicate device trust id"));
+            }
+            if previous.is_some_and(|id| id >= record.device_id.as_str()) {
+                return Err(StoreError::InvalidMetadata("device trust ordering"));
+            }
+            previous = Some(record.device_id.as_str());
+        }
+        Ok(())
+    }
+
+    /// Look up a device record.
+    pub fn get(&self, device_id: &str) -> Option<&DeviceTrustRecord> {
+        self.devices
+            .binary_search_by(|record| record.device_id.as_str().cmp(device_id))
+            .ok()
+            .map(|index| &self.devices[index])
+    }
+
+    /// Whether the device has an outstanding explicit-verification reset.
+    pub fn is_reset(&self, device_id: &str) -> bool {
+        self.get(device_id)
+            .is_some_and(|record| record.verification_reset)
+    }
+
+    /// Insert or replace a device record in deterministic order. Returns true
+    /// when any persisted field changed. Validation runs before persistence.
+    pub fn upsert(&mut self, record: DeviceTrustRecord) -> bool {
+        match self
+            .devices
+            .binary_search_by(|existing| existing.device_id.cmp(&record.device_id))
+        {
+            Ok(index) => {
+                if self.devices[index] == record {
+                    false
+                } else {
+                    self.devices[index] = record;
+                    true
+                }
+            }
+            Err(index) => {
+                self.devices.insert(index, record);
+                true
+            }
+        }
+    }
+}
+
+impl Default for DeviceTrustState {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
 /// State restored at daemon startup. No session or job ownership is part of
 /// this record.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1079,6 +1205,8 @@ pub struct RestoredState {
     pub policies: ServicePolicyState,
     /// Restored bounded enrollment audit log.
     pub audit_log: AuditLog,
+    /// Restored device trust continuity/reset state.
+    pub device_trust: DeviceTrustState,
 }
 
 impl RestoredState {
@@ -1271,6 +1399,14 @@ pub trait StateStore: Send + Sync {
     fn save_audit_log(&self, _audit: &AuditLog) -> Result<(), StoreError> {
         Ok(())
     }
+    /// Load persisted device trust continuity/reset state.
+    fn load_device_trust(&self) -> Result<DeviceTrustState, StoreError> {
+        Ok(DeviceTrustState::empty())
+    }
+    /// Persist device trust continuity/reset state atomically.
+    fn save_device_trust(&self, _trust: &DeviceTrustState) -> Result<(), StoreError> {
+        Ok(())
+    }
     /// Durable poison reason when approval persistence previously failed.
     fn approval_poison_reason(&self) -> Result<Option<String>, StoreError> {
         Ok(None)
@@ -1302,6 +1438,7 @@ pub trait StateStore: Send + Sync {
             approvals: self.load_approvals()?,
             policies: self.load_service_policies()?,
             audit_log: self.load_audit_log()?,
+            device_trust: self.load_device_trust()?,
         })
     }
 }
@@ -1379,6 +1516,10 @@ impl ProfileStateStore {
 
     fn audit_path(&self) -> PathBuf {
         self.root.join(AUDIT_FILE)
+    }
+
+    fn device_trust_path(&self) -> PathBuf {
+        self.root.join(DEVICE_TRUST_FILE)
     }
 
     fn read_json<T: DeserializeOwned>(&self, path: &Path) -> Result<Option<T>, StoreError> {
@@ -1498,6 +1639,22 @@ impl StateStore for ProfileStateStore {
         self.write_json(&self.audit_path(), audit)
     }
 
+    fn load_device_trust(&self) -> Result<DeviceTrustState, StoreError> {
+        let Some(state) = self.read_json::<DeviceTrustState>(&self.device_trust_path())? else {
+            return Ok(DeviceTrustState::empty());
+        };
+        state.validate()?;
+        Ok(state)
+    }
+
+    fn save_device_trust(&self, trust: &DeviceTrustState) -> Result<(), StoreError> {
+        if let Some(reason) = self.approval_poison_reason()? {
+            return Err(StoreError::ApprovalStatePoisoned(reason));
+        }
+        trust.validate()?;
+        self.write_json(&self.device_trust_path(), trust)
+    }
+
     fn approval_poison_reason(&self) -> Result<Option<String>, StoreError> {
         let Some(bytes) = read_private_bytes(&self.approval_poison_path())? else {
             return Ok(None);
@@ -1533,6 +1690,7 @@ struct MemoryState {
     approvals: ApprovalState,
     policies: ServicePolicyState,
     audit_log: AuditLog,
+    device_trust: DeviceTrustState,
     approval_poison: Option<String>,
 }
 
@@ -1604,6 +1762,20 @@ impl StateStore for MemoryStateStore {
         }
         audit.validate()?;
         guard.audit_log = audit.clone();
+        Ok(())
+    }
+
+    fn load_device_trust(&self) -> Result<DeviceTrustState, StoreError> {
+        Ok(self.inner.lock().unwrap().device_trust.clone())
+    }
+
+    fn save_device_trust(&self, trust: &DeviceTrustState) -> Result<(), StoreError> {
+        let mut guard = self.inner.lock().unwrap();
+        if let Some(reason) = guard.approval_poison.clone() {
+            return Err(StoreError::ApprovalStatePoisoned(reason));
+        }
+        trust.validate()?;
+        guard.device_trust = trust.clone();
         Ok(())
     }
 

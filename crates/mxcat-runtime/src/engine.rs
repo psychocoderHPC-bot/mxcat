@@ -602,6 +602,18 @@ impl RuntimeEngine {
         Self { inner }
     }
 
+    /// Test hook: number of operations currently queued on the approval gate.
+    #[doc(hidden)]
+    pub fn approval_gate_waiters(&self) -> usize {
+        self.inner.approval_gate.waiting_count()
+    }
+
+    /// Test hook: wait until an operation is queued on the approval gate.
+    #[doc(hidden)]
+    pub async fn wait_for_approval_gate_waiter(&self, timeout: Duration) -> bool {
+        self.inner.approval_gate.wait_until_waiting(timeout).await
+    }
+
     /// Access the shared inner handle for embedding/T9b wiring.
     pub fn inner(&self) -> Arc<EngineInner> {
         self.inner.clone()
@@ -703,16 +715,21 @@ impl EngineHandler for RuntimeEngine {
 
     fn restore<'a>(&'a self, state: RestoredState) -> EngineFuture<'a, Result<(), IpcError>> {
         Box::pin(async move {
-            let (approvals, credentials) = {
+            let (approvals, approvals_changed, credentials) = {
                 let _operation = self
                     .inner
                     .approval_gate
                     .lock()
                     .await
                     .map_err(|err| err.to_ipc_error())?;
+                let approvals_before = state.approvals.clone();
                 let mut auth = self.inner.auth.lock().expect("auth mutex poisoned");
                 auth.restore(state).map_err(|err| err.to_ipc_error())?;
-                (auth.approvals.clone(), auth.credentials.clone())
+                (
+                    auth.approvals.clone(),
+                    auth.approvals != approvals_before,
+                    auth.credentials.clone(),
+                )
             };
             let store = self
                 .inner
@@ -726,6 +743,16 @@ impl EngineHandler for RuntimeEngine {
                 .lock()
                 .await
                 .map_err(|err| err.to_ipc_error())?;
+            if approvals_changed
+                && let Err(error) = approval::persist_approvals(
+                    &self.inner.approval_gate,
+                    store.as_deref(),
+                    &approvals,
+                )
+            {
+                drop(_operation);
+                return Err(error.to_ipc_error());
+            }
             if let Err(error) = approval::sync_approvals(
                 &self.inner.approval_gate,
                 &self.inner.backend,
