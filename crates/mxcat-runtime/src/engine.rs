@@ -30,6 +30,7 @@ use crate::store::{RestoredState, StateStore, StoreError, StoredCredentials};
 
 pub mod actor;
 mod approval;
+pub mod auth_refresh;
 pub mod backend;
 pub mod commands;
 pub mod control;
@@ -40,6 +41,11 @@ pub mod state;
 pub mod sync;
 pub mod verify;
 
+pub use auth_refresh::{
+    AuthRefreshPolicy, AuthRefreshStatus, AuthRefreshTimer, DEFAULT_OAUTH_ACCESS_TOKEN_LIFETIME_MS,
+    DEFAULT_OAUTH_REFRESH_MARGIN_MS, DEFAULT_OAUTH_REFRESH_RETRY_MS, MAX_OAUTH_REFRESH_RETRY_MS,
+    MAX_OAUTH_REFRESH_WAIT_MS, TokioAuthRefreshTimer,
+};
 pub use backend::{
     BackendFuture, DirectoryDevice, InboundEnrollment, InboundEvent, InboundProtocol,
     LoginConfirmation, LoginPollOutcome, LoginStart, LoginStartRequest, MatrixBackend, OwnIdentity,
@@ -69,7 +75,7 @@ pub(crate) fn strict_isolation_refusal() -> IpcError {
 }
 
 /// Engine failure carrying a stable IPC code and exit status mapping.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum EngineError {
     /// Core reducer/model error.
     #[error(transparent)]
@@ -445,7 +451,12 @@ pub struct EngineInner {
     actor_tx: Mutex<Option<mpsc::Sender<actor::ActorMsg>>>,
     actor_task: Mutex<Option<JoinHandle<()>>>,
     start_lock: tokio::sync::Mutex<()>,
-    refresh_lock: tokio::sync::Mutex<()>,
+    refresh_coordinator: Mutex<auth_refresh::RefreshCoordinator>,
+    refresh_notice: tokio::sync::watch::Sender<Option<auth_refresh::RefreshNotice>>,
+    refresh_timer: Arc<dyn auth_refresh::AuthRefreshTimer>,
+    refresh_policy: auth_refresh::AuthRefreshPolicy,
+    auth_refresh_status: tokio::sync::watch::Sender<auth_refresh::AuthRefreshStatus>,
+    auth_refresh_task: Mutex<Option<JoinHandle<()>>>,
     clock: Arc<dyn mxcat_matrix::Clock>,
     monotonic_clock: Arc<dyn SuspendAwareClock>,
     pub(crate) store: Arc<Mutex<Option<Arc<dyn crate::store::StateStore>>>>,
@@ -491,6 +502,7 @@ impl EngineInner {
             auth.clear_session();
             true
         };
+        self.revoke_refresh_owner();
         if let Err(error) = store.delete_credentials() {
             let reason = format!("credential deletion failed during session clear: {error}");
             tracing::debug!(%error, "failed to delete stored credentials during session clear");
@@ -558,6 +570,19 @@ impl EngineInner {
         });
         *self.actor_tx.lock().expect("actor tx mutex") = Some(tx.clone());
         *self.actor_task.lock().expect("actor task mutex") = Some(handle);
+        let mut refresh_task = self
+            .auth_refresh_task
+            .lock()
+            .expect("auth refresh task mutex poisoned");
+        if refresh_task.is_none() {
+            let inner = self.clone();
+            let timer = self.refresh_timer.clone();
+            let cancel = self.shutdown_token.clone();
+            let handle = tokio::spawn(async move {
+                auth_refresh::run_auth_refresh_scheduler(inner, timer, cancel).await;
+            });
+            *refresh_task = Some(handle);
+        }
         Ok(tx)
     }
 
@@ -673,6 +698,46 @@ impl RuntimeEngine {
         monotonic_clock: Arc<dyn SuspendAwareClock>,
         verification_timeout: Duration,
     ) -> Self {
+        Self::with_backends_clocks_verification_timer_policy(
+            backend,
+            rtc,
+            clock,
+            monotonic_clock,
+            verification_timeout,
+            Arc::new(auth_refresh::TokioAuthRefreshTimer),
+            auth_refresh::AuthRefreshPolicy::default(),
+        )
+    }
+
+    /// Compose an engine with explicit backends, clock, refresh timer and
+    /// automatic refresh policy for deterministic scheduler tests.
+    pub fn with_backends_clock_and_auth_refresh(
+        backend: SharedBackend,
+        rtc: SharedRtcBackend,
+        clock: Arc<dyn mxcat_matrix::Clock>,
+        timer: Arc<dyn auth_refresh::AuthRefreshTimer>,
+        policy: auth_refresh::AuthRefreshPolicy,
+    ) -> Self {
+        Self::with_backends_clocks_verification_timer_policy(
+            backend,
+            rtc,
+            clock,
+            Arc::new(clock::SystemSuspendClock),
+            Duration::from_millis(verify::DEFAULT_VERIFICATION_TIMEOUT_MS),
+            timer,
+            policy,
+        )
+    }
+
+    fn with_backends_clocks_verification_timer_policy(
+        backend: SharedBackend,
+        rtc: SharedRtcBackend,
+        clock: Arc<dyn mxcat_matrix::Clock>,
+        monotonic_clock: Arc<dyn SuspendAwareClock>,
+        verification_timeout: Duration,
+        timer: Arc<dyn auth_refresh::AuthRefreshTimer>,
+        policy: auth_refresh::AuthRefreshPolicy,
+    ) -> Self {
         Self {
             inner: Arc::new(EngineInner {
                 backend,
@@ -684,7 +749,15 @@ impl RuntimeEngine {
                 actor_tx: Mutex::new(None),
                 actor_task: Mutex::new(None),
                 start_lock: tokio::sync::Mutex::new(()),
-                refresh_lock: tokio::sync::Mutex::new(()),
+                refresh_coordinator: Mutex::new(auth_refresh::RefreshCoordinator::default()),
+                refresh_notice: tokio::sync::watch::channel(None).0,
+                refresh_timer: timer,
+                refresh_policy: policy,
+                auth_refresh_status: tokio::sync::watch::channel(
+                    auth_refresh::AuthRefreshStatus::Idle,
+                )
+                .0,
+                auth_refresh_task: Mutex::new(None),
                 clock,
                 monotonic_clock,
                 store: Arc::new(Mutex::new(None)),
@@ -767,91 +840,21 @@ impl RuntimeEngine {
         &self,
         ctx: &EngineContext,
     ) -> Result<StoredCredentials, EngineError> {
-        if ctx.store.is_locked() {
-            return Err(EngineError::StoreLocked(
-                "profile store is locked; passphrase required".into(),
-            ));
-        }
-        let snapshot = {
-            let auth = self.inner.auth.lock().expect("auth mutex poisoned");
-            auth.credentials()?.clone()
-        };
-        let _guard = self.inner.refresh_lock.lock().await;
-        let current = {
-            let auth = self.inner.auth.lock().expect("auth mutex poisoned");
-            auth.credentials()?.clone()
-        };
-        if current.saved_at_ms != snapshot.saved_at_ms
-            || current.access_token.expose() != snapshot.access_token.expose()
-        {
-            return Ok(current);
-        }
-        let now = self.inner.now_ms();
-        match self.inner.backend.refresh_session(now).await? {
-            RefreshOutcome::Refreshed {
-                confirmation,
-                credentials,
-            } => {
-                let matches = !confirmation.is_guest
-                    && confirmation.user_id == current.user_id
-                    && confirmation.device_id == current.device_id
-                    && credentials.user_id == current.user_id
-                    && credentials.device_id == current.device_id;
-                if !matches {
-                    self.inner
-                        .clear_session_if_current(ctx.store.as_ref(), &current)
-                        .await?;
-                    return Err(EngineError::LoginAccountMismatch(
-                        "session refresh changed account or device; login required".into(),
-                    ));
-                }
-                credentials.validate().map_err(EngineError::Storage)?;
-                // Revalidate under the approval gate so a concurrent logout or
-                // local session clear always wins over this captured refresh.
-                let _operation = self.inner.approval_gate.lock().await?;
-                let live = {
-                    let auth = self.inner.auth.lock().expect("auth mutex poisoned");
-                    match auth.credentials.as_ref() {
-                        None => {
-                            return Err(EngineError::LoginRequired(
-                                "session was cleared during refresh; login required".into(),
-                            ));
-                        }
-                        Some(live)
-                            if live.saved_at_ms == current.saved_at_ms
-                                && live.access_token.expose() == current.access_token.expose() =>
-                        {
-                            None
-                        }
-                        Some(live) => Some(live.clone()),
-                    }
-                };
-                if let Some(live) = live {
-                    return Ok(live);
-                }
-                ctx.store
-                    .save_credentials(&credentials)
-                    .map_err(EngineError::Storage)?;
-                let mut auth = self.inner.auth.lock().expect("auth mutex poisoned");
-                auth.credentials = Some(credentials.clone());
-                auth.own_identity = self
-                    .inner
-                    .backend
-                    .own_identity()
-                    .or(auth.own_identity.clone());
-                drop(_operation);
-                Ok(credentials)
-            }
-            RefreshOutcome::Terminal { message } => {
-                self.inner
-                    .clear_session_if_current(ctx.store.as_ref(), &current)
-                    .await?;
-                Err(EngineError::LoginRequired(format!(
-                    "terminal session revocation: {message}; run mxcat login"
-                )))
-            }
-            RefreshOutcome::Transient { message } => Err(EngineError::Network(message)),
-        }
+        self.inner.refresh_session_with_store(&ctx.store).await
+    }
+
+    /// Current safe automatic OAuth refresh state.
+    #[must_use]
+    pub fn auth_refresh_status(&self) -> auth_refresh::AuthRefreshStatus {
+        self.inner.auth_refresh_status()
+    }
+
+    /// Subscribe to automatic OAuth refresh state transitions.
+    #[must_use]
+    pub fn subscribe_auth_refresh_status(
+        &self,
+    ) -> tokio::sync::watch::Receiver<auth_refresh::AuthRefreshStatus> {
+        self.inner.subscribe_auth_refresh_status()
     }
 }
 
@@ -859,6 +862,15 @@ impl Drop for RuntimeEngine {
     fn drop(&mut self) {
         self.inner.shutdown_token.cancel();
         self.inner.abort_actor();
+        if let Some(handle) = self
+            .inner
+            .auth_refresh_task
+            .lock()
+            .expect("auth refresh task mutex poisoned")
+            .take()
+        {
+            handle.abort();
+        }
     }
 }
 
@@ -879,6 +891,7 @@ impl EngineHandler for RuntimeEngine {
                 let approvals_before = state.approvals.clone();
                 let mut auth = self.inner.auth.lock().expect("auth mutex poisoned");
                 auth.restore(state).map_err(|err| err.to_ipc_error())?;
+                self.inner.revoke_refresh_owner();
                 (
                     auth.approvals.clone(),
                     auth.approvals != approvals_before,
@@ -1018,6 +1031,20 @@ impl EngineHandler for RuntimeEngine {
                 .expect("actor task mutex")
                 .take();
             if let Some(handle) = handle {
+                let _ = handle.await;
+            }
+            let refresh_task = self
+                .inner
+                .auth_refresh_task
+                .lock()
+                .expect("auth refresh task mutex poisoned")
+                .take();
+            if let Some(mut handle) = refresh_task
+                && tokio::time::timeout(Duration::from_secs(1), &mut handle)
+                    .await
+                    .is_err()
+            {
+                handle.abort();
                 let _ = handle.await;
             }
         })

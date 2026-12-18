@@ -1,0 +1,1006 @@
+// SPDX-FileCopyrightText: 2026 mxcat contributors
+// SPDX-License-Identifier: MPL-2.0
+
+//! Automatic OAuth access-token refresh scheduling.
+//!
+//! One background task per live engine wakes from an injected timer, compares
+//! the injected wall clock with the modeled credential deadline, and refreshes
+//! through the single-owner credential primitive. No shared lock is held across
+//! the SDK/backend await: coordination uses an owner token, credential epoch and
+//! a watch channel that shares the owner result or wakes waiters after logout,
+//! fail-closed handling or a new login. Refreshed credentials are persisted
+//! only if the observed credential generation is still current; tokens are
+//! never logged or included in status/diagnostic text.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use mxcat_matrix::refresh::{
+    RefreshAction, RefreshDeadline, RefreshPolicy, decide_refresh, refresh_deadline, retry_delay_ms,
+};
+use sha2::{Digest, Sha256};
+use tokio_util::sync::CancellationToken;
+
+use super::backend::RefreshOutcome;
+use super::state::AuthState;
+use super::{EngineError, EngineInner};
+use crate::store::{StateStore, StoredCredentials};
+
+/// Automatic refresh policy type shared with the Matrix adapter policy module.
+pub type AuthRefreshPolicy = RefreshPolicy;
+
+pub use mxcat_matrix::refresh::{
+    DEFAULT_OAUTH_ACCESS_TOKEN_LIFETIME_MS, DEFAULT_OAUTH_REFRESH_MARGIN_MS,
+    DEFAULT_OAUTH_REFRESH_RETRY_MS, MAX_OAUTH_REFRESH_RETRY_MS, MAX_OAUTH_REFRESH_WAIT_MS,
+};
+
+/// Timer boundary for deterministic scheduler tests.
+pub trait AuthRefreshTimer: Send + Sync {
+    /// Wait up to `delay` for the next scheduling decision.
+    fn wait<'a>(&'a self, delay: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+}
+
+/// Production timer backed by the Tokio clock.
+#[derive(Debug, Default)]
+pub struct TokioAuthRefreshTimer;
+
+impl AuthRefreshTimer for TokioAuthRefreshTimer {
+    fn wait<'a>(&'a self, delay: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            tokio::time::sleep(delay).await;
+        })
+    }
+}
+
+/// Safe, secret-free automatic refresh state exposed to diagnostics/tests.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum AuthRefreshStatus {
+    /// No scheduled session is active.
+    #[default]
+    Idle,
+    /// The profile store is locked; automatic refresh is paused.
+    Locked,
+    /// A pre-expiry refresh is scheduled.
+    Scheduled {
+        /// Timestamp when refresh should start.
+        refresh_at_ms: u64,
+        /// Modeled access-token expiry.
+        expires_at_ms: u64,
+    },
+    /// A refresh is currently in flight.
+    Refreshing {
+        /// Modeled access-token expiry.
+        expires_at_ms: u64,
+    },
+    /// A refresh succeeded and the next deadline is scheduled.
+    Healthy {
+        /// Completion timestamp of the last successful refresh.
+        refreshed_at_ms: u64,
+        /// Next scheduled refresh timestamp.
+        refresh_at_ms: u64,
+        /// Modeled access-token expiry.
+        expires_at_ms: u64,
+    },
+    /// A transient refresh failure is waiting for a bounded retry.
+    Retrying {
+        /// Next retry timestamp.
+        retry_at_ms: u64,
+        /// Modeled access-token expiry.
+        expires_at_ms: u64,
+        /// Consecutive failure count.
+        attempts: u32,
+    },
+    /// The modeled token lifetime elapsed without a successful refresh.
+    Expired {
+        /// Timestamp when fail-closed handling ran.
+        at_ms: u64,
+    },
+    /// The backend reported terminal revocation or identity mismatch.
+    Revoked {
+        /// Timestamp when fail-closed handling ran.
+        at_ms: u64,
+    },
+    /// Automatic refresh failed closed for another safe reason.
+    FailedClosed {
+        /// Timestamp when fail-closed handling ran.
+        at_ms: u64,
+        /// Fixed non-secret diagnostic category.
+        reason: String,
+    },
+}
+
+impl AuthRefreshStatus {
+    /// Whether this status is a terminal fail-closed state.
+    #[must_use]
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::Expired { .. } | Self::Revoked { .. } | Self::FailedClosed { .. }
+        )
+    }
+
+    /// Doctor check pass flag and safe detail text.
+    #[must_use]
+    pub fn doctor_check(&self) -> (bool, String) {
+        match self {
+            Self::Idle => (true, "automatic refresh idle".to_owned()),
+            Self::Locked => (true, "store locked; automatic refresh paused".to_owned()),
+            Self::Scheduled { .. } => {
+                (true, "automatic refresh scheduled before expiry".to_owned())
+            }
+            Self::Refreshing { .. } => (true, "automatic refresh in progress".to_owned()),
+            Self::Healthy { .. } => (
+                true,
+                "last automatic refresh succeeded; next refresh scheduled".to_owned(),
+            ),
+            Self::Retrying { attempts, .. } => (
+                false,
+                format!("automatic refresh failed; retry scheduled after {attempts} attempts"),
+            ),
+            Self::Expired { .. } => (false, "session expired; login required".to_owned()),
+            Self::Revoked { .. } => (false, "session revoked; login required".to_owned()),
+            Self::FailedClosed { reason, .. } => {
+                (false, format!("automatic refresh failed closed: {reason}"))
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CredentialFingerprint {
+    saved_at_ms: u64,
+    token_digest: [u8; 32],
+}
+
+fn credential_fingerprint(credentials: &StoredCredentials) -> CredentialFingerprint {
+    let mut hasher = Sha256::new();
+    hasher.update(credentials.access_token.expose().as_bytes());
+    let token_digest: [u8; 32] = hasher.finalize().into();
+    CredentialFingerprint {
+        saved_at_ms: credentials.saved_at_ms,
+        token_digest,
+    }
+}
+
+/// Credential generation observed before a refresh backend call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RefreshSnapshot {
+    epoch: u64,
+    fingerprint: CredentialFingerprint,
+}
+
+impl RefreshSnapshot {
+    fn new(epoch: u64, credentials: &StoredCredentials) -> Self {
+        Self {
+            epoch,
+            fingerprint: credential_fingerprint(credentials),
+        }
+    }
+}
+
+/// Completion or revocation notification shared with refresh waiters.
+#[derive(Clone, Debug)]
+pub(crate) struct RefreshNotice {
+    kind: RefreshNoticeKind,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum RefreshNoticeKind {
+    Completed {
+        snapshot: RefreshSnapshot,
+        result: Option<Box<Result<StoredCredentials, EngineError>>>,
+    },
+    Invalidated,
+}
+
+/// Single-owner refresh coordination state. The owner token lets logout,
+/// fail-closed handling and new logins revoke an in-flight owner so a stale
+/// result can never overwrite the newer credential generation.
+#[derive(Default)]
+pub(crate) struct RefreshCoordinator {
+    in_flight: Option<u64>,
+    next_token: u64,
+}
+
+enum SnapshotCheck {
+    Current,
+    Superseded(Option<StoredCredentials>),
+}
+
+fn check_refresh_snapshot_locked(auth: &AuthState, observed: RefreshSnapshot) -> SnapshotCheck {
+    let current_matches = auth.credentials_epoch == observed.epoch
+        && auth.credentials.as_ref().map(credential_fingerprint) == Some(observed.fingerprint);
+    if current_matches {
+        SnapshotCheck::Current
+    } else {
+        SnapshotCheck::Superseded(auth.credentials.clone())
+    }
+}
+
+fn superseded_result(current: Option<StoredCredentials>) -> Result<StoredCredentials, EngineError> {
+    match current {
+        Some(credentials) => Ok(credentials),
+        None => Err(EngineError::LoginRequired(
+            "session state changed during refresh; login required".into(),
+        )),
+    }
+}
+
+enum FailClosedOutcome {
+    Applied { deletion_failed: bool },
+    Superseded(Option<StoredCredentials>),
+}
+
+enum PersistOutcome {
+    Installed(StoredCredentials),
+    Superseded(Option<StoredCredentials>),
+    Failed(crate::store::StoreError),
+}
+
+#[derive(Default)]
+struct RefreshTracker {
+    snapshot: Option<RefreshSnapshot>,
+    deadline: Option<RefreshDeadline>,
+    attempts: u32,
+    retry_at_ms: Option<u64>,
+}
+
+impl RefreshTracker {
+    fn clear(&mut self) {
+        self.snapshot = None;
+        self.deadline = None;
+        self.attempts = 0;
+        self.retry_at_ms = None;
+    }
+}
+
+struct RefreshOwnerGuard<'a> {
+    inner: &'a EngineInner,
+    token: u64,
+    snapshot: RefreshSnapshot,
+    finished: bool,
+}
+
+impl RefreshOwnerGuard<'_> {
+    fn finish(mut self, result: Result<StoredCredentials, EngineError>) {
+        self.finished = true;
+        self.inner
+            .publish_refresh_completion(self.token, self.snapshot, Some(result));
+    }
+}
+
+impl Drop for RefreshOwnerGuard<'_> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.inner
+            .publish_refresh_completion(self.token, self.snapshot, None);
+    }
+}
+
+impl EngineInner {
+    /// Snapshot the safe automatic-refresh status.
+    #[must_use]
+    pub fn auth_refresh_status(&self) -> AuthRefreshStatus {
+        self.auth_refresh_status.borrow().clone()
+    }
+
+    /// Subscribe to automatic-refresh status transitions.
+    #[must_use]
+    pub fn subscribe_auth_refresh_status(&self) -> tokio::sync::watch::Receiver<AuthRefreshStatus> {
+        self.auth_refresh_status.subscribe()
+    }
+
+    pub(crate) fn set_auth_refresh_status(&self, status: AuthRefreshStatus) {
+        self.auth_refresh_status.send_replace(status);
+    }
+
+    /// Fill a missing modeled access-token expiry from the configured lifetime.
+    pub(crate) fn stamp_credentials_expiry(
+        &self,
+        credentials: &mut StoredCredentials,
+        now_ms: u64,
+    ) {
+        if credentials.access_token_expires_at_ms.is_none() {
+            credentials.access_token_expires_at_ms =
+                Some(now_ms.saturating_add(self.refresh_policy.effective_lifetime_ms()));
+        }
+    }
+
+    /// Revoke any in-flight refresh owner and wake waiters. Called under the
+    /// auth lock whenever credentials are cleared or replaced outside the
+    /// refresh path so a stale owner cannot publish a result or clear a newer
+    /// owner's in-flight slot.
+    pub(crate) fn revoke_refresh_owner(&self) {
+        let mut coordinator = self
+            .refresh_coordinator
+            .lock()
+            .expect("refresh coordinator mutex poisoned");
+        coordinator.in_flight = None;
+        self.refresh_notice.send_replace(Some(RefreshNotice {
+            kind: RefreshNoticeKind::Invalidated,
+        }));
+    }
+
+    fn publish_refresh_completion(
+        &self,
+        token: u64,
+        snapshot: RefreshSnapshot,
+        result: Option<Result<StoredCredentials, EngineError>>,
+    ) {
+        let mut coordinator = self
+            .refresh_coordinator
+            .lock()
+            .expect("refresh coordinator mutex poisoned");
+        if coordinator.in_flight != Some(token) {
+            return;
+        }
+        coordinator.in_flight = None;
+        self.refresh_notice.send_replace(Some(RefreshNotice {
+            kind: RefreshNoticeKind::Completed {
+                snapshot,
+                result: result.map(Box::new),
+            },
+        }));
+    }
+
+    fn try_acquire_refresh_owner(
+        &self,
+        snapshot: RefreshSnapshot,
+    ) -> Result<RefreshOwnerGuard<'_>, tokio::sync::watch::Receiver<Option<RefreshNotice>>> {
+        let mut coordinator = self
+            .refresh_coordinator
+            .lock()
+            .expect("refresh coordinator mutex poisoned");
+        if coordinator.in_flight.is_some() {
+            return Err(self.refresh_notice.subscribe());
+        }
+        coordinator.next_token = coordinator.next_token.wrapping_add(1);
+        let token = coordinator.next_token;
+        coordinator.in_flight = Some(token);
+        Ok(RefreshOwnerGuard {
+            inner: self,
+            token,
+            snapshot,
+            finished: false,
+        })
+    }
+
+    fn credentials_snapshot(&self) -> Result<Option<StoredCredentials>, EngineError> {
+        let auth = self.auth.lock().expect("auth mutex poisoned");
+        Ok(auth.credentials.clone())
+    }
+
+    fn credentials_snapshot_with_epoch(
+        &self,
+    ) -> Result<Option<(StoredCredentials, u64)>, EngineError> {
+        let auth = self.auth.lock().expect("auth mutex poisoned");
+        Ok(auth
+            .credentials
+            .clone()
+            .map(|credentials| (credentials, auth.credentials_epoch)))
+    }
+
+    fn check_refresh_superseded(
+        &self,
+        observed: RefreshSnapshot,
+    ) -> Result<Option<Result<StoredCredentials, EngineError>>, EngineError> {
+        let auth = self.auth.lock().expect("auth mutex poisoned");
+        match check_refresh_snapshot_locked(&auth, observed) {
+            SnapshotCheck::Current => Ok(None),
+            SnapshotCheck::Superseded(current) => Ok(Some(superseded_result(current))),
+        }
+    }
+
+    /// Atomically clear auth credentials, delete stored credentials and revoke
+    /// any refresh owner. When `expected` is supplied the transition applies
+    /// only if the observed credential generation is still current.
+    fn apply_fail_closed_locked(
+        &self,
+        store: Option<&Arc<dyn StateStore>>,
+        expected: Option<RefreshSnapshot>,
+    ) -> FailClosedOutcome {
+        let mut auth = self.auth.lock().expect("auth mutex poisoned");
+        if let Some(expected) = expected
+            && let SnapshotCheck::Superseded(current) =
+                check_refresh_snapshot_locked(&auth, expected)
+        {
+            return FailClosedOutcome::Superseded(current);
+        }
+        let mut deletion_failed = false;
+        if let Some(store) = store
+            && store.delete_credentials().is_err()
+        {
+            deletion_failed = true;
+        }
+        auth.credentials = None;
+        auth.own_identity = None;
+        auth.bump_credentials_epoch();
+        self.revoke_refresh_owner();
+        FailClosedOutcome::Applied { deletion_failed }
+    }
+
+    async fn fail_refresh_closed(
+        &self,
+        store: &Arc<dyn StateStore>,
+        observed: RefreshSnapshot,
+        status: AuthRefreshStatus,
+        log_event: &'static str,
+        error: EngineError,
+    ) -> Result<StoredCredentials, EngineError> {
+        match self.apply_fail_closed_locked(Some(store), Some(observed)) {
+            FailClosedOutcome::Superseded(current) => superseded_result(current),
+            FailClosedOutcome::Applied { deletion_failed } => {
+                let status = if deletion_failed {
+                    AuthRefreshStatus::FailedClosed {
+                        at_ms: self.now_ms(),
+                        reason: "credential deletion failed".to_owned(),
+                    }
+                } else {
+                    status
+                };
+                self.set_auth_refresh_status(status);
+                tracing::warn!(event = log_event, "automatic OAuth refresh failed closed");
+                let _ = self.backend.shutdown().await;
+                Err(error)
+            }
+        }
+    }
+
+    async fn handle_refresh_backend_error(
+        &self,
+        store: &Arc<dyn StateStore>,
+        observed: RefreshSnapshot,
+        error: EngineError,
+    ) -> Result<StoredCredentials, EngineError> {
+        match error {
+            EngineError::LoginRequired(message) => {
+                let at_ms = self.now_ms();
+                self.fail_refresh_closed(
+                    store,
+                    observed,
+                    AuthRefreshStatus::Revoked { at_ms },
+                    "session_revoked",
+                    EngineError::LoginRequired(message),
+                )
+                .await
+            }
+            EngineError::LoginAccountMismatch(message) => {
+                let at_ms = self.now_ms();
+                self.fail_refresh_closed(
+                    store,
+                    observed,
+                    AuthRefreshStatus::FailedClosed {
+                        at_ms,
+                        reason: "refreshed session changed account or device".to_owned(),
+                    },
+                    "refresh_identity_mismatch",
+                    EngineError::LoginAccountMismatch(message),
+                )
+                .await
+            }
+            EngineError::Storage(error) => {
+                let at_ms = self.now_ms();
+                self.fail_refresh_closed(
+                    store,
+                    observed,
+                    AuthRefreshStatus::FailedClosed {
+                        at_ms,
+                        reason: "refreshed credentials could not be persisted".to_owned(),
+                    },
+                    "refresh_persistence_failed",
+                    EngineError::Storage(error),
+                )
+                .await
+            }
+            other => Err(other),
+        }
+    }
+
+    /// Single-owner refresh primitive with no lock held across the backend await.
+    ///
+    /// Concurrent callers that observed the same credential generation wait for
+    /// the owner to finish and then return the shared success or failure result
+    /// without a second backend call. Logout, fail-closed handling and new
+    /// logins bump the credential epoch and revoke the owner; a refresh result
+    /// whose observed generation is no longer current is discarded instead of
+    /// being persisted or overwriting newer state.
+    pub(crate) async fn refresh_session_with_store(
+        &self,
+        store: &Arc<dyn StateStore>,
+    ) -> Result<StoredCredentials, EngineError> {
+        if store.is_locked() {
+            return Err(EngineError::StoreLocked(
+                "profile store is locked; passphrase required".into(),
+            ));
+        }
+        let initial = self
+            .credentials_snapshot_with_epoch()?
+            .ok_or_else(|| EngineError::LoginRequired("Matrix login is required".into()))?;
+        let observed = RefreshSnapshot::new(initial.1, &initial.0);
+        loop {
+            match self.try_acquire_refresh_owner(observed) {
+                Err(mut notice_rx) => {
+                    if notice_rx.changed().await.is_err() {
+                        return Err(EngineError::Daemon(
+                            "refresh coordinator stopped unexpectedly".into(),
+                        ));
+                    }
+                    let notice = notice_rx.borrow_and_update().clone();
+                    if let Some(RefreshNotice { kind }) = notice {
+                        match kind {
+                            RefreshNoticeKind::Completed { snapshot, result } => {
+                                if snapshot == observed
+                                    && let Some(result) = result
+                                {
+                                    return *result;
+                                }
+                            }
+                            RefreshNoticeKind::Invalidated => {}
+                        }
+                    }
+                    match self.credentials_snapshot_with_epoch()? {
+                        Some((credentials, epoch)) => {
+                            if RefreshSnapshot::new(epoch, &credentials) != observed {
+                                return Ok(credentials);
+                            }
+                        }
+                        None => {
+                            return Err(EngineError::LoginRequired(
+                                "Matrix login is required".into(),
+                            ));
+                        }
+                    }
+                }
+                Ok(guard) => {
+                    let Some((current, epoch)) = self.credentials_snapshot_with_epoch()? else {
+                        let error = EngineError::LoginRequired("Matrix login is required".into());
+                        guard.finish(Err(error.clone()));
+                        return Err(error);
+                    };
+                    if RefreshSnapshot::new(epoch, &current) != observed {
+                        let result = Ok(current);
+                        guard.finish(result.clone());
+                        return result;
+                    }
+                    let result = self.perform_refresh(store, current, observed).await;
+                    guard.finish(result.clone());
+                    return result;
+                }
+            }
+        }
+    }
+
+    async fn perform_refresh(
+        &self,
+        store: &Arc<dyn StateStore>,
+        current: StoredCredentials,
+        observed: RefreshSnapshot,
+    ) -> Result<StoredCredentials, EngineError> {
+        let now = self.now_ms();
+        let outcome = match self.backend.refresh_session(now).await {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                if let Some(result) = self.check_refresh_superseded(observed)? {
+                    return result;
+                }
+                return self
+                    .handle_refresh_backend_error(store, observed, error)
+                    .await;
+            }
+        };
+        match outcome {
+            RefreshOutcome::Refreshed {
+                confirmation,
+                mut credentials,
+            } => {
+                let matches = !confirmation.is_guest
+                    && confirmation.user_id == current.user_id
+                    && confirmation.device_id == current.device_id
+                    && credentials.user_id == current.user_id
+                    && credentials.device_id == current.device_id;
+                if !matches {
+                    return self
+                        .fail_refresh_closed(
+                            store,
+                            observed,
+                            AuthRefreshStatus::FailedClosed {
+                                at_ms: self.now_ms(),
+                                reason: "refreshed session changed account or device".to_owned(),
+                            },
+                            "refresh_identity_mismatch",
+                            EngineError::LoginAccountMismatch(
+                                "session refresh changed account or device; login required".into(),
+                            ),
+                        )
+                        .await;
+                }
+                let completed_at = self.now_ms();
+                self.stamp_credentials_expiry(&mut credentials, completed_at);
+                if let Err(error) = credentials.validate() {
+                    return self
+                        .fail_refresh_closed(
+                            store,
+                            observed,
+                            AuthRefreshStatus::FailedClosed {
+                                at_ms: completed_at,
+                                reason: "refreshed credentials could not be persisted".to_owned(),
+                            },
+                            "refresh_persistence_failed",
+                            EngineError::Storage(error),
+                        )
+                        .await;
+                }
+                let backend_identity = self.backend.own_identity();
+                let persist = {
+                    let mut auth = self.auth.lock().expect("auth mutex poisoned");
+                    if let SnapshotCheck::Superseded(current) =
+                        check_refresh_snapshot_locked(&auth, observed)
+                    {
+                        PersistOutcome::Superseded(current)
+                    } else if let Err(error) = store.save_credentials(&credentials) {
+                        PersistOutcome::Failed(error)
+                    } else {
+                        let identity = backend_identity.or_else(|| auth.own_identity.clone());
+                        auth.credentials = Some(credentials.clone());
+                        auth.own_identity = identity;
+                        auth.bump_credentials_epoch();
+                        PersistOutcome::Installed(credentials)
+                    }
+                };
+                match persist {
+                    PersistOutcome::Installed(credentials) => Ok(credentials),
+                    PersistOutcome::Superseded(current) => superseded_result(current),
+                    PersistOutcome::Failed(error) => {
+                        self.fail_refresh_closed(
+                            store,
+                            observed,
+                            AuthRefreshStatus::FailedClosed {
+                                at_ms: completed_at,
+                                reason: "refreshed credentials could not be persisted".to_owned(),
+                            },
+                            "refresh_persistence_failed",
+                            EngineError::Storage(error),
+                        )
+                        .await
+                    }
+                }
+            }
+            RefreshOutcome::Terminal { message } => {
+                let at_ms = self.now_ms();
+                self.fail_refresh_closed(
+                    store,
+                    observed,
+                    AuthRefreshStatus::Revoked { at_ms },
+                    "session_revoked",
+                    EngineError::LoginRequired(format!(
+                        "terminal session revocation: {message}; run mxcat login"
+                    )),
+                )
+                .await
+            }
+            RefreshOutcome::Transient { message } => {
+                if let Some(result) = self.check_refresh_superseded(observed)? {
+                    return result;
+                }
+                Err(EngineError::Network(message))
+            }
+        }
+    }
+}
+
+fn store_snapshot(inner: &EngineInner) -> Option<Arc<dyn StateStore>> {
+    inner
+        .store
+        .lock()
+        .expect("store slot mutex poisoned")
+        .clone()
+}
+
+async fn fail_closed(
+    inner: &EngineInner,
+    store: Option<&Arc<dyn StateStore>>,
+    status: AuthRefreshStatus,
+    log_event: &'static str,
+    expected: Option<RefreshSnapshot>,
+) {
+    let FailClosedOutcome::Applied { deletion_failed } =
+        inner.apply_fail_closed_locked(store, expected)
+    else {
+        return;
+    };
+    let status = if deletion_failed {
+        AuthRefreshStatus::FailedClosed {
+            at_ms: inner.now_ms(),
+            reason: "credential deletion failed".to_owned(),
+        }
+    } else {
+        status
+    };
+    inner.set_auth_refresh_status(status);
+    tracing::warn!(event = log_event, "automatic OAuth refresh failed closed");
+    let _ = inner.backend.shutdown().await;
+}
+
+fn bounded_wait_ms(delay_ms: u64, policy: RefreshPolicy) -> u64 {
+    delay_ms.min(policy.effective_max_wait_ms()).max(1)
+}
+
+/// Runs the automatic refresh scheduler until cancellation.
+pub(crate) async fn run_auth_refresh_scheduler(
+    inner: Arc<EngineInner>,
+    timer: Arc<dyn AuthRefreshTimer>,
+    cancel: CancellationToken,
+) {
+    let policy = inner.refresh_policy;
+    let mut tracker = RefreshTracker::default();
+    loop {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let delay = scheduler_tick(&inner, policy, &mut tracker).await;
+        if cancel.is_cancelled() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => break,
+            () = timer.wait(delay) => {}
+        }
+    }
+}
+
+async fn scheduler_tick(
+    inner: &Arc<EngineInner>,
+    policy: RefreshPolicy,
+    tracker: &mut RefreshTracker,
+) -> Duration {
+    let max_wait = Duration::from_millis(policy.effective_max_wait_ms());
+    let Some(store) = store_snapshot(inner) else {
+        if !inner.auth_refresh_status().is_terminal() {
+            inner.set_auth_refresh_status(AuthRefreshStatus::Idle);
+        }
+        tracker.clear();
+        return max_wait;
+    };
+    if store.is_locked() {
+        if !inner.auth_refresh_status().is_terminal() {
+            inner.set_auth_refresh_status(AuthRefreshStatus::Locked);
+        }
+        return max_wait;
+    }
+    let (credentials, epoch) = match inner.credentials_snapshot_with_epoch() {
+        Ok(Some(value)) => value,
+        Ok(None) => {
+            if !inner.auth_refresh_status().is_terminal() {
+                inner.set_auth_refresh_status(AuthRefreshStatus::Idle);
+            }
+            tracker.clear();
+            return max_wait;
+        }
+        Err(_) => return max_wait,
+    };
+    let snapshot = RefreshSnapshot::new(epoch, &credentials);
+    if tracker.snapshot != Some(snapshot) {
+        let now_ms = inner.now_ms();
+        tracker.snapshot = Some(snapshot);
+        tracker.deadline = Some(refresh_deadline(
+            credentials.saved_at_ms,
+            credentials.access_token_expires_at_ms,
+            now_ms,
+            policy,
+        ));
+        tracker.attempts = 0;
+        tracker.retry_at_ms = None;
+    }
+    let Some(deadline) = tracker.deadline else {
+        return max_wait;
+    };
+    let now_ms = inner.now_ms();
+    match decide_refresh(now_ms, deadline, tracker.retry_at_ms) {
+        RefreshAction::Expired => {
+            fail_closed(
+                inner,
+                Some(&store),
+                AuthRefreshStatus::Expired { at_ms: now_ms },
+                "session_expired",
+                Some(snapshot),
+            )
+            .await;
+            tracker.clear();
+            max_wait
+        }
+        RefreshAction::Wait { delay_ms } => {
+            let status = match tracker.retry_at_ms {
+                Some(retry_at_ms) if now_ms < retry_at_ms => AuthRefreshStatus::Retrying {
+                    retry_at_ms,
+                    expires_at_ms: deadline.expires_at_ms,
+                    attempts: tracker.attempts,
+                },
+                _ => AuthRefreshStatus::Scheduled {
+                    refresh_at_ms: deadline.refresh_at_ms,
+                    expires_at_ms: deadline.expires_at_ms,
+                },
+            };
+            inner.set_auth_refresh_status(status);
+            Duration::from_millis(bounded_wait_ms(delay_ms, policy))
+        }
+        RefreshAction::Refresh => {
+            inner.set_auth_refresh_status(AuthRefreshStatus::Refreshing {
+                expires_at_ms: deadline.expires_at_ms,
+            });
+            tracing::debug!(
+                expires_at_ms = deadline.expires_at_ms,
+                attempts = tracker.attempts,
+                "automatic OAuth access-token refresh starting"
+            );
+            let result = inner.refresh_session_with_store(&store).await;
+            let completed_at = inner.now_ms();
+            match result {
+                Ok(credentials) => {
+                    let new_snapshot = match inner.credentials_snapshot_with_epoch() {
+                        Ok(Some((current, epoch))) => RefreshSnapshot::new(epoch, &current),
+                        _ => {
+                            tracker.clear();
+                            return max_wait;
+                        }
+                    };
+                    let new_deadline = refresh_deadline(
+                        credentials.saved_at_ms,
+                        credentials.access_token_expires_at_ms,
+                        completed_at,
+                        policy,
+                    );
+                    tracker.snapshot = Some(new_snapshot);
+                    tracker.deadline = Some(new_deadline);
+                    tracker.attempts = 0;
+                    tracker.retry_at_ms = None;
+                    match decide_refresh(completed_at, new_deadline, None) {
+                        RefreshAction::Expired => {
+                            fail_closed(
+                                inner,
+                                Some(&store),
+                                AuthRefreshStatus::Expired {
+                                    at_ms: completed_at,
+                                },
+                                "refreshed_credential_expired",
+                                Some(new_snapshot),
+                            )
+                            .await;
+                            tracker.clear();
+                            max_wait
+                        }
+                        RefreshAction::Wait { delay_ms } => {
+                            inner.set_auth_refresh_status(AuthRefreshStatus::Healthy {
+                                refreshed_at_ms: completed_at,
+                                refresh_at_ms: new_deadline.refresh_at_ms,
+                                expires_at_ms: new_deadline.expires_at_ms,
+                            });
+                            tracing::info!(
+                                expires_at_ms = new_deadline.expires_at_ms,
+                                refresh_at_ms = new_deadline.refresh_at_ms,
+                                "automatic OAuth access token refreshed"
+                            );
+                            Duration::from_millis(bounded_wait_ms(delay_ms, policy))
+                        }
+                        RefreshAction::Refresh => {
+                            // A zero-length lifetime or clock jump left the new
+                            // deadline immediately due; re-check on the next tick.
+                            inner.set_auth_refresh_status(AuthRefreshStatus::Healthy {
+                                refreshed_at_ms: completed_at,
+                                refresh_at_ms: new_deadline.refresh_at_ms,
+                                expires_at_ms: new_deadline.expires_at_ms,
+                            });
+                            Duration::from_millis(1)
+                        }
+                    }
+                }
+                Err(error) => {
+                    handle_refresh_error(
+                        inner,
+                        &store,
+                        policy,
+                        tracker,
+                        deadline,
+                        completed_at,
+                        error,
+                    )
+                    .await
+                }
+            }
+        }
+    }
+}
+
+async fn handle_refresh_error(
+    inner: &Arc<EngineInner>,
+    store: &Arc<dyn StateStore>,
+    policy: RefreshPolicy,
+    tracker: &mut RefreshTracker,
+    deadline: RefreshDeadline,
+    now_ms: u64,
+    error: EngineError,
+) -> Duration {
+    let max_wait = Duration::from_millis(policy.effective_max_wait_ms());
+    match error {
+        EngineError::StoreLocked(_) => {
+            if !inner.auth_refresh_status().is_terminal() {
+                inner.set_auth_refresh_status(AuthRefreshStatus::Locked);
+            }
+            max_wait
+        }
+        EngineError::LoginRequired(_) => {
+            // Current-generation terminal revocation and backend LoginRequired
+            // failures are failed closed inside perform_refresh. If credentials
+            // were cleared/changed concurrently (logout/fail-closed/new login)
+            // preserve that newer state instead of overwriting it.
+            if !inner.auth_refresh_status().is_terminal()
+                && matches!(inner.credentials_snapshot(), Ok(None))
+            {
+                inner.set_auth_refresh_status(AuthRefreshStatus::Idle);
+            }
+            tracker.clear();
+            max_wait
+        }
+        EngineError::LoginAccountMismatch(_) | EngineError::Storage(_) => {
+            // Deterministic identity mismatch or persistence failure was
+            // already failed closed inside perform_refresh.
+            tracker.clear();
+            max_wait
+        }
+        EngineError::Network(_)
+        | EngineError::Backend(_)
+        | EngineError::BackendUnavailable(_)
+        | EngineError::Daemon(_) => {
+            if now_ms >= deadline.expires_at_ms {
+                fail_closed(
+                    inner,
+                    Some(store),
+                    AuthRefreshStatus::Expired { at_ms: now_ms },
+                    "session_expired",
+                    tracker.snapshot,
+                )
+                .await;
+                tracker.clear();
+                return max_wait;
+            }
+            tracker.attempts = tracker.attempts.saturating_add(1);
+            let retry_at_ms = now_ms.saturating_add(retry_delay_ms(tracker.attempts, policy));
+            tracker.retry_at_ms = Some(retry_at_ms);
+            inner.set_auth_refresh_status(AuthRefreshStatus::Retrying {
+                retry_at_ms,
+                expires_at_ms: deadline.expires_at_ms,
+                attempts: tracker.attempts,
+            });
+            tracing::warn!(
+                attempts = tracker.attempts,
+                retry_at_ms,
+                expires_at_ms = deadline.expires_at_ms,
+                "automatic OAuth refresh failed; retry scheduled"
+            );
+            let delay_ms = match decide_refresh(now_ms, deadline, Some(retry_at_ms)) {
+                RefreshAction::Wait { delay_ms } => delay_ms,
+                RefreshAction::Refresh | RefreshAction::Expired => 1,
+            };
+            Duration::from_millis(bounded_wait_ms(delay_ms, policy))
+        }
+        _ => {
+            fail_closed(
+                inner,
+                Some(store),
+                AuthRefreshStatus::FailedClosed {
+                    at_ms: now_ms,
+                    reason: "automatic refresh failed".to_owned(),
+                },
+                "refresh_failed_closed",
+                tracker.snapshot,
+            )
+            .await;
+            tracker.clear();
+            max_wait
+        }
+    }
+}

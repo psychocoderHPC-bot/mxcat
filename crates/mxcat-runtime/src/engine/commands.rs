@@ -318,6 +318,8 @@ async fn login(
                 "authorization returned a different Matrix account".into(),
             ));
         }
+        let mut credentials = credentials.clone();
+        inner.stamp_credentials_expiry(&mut credentials, now);
         credentials.validate().map_err(EngineError::Storage)?;
         if let Some(expected) = &reported_homeserver
             && credentials.homeserver != *expected
@@ -326,18 +328,21 @@ async fn login(
                 "authorization returned a different homeserver".into(),
             ));
         }
-        ctx.store
-            .save_credentials(credentials)
-            .map_err(EngineError::Storage)?;
-        let mut auth = inner.auth.lock().expect("auth mutex poisoned");
-        auth.credentials = Some(credentials.clone());
-        auth.own_identity = inner.backend.own_identity().or_else(|| {
+        let own_identity = inner.backend.own_identity().or_else(|| {
             Some(OwnIdentity {
                 user_id: credentials.user_id.clone(),
                 device_id: credentials.device_id.clone(),
                 device_key: None,
             })
         });
+        let mut auth = inner.auth.lock().expect("auth mutex poisoned");
+        ctx.store
+            .save_credentials(&credentials)
+            .map_err(EngineError::Storage)?;
+        auth.credentials = Some(credentials.clone());
+        auth.own_identity = own_identity;
+        auth.bump_credentials_epoch();
+        inner.revoke_refresh_owner();
         return Ok(IpcResult::LoginStarted {
             scope_warning: Some(crate::ipc::SCOPE_WARNING.to_owned()),
             user: user.to_owned(),
@@ -590,8 +595,9 @@ async fn login_poll(
         }
         LoginPollOutcome::Success {
             confirmation,
-            credentials,
+            mut credentials,
         } => {
+            inner.stamp_credentials_expiry(&mut credentials, now);
             if let Err(error) = validate_login_success(pending, &confirmation, &credentials) {
                 *guard = None;
                 drop(guard);
@@ -607,12 +613,6 @@ async fn login_poll(
             let flow_state = pending.status_label().to_owned();
             *guard = None;
             drop(guard);
-            if let Err(error) = ctx.store.save_credentials(&credentials) {
-                let _ = inner.backend.logout().await;
-                let _ = inner.backend.cancel_login().await;
-                delete_local_session(ctx, inner).await?;
-                return Err(EngineError::Storage(error));
-            }
             let own_identity = inner.backend.own_identity().or_else(|| {
                 Some(OwnIdentity {
                     user_id: credentials.user_id.clone(),
@@ -620,10 +620,24 @@ async fn login_poll(
                     device_key: None,
                 })
             });
-            {
+            let save_error = {
                 let mut auth = inner.auth.lock().expect("auth mutex poisoned");
-                auth.credentials = Some(credentials.clone());
-                auth.own_identity = own_identity;
+                match ctx.store.save_credentials(&credentials) {
+                    Ok(()) => {
+                        auth.credentials = Some(credentials.clone());
+                        auth.own_identity = own_identity;
+                        auth.bump_credentials_epoch();
+                        inner.revoke_refresh_owner();
+                        None
+                    }
+                    Err(error) => Some(error),
+                }
+            };
+            if let Some(error) = save_error {
+                let _ = inner.backend.logout().await;
+                let _ = inner.backend.cancel_login().await;
+                delete_local_session(ctx, inner).await?;
+                return Err(EngineError::Storage(error));
             }
             let _ = expected_state;
             Ok(IpcResult::LoginCompleted {
@@ -705,6 +719,8 @@ async fn unlock(
         let mut auth = inner.auth.lock().expect("auth mutex poisoned");
         auth.credentials = Some(credentials.clone());
         auth.own_identity = identity;
+        auth.bump_credentials_epoch();
+        inner.revoke_refresh_owner();
     }
     Ok(IpcResult::Unlocked {
         user: Some(credentials.user_id),
@@ -1251,6 +1267,7 @@ async fn logout(
         .await
         .map_err(|_| EngineError::Daemon("engine actor stopped".into()))?;
     let _ = reply_rx.await;
+    inner.set_auth_refresh_status(super::auth_refresh::AuthRefreshStatus::Idle);
     let mut remote_invalidation_incomplete = true;
     // On a cleanup error the in-memory session was still cleared; attempt the
     // remote logout fail-closed before propagating the storage failure.
@@ -1394,6 +1411,12 @@ async fn doctor(
         name: "credentials".into(),
         ok: credentials_ok,
         detail: credentials_detail,
+    });
+    let (refresh_ok, refresh_detail) = inner.auth_refresh_status().doctor_check();
+    checks.push(DoctorCheck {
+        name: "auth_refresh".into(),
+        ok: refresh_ok,
+        detail: refresh_detail,
     });
     checks.push(DoctorCheck {
         name: "approvals".into(),

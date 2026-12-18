@@ -113,6 +113,7 @@ struct ControlledStoreBlock {
 
 pub struct ControlledStore {
     inner: Arc<dyn StateStore>,
+    fail_credentials_save: AtomicBool,
     fail_approval_save: AtomicBool,
     fail_audit_save: AtomicBool,
     fail_device_trust_save: AtomicBool,
@@ -125,6 +126,7 @@ impl ControlledStore {
     pub fn new(inner: Arc<dyn StateStore>) -> Arc<Self> {
         Arc::new(Self {
             inner,
+            fail_credentials_save: AtomicBool::new(false),
             fail_approval_save: AtomicBool::new(false),
             fail_audit_save: AtomicBool::new(false),
             fail_device_trust_save: AtomicBool::new(false),
@@ -132,6 +134,10 @@ impl ControlledStore {
             fail_mark_credentials_revoked: AtomicBool::new(false),
             block: Arc::new((Mutex::new(ControlledStoreBlock::default()), Condvar::new())),
         })
+    }
+
+    pub fn set_fail_credentials_save(&self, fail: bool) {
+        self.fail_credentials_save.store(fail, Ordering::SeqCst);
     }
 
     pub fn set_fail_delete_credentials(&self, fail: bool) {
@@ -209,6 +215,9 @@ impl StateStore for ControlledStore {
     }
 
     fn save_credentials(&self, credentials: &StoredCredentials) -> Result<(), StoreError> {
+        if self.fail_credentials_save.load(Ordering::SeqCst) {
+            return Err(StoreError::Io("injected credentials save failure".into()));
+        }
         self.inner.save_credentials(credentials)
     }
 
@@ -324,6 +333,7 @@ pub fn credentials_for(user: &str, device: &str) -> StoredCredentials {
         access_token: SecretText::new(format!("access-{device}")),
         refresh_token: Some(SecretText::new(format!("refresh-{device}"))),
         oauth_session_json: None,
+        access_token_expires_at_ms: None,
         saved_at_ms: 1,
     }
 }

@@ -478,6 +478,7 @@ pub fn sample_credentials(token: &str) -> StoredCredentials {
         access_token: SecretText::new(token),
         refresh_token: Some(SecretText::new("refresh-secret-value")),
         oauth_session_json: None,
+        access_token_expires_at_ms: None,
         saved_at_ms: 1234,
     }
 }

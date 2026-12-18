@@ -491,6 +491,7 @@ fn success_outcome(user: &str, device: &str, homeserver: &str, token: &str) -> L
             oauth_session_json: Some(SecretText::new(
                 "{\"oauth-session-secret\":\"OAUTH-SESSION-SECRET-C\"}",
             )),
+            access_token_expires_at_ms: None,
             saved_at_ms: 0,
         },
     }
@@ -1282,6 +1283,7 @@ async fn device_code_denial_expiry_cancel_and_mismatch_leave_no_session() {
             access_token: SecretText::new("GUEST-TOKEN"),
             refresh_token: None,
             oauth_session_json: Some(SecretText::new("{\"guest\":true}")),
+            access_token_expires_at_ms: None,
             saved_at_ms: 0,
         },
     });
@@ -1511,6 +1513,7 @@ fn refreshed_credentials(token: &str, saved_at_ms: u64) -> StoredCredentials {
         access_token: SecretText::new(token),
         refresh_token: Some(SecretText::new("REFRESH-TOKEN")),
         oauth_session_json: Some(SecretText::new("{\"session\":\"seeded\"}")),
+        access_token_expires_at_ms: None,
         saved_at_ms,
     }
 }
@@ -2124,6 +2127,7 @@ fn unlockable_provider_locked_store_fails_closed_without_plaintext_fallback() {
         oauth_session_json: Some(SecretText::new(
             "{\"oauth-session-secret\":\"OAUTH-SESSION-SECRET-C\"}",
         )),
+        access_token_expires_at_ms: None,
         saved_at_ms: 1,
     };
     assert!(matches!(
@@ -2683,7 +2687,8 @@ async fn refresh_account_mismatch_clears_session_state_and_credentials() {
         .await
         .expect_err("mismatch clears the session");
     assert_eq!(devices_error.code, "LOGIN_REQUIRED");
-    fx.shutdown().await;}
+    fx.shutdown().await;
+}
 
 fn legacy_strict_isolation_error(
     response: mxcat_runtime::ResponseFrame,
