@@ -48,6 +48,7 @@ required_files = [
     "docs/protocol-v1.md",
     "docs/security.md",
     "docs/android.md",
+    "docs/testing.md",
     "CONTRIBUTING.md",
     "SECURITY.md",
     "CHANGELOG.md",

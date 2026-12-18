@@ -212,6 +212,7 @@ Credentials are stored in a passphrase-encrypted private file store and restored
 - [Protocol v1](docs/protocol-v1.md): Matrix event schemas, discovery and admission state machine, timing, deduplication, data channel opcodes, credit, limits, and synthetic traces.
 - [Security](docs/security.md): threat model, exposure, DNS pinning, token handling, malicious devices, compromised server, logging, and residual risks.
 - [Android milestone](docs/android.md): future library boundary, lifecycle, local port, approval UI, permissions, and test plan.
+- [Testing](docs/testing.md): T11 final validation on two compute hosts, reproducible commands, timings, the traceability matrix for T01-T24, A01-A08, R01-R06, C01-C06, E01-E08, and pending live gates.
 - [Dependencies](docs/dependencies.md): reviewed sources, locked versions, features, licenses, advisories, and backend-change policy.
 - [Example configuration](examples/config.toml) and [local HTTP fixture](examples/local-http-demo.sh).
 - [Contributing](CONTRIBUTING.md), [Security policy](SECURITY.md), and [Changelog](CHANGELOG.md).
