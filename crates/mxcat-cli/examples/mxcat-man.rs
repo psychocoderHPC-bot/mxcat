@@ -30,7 +30,7 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
     let path = first;
-    match mxcat_cli::man_page().and_then(|page| fs::write(&path, page).map_err(io::Error::from)) {
+    match mxcat_cli::man_page().and_then(|page| fs::write(&path, page)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("mxcat-man: cannot write man page: {error}");
