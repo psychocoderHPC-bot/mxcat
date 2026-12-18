@@ -1986,6 +1986,7 @@ version = "0.40.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b06e69070b7e12262b0cd90832f0a7396f142a2b330181255562decf9f0c6215"
 dependencies = [
+ "cc",
  "pkg-config",
  "vcpkg",
 ]
@@ -2548,13 +2549,26 @@ dependencies = [
 ]
 
 [[package]]
-name = "mxcat-matrix"
+name = "mxcat-feasibility"
 version = "0.1.0"
 dependencies = [
  "matrix-sdk",
- "mxcat-core",
+ "tokio",
+ "webrtc",
+]
+
+[[package]]
+name = "mxcat-matrix"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.4.4",
+ "hex",
+ "matrix-sdk",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
  "thiserror 2.0.21",
- "tracing",
+ "tokio",
 ]
 
 [[package]]
@@ -2573,8 +2587,10 @@ name = "mxcat-rtc"
 version = "0.1.0"
 dependencies = [
  "bytes",
- "mxcat-core",
+ "serde",
  "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
  "tracing",
  "webrtc",
 ]

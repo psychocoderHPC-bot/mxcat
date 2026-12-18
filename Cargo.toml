@@ -11,6 +11,7 @@ members = [
     "crates/mxcat-rtc",
     "crates/mxcat-runtime",
     "crates/mxcat-tcp",
+    "tools/feasibility",
 ]
 
 [workspace.package]
@@ -24,6 +25,7 @@ repository = "https://github.com/psychocoderHPC-bot/mxcat"
 matrix-sdk = { version = "=0.21.0", default-features = false, features = [
     "e2e-encryption",
     "sqlite",
+    "bundled-sqlite",
     "rustls-aws-lc-rs",
     "experimental-send-custom-to-device",
 ] }

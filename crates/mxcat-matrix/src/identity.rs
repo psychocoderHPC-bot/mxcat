@@ -1,0 +1,1875 @@
+// SPDX-FileCopyrightText: 2026 mxcat contributors
+// SPDX-License-Identifier: MPL-2.0
+
+//! Transport-neutral Matrix identity, login, credential and device policy
+//! logic.
+//!
+//! The real Matrix SDK adapter is compiled only with the non-default `sdk`
+//! feature. This module contains the deterministic parts that must behave the
+//! same in tests and production: well-known validation, OAuth device-code
+//! scheduling, credential persistence, refresh ownership, terminal revocation
+//! and the pinned verified device directory.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::str::FromStr;
+use std::sync::Mutex;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+use crate::secure_store::{SecureStore, StoreError};
+
+/// Matrix server name (for example `example.org` or `example.org:8448`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ServerName(String);
+
+impl ServerName {
+    /// Validates and stores a server name.
+    pub fn parse(value: &str) -> Result<Self, IdentityError> {
+        let trimmed = value.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 255
+            || trimmed != value
+            || trimmed.contains("://")
+            || trimmed.contains('/')
+            || trimmed.contains('@')
+            || trimmed.contains('?')
+            || trimmed.contains('#')
+            || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(IdentityError::InvalidServerName);
+        }
+        Ok(Self(trimmed.to_ascii_lowercase()))
+    }
+
+    /// Returns the canonical server name.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ServerName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Matrix user identifier. Only same-account devices are trusted.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct UserId(String);
+
+impl UserId {
+    /// Validates a Matrix user identifier of the form `@local:server`.
+    pub fn parse(value: &str) -> Result<Self, IdentityError> {
+        let rest = value
+            .strip_prefix('@')
+            .ok_or(IdentityError::InvalidUserId)?;
+        let (local, server) = rest.split_once(':').ok_or(IdentityError::InvalidUserId)?;
+        if local.is_empty()
+            || server.is_empty()
+            || value.len() > 255
+            || value.chars().any(|c| c.is_whitespace() || c.is_control())
+            || ServerName::parse(server).is_err()
+        {
+            return Err(IdentityError::InvalidUserId);
+        }
+        Ok(Self(value.to_owned()))
+    }
+
+    /// Returns the identifier text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for UserId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for UserId {
+    type Err = IdentityError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+/// Opaque Matrix device identifier. The adapter never parses its contents.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct DeviceId(String);
+
+impl DeviceId {
+    /// Validates an opaque device identifier.
+    pub fn parse(value: &str) -> Result<Self, IdentityError> {
+        if value.is_empty()
+            || value.len() > 255
+            || value.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(IdentityError::InvalidDeviceId);
+        }
+        Ok(Self(value.to_owned()))
+    }
+
+    /// Returns the device identifier text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for DeviceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for DeviceId {
+    type Err = IdentityError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+/// Opaque pinned device key material (for example the Curve25519 key from the
+/// authenticated Olm encryption metadata). Never displayed in full in logs.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct DeviceKey(String);
+
+impl DeviceKey {
+    /// Validates a device key string.
+    pub fn parse(value: &str) -> Result<Self, IdentityError> {
+        if value.is_empty()
+            || value.len() > 512
+            || value.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(IdentityError::InvalidDeviceKey);
+        }
+        Ok(Self(value.to_owned()))
+    }
+
+    /// Returns the key text. Callers must not log it.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Short human-comparable fingerprint (48 bits displayed as three groups).
+    #[must_use]
+    pub fn short_fingerprint(&self) -> String {
+        let digest = Sha256::digest(self.0.as_bytes());
+        let hex = hex::encode(&digest[..6]);
+        format!("{}-{}-{}", &hex[0..4], &hex[4..8], &hex[8..12])
+    }
+}
+
+impl fmt::Debug for DeviceKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "DeviceKey({})", self.short_fingerprint())
+    }
+}
+
+/// Login/identity errors.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum IdentityError {
+    #[error("invalid Matrix server name")]
+    InvalidServerName,
+    #[error("invalid Matrix user identifier")]
+    InvalidUserId,
+    #[error("invalid Matrix device identifier")]
+    InvalidDeviceId,
+    #[error("invalid device key")]
+    InvalidDeviceKey,
+    #[error("homeserver URL must use HTTPS without credentials, query or fragment")]
+    InvalidHomeserverUrl,
+    #[error("well-known response does not contain m.homeserver.base_url")]
+    MissingHomeserverBaseUrl,
+    #[error("well-known or metadata response is malformed")]
+    MalformedJson,
+    #[error("authorization metadata URL is not HTTPS")]
+    InsecureAuthMetadataUrl,
+    #[error("account or device mismatch after login; session cancelled")]
+    AccountMismatch,
+    #[error("device verification failed; approval not granted")]
+    VerificationFailed,
+    #[error("device is not verified and cannot be trusted")]
+    NotVerified,
+    #[error("device key does not match the current directory key")]
+    KeyMismatch,
+    #[error("unknown device")]
+    UnknownDevice,
+    #[error("device session was revoked")]
+    DeviceRevoked,
+    #[error("no active Matrix session; login required")]
+    LoginRequired,
+    #[error("credential refresh failed: {0}")]
+    RefreshFailed(String),
+    #[error("secure store error: {0}")]
+    Store(#[from] StoreError),
+}
+
+/// A parsed HTTPS URL with strict validation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedHttpsUrl {
+    authority: String,
+    normalized: String,
+}
+
+fn parse_https_url(input: &str) -> Result<ParsedHttpsUrl, IdentityError> {
+    if input.is_empty()
+        || input.chars().any(|c| c.is_whitespace() || c.is_control())
+        || input.contains('?')
+        || input.contains('#')
+    {
+        return Err(IdentityError::InvalidHomeserverUrl);
+    }
+    let scheme_len = input
+        .find("://")
+        .ok_or(IdentityError::InvalidHomeserverUrl)?;
+    if !input[..scheme_len].eq_ignore_ascii_case("https") {
+        return Err(IdentityError::InvalidHomeserverUrl);
+    }
+    let rest = &input[scheme_len + 3..];
+    if rest.is_empty() || rest.contains('@') {
+        return Err(IdentityError::InvalidHomeserverUrl);
+    }
+    let (authority, path) = match rest.find('/') {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() {
+        return Err(IdentityError::InvalidHomeserverUrl);
+    }
+    let (host, port) = parse_authority(authority)?;
+    let mut normalized = String::from("https://");
+    normalized.push_str(&host.to_ascii_lowercase());
+    if let Some(port) = port {
+        normalized.push(':');
+        normalized.push_str(&port.to_string());
+    }
+    let trimmed_path = path.trim_end_matches('/');
+    normalized.push_str(trimmed_path);
+    let mut display_authority = host.to_ascii_lowercase();
+    if let Some(port) = port {
+        display_authority.push(':');
+        display_authority.push_str(&port.to_string());
+    }
+    Ok(ParsedHttpsUrl {
+        authority: display_authority,
+        normalized,
+    })
+}
+
+fn parse_authority(authority: &str) -> Result<(String, Option<u16>), IdentityError> {
+    let (host, port_text) = if let Some(stripped) = authority.strip_prefix('[') {
+        let end = stripped
+            .find(']')
+            .ok_or(IdentityError::InvalidHomeserverUrl)?;
+        let host = &stripped[..end];
+        let after = &stripped[end + 1..];
+        if host.is_empty()
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        {
+            return Err(IdentityError::InvalidHomeserverUrl);
+        }
+        let port = if after.is_empty() {
+            None
+        } else {
+            let value = after
+                .strip_prefix(':')
+                .ok_or(IdentityError::InvalidHomeserverUrl)?;
+            Some(value)
+        };
+        (format!("[{host}]"), port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port)) if !host.contains(':') => (host.to_owned(), Some(port)),
+            _ => (authority.to_owned(), None),
+        }
+    };
+    if host.is_empty()
+        || !host.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'[' | b']' | b':' | b'_')
+        })
+        || host.starts_with('.')
+        || host.ends_with('.')
+    {
+        return Err(IdentityError::InvalidHomeserverUrl);
+    }
+    let port = match port_text {
+        Some(text) => {
+            if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(IdentityError::InvalidHomeserverUrl);
+            }
+            let port: u16 = text
+                .parse()
+                .map_err(|_| IdentityError::InvalidHomeserverUrl)?;
+            if port == 0 {
+                return Err(IdentityError::InvalidHomeserverUrl);
+            }
+            Some(port)
+        }
+        None => None,
+    };
+    Ok((host, port))
+}
+
+/// Resolved Matrix homeserver and its displayed authority.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedHomeserver {
+    server_name: ServerName,
+    base_url: String,
+    authority: String,
+}
+
+impl ResolvedHomeserver {
+    /// Returns the original server name.
+    #[must_use]
+    pub fn server_name(&self) -> &ServerName {
+        &self.server_name
+    }
+
+    /// Returns the validated HTTPS base URL without a trailing slash.
+    #[must_use]
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// Returns the authority (host and optional port) for display.
+    #[must_use]
+    pub fn authority(&self) -> &str {
+        &self.authority
+    }
+}
+
+/// Builds the well-known URL for a server name.
+pub fn well_known_url(server: &ServerName) -> String {
+    format!("https://{}/.well-known/matrix/client", server.as_str())
+}
+
+/// Parses and validates `/.well-known/matrix/client`.
+pub fn parse_well_known(
+    server: &ServerName,
+    body: &str,
+) -> Result<ResolvedHomeserver, IdentityError> {
+    let value: serde_json::Value =
+        serde_json::from_str(body).map_err(|_| IdentityError::MalformedJson)?;
+    let base_url = value
+        .get("m.homeserver")
+        .and_then(|v| v.get("base_url"))
+        .and_then(|v| v.as_str())
+        .ok_or(IdentityError::MissingHomeserverBaseUrl)?;
+    let parsed = parse_https_url(base_url)?;
+    Ok(ResolvedHomeserver {
+        server_name: server.clone(),
+        base_url: parsed.normalized,
+        authority: parsed.authority,
+    })
+}
+
+/// Builds `auth_metadata` URL.
+#[must_use]
+pub fn auth_metadata_url(homeserver: &ResolvedHomeserver) -> String {
+    format!("{}/_matrix/client/v1/auth_metadata", homeserver.base_url)
+}
+
+/// Validated authorization server metadata from `GET /_matrix/client/v1/auth_metadata`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AuthMetadata {
+    issuer: Option<String>,
+    authorization_endpoint: Option<String>,
+    token_endpoint: Option<String>,
+    device_authorization_endpoint: Option<String>,
+    registration_endpoint: Option<String>,
+    grant_types_supported: Vec<String>,
+    code_challenge_methods_supported: Vec<String>,
+}
+
+impl AuthMetadata {
+    /// Parses and validates auth metadata.
+    pub fn parse(body: &str) -> Result<Self, IdentityError> {
+        let value: serde_json::Value =
+            serde_json::from_str(body).map_err(|_| IdentityError::MalformedJson)?;
+        let object = value.as_object().ok_or(IdentityError::MalformedJson)?;
+        let string_field = |key: &str| -> Result<Option<String>, IdentityError> {
+            match object.get(key) {
+                None | Some(serde_json::Value::Null) => Ok(None),
+                Some(serde_json::Value::String(s)) => {
+                    validate_https_endpoint(s)?;
+                    Ok(Some(s.clone()))
+                }
+                Some(_) => Err(IdentityError::MalformedJson),
+            }
+        };
+        let issuer = string_field("issuer")?;
+        let authorization_endpoint = string_field("authorization_endpoint")?;
+        let token_endpoint = string_field("token_endpoint")?;
+        let device_authorization_endpoint = string_field("device_authorization_endpoint")?;
+        let registration_endpoint = string_field("registration_endpoint")?;
+        let list_field = |key: &str| -> Result<Vec<String>, IdentityError> {
+            match object.get(key) {
+                None => Ok(Vec::new()),
+                Some(serde_json::Value::Array(items)) => {
+                    let mut out = Vec::with_capacity(items.len());
+                    for item in items {
+                        out.push(
+                            item.as_str()
+                                .ok_or(IdentityError::MalformedJson)?
+                                .to_owned(),
+                        );
+                    }
+                    Ok(out)
+                }
+                Some(_) => Err(IdentityError::MalformedJson),
+            }
+        };
+        Ok(Self {
+            issuer,
+            authorization_endpoint,
+            token_endpoint,
+            device_authorization_endpoint,
+            registration_endpoint,
+            grant_types_supported: list_field("grant_types_supported")?,
+            code_challenge_methods_supported: list_field("code_challenge_methods_supported")?,
+        })
+    }
+
+    /// Whether OAuth device-code (RFC 8628) is advertised.
+    #[must_use]
+    pub fn device_code_supported(&self) -> bool {
+        self.device_authorization_endpoint.is_some()
+            && self
+                .grant_types_supported
+                .iter()
+                .any(|g| g == "urn:ietf:params:oauth:grant-type:device_code")
+    }
+
+    /// Whether OAuth authorization-code with PKCE (S256) is advertised.
+    #[must_use]
+    pub fn browser_pkce_supported(&self) -> bool {
+        self.authorization_endpoint.is_some()
+            && self.token_endpoint.is_some()
+            && self
+                .code_challenge_methods_supported
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case("S256"))
+    }
+
+    /// Returns displayable endpoint fields (never tokens).
+    #[must_use]
+    pub fn device_authorization_endpoint(&self) -> Option<&str> {
+        self.device_authorization_endpoint.as_deref()
+    }
+
+    /// Returns the issuer for diagnostics.
+    #[must_use]
+    pub fn issuer(&self) -> Option<&str> {
+        self.issuer.as_deref()
+    }
+
+    /// Returns supported grant types for diagnostics.
+    #[must_use]
+    pub fn grant_types_supported(&self) -> &[String] {
+        &self.grant_types_supported
+    }
+}
+
+fn validate_https_endpoint(value: &str) -> Result<(), IdentityError> {
+    // Matrix/OAuth metadata endpoints may include paths but never credentials.
+    if !value.starts_with("https://") || value.contains('@') {
+        return Err(IdentityError::InsecureAuthMetadataUrl);
+    }
+    if value.chars().any(|c| c.is_whitespace() || c.is_control()) || value.contains('#') {
+        return Err(IdentityError::InsecureAuthMetadataUrl);
+    }
+    Ok(())
+}
+
+/// This workspace builds `matrix-sdk` without the `sso-login` feature, so
+/// legacy SDK SSO is not available. Callers must use the explicit diagnostic
+/// returned by [`choose_login_method`] when device-code and PKCE are absent.
+pub const LEGACY_SSO_AVAILABLE: bool = false;
+
+/// Login method decision when device-code is unavailable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LoginMethod {
+    /// OAuth 2.0 device authorization grant (RFC 8628).
+    DeviceCode,
+    /// OAuth 2.0 authorization code with PKCE in a browser.
+    OAuthBrowserPkce,
+    /// Legacy Matrix SSO (only when the SDK build supports it).
+    LegacySso,
+    /// No supported method; diagnostic is safe to print.
+    Unsupported { diagnostic: String },
+}
+
+/// Chooses login method without silently falling back to password scraping.
+#[must_use]
+pub fn choose_login_method(metadata: &AuthMetadata, legacy_sso_available: bool) -> LoginMethod {
+    if metadata.device_code_supported() {
+        LoginMethod::DeviceCode
+    } else if metadata.browser_pkce_supported() {
+        LoginMethod::OAuthBrowserPkce
+    } else if legacy_sso_available {
+        LoginMethod::LegacySso
+    } else {
+        LoginMethod::Unsupported {
+            diagnostic: "homeserver advertises neither OAuth device-code nor PKCE browser login, and legacy SSO is unavailable in this build; configure a supported OAuth homeserver or a client that provides SSO".to_owned(),
+        }
+    }
+}
+
+/// Outcome of one device-code token poll.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceCodePoll {
+    AuthorizationPending,
+    SlowDown,
+    AccessDenied,
+    ExpiredToken,
+    Success,
+}
+
+/// Terminal device-code login state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceCodeStatus {
+    Pending,
+    Complete,
+    Denied,
+    Expired,
+    Cancelled,
+}
+
+/// Scheduler action returned before a poll.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceCodeAction {
+    PollNow,
+    WaitUntil(u64),
+    Terminal(DeviceCodeStatus),
+}
+
+/// Errors from device-code scheduling.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum DeviceCodeError {
+    #[error("device-code login already reached a terminal state")]
+    Terminal,
+    #[error("device-code login was cancelled")]
+    Cancelled,
+    #[error("device code expired")]
+    Expired,
+}
+
+const DEFAULT_POLL_INTERVAL_MS: u64 = 5_000;
+const SLOW_DOWN_INCREMENT_MS: u64 = 5_000;
+
+/// RFC 8628 device-code polling state machine.
+///
+/// `Debug` redacts the internal device code; only the verification URI and
+/// user code are safe to display.
+pub struct DeviceCodeFlow {
+    verification_uri: String,
+    verification_uri_complete: Option<String>,
+    user_code: String,
+    device_code: String,
+    expires_at_ms: u64,
+    interval_ms: u64,
+    next_poll_ms: u64,
+    status: DeviceCodeStatus,
+}
+
+impl DeviceCodeFlow {
+    /// Creates a flow from the device authorization response.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        verification_uri: String,
+        verification_uri_complete: Option<String>,
+        user_code: String,
+        device_code: String,
+        expires_in_ms: u64,
+        interval_ms: Option<u64>,
+        now_ms: u64,
+    ) -> Result<Self, DeviceCodeError> {
+        if verification_uri.is_empty() || user_code.is_empty() || device_code.is_empty() {
+            return Err(DeviceCodeError::Terminal);
+        }
+        let interval = interval_ms.unwrap_or(DEFAULT_POLL_INTERVAL_MS).max(1_000);
+        Ok(Self {
+            verification_uri,
+            verification_uri_complete,
+            user_code,
+            device_code,
+            expires_at_ms: now_ms.saturating_add(expires_in_ms),
+            interval_ms: interval,
+            next_poll_ms: now_ms.saturating_add(interval),
+            status: DeviceCodeStatus::Pending,
+        })
+    }
+
+    /// Public verification URL to display.
+    #[must_use]
+    pub fn verification_uri(&self) -> &str {
+        &self.verification_uri
+    }
+
+    /// Optional complete verification URL (for example for QR encoding).
+    #[must_use]
+    pub fn verification_uri_complete(&self) -> Option<&str> {
+        self.verification_uri_complete.as_deref()
+    }
+
+    /// Human user code to display. Never contains the device code.
+    #[must_use]
+    pub fn user_code(&self) -> &str {
+        &self.user_code
+    }
+
+    /// Expiry timestamp.
+    #[must_use]
+    pub fn expires_at_ms(&self) -> u64 {
+        self.expires_at_ms
+    }
+
+    /// Current status.
+    #[must_use]
+    pub fn status(&self) -> DeviceCodeStatus {
+        self.status
+    }
+
+    /// Current polling interval.
+    #[must_use]
+    pub fn interval_ms(&self) -> u64 {
+        self.interval_ms
+    }
+
+    /// Returns what to do at `now_ms`, enforcing expiry and interval.
+    pub fn next_action(&mut self, now_ms: u64) -> DeviceCodeAction {
+        if self.status != DeviceCodeStatus::Pending {
+            return DeviceCodeAction::Terminal(self.status);
+        }
+        if now_ms >= self.expires_at_ms {
+            self.status = DeviceCodeStatus::Expired;
+            return DeviceCodeAction::Terminal(DeviceCodeStatus::Expired);
+        }
+        if now_ms < self.next_poll_ms {
+            return DeviceCodeAction::WaitUntil(self.next_poll_ms);
+        }
+        DeviceCodeAction::PollNow
+    }
+
+    /// Applies a token endpoint poll response at `now_ms`.
+    pub fn on_poll_response(
+        &mut self,
+        now_ms: u64,
+        response: DeviceCodePoll,
+    ) -> Result<(), DeviceCodeError> {
+        if self.status != DeviceCodeStatus::Pending {
+            return Err(match self.status {
+                DeviceCodeStatus::Expired => DeviceCodeError::Expired,
+                DeviceCodeStatus::Cancelled => DeviceCodeError::Cancelled,
+                _ => DeviceCodeError::Terminal,
+            });
+        }
+        if now_ms >= self.expires_at_ms {
+            self.status = DeviceCodeStatus::Expired;
+            return Err(DeviceCodeError::Expired);
+        }
+        match response {
+            DeviceCodePoll::AuthorizationPending => {
+                self.next_poll_ms = now_ms.saturating_add(self.interval_ms);
+                Ok(())
+            }
+            DeviceCodePoll::SlowDown => {
+                self.interval_ms = self.interval_ms.saturating_add(SLOW_DOWN_INCREMENT_MS);
+                self.next_poll_ms = now_ms.saturating_add(self.interval_ms);
+                Ok(())
+            }
+            DeviceCodePoll::AccessDenied => {
+                self.status = DeviceCodeStatus::Denied;
+                Ok(())
+            }
+            DeviceCodePoll::ExpiredToken => {
+                self.status = DeviceCodeStatus::Expired;
+                Ok(())
+            }
+            DeviceCodePoll::Success => {
+                self.status = DeviceCodeStatus::Complete;
+                Ok(())
+            }
+        }
+    }
+
+    /// Cancels the flow. No further polling is allowed.
+    pub fn cancel(&mut self) -> Result<(), DeviceCodeError> {
+        if self.status != DeviceCodeStatus::Pending {
+            return Err(match self.status {
+                DeviceCodeStatus::Expired => DeviceCodeError::Expired,
+                DeviceCodeStatus::Cancelled => DeviceCodeError::Cancelled,
+                _ => DeviceCodeError::Terminal,
+            });
+        }
+        self.status = DeviceCodeStatus::Cancelled;
+        Ok(())
+    }
+}
+
+impl fmt::Debug for DeviceCodeFlow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeviceCodeFlow")
+            .field("verification_uri", &self.verification_uri)
+            .field("user_code", &self.user_code)
+            .field("device_code_len", &self.device_code.len())
+            .field("expires_at_ms", &self.expires_at_ms)
+            .field("interval_ms", &self.interval_ms)
+            .field("status", &self.status)
+            .finish()
+    }
+}
+
+/// `whoami` confirmation data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WhoAmI {
+    pub user_id: UserId,
+    pub device_id: Option<DeviceId>,
+    pub is_guest: bool,
+}
+
+/// Persisted session credentials. `Debug` redacts all token material.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Credentials {
+    pub user_id: UserId,
+    pub device_id: DeviceId,
+    pub homeserver: String,
+    pub access_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    /// Serialized SDK OAuth session when present (contains tokens).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_session_json: Option<String>,
+    pub saved_at_ms: u64,
+}
+
+impl fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Credentials")
+            .field("user_id", &self.user_id)
+            .field("device_id", &self.device_id)
+            .field("homeserver", &self.homeserver)
+            .field("access_token", &"<redacted>")
+            .field("refresh_token", &"<redacted>")
+            .field("oauth_session_json", &"<redacted>")
+            .field("saved_at_ms", &self.saved_at_ms)
+            .finish()
+    }
+}
+
+/// Refresh failure classification.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum RefreshError {
+    #[error("terminal session revocation: {0}")]
+    Terminal(String),
+    #[error("transient refresh failure: {0}")]
+    Transient(String),
+}
+
+/// Credential manager errors.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum CredentialError {
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error("stored credentials are malformed")]
+    MalformedCredentials,
+    #[error(transparent)]
+    Identity(#[from] IdentityError),
+    #[error("credential refresh failed")]
+    RefreshFailed(String),
+    #[error("login required")]
+    LoginRequired,
+}
+
+struct CredentialState {
+    credentials: Option<Credentials>,
+    generation: u64,
+    loaded: bool,
+    revoked: bool,
+}
+
+/// Atomic credential persistence and single-owner refresh coordinator.
+pub struct CredentialManager<S: SecureStore> {
+    store: S,
+    state: Mutex<CredentialState>,
+    refresh_lock: Mutex<()>,
+}
+
+impl<S: SecureStore> CredentialManager<S> {
+    /// Creates a manager over a secure store.
+    #[must_use]
+    pub fn new(store: S) -> Self {
+        Self {
+            store,
+            state: Mutex::new(CredentialState {
+                credentials: None,
+                generation: 0,
+                loaded: false,
+                revoked: false,
+            }),
+            refresh_lock: Mutex::new(()),
+        }
+    }
+
+    /// Loads stored credentials. Corrupt entries fail closed.
+    pub fn load(&self) -> Result<Option<Credentials>, CredentialError> {
+        let mut state = self.state.lock().expect("credential state lock");
+        if state.loaded {
+            return Ok(state.credentials.clone());
+        }
+        if state.revoked {
+            return Ok(None);
+        }
+        let raw = self.store.load("credentials")?;
+        let credentials = match raw {
+            Some(bytes) => Some(
+                serde_json::from_slice::<Credentials>(&bytes)
+                    .map_err(|_| CredentialError::MalformedCredentials)?,
+            ),
+            None => None,
+        };
+        state.credentials = credentials.clone();
+        state.loaded = true;
+        Ok(credentials)
+    }
+
+    /// Confirms returned account/device through `whoami` before persisting.
+    pub fn confirm_and_persist(
+        &self,
+        expected_user: &UserId,
+        expected_device: &DeviceId,
+        whoami: &WhoAmI,
+        credentials: Credentials,
+    ) -> Result<(), CredentialError> {
+        let matches = whoami.user_id == *expected_user
+            && whoami.device_id.as_ref() == Some(expected_device)
+            && !whoami.is_guest
+            && credentials.user_id == *expected_user
+            && credentials.device_id == *expected_device;
+        if !matches {
+            self.cancel_after_mismatch();
+            return Err(IdentityError::AccountMismatch.into());
+        }
+        let bytes =
+            serde_json::to_vec(&credentials).map_err(|_| CredentialError::MalformedCredentials)?;
+        self.store.save("credentials", &bytes)?;
+        let mut state = self.state.lock().expect("credential state lock");
+        state.credentials = Some(credentials);
+        state.generation = state.generation.wrapping_add(1);
+        state.loaded = true;
+        state.revoked = false;
+        Ok(())
+    }
+
+    fn cancel_after_mismatch(&self) {
+        let _ = self.store.delete("credentials");
+        let mut state = self.state.lock().expect("credential state lock");
+        state.credentials = None;
+        state.loaded = true;
+        state.revoked = true;
+        state.generation = state.generation.wrapping_add(1);
+    }
+
+    /// Returns the current credentials and their generation.
+    pub fn current(&self) -> Result<(Credentials, u64), CredentialError> {
+        let _ = self.load()?;
+        let state = self.state.lock().expect("credential state lock");
+        if state.revoked {
+            return Err(CredentialError::LoginRequired);
+        }
+        let credentials = state
+            .credentials
+            .clone()
+            .ok_or(CredentialError::LoginRequired)?;
+        Ok((credentials, state.generation))
+    }
+
+    /// Refreshes only if no other owner already advanced `expected_generation`.
+    ///
+    /// The refresh lock serializes callers; only the first owner calls the
+    /// refresher. Terminal revocation clears stored credentials and requires a
+    /// fresh login.
+    pub fn refresh_single_owner<F>(
+        &self,
+        expected_generation: u64,
+        refresher: F,
+    ) -> Result<Credentials, CredentialError>
+    where
+        F: FnOnce(&Credentials) -> Result<Credentials, RefreshError>,
+    {
+        let _guard = self.refresh_lock.lock().expect("refresh lock");
+        let held = self.current()?;
+        if held.1 != expected_generation {
+            // Another owner already refreshed; do not call the refresher again.
+            return Ok(held.0);
+        }
+        match refresher(&held.0) {
+            Ok(new_credentials) => {
+                if new_credentials.user_id != held.0.user_id
+                    || new_credentials.device_id != held.0.device_id
+                {
+                    self.record_terminal_revocation();
+                    return Err(IdentityError::AccountMismatch.into());
+                }
+                let bytes = serde_json::to_vec(&new_credentials)
+                    .map_err(|_| CredentialError::MalformedCredentials)?;
+                self.store.save("credentials", &bytes)?;
+                let mut state = self.state.lock().expect("credential state lock");
+                state.credentials = Some(new_credentials.clone());
+                state.generation = state.generation.wrapping_add(1);
+                state.loaded = true;
+                Ok(new_credentials)
+            }
+            Err(RefreshError::Terminal(reason)) => {
+                self.record_terminal_revocation();
+                Err(CredentialError::RefreshFailed(format!(
+                    "terminal revocation: {reason}"
+                )))
+            }
+            Err(RefreshError::Transient(reason)) => Err(CredentialError::RefreshFailed(reason)),
+        }
+    }
+
+    /// Clears credentials and requires login again.
+    pub fn record_terminal_revocation(&self) {
+        let _ = self.store.delete("credentials");
+        let mut state = self.state.lock().expect("credential state lock");
+        state.credentials = None;
+        state.loaded = true;
+        state.revoked = true;
+        state.generation = state.generation.wrapping_add(1);
+    }
+
+    /// Explicit logout clears credentials and requires login again.
+    pub fn logout(&self) {
+        self.record_terminal_revocation();
+    }
+}
+
+/// Device verification state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VerificationState {
+    Unverified,
+    Verified,
+    Reset,
+}
+
+/// Device approval state. Approval is distinct from Matrix session state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ApprovalState {
+    None,
+    LocalApproved {
+        approved_at_ms: u64,
+    },
+    DelegatedApproved {
+        approved_at_ms: u64,
+        approver_device: DeviceId,
+        request_id: RequestId,
+    },
+}
+
+impl ApprovalState {
+    /// Whether this state grants mxcat access.
+    #[must_use]
+    pub fn is_approved(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+/// 128-bit lowercase hex request identifier.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RequestId(String);
+
+impl RequestId {
+    /// Parses a lowercase 32-hex-character identifier.
+    pub fn parse(value: &str) -> Result<Self, IdentityError> {
+        if !crate::is_lowercase_hex_32(value) {
+            return Err(IdentityError::InvalidDeviceId);
+        }
+        Ok(Self(value.to_owned()))
+    }
+
+    /// Builds from 16 random bytes.
+    #[must_use]
+    pub fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(hex::encode(bytes))
+    }
+
+    /// Returns the hex representation.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for RequestId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Stored device directory record.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DeviceRecord {
+    pub device_id: DeviceId,
+    pub label: Option<String>,
+    pub key: Option<DeviceKey>,
+    pub verification: VerificationState,
+    pub pinned_key: Option<DeviceKey>,
+    pub approval: ApprovalState,
+    pub session_revoked: bool,
+}
+
+impl DeviceRecord {
+    /// Short fingerprint for display.
+    #[must_use]
+    pub fn short_fingerprint(&self) -> Option<String> {
+        self.key.as_ref().map(DeviceKey::short_fingerprint)
+    }
+
+    /// Whether the device is verified with the matching key.
+    #[must_use]
+    pub fn is_verified_with_key(&self, key: &DeviceKey) -> bool {
+        !self.session_revoked
+            && self.verification == VerificationState::Verified
+            && self.key.as_ref() == Some(key)
+    }
+
+    /// Whether the device is approved, verified and pinned to `key`.
+    #[must_use]
+    pub fn is_approved_with_key(&self, key: &DeviceKey) -> bool {
+        self.is_verified_with_key(key)
+            && self.approval.is_approved()
+            && self.pinned_key.as_ref() == Some(key)
+    }
+}
+
+/// Result of a directory update that may invalidate approvals and attempts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeviceUpdate {
+    pub device_id: Option<DeviceId>,
+    pub key_changed: bool,
+    pub verification_reset: bool,
+    pub approval_removed: bool,
+    pub session_revoked: bool,
+    pub epoch: u64,
+}
+
+impl DeviceUpdate {
+    /// Whether consumption/enrollment attempts involving this device must be
+    /// cancelled.
+    #[must_use]
+    pub fn cancels_attempts(&self) -> bool {
+        self.key_changed || self.verification_reset || self.session_revoked
+    }
+}
+
+/// Public summary for `mxcat devices` and CLI rendering.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceSummary {
+    pub device_id: DeviceId,
+    pub label: Option<String>,
+    pub verified: bool,
+    pub verification_reset: bool,
+    pub approved: bool,
+    pub delegated: bool,
+    pub session_revoked: bool,
+    pub short_fingerprint: Option<String>,
+}
+
+/// Local same-account device directory with pinned verified keys and approvals.
+#[derive(Clone, Debug)]
+pub struct DeviceDirectory {
+    devices: BTreeMap<DeviceId, DeviceRecord>,
+    epoch: u64,
+}
+
+impl Default for DeviceDirectory {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DeviceDirectory {
+    /// Creates an empty directory.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            devices: BTreeMap::new(),
+            epoch: 0,
+        }
+    }
+
+    /// Monotonic change epoch.
+    #[must_use]
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    fn bump_epoch(&mut self) -> u64 {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.epoch
+    }
+
+    /// Returns a record.
+    #[must_use]
+    pub fn get(&self, device_id: &DeviceId) -> Option<&DeviceRecord> {
+        self.devices.get(device_id)
+    }
+
+    /// Lists all devices in deterministic order.
+    #[must_use]
+    pub fn list(&self) -> Vec<DeviceSummary> {
+        self.devices
+            .values()
+            .map(|record| DeviceSummary {
+                device_id: record.device_id.clone(),
+                label: record.label.clone(),
+                verified: record.verification == VerificationState::Verified,
+                verification_reset: record.verification == VerificationState::Reset,
+                approved: record.approval.is_approved(),
+                delegated: matches!(record.approval, ApprovalState::DelegatedApproved { .. }),
+                session_revoked: record.session_revoked,
+                short_fingerprint: record.short_fingerprint(),
+            })
+            .collect()
+    }
+
+    /// Updates a device from a directory/key query.
+    ///
+    /// Key changes and verification loss remove approvals, unpin the key and
+    /// force a fresh verification. A key change is never auto-approved even if
+    /// the query also reports a verified flag.
+    pub fn update_device(
+        &mut self,
+        device_id: DeviceId,
+        label: Option<String>,
+        key: Option<DeviceKey>,
+        verified_by_matrix: bool,
+    ) -> DeviceUpdate {
+        let mut update = DeviceUpdate {
+            device_id: Some(device_id.clone()),
+            ..DeviceUpdate::default()
+        };
+        let existing = self.devices.get(&device_id).cloned();
+        let (key_changed, verification_reset) = match &existing {
+            Some(record) => {
+                let key_changed =
+                    record.key.is_some() && key.is_some() && record.key.as_ref() != key.as_ref();
+                let key_removed = record.key.is_some() && key.is_none();
+                let dropped_verification =
+                    record.verification == VerificationState::Verified && !verified_by_matrix;
+                (
+                    key_changed || key_removed,
+                    key_changed || key_removed || dropped_verification,
+                )
+            }
+            None => (false, false),
+        };
+        update.key_changed = key_changed;
+        update.verification_reset = verification_reset;
+        let mut record = existing.unwrap_or(DeviceRecord {
+            device_id: device_id.clone(),
+            label: None,
+            key: None,
+            verification: VerificationState::Unverified,
+            pinned_key: None,
+            approval: ApprovalState::None,
+            session_revoked: false,
+        });
+        record.label = label;
+        record.key = key;
+        if key_changed || verification_reset {
+            if record.approval.is_approved() || record.pinned_key.is_some() {
+                update.approval_removed = true;
+            }
+            record.approval = ApprovalState::None;
+            record.pinned_key = None;
+            record.verification = VerificationState::Reset;
+        } else if record.verification != VerificationState::Reset {
+            record.verification = if verified_by_matrix {
+                VerificationState::Verified
+            } else {
+                VerificationState::Unverified
+            };
+        }
+        self.devices.insert(device_id, record);
+        if key_changed || verification_reset {
+            update.epoch = self.bump_epoch();
+        } else {
+            update.epoch = self.epoch;
+        }
+        update
+    }
+
+    /// Records explicit verification result. Failed verification never grants
+    /// or preserves approval.
+    pub fn mark_verified(
+        &mut self,
+        device_id: &DeviceId,
+        key: &DeviceKey,
+        passed: bool,
+    ) -> Result<DeviceUpdate, IdentityError> {
+        let mut update = DeviceUpdate {
+            device_id: Some(device_id.clone()),
+            ..DeviceUpdate::default()
+        };
+        let record = self
+            .devices
+            .get_mut(device_id)
+            .ok_or(IdentityError::UnknownDevice)?;
+        if record.session_revoked {
+            return Err(IdentityError::DeviceRevoked);
+        }
+        if record.key.as_ref() != Some(key) {
+            return Err(IdentityError::KeyMismatch);
+        }
+        if !passed {
+            if record.approval.is_approved() || record.pinned_key.is_some() {
+                update.approval_removed = true;
+            }
+            record.approval = ApprovalState::None;
+            record.pinned_key = None;
+            record.verification = VerificationState::Reset;
+            update.verification_reset = true;
+            update.epoch = self.bump_epoch();
+            return Err(IdentityError::VerificationFailed);
+        }
+        record.verification = VerificationState::Verified;
+        update.epoch = self.epoch;
+        Ok(update)
+    }
+
+    /// Marks Matrix verification reset (fresh verification required).
+    pub fn reset_verification(
+        &mut self,
+        device_id: &DeviceId,
+    ) -> Result<DeviceUpdate, IdentityError> {
+        let mut update = DeviceUpdate {
+            device_id: Some(device_id.clone()),
+            ..DeviceUpdate::default()
+        };
+        let record = self
+            .devices
+            .get_mut(device_id)
+            .ok_or(IdentityError::UnknownDevice)?;
+        if record.approval.is_approved() || record.pinned_key.is_some() {
+            update.approval_removed = true;
+        }
+        record.approval = ApprovalState::None;
+        record.pinned_key = None;
+        record.verification = VerificationState::Reset;
+        update.verification_reset = true;
+        update.epoch = self.bump_epoch();
+        Ok(update)
+    }
+
+    /// Local `trust` operation: pins a verified key and grants approval. It
+    /// never verifies or overrides failed verification.
+    pub fn trust_device(
+        &mut self,
+        device_id: &DeviceId,
+        key: &DeviceKey,
+        now_ms: u64,
+    ) -> Result<(), IdentityError> {
+        let record = self
+            .devices
+            .get_mut(device_id)
+            .ok_or(IdentityError::UnknownDevice)?;
+        if record.session_revoked {
+            return Err(IdentityError::DeviceRevoked);
+        }
+        if record.verification != VerificationState::Verified || record.key.as_ref() != Some(key) {
+            return Err(IdentityError::NotVerified);
+        }
+        record.pinned_key = Some(key.clone());
+        record.approval = ApprovalState::LocalApproved {
+            approved_at_ms: now_ms,
+        };
+        self.bump_epoch();
+        Ok(())
+    }
+
+    /// Persists a delegated approval only for a verified key matching the
+    /// current directory. The resulting grant cannot be re-delegated.
+    pub fn apply_delegated_grant(
+        &mut self,
+        device_id: &DeviceId,
+        key: &DeviceKey,
+        approver_device: DeviceId,
+        request_id: RequestId,
+        now_ms: u64,
+    ) -> Result<(), IdentityError> {
+        let record = self
+            .devices
+            .get_mut(device_id)
+            .ok_or(IdentityError::UnknownDevice)?;
+        if record.session_revoked {
+            return Err(IdentityError::DeviceRevoked);
+        }
+        if record.verification != VerificationState::Verified || record.key.as_ref() != Some(key) {
+            return Err(IdentityError::NotVerified);
+        }
+        record.pinned_key = Some(key.clone());
+        record.approval = ApprovalState::DelegatedApproved {
+            approved_at_ms: now_ms,
+            approver_device,
+            request_id,
+        };
+        self.bump_epoch();
+        Ok(())
+    }
+
+    /// Revokes mxcat approval without touching Matrix session state.
+    pub fn revoke_trust(&mut self, device_id: &DeviceId) -> Result<bool, IdentityError> {
+        let record = self
+            .devices
+            .get_mut(device_id)
+            .ok_or(IdentityError::UnknownDevice)?;
+        let had = record.approval.is_approved();
+        record.approval = ApprovalState::None;
+        record.pinned_key = None;
+        if had {
+            self.bump_epoch();
+        }
+        Ok(had)
+    }
+
+    /// Marks a Matrix session as revoked and removes approval/pin. This is a
+    /// separate operation from [`Self::revoke_trust`].
+    pub fn revoke_matrix_session(
+        &mut self,
+        device_id: &DeviceId,
+    ) -> Result<DeviceUpdate, IdentityError> {
+        let mut update = DeviceUpdate {
+            device_id: Some(device_id.clone()),
+            ..DeviceUpdate::default()
+        };
+        let record = self
+            .devices
+            .get_mut(device_id)
+            .ok_or(IdentityError::UnknownDevice)?;
+        update.approval_removed = record.approval.is_approved() || record.pinned_key.is_some();
+        record.session_revoked = true;
+        record.approval = ApprovalState::None;
+        record.pinned_key = None;
+        record.verification = VerificationState::Reset;
+        update.verification_reset = true;
+        update.session_revoked = true;
+        update.epoch = self.bump_epoch();
+        Ok(update)
+    }
+
+    /// Whether a peer device may send protocol signaling.
+    #[must_use]
+    pub fn is_approved_with_key(&self, device_id: &DeviceId, key: &DeviceKey) -> bool {
+        self.devices
+            .get(device_id)
+            .is_some_and(|record| record.is_approved_with_key(key))
+    }
+
+    /// Whether a same-account device is verified and matches `key`.
+    #[must_use]
+    pub fn is_verified_with_key(&self, device_id: &DeviceId, key: &DeviceKey) -> bool {
+        self.devices
+            .get(device_id)
+            .is_some_and(|record| record.is_verified_with_key(key))
+    }
+
+    /// Revokes all delegated grants derived from an approver. Local approvals
+    /// remain intact. Returns the number of revoked grants.
+    pub fn revoke_derived_grants(&mut self, approver_device: &DeviceId) -> usize {
+        let mut revoked = 0;
+        for record in self.devices.values_mut() {
+            if let ApprovalState::DelegatedApproved {
+                approver_device: source,
+                ..
+            } = &record.approval
+                && source == approver_device
+            {
+                record.approval = ApprovalState::None;
+                record.pinned_key = None;
+                revoked += 1;
+            }
+        }
+        if revoked > 0 {
+            self.bump_epoch();
+        }
+        revoked
+    }
+
+    /// Persists the directory as versioned JSON for the encrypted store.
+    pub fn to_json(&self) -> Result<String, IdentityError> {
+        #[derive(Serialize)]
+        struct Snapshot<'a> {
+            version: u8,
+            epoch: u64,
+            devices: Vec<&'a DeviceRecord>,
+        }
+        serde_json::to_string(&Snapshot {
+            version: 1,
+            epoch: self.epoch,
+            devices: self.devices.values().collect(),
+        })
+        .map_err(|_| IdentityError::MalformedJson)
+    }
+
+    /// Restores a directory from versioned JSON, validating opaque IDs.
+    pub fn from_json(body: &str) -> Result<Self, IdentityError> {
+        #[derive(Deserialize)]
+        struct RawRecord {
+            device_id: String,
+            label: Option<String>,
+            key: Option<String>,
+            verification: VerificationState,
+            pinned_key: Option<String>,
+            approval: RawApproval,
+            session_revoked: bool,
+        }
+        #[derive(Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum RawApproval {
+            None,
+            LocalApproved {
+                approved_at_ms: u64,
+            },
+            DelegatedApproved {
+                approved_at_ms: u64,
+                approver_device: String,
+                request_id: String,
+            },
+        }
+        #[derive(Deserialize)]
+        struct RawSnapshot {
+            version: u8,
+            epoch: u64,
+            devices: Vec<RawRecord>,
+        }
+        let snapshot: RawSnapshot =
+            serde_json::from_str(body).map_err(|_| IdentityError::MalformedJson)?;
+        if snapshot.version != 1 {
+            return Err(IdentityError::MalformedJson);
+        }
+        let mut directory = Self {
+            devices: BTreeMap::new(),
+            epoch: snapshot.epoch,
+        };
+        for raw in snapshot.devices {
+            let device_id = DeviceId::parse(&raw.device_id)?;
+            let key = raw.key.as_deref().map(DeviceKey::parse).transpose()?;
+            let pinned_key = raw
+                .pinned_key
+                .as_deref()
+                .map(DeviceKey::parse)
+                .transpose()?;
+            let approval = match raw.approval {
+                RawApproval::None => ApprovalState::None,
+                RawApproval::LocalApproved { approved_at_ms } => {
+                    ApprovalState::LocalApproved { approved_at_ms }
+                }
+                RawApproval::DelegatedApproved {
+                    approved_at_ms,
+                    approver_device,
+                    request_id,
+                } => ApprovalState::DelegatedApproved {
+                    approved_at_ms,
+                    approver_device: DeviceId::parse(&approver_device)?,
+                    request_id: RequestId::parse(&request_id)?,
+                },
+            };
+            // Fail closed if a stored approval lacks matching verification/key.
+            let valid_approval = if approval.is_approved() {
+                pinned_key.is_some()
+                    && key.is_some()
+                    && pinned_key == key
+                    && raw.verification == VerificationState::Verified
+                    && !raw.session_revoked
+            } else {
+                true
+            };
+            if !valid_approval {
+                return Err(IdentityError::MalformedJson);
+            }
+            directory.devices.insert(
+                device_id.clone(),
+                DeviceRecord {
+                    device_id,
+                    label: raw.label,
+                    key,
+                    verification: raw.verification,
+                    pinned_key,
+                    approval,
+                    session_revoked: raw.session_revoked,
+                },
+            );
+        }
+        Ok(directory)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MemStore {
+        inner: Mutex<BTreeMap<String, Vec<u8>>>,
+    }
+
+    impl SecureStore for MemStore {
+        fn load(&self, name: &str) -> Result<Option<Vec<u8>>, StoreError> {
+            Ok(self.inner.lock().unwrap().get(name).cloned())
+        }
+        fn save(&self, name: &str, bytes: &[u8]) -> Result<(), StoreError> {
+            self.inner
+                .lock()
+                .unwrap()
+                .insert(name.to_owned(), bytes.to_vec());
+            Ok(())
+        }
+        fn delete(&self, name: &str) -> Result<(), StoreError> {
+            self.inner.lock().unwrap().remove(name);
+            Ok(())
+        }
+    }
+
+    fn mem_store() -> MemStore {
+        MemStore {
+            inner: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    #[test]
+    fn well_known_requires_https_and_reports_authority() {
+        let server = ServerName::parse("example.org").unwrap();
+        assert_eq!(
+            well_known_url(&server),
+            "https://example.org/.well-known/matrix/client"
+        );
+        let resolved = parse_well_known(
+            &server,
+            r#"{"m.homeserver":{"base_url":"https://matrix.example.org:8448/"}}"#,
+        )
+        .unwrap();
+        assert_eq!(resolved.base_url(), "https://matrix.example.org:8448");
+        assert_eq!(resolved.authority(), "matrix.example.org:8448");
+        assert_eq!(
+            auth_metadata_url(&resolved),
+            "https://matrix.example.org:8448/_matrix/client/v1/auth_metadata"
+        );
+        assert!(
+            parse_well_known(
+                &server,
+                r#"{"m.homeserver":{"base_url":"http://matrix.example.org"}}"#
+            )
+            .is_err()
+        );
+        assert!(
+            parse_well_known(
+                &server,
+                r#"{"m.homeserver":{"base_url":"https://user:pass@example.org"}}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn auth_metadata_and_login_choice() {
+        let body = r#"{
+            "issuer":"https://auth.example.org",
+            "authorization_endpoint":"https://auth.example.org/auth",
+            "token_endpoint":"https://auth.example.org/token",
+            "device_authorization_endpoint":"https://auth.example.org/device",
+            "grant_types_supported":["authorization_code","refresh_token","urn:ietf:params:oauth:grant-type:device_code"],
+            "code_challenge_methods_supported":["S256"]
+        }"#;
+        let metadata = AuthMetadata::parse(body).unwrap();
+        assert!(metadata.device_code_supported());
+        assert_eq!(
+            choose_login_method(&metadata, false),
+            LoginMethod::DeviceCode
+        );
+        let no_device = body.replace(",\"urn:ietf:params:oauth:grant-type:device_code\"", "");
+        let metadata = AuthMetadata::parse(&no_device).unwrap();
+        assert!(!metadata.device_code_supported());
+        assert_eq!(
+            choose_login_method(&metadata, false),
+            LoginMethod::OAuthBrowserPkce
+        );
+        let metadata = AuthMetadata::parse("{}").unwrap();
+        assert!(matches!(
+            choose_login_method(&metadata, false),
+            LoginMethod::Unsupported { .. }
+        ));
+        assert!(AuthMetadata::parse(r#"{"issuer":"http://auth.example.org"}"#).is_err());
+    }
+
+    #[test]
+    fn device_code_polling_interval_slow_down_cancel_expiry() {
+        let mut flow = DeviceCodeFlow::new(
+            "https://auth.example.org/device".into(),
+            None,
+            "ABCD-EFGH".into(),
+            "internal-device-code-secret".into(),
+            30_000,
+            Some(5_000),
+            1_000,
+        )
+        .unwrap();
+        assert!(!format!("{flow:?}").contains("internal-device-code-secret"));
+        assert_eq!(flow.next_action(1_000), DeviceCodeAction::WaitUntil(6_000));
+        assert_eq!(flow.next_action(6_000), DeviceCodeAction::PollNow);
+        flow.on_poll_response(6_000, DeviceCodePoll::AuthorizationPending)
+            .unwrap();
+        assert_eq!(flow.next_action(6_000), DeviceCodeAction::WaitUntil(11_000));
+        assert_eq!(flow.next_action(11_000), DeviceCodeAction::PollNow);
+        flow.on_poll_response(11_000, DeviceCodePoll::SlowDown)
+            .unwrap();
+        assert_eq!(flow.interval_ms(), 10_000);
+        assert_eq!(
+            flow.next_action(15_000),
+            DeviceCodeAction::WaitUntil(21_000)
+        );
+        assert_eq!(
+            flow.next_action(31_000),
+            DeviceCodeAction::Terminal(DeviceCodeStatus::Expired)
+        );
+        assert_eq!(
+            flow.on_poll_response(31_000, DeviceCodePoll::Success),
+            Err(DeviceCodeError::Expired)
+        );
+
+        let mut denied = DeviceCodeFlow::new(
+            "https://auth.example.org/device".into(),
+            None,
+            "CODE".into(),
+            "secret".into(),
+            30_000,
+            None,
+            0,
+        )
+        .unwrap();
+        denied
+            .on_poll_response(5_000, DeviceCodePoll::AccessDenied)
+            .unwrap();
+        assert_eq!(denied.status(), DeviceCodeStatus::Denied);
+        assert_eq!(
+            denied.next_action(6_000),
+            DeviceCodeAction::Terminal(DeviceCodeStatus::Denied)
+        );
+
+        let mut cancelled = DeviceCodeFlow::new(
+            "https://auth.example.org/device".into(),
+            None,
+            "CODE".into(),
+            "secret".into(),
+            30_000,
+            None,
+            0,
+        )
+        .unwrap();
+        cancelled.cancel().unwrap();
+        assert_eq!(
+            cancelled.next_action(1_000),
+            DeviceCodeAction::Terminal(DeviceCodeStatus::Cancelled)
+        );
+    }
+
+    #[test]
+    fn credential_persistence_whoami_confirmation_and_single_refresh_owner() {
+        let manager = CredentialManager::new(mem_store());
+        let user = UserId::parse("@alice:example.org").unwrap();
+        let device = DeviceId::parse("DEVICE1").unwrap();
+        let creds = Credentials {
+            user_id: user.clone(),
+            device_id: device.clone(),
+            homeserver: "https://matrix.example.org".into(),
+            access_token: "secret-token".into(),
+            refresh_token: Some("secret-refresh".into()),
+            oauth_session_json: None,
+            saved_at_ms: 1,
+        };
+        assert!(!format!("{creds:?}").contains("secret-token"));
+        let wrong = WhoAmI {
+            user_id: user.clone(),
+            device_id: Some(DeviceId::parse("OTHER").unwrap()),
+            is_guest: false,
+        };
+        assert!(matches!(
+            manager.confirm_and_persist(&user, &device, &wrong, creds.clone()),
+            Err(CredentialError::Identity(IdentityError::AccountMismatch))
+        ));
+        assert!(matches!(manager.load(), Ok(None)));
+        assert!(matches!(
+            manager.current(),
+            Err(CredentialError::LoginRequired)
+        ));
+
+        let ok = WhoAmI {
+            user_id: user.clone(),
+            device_id: Some(device.clone()),
+            is_guest: false,
+        };
+        manager
+            .confirm_and_persist(&user, &device, &ok, creds.clone())
+            .unwrap();
+        let (current, generation) = manager.current().unwrap();
+        assert_eq!(current.access_token, "secret-token");
+
+        let mut calls = 0usize;
+        let refreshed = manager
+            .refresh_single_owner(generation, |_old| {
+                calls += 1;
+                let mut new = creds.clone();
+                new.access_token = "new-secret-token".into();
+                new.saved_at_ms = 2;
+                Ok(new)
+            })
+            .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(refreshed.access_token, "new-secret-token");
+        // A concurrent owner that saw the old generation must not refresh again.
+        let second = manager
+            .refresh_single_owner(generation, |_old| {
+                calls += 1;
+                Err(RefreshError::Transient("must not run".into()))
+            })
+            .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(second.access_token, "new-secret-token");
+
+        let terminal = manager.refresh_single_owner(generation + 1, |_old| {
+            Err(RefreshError::Terminal("revoked".into()))
+        });
+        assert!(terminal.is_err());
+        assert!(matches!(manager.load(), Ok(None)));
+        assert!(matches!(
+            manager.current(),
+            Err(CredentialError::LoginRequired)
+        ));
+        assert!(matches!(
+            manager.refresh_single_owner(generation + 2, |_| Ok(creds.clone())),
+            Err(CredentialError::LoginRequired)
+        ));
+    }
+
+    #[test]
+    fn trust_requires_verified_key_and_key_change_resets_approval() {
+        let mut directory = DeviceDirectory::new();
+        let device = DeviceId::parse("PEER1").unwrap();
+        let key1 = DeviceKey::parse("curve-key-one").unwrap();
+        let key2 = DeviceKey::parse("curve-key-two").unwrap();
+        directory.update_device(
+            device.clone(),
+            Some("Phone".into()),
+            Some(key1.clone()),
+            false,
+        );
+        // Unverified cannot be trusted.
+        assert!(matches!(
+            directory.trust_device(&device, &key1, 10),
+            Err(IdentityError::NotVerified)
+        ));
+        directory.mark_verified(&device, &key1, true).unwrap();
+        // Explicit failed verification removes any approval and cannot be overridden.
+        directory.trust_device(&device, &key1, 20).unwrap();
+        assert!(directory.is_approved_with_key(&device, &key1));
+        assert!(matches!(
+            directory.mark_verified(&device, &key1, false),
+            Err(IdentityError::VerificationFailed)
+        ));
+        assert!(!directory.is_approved_with_key(&device, &key1));
+        assert!(matches!(
+            directory.trust_device(&device, &key1, 30),
+            Err(IdentityError::NotVerified)
+        ));
+        // Fresh verification restores verifiability, then trust pins key1.
+        directory.update_device(
+            device.clone(),
+            Some("Phone".into()),
+            Some(key1.clone()),
+            true,
+        );
+        // Reset state requires explicit fresh verification.
+        directory.mark_verified(&device, &key1, true).unwrap();
+        directory.trust_device(&device, &key1, 40).unwrap();
+        assert!(directory.is_approved_with_key(&device, &key1));
+        // Key change removes approval and forces fresh verification.
+        let update = directory.update_device(
+            device.clone(),
+            Some("Phone".into()),
+            Some(key2.clone()),
+            true,
+        );
+        assert!(update.key_changed);
+        assert!(update.verification_reset);
+        assert!(update.approval_removed);
+        assert!(!directory.is_approved_with_key(&device, &key1));
+        assert!(!directory.is_verified_with_key(&device, &key2));
+        directory.mark_verified(&device, &key2, true).unwrap();
+        directory.trust_device(&device, &key2, 50).unwrap();
+        assert!(directory.is_approved_with_key(&device, &key2));
+        let json = directory.to_json().unwrap();
+        let restored = DeviceDirectory::from_json(&json).unwrap();
+        assert!(restored.is_approved_with_key(&device, &key2));
+        assert_eq!(restored.epoch(), directory.epoch());
+        assert!(
+            DeviceKey::parse("curve-key-two")
+                .unwrap()
+                .short_fingerprint()
+                .contains('-')
+        );
+        // Revoking approval is distinct from revoking the Matrix session.
+        assert!(directory.revoke_trust(&device).unwrap());
+        assert!(!directory.is_approved_with_key(&device, &key2));
+        assert!(directory.is_verified_with_key(&device, &key2));
+        let revoked = directory.revoke_matrix_session(&device).unwrap();
+        assert!(revoked.session_revoked);
+        assert!(!directory.is_verified_with_key(&device, &key2));
+    }
+
+    #[test]
+    fn delegated_grants_are_revoked_by_approver_but_local_approvals_remain() {
+        let mut directory = DeviceDirectory::new();
+        let approver = DeviceId::parse("ADMIN").unwrap();
+        let approver_key = DeviceKey::parse("admin-key").unwrap();
+        let local = DeviceId::parse("LOCAL").unwrap();
+        let local_key = DeviceKey::parse("local-key").unwrap();
+        let peer = DeviceId::parse("PEER").unwrap();
+        let peer_key = DeviceKey::parse("peer-key").unwrap();
+        for (id, key) in [
+            (&approver, &approver_key),
+            (&local, &local_key),
+            (&peer, &peer_key),
+        ] {
+            directory.update_device(id.clone(), None, Some(key.clone()), false);
+            directory.mark_verified(id, key, true).unwrap();
+        }
+        directory.trust_device(&local, &local_key, 1).unwrap();
+        let request = RequestId::from_bytes([7u8; 16]);
+        directory
+            .apply_delegated_grant(&peer, &peer_key, approver.clone(), request, 2)
+            .unwrap();
+        assert!(directory.list().iter().any(|d| d.delegated));
+        assert_eq!(directory.revoke_derived_grants(&approver), 1);
+        assert!(!directory.is_approved_with_key(&peer, &peer_key));
+        assert!(directory.is_approved_with_key(&local, &local_key));
+    }
+}

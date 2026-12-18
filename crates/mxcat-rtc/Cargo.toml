@@ -11,11 +11,13 @@ repository.workspace = true
 
 [features]
 default = []
-webrtc-backend = ["dep:webrtc"]
+webrtc-backend = ["dep:webrtc", "dep:tokio-util", "dep:tokio", "dep:bytes"]
 
 [dependencies]
-bytes.workspace = true
-mxcat-core = { path = "../mxcat-core" }
+bytes = { workspace = true, optional = true }
+serde.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"], optional = true }
+tokio-util = { workspace = true, features = ["rt"], optional = true }
 tracing.workspace = true
 webrtc = { workspace = true, optional = true }
