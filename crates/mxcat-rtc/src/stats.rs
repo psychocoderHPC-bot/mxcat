@@ -170,6 +170,15 @@ pub struct SelectedPairSnapshot {
     pub relay_protocol: Option<RelayProtocol>,
 }
 
+/// Relay-only enforcement result for selected-path statistics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayOnlyViolation {
+    /// No verified selected candidate pair is available.
+    Unverified,
+    /// A verified selected path is not relayed.
+    NotRelayed,
+}
+
 /// Selected path statistics derived from a verified candidate pair.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PathStats {
@@ -220,6 +229,20 @@ impl PathStats {
             local_is_relay: false,
             remote_is_relay: false,
         }
+    }
+
+    /// Enforce the relay-only invariant against verified selected-path stats.
+    ///
+    /// Relay-only requires both a verified selected candidate pair and a
+    /// relayed path; unverified stats and direct paths fail closed.
+    pub fn enforce_relay_only(&self) -> Result<(), RelayOnlyViolation> {
+        if !self.verified {
+            return Err(RelayOnlyViolation::Unverified);
+        }
+        if self.path != PathKind::Relayed {
+            return Err(RelayOnlyViolation::NotRelayed);
+        }
+        Ok(())
     }
 
     /// Classify a snapshot using only verified selected-pair statistics.

@@ -39,7 +39,7 @@ pub use network::{
 };
 pub use stats::{
     CandidateKind, CandidatePairSnapshot, CandidateSnapshot, NO_ICE_PATH, PairState, PathKind,
-    PathSnapshot, PathStats, RelayProtocol, SelectedPairSnapshot,
+    PathSnapshot, PathStats, RelayOnlyViolation, RelayProtocol, SelectedPairSnapshot,
 };
 #[cfg(feature = "webrtc-backend")]
 pub use stats::{

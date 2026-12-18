@@ -2045,6 +2045,169 @@ async fn sync_failure_stops_admissions_until_trust_refresh() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rtc_path_property_loss_fails_connector_with_no_ice_path() {
+    let setup = PairSetup::new(true).await;
+    let mut listener_client = setup.listener_client().await;
+    let mut connector_client = setup.connector_client().await;
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    start_listen(&mut listener_client, target_addr.port(), 100, 500).await;
+    let _ = wait_for_job_state(&mut listener_client, "listening").await;
+    setup.hub.set_path_kind_error(
+        "CONNECTOR1",
+        Some("relay-only property lost: selected path is not relayed"),
+    );
+    let bind_port = free_loopback_port().await;
+    let connect_job = start_connect(&mut connector_client, bind_port).await;
+    let error = wait_for_job_ended(&mut connector_client, &connect_job, Duration::from_secs(3))
+        .await
+        .expect("RTC path property loss must end the connector job");
+    assert_eq!(error.code, "NO_ICE_PATH");
+    assert!(
+        error
+            .message
+            .contains("relay-only property lost: selected path is not relayed"),
+        "relay property loss detail must propagate: {}",
+        error.message
+    );
+    setup.hub.set_path_kind_error("CONNECTOR1", None);
+    let _ = listener_client
+        .call(IpcRequest::Stop {
+            selector: mxcat_runtime::StopSelectorWire::Name { name: "foo".into() },
+        })
+        .await
+        .unwrap();
+    drop(target_listener);
+    setup.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trust_change_persists_and_stale_approval_is_not_reapplied_after_restart() {
+    let env = EngineEnv::new("trust-restart");
+    let hub = LoopbackHub::new();
+    let user = "@alice:example.org";
+    let listener_key = "curve-key-LISTENER1";
+    let connector_key = "curve-key-CONNECTOR1";
+    hub.add_device(user, "LISTENER1", listener_key, Some("work"), true);
+    hub.add_device(user, "CONNECTOR1", connector_key, Some("home"), true);
+    let connector_fp = key_fingerprint(connector_key);
+    let paths = env.paths("listener");
+    {
+        let store = env.store(&paths);
+        store
+            .save_credentials(&credentials_for(user, "LISTENER1"))
+            .unwrap();
+        store
+            .save_approvals(&approvals_for(&[("CONNECTOR1", &connector_fp)]))
+            .unwrap();
+    }
+    let engine = Arc::new(RuntimeEngine::with_backends(
+        LoopbackBackend::new(
+            hub.clone(),
+            loopback_identity(user, "LISTENER1", listener_key),
+        ),
+        LoopbackRtcBackend::new(hub.clone(), "LISTENER1"),
+    ));
+    let cancel = CancellationToken::new();
+    let handle = spawn_engine_daemon(
+        DaemonConfig::new(paths.clone()).unwrap(),
+        engine,
+        env.store(&paths),
+        cancel.clone(),
+    )
+    .await;
+    let client = ready_client(&paths).await;
+    hub.deliver_sync_control(
+        "LISTENER1",
+        mxcat_runtime::SyncControl::TrustChanged {
+            revoked_devices: vec!["CONNECTOR1".into()],
+            changed_devices: Vec::new(),
+        },
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let persisted_ok = env
+            .store(&paths)
+            .load_approvals()
+            .unwrap()
+            .approved_devices
+            .iter()
+            .all(|device| device.device_id != "CONNECTOR1");
+        let synced_ok = hub
+            .approvals_synced_to("LISTENER1")
+            .is_some_and(|approvals| {
+                approvals
+                    .approved_devices
+                    .iter()
+                    .all(|device| device.device_id != "CONNECTOR1")
+            });
+        if persisted_ok && synced_ok {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "trust change approval removal was not persisted and synced"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    cancel.cancel();
+    let report = handle.await.unwrap().unwrap();
+    assert_eq!(report.remaining_tasks, 0);
+    for _ in 0..200 {
+        if !paths.socket_path.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Restart with the same persisted store. CONNECTOR1 is still Matrix-verified
+    // with the same key, so a surviving stale approval would be re-applied.
+    let restarted_engine = Arc::new(RuntimeEngine::with_backends(
+        LoopbackBackend::new(
+            hub.clone(),
+            loopback_identity(user, "LISTENER1", listener_key),
+        ),
+        LoopbackRtcBackend::new(hub.clone(), "LISTENER1"),
+    ));
+    let cancel2 = CancellationToken::new();
+    let handle2 = spawn_engine_daemon(
+        DaemonConfig::new(paths.clone()).unwrap(),
+        restarted_engine,
+        env.store(&paths),
+        cancel2.clone(),
+    )
+    .await;
+    let mut client2 = ready_client(&paths).await;
+    match client2.call(IpcRequest::Devices).await.unwrap() {
+        IpcResult::Devices { devices } => {
+            let peer = devices
+                .iter()
+                .find(|device| device.device_id == "CONNECTOR1")
+                .expect("peer listed after restart");
+            assert!(
+                !peer.approved,
+                "stale approval must not be re-applied after restart"
+            );
+        }
+        other => panic!("expected devices, got {other:?}"),
+    }
+    let synced = hub
+        .approvals_synced_to("LISTENER1")
+        .expect("restarted backend approvals synced");
+    assert!(
+        synced
+            .approved_devices
+            .iter()
+            .all(|device| device.device_id != "CONNECTOR1")
+    );
+    drop(client);
+    cancel2.cancel();
+    let report2 = handle2.await.unwrap().unwrap();
+    assert_eq!(report2.remaining_tasks, 0);
+    let _ = env;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn trust_change_revokes_active_session_and_approval() {
     let setup = PairSetup::new(true).await;
     let mut listener_client = setup.listener_client().await;
@@ -2104,6 +2267,38 @@ async fn trust_change_revokes_active_session_and_approval() {
             assert!(!peer.approved, "trust refresh removed local approval");
         }
         other => panic!("expected devices, got {other:?}"),
+    }
+    let persisted = setup
+        .env
+        .store(&setup.listener_paths)
+        .load_approvals()
+        .unwrap();
+    assert!(
+        persisted
+            .approved_devices
+            .iter()
+            .all(|device| device.device_id != "CONNECTOR1"),
+        "trust change must persist approval removal"
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let synced = setup
+            .hub
+            .approvals_synced_to("LISTENER1")
+            .is_some_and(|approvals| {
+                approvals
+                    .approved_devices
+                    .iter()
+                    .all(|device| device.device_id != "CONNECTOR1")
+            });
+        if synced {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "trust change must sync approvals to backend"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let _ = listener_client
         .call(IpcRequest::Stop {

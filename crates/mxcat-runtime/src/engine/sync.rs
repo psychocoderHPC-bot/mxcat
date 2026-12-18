@@ -168,6 +168,21 @@ async fn send_event(
     }
 }
 
+async fn fail_device_stream_unavailable(
+    out: &mpsc::Sender<SyncLoopEvent>,
+    cancel: &CancellationToken,
+) {
+    tracing::warn!("device update stream ended; stopping Matrix sync");
+    let _ = send_event(
+        out,
+        SyncLoopEvent::Control(SyncControl::Failed {
+            reason: SyncFailure::Terminal("matrix device update stream ended".to_owned()),
+        }),
+        cancel,
+    )
+    .await;
+}
+
 async fn wait_for_delay(
     cancel: &CancellationToken,
     events: &mut Option<EventStream>,
@@ -201,7 +216,8 @@ async fn wait_for_delay(
                     *device_update_pending = true;
                 }
                 StreamYield::Ended => {
-                    *device_updates = None;
+                    fail_device_stream_unavailable(out, cancel).await;
+                    return false;
                 }
             },
         }
@@ -368,7 +384,8 @@ async fn run_sync_loop(
                         device_update_pending = true;
                     }
                     StreamYield::Ended => {
-                        device_updates = None;
+                        fail_device_stream_unavailable(&out, &cancel).await;
+                        return;
                     }
                 },
             }
@@ -413,7 +430,8 @@ async fn run_sync_loop(
                                     device_update_pending = true;
                                 }
                                 StreamYield::Ended => {
-                                    device_updates = None;
+                                    fail_device_stream_unavailable(&out, &cancel).await;
+                                    return;
                                 }
                             },
                         }

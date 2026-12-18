@@ -862,11 +862,18 @@ mod production {
         approvals: Arc<StdMutex<ApprovalState>>,
     }
 
+    fn fail_closed_device_updates(_error: SdkError) -> SyncFailure {
+        SyncFailure::Terminal("matrix device update stream unavailable".to_owned())
+    }
+
     fn map_sync_sdk_failure(error: SdkError) -> SyncFailure {
         match error {
             SdkError::Privacy(violation) => SyncFailure::Privacy(violation),
             SdkError::PrivacyRoomContentInStore => {
                 SyncFailure::Privacy(mxcat_matrix::privacy::PrivacyViolation::RoomContent)
+            }
+            SdkError::PrivacyPoisonedStore => {
+                SyncFailure::Privacy(mxcat_matrix::privacy::PrivacyViolation::Poisoned)
             }
             SdkError::AuthenticationRequired
             | SdkError::NotLoggedIn
@@ -913,13 +920,12 @@ mod production {
                         futures_util::future::ready(mapped)
                     })
                     .boxed();
-                let device_updates = match self.live.sdk.subscribe_device_updates().await {
-                    Ok(stream) => stream,
-                    Err(error) => {
-                        tracing::debug!(%error, "device update stream unavailable");
-                        futures_util::stream::empty().boxed()
-                    }
-                };
+                let device_updates = self
+                    .live
+                    .sdk
+                    .subscribe_device_updates()
+                    .await
+                    .map_err(fail_closed_device_updates)?;
                 Ok(SyncSubscriptions {
                     events,
                     device_updates,
@@ -1079,6 +1085,12 @@ mod production {
             own_device: MatrixDeviceId,
         ) -> Result<OwnIdentity, EngineError> {
             let _guard = self.install_lock.lock().await;
+            if sdk.is_store_poisoned() {
+                return Err(EngineError::BackendUnavailable(
+                    "privacy policy violation poisoned the SDK store; discard the profile state and log in with a fresh store"
+                        .into(),
+                ));
+            }
             self.stop_sync().await;
             self.privacy_poisoned.store(false, Ordering::SeqCst);
             let live = Arc::new(LiveShared::new(sdk, own_user.clone(), own_device.clone()));
@@ -1120,7 +1132,7 @@ mod production {
         ) -> Result<Self, EngineError> {
             let sdk = SdkMatrix::connect(&config)
                 .await
-                .map_err(|err| EngineError::Backend(err.to_string()))?;
+                .map_err(Self::map_connect_error)?;
             sdk.confirm_identity(Some(&own_user), Some(&own_device))
                 .await
                 .map_err(|err| EngineError::Backend(err.to_string()))?;
@@ -1129,6 +1141,19 @@ mod production {
                 .install_live(Arc::new(sdk), own_user, own_device)
                 .await?;
             Ok(inner)
+        }
+
+        fn map_connect_error(error: SdkError) -> EngineError {
+            match error {
+                SdkError::PrivacyPoisonedStore => EngineError::BackendUnavailable(
+                    "privacy policy violation poisoned the SDK store; discard the profile state and log in with a fresh store"
+                        .into(),
+                ),
+                SdkError::Privacy(violation) => {
+                    EngineError::LoginDenied(format!("privacy violation: {violation}"))
+                }
+                other => EngineError::Backend(other.to_string()),
+            }
         }
 
         fn map_login_error(error: SdkError) -> EngineError {
@@ -1193,7 +1218,7 @@ mod production {
                 }
                 let sdk = SdkMatrix::connect(&config)
                     .await
-                    .map_err(|err| EngineError::Backend(err.to_string()))?;
+                    .map_err(Self::map_connect_error)?;
                 if let Some(expected) = &explicit
                     && (sdk.homeserver().base_url() != expected.base_url()
                         || sdk.homeserver().authority() != expected.authority())
@@ -1408,6 +1433,10 @@ mod production {
                             SdkError::PrivacyRoomContentInStore => LoginPollOutcome::Failed(
                                 "stored session contains room content; login cancelled".into(),
                             ),
+                            SdkError::PrivacyPoisonedStore => LoginPollOutcome::Failed(
+                                "privacy policy violation poisoned the SDK store; discard the profile state and use a fresh store"
+                                    .into(),
+                            ),
                             other => LoginPollOutcome::Failed(other.to_string()),
                         })
                     }
@@ -1460,7 +1489,7 @@ mod production {
                 }
                 let sdk = SdkMatrix::connect(&config)
                     .await
-                    .map_err(|err| EngineError::Backend(err.to_string()))?;
+                    .map_err(Self::map_connect_error)?;
                 if sdk.homeserver().base_url() != stored.homeserver.trim_end_matches('/') {
                     return Err(EngineError::LoginRequired(
                         "stored Matrix homeserver does not match the resolved homeserver; run mxcat login"
@@ -1474,6 +1503,10 @@ mod production {
                         | SdkError::NotLoggedIn
                         | SdkError::MalformedSession => EngineError::LoginRequired(
                             "stored Matrix session cannot be restored; run mxcat login".into(),
+                        ),
+                        SdkError::PrivacyPoisonedStore => EngineError::BackendUnavailable(
+                            "privacy policy violation poisoned the SDK store; discard the profile state and log in with a fresh store"
+                                .into(),
                         ),
                         other => EngineError::Backend(other.to_string()),
                     })?;
@@ -1750,6 +1783,14 @@ mod production {
                                 super::super::sync::SyncControl::PrivacyPoisoned(_)
                             ) {
                                 self.privacy_poisoned.store(true, Ordering::SeqCst);
+                                if let Some(live) = self.live_snapshot()
+                                    && let Err(error) = live.sdk.mark_store_poisoned()
+                                {
+                                    tracing::warn!(
+                                        %error,
+                                        "failed to persist privacy poison marker"
+                                    );
+                                }
                             }
                             return Ok(Some(InboundEvent::Sync(control)));
                         }
@@ -2146,7 +2187,8 @@ mod production {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::store::ApprovedDevice;
+        use crate::store::{ApprovedDevice, CREDENTIALS_SCHEMA_VERSION};
+        use mxcat_matrix::sdk::{SdkConfig, mark_store_poisoned, store_is_poisoned};
 
         #[test]
         fn sync_errors_are_classified_typed_without_payloads() {
@@ -2180,6 +2222,94 @@ mod production {
                 ProductionInner::map_login_error(SdkError::BrowserPkceUnsupported),
                 EngineError::LoginUnsupported(_)
             ));
+        }
+
+        #[test]
+        fn production_device_update_failure_and_poison_are_fail_closed() {
+            assert_eq!(
+                fail_closed_device_updates(SdkError::Sdk("no olm machine".into())),
+                SyncFailure::Terminal("matrix device update stream unavailable".to_owned())
+            );
+            assert_eq!(
+                map_sync_sdk_failure(SdkError::PrivacyPoisonedStore),
+                SyncFailure::Privacy(mxcat_matrix::privacy::PrivacyViolation::Poisoned)
+            );
+            let error = ProductionInner::map_connect_error(SdkError::PrivacyPoisonedStore);
+            assert!(matches!(error, EngineError::BackendUnavailable(_)));
+            assert!(error.to_string().contains("fresh store"));
+        }
+
+        #[tokio::test]
+        async fn poisoned_store_blocks_login_and_restore_after_restart_until_fresh_store() {
+            let base = std::env::temp_dir().join(format!(
+                "mxcat-runtime-poison-test-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let state_dir = base.join("profile");
+            mark_store_poisoned(&state_dir).expect("persist poison marker");
+            assert!(store_is_poisoned(&state_dir));
+
+            let stored = StoredCredentials {
+                schema_version: CREDENTIALS_SCHEMA_VERSION,
+                user_id: "@alice:example.org".to_owned(),
+                device_id: "DEV".to_owned(),
+                homeserver: "https://matrix.example.org".to_owned(),
+                access_token: SecretText::new("token".to_owned()),
+                refresh_token: None,
+                oauth_session_json: Some(SecretText::new("{\"oauth\":\"x\"}".to_owned())),
+                saved_at_ms: 1,
+            };
+            let inner = ProductionInner::new();
+            let error = inner
+                .start_login(LoginStartRequest {
+                    user: stored.user_id.clone(),
+                    homeserver: Some("https://matrix.example.org".to_owned()),
+                    passphrase: Some(SecretText::new("passphrase".to_owned())),
+                    state_dir: Some(state_dir.clone()),
+                    now_ms: 1,
+                })
+                .await
+                .expect_err("poisoned store must refuse login");
+            assert!(matches!(error, EngineError::BackendUnavailable(_)));
+            assert!(error.to_string().contains("fresh store"));
+            assert!(inner.pending_login.lock().await.is_none());
+
+            // A restarted backend with the same profile state still refuses restore.
+            let restarted = ProductionInner::new();
+            let error = restarted
+                .restore_session(RestoreSessionRequest {
+                    credentials: stored.clone(),
+                    state_dir: Some(state_dir.clone()),
+                    passphrase: Some(SecretText::new("passphrase".to_owned())),
+                    now_ms: 2,
+                })
+                .await
+                .expect_err("poisoned store must refuse restore after restart");
+            assert!(matches!(error, EngineError::BackendUnavailable(_)));
+            assert!(error.to_string().contains("fresh store"));
+            assert!(restarted.live_snapshot().is_none());
+
+            // Explicit fresh-store path: a new empty state directory is unpoisoned
+            // and can build an offline SDK client.
+            let fresh = base.join("fresh");
+            assert!(!store_is_poisoned(&fresh));
+            let server = mxcat_matrix::identity::ServerName::parse("example.org").unwrap();
+            let config = SdkConfig::new(server, &fresh, "passphrase")
+                .unwrap()
+                .with_homeserver_override("https://matrix.example.org")
+                .unwrap();
+            let sdk = SdkMatrix::connect(&config)
+                .await
+                .expect("fresh store connects");
+            assert!(!sdk.is_store_poisoned());
+            drop(sdk);
+            drop(restarted);
+            drop(inner);
+            let _ = std::fs::remove_dir_all(&base);
         }
 
         #[test]

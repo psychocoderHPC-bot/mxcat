@@ -649,7 +649,7 @@ mod backend {
     use crate::channels::{CONTROL_LABEL, Channel, ChannelKind, parse_channel_label, stream_label};
     use crate::network::{IpFamily, NetworkPolicy, ResolvedIceServers, TurnMode};
     use crate::stats::{
-        CandidateKind, PathStats, RelayProtocol, SelectedPairSnapshot,
+        CandidateKind, PathStats, RelayOnlyViolation, RelayProtocol, SelectedPairSnapshot,
         path_stats_from_report_with_selected, remote_certificate_fingerprint,
     };
 
@@ -1869,19 +1869,27 @@ mod backend {
 
         /// Query actual selected-path statistics.
         ///
-        /// In relay-only mode a verified non-relay selected path fails closed and
-        /// returns [`RtcError::RelayPropertyLost`].
+        /// In relay-only mode unverified statistics fail closed with
+        /// [`RtcError::NoIcePath`], and a verified non-relay selected path fails
+        /// closed with [`RtcError::RelayPropertyLost`].
         pub async fn path_stats(&self) -> Result<PathStats, RtcError> {
             let pc = self.inner.pc()?;
             let report = pc.get_stats(Instant::now(), StatsSelector::None).await;
             let selected = transport_selected_pair(&pc).await;
             let stats = path_stats_from_report_with_selected(&report, selected.as_ref());
-            if self.inner.policy.relay_only() && stats.verified && !stats.local_is_relay {
+            if self.inner.policy.relay_only()
+                && let Err(violation) = stats.enforce_relay_only()
+            {
                 let _ = self
                     .inner
                     .shutdown_with_state(RtcConnectionState::Failed)
                     .await;
-                return Err(RtcError::RelayPropertyLost);
+                return Err(match violation {
+                    RelayOnlyViolation::Unverified => RtcError::NoIcePath(
+                        "relay-only requires a verified selected relayed candidate pair".to_owned(),
+                    ),
+                    RelayOnlyViolation::NotRelayed => RtcError::RelayPropertyLost,
+                });
             }
             Ok(stats)
         }

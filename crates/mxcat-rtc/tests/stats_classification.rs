@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use mxcat_rtc::{
     CandidateKind, CandidatePairSnapshot, CandidateSnapshot, NO_ICE_PATH, PairState, PathKind,
-    PathSnapshot, PathStats, RelayProtocol, RtcError, SelectedPairSnapshot,
+    PathSnapshot, PathStats, RelayOnlyViolation, RelayProtocol, RtcError, SelectedPairSnapshot,
 };
 
 fn candidate(id: &str, kind: CandidateKind, relay: Option<RelayProtocol>) -> CandidateSnapshot {
@@ -265,4 +265,36 @@ fn transport_selected_pair_completes_missing_stats_candidate_only_on_exact_pair(
     let stats = PathStats::from_snapshot_with_selected(&snap2, Some(&selected2));
     assert!(!stats.verified);
     assert_eq!(stats.path, PathKind::Unknown);
+}
+
+#[test]
+fn relay_only_requires_verified_relayed_selected_pair() {
+    let unknown = PathStats::unknown();
+    assert_eq!(
+        unknown.enforce_relay_only(),
+        Err(RelayOnlyViolation::Unverified)
+    );
+
+    let direct = PathStats::from_snapshot(&snapshot(
+        Some("P"),
+        candidate("L", CandidateKind::Host, None),
+        candidate("R", CandidateKind::Host, None),
+        pair("P", "L", "R", PairState::Succeeded),
+    ));
+    assert!(direct.verified);
+    assert_eq!(direct.path, PathKind::Direct);
+    assert_eq!(
+        direct.enforce_relay_only(),
+        Err(RelayOnlyViolation::NotRelayed)
+    );
+
+    let relayed = PathStats::from_snapshot(&snapshot(
+        Some("P"),
+        candidate("L", CandidateKind::Relay, Some(RelayProtocol::Tls)),
+        candidate("R", CandidateKind::Host, None),
+        pair("P", "L", "R", PairState::Succeeded),
+    ));
+    assert!(relayed.verified);
+    assert_eq!(relayed.path, PathKind::Relayed);
+    assert_eq!(relayed.enforce_relay_only(), Ok(()));
 }

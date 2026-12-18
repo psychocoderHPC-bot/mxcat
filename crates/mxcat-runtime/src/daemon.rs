@@ -985,6 +985,9 @@ impl DaemonHandler {
         engine_ctx: EngineContext,
         spec: JobSpec,
     ) -> Result<IpcResult, IpcError> {
+        if self.state.store.is_locked() {
+            return Err(IpcError::from_store(&StoreError::Locked));
+        }
         let role = spec.role();
         let name = spec.name().to_owned();
         let (job_id, cancel) = {

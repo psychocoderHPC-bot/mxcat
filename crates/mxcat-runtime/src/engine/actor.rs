@@ -102,6 +102,11 @@ pub enum SessionMsg {
         generation: CoreGeneration,
         detail: String,
     },
+    NoIcePath {
+        session_id: CoreSessionId,
+        generation: CoreGeneration,
+        detail: String,
+    },
     Connected {
         session_id: CoreSessionId,
         generation: CoreGeneration,
@@ -527,6 +532,13 @@ impl Actor {
         events: JobEventSender,
         reply: oneshot::Sender<Result<(), IpcError>>,
     ) {
+        if ctx.store.is_locked() {
+            let _ = reply.send(Err(EngineError::StoreLocked(
+                "profile store is locked; passphrase required".into(),
+            )
+            .to_ipc_error()));
+            return;
+        }
         if let Err(error) = {
             let auth = self.auth.lock().expect("auth mutex poisoned");
             auth.credentials().map(|_| ())
@@ -1554,6 +1566,12 @@ impl Actor {
         timeout_ms: u64,
         reply: oneshot::Sender<Result<IpcResult, EngineError>>,
     ) {
+        if self.store_handle().is_some_and(|store| store.is_locked()) {
+            let _ = reply.send(Err(EngineError::StoreLocked(
+                "profile store is locked; passphrase required".into(),
+            )));
+            return;
+        }
         let auth = self.auth.lock().expect("auth mutex poisoned");
         if let Err(error) = auth.credentials() {
             let _ = reply.send(Err(error));
@@ -1635,6 +1653,33 @@ impl Actor {
                     self.finish_job(
                         &entry.daemon_job_id,
                         Err(EngineError::Negotiation(detail).to_ipc_error()),
+                    );
+                }
+            }
+            SessionMsg::NoIcePath {
+                session_id,
+                generation,
+                detail,
+            } => {
+                let state = self.machine.admission_state(&session_id);
+                let event = if state == Some(core::AdmissionState::Active) {
+                    CoreEvent::TerminalFailure {
+                        session_id: session_id.clone(),
+                        generation,
+                    }
+                } else {
+                    CoreEvent::NegotiationFailed {
+                        session_id: session_id.clone(),
+                        generation,
+                    }
+                };
+                self.apply_input(Input::Event(event), None);
+                if let Some(entry) = self.sessions.remove(&session_id)
+                    && entry.role == SessionRoleKind::Connector
+                {
+                    self.finish_job(
+                        &entry.daemon_job_id,
+                        Err(EngineError::NoIcePath(detail).to_ipc_error()),
                     );
                 }
             }
@@ -2661,20 +2706,24 @@ impl Actor {
                 if affected.is_empty() {
                     return;
                 }
-                {
+                let now = proto::now_ms();
+                let (approvals, audit, outcome) = {
                     let mut auth = self.auth.lock().expect("auth mutex poisoned");
-                    auth.approvals
-                        .approved_devices
-                        .retain(|device| !affected.contains(device.device_id.as_str()));
-                    if let Some(adapter) = auth.adapter.as_mut() {
-                        for device in &affected {
-                            if let Ok(device_id) = mxcat_matrix::identity::DeviceId::parse(device) {
-                                let _ = adapter.revoke_trust(&device_id);
-                            }
-                        }
-                    }
+                    let outcome = auth.apply_trust_change(&affected, now);
+                    (auth.approvals.clone(), auth.audit_log.clone(), outcome)
+                };
+                tracing::debug!(
+                    approvals_changed = outcome.approvals_changed,
+                    audit_changed = outcome.audit_changed,
+                    revoked = outcome.revoked_devices.len(),
+                    "applied Matrix trust change"
+                );
+                self.persist_approvals(&approvals);
+                self.spawn_sync_approvals(approvals);
+                if outcome.audit_changed {
+                    self.persist_audit(&audit);
                 }
-                for device in affected {
+                for device in outcome.revoked_devices {
                     if let Ok(core_device) = core::DeviceId::new(&device) {
                         self.apply_input(
                             Input::Command(CoreMachineCommand::Revoke(core_device.clone())),
@@ -3879,10 +3928,25 @@ async fn run_connector_driver(
         let _ = peer.close().await;
         return;
     }
-    let path = peer
-        .path_kind()
-        .await
-        .unwrap_or_else(|_| "unknown".to_owned());
+    let path = match peer.path_kind().await {
+        Ok(path) => path,
+        Err(error) => {
+            let _ = peer.close().await;
+            match error {
+                EngineError::NoIcePath(detail) => {
+                    let _ = tx
+                        .send(SessionMsg::NoIcePath {
+                            session_id: session_id.clone(),
+                            generation,
+                            detail,
+                        })
+                        .await;
+                }
+                other => fail(&tx, session_id.clone(), other.to_string()).await,
+            }
+            return;
+        }
+    };
     let _ = tx
         .send(SessionMsg::Connected {
             session_id: session_id.clone(),
@@ -4325,10 +4389,25 @@ async fn run_listener_driver(
         let _ = peer.close().await;
         return;
     }
-    let path = peer
-        .path_kind()
-        .await
-        .unwrap_or_else(|_| "unknown".to_owned());
+    let path = match peer.path_kind().await {
+        Ok(path) => path,
+        Err(error) => {
+            let _ = peer.close().await;
+            match error {
+                EngineError::NoIcePath(detail) => {
+                    let _ = tx
+                        .send(SessionMsg::NoIcePath {
+                            session_id: session_id.clone(),
+                            generation,
+                            detail,
+                        })
+                        .await;
+                }
+                other => fail(&tx, session_id.clone(), other.to_string()).await,
+            }
+            return;
+        }
+    };
     let _ = tx
         .send(SessionMsg::Connected {
             session_id: session_id.clone(),

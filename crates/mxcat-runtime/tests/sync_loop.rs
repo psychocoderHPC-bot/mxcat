@@ -35,6 +35,8 @@ enum ScriptedSync {
 struct MockState {
     started: bool,
     start_calls: usize,
+    start_failure: Option<SyncFailure>,
+    device_stream_closed_on_start: bool,
     first_sync_after_start: Option<bool>,
     plans: Vec<SyncSettingsPlan>,
     call_times: Vec<tokio::time::Instant>,
@@ -79,6 +81,8 @@ impl MockSource {
             state: Mutex::new(MockState {
                 started: false,
                 start_calls: 0,
+                start_failure: None,
+                device_stream_closed_on_start: false,
                 first_sync_after_start: None,
                 plans: Vec::new(),
                 call_times: Vec::new(),
@@ -99,6 +103,14 @@ impl MockSource {
         self.state.lock().unwrap().refresh_script.push_back(result);
     }
 
+    fn set_start_failure(&self, failure: SyncFailure) {
+        self.state.lock().unwrap().start_failure = Some(failure);
+    }
+
+    fn close_device_stream_on_start(&self) {
+        self.state.lock().unwrap().device_stream_closed_on_start = true;
+    }
+
     fn send_event(&self, event: IncomingTransportEvent) {
         let _ = self.event_tx.send(event);
     }
@@ -115,18 +127,28 @@ impl MockSource {
 impl FilteredSyncSource for MockSource {
     fn start<'a>(&'a self) -> SyncFuture<'a, SyncSubscriptions> {
         Box::pin(async move {
-            let (events, device_updates) = {
+            let (events, device_updates, closed) = {
                 let mut state = self.state.lock().unwrap();
                 state.started = true;
                 state.start_calls += 1;
+                if let Some(failure) = state.start_failure.clone() {
+                    return Err(failure);
+                }
                 (
                     state.event_rx.take().unwrap(),
                     state.device_rx.take().unwrap(),
+                    state.device_stream_closed_on_start,
                 )
             };
+            let events = receiver_stream(events);
+            let device_updates = if closed {
+                futures_util::stream::empty().boxed()
+            } else {
+                receiver_stream(device_updates)
+            };
             Ok(SyncSubscriptions {
-                events: receiver_stream(events),
-                device_updates: receiver_stream(device_updates),
+                events,
+                device_updates,
             })
         })
     }
@@ -510,5 +532,56 @@ async fn terminal_sync_failure_stops_loop_without_retry() {
     tokio::time::timeout(Duration::from_secs(1), handle.wait())
         .await
         .expect("terminal loop did not stop");
+    assert_eq!(source.sync_calls(), 1);
+}
+
+#[tokio::test]
+async fn device_update_subscription_failure_stops_sync_fail_closed() {
+    let source = MockSource::new(vec![ScriptedSync::Ok(AllowedSyncSummary::default())]);
+    source.set_start_failure(SyncFailure::Terminal(
+        "matrix device update stream unavailable".into(),
+    ));
+    let (tx, mut rx) = mpsc::channel(16);
+    let handle = spawn_filtered_sync(source.clone(), tx, CancellationToken::new(), test_timing());
+    let event = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .expect("failure event timeout")
+        .expect("event present");
+    assert_eq!(
+        event,
+        SyncLoopEvent::Control(SyncControl::Failed {
+            reason: SyncFailure::Terminal("matrix device update stream unavailable".into()),
+        })
+    );
+    tokio::time::timeout(Duration::from_secs(1), handle.wait())
+        .await
+        .expect("failed loop did not stop");
+    assert_eq!(
+        source.sync_calls(),
+        0,
+        "sync must not start without subscriptions"
+    );
+    assert_eq!(source.state.lock().unwrap().start_calls, 1);
+}
+
+#[tokio::test]
+async fn ended_device_update_stream_stops_sync_fail_closed() {
+    let source = MockSource::new(vec![ScriptedSync::Pending]);
+    source.close_device_stream_on_start();
+    let (tx, mut rx) = mpsc::channel(16);
+    let handle = spawn_filtered_sync(source.clone(), tx, CancellationToken::new(), test_timing());
+    let event = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .expect("ended stream event timeout")
+        .expect("event present");
+    assert!(matches!(
+        event,
+        SyncLoopEvent::Control(SyncControl::Failed {
+            reason: SyncFailure::Terminal(_)
+        })
+    ));
+    tokio::time::timeout(Duration::from_secs(1), handle.wait())
+        .await
+        .expect("ended device stream loop did not stop");
     assert_eq!(source.sync_calls(), 1);
 }

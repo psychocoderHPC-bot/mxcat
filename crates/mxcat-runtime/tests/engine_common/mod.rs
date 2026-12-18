@@ -198,6 +198,8 @@ struct HubState {
     turn_provider_results: BTreeMap<String, String>,
     turn_policies: BTreeMap<String, Vec<String>>,
     enrollment_sent: Vec<(String, String, EnrollmentMessage)>,
+    synced_approvals: Vec<(String, ApprovalState)>,
+    path_kind_errors: BTreeMap<String, String>,
 }
 
 impl LoopbackHub {
@@ -215,6 +217,8 @@ impl LoopbackHub {
                 turn_provider_results: BTreeMap::new(),
                 turn_policies: BTreeMap::new(),
                 enrollment_sent: Vec::new(),
+                synced_approvals: Vec::new(),
+                path_kind_errors: BTreeMap::new(),
             }),
         })
     }
@@ -246,6 +250,31 @@ impl LoopbackHub {
 
     pub fn sent_enrollments(&self) -> Vec<(String, String, EnrollmentMessage)> {
         self.inner.lock().unwrap().enrollment_sent.clone()
+    }
+
+    pub fn approvals_synced_to(&self, device_id: &str) -> Option<ApprovalState> {
+        self.inner
+            .lock()
+            .unwrap()
+            .synced_approvals
+            .iter()
+            .rev()
+            .find(|(device, _)| device == device_id)
+            .map(|(_, approvals)| approvals.clone())
+    }
+
+    pub fn set_path_kind_error(&self, device_id: &str, message: Option<&str>) {
+        let mut guard = self.inner.lock().unwrap();
+        match message {
+            Some(message) => {
+                guard
+                    .path_kind_errors
+                    .insert(device_id.to_owned(), message.to_owned());
+            }
+            None => {
+                guard.path_kind_errors.remove(device_id);
+            }
+        }
     }
 
     pub fn inject_inbound_event(&self, recipient: &str, event: InboundEvent) {
@@ -563,6 +592,18 @@ impl MatrixBackend for LoopbackBackend {
                     "loopback backend has no TURN lease".into(),
                 )),
             }
+        })
+    }
+
+    fn sync_approvals<'a>(&'a self, approvals: &'a ApprovalState) -> BackendFuture<'a, ()> {
+        Box::pin(async move {
+            self.hub
+                .inner
+                .lock()
+                .unwrap()
+                .synced_approvals
+                .push((self.identity.device_id.clone(), approvals.clone()));
+            Ok(())
         })
     }
 
@@ -1027,6 +1068,17 @@ impl RtcPeer for LoopbackRtcPeer {
 
     fn path_kind<'a>(&'a self) -> RtcFuture<'a, String> {
         Box::pin(async move {
+            let error = self
+                .hub
+                .inner
+                .lock()
+                .unwrap()
+                .path_kind_errors
+                .get(&self.local_device)
+                .cloned();
+            if let Some(message) = error {
+                return Err(EngineError::NoIcePath(message));
+            }
             if self.connected.load(Ordering::Acquire) {
                 Ok("direct".to_owned())
             } else {

@@ -893,3 +893,25 @@ async fn ordinary_matrix_turn_warning_continues_but_relay_only_fails_closed() {
     assert_eq!(relay_only.connection_state(), RtcConnectionState::Failed);
     relay_only.close().await.expect("close relay-only");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relay_only_unverified_path_stats_fail_closed() {
+    let relay_policy =
+        NetworkPolicy::new(StunOption::Disabled, TurnMode::Matrix, true, IpFamily::Any).unwrap();
+    let provider = Arc::new(ToggleTurnProvider {
+        fail: AtomicBool::new(false),
+    });
+    let relay_only = RtcSession::new_listener(
+        AdapterConfig::loopback_for_tests(Generation::new(13), relay_policy)
+            .with_turn_provider(provider),
+    )
+    .await
+    .expect("relay-only builds with effective Matrix TURN");
+    let error = relay_only
+        .path_stats()
+        .await
+        .expect_err("relay-only must not accept unverified stats");
+    assert!(matches!(error, RtcError::NoIcePath(_)));
+    assert_eq!(relay_only.connection_state(), RtcConnectionState::Failed);
+    relay_only.close().await.expect("close relay-only");
+}

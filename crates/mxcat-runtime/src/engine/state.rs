@@ -3,7 +3,7 @@
 
 //! Restored runtime profile state and local approval/enrollment bookkeeping.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use mxcat_matrix::adapter::MatrixAdapter;
 use mxcat_matrix::identity::{
@@ -17,8 +17,8 @@ use super::proto::random_hex_16;
 use super::{EngineError, proto::now_ms};
 use crate::ipc::ApprovalRequestInfo;
 use crate::store::{
-    ApprovalState, ApprovedDevice, ApproverRecord, AuditLog, AuditRecord, RestoredState,
-    ServicePolicyRecord, ServicePolicyState, StoredCredentials,
+    ApprovalState, ApprovedDevice, ApproverRecord, AuditDecision, AuditLog, AuditRecord,
+    RestoredState, ServicePolicyRecord, ServicePolicyState, StoredCredentials,
 };
 
 /// Maximum pending delegated enrollment requests.
@@ -86,6 +86,18 @@ impl PendingApproval {
             boot_generation: Some(self.boot_generation),
         }
     }
+}
+
+/// Result of applying a Matrix trust refresh change to local state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrustChangeOutcome {
+    /// All devices whose live sessions/attempts must be revoked, including
+    /// affected devices and derived grants removed with a lost approver.
+    pub revoked_devices: Vec<String>,
+    /// Whether persisted approval state changed.
+    pub approvals_changed: bool,
+    /// Whether audit entries were recorded for cancellations/revocations.
+    pub audit_changed: bool,
 }
 
 /// Restored credentials, approvals, policies and live local bindings.
@@ -510,6 +522,143 @@ impl AuthState {
         changed
     }
 
+    /// Apply a Matrix trust change/revocation for `affected` devices.
+    ///
+    /// Removes affected approvals and approvers, revokes approvals derived from
+    /// a removed approver, cancels affected pending enrollment requests/prompts,
+    /// updates the pinned adapter directory and records bounded audit entries.
+    pub fn apply_trust_change(
+        &mut self,
+        affected: &BTreeSet<String>,
+        now: u64,
+    ) -> TrustChangeOutcome {
+        if affected.is_empty() {
+            return TrustChangeOutcome::default();
+        }
+        let own_device = self.own_device_id().unwrap_or_else(|| "local".to_owned());
+        let boot_generation = self.boot_generation;
+        let removed_approvers: Vec<String> = self
+            .approvals
+            .approvers
+            .iter()
+            .filter(|approver| affected.contains(&approver.device_id))
+            .map(|approver| approver.device_id.clone())
+            .collect();
+        let before_approvers = self.approvals.approvers.len();
+        self.approvals
+            .approvers
+            .retain(|approver| !affected.contains(&approver.device_id));
+
+        let before_approved = self.approvals.approved_devices.len();
+        let mut removed_approved = Vec::new();
+        self.approvals.approved_devices.retain(|device| {
+            let delegated_to_affected = device
+                .delegated_by
+                .as_ref()
+                .is_some_and(|approver| affected.contains(approver));
+            let remove = affected.contains(&device.device_id) || delegated_to_affected;
+            if remove {
+                removed_approved.push(device.clone());
+            }
+            !remove
+        });
+        let approvals_changed = before_approvers != self.approvals.approvers.len()
+            || before_approved != self.approvals.approved_devices.len();
+
+        let mut revoked: BTreeSet<String> = affected.clone();
+        for device in &removed_approved {
+            revoked.insert(device.device_id.clone());
+        }
+        if let Some(adapter) = self.adapter.as_mut() {
+            for device in &revoked {
+                if let Ok(device_id) = MatrixDeviceId::parse(device) {
+                    let _ = adapter.revoke_trust(&device_id);
+                }
+            }
+            for approver in &removed_approvers {
+                if let Ok(device_id) = MatrixDeviceId::parse(approver) {
+                    let _ = adapter
+                        .enrollment
+                        .remove_approver(&mut adapter.directory, &device_id);
+                }
+            }
+        }
+
+        let pending_ids: Vec<String> = self
+            .pending_requests
+            .iter()
+            .filter(|(_, request)| {
+                revoked.contains(&request.requester_device)
+                    || revoked.contains(&request.approver_device)
+                    || revoked.contains(&request.listener_device)
+            })
+            .map(|(request_id, _)| request_id.clone())
+            .collect();
+        let mut cancelled = Vec::new();
+        for request_id in pending_ids {
+            if let Some(pending) = self.pending_requests.remove(&request_id) {
+                self.mark_closed(&request_id, "cancelled");
+                cancelled.push(pending);
+            }
+        }
+        let prompt_ids: Vec<String> = self
+            .requester_prompts
+            .iter()
+            .filter(|(_, prompt)| {
+                revoked.contains(&prompt.requester_device)
+                    || revoked.contains(&prompt.approver_device)
+                    || revoked.contains(&prompt.listener_device)
+            })
+            .map(|(request_id, _)| request_id.clone())
+            .collect();
+        for request_id in prompt_ids {
+            if let Some(prompt) = self.requester_prompts.remove(&request_id) {
+                self.mark_closed(&request_id, "cancelled");
+                cancelled.push(prompt);
+            }
+        }
+        self.outgoing_requests
+            .retain(|_, target| !revoked.contains(target));
+
+        let audit_changed =
+            !cancelled.is_empty() || !removed_approved.is_empty() || !removed_approvers.is_empty();
+        for pending in &cancelled {
+            self.audit_log
+                .push(pending.audit_record(now, &own_device, AuditDecision::Cancelled));
+        }
+        for approver in &removed_approvers {
+            self.audit_log.push(AuditRecord {
+                timestamp_ms: now,
+                actor_device: own_device.clone(),
+                decision: AuditDecision::ApproverRemoved,
+                request_id: None,
+                challenge_id: None,
+                requester_device: None,
+                approver_device: Some(approver.clone()),
+                listener_device: Some(own_device.clone()),
+                boot_generation: Some(boot_generation),
+            });
+        }
+        for device in &removed_approved {
+            self.audit_log.push(AuditRecord {
+                timestamp_ms: now,
+                actor_device: own_device.clone(),
+                decision: AuditDecision::Revoked,
+                request_id: None,
+                challenge_id: None,
+                requester_device: Some(device.device_id.clone()),
+                approver_device: device.delegated_by.clone(),
+                listener_device: Some(own_device.clone()),
+                boot_generation: Some(boot_generation),
+            });
+        }
+        TrustChangeOutcome {
+            revoked_devices: revoked.into_iter().collect(),
+            approvals_changed,
+            audit_changed,
+        }
+    }
+
     /// Persistable service policy record for `device-v1`.
     pub fn device_v1_policy(service: &str) -> ServicePolicyRecord {
         ServicePolicyRecord {
@@ -862,6 +1011,131 @@ mod tests {
             created_at_ms: 1_000,
             expires_at_ms: 1_000,
         }
+    }
+
+    #[test]
+    fn trust_change_removes_approvals_derived_grants_and_pending_records() {
+        let mut state = AuthState::new();
+        state.own_identity = Some(OwnIdentity {
+            user_id: "@alice:example.org".to_owned(),
+            device_id: "WORK".to_owned(),
+            device_key: None,
+        });
+        state.boot_generation = 7;
+        let approved = |device: &str, delegated_by: Option<&str>| ApprovedDevice {
+            device_id: device.to_owned(),
+            key_fingerprint: format!("{device}-fp"),
+            delegated_by: delegated_by.map(str::to_owned),
+            approved_at_ms: 10,
+        };
+        state.approvals = ApprovalState {
+            schema_version: 1,
+            approved_devices: vec![
+                approved("PEER", None),
+                approved("ADMIN", None),
+                approved("DERIVED", Some("ADMIN")),
+                approved("KEEP", None),
+            ],
+            approvers: vec![
+                ApproverRecord {
+                    device_id: "ADMIN".to_owned(),
+                    key_fingerprint: "ADMIN-fp".to_owned(),
+                    granted_at_ms: 10,
+                },
+                ApproverRecord {
+                    device_id: "KEEP_APPROVER".to_owned(),
+                    key_fingerprint: "KEEP_APPROVER-fp".to_owned(),
+                    granted_at_ms: 10,
+                },
+            ],
+        };
+        let request = |request_id: &str, requester: &str, approver: &str| {
+            let mut entry = pending(requester);
+            entry.request_id = request_id.to_owned();
+            entry.approver_device = approver.to_owned();
+            entry
+        };
+        state
+            .pending_requests
+            .insert("r-admin".to_owned(), request("r-admin", "NEW", "ADMIN"));
+        state.pending_requests.insert(
+            "r-peer".to_owned(),
+            request("r-peer", "PEER", "KEEP_APPROVER"),
+        );
+        state.pending_requests.insert(
+            "r-derived".to_owned(),
+            request("r-derived", "DERIVED", "KEEP_APPROVER"),
+        );
+        state.pending_requests.insert(
+            "r-keep".to_owned(),
+            request("r-keep", "OTHER", "KEEP_APPROVER"),
+        );
+        let mut prompt = pending("WORK");
+        prompt.request_id = "p-peer".to_owned();
+        prompt.listener_device = "PEER".to_owned();
+        state.requester_prompts.insert("p-peer".to_owned(), prompt);
+        let mut kept_prompt = pending("WORK");
+        kept_prompt.request_id = "p-keep".to_owned();
+        kept_prompt.approver_device = "KEEP_APPROVER".to_owned();
+        state
+            .requester_prompts
+            .insert("p-keep".to_owned(), kept_prompt);
+        state
+            .outgoing_requests
+            .insert("o-peer".to_owned(), "PEER".to_owned());
+        state
+            .outgoing_requests
+            .insert("o-other".to_owned(), "OTHER".to_owned());
+
+        let affected: BTreeSet<String> = ["ADMIN".to_owned(), "PEER".to_owned()]
+            .into_iter()
+            .collect();
+        let outcome = state.apply_trust_change(&affected, 5_000);
+        assert!(outcome.approvals_changed);
+        assert!(outcome.audit_changed);
+        assert_eq!(
+            outcome.revoked_devices,
+            vec!["ADMIN".to_owned(), "DERIVED".to_owned(), "PEER".to_owned()]
+        );
+        let approved_ids: Vec<&str> = state
+            .approvals
+            .approved_devices
+            .iter()
+            .map(|device| device.device_id.as_str())
+            .collect();
+        assert_eq!(approved_ids, vec!["KEEP"]);
+        let approver_ids: Vec<&str> = state
+            .approvals
+            .approvers
+            .iter()
+            .map(|approver| approver.device_id.as_str())
+            .collect();
+        assert_eq!(approver_ids, vec!["KEEP_APPROVER"]);
+        assert!(state.pending_requests.contains_key("r-keep"));
+        for cancelled in ["r-admin", "r-peer", "r-derived"] {
+            assert!(!state.pending_requests.contains_key(cancelled));
+            assert_eq!(state.closed_state(cancelled), Some("cancelled"));
+        }
+        assert!(state.requester_prompts.contains_key("p-keep"));
+        assert!(!state.requester_prompts.contains_key("p-peer"));
+        assert_eq!(state.closed_state("p-peer"), Some("cancelled"));
+        assert_eq!(
+            state.outgoing_requests.get("o-other").map(String::as_str),
+            Some("OTHER")
+        );
+        assert!(!state.outgoing_requests.contains_key("o-peer"));
+        assert!(state.audit_log.records.iter().any(|record| {
+            record.decision == AuditDecision::Revoked
+                && record.requester_device.as_deref() == Some("DERIVED")
+        }));
+        assert!(state.audit_log.records.iter().any(|record| {
+            record.decision == AuditDecision::ApproverRemoved
+                && record.approver_device.as_deref() == Some("ADMIN")
+        }));
+        assert!(state.audit_log.records.iter().any(|record| {
+            record.decision == AuditDecision::Cancelled
+                && record.request_id.as_deref() == Some("r-admin")
+        }));
     }
 
     #[test]
