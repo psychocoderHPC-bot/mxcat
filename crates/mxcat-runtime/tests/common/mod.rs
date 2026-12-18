@@ -133,6 +133,7 @@ pub struct MockData {
     pub running_jobs: usize,
     pub max_running_jobs: usize,
     pub shutdown_calls: usize,
+    pub logout_replacement: Option<StoredCredentials>,
 }
 
 struct MockInner {
@@ -177,6 +178,10 @@ impl MockEngine {
 
     pub fn device_calls(&self) -> usize {
         self.data().devices_calls
+    }
+
+    pub fn set_logout_replacement(&self, credentials: StoredCredentials) {
+        self.data().logout_replacement = Some(credentials);
     }
 }
 
@@ -283,9 +288,24 @@ impl EngineHandler for MockEngine {
                 EngineCommand::Discover { .. } => Ok(IpcResult::Discovered {
                     services: Vec::new(),
                 }),
-                EngineCommand::Logout => Ok(IpcResult::LoggedOut {
-                    remote_invalidation_incomplete: true,
-                }),
+                EngineCommand::Logout => {
+                    let replacement = self.inner.data.lock().unwrap().logout_replacement.clone();
+                    match replacement {
+                        Some(credentials) => {
+                            ctx.store
+                                .save_credentials(&credentials)
+                                .map_err(|err| IpcError::from_store(&err))?;
+                        }
+                        None => {
+                            ctx.store
+                                .delete_credentials()
+                                .map_err(|err| IpcError::from_store(&err))?;
+                        }
+                    }
+                    Ok(IpcResult::LoggedOut {
+                        remote_invalidation_incomplete: true,
+                    })
+                }
                 EngineCommand::Doctor { .. } => Ok(IpcResult::Doctor {
                     checks: vec![DoctorCheck {
                         name: "store".into(),

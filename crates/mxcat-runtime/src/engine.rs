@@ -470,9 +470,71 @@ pub struct EngineInner {
     clock: Arc<dyn mxcat_matrix::Clock>,
     monotonic_clock: Arc<dyn SuspendAwareClock>,
     pub(crate) store: Arc<Mutex<Option<Arc<dyn crate::store::StateStore>>>>,
+    /// Serializes credential installation, clearing, deletion and revocation
+    /// marker writes so logout/fail-closed cleanup cannot delete a newer
+    /// login and unlock/restore cannot install stale credentials. Callers may
+    /// acquire `approval_gate` after this lock (never the reverse).
+    pub(crate) credential_lock: tokio::sync::Mutex<()>,
+    pub(crate) refresh_wakeup: tokio::sync::Notify,
     pub(crate) verification_timeout_ms: u64,
     enrollment_decision_fetches: Arc<AtomicU64>,
     enrollment_decision_processed: Arc<AtomicU64>,
+}
+
+/// Credential/trust generation captured before an await that may attach a
+/// backend session. Revalidated under `credential_lock` before installing
+/// credentials or identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CredentialStateSnapshot {
+    credentials_epoch: u64,
+    trust_epoch: u64,
+    auth_credentials: Option<auth_refresh::CredentialFingerprint>,
+    own_identity: Option<backend::OwnIdentity>,
+    store_credentials: Option<auth_refresh::CredentialFingerprint>,
+}
+
+pub(crate) fn credential_snapshot_locked(
+    auth: &AuthState,
+    store_credentials: Option<&StoredCredentials>,
+) -> CredentialStateSnapshot {
+    CredentialStateSnapshot {
+        credentials_epoch: auth.credentials_epoch,
+        trust_epoch: auth.trust_epoch,
+        auth_credentials: auth
+            .credentials
+            .as_ref()
+            .map(auth_refresh::credential_fingerprint),
+        own_identity: auth.own_identity.clone(),
+        store_credentials: store_credentials.map(auth_refresh::credential_fingerprint),
+    }
+}
+
+pub(crate) fn credential_snapshot_unchanged(
+    auth: &AuthState,
+    store: Option<&dyn StateStore>,
+    snapshot: &CredentialStateSnapshot,
+) -> bool {
+    if auth.credentials_epoch != snapshot.credentials_epoch
+        || auth.trust_epoch != snapshot.trust_epoch
+        || auth
+            .credentials
+            .as_ref()
+            .map(auth_refresh::credential_fingerprint)
+            != snapshot.auth_credentials
+        || auth.own_identity != snapshot.own_identity
+    {
+        return false;
+    }
+    match store {
+        Some(store) => match store.load_credentials() {
+            Ok(current) => {
+                current.as_ref().map(auth_refresh::credential_fingerprint)
+                    == snapshot.store_credentials
+            }
+            Err(_) => false,
+        },
+        None => true,
+    }
 }
 
 impl EngineInner {
@@ -497,8 +559,9 @@ impl EngineInner {
         store: &dyn StateStore,
         expected: Option<&StoredCredentials>,
     ) -> Result<bool, EngineError> {
+        let _credential = self.credential_lock.lock().await;
         let _operation = self.approval_gate.lock_raw().await;
-        let cleared = {
+        let expected_fingerprint = {
             let mut auth = self.auth.lock().expect("auth mutex poisoned");
             if let Some(expected) = expected {
                 let matches = auth.credentials.as_ref().is_some_and(|live| {
@@ -509,21 +572,73 @@ impl EngineInner {
                     return Ok(false);
                 }
             }
+            let fingerprint = auth
+                .credentials
+                .as_ref()
+                .map(auth_refresh::credential_fingerprint);
             auth.clear_session();
-            true
+            fingerprint
         };
         self.revoke_refresh_owner();
-        self.delete_credentials_fail_closed(store)?;
-        Ok(cleared)
+        self.delete_credentials_fail_closed(store, expected_fingerprint)?;
+        Ok(true)
+    }
+
+    /// Under the credential operation lock, clear the session only if the
+    /// captured credential/trust state is still current and delete only that
+    /// credential generation. Used to abort a restore whose await raced with
+    /// logout, fail-closed handling or a fresh login.
+    pub(crate) async fn clear_session_if_unchanged(
+        &self,
+        store: &dyn StateStore,
+        snapshot: &CredentialStateSnapshot,
+    ) -> Result<bool, EngineError> {
+        let _credential = self.credential_lock.lock().await;
+        let _operation = self.approval_gate.lock_raw().await;
+        let expected_fingerprint = {
+            let mut auth = self.auth.lock().expect("auth mutex poisoned");
+            if !credential_snapshot_unchanged(&auth, Some(store), snapshot) {
+                return Ok(false);
+            }
+            let fingerprint = auth
+                .credentials
+                .as_ref()
+                .map(auth_refresh::credential_fingerprint);
+            auth.clear_session();
+            fingerprint
+        };
+        self.revoke_refresh_owner();
+        self.delete_credentials_fail_closed(store, expected_fingerprint)?;
+        Ok(true)
     }
 
     /// Delete stored credentials, writing the durable revocation marker on
     /// failure and poisoning approvals if the marker cannot be persisted.
+    ///
+    /// The caller holds `credential_lock`. When `expected` names the cleared
+    /// credential generation, deletion and marker writes are skipped if the
+    /// store already contains a different (newer) credential generation.
     pub(crate) fn delete_credentials_fail_closed(
         &self,
         store: &dyn StateStore,
+        expected: Option<auth_refresh::CredentialFingerprint>,
     ) -> Result<(), EngineError> {
+        if let Some(expected) = expected {
+            match store.load_credentials() {
+                Ok(Some(current)) if auth_refresh::credential_fingerprint(&current) != expected => {
+                    return Ok(());
+                }
+                Ok(None) => return Ok(()),
+                Ok(Some(_)) | Err(_) => {}
+            }
+        }
         if let Err(error) = store.delete_credentials() {
+            if let Some(expected) = expected
+                && let Ok(Some(current)) = store.load_credentials()
+                && auth_refresh::credential_fingerprint(&current) != expected
+            {
+                return Ok(());
+            }
             let reason = format!("credential deletion failed during session clear: {error}");
             tracing::debug!(%error, "failed to delete stored credentials during session clear");
             if let Err(marker_error) = store.mark_credentials_revoked(&reason) {
@@ -768,6 +883,8 @@ impl RuntimeEngine {
                 clock,
                 monotonic_clock,
                 store: Arc::new(Mutex::new(None)),
+                credential_lock: tokio::sync::Mutex::new(()),
+                refresh_wakeup: tokio::sync::Notify::new(),
                 verification_timeout_ms: u64::try_from(verification_timeout.as_millis())
                     .unwrap_or(u64::MAX)
                     .max(1),
@@ -888,7 +1005,14 @@ impl EngineHandler for RuntimeEngine {
 
     fn restore<'a>(&'a self, state: RestoredState) -> EngineFuture<'a, Result<(), IpcError>> {
         Box::pin(async move {
-            let (approvals, approvals_changed, credentials) = {
+            let store = self
+                .inner
+                .store
+                .lock()
+                .expect("store slot mutex poisoned")
+                .clone();
+            let (approvals, approvals_changed, credentials, snapshot, had_credentials) = {
+                let _credential = self.inner.credential_lock.lock().await;
                 let _operation = self
                     .inner
                     .approval_gate
@@ -899,18 +1023,28 @@ impl EngineHandler for RuntimeEngine {
                 let mut auth = self.inner.auth.lock().expect("auth mutex poisoned");
                 auth.restore(state).map_err(|err| err.to_ipc_error())?;
                 self.inner.revoke_refresh_owner();
+                let credentials = auth.credentials.clone();
+                let store_credentials = if credentials.is_some() {
+                    match store.as_deref() {
+                        Some(store) => store.load_credentials().ok().flatten(),
+                        None => credentials.clone(),
+                    }
+                } else {
+                    None
+                };
+                let snapshot = credential_snapshot_locked(&auth, store_credentials.as_ref());
                 (
                     auth.approvals.clone(),
                     auth.approvals != approvals_before,
-                    auth.credentials.clone(),
+                    credentials,
+                    snapshot,
+                    auth.credentials.is_some(),
                 )
             };
-            let store = self
-                .inner
-                .store
-                .lock()
-                .expect("store slot mutex poisoned")
-                .clone();
+            if had_credentials {
+                self.inner
+                    .reset_refresh_status_after_credentials_installed();
+            }
             let _operation = self
                 .inner
                 .approval_gate
@@ -947,8 +1081,33 @@ impl EngineHandler for RuntimeEngine {
                 };
                 match self.inner.backend.restore_session(request).await {
                     Ok(Some(identity)) => {
-                        let mut auth = self.inner.auth.lock().expect("auth mutex poisoned");
-                        auth.own_identity = Some(identity);
+                        let (accepted, has_credentials) = {
+                            let _credential = self.inner.credential_lock.lock().await;
+                            let _operation = self.inner.approval_gate.lock_raw().await;
+                            let mut auth = self.inner.auth.lock().expect("auth mutex poisoned");
+                            if credential_snapshot_unchanged(&auth, store.as_deref(), &snapshot) {
+                                auth.own_identity = Some(identity.clone());
+                                (true, auth.credentials.is_some())
+                            } else {
+                                if auth.credentials.is_none() {
+                                    self.inner.revoke_refresh_owner();
+                                }
+                                (false, auth.credentials.is_some())
+                            }
+                        };
+                        if !accepted {
+                            let _ = self.inner.backend.discard_session(&identity).await;
+                            let error = if has_credentials {
+                                EngineError::Busy(
+                                    "session state changed during restore; retry".into(),
+                                )
+                            } else {
+                                EngineError::LoginRequired(
+                                    "session state changed during restore; login required".into(),
+                                )
+                            };
+                            return Err(error.to_ipc_error());
+                        }
                     }
                     Ok(None) => {}
                     Err(error) => {

@@ -120,6 +120,7 @@ pub struct ControlledStore {
     fail_delete_credentials: AtomicBool,
     fail_mark_credentials_revoked: AtomicBool,
     block: Arc<(Mutex<ControlledStoreBlock>, Condvar)>,
+    delete_block: Arc<(Mutex<ControlledStoreBlock>, Condvar)>,
 }
 
 impl ControlledStore {
@@ -133,6 +134,7 @@ impl ControlledStore {
             fail_delete_credentials: AtomicBool::new(false),
             fail_mark_credentials_revoked: AtomicBool::new(false),
             block: Arc::new((Mutex::new(ControlledStoreBlock::default()), Condvar::new())),
+            delete_block: Arc::new((Mutex::new(ControlledStoreBlock::default()), Condvar::new())),
         })
     }
 
@@ -194,6 +196,53 @@ impl ControlledStore {
         self.block.1.notify_all();
     }
 
+    pub fn arm_block_next_delete_credentials(&self) {
+        let mut state = self.delete_block.0.lock().unwrap();
+        state.armed = true;
+        state.entered = false;
+        state.released = false;
+    }
+
+    pub fn wait_for_blocked_delete_credentials(&self, timeout: Duration) -> bool {
+        let (lock, condvar) = &*self.delete_block;
+        let mut state = lock.lock().unwrap();
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if state.entered {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next, result) = condvar.wait_timeout(state, remaining).unwrap();
+            state = next;
+            if result.timed_out() && !state.entered {
+                return false;
+            }
+        }
+    }
+
+    pub fn release_blocked_delete_credentials(&self) {
+        let mut state = self.delete_block.0.lock().unwrap();
+        state.released = true;
+        self.delete_block.1.notify_all();
+    }
+
+    fn block_delete_credentials_if_armed(&self) {
+        let (lock, condvar) = &*self.delete_block;
+        let mut state = lock.lock().unwrap();
+        if !state.armed {
+            return;
+        }
+        state.armed = false;
+        state.entered = true;
+        condvar.notify_all();
+        while !state.released {
+            state = condvar.wait(state).unwrap();
+        }
+    }
+
     fn block_approval_save_if_armed(&self) {
         let (lock, condvar) = &*self.block;
         let mut state = lock.lock().unwrap();
@@ -222,6 +271,7 @@ impl StateStore for ControlledStore {
     }
 
     fn delete_credentials(&self) -> Result<(), StoreError> {
+        self.block_delete_credentials_if_armed();
         if self.fail_delete_credentials.load(Ordering::SeqCst) {
             return Err(StoreError::Io("injected credential delete failure".into()));
         }
