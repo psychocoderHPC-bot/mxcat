@@ -317,6 +317,7 @@ struct SessionEntry {
     stats: (u32, u64, u64),
     reassembler: Option<SdpReassembler>,
     ice_batch: Option<IceBatchState>,
+    pending_remote_candidates: Vec<mxcat_rtc::RemoteCandidate>,
     turn_refresh_at_ms: Option<u64>,
     turn_expires_at_ms: Option<u64>,
     turn_refresh_pending: bool,
@@ -1444,6 +1445,7 @@ impl Actor {
                 stats: (0, 0, 0),
                 reassembler: None,
                 ice_batch: None,
+                pending_remote_candidates: Vec::new(),
                 turn_refresh_at_ms: None,
                 turn_expires_at_ms: None,
                 turn_refresh_pending: false,
@@ -1563,6 +1565,7 @@ impl Actor {
                 stats: (0, 0, 0),
                 reassembler: None,
                 ice_batch: None,
+                pending_remote_candidates: Vec::new(),
                 turn_refresh_at_ms: None,
                 turn_expires_at_ms: None,
                 turn_refresh_pending: false,
@@ -2887,8 +2890,32 @@ impl Actor {
             .map(|listener| listener.spec.ice.clone())
             .unwrap_or_default();
         let (cmd_tx, cmd_rx) = mpsc::channel(16);
-        if let Some(entry) = self.sessions.get_mut(&session_id) {
-            entry.cmd_tx = Some(cmd_tx);
+        let pending_candidates = if let Some(entry) = self.sessions.get_mut(&session_id) {
+            entry.cmd_tx = Some(cmd_tx.clone());
+            std::mem::take(&mut entry.pending_remote_candidates)
+        } else {
+            Vec::new()
+        };
+        if !pending_candidates.is_empty() {
+            let candidate_count = pending_candidates.len();
+            match cmd_tx.try_send(SessionCmd::RemoteCandidates {
+                candidates: pending_candidates,
+            }) {
+                Ok(()) => tracing::debug!(
+                    session_id = %session_id,
+                    generation = generation.get(),
+                    peer_device = %peer_device,
+                    candidate_count,
+                    "forwarded pending remote ICE candidates to listener driver"
+                ),
+                Err(_) => tracing::debug!(
+                    session_id = %session_id,
+                    generation = generation.get(),
+                    peer_device = %peer_device,
+                    candidate_count,
+                    "dropping pending remote ICE candidates; listener driver channel unavailable"
+                ),
+            }
         }
         let init = ListenerInit {
             session_id,
@@ -2999,6 +3026,7 @@ impl Actor {
             log_inbound_protocol_drop(message, peer_device, "peer_mismatch");
             return;
         }
+        let role = entry.role;
         if entry.ice_batch.is_none()
             && let Some(entry) = self.sessions.get_mut(&session_id)
         {
@@ -3041,11 +3069,11 @@ impl Actor {
                 },
             })
             .collect();
-        match self
+        let cmd_tx = self
             .sessions
             .get(&session_id)
-            .and_then(|entry| entry.cmd_tx.as_ref())
-        {
+            .and_then(|entry| entry.cmd_tx.clone());
+        match cmd_tx {
             Some(tx) => {
                 if tx
                     .try_send(SessionCmd::RemoteCandidates { candidates: remote })
@@ -3063,6 +3091,16 @@ impl Actor {
                         "driver_channel_full_or_closed",
                     );
                 }
+            }
+            None if role == SessionRoleKind::Listener => {
+                if let Some(entry) = self.sessions.get_mut(&session_id) {
+                    entry.pending_remote_candidates.extend(remote);
+                }
+                log_inbound_protocol_outcome(
+                    message,
+                    peer_device,
+                    "queued_early_remote_candidates",
+                );
             }
             None => {
                 log_inbound_protocol_drop(message, peer_device, "no_active_session_driver");
@@ -4276,6 +4314,70 @@ fn spawn_candidate_pump(
     });
 }
 
+fn candidate_error_closes_transport(error: &EngineError) -> bool {
+    // The production adapter maps `RtcError::Closed` to this negotiation detail.
+    matches!(error, EngineError::Negotiation(detail) if detail == "remote transport closed")
+}
+
+async fn apply_remote_candidates(
+    peer: &Arc<dyn RtcPeer>,
+    session_id: &CoreSessionId,
+    generation: CoreGeneration,
+    peer_device: &str,
+    candidates: Vec<mxcat_rtc::RemoteCandidate>,
+) -> Result<(), EngineError> {
+    let received = candidates.len();
+    let mut applied: usize = 0;
+    let mut queued: usize = 0;
+    let mut stale_dropped: usize = 0;
+    let mut policy_dropped: usize = 0;
+    let mut rejected: usize = 0;
+    for candidate in &candidates {
+        match peer.add_remote_candidate(candidate).await {
+            Ok(mxcat_rtc::CandidateOutcome::Applied) => applied += 1,
+            Ok(mxcat_rtc::CandidateOutcome::Queued) => queued += 1,
+            Ok(mxcat_rtc::CandidateOutcome::DroppedStaleGeneration) => stale_dropped += 1,
+            Ok(mxcat_rtc::CandidateOutcome::DroppedPolicy) => policy_dropped += 1,
+            Err(error) if candidate_error_closes_transport(&error) => {
+                tracing::debug!(
+                    session_id = %session_id,
+                    generation = generation.get(),
+                    peer_device = %peer_device,
+                    received,
+                    applied,
+                    queued,
+                    outcome = "transport_closed",
+                    "remote ICE candidates aborted"
+                );
+                return Err(error);
+            }
+            Err(_) => {
+                rejected += 1;
+                tracing::debug!(
+                    session_id = %session_id,
+                    generation = generation.get(),
+                    peer_device = %peer_device,
+                    outcome = "dropped_invalid",
+                    "remote ICE candidate"
+                );
+            }
+        }
+    }
+    tracing::debug!(
+        session_id = %session_id,
+        generation = generation.get(),
+        peer_device = %peer_device,
+        received,
+        applied,
+        queued,
+        stale_dropped,
+        policy_dropped,
+        rejected,
+        "processed remote ICE candidates"
+    );
+    Ok(())
+}
+
 fn spawn_connector_driver(
     backend: SharedBackend,
     rtc: SharedRtcBackend,
@@ -4474,7 +4576,26 @@ async fn run_connector_driver(
                     let _ = peer.close().await;
                     return;
                 }
-                Some(_) => {}
+                Some(SessionCmd::RemoteCandidates { candidates }) => {
+                    if let Err(error) = apply_remote_candidates(
+                        &peer,
+                        &session_id,
+                        generation,
+                        &init.peer_device,
+                        candidates,
+                    )
+                    .await
+                    {
+                        fail(&tx, session_id.clone(), error.to_string()).await;
+                        let _ = peer.close().await;
+                        return;
+                    }
+                }
+                Some(SessionCmd::ListenerReady { .. })
+                | Some(SessionCmd::ConnectorReady { .. })
+                | Some(SessionCmd::SendPing { .. })
+                | Some(SessionCmd::SendPong { .. })
+                | Some(SessionCmd::RefreshTurn { .. }) => {}
             },
             () = tokio::time::sleep_until(deadline) => {
                 tracing::debug!(
@@ -4519,28 +4640,60 @@ async fn run_connector_driver(
         peer_device = %init.peer_device,
         "wait_connected started"
     );
-    let connected = tokio::select! {
-        biased;
-        () = cancel.cancelled() => {
-            tracing::debug!(
-                session_id = %session_id,
-                generation = generation.get(),
-                "session cancelled while waiting for RTC transport connection"
-            );
-            Err(EngineError::Negotiation("session cancelled".into()))
-        }
-        result = tokio::time::timeout_at(deadline, peer.wait_connected()) => match result {
-            Ok(result) => result,
-            Err(_) => {
+    let connected = loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
                 tracing::debug!(
                     session_id = %session_id,
                     generation = generation.get(),
-                    peer_device = %init.peer_device,
-                    "handshake deadline reached waiting for RTC transport connection"
+                    "session cancelled while waiting for RTC transport connection"
                 );
-                Err(EngineError::Negotiation("handshake timed out".into()))
+                break Err(EngineError::Negotiation("session cancelled".into()));
             }
-        },
+            command = cmd_rx.recv() => match command {
+                Some(SessionCmd::RemoteCandidates { candidates }) => {
+                    if let Err(error) = apply_remote_candidates(
+                        &peer,
+                        &session_id,
+                        generation,
+                        &init.peer_device,
+                        candidates,
+                    )
+                    .await
+                    {
+                        break Err(error);
+                    }
+                }
+                Some(SessionCmd::Close) | None => {
+                    tracing::debug!(
+                        session_id = %session_id,
+                        generation = generation.get(),
+                        "session closed while waiting for RTC transport connection"
+                    );
+                    let _ = peer.close().await;
+                    return;
+                }
+                Some(SessionCmd::RemoteAnswer { .. })
+                | Some(SessionCmd::ConnectorReady { .. })
+                | Some(SessionCmd::ListenerReady { .. })
+                | Some(SessionCmd::SendPing { .. })
+                | Some(SessionCmd::SendPong { .. })
+                | Some(SessionCmd::RefreshTurn { .. }) => {}
+            },
+            result = tokio::time::timeout_at(deadline, peer.wait_connected()) => break match result {
+                Ok(result) => result,
+                Err(_) => {
+                    tracing::debug!(
+                        session_id = %session_id,
+                        generation = generation.get(),
+                        peer_device = %init.peer_device,
+                        "handshake deadline reached waiting for RTC transport connection"
+                    );
+                    Err(EngineError::Negotiation("handshake timed out".into()))
+                }
+            },
+        }
     };
     match &connected {
         Ok(()) => tracing::debug!(
@@ -4637,29 +4790,61 @@ async fn run_connector_driver(
         peer_device = %init.peer_device,
         "waiting for control channel"
     );
-    let control = tokio::select! {
-        biased;
-        () = cancel.cancelled() => {
-            tracing::debug!(
-                session_id = %session_id,
-                generation = generation.get(),
-                "session cancelled while waiting for control channel"
-            );
-            let _ = peer.close().await;
-            return;
-        }
-        result = tokio::time::timeout_at(deadline, peer.control_channel()) => match result {
-            Ok(result) => result,
-            Err(_) => {
+    let control = loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
                 tracing::debug!(
                     session_id = %session_id,
                     generation = generation.get(),
-                    peer_device = %init.peer_device,
-                    "handshake deadline reached waiting for control channel"
+                    "session cancelled while waiting for control channel"
                 );
-                Err(EngineError::Negotiation("control channel timed out".into()))
+                let _ = peer.close().await;
+                return;
             }
-        },
+            command = cmd_rx.recv() => match command {
+                Some(SessionCmd::RemoteCandidates { candidates }) => {
+                    if let Err(error) = apply_remote_candidates(
+                        &peer,
+                        &session_id,
+                        generation,
+                        &init.peer_device,
+                        candidates,
+                    )
+                    .await
+                    {
+                        break Err(error);
+                    }
+                }
+                Some(SessionCmd::Close) | None => {
+                    tracing::debug!(
+                        session_id = %session_id,
+                        generation = generation.get(),
+                        "session closed while waiting for control channel"
+                    );
+                    let _ = peer.close().await;
+                    return;
+                }
+                Some(SessionCmd::RemoteAnswer { .. })
+                | Some(SessionCmd::ConnectorReady { .. })
+                | Some(SessionCmd::ListenerReady { .. })
+                | Some(SessionCmd::SendPing { .. })
+                | Some(SessionCmd::SendPong { .. })
+                | Some(SessionCmd::RefreshTurn { .. }) => {}
+            },
+            result = tokio::time::timeout_at(deadline, peer.control_channel()) => break match result {
+                Ok(result) => result,
+                Err(_) => {
+                    tracing::debug!(
+                        session_id = %session_id,
+                        generation = generation.get(),
+                        peer_device = %init.peer_device,
+                        "handshake deadline reached waiting for control channel"
+                    );
+                    Err(EngineError::Negotiation("control channel timed out".into()))
+                }
+            },
+        }
     };
     let control = match control {
         Ok(control) => {
@@ -4762,7 +4947,26 @@ async fn run_connector_driver(
                         let _ = send_control(&control, &message).await;
                     }
                 }
-                Some(_) => {}
+                Some(SessionCmd::RemoteCandidates { candidates }) => {
+                    if let Err(error) = apply_remote_candidates(
+                        &peer,
+                        &session_id,
+                        generation,
+                        &init.peer_device,
+                        candidates,
+                    )
+                    .await
+                    {
+                        fail(&tx, session_id.clone(), error.to_string()).await;
+                        let _ = peer.close().await;
+                        return;
+                    }
+                }
+                Some(SessionCmd::RemoteAnswer { .. })
+                | Some(SessionCmd::ConnectorReady { .. })
+                | Some(SessionCmd::ListenerReady { .. })
+                | Some(SessionCmd::SendPing { .. })
+                | Some(SessionCmd::RefreshTurn { .. }) => {}
             },
             received = control.recv() => match received {
                 Ok(Some(bytes)) => match ControlMessage::decode(&bytes) {
@@ -4974,7 +5178,23 @@ async fn run_connector_driver(
                         break;
                     }
                 }
-                Some(_) => {}
+                Some(SessionCmd::RemoteCandidates { candidates }) => {
+                    if let Err(error) = apply_remote_candidates(
+                        &peer,
+                        &session_id,
+                        generation,
+                        &init.peer_device,
+                        candidates,
+                    )
+                    .await
+                    {
+                        fail(&tx, session_id.clone(), error.to_string()).await;
+                        break;
+                    }
+                }
+                Some(SessionCmd::RemoteAnswer { .. })
+                | Some(SessionCmd::ListenerReady { .. })
+                | Some(SessionCmd::SendPing { .. }) => {}
             },
             received = control.recv() => match received {
                 Ok(Some(bytes)) => match ControlMessage::decode(&bytes) {
@@ -5286,28 +5506,60 @@ async fn run_listener_driver(
         handshake_timeout = ?init.handshake_timeout,
         "wait_connected started"
     );
-    let connected = tokio::select! {
-        biased;
-        () = cancel.cancelled() => {
-            tracing::debug!(
-                session_id = %session_id,
-                generation = generation.get(),
-                "session cancelled while waiting for RTC transport connection"
-            );
-            Err(EngineError::Negotiation("session cancelled".into()))
-        }
-        result = tokio::time::timeout_at(deadline, peer.wait_connected()) => match result {
-            Ok(result) => result,
-            Err(_) => {
+    let connected = loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
                 tracing::debug!(
                     session_id = %session_id,
                     generation = generation.get(),
-                    peer_device = %init.peer,
-                    "handshake deadline reached waiting for RTC transport connection"
+                    "session cancelled while waiting for RTC transport connection"
                 );
-                Err(EngineError::Negotiation("handshake timed out".into()))
+                break Err(EngineError::Negotiation("session cancelled".into()));
             }
-        },
+            command = cmd_rx.recv() => match command {
+                Some(SessionCmd::RemoteCandidates { candidates }) => {
+                    if let Err(error) = apply_remote_candidates(
+                        &peer,
+                        &session_id,
+                        generation,
+                        &init.peer,
+                        candidates,
+                    )
+                    .await
+                    {
+                        break Err(error);
+                    }
+                }
+                Some(SessionCmd::Close) | None => {
+                    tracing::debug!(
+                        session_id = %session_id,
+                        generation = generation.get(),
+                        "session closed while waiting for RTC transport connection"
+                    );
+                    let _ = peer.close().await;
+                    return;
+                }
+                Some(SessionCmd::RemoteAnswer { .. })
+                | Some(SessionCmd::ConnectorReady { .. })
+                | Some(SessionCmd::ListenerReady { .. })
+                | Some(SessionCmd::SendPing { .. })
+                | Some(SessionCmd::SendPong { .. })
+                | Some(SessionCmd::RefreshTurn { .. }) => {}
+            },
+            result = tokio::time::timeout_at(deadline, peer.wait_connected()) => break match result {
+                Ok(result) => result,
+                Err(_) => {
+                    tracing::debug!(
+                        session_id = %session_id,
+                        generation = generation.get(),
+                        peer_device = %init.peer,
+                        "handshake deadline reached waiting for RTC transport connection"
+                    );
+                    Err(EngineError::Negotiation("handshake timed out".into()))
+                }
+            },
+        }
     };
     match &connected {
         Ok(()) => tracing::debug!(
@@ -5404,29 +5656,61 @@ async fn run_listener_driver(
         peer_device = %init.peer,
         "waiting for control channel"
     );
-    let control = tokio::select! {
-        biased;
-        () = cancel.cancelled() => {
-            tracing::debug!(
-                session_id = %session_id,
-                generation = generation.get(),
-                "session cancelled while waiting for control channel"
-            );
-            let _ = peer.close().await;
-            return;
-        }
-        result = tokio::time::timeout_at(deadline, peer.control_channel()) => match result {
-            Ok(result) => result,
-            Err(_) => {
+    let control = loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
                 tracing::debug!(
                     session_id = %session_id,
                     generation = generation.get(),
-                    peer_device = %init.peer,
-                    "handshake deadline reached waiting for control channel"
+                    "session cancelled while waiting for control channel"
                 );
-                Err(EngineError::Negotiation("control channel timed out".into()))
+                let _ = peer.close().await;
+                return;
             }
-        },
+            command = cmd_rx.recv() => match command {
+                Some(SessionCmd::RemoteCandidates { candidates }) => {
+                    if let Err(error) = apply_remote_candidates(
+                        &peer,
+                        &session_id,
+                        generation,
+                        &init.peer,
+                        candidates,
+                    )
+                    .await
+                    {
+                        break Err(error);
+                    }
+                }
+                Some(SessionCmd::Close) | None => {
+                    tracing::debug!(
+                        session_id = %session_id,
+                        generation = generation.get(),
+                        "session closed while waiting for control channel"
+                    );
+                    let _ = peer.close().await;
+                    return;
+                }
+                Some(SessionCmd::RemoteAnswer { .. })
+                | Some(SessionCmd::ConnectorReady { .. })
+                | Some(SessionCmd::ListenerReady { .. })
+                | Some(SessionCmd::SendPing { .. })
+                | Some(SessionCmd::SendPong { .. })
+                | Some(SessionCmd::RefreshTurn { .. }) => {}
+            },
+            result = tokio::time::timeout_at(deadline, peer.control_channel()) => break match result {
+                Ok(result) => result,
+                Err(_) => {
+                    tracing::debug!(
+                        session_id = %session_id,
+                        generation = generation.get(),
+                        peer_device = %init.peer,
+                        "handshake deadline reached waiting for control channel"
+                    );
+                    Err(EngineError::Negotiation("control channel timed out".into()))
+                }
+            },
+        }
     };
     let control = match control {
         Ok(control) => {
@@ -5479,7 +5763,27 @@ async fn run_listener_driver(
                     let _ = peer.close().await;
                     return;
                 }
-                Some(_) => {}
+                Some(SessionCmd::RemoteCandidates { candidates }) => {
+                    if let Err(error) = apply_remote_candidates(
+                        &peer,
+                        &session_id,
+                        generation,
+                        &init.peer,
+                        candidates,
+                    )
+                    .await
+                    {
+                        fail(&tx, session_id.clone(), error.to_string()).await;
+                        let _ = peer.close().await;
+                        return;
+                    }
+                }
+                Some(SessionCmd::RemoteAnswer { .. })
+                | Some(SessionCmd::ConnectorReady { .. })
+                | Some(SessionCmd::ListenerReady { .. })
+                | Some(SessionCmd::SendPing { .. })
+                | Some(SessionCmd::SendPong { .. })
+                | Some(SessionCmd::RefreshTurn { .. }) => {}
             },
             received = control.recv() => match received {
                 Ok(Some(bytes)) => match ControlMessage::decode(&bytes) {
@@ -5648,7 +5952,24 @@ async fn run_listener_driver(
                         let _ = send_control(&control, &message).await;
                     }
                 }
-                Some(_) => {}
+                Some(SessionCmd::RemoteCandidates { candidates }) => {
+                    if let Err(error) = apply_remote_candidates(
+                        &peer,
+                        &session_id,
+                        generation,
+                        &init.peer,
+                        candidates,
+                    )
+                    .await
+                    {
+                        fail(&tx, session_id.clone(), error.to_string()).await;
+                        let _ = peer.close().await;
+                        return;
+                    }
+                }
+                Some(SessionCmd::RemoteAnswer { .. })
+                | Some(SessionCmd::ConnectorReady { .. })
+                | Some(SessionCmd::RefreshTurn { .. }) => {}
             },
             received = control.recv() => match received {
                 Ok(Some(bytes)) => match ControlMessage::decode(&bytes) {
@@ -5871,7 +6192,23 @@ async fn run_listener_driver(
                         break;
                     }
                 }
-                Some(_) => {}
+                Some(SessionCmd::RemoteCandidates { candidates }) => {
+                    if let Err(error) = apply_remote_candidates(
+                        &peer,
+                        &session_id,
+                        generation,
+                        &init.peer,
+                        candidates,
+                    )
+                    .await
+                    {
+                        fail(&tx, session_id.clone(), error.to_string()).await;
+                        break;
+                    }
+                }
+                Some(SessionCmd::RemoteAnswer { .. })
+                | Some(SessionCmd::ConnectorReady { .. })
+                | Some(SessionCmd::ListenerReady { .. }) => {}
             },
             received = control.recv() => match received {
                 Ok(Some(bytes)) => match ControlMessage::decode(&bytes) {
