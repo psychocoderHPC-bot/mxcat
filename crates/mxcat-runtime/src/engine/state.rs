@@ -211,25 +211,28 @@ impl AuthState {
         self.audit_log = state.audit_log;
         self.device_trust = state.device_trust;
         self.device_trust_dirty = false;
-        // A persisted verification reset already revoked implicit trust for
-        // that device; fail closed even if a stale approval record survived.
-        let reset_ids: BTreeSet<String> = self
-            .device_trust
-            .devices
-            .iter()
-            .filter(|record| record.verification_reset)
-            .map(|record| record.device_id.clone())
-            .collect();
-        self.approvals.approved_devices.retain(|device| {
-            !reset_ids.contains(&device.device_id)
-                && !device
-                    .delegated_by
-                    .as_ref()
-                    .is_some_and(|approver| reset_ids.contains(approver))
+        // Enforce the design section 4.2 provenance chain on restore: an
+        // approver must be a directly approved local root whose pinned key
+        // matches persisted continuity state, and delegated grants derived
+        // from anything else (including reset/unverified/chained approvers)
+        // fail closed before any session or command can observe them.
+        let trust = &self.device_trust;
+        sanitize_approval_provenance(&mut self.approvals, |device_id, fingerprint| {
+            match trust.get(device_id) {
+                // Older profiles may not yet have a continuity record; the
+                // directory reconcilers revalidate against live key state.
+                None => true,
+                Some(record) => {
+                    !record.verification_reset
+                        && record.verified
+                        && record
+                            .key
+                            .as_deref()
+                            .and_then(|key| DeviceKey::parse(key).ok())
+                            .is_some_and(|key| key.short_fingerprint() == fingerprint)
+                }
+            }
         });
-        self.approvals
-            .approvers
-            .retain(|approver| !reset_ids.contains(&approver.device_id));
         self.devices.clear();
         self.adapter = None;
         self.pending_requests.clear();
@@ -414,6 +417,27 @@ impl AuthState {
     /// Whether `device_id` holds local approval pinned to `fingerprint`.
     pub fn is_approved_with_fingerprint(&self, device_id: &str, fingerprint: &str) -> bool {
         !fingerprint.is_empty() && self.approved_key_fingerprint(device_id) == Some(fingerprint)
+    }
+
+    /// Whether `device_id` holds a direct, non-delegated local approval pinned
+    /// to `fingerprint`. Only such local roots may act as delegated approvers
+    /// (design section 4.2: approver privileges are never transitive).
+    pub fn is_root_approved_with_fingerprint(&self, device_id: &str, fingerprint: &str) -> bool {
+        !fingerprint.is_empty()
+            && self.approvals.approved_devices.iter().any(|device| {
+                device.device_id == device_id
+                    && device.delegated_by.is_none()
+                    && device.key_fingerprint == fingerprint
+            })
+    }
+
+    /// Whether `device_id` is an active root approver pinned to `fingerprint`
+    /// and not under verification reset.
+    pub fn is_active_approver_with_fingerprint(&self, device_id: &str, fingerprint: &str) -> bool {
+        !fingerprint.is_empty()
+            && !self.device_trust.is_reset(device_id)
+            && self.approver_key_fingerprint(device_id) == Some(fingerprint)
+            && self.is_root_approved_with_fingerprint(device_id, fingerprint)
     }
 
     /// Local device key fingerprint from the live identity or device snapshot.
@@ -703,57 +727,47 @@ impl AuthState {
             .iter()
             .map(|device| (device.device_id.as_str(), device))
             .collect();
-        let mut changed = false;
-        let mut retained = Vec::with_capacity(self.approvals.approved_devices.len());
-        for approval in &self.approvals.approved_devices {
-            let Some(device) = map.get(approval.device_id.as_str()) else {
-                // A device missing from the authoritative directory fails
-                // closed: no approval may survive a removal or unknown device.
-                changed = true;
-                continue;
-            };
-            let fingerprint_matches = device.key.as_deref().and_then(|key| {
-                DeviceKey::parse(key)
-                    .ok()
-                    .map(|key| key.short_fingerprint())
-            }) == Some(approval.key_fingerprint.clone());
-            let delegated_ok = match &approval.delegated_by {
-                None => true,
-                Some(approver) => {
-                    !self.device_trust.is_reset(approver)
-                        && self.approvals.approvers.iter().any(|record| {
-                            record.device_id == *approver
-                                && map.get(approver.as_str()).is_some_and(|approver_device| {
-                                    approver_device.verified
-                                        && approver_device
-                                            .key
-                                            .as_deref()
-                                            .and_then(|key| DeviceKey::parse(key).ok())
-                                            .map(|key| key.short_fingerprint())
-                                            == Some(record.key_fingerprint.clone())
-                                })
-                        })
-                }
-            };
-            if device.verified
-                && fingerprint_matches
-                && delegated_ok
-                && !self.device_trust.is_reset(&approval.device_id)
-            {
-                retained.push(approval.clone());
-            } else {
-                changed = true;
-            }
-        }
+        let previous_approvers: BTreeSet<String> = self
+            .approvals
+            .approvers
+            .iter()
+            .map(|approver| approver.device_id.clone())
+            .collect();
+        let trust = &self.device_trust;
+        let changed_ids =
+            sanitize_approval_provenance(&mut self.approvals, |device_id, fingerprint| {
+                !trust.is_reset(device_id)
+                    && map.get(device_id).is_some_and(|device| {
+                        device.verified
+                            && device
+                                .key
+                                .as_deref()
+                                .and_then(|key| DeviceKey::parse(key).ok())
+                                .is_some_and(|key| key.short_fingerprint() == fingerprint)
+                    })
+            });
+        let changed = !changed_ids.is_empty();
         if changed {
-            self.approvals.approved_devices = retained;
-            let approved_ids: std::collections::BTreeSet<String> = self
+            let approved_ids: BTreeSet<String> = self
                 .approvals
                 .approved_devices
                 .iter()
                 .map(|device| device.device_id.clone())
                 .collect();
             if let Some(adapter) = self.adapter.as_mut() {
+                for approver_id in previous_approvers {
+                    if !self
+                        .approvals
+                        .approvers
+                        .iter()
+                        .any(|approver| approver.device_id == approver_id)
+                        && let Ok(device_id) = MatrixDeviceId::parse(&approver_id)
+                    {
+                        let _ = adapter
+                            .enrollment
+                            .remove_approver(&mut adapter.directory, &device_id);
+                    }
+                }
                 let directory_ids: Vec<MatrixDeviceId> = adapter
                     .directory
                     .list()
@@ -1131,15 +1145,31 @@ impl AuthState {
         self.sweep_pending(now);
         let request = self
             .pending_requests
-            .remove(request_id)
+            .get(request_id)
+            .cloned()
             .ok_or_else(|| EngineError::NotFound("unknown approval request".into()))?;
-        self.mark_closed(request_id, "approved");
         let delegated_by =
             if self.own_device_id().as_deref() == Some(request.approver_device.as_str()) {
                 None
             } else {
                 Some(request.approver_device.clone())
             };
+        if let Some(approver) = &delegated_by {
+            let fingerprint = if request.approver_key_fingerprint.is_empty() {
+                self.approver_key_fingerprint(approver)
+                    .unwrap_or_default()
+                    .to_owned()
+            } else {
+                request.approver_key_fingerprint.clone()
+            };
+            if !self.is_active_approver_with_fingerprint(approver, &fingerprint) {
+                return Err(EngineError::AuthDenied(
+                    "delegated approver is not an active directly approved root".into(),
+                ));
+            }
+        }
+        self.pending_requests.remove(request_id);
+        self.mark_closed(request_id, "approved");
         self.approvals
             .approved_devices
             .retain(|device| device.device_id != request.requester_device);
@@ -1241,6 +1271,60 @@ fn confirmation_phrase(
         &text[8..12],
         &text[12..16]
     )
+}
+
+/// Enforce the design section 4.2 approval provenance chain.
+///
+/// An approver must be a locally directly approved (non-delegated) root whose
+/// pinned fingerprint matches both its direct approval and the supplied live
+/// device check. A delegated grant survives only when its `delegated_by`
+/// approver is such an active root approver. Invalid approver records, their
+/// own approvals, and all grants derived from them are removed so approver
+/// authority can never be transitive. Returns every affected device id so
+/// callers can persist, sync and revoke the sanitized result.
+pub(crate) fn sanitize_approval_provenance(
+    approvals: &mut ApprovalState,
+    mut device_ok: impl FnMut(&str, &str) -> bool,
+) -> BTreeSet<String> {
+    let mut root_approvers = BTreeSet::new();
+    for approver in &approvals.approvers {
+        let fingerprint = approver.key_fingerprint.as_str();
+        let valid = !fingerprint.is_empty()
+            && approvals.approved_devices.iter().any(|device| {
+                device.device_id == approver.device_id
+                    && device.delegated_by.is_none()
+                    && device.key_fingerprint == fingerprint
+            })
+            && device_ok(&approver.device_id, fingerprint);
+        if valid {
+            root_approvers.insert(approver.device_id.clone());
+        }
+    }
+    let invalid_approvers: BTreeSet<String> = approvals
+        .approvers
+        .iter()
+        .filter(|approver| !root_approvers.contains(&approver.device_id))
+        .map(|approver| approver.device_id.clone())
+        .collect();
+    let mut changed = invalid_approvers.clone();
+    approvals
+        .approvers
+        .retain(|approver| root_approvers.contains(&approver.device_id));
+    let mut retained = Vec::with_capacity(approvals.approved_devices.len());
+    for approval in &approvals.approved_devices {
+        let mut valid = !invalid_approvers.contains(&approval.device_id)
+            && device_ok(&approval.device_id, &approval.key_fingerprint);
+        if valid && let Some(approver) = &approval.delegated_by {
+            valid = approver != &approval.device_id && root_approvers.contains(approver);
+        }
+        if valid {
+            retained.push(approval.clone());
+        } else {
+            changed.insert(approval.device_id.clone());
+        }
+    }
+    approvals.approved_devices = retained;
+    changed
 }
 
 /// Add an approver record from a directory device.
@@ -1963,11 +2047,13 @@ mod tests {
     #[test]
     fn restore_removes_grants_derived_from_reset_approver() {
         let mut state = AuthState::new();
+        let admin_key = DeviceKey::parse("curve-key-ADMIN").unwrap();
+        let admin_fp = admin_key.short_fingerprint();
         let trust = DeviceTrustState {
             schema_version: 1,
             devices: vec![DeviceTrustRecord {
                 device_id: "ADMIN".into(),
-                key: Some("curve-key-ADMIN".into()),
+                key: Some(admin_key.as_str().to_owned()),
                 verified: false,
                 verification_reset: true,
             }],
@@ -1975,6 +2061,12 @@ mod tests {
         let approvals = ApprovalState {
             schema_version: 1,
             approved_devices: vec![
+                ApprovedDevice {
+                    device_id: "ADMIN".into(),
+                    key_fingerprint: admin_fp.clone(),
+                    delegated_by: None,
+                    approved_at_ms: 1,
+                },
                 ApprovedDevice {
                     device_id: "DERIVED".into(),
                     key_fingerprint: "derived-fp".into(),
@@ -1987,11 +2079,17 @@ mod tests {
                     delegated_by: None,
                     approved_at_ms: 1,
                 },
+                ApprovedDevice {
+                    device_id: "KEEP_APPROVER".into(),
+                    key_fingerprint: "keep-approver-fp".into(),
+                    delegated_by: None,
+                    approved_at_ms: 1,
+                },
             ],
             approvers: vec![
                 ApproverRecord {
                     device_id: "ADMIN".into(),
-                    key_fingerprint: "admin-fp".into(),
+                    key_fingerprint: admin_fp,
                     granted_at_ms: 1,
                 },
                 ApproverRecord {
@@ -2016,7 +2114,7 @@ mod tests {
             .iter()
             .map(|device| device.device_id.as_str())
             .collect();
-        assert_eq!(approved, vec!["KEEP"]);
+        assert_eq!(approved, vec!["KEEP", "KEEP_APPROVER"]);
         let approvers: Vec<&str> = state
             .approvals
             .approvers
@@ -2058,6 +2156,291 @@ mod tests {
         ];
         assert!(state.reconcile_approvals(&devices));
         assert!(state.approvals.approved_devices.is_empty());
+    }
+
+    #[test]
+    fn restore_drops_missing_and_chained_approver_grants_and_keeps_direct_delegation() {
+        let mut state = AuthState::new();
+        let admin_key = DeviceKey::parse("curve-key-ADMIN").unwrap();
+        let a_key = DeviceKey::parse("curve-key-A").unwrap();
+        let b_key = DeviceKey::parse("curve-key-B").unwrap();
+        let legit_key = DeviceKey::parse("curve-key-LEGIT").unwrap();
+        let missing_key = DeviceKey::parse("curve-key-MISSING").unwrap();
+        let trust = DeviceTrustState {
+            schema_version: 1,
+            devices: vec![
+                DeviceTrustRecord {
+                    device_id: "A".into(),
+                    key: Some(a_key.as_str().to_owned()),
+                    verified: true,
+                    verification_reset: false,
+                },
+                DeviceTrustRecord {
+                    device_id: "ADMIN".into(),
+                    key: Some(admin_key.as_str().to_owned()),
+                    verified: true,
+                    verification_reset: false,
+                },
+                DeviceTrustRecord {
+                    device_id: "B".into(),
+                    key: Some(b_key.as_str().to_owned()),
+                    verified: true,
+                    verification_reset: false,
+                },
+                DeviceTrustRecord {
+                    device_id: "LEGIT".into(),
+                    key: Some(legit_key.as_str().to_owned()),
+                    verified: true,
+                    verification_reset: false,
+                },
+                DeviceTrustRecord {
+                    device_id: "MISSING".into(),
+                    key: Some(missing_key.as_str().to_owned()),
+                    verified: true,
+                    verification_reset: false,
+                },
+            ],
+        };
+        state
+            .restore(RestoredState {
+                credentials: None,
+                approvals: ApprovalState {
+                    schema_version: 1,
+                    approved_devices: vec![
+                        ApprovedDevice {
+                            device_id: "ADMIN".into(),
+                            key_fingerprint: admin_key.short_fingerprint(),
+                            delegated_by: None,
+                            approved_at_ms: 1,
+                        },
+                        ApprovedDevice {
+                            device_id: "A".into(),
+                            key_fingerprint: a_key.short_fingerprint(),
+                            delegated_by: Some("ADMIN".into()),
+                            approved_at_ms: 1,
+                        },
+                        ApprovedDevice {
+                            device_id: "B".into(),
+                            key_fingerprint: b_key.short_fingerprint(),
+                            delegated_by: Some("A".into()),
+                            approved_at_ms: 1,
+                        },
+                        ApprovedDevice {
+                            device_id: "LEGIT".into(),
+                            key_fingerprint: legit_key.short_fingerprint(),
+                            delegated_by: Some("ADMIN".into()),
+                            approved_at_ms: 1,
+                        },
+                        ApprovedDevice {
+                            device_id: "MISSING".into(),
+                            key_fingerprint: missing_key.short_fingerprint(),
+                            delegated_by: Some("ABSENT".into()),
+                            approved_at_ms: 1,
+                        },
+                    ],
+                    approvers: vec![
+                        ApproverRecord {
+                            device_id: "ADMIN".into(),
+                            key_fingerprint: admin_key.short_fingerprint(),
+                            granted_at_ms: 1,
+                        },
+                        ApproverRecord {
+                            device_id: "A".into(),
+                            key_fingerprint: a_key.short_fingerprint(),
+                            granted_at_ms: 1,
+                        },
+                    ],
+                },
+                policies: ServicePolicyState::empty(),
+                audit_log: AuditLog::empty(),
+                device_trust: trust,
+            })
+            .unwrap();
+        let approved: Vec<&str> = state
+            .approvals
+            .approved_devices
+            .iter()
+            .map(|device| device.device_id.as_str())
+            .collect();
+        assert_eq!(approved, vec!["ADMIN", "LEGIT"]);
+        let approvers: Vec<&str> = state
+            .approvals
+            .approvers
+            .iter()
+            .map(|approver| approver.device_id.as_str())
+            .collect();
+        assert_eq!(approvers, vec!["ADMIN"]);
+    }
+
+    #[test]
+    fn reconcile_approvals_enforces_non_transitive_root_approver_provenance() {
+        let mut state = state_with_own_identity();
+        let admin_key = DeviceKey::parse("curve-key-ADMIN").unwrap();
+        let a_key = DeviceKey::parse("curve-key-A").unwrap();
+        let b_key = DeviceKey::parse("curve-key-B").unwrap();
+        let legit_key = DeviceKey::parse("curve-key-LEGIT").unwrap();
+        let unverified_key = DeviceKey::parse("curve-key-UNVERIFIED").unwrap();
+        state.approvals = ApprovalState {
+            schema_version: 1,
+            approved_devices: vec![
+                ApprovedDevice {
+                    device_id: "ADMIN".into(),
+                    key_fingerprint: admin_key.short_fingerprint(),
+                    delegated_by: None,
+                    approved_at_ms: 1,
+                },
+                ApprovedDevice {
+                    device_id: "A".into(),
+                    key_fingerprint: a_key.short_fingerprint(),
+                    delegated_by: Some("ADMIN".into()),
+                    approved_at_ms: 1,
+                },
+                ApprovedDevice {
+                    device_id: "B".into(),
+                    key_fingerprint: b_key.short_fingerprint(),
+                    delegated_by: Some("A".into()),
+                    approved_at_ms: 1,
+                },
+                ApprovedDevice {
+                    device_id: "LEGIT".into(),
+                    key_fingerprint: legit_key.short_fingerprint(),
+                    delegated_by: Some("ADMIN".into()),
+                    approved_at_ms: 1,
+                },
+                ApprovedDevice {
+                    device_id: "UNVERIFIED".into(),
+                    key_fingerprint: unverified_key.short_fingerprint(),
+                    delegated_by: None,
+                    approved_at_ms: 1,
+                },
+            ],
+            approvers: vec![
+                ApproverRecord {
+                    device_id: "ADMIN".into(),
+                    key_fingerprint: admin_key.short_fingerprint(),
+                    granted_at_ms: 1,
+                },
+                ApproverRecord {
+                    device_id: "A".into(),
+                    key_fingerprint: a_key.short_fingerprint(),
+                    granted_at_ms: 1,
+                },
+                ApproverRecord {
+                    device_id: "UNVERIFIED".into(),
+                    key_fingerprint: unverified_key.short_fingerprint(),
+                    granted_at_ms: 1,
+                },
+            ],
+        };
+        let devices = [
+            directory_device("ADMIN", &admin_key, true),
+            directory_device("A", &a_key, true),
+            directory_device("B", &b_key, true),
+            directory_device("LEGIT", &legit_key, true),
+            directory_device("UNVERIFIED", &unverified_key, false),
+        ];
+        assert!(state.reconcile_approvals(&devices));
+        let approved: Vec<&str> = state
+            .approvals
+            .approved_devices
+            .iter()
+            .map(|device| device.device_id.as_str())
+            .collect();
+        assert_eq!(approved, vec!["ADMIN", "LEGIT"]);
+        let approvers: Vec<&str> = state
+            .approvals
+            .approvers
+            .iter()
+            .map(|approver| approver.device_id.as_str())
+            .collect();
+        assert_eq!(approvers, vec!["ADMIN"]);
+    }
+
+    #[test]
+    fn approve_pending_rejects_chained_and_missing_approver_authority() {
+        let mut state = state_with_own_identity();
+        let admin_key = DeviceKey::parse("curve-key-ADMIN").unwrap();
+        let a_key = DeviceKey::parse("curve-key-A").unwrap();
+        let b_key = DeviceKey::parse("curve-key-B").unwrap();
+        let c_key = DeviceKey::parse("curve-key-C").unwrap();
+        state.approvals = ApprovalState {
+            schema_version: 1,
+            approved_devices: vec![
+                ApprovedDevice {
+                    device_id: "ADMIN".into(),
+                    key_fingerprint: admin_key.short_fingerprint(),
+                    delegated_by: None,
+                    approved_at_ms: 1,
+                },
+                ApprovedDevice {
+                    device_id: "A".into(),
+                    key_fingerprint: a_key.short_fingerprint(),
+                    delegated_by: Some("ADMIN".into()),
+                    approved_at_ms: 1,
+                },
+            ],
+            approvers: vec![
+                ApproverRecord {
+                    device_id: "ADMIN".into(),
+                    key_fingerprint: admin_key.short_fingerprint(),
+                    granted_at_ms: 1,
+                },
+                ApproverRecord {
+                    device_id: "A".into(),
+                    key_fingerprint: a_key.short_fingerprint(),
+                    granted_at_ms: 1,
+                },
+            ],
+        };
+        let boot_generation = state.boot_generation;
+        let make_request =
+            |requester: &str, key: &DeviceKey, approver: &str, fp: &str| PendingApproval {
+                request_id: String::new(),
+                requester_device: requester.to_owned(),
+                requester_key: key.as_str().to_owned(),
+                requester_key_fingerprint: key.short_fingerprint(),
+                approver_device: approver.to_owned(),
+                approver_key_fingerprint: fp.to_owned(),
+                listener_device: "WORK".to_owned(),
+                challenge: String::new(),
+                confirmation_phrase: String::new(),
+                boot_generation,
+                created_at_ms: 1_000,
+                expires_at_ms: 10_000,
+            };
+        let chained = state
+            .insert_pending_request(
+                make_request("B", &b_key, "A", &a_key.short_fingerprint()),
+                1_000,
+            )
+            .unwrap();
+        assert!(matches!(
+            state.approve_pending(&chained, 1_100),
+            Err(EngineError::AuthDenied(_))
+        ));
+        assert!(!state.is_approved("B"));
+        let missing = state
+            .insert_pending_request(make_request("C", &c_key, "ABSENT", "absent-fp"), 1_000)
+            .unwrap();
+        assert!(matches!(
+            state.approve_pending(&missing, 1_100),
+            Err(EngineError::AuthDenied(_))
+        ));
+        assert!(!state.is_approved("C"));
+        let legit = state
+            .insert_pending_request(
+                make_request("B", &b_key, "ADMIN", &admin_key.short_fingerprint()),
+                1_000,
+            )
+            .unwrap();
+        state.approve_pending(&legit, 1_100).unwrap();
+        let grant = state
+            .approvals
+            .approved_devices
+            .iter()
+            .find(|device| device.device_id == "B")
+            .expect("legitimate direct delegated grant");
+        assert_eq!(grant.delegated_by.as_deref(), Some("ADMIN"));
     }
 
     #[test]

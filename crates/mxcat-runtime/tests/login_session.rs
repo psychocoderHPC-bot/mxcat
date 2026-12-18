@@ -11,7 +11,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use engine_common::{EngineEnv, key_fingerprint, ready_client, spawn_engine_daemon};
+use engine_common::{
+    ControlledStore, EngineEnv, key_fingerprint, ready_client, spawn_engine_daemon,
+};
 use mxcat_protocol::{EnrollmentMessage, Message};
 use mxcat_runtime::engine::backend::BackendFuture;
 use mxcat_runtime::{
@@ -1556,6 +1558,109 @@ async fn refresh_single_owner_and_terminal_revocation() {
 
     cancel.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
+    let _ = env;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn credential_delete_failure_is_fail_closed_for_refresh_logout_and_restart() {
+    let env = EngineEnv::new("credential-delete-fail");
+    let paths = env.paths("default");
+    let provider = Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1));
+    let store_impl = ProfileStateStore::open(&paths, provider).expect("open store");
+    store_impl.unlock("passphrase").expect("unlock store");
+    store_impl
+        .save_credentials(&refreshed_credentials("STALE-TOKEN", 10))
+        .expect("seed credentials");
+    let inner: Arc<dyn StateStore> = Arc::new(store_impl);
+    let controlled = ControlledStore::new(inner.clone());
+    controlled.set_fail_delete_credentials(true);
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let backend = Arc::new(MockLoginBackend::new());
+    backend.push_refresh(RefreshOutcome::Terminal {
+        message: "oauth grant revoked".into(),
+    });
+    let backend_trait: SharedBackend = backend.clone();
+    let engine = Arc::new(RuntimeEngine::with_backends_and_clock(
+        backend_trait.clone(),
+        Arc::new(UnavailableRtcBackend),
+        clock.clone(),
+    ));
+    let cancel = CancellationToken::new();
+    let handle = spawn_engine_daemon(
+        DaemonConfig::new(paths.clone()).expect("daemon config"),
+        engine.clone(),
+        controlled.clone(),
+        cancel.clone(),
+    )
+    .await;
+    let mut client = ready_client(&paths).await;
+    let ctx = EngineContext {
+        profile: "default".into(),
+        paths: paths.clone(),
+        store: controlled.clone(),
+        connection_id: 1,
+        peer_uid: 1000,
+    };
+    let terminal_error = engine
+        .refresh_session(&ctx)
+        .await
+        .expect_err("terminal refresh clear must fail closed when deletion fails");
+    assert!(
+        matches!(
+            terminal_error,
+            EngineError::Storage(StoreError::CredentialsRevoked(_))
+        ),
+        "unexpected terminal error: {terminal_error:?}"
+    );
+    assert!(matches!(
+        inner.load_credentials(),
+        Err(StoreError::CredentialsRevoked(_))
+    ));
+    assert!(matches!(
+        inner.load_restored(),
+        Err(StoreError::CredentialsRevoked(_))
+    ));
+
+    let logout_error = client
+        .call(IpcRequest::Logout)
+        .await
+        .expect_err("logout must not report clean success after delete failure");
+    assert_eq!(logout_error.code, "STORAGE_FAILURE");
+    assert!(!logout_error.retryable);
+    assert!(
+        inner.credentials_revoked_reason().unwrap().is_some(),
+        "durable credential revocation marker must be present"
+    );
+
+    drop(client);
+    cancel.cancel();
+    let report = handle.await.unwrap().unwrap();
+    assert_eq!(report.remaining_tasks, 0);
+    assert!(wait_socket_gone(&paths).await);
+
+    let restarted = Arc::new(RuntimeEngine::with_backends_and_clock(
+        backend_trait,
+        Arc::new(UnavailableRtcBackend),
+        clock,
+    ));
+    let cancel2 = CancellationToken::new();
+    let handle2 = spawn_engine_daemon(
+        DaemonConfig::new(paths.clone()).expect("restart daemon config"),
+        restarted,
+        inner.clone(),
+        cancel2,
+    )
+    .await;
+    let startup = handle2.await.unwrap();
+    assert!(
+        matches!(
+            startup,
+            Err(mxcat_runtime::DaemonError::Store(
+                StoreError::CredentialsRevoked(_)
+            ))
+        ),
+        "restart must fail closed instead of restoring cleared credentials: {startup:?}"
+    );
     let _ = env;
 }
 

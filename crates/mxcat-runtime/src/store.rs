@@ -49,6 +49,9 @@ pub const AUDIT_FILE: &str = "audit.json";
 pub const DEVICE_TRUST_FILE: &str = "device_trust.json";
 /// Durable fail-closed poison marker written after approval persistence fails.
 pub const APPROVALS_POISON_FILE: &str = "approvals.poison";
+/// Durable fail-closed marker written when credential deletion fails during
+/// session clear so stale stored credentials cannot restore on restart.
+pub const CREDENTIALS_REVOKED_FILE: &str = "credentials.revoked";
 /// Maximum retained audit records in the bounded in-profile audit log.
 pub const MAX_AUDIT_RECORDS: usize = 512;
 /// Maximum retained device trust continuity records.
@@ -110,6 +113,10 @@ pub enum StoreError {
     /// Approval state could not be persisted and was marked unusable.
     #[error("approval state is poisoned after a persistence failure: {0}")]
     ApprovalStatePoisoned(String),
+    /// Credentials were cleared locally but deletion failed; stale stored
+    /// credentials must never be restored.
+    #[error("stored credentials were revoked after deletion failed: {0}")]
+    CredentialsRevoked(String),
     /// Platform lacks the required safe primitives.
     #[error("this platform is unsupported")]
     UnsupportedPlatform,
@@ -1415,6 +1422,19 @@ pub trait StateStore: Send + Sync {
     fn mark_approvals_poisoned(&self, _reason: &str) -> Result<(), StoreError> {
         Ok(())
     }
+    /// Durable reason when credential deletion failed during session clear.
+    fn credentials_revoked_reason(&self) -> Result<Option<String>, StoreError> {
+        Ok(None)
+    }
+    /// Persist a durable fail-closed credential revocation marker.
+    fn mark_credentials_revoked(&self, _reason: &str) -> Result<(), StoreError> {
+        Ok(())
+    }
+    /// Clear a credential revocation marker after credentials were removed or
+    /// replaced by a fresh login.
+    fn clear_credentials_revoked(&self) -> Result<(), StoreError> {
+        Ok(())
+    }
     /// Unlock a deferred key provider with a passphrase and verify that any
     /// existing encrypted credentials decrypt. Wrong passphrases fail closed.
     fn unlock(&self, _passphrase: &str) -> Result<(), StoreError> {
@@ -1432,6 +1452,9 @@ pub trait StateStore: Send + Sync {
     fn load_restored(&self) -> Result<RestoredState, StoreError> {
         if let Some(reason) = self.approval_poison_reason()? {
             return Err(StoreError::ApprovalStatePoisoned(reason));
+        }
+        if let Some(reason) = self.credentials_revoked_reason()? {
+            return Err(StoreError::CredentialsRevoked(reason));
         }
         Ok(RestoredState {
             credentials: self.load_credentials()?,
@@ -1539,10 +1562,17 @@ impl ProfileStateStore {
     fn approval_poison_path(&self) -> PathBuf {
         self.root.join(APPROVALS_POISON_FILE)
     }
+
+    fn credentials_revoked_path(&self) -> PathBuf {
+        self.root.join(CREDENTIALS_REVOKED_FILE)
+    }
 }
 
 impl StateStore for ProfileStateStore {
     fn load_credentials(&self) -> Result<Option<StoredCredentials>, StoreError> {
+        if let Some(reason) = self.credentials_revoked_reason()? {
+            return Err(StoreError::CredentialsRevoked(reason));
+        }
         if self.is_locked() {
             return Ok(None);
         }
@@ -1554,10 +1584,14 @@ impl StateStore for ProfileStateStore {
         credentials.validate()?;
         let bytes = serde_json::to_vec(&credentials).map_err(|_| StoreError::Corrupt)?;
         self.secrets.save(CREDENTIALS_ENTRY, &bytes)?;
+        self.clear_credentials_revoked()?;
         Ok(())
     }
 
     fn unlock(&self, passphrase: &str) -> Result<(), StoreError> {
+        if let Some(reason) = self.credentials_revoked_reason()? {
+            return Err(StoreError::CredentialsRevoked(reason));
+        }
         self.key_provider.unlock(passphrase)?;
         if self.credential_file_exists() {
             match self.read_credentials_raw() {
@@ -1582,6 +1616,7 @@ impl StateStore for ProfileStateStore {
 
     fn delete_credentials(&self) -> Result<(), StoreError> {
         self.secrets.delete(CREDENTIALS_ENTRY)?;
+        self.clear_credentials_revoked()?;
         Ok(())
     }
 
@@ -1675,6 +1710,45 @@ impl StateStore for ProfileStateStore {
         }
         atomic_write_private(&self.approval_poison_path(), &reason.as_bytes()[..end])
     }
+
+    fn credentials_revoked_reason(&self) -> Result<Option<String>, StoreError> {
+        let Some(bytes) = read_private_bytes(&self.credentials_revoked_path())? else {
+            return Ok(None);
+        };
+        let reason = String::from_utf8_lossy(&bytes).trim().to_owned();
+        Ok(Some(if reason.is_empty() {
+            "credential deletion previously failed during session clear".to_owned()
+        } else {
+            reason
+        }))
+    }
+
+    fn mark_credentials_revoked(&self, reason: &str) -> Result<(), StoreError> {
+        let byte_limit = reason.len().min(512);
+        let mut end = byte_limit;
+        while end > 0 && !reason.is_char_boundary(end) {
+            end -= 1;
+        }
+        atomic_write_private(&self.credentials_revoked_path(), &reason.as_bytes()[..end])
+    }
+
+    fn clear_credentials_revoked(&self) -> Result<(), StoreError> {
+        let path = self.credentials_revoked_path();
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(StoreError::Symlink);
+                }
+                if !meta.is_file() {
+                    return Err(StoreError::NotRegularFile);
+                }
+                fs::remove_file(&path)?;
+                Ok(())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
 }
 
 /// In-memory state store used by unit tests and fake engines. It still uses
@@ -1692,6 +1766,7 @@ struct MemoryState {
     audit_log: AuditLog,
     device_trust: DeviceTrustState,
     approval_poison: Option<String>,
+    credentials_revoked: Option<String>,
 }
 
 impl MemoryStateStore {
@@ -1703,17 +1778,25 @@ impl MemoryStateStore {
 
 impl StateStore for MemoryStateStore {
     fn load_credentials(&self) -> Result<Option<StoredCredentials>, StoreError> {
-        Ok(self.inner.lock().unwrap().credentials.clone())
+        let guard = self.inner.lock().unwrap();
+        if let Some(reason) = guard.credentials_revoked.clone() {
+            return Err(StoreError::CredentialsRevoked(reason));
+        }
+        Ok(guard.credentials.clone())
     }
 
     fn save_credentials(&self, credentials: &StoredCredentials) -> Result<(), StoreError> {
         credentials.validate()?;
-        self.inner.lock().unwrap().credentials = Some(credentials.clone());
+        let mut guard = self.inner.lock().unwrap();
+        guard.credentials = Some(credentials.clone());
+        guard.credentials_revoked = None;
         Ok(())
     }
 
     fn delete_credentials(&self) -> Result<(), StoreError> {
-        self.inner.lock().unwrap().credentials = None;
+        let mut guard = self.inner.lock().unwrap();
+        guard.credentials = None;
+        guard.credentials_revoked = None;
         Ok(())
     }
 
@@ -1788,6 +1871,23 @@ impl StateStore for MemoryStateStore {
         if guard.approval_poison.is_none() {
             guard.approval_poison = Some(reason.to_owned());
         }
+        Ok(())
+    }
+
+    fn credentials_revoked_reason(&self) -> Result<Option<String>, StoreError> {
+        Ok(self.inner.lock().unwrap().credentials_revoked.clone())
+    }
+
+    fn mark_credentials_revoked(&self, reason: &str) -> Result<(), StoreError> {
+        let mut guard = self.inner.lock().unwrap();
+        if guard.credentials_revoked.is_none() {
+            guard.credentials_revoked = Some(reason.to_owned());
+        }
+        Ok(())
+    }
+
+    fn clear_credentials_revoked(&self) -> Result<(), StoreError> {
+        self.inner.lock().unwrap().credentials_revoked = None;
         Ok(())
     }
 }

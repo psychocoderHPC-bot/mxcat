@@ -186,8 +186,11 @@ fn matrix_server_name(user: &str) -> Result<ServerName, EngineError> {
     ServerName::parse(server).map_err(|err| EngineError::InvalidRequest(err.to_string()))
 }
 
-async fn delete_local_session(ctx: &EngineContext, inner: &Arc<EngineInner>) {
-    let _ = inner.clear_session(ctx.store.as_ref()).await;
+async fn delete_local_session(
+    ctx: &EngineContext,
+    inner: &Arc<EngineInner>,
+) -> Result<(), EngineError> {
+    inner.clear_session(ctx.store.as_ref()).await.map(|_| ())
 }
 
 fn validate_login_success(
@@ -511,7 +514,7 @@ async fn login_poll(
             let denied = matches!(result, Err(EngineError::LoginDenied(_)));
             let _ = inner.backend.cancel_login().await;
             if denied {
-                delete_local_session(ctx, inner).await;
+                delete_local_session(ctx, inner).await?;
             }
         }
         return result;
@@ -546,7 +549,7 @@ async fn login_poll(
             *guard = None;
             drop(guard);
             let _ = inner.backend.cancel_login().await;
-            delete_local_session(ctx, inner).await;
+            delete_local_session(ctx, inner).await?;
             Err(EngineError::LoginDenied("authorization was denied".into()))
         }
         LoginPollOutcome::ExpiredToken => {
@@ -562,7 +565,7 @@ async fn login_poll(
             *guard = None;
             drop(guard);
             let _ = inner.backend.cancel_login().await;
-            delete_local_session(ctx, inner).await;
+            delete_local_session(ctx, inner).await?;
             Err(EngineError::LoginAccountMismatch(
                 "authorization returned a different account or device; session cancelled".into(),
             ))
@@ -581,7 +584,7 @@ async fn login_poll(
                 *guard = None;
                 drop(guard);
                 let _ = inner.backend.cancel_login().await;
-                delete_local_session(ctx, inner).await;
+                delete_local_session(ctx, inner).await?;
                 return Err(error);
             }
             let user = pending.user.clone();
@@ -595,7 +598,7 @@ async fn login_poll(
             if let Err(error) = ctx.store.save_credentials(&credentials) {
                 let _ = inner.backend.logout().await;
                 let _ = inner.backend.cancel_login().await;
-                delete_local_session(ctx, inner).await;
+                delete_local_session(ctx, inner).await?;
                 return Err(EngineError::Storage(error));
             }
             let own_identity = inner.backend.own_identity().or_else(|| {
@@ -681,7 +684,7 @@ async fn unlock(
     let identity = match inner.backend.restore_session(request).await {
         Ok(identity) => identity,
         Err(EngineError::LoginRequired(message)) | Err(EngineError::AccountMismatch(message)) => {
-            delete_local_session(ctx, inner).await;
+            delete_local_session(ctx, inner).await?;
             return Err(EngineError::LoginRequired(message));
         }
         Err(error) => return Err(error),
@@ -1229,7 +1232,7 @@ async fn logout(
     // approval gate before actor cleanup or remote network I/O. An in-flight
     // decision fetch can then only observe a stale epoch or missing
     // credentials and must drop its result.
-    let had_credentials = inner.clear_session(ctx.store.as_ref()).await;
+    let clear_result = inner.clear_session(ctx.store.as_ref()).await;
     let (reply_tx, reply_rx) = oneshot::channel();
     actor_tx
         .send(ActorMsg::Logout { reply: reply_tx })
@@ -1237,6 +1240,12 @@ async fn logout(
         .map_err(|_| EngineError::Daemon("engine actor stopped".into()))?;
     let _ = reply_rx.await;
     let mut remote_invalidation_incomplete = true;
+    // On a cleanup error the in-memory session was still cleared; attempt the
+    // remote logout fail-closed before propagating the storage failure.
+    let had_credentials = match &clear_result {
+        Ok(had_credentials) => *had_credentials,
+        Err(_) => true,
+    };
     if had_credentials {
         match inner.backend.logout().await {
             Ok(()) => remote_invalidation_incomplete = false,
@@ -1245,6 +1254,7 @@ async fn logout(
             }
         }
     }
+    clear_result?;
     Ok(IpcResult::LoggedOut {
         remote_invalidation_incomplete,
     })
@@ -1468,9 +1478,11 @@ async fn approver_add(
             .ok_or_else(|| {
                 EngineError::TrustRequired("approver device has no pinned key".into())
             })?;
-        if !auth.is_approved(device) {
+        if auth.device_trust.is_reset(device)
+            || !auth.is_root_approved_with_fingerprint(device, &record.key_fingerprint)
+        {
             return Err(EngineError::TrustRequired(
-                "approver device must already be trusted locally".into(),
+                "approver device must already be directly approved locally".into(),
             ));
         }
         let adapter = auth.ensure_adapter()?;
@@ -1685,6 +1697,13 @@ fn validate_local_approver(
             "approver identity key changed since the request".into(),
         ));
     }
+    if auth.is_approver(&own_device)
+        && !auth.is_active_approver_with_fingerprint(&own_device, &own_fp)
+    {
+        return Err(EngineError::AuthDenied(
+            "approver authority is not a directly approved local root".into(),
+        ));
+    }
     Ok((own_device, own_fp))
 }
 
@@ -1740,9 +1759,12 @@ async fn approve(
             validate_local_approver(inner, &auth, &pending_snapshot).or_else(|error| {
                 if let Some(fp) = backend_fp.clone() {
                     let own = auth.own_device_id().unwrap_or_default();
+                    let active = !auth.is_approver(&own)
+                        || auth.is_active_approver_with_fingerprint(&own, &fp);
                     if pending_snapshot.approver_device == own
                         && !pending_snapshot.approver_key_fingerprint.is_empty()
                         && pending_snapshot.approver_key_fingerprint == fp
+                        && active
                     {
                         return Ok((own, fp));
                     }
@@ -1855,9 +1877,12 @@ async fn deny(
             validate_local_approver(inner, &auth, &pending_snapshot).or_else(|error| {
                 if let Some(fp) = backend_fp.clone() {
                     let own = auth.own_device_id().unwrap_or_default();
+                    let active = !auth.is_approver(&own)
+                        || auth.is_active_approver_with_fingerprint(&own, &fp);
                     if pending_snapshot.approver_device == own
                         && !pending_snapshot.approver_key_fingerprint.is_empty()
                         && pending_snapshot.approver_key_fingerprint == fp
+                        && active
                     {
                         return Ok((own, fp));
                     }

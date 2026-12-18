@@ -1070,6 +1070,7 @@ mod production {
         VerificationCancelKind, VerificationSnapshot, VerificationStatus,
     };
     use crate::engine::EngineError;
+    use crate::engine::state::sanitize_approval_provenance;
     use crate::store::{ApprovalState, CREDENTIALS_SCHEMA_VERSION, SecretText, StoredCredentials};
 
     const BROWSER_PKCE_EXPIRY_MS: u64 = 600_000;
@@ -1165,15 +1166,15 @@ mod production {
     }
 
     /// Drops every persisted approval or approver that is missing from the
-    /// current directory, revoked, no longer verified, or pinned to a different
-    /// key. Unknown/missing devices fail closed. Returns the affected ids so the
-    /// sync loop can persist removal and revoke sessions and pending attempts.
+    /// current directory, revoked, reset, no longer verified, pinned to a
+    /// different key, or violates the section 4.2 non-transitive approver
+    /// provenance chain. Unknown/missing devices fail closed. Returns the
+    /// affected ids so the sync loop persists removal and revokes sessions
+    /// and pending attempts.
     fn reconcile_approvals_with_directory(
         approvals: &mut ApprovalState,
         directory: &DeviceDirectory,
     ) -> (BTreeSet<String>, BTreeSet<String>) {
-        let mut revoked = BTreeSet::new();
-        let mut changed = BTreeSet::new();
         let record_matches = |device_id: &str, fingerprint: &str| {
             MatrixDeviceId::parse(device_id)
                 .ok()
@@ -1189,21 +1190,8 @@ mod production {
                             == Some(fingerprint)
                 })
         };
-        approvals.approved_devices.retain(|approval| {
-            let valid = record_matches(&approval.device_id, &approval.key_fingerprint);
-            if !valid {
-                revoked.insert(approval.device_id.clone());
-                changed.insert(approval.device_id.clone());
-            }
-            valid
-        });
-        for approver in &approvals.approvers {
-            if !record_matches(&approver.device_id, &approver.key_fingerprint) {
-                revoked.insert(approver.device_id.clone());
-                changed.insert(approver.device_id.clone());
-            }
-        }
-        (revoked, changed)
+        let changed = sanitize_approval_provenance(approvals, record_matches);
+        (changed.clone(), changed)
     }
 
     fn trust_refresh_from_revalidation(
@@ -2947,7 +2935,7 @@ mod production {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::store::{ApprovedDevice, CREDENTIALS_SCHEMA_VERSION};
+        use crate::store::{ApprovedDevice, ApproverRecord, CREDENTIALS_SCHEMA_VERSION};
         use mxcat_matrix::sdk::{SdkConfig, mark_store_poisoned, store_is_poisoned};
 
         #[test]
@@ -3070,6 +3058,102 @@ mod production {
             drop(restarted);
             drop(inner);
             let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn sync_loop_reconciler_enforces_non_transitive_approver_provenance() {
+            let admin_key = DeviceKey::parse("curve-key-admin").unwrap();
+            let a_key = DeviceKey::parse("curve-key-a").unwrap();
+            let b_key = DeviceKey::parse("curve-key-b").unwrap();
+            let legit_key = DeviceKey::parse("curve-key-legit").unwrap();
+            let missing_key = DeviceKey::parse("curve-key-missing").unwrap();
+            let mut directory = DeviceDirectory::new();
+            for (id, key) in [
+                ("ADMIN", &admin_key),
+                ("A", &a_key),
+                ("B", &b_key),
+                ("LEGIT", &legit_key),
+                ("MISSING", &missing_key),
+            ] {
+                directory.update_device(
+                    MatrixDeviceId::parse(id).unwrap(),
+                    None,
+                    Some(key.clone()),
+                    true,
+                    false,
+                );
+            }
+            let mut approvals = ApprovalState {
+                schema_version: 1,
+                approved_devices: vec![
+                    ApprovedDevice {
+                        device_id: "ADMIN".into(),
+                        key_fingerprint: admin_key.short_fingerprint(),
+                        delegated_by: None,
+                        approved_at_ms: 1,
+                    },
+                    ApprovedDevice {
+                        device_id: "A".into(),
+                        key_fingerprint: a_key.short_fingerprint(),
+                        delegated_by: Some("ADMIN".into()),
+                        approved_at_ms: 1,
+                    },
+                    ApprovedDevice {
+                        device_id: "B".into(),
+                        key_fingerprint: b_key.short_fingerprint(),
+                        delegated_by: Some("A".into()),
+                        approved_at_ms: 1,
+                    },
+                    ApprovedDevice {
+                        device_id: "LEGIT".into(),
+                        key_fingerprint: legit_key.short_fingerprint(),
+                        delegated_by: Some("ADMIN".into()),
+                        approved_at_ms: 1,
+                    },
+                    ApprovedDevice {
+                        device_id: "MISSING".into(),
+                        key_fingerprint: missing_key.short_fingerprint(),
+                        delegated_by: Some("ABSENT".into()),
+                        approved_at_ms: 1,
+                    },
+                ],
+                approvers: vec![
+                    ApproverRecord {
+                        device_id: "ADMIN".into(),
+                        key_fingerprint: admin_key.short_fingerprint(),
+                        granted_at_ms: 1,
+                    },
+                    ApproverRecord {
+                        device_id: "A".into(),
+                        key_fingerprint: a_key.short_fingerprint(),
+                        granted_at_ms: 1,
+                    },
+                ],
+            };
+            let (revoked, changed) = reconcile_approvals_with_directory(&mut approvals, &directory);
+            let approved: Vec<&str> = approvals
+                .approved_devices
+                .iter()
+                .map(|device| device.device_id.as_str())
+                .collect();
+            assert_eq!(approved, vec!["ADMIN", "LEGIT"]);
+            let approvers: Vec<&str> = approvals
+                .approvers
+                .iter()
+                .map(|approver| approver.device_id.as_str())
+                .collect();
+            assert_eq!(approvers, vec!["ADMIN"]);
+            for removed in ["A", "B", "MISSING"] {
+                assert!(changed.contains(removed), "changed missing {removed}");
+                assert!(revoked.contains(removed), "revoked missing {removed}");
+            }
+            assert!(!changed.contains("ADMIN"));
+            assert!(!changed.contains("LEGIT"));
+            let refresh = trust_refresh_from_revalidation(Vec::new(), Vec::new(), revoked, changed);
+            for removed in ["A", "B", "MISSING"] {
+                assert!(refresh.revoked_devices.iter().any(|id| id == removed));
+                assert!(refresh.changed_devices.iter().any(|id| id == removed));
+            }
         }
 
         #[test]

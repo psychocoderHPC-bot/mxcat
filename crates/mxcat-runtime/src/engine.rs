@@ -455,7 +455,7 @@ impl EngineInner {
         &self,
         store: &dyn StateStore,
         expected: Option<&StoredCredentials>,
-    ) -> bool {
+    ) -> Result<bool, EngineError> {
         let _operation = self.approval_gate.lock_raw().await;
         let cleared = {
             let mut auth = self.auth.lock().expect("auth mutex poisoned");
@@ -465,22 +465,36 @@ impl EngineInner {
                         && live.access_token.expose() == expected.access_token.expose()
                 });
                 if !matches {
-                    return false;
+                    return Ok(false);
                 }
             }
             auth.clear_session();
             true
         };
         if let Err(error) = store.delete_credentials() {
+            let reason = format!("credential deletion failed during session clear: {error}");
             tracing::debug!(%error, "failed to delete stored credentials during session clear");
+            if let Err(marker_error) = store.mark_credentials_revoked(&reason) {
+                tracing::error!(
+                    %marker_error,
+                    "failed to persist durable credential revocation marker"
+                );
+                // Last-resort durable fail-closed marker; never report a clean
+                // clear when stale credentials might still restore.
+                let _ = self.approval_gate.fail(reason, Some(store));
+                return Err(EngineError::Storage(error));
+            }
+            return Err(EngineError::Storage(
+                crate::store::StoreError::CredentialsRevoked(reason),
+            ));
         }
-        cleared
+        Ok(cleared)
     }
 
     /// Clear the local session, credentials and session-bound enrollment state
     /// under the approval gate, advancing the trust epoch. Works even after
     /// approval-state poisoning so cleanup remains fail-closed.
-    pub(crate) async fn clear_session(&self, store: &dyn StateStore) -> bool {
+    pub(crate) async fn clear_session(&self, store: &dyn StateStore) -> Result<bool, EngineError> {
         self.clear_session_matching(store, None).await
     }
 
@@ -490,7 +504,7 @@ impl EngineInner {
         &self,
         store: &dyn StateStore,
         expected: &StoredCredentials,
-    ) -> bool {
+    ) -> Result<bool, EngineError> {
         self.clear_session_matching(store, Some(expected)).await
     }
 }
@@ -732,10 +746,9 @@ impl RuntimeEngine {
                     && credentials.user_id == current.user_id
                     && credentials.device_id == current.device_id;
                 if !matches {
-                    let _ = self
-                        .inner
+                    self.inner
                         .clear_session_if_current(ctx.store.as_ref(), &current)
-                        .await;
+                        .await?;
                     return Err(EngineError::LoginAccountMismatch(
                         "session refresh changed account or device; login required".into(),
                     ));
@@ -778,10 +791,9 @@ impl RuntimeEngine {
                 Ok(credentials)
             }
             RefreshOutcome::Terminal { message } => {
-                let _ = self
-                    .inner
+                self.inner
                     .clear_session_if_current(ctx.store.as_ref(), &current)
-                    .await;
+                    .await?;
                 Err(EngineError::LoginRequired(format!(
                     "terminal session revocation: {message}; run mxcat login"
                 )))

@@ -3458,7 +3458,7 @@ impl Actor {
                     tracing::debug!("rejected enrollment request naming unauthorized approver");
                     return;
                 };
-                if !auth.is_approved_with_fingerprint(requested, &fp) {
+                if !auth.is_active_approver_with_fingerprint(requested, &fp) {
                     return;
                 }
                 (requested.to_owned(), fp)
@@ -3469,7 +3469,7 @@ impl Actor {
                 .min_by(|left, right| left.device_id.cmp(&right.device_id))
             {
                 let fingerprint = record.key_fingerprint.clone();
-                if !auth.is_approved_with_fingerprint(&record.device_id, &fingerprint) {
+                if !auth.is_active_approver_with_fingerprint(&record.device_id, &fingerprint) {
                     return;
                 }
                 (record.device_id.clone(), fingerprint)
@@ -3979,7 +3979,7 @@ impl Actor {
                 .map(str::to_owned);
             let approver_ok = approver_pinned.as_deref()
                 == Some(pending.approver_key_fingerprint.as_str())
-                && auth.is_approved_with_fingerprint(
+                && auth.is_active_approver_with_fingerprint(
                     &pending.approver_device,
                     &pending.approver_key_fingerprint,
                 )

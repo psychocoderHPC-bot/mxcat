@@ -934,6 +934,19 @@ impl IpcError {
                 );
                 err
             }
+            StoreError::CredentialsRevoked(_) => {
+                let mut err = Self::new(
+                    "STORAGE_FAILURE",
+                    error.to_string(),
+                    ExitStatus::DaemonOrStorage,
+                    false,
+                );
+                err.recovery = Some(
+                    "Remove or replace the profile store and log in again; stale credentials are revoked."
+                        .into(),
+                );
+                err
+            }
             _ => Self::new(
                 "STORAGE_FAILURE",
                 error.to_string(),

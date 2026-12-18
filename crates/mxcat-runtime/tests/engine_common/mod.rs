@@ -116,6 +116,7 @@ pub struct ControlledStore {
     fail_approval_save: AtomicBool,
     fail_audit_save: AtomicBool,
     fail_device_trust_save: AtomicBool,
+    fail_delete_credentials: AtomicBool,
     block: Arc<(Mutex<ControlledStoreBlock>, Condvar)>,
 }
 
@@ -126,8 +127,13 @@ impl ControlledStore {
             fail_approval_save: AtomicBool::new(false),
             fail_audit_save: AtomicBool::new(false),
             fail_device_trust_save: AtomicBool::new(false),
+            fail_delete_credentials: AtomicBool::new(false),
             block: Arc::new((Mutex::new(ControlledStoreBlock::default()), Condvar::new())),
         })
+    }
+
+    pub fn set_fail_delete_credentials(&self, fail: bool) {
+        self.fail_delete_credentials.store(fail, Ordering::SeqCst);
     }
 
     pub fn set_fail_approval_save(&self, fail: bool) {
@@ -200,6 +206,9 @@ impl StateStore for ControlledStore {
     }
 
     fn delete_credentials(&self) -> Result<(), StoreError> {
+        if self.fail_delete_credentials.load(Ordering::SeqCst) {
+            return Err(StoreError::Io("injected credential delete failure".into()));
+        }
         self.inner.delete_credentials()
     }
 
@@ -270,6 +279,18 @@ impl StateStore for ControlledStore {
 
     fn mark_approvals_poisoned(&self, reason: &str) -> Result<(), StoreError> {
         self.inner.mark_approvals_poisoned(reason)
+    }
+
+    fn credentials_revoked_reason(&self) -> Result<Option<String>, StoreError> {
+        self.inner.credentials_revoked_reason()
+    }
+
+    fn mark_credentials_revoked(&self, reason: &str) -> Result<(), StoreError> {
+        self.inner.mark_credentials_revoked(reason)
+    }
+
+    fn clear_credentials_revoked(&self) -> Result<(), StoreError> {
+        self.inner.clear_credentials_revoked()
     }
 }
 

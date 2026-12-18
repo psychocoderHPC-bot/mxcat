@@ -645,6 +645,12 @@ async fn restore_removes_reset_approver_derived_grant_on_disk_memory_and_backend
                         delegated_by: None,
                         approved_at_ms: 10,
                     },
+                    ApprovedDevice {
+                        device_id: "APPROVER2".into(),
+                        key_fingerprint: key_fingerprint(approver_key),
+                        delegated_by: None,
+                        approved_at_ms: 10,
+                    },
                 ],
                 approvers: vec![
                     ApproverRecord {
@@ -684,7 +690,7 @@ async fn restore_removes_reset_approver_derived_grant_on_disk_memory_and_backend
             .iter()
             .map(|device| device.device_id.as_str())
             .collect::<Vec<_>>(),
-        vec!["KEEP1"]
+        vec!["KEEP1", "APPROVER2"]
     );
     assert_eq!(
         disk.approvers
@@ -702,7 +708,7 @@ async fn restore_removes_reset_approver_derived_grant_on_disk_memory_and_backend
             .iter()
             .map(|device| device.device_id.as_str())
             .collect::<Vec<_>>(),
-        vec!["KEEP1"]
+        vec!["KEEP1", "APPROVER2"]
     );
     assert_eq!(
         synced

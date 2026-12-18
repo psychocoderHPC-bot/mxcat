@@ -354,6 +354,26 @@ async fn remote_approver_flow_over_encrypted_enrollment_events() {
         IpcResult::ApproverList { approvers } => assert_eq!(approvers, vec!["ADMIN".to_owned()]),
         other => panic!("expected approver list, got {other:?}"),
     }
+    // A delegated peer grant must never become approver authority.
+    let delegated_approver = trio
+        .work
+        .client
+        .call(IpcRequest::ApproverAdd {
+            device: "NEW".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(delegated_approver.code, "TRUST_REQUIRED");
+    match trio
+        .work
+        .client
+        .call(IpcRequest::ApproverList)
+        .await
+        .unwrap()
+    {
+        IpcResult::ApproverList { approvers } => assert_eq!(approvers, vec!["ADMIN".to_owned()]),
+        other => panic!("expected approver list, got {other:?}"),
+    }
 
     let work_audit = trio.work.store.load_audit_log().unwrap();
     let approved = work_audit

@@ -753,3 +753,52 @@ fn audit_log_is_versioned_bounded_atomic_and_excludes_secrets() {
     .unwrap();
     assert_eq!(store.load_audit_log(), Err(StoreError::Corrupt));
 }
+
+#[test]
+fn credential_revocation_marker_fails_closed_and_clears_on_delete_or_login() {
+    let env = TestEnv::new();
+    let paths = env.paths("default");
+    let store = ProfileStateStore::open(&paths, Arc::new(FastKeyProvider)).unwrap();
+    let credentials = sample_credentials("REVOKED-TOKEN");
+    store.save_credentials(&credentials).unwrap();
+    store
+        .mark_credentials_revoked("credential deletion failed")
+        .unwrap();
+    assert_eq!(
+        store.credentials_revoked_reason().unwrap().as_deref(),
+        Some("credential deletion failed")
+    );
+    assert!(matches!(
+        store.load_credentials(),
+        Err(StoreError::CredentialsRevoked(_))
+    ));
+    assert!(matches!(
+        store.load_restored(),
+        Err(StoreError::CredentialsRevoked(_))
+    ));
+    assert!(matches!(
+        store.unlock("passphrase"),
+        Err(StoreError::CredentialsRevoked(_))
+    ));
+    store.delete_credentials().unwrap();
+    assert!(store.credentials_revoked_reason().unwrap().is_none());
+    assert!(store.load_credentials().unwrap().is_none());
+
+    store.save_credentials(&credentials).unwrap();
+    store.mark_credentials_revoked("second failure").unwrap();
+    assert!(matches!(
+        store.load_credentials(),
+        Err(StoreError::CredentialsRevoked(_))
+    ));
+    store.save_credentials(&credentials).unwrap();
+    assert!(store.credentials_revoked_reason().unwrap().is_none());
+    assert_eq!(
+        store
+            .load_credentials()
+            .unwrap()
+            .unwrap()
+            .access_token
+            .expose(),
+        "REVOKED-TOKEN"
+    );
+}

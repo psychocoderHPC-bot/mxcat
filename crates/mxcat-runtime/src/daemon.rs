@@ -997,15 +997,31 @@ impl DaemonHandler {
             .engine
             .handle_command(&engine_ctx, EngineCommand::Logout)
             .await;
-        self.state
-            .store
-            .delete_credentials()
-            .map_err(|err| IpcError::from_store(&err))?;
+        let delete_result = match self.state.store.delete_credentials() {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let reason = format!("credential deletion failed during logout: {error}");
+                match self.state.store.mark_credentials_revoked(&reason) {
+                    Ok(()) => Err(IpcError::from_store(&StoreError::CredentialsRevoked(
+                        reason,
+                    ))),
+                    Err(marker_error) => {
+                        tracing::error!(
+                            %marker_error,
+                            "failed to persist durable credential revocation marker"
+                        );
+                        let _ = self.state.store.mark_approvals_poisoned(&reason);
+                        Err(IpcError::from_store(&error))
+                    }
+                }
+            }
+        };
         match engine_result {
-            Ok(result) => Ok(result),
-            Err(_) => Ok(IpcResult::LoggedOut {
-                remote_invalidation_incomplete: true,
-            }),
+            Ok(result) => {
+                delete_result?;
+                Ok(result)
+            }
+            Err(error) => Err(error),
         }
     }
 
