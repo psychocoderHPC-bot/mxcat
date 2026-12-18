@@ -1,17 +1,51 @@
 // SPDX-FileCopyrightText: 2026 mxcat contributors
 // SPDX-License-Identifier: MPL-2.0
 
-//! WebRTC transport adapter boundary: ICE, STUN, optional TURN, DTLS/SCTP,
-//! control and stream channels and path statistics.
+//! WebRTC transport adapter boundary: ICE/STUN/TURN policy, DTLS/SCTP
+//! data channels, signaling events and selected-path statistics.
 //!
-//! The pinned `webrtc` dependency is isolated in this crate and linked only with
-//! the non-default `webrtc-backend` feature. Default builds do not claim a
-//! production WebRTC backend.
+//! The crate is self-contained: it imports no protocol or core types. The
+//! pinned `webrtc` dependency is linked only with the non-default
+//! `webrtc-backend` feature. Default builds compile the policy, limit and
+//! statistics layers without the WebRTC stack.
 
 #![forbid(unsafe_code)]
 
+pub mod adapter;
+pub mod channels;
+pub mod network;
+pub mod stats;
+
 /// Whether this build links the production WebRTC backend.
 pub const PRODUCTION_WEBRTC: bool = cfg!(feature = "webrtc-backend");
+
+#[cfg(feature = "webrtc-backend")]
+pub use adapter::RtcSession;
+pub use adapter::{
+    AdapterConfig, CandidateInit, CandidateOutcome, DtlsFingerprint, FingerprintState, Generation,
+    LocalCandidateEvent, LocalDescriptionSignal, RemoteCandidate, RemoteDescription,
+    RtcConnectionState, RtcError, SIGNAL_VERSION, SdpType, SessionRole, SignalingEvent,
+};
+#[cfg(feature = "webrtc-backend")]
+pub use channels::Channel;
+pub use channels::{
+    CONTROL_LABEL, ChannelConfig, ChannelError, ChannelKind, ConfigError, CreditConfig,
+    STREAM_LABEL_PREFIX, SessionLimits, control_label, parse_channel_label, stream_label,
+};
+pub use network::{
+    CallbackTurnProvider, DEFAULT_STUN_URI, IceHost, IceServerSpec, IpFamily, NetworkPolicy,
+    PolicyError, ResolvedIceServers, StunOption, StunServer, TurnCredentialProvider,
+    TurnCredentials, TurnMode, TurnProviderError, ValidatedTurnCredentials,
+};
+pub use stats::{
+    CandidateKind, CandidatePairSnapshot, CandidateSnapshot, NO_ICE_PATH, PairState, PathKind,
+    PathSnapshot, PathStats, RelayProtocol, SelectedPairSnapshot,
+};
+#[cfg(feature = "webrtc-backend")]
+pub use stats::{
+    path_snapshot_from_report, path_stats_from_report, path_stats_from_report_with_selected,
+    remote_certificate_fingerprint,
+};
 
 #[cfg(test)]
 mod tests {

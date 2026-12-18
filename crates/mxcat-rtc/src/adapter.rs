@@ -1,0 +1,1966 @@
+// SPDX-FileCopyrightText: 2026 mxcat contributors
+// SPDX-License-Identifier: MPL-2.0
+
+//! Narrow WebRTC adapter boundary.
+//!
+//! Neutral signaling/configuration types compile without the WebRTC stack.
+//! [`RtcSession`] and [`Channel`] transport operations require the non-default
+//! `webrtc-backend` feature. This crate imports no protocol or core crate types.
+
+use std::fmt;
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::channels::{ConfigError, SessionLimits};
+use crate::network::{NetworkPolicy, PolicyError, TurnCredentialProvider};
+use crate::stats::{CandidateKind, RelayProtocol};
+
+/// Signaling SDP/candidate envelope version understood by this adapter.
+pub const SIGNAL_VERSION: u8 = 1;
+
+/// Which side of one WebRTC session this endpoint owns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionRole {
+    /// Client side; always the SDP offerer and stream-channel creator.
+    Connector,
+    /// Service side; always the SDP answerer and stream-channel acceptor.
+    Listener,
+}
+
+/// Signaling generation; mismatched generations are dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Generation(pub u64);
+
+impl Generation {
+    /// Construct a generation.
+    pub const fn new(value: u64) -> Self {
+        Self(value)
+    }
+
+    /// Return the raw generation value.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// SDP description type accepted by this adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SdpType {
+    /// Connector offer.
+    Offer,
+    /// Listener answer.
+    Answer,
+}
+
+/// DTLS certificate fingerprint bound from authenticated signaling.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DtlsFingerprint {
+    /// Hash algorithm; only `sha-256` is accepted.
+    pub algorithm: String,
+    /// Normalized uppercase colon-separated hexadecimal value.
+    pub value: String,
+}
+
+impl DtlsFingerprint {
+    /// Construct and validate a fingerprint.
+    pub fn new(algorithm: impl Into<String>, value: impl Into<String>) -> Result<Self, RtcError> {
+        let algorithm = algorithm.into().to_ascii_lowercase();
+        if algorithm != "sha-256" {
+            return Err(RtcError::InvalidFingerprint(format!(
+                "unsupported algorithm {algorithm:?}"
+            )));
+        }
+        let raw = value.into();
+        let parts: Vec<&str> = raw.split(':').collect();
+        if parts.len() != 32
+            || parts
+                .iter()
+                .any(|part| part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(RtcError::InvalidFingerprint(
+                "sha-256 value must contain 32 colon-separated hex bytes".to_owned(),
+            ));
+        }
+        let value = parts
+            .iter()
+            .map(|part| part.to_ascii_uppercase())
+            .collect::<Vec<_>>()
+            .join(":");
+        Ok(Self { algorithm, value })
+    }
+
+    /// Extract the single consistent DTLS fingerprint from SDP.
+    pub fn parse_sdp(sdp: &str) -> Result<Self, RtcError> {
+        let mut parsed: Option<Self> = None;
+        for line in sdp.lines() {
+            let line = line.trim();
+            let Some(rest) = line.strip_prefix("a=fingerprint:") else {
+                continue;
+            };
+            let mut fields = rest.split_whitespace();
+            let (Some(algorithm), Some(value), None) =
+                (fields.next(), fields.next(), fields.next())
+            else {
+                return Err(RtcError::InvalidFingerprint(
+                    "malformed a=fingerprint line".to_owned(),
+                ));
+            };
+            let fingerprint = Self::new(algorithm, value)?;
+            if let Some(existing) = &parsed {
+                if existing != &fingerprint {
+                    return Err(RtcError::InvalidFingerprint(
+                        "conflicting DTLS fingerprints in SDP".to_owned(),
+                    ));
+                }
+            } else {
+                parsed = Some(fingerprint);
+            }
+        }
+        parsed.ok_or_else(|| RtcError::InvalidFingerprint("SDP has no DTLS fingerprint".to_owned()))
+    }
+
+    /// Fingerprint from raw statistics text, assumed SHA-256.
+    pub fn from_stat_value(value: &str) -> Result<Self, RtcError> {
+        Self::new("sha-256", value)
+    }
+}
+
+/// Remote SDP envelope exchanged through authenticated signaling.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteDescription {
+    /// Signaling envelope version.
+    pub version: u8,
+    /// Session generation.
+    pub generation: Generation,
+    /// Description type.
+    pub sdp_type: SdpType,
+    /// Raw SDP text.
+    pub sdp: String,
+}
+
+/// Local SDP envelope returned for signaling.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalDescriptionSignal {
+    /// Signaling envelope version.
+    pub version: u8,
+    /// Session generation.
+    pub generation: Generation,
+    /// Description type.
+    pub sdp_type: SdpType,
+    /// Sanitized SDP text.
+    pub sdp: String,
+    /// Local DTLS fingerprint to bind in signaling.
+    pub fingerprint: DtlsFingerprint,
+}
+
+/// Candidate initialization data exchanged through signaling.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CandidateInit {
+    /// Candidate attribute string.
+    pub candidate: String,
+    /// Media section identifier.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sdp_mid: Option<String>,
+    /// Media section index.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "sdpMLineIndex")]
+    pub sdp_mline_index: Option<u16>,
+    /// ICE username fragment.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub username_fragment: Option<String>,
+    /// ICE server URL for derived candidates.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+/// Remote candidate signaling envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteCandidate {
+    /// Signaling envelope version.
+    pub version: u8,
+    /// Session generation.
+    pub generation: Generation,
+    /// Candidate initialization data.
+    pub candidate: CandidateInit,
+}
+
+/// Outcome of accepting one remote candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateOutcome {
+    /// Candidate was passed to the WebRTC stack.
+    Applied,
+    /// Candidate was buffered until the remote description arrives.
+    Queued,
+    /// Candidate belonged to a stale generation and was dropped.
+    DroppedStaleGeneration,
+    /// Candidate violated the configured family/relay policy and was dropped.
+    DroppedPolicy,
+}
+
+/// Local ICE candidate event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalCandidateEvent {
+    /// Session generation.
+    pub generation: Generation,
+    /// Candidate initialization data.
+    pub candidate: CandidateInit,
+    /// Candidate type.
+    pub candidate_type: CandidateKind,
+    /// Candidate address, when available.
+    pub address: Option<String>,
+    /// Candidate port, when available.
+    pub port: Option<u16>,
+    /// Transport protocol.
+    pub protocol: Option<String>,
+    /// Relay protocol for relay candidates.
+    pub relay_protocol: Option<RelayProtocol>,
+    /// ICE server URL that produced the candidate.
+    pub url: Option<String>,
+}
+
+/// Signaling events emitted by the adapter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum SignalingEvent {
+    /// Local candidate to send to the peer.
+    LocalCandidate(LocalCandidateEvent),
+    /// A complete local header is ready; no more candidates will be gathered.
+    IceGatheringComplete {
+        /// Session generation.
+        generation: Generation,
+    },
+    /// ICE gatherer reported an error.
+    IceCandidateError {
+        /// Session generation.
+        generation: Generation,
+        /// Numeric STUN/TURN error code.
+        error_code: Option<u16>,
+        /// Human-readable error text.
+        error_text: String,
+        /// Server URL involved, if any.
+        url: String,
+    },
+}
+
+/// Peer connection state exposed by the adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RtcConnectionState {
+    /// Freshly built peer.
+    New,
+    /// ICE/DTLS negotiation underway.
+    Connecting,
+    /// Transport connected and DTLS established.
+    Connected,
+    /// Transport temporarily disconnected.
+    Disconnected,
+    /// Terminal failure.
+    Failed,
+    /// Session closed locally.
+    Closed,
+}
+
+/// Remote DTLS fingerprint verification state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", content = "message", rename_all = "snake_case")]
+pub enum FingerprintState {
+    /// Handshake complete but fingerprint comparison not yet finished.
+    Pending,
+    /// Remote certificate matches the fingerprint bound from signaling.
+    Verified,
+    /// Verification failed closed.
+    Failed(String),
+}
+
+/// Adapter errors.
+#[derive(Debug, Error)]
+pub enum RtcError {
+    /// No usable ICE path exists.
+    #[error("NO_ICE_PATH: {0}")]
+    NoIcePath(String),
+    /// The WebRTC backend feature is not linked.
+    #[error("WebRTC backend is not linked; enable the webrtc-backend feature")]
+    BackendUnavailable,
+    /// Network policy validation failed.
+    #[error(transparent)]
+    Policy(#[from] PolicyError),
+    /// Channel/session limit validation failed.
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    /// Channel operation failed.
+    #[error(transparent)]
+    Channel(#[from] crate::channels::ChannelError),
+    /// Signaling envelope version is unsupported.
+    #[error("unsupported signaling version {found}; expected {expected}")]
+    UnsupportedVersion { found: u8, expected: u8 },
+    /// Signaling generation does not match the live session.
+    #[error("stale signaling generation {found:?}; current generation is {expected:?}")]
+    StaleGeneration {
+        found: Generation,
+        expected: Generation,
+    },
+    /// Peer attempted to renegotiate an established description.
+    #[error("unsolicited or duplicate SDP reoffer")]
+    UnsolicitedReoffer,
+    /// Answer arrived before an offer was created.
+    #[error("remote answer arrived before the connector created an offer")]
+    OfferNotCreated,
+    /// SDP type does not match the endpoint role/state.
+    #[error("unexpected SDP type {found:?} for role {role:?}")]
+    UnexpectedSdpType { role: SessionRole, found: SdpType },
+    /// Invalid SDP text.
+    #[error("invalid SDP: {0}")]
+    InvalidSdp(String),
+    /// SDP contains non-data media sections.
+    #[error("SDP is not data-only")]
+    NonDataSdp,
+    /// Fingerprint is missing or malformed.
+    #[error("missing or invalid DTLS fingerprint: {0}")]
+    InvalidFingerprint(String),
+    /// SDP fingerprint differs from the fingerprint bound by signaling.
+    #[error("DTLS fingerprint from signaling does not match the negotiated SDP")]
+    FingerprintMismatch,
+    /// Remote fingerprint has not been verified yet.
+    #[error("remote DTLS fingerprint is not verified yet")]
+    FingerprintNotVerified,
+    /// Remote fingerprint verification failed.
+    #[error("remote DTLS fingerprint verification failed: {0}")]
+    FingerprintVerificationFailed(String),
+    /// Remote candidate was rejected by the stack.
+    #[error("remote candidate is invalid: {0}")]
+    InvalidRemoteCandidate(String),
+    /// Early candidate buffer bound reached.
+    #[error("early remote candidate limit ({limit}) reached")]
+    EarlyCandidateLimit { limit: usize },
+    /// Stream channels are not admitted yet.
+    #[error(
+        "stream channels are not admitted until control confirmation and fingerprint verification"
+    )]
+    StreamsNotAdmitted,
+    /// Only the connector may open stream channels.
+    #[error("only the connector may create stream channels")]
+    ConnectorOnly,
+    /// Action is invalid for the endpoint role.
+    #[error("role violation: {0}")]
+    RoleViolation(&'static str),
+    /// Stream ID was zero, malformed or already used.
+    #[error("stream ID {0} is invalid or was already used")]
+    InvalidStreamId(u64),
+    /// Session stream count limit reached.
+    #[error("stream limit ({limit}) reached")]
+    StreamLimit { limit: usize },
+    /// Session application queue budget exhausted.
+    #[error("session application queue budget exhausted")]
+    QueueBudgetExhausted,
+    /// Relay-only selected path is not relayed.
+    #[error("relay-only property lost: selected path is not relayed")]
+    RelayPropertyLost,
+    /// Relay is required but unavailable.
+    #[error("relay-only requires an effective TURN relay: {0}")]
+    RelayRequired(String),
+    /// Transport/session closed.
+    #[error("remote transport closed")]
+    Closed,
+    /// Underlying WebRTC stack error.
+    #[error("WebRTC error: {0}")]
+    Webrtc(String),
+}
+
+/// Adapter configuration shared by connector and listener sessions.
+#[derive(Clone)]
+pub struct AdapterConfig {
+    /// Session generation bound into signaling envelopes.
+    pub generation: Generation,
+    /// Local ICE/STUN/TURN policy.
+    pub policy: NetworkPolicy,
+    /// Session/channel limits.
+    pub limits: SessionLimits,
+    /// Matrix TURN credential source, when `--turn matrix` is selected.
+    pub turn_provider: Option<Arc<dyn TurnCredentialProvider>>,
+    /// Optional explicit UDP bind addresses (tests/LAN overrides).
+    pub udp_bind_addrs: Option<Vec<String>>,
+    /// Allow loopback host candidates (needed by in-process loopback tests).
+    pub allow_loopback_candidate: bool,
+    /// Timeout for matching the actual DTLS certificate to signaling.
+    pub fingerprint_verify_timeout: Duration,
+    /// Optional ICE timeout overrides.
+    pub ice_disconnected_timeout: Option<Duration>,
+    /// Optional ICE failed timeout override.
+    pub ice_failed_timeout: Option<Duration>,
+    /// Optional ICE keepalive interval override.
+    pub ice_keepalive_interval: Option<Duration>,
+}
+
+impl fmt::Debug for AdapterConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AdapterConfig")
+            .field("generation", &self.generation)
+            .field("policy", &self.policy)
+            .field("limits", &self.limits)
+            .field("turn_provider", &self.turn_provider.is_some())
+            .field("udp_bind_addrs", &self.udp_bind_addrs)
+            .field("allow_loopback_candidate", &self.allow_loopback_candidate)
+            .field(
+                "fingerprint_verify_timeout",
+                &self.fingerprint_verify_timeout,
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl AdapterConfig {
+    /// Default adapter configuration for one generation.
+    pub fn new(generation: Generation, policy: NetworkPolicy) -> Self {
+        Self {
+            generation,
+            policy,
+            limits: SessionLimits::default(),
+            turn_provider: None,
+            udp_bind_addrs: None,
+            allow_loopback_candidate: false,
+            fingerprint_verify_timeout: Duration::from_secs(5),
+            ice_disconnected_timeout: None,
+            ice_failed_timeout: None,
+            ice_keepalive_interval: None,
+        }
+    }
+
+    /// Configuration suitable for an in-process loopback test using host candidates only.
+    pub fn loopback_for_tests(generation: Generation, policy: NetworkPolicy) -> Self {
+        Self::new(generation, policy)
+            .with_udp_bind_addrs(vec!["127.0.0.1:0".to_owned()])
+            .with_allow_loopback_candidate(true)
+            .with_ice_timeouts(
+                Some(Duration::from_secs(2)),
+                Some(Duration::from_secs(4)),
+                Some(Duration::from_secs(1)),
+            )
+    }
+
+    /// Replace session limits.
+    pub fn with_limits(mut self, limits: SessionLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Set the Matrix TURN credential provider.
+    pub fn with_turn_provider(mut self, provider: Arc<dyn TurnCredentialProvider>) -> Self {
+        self.turn_provider = Some(provider);
+        self
+    }
+
+    /// Override UDP bind addresses; production uses the policy IP family.
+    pub fn with_udp_bind_addrs(mut self, addresses: Vec<String>) -> Self {
+        self.udp_bind_addrs = Some(addresses);
+        self
+    }
+
+    /// Enable loopback host candidates.
+    pub fn with_allow_loopback_candidate(mut self, allow: bool) -> Self {
+        self.allow_loopback_candidate = allow;
+        self
+    }
+
+    /// Override fingerprint verification timeout.
+    pub fn with_fingerprint_verify_timeout(mut self, timeout: Duration) -> Self {
+        self.fingerprint_verify_timeout = timeout;
+        self
+    }
+
+    /// Override ICE timers (tests use shorter failure timeouts).
+    pub fn with_ice_timeouts(
+        mut self,
+        disconnected: Option<Duration>,
+        failed: Option<Duration>,
+        keepalive: Option<Duration>,
+    ) -> Self {
+        self.ice_disconnected_timeout = disconnected;
+        self.ice_failed_timeout = failed;
+        self.ice_keepalive_interval = keepalive;
+        self
+    }
+
+    /// Validate limits and optional bind configuration.
+    pub fn validate(&self) -> Result<(), RtcError> {
+        self.limits.validate()?;
+        if let Some(addrs) = &self.udp_bind_addrs {
+            if addrs.is_empty() {
+                return Err(RtcError::Config(ConfigError::ZeroOutboundQueueBytes));
+            }
+            for addr in addrs {
+                if addr.parse::<std::net::SocketAddr>().is_err() {
+                    return Err(RtcError::InvalidSdp(format!(
+                        "invalid UDP bind address {addr:?}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "webrtc-backend")]
+fn validate_data_only_sdp(sdp: &str) -> Result<(), RtcError> {
+    let mut has_version = false;
+    let mut application_sections = 0usize;
+    let mut has_ufrag = false;
+    let mut has_pwd = false;
+    for raw in sdp.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(version) = line.strip_prefix("v=") {
+            if version != "0" {
+                return Err(RtcError::InvalidSdp(format!(
+                    "unsupported SDP version {version:?}"
+                )));
+            }
+            has_version = true;
+        } else if let Some(media) = line.strip_prefix("m=") {
+            if !media.starts_with("application ") {
+                return Err(RtcError::NonDataSdp);
+            }
+            application_sections += 1;
+        } else if let Some(value) = line.strip_prefix("a=ice-ufrag:")
+            && !value.trim().is_empty()
+        {
+            has_ufrag = true;
+        } else if let Some(value) = line.strip_prefix("a=ice-pwd:")
+            && !value.trim().is_empty()
+        {
+            has_pwd = true;
+        }
+    }
+    if !has_version {
+        return Err(RtcError::InvalidSdp("missing v=0 line".to_owned()));
+    }
+    if application_sections == 0 {
+        return Err(RtcError::NonDataSdp);
+    }
+    if !has_ufrag || !has_pwd {
+        return Err(RtcError::InvalidSdp("missing ICE credentials".to_owned()));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "webrtc-backend")]
+fn sanitize_sdp(sdp: &str, policy: &NetworkPolicy, local: bool) -> Result<String, RtcError> {
+    validate_data_only_sdp(sdp)?;
+    let mut out = String::with_capacity(sdp.len());
+    for line in sdp.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        let Some(rest) = trimmed.strip_prefix("a=candidate:") else {
+            out.push_str(line);
+            continue;
+        };
+        // Local candidates are emitted as filtered signaling events. Keeping
+        // them out of local SDP avoids duplicate candidate registration on the
+        // remote peer and lets the stack associate selected-pair ids with the
+        // signaled remote candidates.
+        if local {
+            continue;
+        }
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        let parsed = if fields.len() >= 8 && fields[6] == "typ" {
+            Some((fields[4], fields[7]))
+        } else {
+            None
+        };
+        let allowed = match parsed {
+            Some((address, candidate_type)) => {
+                if local {
+                    policy.allows_local_candidate(candidate_type == "relay", Some(address))
+                } else {
+                    policy.allows_address_family(Some(address))
+                }
+            }
+            None => {
+                if local {
+                    !policy.relay_only() && policy.ip_family() == crate::network::IpFamily::Any
+                } else {
+                    policy.ip_family() == crate::network::IpFamily::Any
+                }
+            }
+        };
+        if allowed {
+            out.push_str(line);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(feature = "webrtc-backend")]
+fn candidate_address(candidate: &str) -> Option<&str> {
+    let value = candidate.strip_prefix("candidate:").unwrap_or(candidate);
+    let fields: Vec<&str> = value.split_whitespace().collect();
+    if fields.len() < 8 || fields[6] != "typ" {
+        return None;
+    }
+    Some(fields[4])
+}
+
+impl FromStr for SessionRole {
+    type Err = RtcError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "connector" => Ok(Self::Connector),
+            "listener" => Ok(Self::Listener),
+            _other => Err(RtcError::RoleViolation("unknown session role")),
+        }
+    }
+}
+
+#[cfg(feature = "webrtc-backend")]
+mod backend {
+    use std::collections::HashSet;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, Weak};
+    use std::time::{Duration, Instant};
+
+    use tokio::sync::{Notify, mpsc, watch};
+    use tokio_util::sync::CancellationToken;
+    use webrtc::data_channel::{DataChannel, RTCDataChannelInit};
+    use webrtc::peer_connection::{
+        PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder,
+        RTCIceCandidateInit, RTCIceCandidateType, RTCIceGatheringState, RTCIceServer,
+        RTCIceTransportPolicy, RTCPeerConnectionIceErrorEvent, RTCPeerConnectionIceEvent,
+        RTCPeerConnectionState, RTCSessionDescription, SettingEngineBuilder, StatsSelector,
+    };
+
+    use super::{
+        AdapterConfig, CandidateInit, CandidateOutcome, DtlsFingerprint, FingerprintState,
+        Generation, LocalCandidateEvent, LocalDescriptionSignal, RemoteCandidate,
+        RemoteDescription, RtcConnectionState, RtcError, SIGNAL_VERSION, SdpType, SessionRole,
+        SignalingEvent, candidate_address, sanitize_sdp, validate_data_only_sdp,
+    };
+    use crate::channels::{CONTROL_LABEL, Channel, ChannelKind, parse_channel_label, stream_label};
+    use crate::network::{IpFamily, NetworkPolicy, ResolvedIceServers, TurnMode};
+    use crate::stats::{
+        CandidateKind, PathStats, RelayProtocol, SelectedPairSnapshot,
+        path_stats_from_report_with_selected, remote_certificate_fingerprint,
+    };
+
+    struct BudgetState {
+        active_streams: usize,
+        queued_bytes: usize,
+    }
+
+    struct BudgetLease {
+        budget: Arc<Mutex<BudgetState>>,
+        bytes: usize,
+        active: AtomicBool,
+    }
+
+    impl BudgetLease {
+        fn reserve(
+            budget: &Arc<Mutex<BudgetState>>,
+            limits: &crate::channels::SessionLimits,
+        ) -> Result<Self, RtcError> {
+            let mut state = budget.lock().expect("budget mutex poisoned");
+            if state.active_streams >= limits.max_open_streams {
+                return Err(RtcError::StreamLimit {
+                    limit: limits.max_open_streams,
+                });
+            }
+            let next = state
+                .queued_bytes
+                .checked_add(limits.per_stream_queue_bytes)
+                .ok_or(RtcError::QueueBudgetExhausted)?;
+            if next > limits.per_session_queue_bytes {
+                return Err(RtcError::QueueBudgetExhausted);
+            }
+            state.active_streams += 1;
+            state.queued_bytes = next;
+            Ok(Self {
+                budget: Arc::clone(budget),
+                bytes: limits.per_stream_queue_bytes,
+                active: AtomicBool::new(true),
+            })
+        }
+    }
+
+    impl Drop for BudgetLease {
+        fn drop(&mut self) {
+            if self.active.swap(false, Ordering::AcqRel) {
+                let mut state = self.budget.lock().expect("budget mutex poisoned");
+                state.active_streams = state.active_streams.saturating_sub(1);
+                state.queued_bytes = state.queued_bytes.saturating_sub(self.bytes);
+            }
+        }
+    }
+
+    struct RtcSessionInner {
+        role: SessionRole,
+        generation: Generation,
+        policy: NetworkPolicy,
+        limits: crate::channels::SessionLimits,
+        turn_provider: Option<Arc<dyn crate::network::TurnCredentialProvider>>,
+        fingerprint_verify_timeout: Duration,
+        cancel: CancellationToken,
+        closed: AtomicBool,
+        pc: Mutex<Option<Arc<dyn PeerConnection>>>,
+        state_tx: watch::Sender<RtcConnectionState>,
+        fingerprint_tx: watch::Sender<FingerprintState>,
+        verification_started: AtomicBool,
+        expected_fingerprint: Mutex<Option<DtlsFingerprint>>,
+        offer_created: AtomicBool,
+        remote_description_installed: AtomicBool,
+        streams_admitted: AtomicBool,
+        signaling_tx: mpsc::Sender<SignalingEvent>,
+        signaling_rx: tokio::sync::Mutex<mpsc::Receiver<SignalingEvent>>,
+        incoming_stream_tx: mpsc::Sender<Channel>,
+        incoming_stream_rx: tokio::sync::Mutex<mpsc::Receiver<Channel>>,
+        control: Mutex<Option<Channel>>,
+        control_notify: Notify,
+        used_stream_ids: Mutex<HashSet<u64>>,
+        stream_channels: Mutex<Vec<crate::channels::ChannelWeak>>,
+        budget: Arc<Mutex<BudgetState>>,
+        early_candidates: Mutex<Vec<CandidateInit>>,
+        local_relay_candidates: AtomicUsize,
+        gathering_complete_sent: AtomicBool,
+    }
+
+    impl RtcSessionInner {
+        fn pc(&self) -> Result<Arc<dyn PeerConnection>, RtcError> {
+            self.pc
+                .lock()
+                .expect("peer connection mutex poisoned")
+                .clone()
+                .ok_or(RtcError::Closed)
+        }
+
+        fn state(&self) -> RtcConnectionState {
+            *self.state_tx.borrow()
+        }
+
+        fn fingerprint_state(&self) -> FingerprintState {
+            self.fingerprint_tx.borrow().clone()
+        }
+
+        fn active_stream_count(&self) -> usize {
+            self.budget
+                .lock()
+                .expect("budget mutex poisoned")
+                .active_streams
+        }
+
+        fn reserved_stream_bytes(&self) -> usize {
+            self.budget
+                .lock()
+                .expect("budget mutex poisoned")
+                .queued_bytes
+        }
+
+        fn fail_closed(self: &Arc<Self>, reason: &'static str) {
+            tracing::error!("{reason}");
+            let inner = Arc::clone(self);
+            tokio::spawn(async move {
+                let _ = inner.shutdown_with_state(RtcConnectionState::Failed).await;
+            });
+        }
+
+        async fn shutdown_with_state(
+            self: &Arc<Self>,
+            state: RtcConnectionState,
+        ) -> Result<(), RtcError> {
+            self.closed.store(true, Ordering::Release);
+            self.cancel.cancel();
+            let control = self.control.lock().expect("control mutex poisoned").take();
+            if let Some(channel) = control {
+                let _ = channel.close().await;
+            }
+            let channels = std::mem::take(
+                &mut *self
+                    .stream_channels
+                    .lock()
+                    .expect("stream channel mutex poisoned"),
+            );
+            for channel in channels {
+                channel.close_if_present().await;
+            }
+            let pc = self
+                .pc
+                .lock()
+                .expect("peer connection mutex poisoned")
+                .take();
+            if let Some(pc) = pc {
+                let _ = pc.close().await;
+            }
+            self.early_candidates
+                .lock()
+                .expect("early candidate mutex poisoned")
+                .clear();
+            self.state_tx.send_replace(state);
+            Ok(())
+        }
+
+        fn start_verification(self: &Arc<Self>) {
+            if self.verification_started.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let inner = Arc::clone(self);
+            tokio::spawn(async move {
+                let _ = inner.verify_fingerprint_impl().await;
+            });
+        }
+
+        async fn verify_fingerprint_impl(self: &Arc<Self>) -> Result<(), RtcError> {
+            let Some(expected) = self
+                .expected_fingerprint
+                .lock()
+                .expect("fingerprint mutex poisoned")
+                .clone()
+            else {
+                let message = "no expected remote DTLS fingerprint installed".to_owned();
+                self.fingerprint_tx
+                    .send_replace(FingerprintState::Failed(message.clone()));
+                let _ = Arc::clone(self)
+                    .shutdown_with_state(RtcConnectionState::Failed)
+                    .await;
+                return Err(RtcError::FingerprintVerificationFailed(message));
+            };
+            let pc = match self.pc() {
+                Ok(pc) => pc,
+                Err(err) => return Err(err),
+            };
+            let deadline = Instant::now() + self.fingerprint_verify_timeout;
+            loop {
+                if self.closed.load(Ordering::Acquire) {
+                    return Err(RtcError::Closed);
+                }
+                let report = pc.get_stats(Instant::now(), StatsSelector::None).await;
+                if let Some(raw) = remote_certificate_fingerprint(&report) {
+                    let actual = match DtlsFingerprint::from_stat_value(&raw) {
+                        Ok(actual) => actual,
+                        Err(err) => {
+                            let message = err.to_string();
+                            self.fingerprint_tx
+                                .send_replace(FingerprintState::Failed(message.clone()));
+                            let _ = Arc::clone(self)
+                                .shutdown_with_state(RtcConnectionState::Failed)
+                                .await;
+                            return Err(RtcError::FingerprintVerificationFailed(message));
+                        }
+                    };
+                    if actual == expected {
+                        self.fingerprint_tx.send_replace(FingerprintState::Verified);
+                        return Ok(());
+                    }
+                    let message = "negotiated remote DTLS fingerprint mismatch".to_owned();
+                    self.fingerprint_tx
+                        .send_replace(FingerprintState::Failed(message.clone()));
+                    let _ = Arc::clone(self)
+                        .shutdown_with_state(RtcConnectionState::Failed)
+                        .await;
+                    return Err(RtcError::FingerprintMismatch);
+                }
+                if Instant::now() >= deadline {
+                    let message = "remote DTLS certificate fingerprint unavailable".to_owned();
+                    self.fingerprint_tx
+                        .send_replace(FingerprintState::Failed(message.clone()));
+                    let _ = Arc::clone(self)
+                        .shutdown_with_state(RtcConnectionState::Failed)
+                        .await;
+                    return Err(RtcError::FingerprintVerificationFailed(message));
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        fn handle_connection_state(self: &Arc<Self>, state: RTCPeerConnectionState) {
+            let mapped = map_connection_state(state);
+            self.state_tx.send_replace(mapped);
+            match mapped {
+                RtcConnectionState::Connected => self.start_verification(),
+                RtcConnectionState::Failed => {
+                    let inner = Arc::clone(self);
+                    tokio::spawn(async move {
+                        let _ = inner.shutdown_with_state(RtcConnectionState::Failed).await;
+                    });
+                }
+                RtcConnectionState::Closed => {
+                    let inner = Arc::clone(self);
+                    tokio::spawn(async move {
+                        let _ = inner.shutdown_with_state(RtcConnectionState::Closed).await;
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        fn emit_signaling(self: &Arc<Self>, event: SignalingEvent) {
+            if let Err(err) = self.signaling_tx.try_send(event) {
+                tracing::error!("signaling event queue failure: {err}");
+                self.fail_closed("signaling queue exhausted; failing closed");
+            }
+        }
+
+        fn handle_gathering_state(self: &Arc<Self>, state: RTCIceGatheringState) {
+            if state != RTCIceGatheringState::Complete {
+                return;
+            }
+            if self.gathering_complete_sent.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            if self.policy.relay_only() && self.local_relay_candidates.load(Ordering::Acquire) == 0
+            {
+                self.fail_closed(
+                    "relay-only gathering completed without a relay candidate; failing closed",
+                );
+                return;
+            }
+            self.emit_signaling(SignalingEvent::IceGatheringComplete {
+                generation: self.generation,
+            });
+        }
+
+        fn handle_local_candidate(self: &Arc<Self>, event: RTCPeerConnectionIceEvent) {
+            if self.closed.load(Ordering::Acquire) {
+                return;
+            }
+            let candidate = &event.candidate;
+            let kind = map_candidate_kind(candidate.typ);
+            let is_relay = kind.is_relay();
+            if !self
+                .policy
+                .allows_local_candidate(is_relay, Some(&candidate.address))
+            {
+                tracing::debug!("dropping local ICE candidate rejected by local policy");
+                return;
+            }
+            if is_relay {
+                self.local_relay_candidates.fetch_add(1, Ordering::AcqRel);
+            }
+            let json = match candidate.to_json() {
+                Ok(json) => json,
+                Err(err) => {
+                    tracing::warn!("could not serialize local candidate: {err}");
+                    return;
+                }
+            };
+            let url = if event.url.is_empty() {
+                candidate.url.clone()
+            } else {
+                Some(event.url.clone())
+            };
+            let local = LocalCandidateEvent {
+                generation: self.generation,
+                candidate: CandidateInit {
+                    candidate: json.candidate,
+                    sdp_mid: json.sdp_mid,
+                    sdp_mline_index: json.sdp_mline_index,
+                    username_fragment: json.username_fragment,
+                    url: json.url.or_else(|| url.clone()),
+                },
+                candidate_type: kind,
+                address: Some(candidate.address.clone()),
+                port: Some(candidate.port),
+                protocol: Some(candidate.protocol.to_string()),
+                relay_protocol: map_relay_protocol_debug(&format!(
+                    "{:?}",
+                    candidate.relay_protocol
+                )),
+                url,
+            };
+            self.emit_signaling(SignalingEvent::LocalCandidate(local));
+        }
+
+        fn handle_candidate_error(self: &Arc<Self>, event: RTCPeerConnectionIceErrorEvent) {
+            self.emit_signaling(SignalingEvent::IceCandidateError {
+                generation: self.generation,
+                error_code: Some(event.error_code),
+                error_text: event.error_text,
+                url: event.url,
+            });
+            if self.policy.relay_only()
+                && self.gathering_complete_sent.load(Ordering::Acquire)
+                && self.local_relay_candidates.load(Ordering::Acquire) == 0
+            {
+                self.fail_closed("relay-only lost its relay candidate; failing closed");
+            }
+        }
+
+        async fn register_control(&self, dc: Arc<dyn DataChannel>) -> Result<(), RtcError> {
+            let channel = Channel::from_webrtc(
+                ChannelKind::Control,
+                dc,
+                self.limits.control_channel_config(),
+            )?;
+            let inserted = {
+                let mut slot = self.control.lock().expect("control mutex poisoned");
+                if slot.is_some() {
+                    false
+                } else {
+                    *slot = Some(channel.clone());
+                    true
+                }
+            };
+            if !inserted {
+                let _ = channel.close().await;
+                return Ok(());
+            }
+            self.control_notify.notify_waiters();
+            Ok(())
+        }
+
+        async fn handle_incoming_data_channel(self: &Arc<Self>, dc: Arc<dyn DataChannel>) {
+            let label = match dc.label().await {
+                Ok(label) => label,
+                Err(err) => {
+                    tracing::warn!("rejecting incoming channel without a readable label: {err}");
+                    let _ = dc.close().await;
+                    return;
+                }
+            };
+            let Some(kind) = parse_channel_label(&label) else {
+                tracing::warn!("rejecting data channel with unrecognized label");
+                let _ = dc.close().await;
+                return;
+            };
+            if self.role != SessionRole::Listener {
+                tracing::warn!("connector rejects remotely created data channels");
+                let _ = dc.close().await;
+                return;
+            }
+            match kind {
+                ChannelKind::Control => {
+                    if self.closed.load(Ordering::Acquire) {
+                        let _ = dc.close().await;
+                        return;
+                    }
+                    if let Err(err) = self.register_control(dc).await {
+                        tracing::warn!("failed to register control channel: {err}");
+                    }
+                }
+                ChannelKind::Stream { id } => {
+                    if !self.streams_admitted.load(Ordering::Acquire)
+                        || !matches!(self.fingerprint_state(), FingerprintState::Verified)
+                    {
+                        tracing::warn!(
+                            "rejecting stream channel opened before admission/verification"
+                        );
+                        let _ = dc.close().await;
+                        return;
+                    }
+                    let inserted = self
+                        .used_stream_ids
+                        .lock()
+                        .expect("stream id mutex poisoned")
+                        .insert(id);
+                    if !inserted {
+                        tracing::warn!("rejecting duplicate stream channel id {id}");
+                        let _ = dc.close().await;
+                        return;
+                    }
+                    let lease = match BudgetLease::reserve(&self.budget, &self.limits) {
+                        Ok(lease) => lease,
+                        Err(err) => {
+                            tracing::warn!("rejecting stream channel: {err}");
+                            let _ = dc.close().await;
+                            return;
+                        }
+                    };
+                    let channel = match Channel::from_webrtc_with_lease(
+                        kind,
+                        dc,
+                        self.limits.stream_channel_config(),
+                        Some(Arc::new(lease)),
+                    ) {
+                        Ok(channel) => channel,
+                        Err(err) => {
+                            tracing::warn!("failed to wrap incoming stream channel: {err}");
+                            return;
+                        }
+                    };
+                    self.stream_channels
+                        .lock()
+                        .expect("stream channel mutex poisoned")
+                        .push(channel.downgrade());
+                    if self.incoming_stream_tx.try_send(channel.clone()).is_err() {
+                        tracing::warn!("incoming stream channel queue full or closed; closing");
+                        let _ = channel.close().await;
+                    }
+                }
+            }
+        }
+
+        async fn ensure_control_channel(
+            self: &Arc<Self>,
+            pc: &Arc<dyn PeerConnection>,
+        ) -> Result<(), RtcError> {
+            if self.role != SessionRole::Connector {
+                return Err(RtcError::ConnectorOnly);
+            }
+            if self
+                .control
+                .lock()
+                .expect("control mutex poisoned")
+                .is_some()
+            {
+                return Ok(());
+            }
+            let dc = pc
+                .create_data_channel(
+                    CONTROL_LABEL,
+                    Some(RTCDataChannelInit {
+                        ordered: true,
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .map_err(|err| RtcError::Webrtc(err.to_string()))?;
+            let channel = Channel::from_webrtc(
+                ChannelKind::Control,
+                dc,
+                self.limits.control_channel_config(),
+            )?;
+            let inserted = {
+                let mut slot = self.control.lock().expect("control mutex poisoned");
+                if slot.is_some() {
+                    false
+                } else {
+                    *slot = Some(channel.clone());
+                    true
+                }
+            };
+            if !inserted {
+                let _ = channel.close().await;
+                return Ok(());
+            }
+            self.control_notify.notify_waiters();
+            Ok(())
+        }
+    }
+
+    struct SessionHandler {
+        weak: Weak<RtcSessionInner>,
+    }
+
+    impl PeerConnectionEventHandler for SessionHandler {
+        fn on_ice_candidate<'life0, 'async_trait>(
+            &'life0 self,
+            event: RTCPeerConnectionIceEvent,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            let weak = self.weak.clone();
+            Box::pin(async move {
+                if let Some(inner) = weak.upgrade() {
+                    inner.handle_local_candidate(event);
+                }
+            })
+        }
+
+        fn on_ice_candidate_error<'life0, 'async_trait>(
+            &'life0 self,
+            event: RTCPeerConnectionIceErrorEvent,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            let weak = self.weak.clone();
+            Box::pin(async move {
+                if let Some(inner) = weak.upgrade() {
+                    inner.handle_candidate_error(event);
+                }
+            })
+        }
+
+        fn on_ice_gathering_state_change<'life0, 'async_trait>(
+            &'life0 self,
+            state: RTCIceGatheringState,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            let weak = self.weak.clone();
+            Box::pin(async move {
+                if let Some(inner) = weak.upgrade() {
+                    inner.handle_gathering_state(state);
+                }
+            })
+        }
+
+        fn on_connection_state_change<'life0, 'async_trait>(
+            &'life0 self,
+            state: RTCPeerConnectionState,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            let weak = self.weak.clone();
+            Box::pin(async move {
+                if let Some(inner) = weak.upgrade() {
+                    inner.handle_connection_state(state);
+                }
+            })
+        }
+
+        fn on_data_channel<'life0, 'async_trait>(
+            &'life0 self,
+            data_channel: Arc<dyn DataChannel>,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            let weak = self.weak.clone();
+            tokio::spawn(async move {
+                if let Some(inner) = weak.upgrade() {
+                    inner.handle_incoming_data_channel(data_channel).await;
+                }
+            });
+            Box::pin(async {})
+        }
+    }
+
+    fn map_connection_state(state: RTCPeerConnectionState) -> RtcConnectionState {
+        match state {
+            RTCPeerConnectionState::New => RtcConnectionState::New,
+            RTCPeerConnectionState::Connecting => RtcConnectionState::Connecting,
+            RTCPeerConnectionState::Connected => RtcConnectionState::Connected,
+            RTCPeerConnectionState::Disconnected => RtcConnectionState::Disconnected,
+            RTCPeerConnectionState::Failed => RtcConnectionState::Failed,
+            RTCPeerConnectionState::Closed => RtcConnectionState::Closed,
+            _ => RtcConnectionState::New,
+        }
+    }
+
+    fn map_candidate_kind(kind: RTCIceCandidateType) -> CandidateKind {
+        match kind {
+            RTCIceCandidateType::Host => CandidateKind::Host,
+            RTCIceCandidateType::Srflx => CandidateKind::ServerReflexive,
+            RTCIceCandidateType::Prflx => CandidateKind::PeerReflexive,
+            RTCIceCandidateType::Relay => CandidateKind::Relay,
+            _ => CandidateKind::Unknown,
+        }
+    }
+
+    fn map_relay_protocol_debug(value: &str) -> Option<RelayProtocol> {
+        match value {
+            "Udp" => Some(RelayProtocol::Udp),
+            "Tcp" => Some(RelayProtocol::Tcp),
+            "Tls" => Some(RelayProtocol::Tls),
+            "Unspecified" => None,
+            _ => Some(RelayProtocol::Unknown),
+        }
+    }
+
+    fn bind_addresses(config: &AdapterConfig) -> Vec<String> {
+        if let Some(addresses) = &config.udp_bind_addrs {
+            return addresses.clone();
+        }
+        match config.policy.ip_family() {
+            IpFamily::Any => vec!["0.0.0.0:0".to_owned(), "[::]:0".to_owned()],
+            IpFamily::V4 => vec!["0.0.0.0:0".to_owned()],
+            IpFamily::V6 => vec!["[::]:0".to_owned()],
+        }
+    }
+
+    fn webrtc_ice_servers(resolved: &ResolvedIceServers) -> Vec<RTCIceServer> {
+        resolved
+            .servers
+            .iter()
+            .map(|server| RTCIceServer {
+                urls: server.urls.clone(),
+                username: server.username.clone(),
+                credential: server.credential.clone(),
+            })
+            .collect()
+    }
+
+    fn rtc_configuration(
+        policy: &NetworkPolicy,
+        resolved: &ResolvedIceServers,
+    ) -> webrtc::peer_connection::RTCConfiguration {
+        RTCConfigurationBuilder::new()
+            .with_ice_servers(webrtc_ice_servers(resolved))
+            .with_ice_transport_policy(if policy.relay_only() {
+                RTCIceTransportPolicy::Relay
+            } else {
+                RTCIceTransportPolicy::All
+            })
+            .build()
+    }
+
+    fn to_webrtc_candidate(candidate: &CandidateInit) -> RTCIceCandidateInit {
+        RTCIceCandidateInit {
+            candidate: candidate.candidate.clone(),
+            sdp_mid: candidate.sdp_mid.clone(),
+            sdp_mline_index: candidate.sdp_mline_index,
+            username_fragment: candidate.username_fragment.clone(),
+            url: candidate.url.clone(),
+        }
+    }
+
+    async fn transport_selected_pair(pc: &Arc<dyn PeerConnection>) -> Option<SelectedPairSnapshot> {
+        let sctp = pc.sctp().await?;
+        let dtls = sctp.transport();
+        let ice = dtls.ice_transport();
+        let pair = ice.get_selected_candidate_pair().await.ok().flatten()?;
+        let local = pair.local();
+        let remote = pair.remote();
+        let local_type = map_candidate_kind(local.typ);
+        let remote_type = map_candidate_kind(remote.typ);
+        let relay_protocol = if local_type.is_relay() {
+            map_relay_protocol_debug(&format!("{:?}", local.relay_protocol))
+        } else if remote_type.is_relay() {
+            map_relay_protocol_debug(&format!("{:?}", remote.relay_protocol))
+        } else {
+            None
+        };
+        Some(SelectedPairSnapshot {
+            local_candidate_id: local.id.clone(),
+            remote_candidate_id: remote.id.clone(),
+            local_candidate_type: local_type,
+            remote_candidate_type: remote_type,
+            relay_protocol,
+        })
+    }
+
+    /// Peer session backed by the pinned `webrtc` crate.
+    #[derive(Clone)]
+    pub struct RtcSession {
+        inner: Arc<RtcSessionInner>,
+    }
+
+    impl RtcSession {
+        /// Build a connector. The connector is always the offerer.
+        pub async fn new_connector(config: AdapterConfig) -> Result<Self, RtcError> {
+            Self::build(SessionRole::Connector, config).await
+        }
+
+        /// Build a listener. The listener is always the answerer.
+        pub async fn new_listener(config: AdapterConfig) -> Result<Self, RtcError> {
+            Self::build(SessionRole::Listener, config).await
+        }
+
+        async fn build(role: SessionRole, config: AdapterConfig) -> Result<Self, RtcError> {
+            config.validate()?;
+            let resolved = config
+                .policy
+                .resolve_ice_servers(config.turn_provider.as_deref())?;
+            for warning in &resolved.warnings {
+                tracing::warn!("{warning}");
+            }
+            let (signaling_tx, signaling_rx) =
+                mpsc::channel(config.limits.signaling_queue_capacity);
+            let (incoming_stream_tx, incoming_stream_rx) =
+                mpsc::channel(config.limits.incoming_channel_queue_capacity);
+            let (state_tx, _state_rx) = watch::channel(RtcConnectionState::New);
+            let (fingerprint_tx, _fp_rx) = watch::channel(FingerprintState::Pending);
+
+            let inner = Arc::new(RtcSessionInner {
+                role,
+                generation: config.generation,
+                policy: config.policy.clone(),
+                limits: config.limits.clone(),
+                turn_provider: config.turn_provider.clone(),
+                fingerprint_verify_timeout: config.fingerprint_verify_timeout,
+                cancel: CancellationToken::new(),
+                closed: AtomicBool::new(false),
+                pc: Mutex::new(None),
+                state_tx,
+                fingerprint_tx,
+                verification_started: AtomicBool::new(false),
+                expected_fingerprint: Mutex::new(None),
+                offer_created: AtomicBool::new(false),
+                remote_description_installed: AtomicBool::new(false),
+                streams_admitted: AtomicBool::new(false),
+                signaling_tx,
+                signaling_rx: tokio::sync::Mutex::new(signaling_rx),
+                incoming_stream_tx,
+                incoming_stream_rx: tokio::sync::Mutex::new(incoming_stream_rx),
+                control: Mutex::new(None),
+                control_notify: Notify::new(),
+                used_stream_ids: Mutex::new(HashSet::new()),
+                stream_channels: Mutex::new(Vec::new()),
+                budget: Arc::new(Mutex::new(BudgetState {
+                    active_streams: 0,
+                    queued_bytes: 0,
+                })),
+                early_candidates: Mutex::new(Vec::new()),
+                local_relay_candidates: AtomicUsize::new(0),
+                gathering_complete_sent: AtomicBool::new(false),
+            });
+
+            let handler = Arc::new(SessionHandler {
+                weak: Arc::downgrade(&inner),
+            });
+            let setting_engine = SettingEngineBuilder::new()
+                .with_disable_certificate_fingerprint_verification(false)
+                .with_include_loopback_candidate(config.allow_loopback_candidate)
+                .with_sctp_max_receive_buffer_size(config.limits.sctp_receive_buffer_bytes)
+                .with_ice_timeouts(
+                    config.ice_disconnected_timeout,
+                    config.ice_failed_timeout,
+                    config.ice_keepalive_interval,
+                )
+                .build();
+            let pc = PeerConnectionBuilder::new()
+                .with_configuration(rtc_configuration(&config.policy, &resolved))
+                .with_setting_engine(setting_engine)
+                .with_handler(handler)
+                .with_data_channel_send_buffer_limit(config.limits.send_buffer_limit_bytes)
+                .with_udp_addrs(bind_addresses(&config))
+                .build()
+                .await
+                .map_err(|err| RtcError::Webrtc(err.to_string()))?;
+            let pc: Arc<dyn PeerConnection> = Arc::new(pc);
+            *inner.pc.lock().expect("peer connection mutex poisoned") = Some(Arc::clone(&pc));
+
+            if role == SessionRole::Connector {
+                inner.ensure_control_channel(&pc).await?;
+            }
+
+            Ok(Self { inner })
+        }
+
+        /// Session role.
+        pub fn role(&self) -> SessionRole {
+            self.inner.role
+        }
+
+        /// Session generation.
+        pub fn generation(&self) -> Generation {
+            self.inner.generation
+        }
+
+        /// Current peer connection state.
+        pub fn connection_state(&self) -> RtcConnectionState {
+            self.inner.state()
+        }
+
+        /// Current remote fingerprint verification state.
+        pub fn fingerprint_state(&self) -> FingerprintState {
+            self.inner.fingerprint_state()
+        }
+
+        /// Current number of active stream slots.
+        pub fn active_stream_count(&self) -> usize {
+            self.inner.active_stream_count()
+        }
+
+        /// Current reserved stream application-queue bytes.
+        pub fn reserved_stream_bytes(&self) -> usize {
+            self.inner.reserved_stream_bytes()
+        }
+
+        /// Connector: create the data-only offer after creating the control channel.
+        pub async fn create_offer(&self) -> Result<LocalDescriptionSignal, RtcError> {
+            if self.inner.role != SessionRole::Connector {
+                return Err(RtcError::RoleViolation("only the connector creates offers"));
+            }
+            if self.inner.closed.load(Ordering::Acquire) {
+                return Err(RtcError::Closed);
+            }
+            if self.inner.offer_created.swap(true, Ordering::AcqRel) {
+                return Err(RtcError::UnsolicitedReoffer);
+            }
+            let pc = self.inner.pc()?;
+            self.inner.ensure_control_channel(&pc).await?;
+            let offer = pc
+                .create_offer(None)
+                .await
+                .map_err(|err| RtcError::Webrtc(err.to_string()))?;
+            validate_data_only_sdp(&offer.sdp)?;
+            let _ = DtlsFingerprint::parse_sdp(&offer.sdp)?;
+            pc.set_local_description(offer)
+                .await
+                .map_err(|err| RtcError::Webrtc(err.to_string()))?;
+            let local = pc.local_description().await.ok_or(RtcError::Closed)?;
+            let sdp = sanitize_sdp(&local.sdp, &self.inner.policy, true)?;
+            let fingerprint = DtlsFingerprint::parse_sdp(&sdp)?;
+            Ok(LocalDescriptionSignal {
+                version: SIGNAL_VERSION,
+                generation: self.inner.generation,
+                sdp_type: SdpType::Offer,
+                sdp,
+                fingerprint,
+            })
+        }
+
+        /// Accept a remote offer (listener) or answer (connector).
+        ///
+        /// The expected fingerprint comes from authenticated signaling and is
+        /// bound to both the SDP and the actual DTLS transport.
+        pub async fn accept_remote_description(
+            &self,
+            remote: &RemoteDescription,
+            expected_fingerprint: &DtlsFingerprint,
+        ) -> Result<Option<LocalDescriptionSignal>, RtcError> {
+            if remote.version != SIGNAL_VERSION {
+                return Err(RtcError::UnsupportedVersion {
+                    found: remote.version,
+                    expected: SIGNAL_VERSION,
+                });
+            }
+            if remote.generation != self.inner.generation {
+                return Err(RtcError::StaleGeneration {
+                    found: remote.generation,
+                    expected: self.inner.generation,
+                });
+            }
+            if self.inner.closed.load(Ordering::Acquire) {
+                return Err(RtcError::Closed);
+            }
+            match (self.inner.role, remote.sdp_type) {
+                (SessionRole::Connector, SdpType::Offer) => {
+                    return Err(RtcError::UnsolicitedReoffer);
+                }
+                (SessionRole::Connector, SdpType::Answer) => {
+                    if !self.inner.offer_created.load(Ordering::Acquire) {
+                        return Err(RtcError::OfferNotCreated);
+                    }
+                }
+                (SessionRole::Listener, SdpType::Answer) => {
+                    return Err(RtcError::UnexpectedSdpType {
+                        role: self.inner.role,
+                        found: remote.sdp_type,
+                    });
+                }
+                (SessionRole::Listener, SdpType::Offer) => {}
+            }
+            if self
+                .inner
+                .remote_description_installed
+                .load(Ordering::Acquire)
+            {
+                return Err(RtcError::UnsolicitedReoffer);
+            }
+
+            validate_data_only_sdp(&remote.sdp)?;
+            let sdp_fingerprint = DtlsFingerprint::parse_sdp(&remote.sdp)?;
+            if &sdp_fingerprint != expected_fingerprint {
+                return Err(RtcError::FingerprintMismatch);
+            }
+            let sanitized = sanitize_sdp(&remote.sdp, &self.inner.policy, false)?;
+            let pc = self.inner.pc()?;
+            let description = match remote.sdp_type {
+                SdpType::Offer => RTCSessionDescription::offer(sanitized)
+                    .map_err(|err| RtcError::InvalidSdp(err.to_string()))?,
+                SdpType::Answer => RTCSessionDescription::answer(sanitized)
+                    .map_err(|err| RtcError::InvalidSdp(err.to_string()))?,
+            };
+            pc.set_remote_description(description)
+                .await
+                .map_err(|err| RtcError::InvalidSdp(err.to_string()))?;
+            self.inner
+                .remote_description_installed
+                .store(true, Ordering::Release);
+            *self
+                .inner
+                .expected_fingerprint
+                .lock()
+                .expect("fingerprint mutex poisoned") = Some(expected_fingerprint.clone());
+
+            let early = std::mem::take(
+                &mut *self
+                    .inner
+                    .early_candidates
+                    .lock()
+                    .expect("early candidate mutex poisoned"),
+            );
+            for candidate in early {
+                if !self
+                    .inner
+                    .policy
+                    .allows_address_family(candidate_address(&candidate.candidate))
+                {
+                    continue;
+                }
+                if let Err(err) = pc.add_ice_candidate(to_webrtc_candidate(&candidate)).await {
+                    tracing::error!("early remote candidate rejected by stack: {err}");
+                    let _ = self
+                        .inner
+                        .shutdown_with_state(RtcConnectionState::Failed)
+                        .await;
+                    return Err(RtcError::InvalidRemoteCandidate(err.to_string()));
+                }
+            }
+
+            if self.inner.role == SessionRole::Listener {
+                let answer = pc
+                    .create_answer(None)
+                    .await
+                    .map_err(|err| RtcError::Webrtc(err.to_string()))?;
+                validate_data_only_sdp(&answer.sdp)?;
+                let _ = DtlsFingerprint::parse_sdp(&answer.sdp)?;
+                pc.set_local_description(answer)
+                    .await
+                    .map_err(|err| RtcError::Webrtc(err.to_string()))?;
+                let local = pc.local_description().await.ok_or(RtcError::Closed)?;
+                let sdp = sanitize_sdp(&local.sdp, &self.inner.policy, true)?;
+                let fingerprint = DtlsFingerprint::parse_sdp(&sdp)?;
+                return Ok(Some(LocalDescriptionSignal {
+                    version: SIGNAL_VERSION,
+                    generation: self.inner.generation,
+                    sdp_type: SdpType::Answer,
+                    sdp,
+                    fingerprint,
+                }));
+            }
+            Ok(None)
+        }
+
+        /// Buffer or apply a remote ICE candidate through the stack.
+        pub async fn add_remote_candidate(
+            &self,
+            candidate: &RemoteCandidate,
+        ) -> Result<CandidateOutcome, RtcError> {
+            if candidate.version != SIGNAL_VERSION {
+                return Err(RtcError::UnsupportedVersion {
+                    found: candidate.version,
+                    expected: SIGNAL_VERSION,
+                });
+            }
+            if candidate.generation != self.inner.generation {
+                return Ok(CandidateOutcome::DroppedStaleGeneration);
+            }
+            if self.inner.closed.load(Ordering::Acquire) {
+                return Err(RtcError::Closed);
+            }
+            if !self
+                .inner
+                .policy
+                .allows_address_family(candidate_address(&candidate.candidate.candidate))
+            {
+                return Ok(CandidateOutcome::DroppedPolicy);
+            }
+            if !self
+                .inner
+                .remote_description_installed
+                .load(Ordering::Acquire)
+            {
+                let mut early = self
+                    .inner
+                    .early_candidates
+                    .lock()
+                    .expect("early candidate mutex poisoned");
+                let limit = self.inner.limits.max_early_candidates;
+                if early.len() >= limit {
+                    return Err(RtcError::EarlyCandidateLimit { limit });
+                }
+                early.push(candidate.candidate.clone());
+                return Ok(CandidateOutcome::Queued);
+            }
+            let pc = self.inner.pc()?;
+            pc.add_ice_candidate(to_webrtc_candidate(&candidate.candidate))
+                .await
+                .map_err(|err| RtcError::InvalidRemoteCandidate(err.to_string()))?;
+            Ok(CandidateOutcome::Applied)
+        }
+
+        /// Wait for the next local signaling event.
+        pub async fn next_signaling_event(&self) -> Result<SignalingEvent, RtcError> {
+            let mut rx = self.inner.signaling_rx.lock().await;
+            tokio::select! {
+                _ = self.inner.cancel.cancelled() => Err(RtcError::Closed),
+                event = rx.recv() => event.ok_or(RtcError::Closed),
+            }
+        }
+
+        /// Obtain the control channel, waiting for listener-side acceptance.
+        pub async fn control_channel(&self) -> Result<Channel, RtcError> {
+            loop {
+                let notified = self.inner.control_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if let Some(channel) = self
+                    .inner
+                    .control
+                    .lock()
+                    .expect("control mutex poisoned")
+                    .clone()
+                {
+                    return Ok(channel);
+                }
+                if self.inner.closed.load(Ordering::Acquire) {
+                    return Err(RtcError::Closed);
+                }
+                tokio::select! {
+                    _ = self.inner.cancel.cancelled() => return Err(RtcError::Closed),
+                    _ = &mut notified => {}
+                }
+            }
+        }
+
+        /// Admit stream channels after control confirmation and fingerprint verification.
+        pub async fn admit_streams(&self) -> Result<(), RtcError> {
+            if self.inner.closed.load(Ordering::Acquire) {
+                return Err(RtcError::Closed);
+            }
+            match self.inner.fingerprint_state() {
+                FingerprintState::Verified => {
+                    self.inner.streams_admitted.store(true, Ordering::Release);
+                    Ok(())
+                }
+                FingerprintState::Failed(message) => {
+                    Err(RtcError::FingerprintVerificationFailed(message))
+                }
+                FingerprintState::Pending => Err(RtcError::FingerprintNotVerified),
+            }
+        }
+
+        /// Connector: open one ordered reliable stream channel.
+        pub async fn create_stream_channel(&self, id: u64) -> Result<Channel, RtcError> {
+            if self.inner.role != SessionRole::Connector {
+                return Err(RtcError::ConnectorOnly);
+            }
+            if self.inner.closed.load(Ordering::Acquire) {
+                return Err(RtcError::Closed);
+            }
+            if id == 0 {
+                return Err(RtcError::InvalidStreamId(id));
+            }
+            if !self.inner.streams_admitted.load(Ordering::Acquire) {
+                return Err(RtcError::StreamsNotAdmitted);
+            }
+            if !matches!(self.inner.fingerprint_state(), FingerprintState::Verified) {
+                return Err(RtcError::FingerprintNotVerified);
+            }
+            {
+                let mut used = self
+                    .inner
+                    .used_stream_ids
+                    .lock()
+                    .expect("stream id mutex poisoned");
+                if !used.insert(id) {
+                    return Err(RtcError::InvalidStreamId(id));
+                }
+            }
+            let lease = match BudgetLease::reserve(&self.inner.budget, &self.inner.limits) {
+                Ok(lease) => lease,
+                Err(err) => {
+                    self.inner
+                        .used_stream_ids
+                        .lock()
+                        .expect("stream id mutex poisoned")
+                        .remove(&id);
+                    return Err(err);
+                }
+            };
+            let pc = self.inner.pc()?;
+            let dc = match pc
+                .create_data_channel(
+                    &stream_label(id),
+                    Some(RTCDataChannelInit {
+                        ordered: true,
+                        ..Default::default()
+                    }),
+                )
+                .await
+            {
+                Ok(dc) => dc,
+                Err(err) => {
+                    drop(lease);
+                    return Err(RtcError::Webrtc(err.to_string()));
+                }
+            };
+            let channel = Channel::from_webrtc_with_lease(
+                ChannelKind::Stream { id },
+                dc,
+                self.inner.limits.stream_channel_config(),
+                Some(Arc::new(lease)),
+            )?;
+            self.inner
+                .stream_channels
+                .lock()
+                .expect("stream channel mutex poisoned")
+                .push(channel.downgrade());
+            Ok(channel)
+        }
+
+        /// Listener: wait for the next admitted stream channel.
+        pub async fn next_stream_channel(&self) -> Result<Channel, RtcError> {
+            let mut rx = self.inner.incoming_stream_rx.lock().await;
+            tokio::select! {
+                _ = self.inner.cancel.cancelled() => Err(RtcError::Closed),
+                channel = rx.recv() => channel.ok_or(RtcError::Closed),
+            }
+        }
+
+        /// Wait until the transport connects and the remote fingerprint verifies.
+        pub async fn wait_connected(&self) -> Result<(), RtcError> {
+            let mut state_rx = self.inner.state_tx.subscribe();
+            let mut fp_rx = self.inner.fingerprint_tx.subscribe();
+            loop {
+                let state = *state_rx.borrow_and_update();
+                match state {
+                    RtcConnectionState::Connected => match fp_rx.borrow_and_update().clone() {
+                        FingerprintState::Verified => return Ok(()),
+                        FingerprintState::Failed(message) => {
+                            return Err(RtcError::FingerprintVerificationFailed(message));
+                        }
+                        FingerprintState::Pending => {
+                            self.inner.start_verification();
+                        }
+                    },
+                    RtcConnectionState::Failed => {
+                        return Err(RtcError::NoIcePath(
+                            "ICE connection failed before a verified path was selected".to_owned(),
+                        ));
+                    }
+                    RtcConnectionState::Closed => return Err(RtcError::Closed),
+                    _ => {}
+                }
+                tokio::select! {
+                    _ = self.inner.cancel.cancelled() => return Err(RtcError::Closed),
+                    result = state_rx.changed() => {
+                        if result.is_err() {
+                            return Err(RtcError::Closed);
+                        }
+                    }
+                    result = fp_rx.changed() => {
+                        if result.is_err() {
+                            return Err(RtcError::Closed);
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Wait until the remote fingerprint is verified.
+        pub async fn wait_fingerprint_verified(&self) -> Result<(), RtcError> {
+            let mut fp_rx = self.inner.fingerprint_tx.subscribe();
+            loop {
+                match fp_rx.borrow_and_update().clone() {
+                    FingerprintState::Verified => return Ok(()),
+                    FingerprintState::Failed(message) => {
+                        return Err(RtcError::FingerprintVerificationFailed(message));
+                    }
+                    FingerprintState::Pending => {
+                        if self.inner.closed.load(Ordering::Acquire) {
+                            return Err(RtcError::Closed);
+                        }
+                        if self.inner.state() == RtcConnectionState::Connected {
+                            self.inner.start_verification();
+                        }
+                    }
+                }
+                tokio::select! {
+                    _ = self.inner.cancel.cancelled() => return Err(RtcError::Closed),
+                    result = fp_rx.changed() => {
+                        if result.is_err() {
+                            return Err(RtcError::Closed);
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Query actual selected-path statistics.
+        ///
+        /// In relay-only mode a verified non-relay selected path fails closed and
+        /// returns [`RtcError::RelayPropertyLost`].
+        pub async fn path_stats(&self) -> Result<PathStats, RtcError> {
+            let pc = self.inner.pc()?;
+            let report = pc.get_stats(Instant::now(), StatsSelector::None).await;
+            let selected = transport_selected_pair(&pc).await;
+            let stats = path_stats_from_report_with_selected(&report, selected.as_ref());
+            if self.inner.policy.relay_only() && stats.verified && !stats.local_is_relay {
+                let _ = self
+                    .inner
+                    .shutdown_with_state(RtcConnectionState::Failed)
+                    .await;
+                return Err(RtcError::RelayPropertyLost);
+            }
+            Ok(stats)
+        }
+
+        /// Require a verified selected path, reporting `NO_ICE_PATH` otherwise.
+        pub async fn require_selected_path(&self) -> Result<PathStats, RtcError> {
+            let stats = self.path_stats().await?;
+            if stats.verified {
+                Ok(stats)
+            } else {
+                Err(RtcError::NoIcePath(
+                    "no verified selected candidate pair is available".to_owned(),
+                ))
+            }
+        }
+
+        /// Refresh Matrix TURN credentials and update the peer configuration.
+        ///
+        /// Ordinary Matrix mode warns and keeps direct candidates on failure.
+        /// Relay-only mode fails closed and closes the session.
+        pub async fn refresh_turn_credentials(&self) -> Result<(), RtcError> {
+            if self.inner.policy.turn_mode() != TurnMode::Matrix {
+                return Ok(());
+            }
+            let resolved = match self
+                .inner
+                .policy
+                .resolve_ice_servers(self.inner.turn_provider.as_deref())
+            {
+                Ok(resolved) => resolved,
+                Err(err) => {
+                    if self.inner.policy.relay_only() {
+                        tracing::error!("relay-only TURN refresh failed: {err}");
+                        let _ = self
+                            .inner
+                            .shutdown_with_state(RtcConnectionState::Failed)
+                            .await;
+                        return Err(RtcError::RelayRequired(err.to_string()));
+                    }
+                    tracing::warn!(
+                        "Matrix TURN refresh failed; continuing with configured direct candidates: {err}"
+                    );
+                    return Ok(());
+                }
+            };
+            if self.inner.policy.relay_only() && !resolved.uses_relay() {
+                let message = "refreshed Matrix credentials did not provide a relay".to_owned();
+                tracing::error!("relay-only property lost: {message}");
+                let _ = self
+                    .inner
+                    .shutdown_with_state(RtcConnectionState::Failed)
+                    .await;
+                return Err(RtcError::RelayRequired(message));
+            }
+            let pc = self.inner.pc()?;
+            let configuration = rtc_configuration(&self.inner.policy, &resolved);
+            pc.set_configuration(configuration)
+                .await
+                .map_err(|err| RtcError::Webrtc(err.to_string()))?;
+            Ok(())
+        }
+
+        /// Tear down the transport because the peer was lost or stopped responding.
+        pub async fn mark_peer_lost(&self) -> Result<(), RtcError> {
+            self.inner
+                .shutdown_with_state(RtcConnectionState::Failed)
+                .await
+        }
+
+        /// Close the session, cancel waiters and release all reservations.
+        pub async fn close(&self) -> Result<(), RtcError> {
+            self.inner
+                .shutdown_with_state(RtcConnectionState::Closed)
+                .await
+        }
+    }
+}
+
+#[cfg(feature = "webrtc-backend")]
+pub use crate::channels::Channel;
+#[cfg(feature = "webrtc-backend")]
+pub use backend::RtcSession;

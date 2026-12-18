@@ -1,0 +1,1032 @@
+// SPDX-FileCopyrightText: 2026 mxcat contributors
+// SPDX-License-Identifier: MPL-2.0
+
+//! Bounded data-channel configuration, labels and backend channel wrapper.
+//!
+//! The configuration and label types compile without the WebRTC backend. With
+//! `webrtc-backend`, [`Channel`] wraps one ordered reliable WebRTC data channel
+//! with one writer, a separate event pump and bounded byte queues.
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Default per-channel WebRTC send-buffer limit.
+pub const DEFAULT_SEND_BUFFER_LIMIT_BYTES: usize = 128 * 1024;
+/// Default outbound application-queue frame bound per channel.
+pub const DEFAULT_OUTBOUND_QUEUE_FRAMES: usize = 64;
+/// Default inbound application-queue frame bound per channel.
+pub const DEFAULT_RECEIVE_QUEUE_FRAMES: usize = 32;
+/// Default inbound application-queue byte bound per channel.
+pub const DEFAULT_RECEIVE_QUEUE_BYTES: usize = 256 * 1024;
+/// Maximum raw frame size accepted by the adapter.
+pub const DEFAULT_MAX_FRAME_BYTES: usize = 16 * 1024;
+/// Initial per-stream receive credit advertised by the protocol layer.
+pub const DEFAULT_INITIAL_RECEIVE_CREDIT: u32 = 64 * 1024;
+/// Maximum per-stream receive credit.
+pub const DEFAULT_MAX_RECEIVE_CREDIT: u32 = 256 * 1024;
+/// Initial maximum open streams per session.
+pub const DEFAULT_MAX_OPEN_STREAMS: usize = 32;
+/// Initial per-stream application-queue byte budget.
+pub const DEFAULT_PER_STREAM_QUEUE_BYTES: usize = 256 * 1024;
+/// Initial per-session stream-queue byte budget.
+pub const DEFAULT_PER_SESSION_QUEUE_BYTES: usize = 8 * 1024 * 1024;
+/// Initial per-daemon application-queue byte budget.
+pub const DEFAULT_PER_DAEMON_QUEUE_BYTES: usize = 64 * 1024 * 1024;
+/// Reserved control-traffic budget per session.
+pub const DEFAULT_CONTROL_RESERVED_BYTES: usize = 64 * 1024;
+/// SCTP receive-buffer (a_rwnd) bound passed to the WebRTC stack.
+pub const DEFAULT_SCTP_RECEIVE_BUFFER_BYTES: u32 = 1024 * 1024;
+/// Maximum buffered early remote candidates before a remote description.
+pub const DEFAULT_MAX_EARLY_CANDIDATES: usize = 64;
+/// Bounded signaling event queue capacity.
+pub const DEFAULT_SIGNALING_QUEUE_CAPACITY: usize = 128;
+/// Bounded accepted-channel queue capacity.
+pub const DEFAULT_INCOMING_CHANNEL_QUEUE_CAPACITY: usize = 8;
+
+/// Ordered reliable control channel label.
+pub const CONTROL_LABEL: &str = "mxcat.v1.control";
+/// Prefix for ordered reliable stream channel labels.
+pub const STREAM_LABEL_PREFIX: &str = "mxcat.v1.tcp.";
+
+/// Control or stream channel identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelKind {
+    /// The single ordered reliable control channel.
+    Control,
+    /// A connector-created ordered reliable TCP stream channel.
+    Stream {
+        /// Unique stream ID within the session.
+        id: u64,
+    },
+}
+
+impl ChannelKind {
+    /// Channel label sent over DCEP.
+    pub fn label(self) -> String {
+        match self {
+            Self::Control => CONTROL_LABEL.to_owned(),
+            Self::Stream { id } => stream_label(id),
+        }
+    }
+}
+
+/// Return the control channel label.
+pub fn control_label() -> &'static str {
+    CONTROL_LABEL
+}
+
+/// Format a stream channel label for `id`.
+pub fn stream_label(id: u64) -> String {
+    format!("{STREAM_LABEL_PREFIX}{id}")
+}
+
+/// Parse a control or stream channel label, rejecting malformed stream IDs.
+pub fn parse_channel_label(label: &str) -> Option<ChannelKind> {
+    if label == CONTROL_LABEL {
+        return Some(ChannelKind::Control);
+    }
+    let rest = label.strip_prefix(STREAM_LABEL_PREFIX)?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if rest.len() > 1 && rest.starts_with('0') {
+        return None;
+    }
+    let id = rest.parse::<u64>().ok()?;
+    if id == 0 {
+        return None;
+    }
+    Some(ChannelKind::Stream { id })
+}
+
+/// Bounded receive-credit configuration hooks for the protocol layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreditConfig {
+    /// Initial receive window in bytes; must be non-zero.
+    pub initial_receive_credit: u32,
+    /// Maximum receive window in bytes; must be at least the initial value.
+    pub max_receive_credit: u32,
+}
+
+impl Default for CreditConfig {
+    fn default() -> Self {
+        Self {
+            initial_receive_credit: DEFAULT_INITIAL_RECEIVE_CREDIT,
+            max_receive_credit: DEFAULT_MAX_RECEIVE_CREDIT,
+        }
+    }
+}
+
+/// Per-channel queue and WebRTC send-buffer configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelConfig {
+    /// Per-channel WebRTC send-buffer limit in bytes. Zero is rejected because
+    /// the pinned WebRTC stack treats zero as unbounded.
+    pub send_buffer_limit_bytes: usize,
+    /// Outbound application queue frame bound.
+    pub outbound_queue_frames: usize,
+    /// Outbound application queue byte bound.
+    pub outbound_queue_bytes: usize,
+    /// Inbound application queue frame bound.
+    pub receive_queue_frames: usize,
+    /// Inbound application queue byte bound.
+    pub receive_queue_bytes: usize,
+    /// Maximum raw frame size accepted in either direction.
+    pub max_frame_bytes: usize,
+    /// Receive-credit configuration hooks.
+    pub credit: CreditConfig,
+}
+
+impl Default for ChannelConfig {
+    fn default() -> Self {
+        Self {
+            send_buffer_limit_bytes: DEFAULT_SEND_BUFFER_LIMIT_BYTES,
+            outbound_queue_frames: DEFAULT_OUTBOUND_QUEUE_FRAMES,
+            outbound_queue_bytes: DEFAULT_PER_STREAM_QUEUE_BYTES,
+            receive_queue_frames: DEFAULT_RECEIVE_QUEUE_FRAMES,
+            receive_queue_bytes: DEFAULT_RECEIVE_QUEUE_BYTES,
+            max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+            credit: CreditConfig::default(),
+        }
+    }
+}
+
+impl ChannelConfig {
+    /// Validate bounds that must hold for every channel.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.send_buffer_limit_bytes == 0 {
+            return Err(ConfigError::ZeroSendBufferLimit);
+        }
+        if self.outbound_queue_frames == 0 {
+            return Err(ConfigError::ZeroOutboundQueueFrames);
+        }
+        if self.outbound_queue_bytes == 0 {
+            return Err(ConfigError::ZeroOutboundQueueBytes);
+        }
+        if self.receive_queue_frames == 0 {
+            return Err(ConfigError::ZeroReceiveQueueFrames);
+        }
+        if self.receive_queue_bytes == 0 {
+            return Err(ConfigError::ZeroReceiveQueueBytes);
+        }
+        if self.max_frame_bytes == 0 {
+            return Err(ConfigError::ZeroMaxFrameBytes);
+        }
+        if self.max_frame_bytes > self.outbound_queue_bytes {
+            return Err(ConfigError::FrameExceedsOutboundQueue {
+                frame: self.max_frame_bytes,
+                queue: self.outbound_queue_bytes,
+            });
+        }
+        if self.max_frame_bytes > self.receive_queue_bytes {
+            return Err(ConfigError::FrameExceedsReceiveQueue {
+                frame: self.max_frame_bytes,
+                queue: self.receive_queue_bytes,
+            });
+        }
+        if self.credit.initial_receive_credit == 0 {
+            return Err(ConfigError::ZeroInitialCredit);
+        }
+        if self.credit.max_receive_credit == 0 {
+            return Err(ConfigError::ZeroMaxCredit);
+        }
+        if self.credit.initial_receive_credit > self.credit.max_receive_credit {
+            return Err(ConfigError::InitialCreditExceedsMax);
+        }
+        if self.credit.max_receive_credit as usize > self.receive_queue_bytes {
+            return Err(ConfigError::CreditExceedsReceiveQueue {
+                credit: self.credit.max_receive_credit as usize,
+                queue: self.receive_queue_bytes,
+            });
+        }
+        if self.send_buffer_limit_bytes > u32::MAX as usize
+            || self.outbound_queue_bytes > u32::MAX as usize
+            || self.receive_queue_bytes > u32::MAX as usize
+        {
+            return Err(ConfigError::LimitTooLarge);
+        }
+        Ok(())
+    }
+}
+
+/// Session-wide limits for streams, control reserve, candidates and queues.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionLimits {
+    /// Maximum open stream channels per session.
+    pub max_open_streams: usize,
+    /// Per-stream application-queue byte budget.
+    pub per_stream_queue_bytes: usize,
+    /// Per-session stream-queue byte budget.
+    pub per_session_queue_bytes: usize,
+    /// Per-daemon application-queue byte budget (enforced by the runtime).
+    pub per_daemon_queue_bytes: usize,
+    /// Reserved budget for control traffic, independent of stream budgets.
+    pub control_reserved_bytes: usize,
+    /// Per-channel WebRTC send-buffer limit (zero is rejected).
+    pub send_buffer_limit_bytes: usize,
+    /// Per-channel outbound frame bound.
+    pub outbound_queue_frames: usize,
+    /// Per-channel receive frame bound.
+    pub receive_queue_frames: usize,
+    /// Per-channel receive byte bound.
+    pub receive_queue_bytes: usize,
+    /// Maximum raw frame size.
+    pub max_frame_bytes: usize,
+    /// Receive-credit hooks.
+    pub credit: CreditConfig,
+    /// SCTP receive-buffer (a_rwnd) bound.
+    pub sctp_receive_buffer_bytes: u32,
+    /// Maximum buffered early remote candidates.
+    pub max_early_candidates: usize,
+    /// Bounded signaling event queue capacity.
+    pub signaling_queue_capacity: usize,
+    /// Bounded incoming-channel queue capacity.
+    pub incoming_channel_queue_capacity: usize,
+}
+
+impl Default for SessionLimits {
+    fn default() -> Self {
+        Self {
+            max_open_streams: DEFAULT_MAX_OPEN_STREAMS,
+            per_stream_queue_bytes: DEFAULT_PER_STREAM_QUEUE_BYTES,
+            per_session_queue_bytes: DEFAULT_PER_SESSION_QUEUE_BYTES,
+            per_daemon_queue_bytes: DEFAULT_PER_DAEMON_QUEUE_BYTES,
+            control_reserved_bytes: DEFAULT_CONTROL_RESERVED_BYTES,
+            send_buffer_limit_bytes: DEFAULT_SEND_BUFFER_LIMIT_BYTES,
+            outbound_queue_frames: DEFAULT_OUTBOUND_QUEUE_FRAMES,
+            receive_queue_frames: DEFAULT_RECEIVE_QUEUE_FRAMES,
+            receive_queue_bytes: DEFAULT_RECEIVE_QUEUE_BYTES,
+            max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+            credit: CreditConfig::default(),
+            sctp_receive_buffer_bytes: DEFAULT_SCTP_RECEIVE_BUFFER_BYTES,
+            max_early_candidates: DEFAULT_MAX_EARLY_CANDIDATES,
+            signaling_queue_capacity: DEFAULT_SIGNALING_QUEUE_CAPACITY,
+            incoming_channel_queue_capacity: DEFAULT_INCOMING_CHANNEL_QUEUE_CAPACITY,
+        }
+    }
+}
+
+impl SessionLimits {
+    /// Build a stream channel configuration from session limits.
+    pub fn stream_channel_config(&self) -> ChannelConfig {
+        ChannelConfig {
+            send_buffer_limit_bytes: self.send_buffer_limit_bytes,
+            outbound_queue_frames: self.outbound_queue_frames,
+            outbound_queue_bytes: self.per_stream_queue_bytes,
+            receive_queue_frames: self.receive_queue_frames,
+            receive_queue_bytes: self.receive_queue_bytes,
+            max_frame_bytes: self.max_frame_bytes,
+            credit: self.credit,
+        }
+    }
+
+    /// Build the control channel configuration using its reserved budget.
+    pub fn control_channel_config(&self) -> ChannelConfig {
+        ChannelConfig {
+            send_buffer_limit_bytes: self.send_buffer_limit_bytes,
+            outbound_queue_frames: self.outbound_queue_frames,
+            outbound_queue_bytes: self.control_reserved_bytes,
+            receive_queue_frames: self.receive_queue_frames,
+            receive_queue_bytes: self.receive_queue_bytes,
+            max_frame_bytes: self.max_frame_bytes,
+            credit: self.credit,
+        }
+    }
+
+    /// Validate every bound and cross-field relationship.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.max_open_streams == 0 {
+            return Err(ConfigError::ZeroMaxOpenStreams);
+        }
+        if self.per_stream_queue_bytes == 0 {
+            return Err(ConfigError::ZeroPerStreamQueueBytes);
+        }
+        if self.per_session_queue_bytes == 0 {
+            return Err(ConfigError::ZeroPerSessionQueueBytes);
+        }
+        if self.per_daemon_queue_bytes == 0 {
+            return Err(ConfigError::ZeroPerDaemonQueueBytes);
+        }
+        if self.control_reserved_bytes == 0 {
+            return Err(ConfigError::ZeroControlReserve);
+        }
+        if self.per_stream_queue_bytes > self.per_session_queue_bytes {
+            return Err(ConfigError::PerStreamExceedsSession);
+        }
+        if self.per_session_queue_bytes > self.per_daemon_queue_bytes {
+            return Err(ConfigError::SessionExceedsDaemon);
+        }
+        if self.control_reserved_bytes > self.per_daemon_queue_bytes {
+            return Err(ConfigError::ControlReserveExceedsDaemon);
+        }
+        if self.max_early_candidates == 0 {
+            return Err(ConfigError::ZeroMaxEarlyCandidates);
+        }
+        if self.signaling_queue_capacity == 0 {
+            return Err(ConfigError::ZeroSignalingQueueCapacity);
+        }
+        if self.incoming_channel_queue_capacity == 0 {
+            return Err(ConfigError::ZeroIncomingChannelQueueCapacity);
+        }
+        if self.sctp_receive_buffer_bytes < 1500 {
+            return Err(ConfigError::SctpReceiveBufferTooSmall);
+        }
+        self.stream_channel_config().validate()?;
+        let control = self.control_channel_config();
+        if control.max_frame_bytes > control.outbound_queue_bytes {
+            return Err(ConfigError::FrameExceedsOutboundQueue {
+                frame: control.max_frame_bytes,
+                queue: control.outbound_queue_bytes,
+            });
+        }
+        control.validate()?;
+        Ok(())
+    }
+}
+
+/// Configuration validation errors.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum ConfigError {
+    /// WebRTC treats zero as unbounded, so zero is rejected.
+    #[error(
+        "send buffer limit must be non-zero (the pinned WebRTC stack treats zero as unbounded)"
+    )]
+    ZeroSendBufferLimit,
+    /// Outbound frame bound must be positive.
+    #[error("outbound queue frame bound must be non-zero")]
+    ZeroOutboundQueueFrames,
+    /// Outbound byte bound must be positive.
+    #[error("outbound queue byte bound must be non-zero")]
+    ZeroOutboundQueueBytes,
+    /// Receive frame bound must be positive.
+    #[error("receive queue frame bound must be non-zero")]
+    ZeroReceiveQueueFrames,
+    /// Receive byte bound must be positive.
+    #[error("receive queue byte bound must be non-zero")]
+    ZeroReceiveQueueBytes,
+    /// Maximum frame size must be positive.
+    #[error("maximum frame size must be non-zero")]
+    ZeroMaxFrameBytes,
+    /// Frame must fit in one outbound queue.
+    #[error("maximum frame {frame} exceeds outbound queue {queue}")]
+    FrameExceedsOutboundQueue { frame: usize, queue: usize },
+    /// Frame must fit in one receive queue.
+    #[error("maximum frame {frame} exceeds receive queue {queue}")]
+    FrameExceedsReceiveQueue { frame: usize, queue: usize },
+    /// Initial receive credit must be positive.
+    #[error("initial receive credit must be non-zero")]
+    ZeroInitialCredit,
+    /// Maximum receive credit must be positive.
+    #[error("maximum receive credit must be non-zero")]
+    ZeroMaxCredit,
+    /// Initial credit may not exceed the maximum.
+    #[error("initial receive credit exceeds maximum receive credit")]
+    InitialCreditExceedsMax,
+    /// Credit may not exceed the receive queue capacity.
+    #[error("maximum receive credit {credit} exceeds receive queue {queue}")]
+    CreditExceedsReceiveQueue { credit: usize, queue: usize },
+    /// Value cannot be represented by the semaphore/stack counters.
+    #[error("configured queue limit is too large for the backend")]
+    LimitTooLarge,
+    /// Stream count must be positive.
+    #[error("maximum open streams must be non-zero")]
+    ZeroMaxOpenStreams,
+    /// Per-stream budget must be positive.
+    #[error("per-stream queue budget must be non-zero")]
+    ZeroPerStreamQueueBytes,
+    /// Per-session budget must be positive.
+    #[error("per-session queue budget must be non-zero")]
+    ZeroPerSessionQueueBytes,
+    /// Per-daemon budget must be positive.
+    #[error("per-daemon queue budget must be non-zero")]
+    ZeroPerDaemonQueueBytes,
+    /// Control reserve must be positive.
+    #[error("control reserved budget must be non-zero")]
+    ZeroControlReserve,
+    /// One stream may not exceed the whole session budget.
+    #[error("per-stream queue budget exceeds per-session budget")]
+    PerStreamExceedsSession,
+    /// One session may not exceed the daemon budget.
+    #[error("per-session queue budget exceeds per-daemon budget")]
+    SessionExceedsDaemon,
+    /// Control reserve may not exceed the daemon budget.
+    #[error("control reserved budget exceeds per-daemon budget")]
+    ControlReserveExceedsDaemon,
+    /// Early candidate bound must be positive.
+    #[error("early candidate bound must be non-zero")]
+    ZeroMaxEarlyCandidates,
+    /// Signaling queue must be bounded.
+    #[error("signaling queue capacity must be non-zero")]
+    ZeroSignalingQueueCapacity,
+    /// Incoming channel queue must be bounded.
+    #[error("incoming channel queue capacity must be non-zero")]
+    ZeroIncomingChannelQueueCapacity,
+    /// SCTP needs at least the RFC 9260 floor.
+    #[error("SCTP receive buffer must be at least 1500 bytes")]
+    SctpReceiveBufferTooSmall,
+}
+
+/// Channel lifecycle and transport errors.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum ChannelError {
+    /// Channel or session closed.
+    #[error("channel is closed")]
+    Closed,
+    /// Channel has not opened yet.
+    #[error("channel is not open")]
+    NotOpen,
+    /// Empty WebRTC messages are invalid.
+    #[error("empty frames are invalid")]
+    EmptyFrame,
+    /// Frame exceeds configured maximum.
+    #[error("frame of {size} bytes exceeds maximum {max}")]
+    FrameTooLarge { size: usize, max: usize },
+    /// Backend failure.
+    #[error("WebRTC data channel error: {0}")]
+    Backend(String),
+    /// Protocol violation detected by the adapter.
+    #[error("channel protocol error: {0}")]
+    Protocol(String),
+}
+
+#[cfg(feature = "webrtc-backend")]
+mod backend {
+    use std::any::Any;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex, Weak};
+
+    use bytes::{Bytes, BytesMut};
+    use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+    use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+    use tokio::task::JoinHandle;
+    use tokio_util::sync::CancellationToken;
+    use webrtc::data_channel::{DataChannel, DataChannelEvent};
+
+    use super::{ChannelConfig, ChannelError, ChannelKind};
+
+    struct OutboundFrame {
+        data: Bytes,
+        _byte_permit: OwnedSemaphorePermit,
+        _frame_permit: OwnedSemaphorePermit,
+    }
+
+    struct InboundState {
+        frames: VecDeque<Bytes>,
+        bytes: usize,
+        closed: bool,
+        error: Option<ChannelError>,
+    }
+
+    struct InboundQueue {
+        state: Mutex<InboundState>,
+        frame_limit: usize,
+        byte_limit: usize,
+        not_empty: Notify,
+        not_full: Notify,
+    }
+
+    impl InboundQueue {
+        fn new(frame_limit: usize, byte_limit: usize) -> Self {
+            Self {
+                state: Mutex::new(InboundState {
+                    frames: VecDeque::new(),
+                    bytes: 0,
+                    closed: false,
+                    error: None,
+                }),
+                frame_limit,
+                byte_limit,
+                not_empty: Notify::new(),
+                not_full: Notify::new(),
+            }
+        }
+
+        async fn push(&self, frame: Bytes) -> Result<(), ChannelError> {
+            loop {
+                let notified = self.not_full.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                {
+                    let mut state = self.state.lock().expect("inbound queue mutex poisoned");
+                    if state.closed {
+                        return Err(ChannelError::Closed);
+                    }
+                    if state.frames.len() < self.frame_limit
+                        && state.bytes.saturating_add(frame.len()) <= self.byte_limit
+                    {
+                        state.bytes += frame.len();
+                        state.frames.push_back(frame);
+                        drop(state);
+                        self.not_empty.notify_one();
+                        return Ok(());
+                    }
+                }
+                notified.await;
+            }
+        }
+
+        async fn pop(&self) -> Result<Option<Bytes>, ChannelError> {
+            loop {
+                let notified = self.not_empty.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                {
+                    let mut state = self.state.lock().expect("inbound queue mutex poisoned");
+                    if let Some(frame) = state.frames.pop_front() {
+                        state.bytes -= frame.len();
+                        drop(state);
+                        self.not_full.notify_waiters();
+                        // Ensure a racing push sees a stored permit.
+                        self.not_full.notify_one();
+                        return Ok(Some(frame));
+                    }
+                    if state.closed {
+                        if let Some(error) = state.error.take() {
+                            return Err(error);
+                        }
+                        return Ok(None);
+                    }
+                }
+                notified.await;
+            }
+        }
+
+        fn close_graceful(&self) {
+            let mut state = self.state.lock().expect("inbound queue mutex poisoned");
+            state.closed = true;
+            drop(state);
+            self.not_empty.notify_waiters();
+            self.not_full.notify_waiters();
+        }
+
+        fn abort(&self, error: Option<ChannelError>) {
+            let mut state = self.state.lock().expect("inbound queue mutex poisoned");
+            state.closed = true;
+            state.frames.clear();
+            state.bytes = 0;
+            if error.is_some() {
+                state.error = error;
+            }
+            drop(state);
+            self.not_empty.notify_waiters();
+            self.not_full.notify_waiters();
+        }
+
+        fn queued_bytes(&self) -> usize {
+            self.state
+                .lock()
+                .expect("inbound queue mutex poisoned")
+                .bytes
+        }
+    }
+
+    struct ChannelInner {
+        kind: ChannelKind,
+        label: String,
+        dc: Arc<dyn DataChannel>,
+        config: ChannelConfig,
+        cancel: CancellationToken,
+        closed: AtomicBool,
+        open: AtomicBool,
+        terminal_error: Mutex<Option<ChannelError>>,
+        open_notify: Notify,
+        outbound_bytes: Arc<Semaphore>,
+        outbound_frames: Arc<Semaphore>,
+        outbound_tx: UnboundedSender<OutboundFrame>,
+        inbound: Arc<InboundQueue>,
+        buffered_high_hints: AtomicU64,
+        buffered_low_hints: AtomicU64,
+    }
+
+    impl ChannelInner {
+        fn closed_error(&self) -> ChannelError {
+            self.terminal_error
+                .lock()
+                .expect("terminal error mutex poisoned")
+                .clone()
+                .unwrap_or(ChannelError::Closed)
+        }
+
+        async fn wait_open_internal(self: &Arc<Self>) -> Result<(), ChannelError> {
+            loop {
+                let notified = self.open_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.closed.load(Ordering::Acquire) {
+                    return Err(self.closed_error());
+                }
+                if self.open.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                tokio::select! {
+                    _ = self.cancel.cancelled() => return Err(self.closed_error()),
+                    _ = &mut notified => {}
+                }
+            }
+        }
+
+        async fn writer_loop(self: Arc<Self>, mut rx: UnboundedReceiver<OutboundFrame>) {
+            if self.wait_open_internal().await.is_err() {
+                return;
+            }
+            loop {
+                let frame = tokio::select! {
+                    _ = self.cancel.cancelled() => break,
+                    maybe = rx.recv() => match maybe {
+                        Some(frame) => frame,
+                        None => break,
+                    },
+                };
+                if self.closed.load(Ordering::Acquire) {
+                    drop(frame);
+                    break;
+                }
+                let OutboundFrame {
+                    data,
+                    _byte_permit,
+                    _frame_permit,
+                } = frame;
+                let payload = BytesMut::from(data.as_ref());
+                let result = tokio::select! {
+                    _ = self.cancel.cancelled() => Err(ChannelError::Closed),
+                    result = self.dc.send(payload) => result
+                        .map_err(|err| ChannelError::Backend(err.to_string())),
+                };
+                drop(_byte_permit);
+                drop(_frame_permit);
+                match result {
+                    Ok(()) => {}
+                    Err(ChannelError::Closed) => break,
+                    Err(err) => {
+                        self.fail(err);
+                        break;
+                    }
+                }
+            }
+        }
+
+        async fn event_pump_loop(self: Arc<Self>) {
+            loop {
+                let event = tokio::select! {
+                    _ = self.cancel.cancelled() => break,
+                    event = self.dc.poll() => event,
+                };
+                let Some(event) = event else {
+                    self.mark_remote_closed(None);
+                    break;
+                };
+                match event {
+                    DataChannelEvent::OnOpen => {
+                        if !self.closed.load(Ordering::Acquire) {
+                            self.open.store(true, Ordering::Release);
+                            self.open_notify.notify_waiters();
+                        }
+                    }
+                    DataChannelEvent::OnMessage(message) => {
+                        let data = Bytes::copy_from_slice(&message.data);
+                        if data.is_empty() {
+                            self.fail(ChannelError::EmptyFrame);
+                            break;
+                        }
+                        if data.len() > self.config.max_frame_bytes {
+                            let err = ChannelError::FrameTooLarge {
+                                size: data.len(),
+                                max: self.config.max_frame_bytes,
+                            };
+                            self.fail(err);
+                            break;
+                        }
+                        if self.inbound.push(data).await.is_err() {
+                            break;
+                        }
+                    }
+                    DataChannelEvent::OnBufferedAmountHigh => {
+                        self.buffered_high_hints.fetch_add(1, Ordering::Relaxed);
+                    }
+                    DataChannelEvent::OnBufferedAmountLow => {
+                        self.buffered_low_hints.fetch_add(1, Ordering::Relaxed);
+                    }
+                    DataChannelEvent::OnClosing => {}
+                    DataChannelEvent::OnClose => {
+                        self.mark_remote_closed(None);
+                        break;
+                    }
+                    DataChannelEvent::OnError => {
+                        self.fail(ChannelError::Backend(
+                            "WebRTC reported a data channel error".to_owned(),
+                        ));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        fn mark_remote_closed(&self, error: Option<ChannelError>) {
+            let first = !self.closed.swap(true, Ordering::AcqRel);
+            self.open.store(false, Ordering::Release);
+            if let Some(err) = &error {
+                let mut slot = self
+                    .terminal_error
+                    .lock()
+                    .expect("terminal error mutex poisoned");
+                if slot.is_none() {
+                    *slot = Some(err.clone());
+                }
+            }
+            self.cancel.cancel();
+            if let Some(err) = error {
+                self.inbound.abort(Some(err));
+            } else {
+                self.inbound.close_graceful();
+            }
+            if first {
+                self.open_notify.notify_waiters();
+            }
+        }
+
+        fn fail(&self, error: ChannelError) {
+            self.mark_remote_closed(Some(error));
+        }
+
+        fn begin_shutdown(&self, error: Option<ChannelError>) {
+            self.closed.store(true, Ordering::Release);
+            self.open.store(false, Ordering::Release);
+            if let Some(err) = &error {
+                let mut slot = self
+                    .terminal_error
+                    .lock()
+                    .expect("terminal error mutex poisoned");
+                if slot.is_none() {
+                    *slot = Some(err.clone());
+                }
+            }
+            self.cancel.cancel();
+            self.inbound.abort(error);
+            self.open_notify.notify_waiters();
+        }
+    }
+
+    struct TaskSet {
+        handles: Mutex<Vec<JoinHandle<()>>>,
+    }
+
+    impl TaskSet {
+        fn new(handles: Vec<JoinHandle<()>>) -> Self {
+            Self {
+                handles: Mutex::new(handles),
+            }
+        }
+
+        fn abort_all(&self) {
+            let handles = std::mem::take(&mut *self.handles.lock().expect("task mutex poisoned"));
+            for handle in handles {
+                handle.abort();
+            }
+        }
+
+        async fn abort_and_await(&self) {
+            let handles = std::mem::take(&mut *self.handles.lock().expect("task mutex poisoned"));
+            for handle in &handles {
+                handle.abort();
+            }
+            for handle in handles {
+                let _ = handle.await;
+            }
+        }
+    }
+
+    struct ChannelHandle {
+        inner: Arc<ChannelInner>,
+        tasks: TaskSet,
+        lease: Mutex<Option<Arc<dyn Any + Send + Sync>>>,
+    }
+
+    /// Weak reference to a channel handle used by a session to close channels.
+    pub(crate) struct ChannelWeak {
+        handle: Weak<ChannelHandle>,
+    }
+
+    impl ChannelWeak {
+        pub(crate) fn upgrade(&self) -> Option<Channel> {
+            self.handle.upgrade().map(|handle| Channel { handle })
+        }
+
+        pub(crate) async fn close_if_present(&self) {
+            if let Some(channel) = self.upgrade() {
+                let _ = channel.close().await;
+            }
+        }
+    }
+
+    impl Drop for ChannelHandle {
+        fn drop(&mut self) {
+            self.inner.begin_shutdown(None);
+            self.tasks.abort_all();
+        }
+    }
+
+    /// Bounded wrapper around one ordered reliable WebRTC data channel.
+    ///
+    /// A single writer task awaits send capacity; a separate event pump polls
+    /// channel events and applies receiver backpressure through a bounded queue.
+    #[derive(Clone)]
+    pub struct Channel {
+        handle: Arc<ChannelHandle>,
+    }
+
+    impl Channel {
+        pub(crate) fn from_webrtc(
+            kind: ChannelKind,
+            dc: Arc<dyn DataChannel>,
+            config: ChannelConfig,
+        ) -> Result<Self, ChannelError> {
+            Self::from_webrtc_with_lease(kind, dc, config, None)
+        }
+
+        pub(crate) fn from_webrtc_with_lease(
+            kind: ChannelKind,
+            dc: Arc<dyn DataChannel>,
+            config: ChannelConfig,
+            lease: Option<Arc<dyn Any + Send + Sync>>,
+        ) -> Result<Self, ChannelError> {
+            config
+                .validate()
+                .map_err(|err| ChannelError::Protocol(err.to_string()))?;
+            let (tx, rx) = mpsc::unbounded_channel();
+            let outbound_bytes = Arc::new(Semaphore::new(config.outbound_queue_bytes));
+            let outbound_frames = Arc::new(Semaphore::new(config.outbound_queue_frames));
+            let inbound = Arc::new(InboundQueue::new(
+                config.receive_queue_frames,
+                config.receive_queue_bytes,
+            ));
+            let label = kind.label();
+            let inner = Arc::new(ChannelInner {
+                kind,
+                label,
+                dc,
+                cancel: CancellationToken::new(),
+                closed: AtomicBool::new(false),
+                open: AtomicBool::new(false),
+                terminal_error: Mutex::new(None),
+                open_notify: Notify::new(),
+                outbound_bytes,
+                outbound_frames,
+                outbound_tx: tx,
+                inbound,
+                config,
+                buffered_high_hints: AtomicU64::new(0),
+                buffered_low_hints: AtomicU64::new(0),
+            });
+            let writer = {
+                let inner = Arc::clone(&inner);
+                tokio::spawn(async move { inner.writer_loop(rx).await })
+            };
+            let pump = {
+                let inner = Arc::clone(&inner);
+                tokio::spawn(async move { inner.event_pump_loop().await })
+            };
+            Ok(Self {
+                handle: Arc::new(ChannelHandle {
+                    inner,
+                    tasks: TaskSet::new(vec![writer, pump]),
+                    lease: Mutex::new(lease),
+                }),
+            })
+        }
+
+        pub(crate) fn downgrade(&self) -> ChannelWeak {
+            ChannelWeak {
+                handle: Arc::downgrade(&self.handle),
+            }
+        }
+
+        /// Channel identity.
+        pub fn kind(&self) -> ChannelKind {
+            self.handle.inner.kind
+        }
+
+        /// Channel label.
+        pub fn label(&self) -> &str {
+            &self.handle.inner.label
+        }
+
+        /// Whether the channel has received `OnOpen`.
+        pub fn is_open(&self) -> bool {
+            self.handle.inner.open.load(Ordering::Acquire)
+                && !self.handle.inner.closed.load(Ordering::Acquire)
+        }
+
+        /// Whether the channel is closed or closing.
+        pub fn is_closed(&self) -> bool {
+            self.handle.inner.closed.load(Ordering::Acquire)
+        }
+
+        /// Wait until the channel opens or closes.
+        pub async fn wait_open(&self) -> Result<(), ChannelError> {
+            self.handle.inner.wait_open_internal().await
+        }
+
+        /// Queue one raw frame for sending, awaiting bounded capacity.
+        ///
+        /// The returned future completes once the frame is accepted into the
+        /// bounded outbound queue. Bytes stay reserved until the single writer
+        /// finishes handing the frame to the WebRTC stack or the channel closes.
+        pub async fn send(&self, data: impl AsRef<[u8]>) -> Result<(), ChannelError> {
+            let inner = &self.handle.inner;
+            let payload = data.as_ref();
+            if payload.is_empty() {
+                return Err(ChannelError::EmptyFrame);
+            }
+            if payload.len() > inner.config.max_frame_bytes {
+                return Err(ChannelError::FrameTooLarge {
+                    size: payload.len(),
+                    max: inner.config.max_frame_bytes,
+                });
+            }
+            let len = u32::try_from(payload.len()).map_err(|_| ChannelError::FrameTooLarge {
+                size: payload.len(),
+                max: inner.config.max_frame_bytes,
+            })?;
+            if inner.closed.load(Ordering::Acquire) {
+                return Err(inner.closed_error());
+            }
+
+            let byte_permit = tokio::select! {
+                _ = inner.cancel.cancelled() => return Err(inner.closed_error()),
+                permit = Arc::clone(&inner.outbound_bytes).acquire_many_owned(len) => {
+                    permit.map_err(|_| ChannelError::Closed)?
+                }
+            };
+            let frame_permit = tokio::select! {
+                _ = inner.cancel.cancelled() => return Err(inner.closed_error()),
+                permit = Arc::clone(&inner.outbound_frames).acquire_owned() => {
+                    permit.map_err(|_| ChannelError::Closed)?
+                }
+            };
+            if inner.closed.load(Ordering::Acquire) {
+                return Err(inner.closed_error());
+            }
+            let frame = OutboundFrame {
+                data: Bytes::copy_from_slice(payload),
+                _byte_permit: byte_permit,
+                _frame_permit: frame_permit,
+            };
+            inner
+                .outbound_tx
+                .send(frame)
+                .map_err(|_| inner.closed_error())?;
+            Ok(())
+        }
+
+        /// Receive the next raw frame, or `Ok(None)` on orderly close.
+        pub async fn recv(&self) -> Result<Option<Bytes>, ChannelError> {
+            self.handle.inner.inbound.pop().await
+        }
+
+        /// Close the channel, cancel blocked waiters and release reservations.
+        pub async fn close(&self) -> Result<(), ChannelError> {
+            self.handle.inner.begin_shutdown(None);
+            self.handle
+                .lease
+                .lock()
+                .expect("channel lease mutex poisoned")
+                .take();
+            let _ = self.handle.inner.dc.close().await;
+            self.handle.tasks.abort_and_await().await;
+            Ok(())
+        }
+
+        /// Bytes currently reserved in the outbound application queue and writer.
+        pub fn outbound_reserved_bytes(&self) -> usize {
+            let inner = &self.handle.inner;
+            inner
+                .config
+                .outbound_queue_bytes
+                .saturating_sub(inner.outbound_bytes.available_permits())
+        }
+
+        /// Bytes currently queued in the bounded inbound application queue.
+        pub fn inbound_queued_bytes(&self) -> usize {
+            self.handle.inner.inbound.queued_bytes()
+        }
+
+        /// Counts of high/low buffered-amount notifications (scheduling hints only).
+        pub fn buffered_amount_hint_counts(&self) -> (u64, u64) {
+            (
+                self.handle
+                    .inner
+                    .buffered_high_hints
+                    .load(Ordering::Relaxed),
+                self.handle.inner.buffered_low_hints.load(Ordering::Relaxed),
+            )
+        }
+    }
+}
+
+#[cfg(feature = "webrtc-backend")]
+pub use backend::Channel;
+#[cfg(feature = "webrtc-backend")]
+pub(crate) use backend::ChannelWeak;

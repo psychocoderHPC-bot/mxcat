@@ -2571,8 +2571,10 @@ name = "mxcat-rtc"
 version = "0.1.0"
 dependencies = [
  "bytes",
- "mxcat-core",
+ "serde",
  "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
  "tracing",
  "webrtc",
 ]
