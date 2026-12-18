@@ -22,7 +22,7 @@ use mxcat_protocol::{
 use mxcat_tcp::{
     ConnectorListener, ConnectorOptions, ConnectorSession, EffectiveBind, ListenerSession,
     ListenerTargetPin, OsInterfaceLookup, OsTargetResolver, PinnedTarget, SessionConfig,
-    bind_tcp_listener, prepare_bind,
+    StreamConfig, bind_tcp_listener, prepare_bind,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -34,8 +34,8 @@ use super::backend::{
 use super::backend::{VerificationOutcome, VerificationSnapshot, VerificationStatus};
 use super::control::{ControlMessage, validate_binding};
 use super::rtc::{
-    ManagedTurnProvider, RtcPeer, RtcRole, RtcSessionRequest, RtcStreamTransport, SharedRtcBackend,
-    StreamByteStats,
+    ManagedTurnProvider, RTC_MAX_DATA_PAYLOAD_BYTES, RtcPeer, RtcRole, RtcSessionRequest,
+    RtcStreamTransport, SharedRtcBackend, StreamByteStats,
 };
 use super::state::{AuthState, PendingApproval};
 use super::verify::{VerificationDecision, run_verification_driver};
@@ -384,9 +384,12 @@ pub struct Actor {
 
 fn session_config() -> SessionConfig {
     SessionConfig {
+        stream: StreamConfig {
+            max_data_payload: RTC_MAX_DATA_PAYLOAD_BYTES,
+            ..StreamConfig::default()
+        },
         open_deadline: Duration::from_secs(5),
         monitor_interval: Duration::from_millis(20),
-        ..SessionConfig::default()
     }
 }
 
@@ -6329,4 +6332,23 @@ async fn run_listener_driver(
         role = "listener",
         "session closed"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_config_fits_data_chunks_in_rtc_raw_frame_limit() {
+        let config = session_config();
+        assert_eq!(config.stream.max_data_payload, RTC_MAX_DATA_PAYLOAD_BYTES);
+        assert_eq!(
+            config.stream.max_data_payload + 1,
+            mxcat_rtc::DEFAULT_MAX_FRAME_BYTES
+        );
+        assert_eq!(
+            SessionConfig::default().stream.max_data_payload,
+            mxcat_tcp::MAX_DATA_PAYLOAD
+        );
+    }
 }

@@ -18,6 +18,7 @@ fn initial_limits_match_design_defaults() {
     assert_eq!(limits.send_buffer_limit_bytes, 128 * 1024);
     assert_eq!(limits.receive_queue_bytes, 256 * 1024);
     assert_eq!(limits.max_frame_bytes, 16 * 1024);
+    assert_eq!(mxcat_rtc::DEFAULT_MAX_FRAME_BYTES, 16 * 1024);
     assert_eq!(limits.credit.initial_receive_credit, 64 * 1024);
     assert_eq!(limits.credit.max_receive_credit, 256 * 1024);
     assert_eq!(limits.sctp_receive_buffer_bytes, 1024 * 1024);

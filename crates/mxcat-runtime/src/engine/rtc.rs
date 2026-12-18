@@ -27,6 +27,19 @@ use tokio_util::task::TaskTracker;
 use super::EngineError;
 use super::backend::TurnCredentialsLease;
 
+/// Maximum DATA payload bytes carried by one RTC stream frame.
+///
+/// The RTC adapter accepts raw data-channel messages up to
+/// [`mxcat_rtc::DEFAULT_MAX_FRAME_BYTES`] bytes. Each encoded stream frame
+/// carries a one-byte opcode before the DATA payload, so the payload ceiling is
+/// 16383 bytes and an encoded DATA frame is at most 16384 bytes.
+pub const RTC_MAX_DATA_PAYLOAD_BYTES: usize = mxcat_rtc::DEFAULT_MAX_FRAME_BYTES - 1;
+
+fn rtc_negotiated_limits() -> NegotiatedLimits {
+    NegotiatedLimits::new(RTC_MAX_DATA_PAYLOAD_BYTES)
+        .expect("RTC DATA payload limit lies within the protocol range")
+}
+
 /// Time-bounded TURN credential provider shared with the RTC adapter.
 ///
 /// The injected clock is checked on every provider lookup so expired or
@@ -243,7 +256,7 @@ impl RtcStreamTransport {
         Self {
             peer,
             stats,
-            limits: NegotiatedLimits::absolute(),
+            limits: rtc_negotiated_limits(),
             closed: CancellationToken::new(),
             tasks: TaskTracker::new(),
         }
@@ -677,7 +690,7 @@ mod webrtc_impl {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
     use std::time::Duration;
 
     struct TestClock {
@@ -739,5 +752,284 @@ mod tests {
         let error = provider.credentials().unwrap_err();
         assert!(error.message.contains("refresh failed"), "{error}");
         assert!(!provider.is_usable());
+    }
+
+    #[test]
+    fn rtc_payload_limit_leaves_room_for_the_frame_opcode() {
+        assert_eq!(mxcat_rtc::DEFAULT_MAX_FRAME_BYTES, 16 * 1024);
+        assert_eq!(RTC_MAX_DATA_PAYLOAD_BYTES, 16 * 1024 - 1);
+        let limits = rtc_negotiated_limits();
+        assert_eq!(limits.max_data_payload(), RTC_MAX_DATA_PAYLOAD_BYTES);
+        assert_eq!(
+            limits.max_data_frame_bytes(),
+            mxcat_rtc::DEFAULT_MAX_FRAME_BYTES
+        );
+        let config = mxcat_rtc::ChannelConfig::default();
+        config.validate().expect("default channel config valid");
+        assert_eq!(config.max_frame_bytes, mxcat_rtc::DEFAULT_MAX_FRAME_BYTES);
+    }
+
+    #[test]
+    fn maximal_rtc_data_frame_fits_raw_adapter_limit() {
+        let limits = rtc_negotiated_limits();
+        let config = mxcat_rtc::ChannelConfig::default();
+        let boundary = Frame::Data(vec![0x5A_u8; RTC_MAX_DATA_PAYLOAD_BYTES]);
+        let encoded = boundary.encode(&limits).expect("boundary frame encodes");
+        assert_eq!(encoded.len(), mxcat_rtc::DEFAULT_MAX_FRAME_BYTES);
+        assert!(encoded.len() <= config.max_frame_bytes);
+        assert_eq!(
+            Frame::decode(&encoded, &limits).expect("boundary frame decodes"),
+            boundary
+        );
+
+        // A full 16 KiB payload with the absolute protocol limit encodes to
+        // 16385 bytes, one byte above the raw adapter frame limit. The RTC
+        // negotiated limit rejects it before it can reach the channel.
+        let over_payload = vec![0x5A_u8; mxcat_rtc::DEFAULT_MAX_FRAME_BYTES];
+        assert!(Frame::Data(over_payload.clone()).encode(&limits).is_err());
+        let raw_over = Frame::Data(over_payload)
+            .encode(&NegotiatedLimits::absolute())
+            .expect("absolute protocol limit allows a 16 KiB payload");
+        assert_eq!(raw_over.len(), mxcat_rtc::DEFAULT_MAX_FRAME_BYTES + 1);
+        assert!(raw_over.len() > config.max_frame_bytes);
+    }
+
+    struct StrictChannelState {
+        max_frame_bytes: usize,
+        max_sent_len: AtomicUsize,
+        oversize_sends: AtomicUsize,
+        closed: CancellationToken,
+    }
+
+    struct StrictRtcChannel {
+        label: String,
+        send_tx: mpsc::Sender<Vec<u8>>,
+        recv_rx: tokio::sync::Mutex<mpsc::Receiver<Vec<u8>>>,
+        state: Arc<StrictChannelState>,
+    }
+
+    impl RtcChannel for StrictRtcChannel {
+        fn label(&self) -> &str {
+            &self.label
+        }
+
+        fn send<'a>(&'a self, data: Vec<u8>) -> RtcFuture<'a, ()> {
+            Box::pin(async move {
+                if self.state.closed.is_cancelled() {
+                    return Err(EngineError::Backend("strict channel closed".into()));
+                }
+                if data.len() > self.state.max_frame_bytes {
+                    self.state.oversize_sends.fetch_add(1, Ordering::SeqCst);
+                    return Err(EngineError::Negotiation(format!(
+                        "frame of {} bytes exceeds raw adapter limit {}",
+                        data.len(),
+                        self.state.max_frame_bytes
+                    )));
+                }
+                self.state
+                    .max_sent_len
+                    .fetch_max(data.len(), Ordering::SeqCst);
+                tokio::select! {
+                    biased;
+                    () = self.state.closed.cancelled() => {
+                        Err(EngineError::Backend("strict channel closed".into()))
+                    }
+                    result = self.send_tx.send(data) => result
+                        .map_err(|_| EngineError::Backend("strict channel peer closed".into())),
+                }
+            })
+        }
+
+        fn recv<'a>(&'a self) -> RtcFuture<'a, Option<Vec<u8>>> {
+            Box::pin(async move {
+                let mut guard = self.recv_rx.lock().await;
+                tokio::select! {
+                    biased;
+                    () = self.state.closed.cancelled() => Ok(None),
+                    message = guard.recv() => Ok(message),
+                }
+            })
+        }
+
+        fn close<'a>(&'a self) -> RtcFuture<'a, ()> {
+            Box::pin(async move {
+                self.state.closed.cancel();
+                Ok(())
+            })
+        }
+    }
+
+    struct StrictRtcPeer {
+        role: RtcRole,
+        send_tx: mpsc::Sender<Vec<u8>>,
+        recv_rx: Mutex<Option<mpsc::Receiver<Vec<u8>>>>,
+        state: Arc<StrictChannelState>,
+    }
+
+    impl StrictRtcPeer {
+        fn take_channel(&self, id: u64) -> Option<Arc<dyn RtcChannel>> {
+            let receiver = self.recv_rx.lock().expect("strict peer mutex").take()?;
+            Some(Arc::new(StrictRtcChannel {
+                label: stream_label(id),
+                send_tx: self.send_tx.clone(),
+                recv_rx: tokio::sync::Mutex::new(receiver),
+                state: Arc::clone(&self.state),
+            }) as Arc<dyn RtcChannel>)
+        }
+    }
+
+    impl RtcPeer for StrictRtcPeer {
+        fn create_offer<'a>(&'a self) -> RtcFuture<'a, mxcat_rtc::LocalDescriptionSignal> {
+            Box::pin(async { Err(EngineError::Backend("unused in test".into())) })
+        }
+
+        fn accept_remote_description<'a>(
+            &'a self,
+            _remote: &'a mxcat_rtc::RemoteDescription,
+            _expected_fingerprint: &'a mxcat_rtc::DtlsFingerprint,
+        ) -> RtcFuture<'a, Option<mxcat_rtc::LocalDescriptionSignal>> {
+            Box::pin(async { Err(EngineError::Backend("unused in test".into())) })
+        }
+
+        fn add_remote_candidate<'a>(
+            &'a self,
+            _candidate: &'a mxcat_rtc::RemoteCandidate,
+        ) -> RtcFuture<'a, mxcat_rtc::CandidateOutcome> {
+            Box::pin(async { Err(EngineError::Backend("unused in test".into())) })
+        }
+
+        fn next_signaling_event<'a>(&'a self) -> RtcFuture<'a, mxcat_rtc::SignalingEvent> {
+            Box::pin(async { Err(EngineError::Backend("unused in test".into())) })
+        }
+
+        fn control_channel<'a>(&'a self) -> RtcFuture<'a, Arc<dyn RtcChannel>> {
+            Box::pin(async { Err(EngineError::Backend("unused in test".into())) })
+        }
+
+        fn wait_connected<'a>(&'a self) -> RtcFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn fingerprint_verified(&self) -> bool {
+            false
+        }
+
+        fn admit_streams<'a>(&'a self) -> RtcFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn create_stream_channel<'a>(&'a self, id: u64) -> RtcFuture<'a, Arc<dyn RtcChannel>> {
+            Box::pin(async move {
+                if self.role != RtcRole::Connector {
+                    return Err(EngineError::Backend(
+                        "only connector opens stream channels".into(),
+                    ));
+                }
+                self.take_channel(id)
+                    .ok_or_else(|| EngineError::Backend("stream receiver already taken".into()))
+            })
+        }
+
+        fn next_stream_channel<'a>(&'a self) -> RtcFuture<'a, Option<Arc<dyn RtcChannel>>> {
+            Box::pin(async move {
+                if self.role != RtcRole::Listener {
+                    return Err(EngineError::Backend(
+                        "only listener accepts stream channels".into(),
+                    ));
+                }
+                Ok(self.take_channel(1))
+            })
+        }
+
+        fn path_kind<'a>(&'a self) -> RtcFuture<'a, String> {
+            Box::pin(async { Ok("direct".to_owned()) })
+        }
+
+        fn close<'a>(&'a self) -> RtcFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn strict_rtc_pair(
+        max_frame_bytes: usize,
+    ) -> (Arc<dyn RtcPeer>, Arc<dyn RtcPeer>, Arc<StrictChannelState>) {
+        let (connector_to_listener_tx, connector_to_listener_rx) = mpsc::channel(32);
+        let (listener_to_connector_tx, listener_to_connector_rx) = mpsc::channel(32);
+        let state = Arc::new(StrictChannelState {
+            max_frame_bytes,
+            max_sent_len: AtomicUsize::new(0),
+            oversize_sends: AtomicUsize::new(0),
+            closed: CancellationToken::new(),
+        });
+        let connector = Arc::new(StrictRtcPeer {
+            role: RtcRole::Connector,
+            send_tx: connector_to_listener_tx,
+            recv_rx: Mutex::new(Some(listener_to_connector_rx)),
+            state: Arc::clone(&state),
+        }) as Arc<dyn RtcPeer>;
+        let listener = Arc::new(StrictRtcPeer {
+            role: RtcRole::Listener,
+            send_tx: listener_to_connector_tx,
+            recv_rx: Mutex::new(Some(connector_to_listener_rx)),
+            state: Arc::clone(&state),
+        }) as Arc<dyn RtcPeer>;
+        (connector, listener, state)
+    }
+
+    #[tokio::test]
+    async fn rtc_bridge_roundtrips_maximal_data_frame_within_raw_limit() {
+        let config = mxcat_rtc::ChannelConfig::default();
+        config.validate().expect("default channel config valid");
+        let (connector_peer, listener_peer, state) = strict_rtc_pair(config.max_frame_bytes);
+
+        let connector_stats = Arc::new(StreamByteStats::default());
+        let listener_stats = Arc::new(StreamByteStats::default());
+        let connector = RtcStreamTransport::new(connector_peer, Arc::clone(&connector_stats));
+        let listener = RtcStreamTransport::new(listener_peer, Arc::clone(&listener_stats));
+
+        let writer = connector.open_stream(1).await.expect("open stream");
+        let mut reader = listener
+            .accept_stream()
+            .await
+            .expect("accept stream")
+            .expect("listener stream");
+
+        let payload: Vec<u8> = (0..RTC_MAX_DATA_PAYLOAD_BYTES)
+            .map(|index| (index % 251) as u8)
+            .collect();
+        let boundary = Frame::Data(payload);
+        writer
+            .send(boundary.clone())
+            .await
+            .expect("send boundary frame");
+        let received = tokio::time::timeout(Duration::from_secs(2), reader.recv())
+            .await
+            .expect("receive timeout")
+            .expect("receive error")
+            .expect("received frame");
+        assert_eq!(received, boundary);
+        assert_eq!(
+            state.max_sent_len.load(Ordering::SeqCst),
+            mxcat_rtc::DEFAULT_MAX_FRAME_BYTES
+        );
+        assert_eq!(state.oversize_sends.load(Ordering::SeqCst), 0);
+        let payload_len = u64::try_from(RTC_MAX_DATA_PAYLOAD_BYTES).expect("payload fits u64");
+        assert_eq!(connector_stats.bytes_out(), payload_len);
+        assert_eq!(listener_stats.bytes_in(), payload_len);
+
+        // A full 16 KiB payload cannot fit the one-byte opcode inside the raw
+        // 16 KiB adapter limit; the bridge rejects it before an oversized raw
+        // frame reaches the channel and closes the stream.
+        let oversized = Frame::Data(vec![0x5A_u8; mxcat_rtc::DEFAULT_MAX_FRAME_BYTES]);
+        let _ = writer.send(oversized).await;
+        let next = tokio::time::timeout(Duration::from_secs(2), reader.recv())
+            .await
+            .expect("stream close timeout");
+        assert!(matches!(next, Ok(None) | Err(_)), "{next:?}");
+        assert_eq!(state.oversize_sends.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            state.max_sent_len.load(Ordering::SeqCst),
+            mxcat_rtc::DEFAULT_MAX_FRAME_BYTES
+        );
     }
 }
