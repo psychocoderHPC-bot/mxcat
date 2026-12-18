@@ -113,6 +113,7 @@ struct ControlledStoreBlock {
 
 pub struct ControlledStore {
     inner: Arc<dyn StateStore>,
+    fail_credentials_save: AtomicBool,
     fail_approval_save: AtomicBool,
     fail_audit_save: AtomicBool,
     block: Arc<(Mutex<ControlledStoreBlock>, Condvar)>,
@@ -122,10 +123,15 @@ impl ControlledStore {
     pub fn new(inner: Arc<dyn StateStore>) -> Arc<Self> {
         Arc::new(Self {
             inner,
+            fail_credentials_save: AtomicBool::new(false),
             fail_approval_save: AtomicBool::new(false),
             fail_audit_save: AtomicBool::new(false),
             block: Arc::new((Mutex::new(ControlledStoreBlock::default()), Condvar::new())),
         })
+    }
+
+    pub fn set_fail_credentials_save(&self, fail: bool) {
+        self.fail_credentials_save.store(fail, Ordering::SeqCst);
     }
 
     pub fn set_fail_approval_save(&self, fail: bool) {
@@ -190,6 +196,9 @@ impl StateStore for ControlledStore {
     }
 
     fn save_credentials(&self, credentials: &StoredCredentials) -> Result<(), StoreError> {
+        if self.fail_credentials_save.load(Ordering::SeqCst) {
+            return Err(StoreError::Io("injected credentials save failure".into()));
+        }
         self.inner.save_credentials(credentials)
     }
 

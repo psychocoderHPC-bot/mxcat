@@ -104,6 +104,9 @@ pub struct TrustChangeOutcome {
 pub struct AuthState {
     /// Restored profile credentials.
     pub credentials: Option<StoredCredentials>,
+    /// Monotonic credential generation bumped whenever credentials are
+    /// cleared or replaced outside a refresh.
+    pub credentials_epoch: u64,
     /// Restored local approvals and approvers.
     pub approvals: ApprovalState,
     /// Restored service policy metadata.
@@ -150,6 +153,7 @@ impl AuthState {
     pub fn new() -> Self {
         Self {
             credentials: None,
+            credentials_epoch: 0,
             approvals: ApprovalState::empty(),
             policies: ServicePolicyState::empty(),
             devices: BTreeMap::new(),
@@ -171,6 +175,12 @@ impl AuthState {
     /// Advance the trust-state generation after a trust-relevant mutation.
     pub fn bump_trust_epoch(&mut self) {
         self.trust_epoch = self.trust_epoch.wrapping_add(1);
+    }
+
+    /// Advance the credential generation after credentials are replaced or
+    /// cleared, invalidating any in-flight refresh result.
+    pub fn bump_credentials_epoch(&mut self) {
+        self.credentials_epoch = self.credentials_epoch.wrapping_add(1);
     }
 
     /// Validate and install state restored from the profile store.
@@ -195,6 +205,7 @@ impl AuthState {
         })?;
         state.audit_log.validate().map_err(EngineError::Storage)?;
         self.credentials = state.credentials;
+        self.bump_credentials_epoch();
         self.approvals = state.approvals;
         self.policies = state.policies;
         self.audit_log = state.audit_log;

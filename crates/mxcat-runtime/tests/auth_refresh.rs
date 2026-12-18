@@ -12,7 +12,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use engine_common::{EngineEnv, FastKeyProvider, ready_client, spawn_engine_daemon};
+use engine_common::{
+    ControlledStore, EngineEnv, FastKeyProvider, ready_client, spawn_engine_daemon,
+};
 use mxcat_matrix::Clock;
 use mxcat_protocol::{EnrollmentMessage, Message};
 use mxcat_runtime::engine::backend::BackendFuture;
@@ -132,11 +134,40 @@ impl RefreshBackend {
 }
 
 impl MatrixBackend for RefreshBackend {
-    fn start_login<'a>(&'a self, _request: LoginStartRequest) -> BackendFuture<'a, LoginStart> {
-        Box::pin(async {
-            Err(EngineError::BackendUnavailable(
-                "refresh test backend has no login".into(),
-            ))
+    fn start_login<'a>(&'a self, request: LoginStartRequest) -> BackendFuture<'a, LoginStart> {
+        Box::pin(async move {
+            let homeserver = "https://matrix.example.org".to_owned();
+            let credentials = StoredCredentials {
+                schema_version: CREDENTIALS_SCHEMA_VERSION,
+                user_id: request.user.clone(),
+                device_id: "DEV2".to_owned(),
+                homeserver: homeserver.clone(),
+                access_token: SecretText::new("NEW-LOGIN-TOKEN"),
+                refresh_token: Some(SecretText::new("NEW-LOGIN-REFRESH")),
+                oauth_session_json: Some(SecretText::new("{\"session\":\"new-login\"}")),
+                access_token_expires_at_ms: None,
+                saved_at_ms: request.now_ms,
+            };
+            {
+                let mut state = self.state.lock().unwrap();
+                state.identity = Some(OwnIdentity {
+                    user_id: request.user.clone(),
+                    device_id: "DEV2".to_owned(),
+                    device_key: Some("curve-key-DEV2".to_owned()),
+                });
+            }
+            Ok(LoginStart {
+                state: "complete".to_owned(),
+                method: "device_code".to_owned(),
+                credentials: Some(credentials),
+                verification_uri: None,
+                verification_uri_complete: None,
+                user_code: None,
+                interval_ms: None,
+                expires_in_ms: None,
+                expected_device: Some("DEV2".to_owned()),
+                homeserver: Some(homeserver),
+            })
         })
     }
 
@@ -325,7 +356,7 @@ struct Fixture {
     engine: Arc<RuntimeEngine>,
     cancel: CancellationToken,
     handle: tokio::task::JoinHandle<Result<DaemonExitReport, DaemonError>>,
-    _client: IpcClient,
+    client: IpcClient,
     status: watch::Receiver<AuthRefreshStatus>,
 }
 
@@ -374,7 +405,7 @@ impl Fixture {
             engine,
             cancel,
             handle,
-            _client: client,
+            client,
             status,
         }
     }
@@ -414,7 +445,7 @@ impl Fixture {
             engine,
             cancel,
             handle,
-            _client,
+            client: _,
             status,
         } = self;
         drop(status);
@@ -489,7 +520,7 @@ async fn scheduler_refreshes_before_expiry_persists_and_surfaces_state() {
     );
 
     match fixture
-        ._client
+        .client
         .call(IpcRequest::Doctor {
             network: false,
             config_path: None,
@@ -625,7 +656,7 @@ async fn transient_refresh_failure_retries_then_expiry_fails_closed() {
         .expect_err("expired session cannot refresh");
     assert!(matches!(error, EngineError::LoginRequired(_)));
     match fixture
-        ._client
+        .client
         .call(IpcRequest::Doctor {
             network: false,
             config_path: None,
@@ -678,7 +709,7 @@ async fn terminal_revocation_fails_closed_and_requires_login() {
         .expect_err("revoked session cannot refresh");
     assert!(matches!(error, EngineError::LoginRequired(_)));
     match fixture
-        ._client
+        .client
         .call(IpcRequest::Doctor {
             network: false,
             config_path: None,
@@ -733,4 +764,370 @@ async fn scheduler_shutdown_joins_task_and_releases_engine() {
     tokio::task::yield_now().await;
     tokio::task::yield_now().await;
     assert_eq!(backend.calls(), calls);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_refresh_failure_is_shared_without_duplicate_backend_call() {
+    let mut fixture = Fixture::start(
+        "auth-refresh-shared-failure",
+        10_000,
+        short_policy(),
+        credentials("OLD-TOKEN", 10_000, Some(11_000)),
+    )
+    .await;
+    fixture
+        .wait_status(|status| matches!(status, AuthRefreshStatus::Scheduled { .. }))
+        .await;
+    let gate = fixture.backend.block_next_refresh();
+    fixture.backend.push(RefreshOutcome::Transient {
+        message: "temporary outage".into(),
+    });
+    let ctx = fixture.context();
+    let engine_a = fixture.engine.clone();
+    let engine_b = fixture.engine.clone();
+    let ctx_a = ctx.clone();
+    let ctx_b = ctx.clone();
+    let first = tokio::spawn(async move { engine_a.refresh_session(&ctx_a).await });
+    fixture.backend.started.notified().await;
+    let second = tokio::spawn(async move { engine_b.refresh_session(&ctx_b).await });
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    gate.add_permits(1);
+    let first = first.await.expect("first join");
+    let second = second.await.expect("second join");
+    assert!(matches!(first, Err(EngineError::Network(_))));
+    assert!(matches!(second, Err(EngineError::Network(_))));
+    assert_eq!(fixture.backend.calls(), 1);
+    assert_eq!(fixture.backend.max_active(), 1);
+    assert_eq!(
+        fixture
+            .store
+            .load_credentials()
+            .unwrap()
+            .unwrap()
+            .access_token
+            .expose(),
+        "OLD-TOKEN"
+    );
+    let report = fixture.shutdown().await;
+    assert_eq!(report.remaining_tasks, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refresh_then_logout_discards_inflight_result_and_never_resurrects_credentials() {
+    let mut fixture = Fixture::start(
+        "auth-refresh-logout-race",
+        10_000,
+        short_policy(),
+        credentials("OLD-TOKEN", 10_000, Some(11_000)),
+    )
+    .await;
+    fixture
+        .wait_status(|status| matches!(status, AuthRefreshStatus::Scheduled { .. }))
+        .await;
+    let gate = fixture.backend.block_next_refresh();
+    fixture
+        .backend
+        .push(refreshed("RESURRECTED-TOKEN", 10_800, None));
+    let engine = fixture.engine.clone();
+    let ctx = fixture.context();
+    let task = tokio::spawn(async move { engine.refresh_session(&ctx).await });
+    fixture.backend.started.notified().await;
+    let logout = fixture
+        .client
+        .call(IpcRequest::Logout)
+        .await
+        .expect("logout");
+    assert!(matches!(logout, IpcResult::LoggedOut { .. }));
+    assert_eq!(
+        fixture.engine.auth_refresh_status(),
+        AuthRefreshStatus::Idle
+    );
+    gate.add_permits(1);
+    let result = task.await.expect("refresh join");
+    assert!(matches!(result, Err(EngineError::LoginRequired(_))));
+    assert_eq!(fixture.backend.calls(), 1);
+    assert!(fixture.store.load_credentials().unwrap().is_none());
+    let reopened =
+        ProfileStateStore::open(&fixture.paths, Arc::new(FastKeyProvider)).expect("reopen store");
+    assert!(reopened.load_credentials().unwrap().is_none());
+    let error = fixture
+        .engine
+        .refresh_session(&fixture.context())
+        .await
+        .expect_err("logged out refresh");
+    assert!(matches!(error, EngineError::LoginRequired(_)));
+    assert_eq!(fixture.backend.calls(), 1);
+    scan_tree_for_secrets(
+        &fixture.paths.profile_state_dir,
+        &["RESURRECTED-TOKEN", "OLD-TOKEN"],
+    );
+    let report = fixture.shutdown().await;
+    assert_eq!(report.remaining_tasks, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refresh_then_expiry_fail_closed_discards_inflight_result() {
+    let mut fixture = Fixture::start(
+        "auth-refresh-failclosed-race",
+        10_000,
+        short_policy(),
+        credentials("OLD-TOKEN", 10_000, Some(11_000)),
+    )
+    .await;
+    fixture
+        .wait_status(|status| matches!(status, AuthRefreshStatus::Scheduled { .. }))
+        .await;
+    let gate = fixture.backend.block_next_refresh();
+    fixture
+        .backend
+        .push(refreshed("RESURRECTED-TOKEN", 10_800, None));
+    let engine = fixture.engine.clone();
+    let ctx = fixture.context();
+    let task = tokio::spawn(async move { engine.refresh_session(&ctx).await });
+    fixture.backend.started.notified().await;
+    fixture.clock.set(11_000);
+    fixture.timer.trigger();
+    fixture
+        .wait_status(|status| matches!(status, AuthRefreshStatus::Expired { at_ms: 11_000 }))
+        .await;
+    gate.add_permits(1);
+    let result = task.await.expect("refresh join");
+    assert!(matches!(result, Err(EngineError::LoginRequired(_))));
+    assert_eq!(fixture.backend.calls(), 1);
+    assert!(fixture.backend.shutdown_calls() >= 1);
+    assert!(fixture.store.load_credentials().unwrap().is_none());
+    let reopened =
+        ProfileStateStore::open(&fixture.paths, Arc::new(FastKeyProvider)).expect("reopen store");
+    assert!(reopened.load_credentials().unwrap().is_none());
+    let error = fixture
+        .engine
+        .refresh_session(&fixture.context())
+        .await
+        .expect_err("expired refresh");
+    assert!(matches!(error, EngineError::LoginRequired(_)));
+    assert_eq!(fixture.backend.calls(), 1);
+    scan_tree_for_secrets(
+        &fixture.paths.profile_state_dir,
+        &["RESURRECTED-TOKEN", "OLD-TOKEN"],
+    );
+    let report = fixture.shutdown().await;
+    assert_eq!(report.remaining_tasks, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refresh_then_new_login_preserves_new_session_credentials() {
+    let mut fixture = Fixture::start(
+        "auth-refresh-login-race",
+        10_000,
+        short_policy(),
+        credentials("OLD-TOKEN", 10_000, Some(11_000)),
+    )
+    .await;
+    fixture
+        .wait_status(|status| matches!(status, AuthRefreshStatus::Scheduled { .. }))
+        .await;
+    let gate = fixture.backend.block_next_refresh();
+    fixture
+        .backend
+        .push(refreshed("RESURRECTED-OLD-TOKEN", 10_800, None));
+    let engine = fixture.engine.clone();
+    let ctx = fixture.context();
+    let task = tokio::spawn(async move { engine.refresh_session(&ctx).await });
+    fixture.backend.started.notified().await;
+    let login = fixture
+        .client
+        .call(IpcRequest::Login {
+            user: "@alice:example.org".into(),
+            homeserver: None,
+            passphrase: None,
+        })
+        .await
+        .expect("new login");
+    assert!(matches!(login, IpcResult::LoginStarted { .. }));
+    assert_eq!(
+        fixture
+            .store
+            .load_credentials()
+            .unwrap()
+            .unwrap()
+            .access_token
+            .expose(),
+        "NEW-LOGIN-TOKEN"
+    );
+    gate.add_permits(1);
+    let result = task
+        .await
+        .expect("refresh join")
+        .expect("superseded refresh returns current login credentials");
+    assert_eq!(result.access_token.expose(), "NEW-LOGIN-TOKEN");
+    assert_eq!(result.device_id, "DEV2");
+    assert_eq!(fixture.backend.calls(), 1);
+    assert_eq!(
+        fixture
+            .store
+            .load_credentials()
+            .unwrap()
+            .unwrap()
+            .access_token
+            .expose(),
+        "NEW-LOGIN-TOKEN"
+    );
+    let reopened =
+        ProfileStateStore::open(&fixture.paths, Arc::new(FastKeyProvider)).expect("reopen store");
+    assert_eq!(
+        reopened
+            .load_credentials()
+            .unwrap()
+            .unwrap()
+            .access_token
+            .expose(),
+        "NEW-LOGIN-TOKEN"
+    );
+    scan_tree_for_secrets(
+        &fixture.paths.profile_state_dir,
+        &["RESURRECTED-OLD-TOKEN", "NEW-LOGIN-TOKEN"],
+    );
+    let report = fixture.shutdown().await;
+    assert_eq!(report.remaining_tasks, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_refresh_identity_mismatch_fails_closed() {
+    let mut fixture = Fixture::start(
+        "auth-refresh-identity-mismatch",
+        10_000,
+        short_policy(),
+        credentials("OLD-TOKEN", 10_000, Some(11_000)),
+    )
+    .await;
+    fixture
+        .wait_status(|status| matches!(status, AuthRefreshStatus::Scheduled { .. }))
+        .await;
+    let mut mismatched = credentials("MISMATCHED-TOKEN", 10_800, None);
+    mismatched.device_id = "DEV-OTHER".to_owned();
+    fixture.backend.push(RefreshOutcome::Refreshed {
+        confirmation: LoginConfirmation {
+            user_id: "@alice:example.org".into(),
+            device_id: "DEV-OTHER".into(),
+            is_guest: false,
+        },
+        credentials: mismatched,
+    });
+    let error = fixture
+        .engine
+        .refresh_session(&fixture.context())
+        .await
+        .expect_err("identity mismatch must fail closed");
+    assert!(matches!(error, EngineError::LoginAccountMismatch(_)));
+    assert_eq!(fixture.backend.calls(), 1);
+    assert!(fixture.backend.shutdown_calls() >= 1);
+    assert!(fixture.store.load_credentials().unwrap().is_none());
+    let status = fixture
+        .wait_status(|status| {
+            matches!(
+                status,
+                AuthRefreshStatus::FailedClosed { reason, .. }
+                    if reason.contains("changed account or device")
+            )
+        })
+        .await;
+    assert!(matches!(status, AuthRefreshStatus::FailedClosed { .. }));
+    let error = fixture
+        .engine
+        .refresh_session(&fixture.context())
+        .await
+        .expect_err("failed-closed session cannot refresh");
+    assert!(matches!(error, EngineError::LoginRequired(_)));
+    assert_eq!(fixture.backend.calls(), 1);
+    let report = fixture.shutdown().await;
+    assert_eq!(report.remaining_tasks, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_refresh_persistence_failure_fails_closed() {
+    let env = EngineEnv::new("auth-refresh-persist-fail");
+    let paths = env.paths("default");
+    let base = env.store(&paths);
+    base.save_credentials(&credentials("OLD-TOKEN", 10_000, Some(11_000)))
+        .expect("seed credentials");
+    let controlled = ControlledStore::new(base.clone());
+    controlled.set_fail_credentials_save(true);
+    let store: Arc<dyn StateStore> = controlled.clone();
+    let clock = TestClock::new(10_000);
+    let timer = ManualTimer::new();
+    let backend = RefreshBackend::new(OwnIdentity {
+        user_id: "@alice:example.org".into(),
+        device_id: "DEV1".into(),
+        device_key: Some("curve-key-DEV1".into()),
+    });
+    let engine = Arc::new(RuntimeEngine::with_backends_clock_and_auth_refresh(
+        backend.clone(),
+        Arc::new(UnavailableRtcBackend),
+        clock.clone(),
+        timer.clone(),
+        short_policy(),
+    ));
+    let mut status = engine.subscribe_auth_refresh_status();
+    let cancel = CancellationToken::new();
+    let handle = spawn_engine_daemon(
+        DaemonConfig::new(paths.clone()).unwrap(),
+        engine.clone(),
+        store.clone(),
+        cancel.clone(),
+    )
+    .await;
+    let _client = ready_client(&paths).await;
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        status.wait_for(|state| matches!(state, AuthRefreshStatus::Scheduled { .. })),
+    )
+    .await
+    .expect("scheduled timeout")
+    .expect("status channel closed");
+    backend.push(refreshed("UNSAVED-TOKEN", 10_800, None));
+    let ctx = EngineContext {
+        profile: "default".into(),
+        paths: paths.clone(),
+        store: store.clone(),
+        connection_id: 1,
+        peer_uid: 1000,
+    };
+    let error = engine
+        .refresh_session(&ctx)
+        .await
+        .expect_err("persistence failure must fail closed");
+    assert!(matches!(error, EngineError::Storage(_)));
+    assert_eq!(backend.calls(), 1);
+    assert!(backend.shutdown_calls() >= 1);
+    assert!(store.load_credentials().unwrap().is_none());
+    let closed = tokio::time::timeout(
+        Duration::from_secs(3),
+        status.wait_for(|state| {
+            matches!(
+                state,
+                AuthRefreshStatus::FailedClosed { reason, .. }
+                    if reason.contains("could not be persisted")
+            )
+        }),
+    )
+    .await
+    .expect("failed-closed status timeout")
+    .expect("status channel closed")
+    .clone();
+    assert!(matches!(closed, AuthRefreshStatus::FailedClosed { .. }));
+    let error = engine
+        .refresh_session(&ctx)
+        .await
+        .expect_err("failed-closed session cannot refresh");
+    assert!(matches!(error, EngineError::LoginRequired(_)));
+    assert_eq!(backend.calls(), 1);
+    cancel.cancel();
+    let report = handle.await.expect("daemon join").expect("daemon exit");
+    assert_eq!(report.remaining_tasks, 0);
+    let _ = (
+        status, engine, store, controlled, timer, backend, clock, env,
+    );
 }

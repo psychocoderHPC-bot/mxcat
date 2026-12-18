@@ -56,7 +56,7 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Storage, path, permission and schema errors. No variant carries secret
 /// material.
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum StoreError {
     /// Profile name is invalid for path isolation.
     #[error("invalid profile name")]

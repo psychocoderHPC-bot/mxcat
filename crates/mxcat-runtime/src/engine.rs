@@ -65,7 +65,7 @@ pub use sync::{
 use state::AuthState;
 
 /// Engine failure carrying a stable IPC code and exit status mapping.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum EngineError {
     /// Core reducer/model error.
     #[error(transparent)]
@@ -431,8 +431,8 @@ pub struct EngineInner {
     actor_tx: Mutex<Option<mpsc::Sender<actor::ActorMsg>>>,
     actor_task: Mutex<Option<JoinHandle<()>>>,
     start_lock: tokio::sync::Mutex<()>,
-    refresh_in_flight: Mutex<bool>,
-    refresh_generation: tokio::sync::watch::Sender<u64>,
+    refresh_coordinator: Mutex<auth_refresh::RefreshCoordinator>,
+    refresh_notice: tokio::sync::watch::Sender<Option<auth_refresh::RefreshNotice>>,
     refresh_timer: Arc<dyn auth_refresh::AuthRefreshTimer>,
     refresh_policy: auth_refresh::AuthRefreshPolicy,
     auth_refresh_status: tokio::sync::watch::Sender<auth_refresh::AuthRefreshStatus>,
@@ -632,8 +632,8 @@ impl RuntimeEngine {
                 actor_tx: Mutex::new(None),
                 actor_task: Mutex::new(None),
                 start_lock: tokio::sync::Mutex::new(()),
-                refresh_in_flight: Mutex::new(false),
-                refresh_generation: tokio::sync::watch::channel(0).0,
+                refresh_coordinator: Mutex::new(auth_refresh::RefreshCoordinator::default()),
+                refresh_notice: tokio::sync::watch::channel(None).0,
                 refresh_timer: timer,
                 refresh_policy: policy,
                 auth_refresh_status: tokio::sync::watch::channel(
@@ -692,9 +692,7 @@ impl RuntimeEngine {
         &self,
         ctx: &EngineContext,
     ) -> Result<StoredCredentials, EngineError> {
-        self.inner
-            .refresh_session_with_store(ctx.store.as_ref())
-            .await
+        self.inner.refresh_session_with_store(&ctx.store).await
     }
 
     /// Current safe automatic OAuth refresh state.
@@ -744,6 +742,7 @@ impl EngineHandler for RuntimeEngine {
                     .map_err(|err| err.to_ipc_error())?;
                 let mut auth = self.inner.auth.lock().expect("auth mutex poisoned");
                 auth.restore(state).map_err(|err| err.to_ipc_error())?;
+                self.inner.revoke_refresh_owner();
                 (auth.approvals.clone(), auth.credentials.clone())
             };
             let store = self
