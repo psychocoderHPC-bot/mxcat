@@ -657,7 +657,8 @@ impl SdkMatrix {
         envelope: &EnrollmentEnvelope,
         now_ms: u64,
     ) -> Result<SendOutcome, SdkError> {
-        let recipient = envelope.to.clone();
+        let recipient = DeviceId::parse(envelope.to.as_str())
+            .map_err(|_| SignalingError::Reject(RejectReason::MalformedPayload))?;
         let bytes = encode_enrollment_payload(envelope, &recipient, now_ms)
             .map_err(SignalingError::from)?;
         let request =

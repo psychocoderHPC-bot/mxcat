@@ -333,10 +333,16 @@ pub fn render_ipc_result(result: IpcResult) -> CommandOutcome {
                         let expires = request
                             .expires_in_ms
                             .map_or_else(|| "-".to_owned(), |ms| ms.to_string());
-                        format!(
-                            "{} device={} expires_in_ms={expires}",
-                            request.request, request.device
-                        )
+                        match &request.confirmation_phrase {
+                            Some(phrase) => format!(
+                                "{} device={} expires_in_ms={expires} phrase={phrase}",
+                                request.request, request.device
+                            ),
+                            None => format!(
+                                "{} device={} expires_in_ms={expires}",
+                                request.request, request.device
+                            ),
+                        }
                     })
                     .collect::<Vec<_>>()
                     .join("\n")

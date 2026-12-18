@@ -120,6 +120,13 @@ pub fn credentials_for(user: &str, device: &str) -> StoredCredentials {
 }
 
 pub fn approvals_for(peers: &[(&str, &str)]) -> ApprovalState {
+    approvals_and_approvers(peers, &[])
+}
+
+pub fn approvals_and_approvers(
+    peers: &[(&str, &str)],
+    approvers: &[(&str, &str)],
+) -> ApprovalState {
     ApprovalState {
         schema_version: 1,
         approved_devices: peers
@@ -131,7 +138,16 @@ pub fn approvals_for(peers: &[(&str, &str)]) -> ApprovalState {
                 approved_at_ms: 10,
             })
             .collect(),
-        approvers: Vec::new(),
+        approvers: approvers
+            .iter()
+            .map(
+                |(device, fingerprint)| mxcat_runtime::store::ApproverRecord {
+                    device_id: (*device).to_owned(),
+                    key_fingerprint: (*fingerprint).to_owned(),
+                    granted_at_ms: 10,
+                },
+            )
+            .collect(),
     }
 }
 
@@ -179,6 +195,7 @@ struct HubState {
     turn_refresh_calls: BTreeMap<String, usize>,
     turn_provider_results: BTreeMap<String, String>,
     turn_policies: BTreeMap<String, Vec<String>>,
+    enrollment_sent: Vec<(String, String, EnrollmentMessage)>,
 }
 
 impl LoopbackHub {
@@ -195,6 +212,7 @@ impl LoopbackHub {
                 turn_refresh_calls: BTreeMap::new(),
                 turn_provider_results: BTreeMap::new(),
                 turn_policies: BTreeMap::new(),
+                enrollment_sent: Vec::new(),
             }),
         })
     }
@@ -222,6 +240,26 @@ impl LoopbackHub {
         if let Some(device) = self.inner.lock().unwrap().devices.get_mut(device_id) {
             device.verified = verified;
         }
+    }
+
+    pub fn sent_enrollments(&self) -> Vec<(String, String, EnrollmentMessage)> {
+        self.inner.lock().unwrap().enrollment_sent.clone()
+    }
+
+    pub fn inject_inbound_event(&self, recipient: &str, event: InboundEvent) {
+        let guard = self.inner.lock().unwrap();
+        if let Some(inbox) = guard.inboxes.get(recipient) {
+            let _ = inbox.send(event);
+        }
+    }
+
+    pub fn deliver_enrollment_message(
+        &self,
+        sender: &str,
+        recipient: &str,
+        message: EnrollmentMessage,
+    ) -> Result<(), EngineError> {
+        self.deliver_enrollment(sender, recipient, message)
     }
 
     pub fn freeze_control(&self, device_id: &str, frozen: bool) {
@@ -356,7 +394,7 @@ impl LoopbackHub {
         recipient: &str,
         message: EnrollmentMessage,
     ) -> Result<(), EngineError> {
-        let guard = self.inner.lock().unwrap();
+        let mut guard = self.inner.lock().unwrap();
         if guard.frozen_control.contains(sender_device) {
             return Ok(());
         }
@@ -364,21 +402,28 @@ impl LoopbackHub {
             .devices
             .get(sender_device)
             .ok_or_else(|| EngineError::Backend("unknown loopback sender".into()))?;
+        let sender_key = sender.key.clone();
+        let verified = sender.verified;
         let inbox = guard
             .inboxes
             .get(recipient)
+            .cloned()
             .ok_or_else(|| EngineError::Backend("unknown loopback recipient".into()))?;
-        let key = DeviceKey::parse(&sender.key)
+        let key = DeviceKey::parse(&sender_key)
             .map_err(|_| EngineError::Backend("invalid loopback key".into()))?;
         inbox
             .send(InboundEvent::Enrollment(InboundEnrollment {
                 sender_device: sender_device.to_owned(),
-                sender_key: sender.key.clone(),
+                sender_key,
                 sender_key_fingerprint: key.short_fingerprint(),
-                verified: sender.verified,
-                message,
+                verified,
+                message: message.clone(),
             }))
-            .map_err(|_| EngineError::BackendUnavailable("loopback inbox closed".into()))
+            .map_err(|_| EngineError::BackendUnavailable("loopback inbox closed".into()))?;
+        guard
+            .enrollment_sent
+            .push((sender_device.to_owned(), recipient.to_owned(), message));
+        Ok(())
     }
 
     pub fn deliver_sync_control(&self, recipient: &str, control: mxcat_runtime::SyncControl) {

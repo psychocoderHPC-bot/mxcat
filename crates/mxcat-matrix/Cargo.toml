@@ -17,6 +17,7 @@ sdk = ["dep:matrix-sdk"]
 [dependencies]
 getrandom.workspace = true
 hex.workspace = true
+mxcat-protocol = { path = "../mxcat-protocol" }
 matrix-sdk = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true

@@ -28,7 +28,8 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use super::backend::{
-    InboundEnrollment, InboundEvent, InboundProtocol, SharedBackend, TurnCredentialsLease,
+    DirectoryDevice, InboundEnrollment, InboundEvent, InboundProtocol, SharedBackend,
+    TurnCredentialsLease,
 };
 use super::control::{ControlMessage, validate_binding};
 use super::rtc::{
@@ -39,7 +40,7 @@ use super::state::{AuthState, PendingApproval};
 use super::{EngineError, ipc_error_from_core_code, proto};
 use crate::daemon::{EngineContext, JobContext, JobEventSender, JobRole, JobSpec};
 use crate::ipc::{DiscoveryOffer as IpcDiscoveryOffer, IpcError, IpcResult};
-use crate::store::StateStore;
+use crate::store::{ApprovalState, AuditDecision, AuditLog, StateStore};
 
 /// Core commands delivered from non-job engine commands.
 #[derive(Debug, Clone)]
@@ -75,6 +76,10 @@ pub enum ActorMsg {
     },
     Inbound(InboundEvent),
     InboundFailed(String),
+    EnrollmentDecision {
+        inbound: InboundEnrollment,
+        devices: Result<Vec<DirectoryDevice>, String>,
+    },
     Session(SessionMsg),
     GrantSendFailed {
         session_id: CoreSessionId,
@@ -311,6 +316,7 @@ pub struct Actor {
     shutdown: CancellationToken,
     tx: mpsc::Sender<ActorMsg>,
     clock: Arc<dyn mxcat_matrix::Clock>,
+    store: Arc<Mutex<Option<Arc<dyn StateStore>>>>,
     started_at: tokio::time::Instant,
     last_tick_ms: u64,
     machine: SessionMachine,
@@ -341,6 +347,7 @@ impl Actor {
         shutdown: CancellationToken,
         tx: mpsc::Sender<ActorMsg>,
         clock: Arc<dyn mxcat_matrix::Clock>,
+        store: Arc<Mutex<Option<Arc<dyn StateStore>>>>,
     ) -> Self {
         Self {
             backend,
@@ -349,6 +356,7 @@ impl Actor {
             shutdown,
             tx,
             clock,
+            store,
             started_at: tokio::time::Instant::now(),
             last_tick_ms: 0,
             machine: SessionMachine::new(),
@@ -439,6 +447,9 @@ impl Actor {
             ActorMsg::InboundFailed(detail) => {
                 tracing::debug!(%detail, "signaling transport failed");
                 self.apply_input(Input::Event(CoreEvent::SyncFailed), None);
+            }
+            ActorMsg::EnrollmentDecision { inbound, devices } => {
+                self.handle_inbound_enrollment_decision(inbound, devices);
             }
             ActorMsg::Session(message) => self.handle_session_message(message),
             ActorMsg::GrantSendFailed {
@@ -2681,6 +2692,49 @@ impl Actor {
         }
     }
 
+    fn local_key_fingerprint(&self) -> Option<String> {
+        let from_auth = {
+            let auth = self.auth.lock().expect("auth mutex poisoned");
+            auth.own_key_fingerprint()
+        };
+        if from_auth.is_some() {
+            return from_auth;
+        }
+        let key = self.backend.own_identity()?.device_key?;
+        mxcat_matrix::identity::DeviceKey::parse(&key)
+            .ok()
+            .map(|key| key.short_fingerprint())
+    }
+
+    fn store_handle(&self) -> Option<Arc<dyn StateStore>> {
+        self.store.lock().ok().and_then(|guard| guard.clone())
+    }
+
+    fn persist_approvals(&self, approvals: &ApprovalState) {
+        if let Some(store) = self.store_handle()
+            && let Err(error) = store.save_approvals(approvals)
+        {
+            tracing::warn!(%error, "failed to persist enrollment approval state");
+        }
+    }
+
+    fn persist_audit(&self, audit: &AuditLog) {
+        if let Some(store) = self.store_handle()
+            && let Err(error) = store.save_audit_log(audit)
+        {
+            tracing::warn!(%error, "failed to persist enrollment audit log");
+        }
+    }
+
+    fn spawn_sync_approvals(&self, approvals: ApprovalState) {
+        let backend = self.backend.clone();
+        tokio::spawn(async move {
+            if let Err(error) = backend.sync_approvals(&approvals).await {
+                tracing::warn!(%error, "failed to sync enrollment approvals to backend");
+            }
+        });
+    }
+
     fn handle_inbound_enrollment(&mut self, inbound: InboundEnrollment) {
         if !inbound.verified {
             return;
@@ -2691,45 +2745,135 @@ impl Actor {
             .validate_freshness(TimestampMs::from_millis(now))
             .is_err()
         {
+            tracing::debug!("rejected stale or invalid enrollment message");
             return;
         }
-        if inbound.message.kind != EnrollmentKind::EnrollmentRequest {
+        if inbound.sender_device.is_empty() || inbound.sender_key_fingerprint.is_empty() {
             return;
         }
-        let Some(requester_device) = inbound.message.requester_device.as_ref() else {
+        let own_device = {
+            let auth = self.auth.lock().expect("auth mutex poisoned");
+            auth.own_device_id()
+        };
+        let Some(own_device) = own_device else {
             return;
         };
-        let Some(requester_key) = inbound.message.requester_key.as_ref() else {
+        if inbound.message.to.as_str() != own_device {
+            return;
+        }
+        {
+            let mut auth = self.auth.lock().expect("auth mutex poisoned");
+            if auth.check_enrollment_replay(
+                &inbound.sender_device,
+                &inbound.sender_key_fingerprint,
+                inbound.message.id.as_str(),
+                now,
+            ) {
+                tracing::debug!("rejected replayed enrollment message");
+                return;
+            }
+        }
+        match inbound.message.kind {
+            EnrollmentKind::EnrollmentRequest => {
+                self.handle_enrollment_request(inbound, &own_device, now);
+            }
+            EnrollmentKind::EnrollmentChallenge => {
+                self.handle_enrollment_challenge(inbound, &own_device, now);
+            }
+            EnrollmentKind::EnrollmentApproval | EnrollmentKind::EnrollmentDenial => {
+                let backend = self.backend.clone();
+                let tx = self.tx.clone();
+                tokio::spawn(async move {
+                    let devices = backend.list_devices().await.map_err(|err| err.to_string());
+                    let _ = tx
+                        .send(ActorMsg::EnrollmentDecision { inbound, devices })
+                        .await;
+                });
+            }
+            EnrollmentKind::EnrollmentConfirmed => {
+                self.handle_enrollment_confirmed(inbound, &own_device, now);
+            }
+            EnrollmentKind::ApproverAdd | EnrollmentKind::ApproverRemove => {
+                tracing::debug!(
+                    "ignoring remote approver authority message; approver changes are local only"
+                );
+            }
+        }
+    }
+
+    fn handle_enrollment_request(
+        &mut self,
+        inbound: InboundEnrollment,
+        own_device: &str,
+        now: u64,
+    ) {
+        let message = inbound.message;
+        let Some(requester_device) = message.requester_device.as_ref() else {
             return;
         };
-        let Some(approver) = inbound.message.approver.as_ref() else {
+        let Some(requester_key) = message.requester_key.as_ref() else {
             return;
         };
-        if inbound.message.single_use != Some(true) {
+        let Some(approver) = message.approver.as_ref() else {
+            return;
+        };
+        if message.single_use != Some(true) {
             return;
         }
         if requester_device.as_str() != inbound.sender_device {
             return;
         }
-        if let Ok(key) = mxcat_matrix::identity::DeviceKey::parse(requester_key.as_str())
-            && !inbound.sender_key_fingerprint.is_empty()
-            && key.short_fingerprint() != inbound.sender_key_fingerprint
+        if requester_device.as_str() == own_device {
+            return;
+        }
+        let Ok(requester_key_parsed) =
+            mxcat_matrix::identity::DeviceKey::parse(requester_key.as_str())
+        else {
+            return;
+        };
+        let requester_fp = requester_key_parsed.short_fingerprint();
+        if requester_fp != inbound.sender_key_fingerprint {
+            return;
+        }
+        if let Ok(sender_key) = mxcat_matrix::identity::DeviceKey::parse(&inbound.sender_key)
+            && sender_key.short_fingerprint() != inbound.sender_key_fingerprint
         {
             return;
         }
-        let requester_keyfingerprint =
-            mxcat_matrix::identity::DeviceKey::parse(requester_key.as_str())
-                .map(|key| key.short_fingerprint())
-                .unwrap_or_else(|_| inbound.sender_key_fingerprint.clone());
-        let (request_id, challenge, confirmation_phrase, boot_generation, requester_key_text) = {
+        let own_key_fp = self.local_key_fingerprint();
+        let (request_id, pending, audit) = {
             let mut auth = self.auth.lock().expect("auth mutex poisoned");
             if auth.credentials().is_err() {
                 return;
             }
-            let own = auth.own_device_id();
-            let approver_allowed =
-                own.as_deref() == Some(approver.as_str()) || auth.is_approver(approver.as_str());
-            if !approver_allowed {
+            let requested = approver.as_str();
+            let (approver_device, approver_key_fingerprint) = if requested != own_device {
+                let Some(fp) = auth.approver_key_fingerprint(requested).map(str::to_owned) else {
+                    tracing::debug!("rejected enrollment request naming unauthorized approver");
+                    return;
+                };
+                if !auth.is_approved_with_fingerprint(requested, &fp) {
+                    return;
+                }
+                (requested.to_owned(), fp)
+            } else if let Some(record) = auth
+                .approvals
+                .approvers
+                .iter()
+                .min_by(|left, right| left.device_id.cmp(&right.device_id))
+            {
+                let fingerprint = record.key_fingerprint.clone();
+                if !auth.is_approved_with_fingerprint(&record.device_id, &fingerprint) {
+                    return;
+                }
+                (record.device_id.clone(), fingerprint)
+            } else {
+                let Some(fingerprint) = own_key_fp.clone() else {
+                    return;
+                };
+                (own_device.to_owned(), fingerprint)
+            };
+            if approver_device == requester_device.as_str() {
                 return;
             }
             if auth
@@ -2742,10 +2886,13 @@ impl Actor {
                 request_id: String::new(),
                 requester_device: requester_device.as_str().to_owned(),
                 requester_key: requester_key.as_str().to_owned(),
-                requester_key_fingerprint: requester_keyfingerprint,
-                approver_device: approver.as_str().to_owned(),
+                requester_key_fingerprint: requester_fp,
+                approver_device,
+                approver_key_fingerprint,
+                listener_device: own_device.to_owned(),
                 challenge: String::new(),
                 confirmation_phrase: String::new(),
+                boot_generation: auth.boot_generation,
                 created_at_ms: now,
                 expires_at_ms: now,
             };
@@ -2753,87 +2900,476 @@ impl Actor {
                 Ok(id) => id,
                 Err(_) => return,
             };
-            let Some(stored) = auth.pending_requests.get(&request_id) else {
+            let Some(stored) = auth.pending_requests.get(&request_id).cloned() else {
                 return;
             };
-            (
-                request_id,
-                stored.challenge.clone(),
-                stored.confirmation_phrase.clone(),
-                auth.boot_generation,
-                stored.requester_key.clone(),
+            let audit = auth.record_audit(stored.audit_record(
+                now,
+                requester_device.as_str(),
+                AuditDecision::Requested,
+            ));
+            (request_id, stored, audit)
+        };
+        let requester_challenge = proto::enrollment_challenge(
+            &pending.requester_device,
+            &request_id,
+            pending.boot_generation,
+            &pending.challenge,
+            &pending.requester_device,
+            &pending.requester_key,
+            &pending.approver_device,
+            &pending.confirmation_phrase,
+            now,
+        );
+        let approver_challenge = if pending.approver_device != own_device {
+            proto::enrollment_challenge(
+                &pending.approver_device,
+                &request_id,
+                pending.boot_generation,
+                &pending.challenge,
+                &pending.requester_device,
+                &pending.requester_key,
+                &pending.approver_device,
+                &pending.confirmation_phrase,
+                now,
             )
+            .ok()
+        } else {
+            None
         };
-        let Ok(request_id_proto) = mxcat_protocol::RequestId::new(&request_id) else {
+        let Ok(requester_challenge) = requester_challenge else {
+            let mut auth = self.auth.lock().expect("auth mutex poisoned");
+            auth.pending_requests.remove(&request_id);
+            auth.mark_closed(&request_id, "cancelled");
             return;
         };
-        let Ok(challenge_proto) = mxcat_protocol::ChallengeId::new(&challenge) else {
+        self.persist_audit(&audit);
+        self.spawn_send_enrollment(&pending.requester_device, requester_challenge);
+        if let Some(approver_challenge) = approver_challenge {
+            self.spawn_send_enrollment(&pending.approver_device, approver_challenge);
+        }
+    }
+
+    fn handle_enrollment_challenge(
+        &mut self,
+        inbound: InboundEnrollment,
+        own_device: &str,
+        now: u64,
+    ) {
+        let message = inbound.message;
+        if message.single_use != Some(true) {
+            return;
+        }
+        let Some(request_id) = message.request_id.as_ref() else {
             return;
         };
-        let Ok(key_proto) = mxcat_protocol::PeerKey::new(&requester_key_text) else {
+        let Some(instance) = message.instance.as_ref() else {
             return;
         };
-        let Ok(phrase_proto) = mxcat_protocol::ConfirmationPhrase::new(&confirmation_phrase) else {
+        let Some(challenge) = message.challenge.as_ref() else {
             return;
         };
-        let Ok(requester_proto) = proto::proto_device(requester_device.as_str()) else {
+        let Some(requester_device) = message.requester_device.as_ref() else {
             return;
         };
-        let Ok(approver_proto) = proto::proto_device(approver.as_str()) else {
+        let Some(requester_key) = message.requester_key.as_ref() else {
             return;
         };
-        let Ok(id) = proto::new_message_id() else {
+        let Some(approver) = message.approver.as_ref() else {
             return;
         };
-        let challenge_message = EnrollmentMessage {
-            v: mxcat_protocol::PROTOCOL_VERSION,
-            kind: EnrollmentKind::EnrollmentChallenge,
-            id,
-            to: requester_proto.clone(),
-            sent_ms: TimestampMs::from_millis(now),
-            ttl_ms: mxcat_protocol::DurationMs::from_millis(proto::DEFAULT_ENROLLMENT_TTL_MS),
-            request_id: Some(request_id_proto),
-            instance: Some(instance_from_boot_generation(boot_generation)),
-            challenge: Some(challenge_proto),
-            requester_device: Some(requester_proto),
-            requester_key: Some(key_proto),
-            approver: Some(approver_proto.clone()),
-            confirmation_phrase: Some(phrase_proto),
-            single_use: Some(true),
+        let Some(phrase) = message.confirmation_phrase.as_ref() else {
+            return;
         };
-        if challenge_message.validate().is_ok() {
-            self.spawn_send_enrollment(requester_device.as_str(), challenge_message.clone());
-            if approver.as_str() != requester_device.as_str() {
-                let own = {
-                    let auth = self.auth.lock().expect("auth mutex poisoned");
-                    auth.own_device_id()
+        {
+            let auth = self.auth.lock().expect("auth mutex poisoned");
+            if !auth.is_approved_with_fingerprint(
+                &inbound.sender_device,
+                &inbound.sender_key_fingerprint,
+            ) {
+                tracing::debug!("rejected enrollment challenge from unapproved listener");
+                return;
+            }
+        }
+        let Ok(boot_generation) = proto::boot_generation_from_instance(instance) else {
+            return;
+        };
+        let Ok(requester_key_parsed) =
+            mxcat_matrix::identity::DeviceKey::parse(requester_key.as_str())
+        else {
+            return;
+        };
+        let requester_fp = requester_key_parsed.short_fingerprint();
+        let Some(own_key_fp) = self.local_key_fingerprint() else {
+            return;
+        };
+        let expires_at_ms = message
+            .sent_ms
+            .as_millis()
+            .saturating_add(message.ttl_ms.as_millis());
+        let is_requester = requester_device.as_str() == own_device;
+        let is_approver = approver.as_str() == own_device;
+        if is_requester {
+            if requester_fp != own_key_fp || approver.as_str() == own_device {
+                return;
+            }
+            let mut auth = self.auth.lock().expect("auth mutex poisoned");
+            if !auth
+                .outgoing_requests
+                .values()
+                .any(|target| target == &inbound.sender_device)
+            {
+                tracing::debug!("ignoring unsolicited enrollment challenge");
+                return;
+            }
+            let prompt = PendingApproval {
+                request_id: request_id.as_str().to_owned(),
+                requester_device: requester_device.as_str().to_owned(),
+                requester_key: requester_key.as_str().to_owned(),
+                requester_key_fingerprint: own_key_fp,
+                approver_device: approver.as_str().to_owned(),
+                approver_key_fingerprint: String::new(),
+                listener_device: inbound.sender_device.clone(),
+                challenge: challenge.as_str().to_owned(),
+                confirmation_phrase: phrase.as_str().to_owned(),
+                boot_generation,
+                created_at_ms: now,
+                expires_at_ms,
+            };
+            let _ = auth.insert_received_prompt(prompt, true);
+        } else if is_approver {
+            if requester_device.as_str() == own_device {
+                return;
+            }
+            let mut auth = self.auth.lock().expect("auth mutex poisoned");
+            let prompt = PendingApproval {
+                request_id: request_id.as_str().to_owned(),
+                requester_device: requester_device.as_str().to_owned(),
+                requester_key: requester_key.as_str().to_owned(),
+                requester_key_fingerprint: requester_fp,
+                approver_device: own_device.to_owned(),
+                approver_key_fingerprint: own_key_fp,
+                listener_device: inbound.sender_device.clone(),
+                challenge: challenge.as_str().to_owned(),
+                confirmation_phrase: phrase.as_str().to_owned(),
+                boot_generation,
+                created_at_ms: now,
+                expires_at_ms,
+            };
+            let _ = auth.insert_received_prompt(prompt, false);
+        } else {
+            tracing::debug!("ignoring enrollment challenge for an unrelated role");
+        }
+    }
+
+    fn handle_enrollment_confirmed(
+        &mut self,
+        inbound: InboundEnrollment,
+        own_device: &str,
+        now: u64,
+    ) {
+        let message = inbound.message;
+        if message.single_use != Some(true) {
+            return;
+        }
+        let Some(request_id) = message.request_id.as_ref() else {
+            return;
+        };
+        let Some(instance) = message.instance.as_ref() else {
+            return;
+        };
+        let Some(challenge) = message.challenge.as_ref() else {
+            return;
+        };
+        let Some(approver) = message.approver.as_ref() else {
+            return;
+        };
+        let Ok(boot_generation) = proto::boot_generation_from_instance(instance) else {
+            return;
+        };
+        let audit = {
+            let mut auth = self.auth.lock().expect("auth mutex poisoned");
+            if !auth.is_approved_with_fingerprint(
+                &inbound.sender_device,
+                &inbound.sender_key_fingerprint,
+            ) {
+                return;
+            }
+            let Some(prompt) = auth.requester_prompts.get(request_id.as_str()).cloned() else {
+                return;
+            };
+            if prompt.requester_device != own_device
+                || prompt.listener_device != inbound.sender_device
+                || prompt.challenge != challenge.as_str()
+                || prompt.boot_generation != boot_generation
+                || prompt.approver_device != approver.as_str()
+            {
+                return;
+            }
+            auth.requester_prompts.remove(request_id.as_str());
+            auth.mark_closed(request_id.as_str(), "confirmed");
+            auth.outgoing_requests
+                .retain(|_, target| target != &inbound.sender_device);
+            auth.record_audit(prompt.audit_record(
+                now,
+                &inbound.sender_device,
+                AuditDecision::Confirmed,
+            ))
+        };
+        self.persist_audit(&audit);
+    }
+
+    fn handle_inbound_enrollment_decision(
+        &mut self,
+        inbound: InboundEnrollment,
+        devices: Result<Vec<DirectoryDevice>, String>,
+    ) {
+        let Ok(devices) = devices else {
+            tracing::debug!("failed to refresh device keys for enrollment decision");
+            return;
+        };
+        let now = proto::now_ms();
+        let message = inbound.message.clone();
+        if message.single_use != Some(true) {
+            return;
+        }
+        let Some(request_id) = message.request_id.as_ref().map(|id| id.as_str().to_owned()) else {
+            return;
+        };
+        let Some(instance) = message.instance.as_ref() else {
+            return;
+        };
+        let Ok(boot_generation) = proto::boot_generation_from_instance(instance) else {
+            return;
+        };
+        let own_device = {
+            let auth = self.auth.lock().expect("auth mutex poisoned");
+            auth.own_device_id()
+        };
+        let Some(own_device) = own_device else {
+            return;
+        };
+        let requester_pending = {
+            let auth = self.auth.lock().expect("auth mutex poisoned");
+            !auth.pending_requests.contains_key(&request_id)
+                && auth.requester_prompts.contains_key(&request_id)
+        };
+        if requester_pending {
+            if message.kind != EnrollmentKind::EnrollmentDenial {
+                return;
+            }
+            let audit = {
+                let mut auth = self.auth.lock().expect("auth mutex poisoned");
+                if !auth.is_approved_with_fingerprint(
+                    &inbound.sender_device,
+                    &inbound.sender_key_fingerprint,
+                ) {
+                    return;
+                }
+                let Some(prompt) = auth.requester_prompts.get(&request_id).cloned() else {
+                    return;
                 };
-                if own.as_deref() != Some(approver.as_str()) {
-                    let mut approver_message = challenge_message;
-                    approver_message.to = approver_proto;
-                    if approver_message.validate().is_ok() {
-                        self.spawn_send_enrollment(approver.as_str(), approver_message);
-                    }
+                if prompt.listener_device != inbound.sender_device
+                    || prompt.challenge
+                        != message.challenge.as_ref().map(|c| c.as_str()).unwrap_or("")
+                    || prompt.boot_generation != boot_generation
+                    || message.approver.as_ref().map(|a| a.as_str())
+                        != Some(prompt.approver_device.as_str())
+                {
+                    return;
+                }
+                auth.requester_prompts.remove(&request_id);
+                auth.mark_closed(&request_id, "denied");
+                auth.outgoing_requests
+                    .retain(|_, target| target != &inbound.sender_device);
+                auth.record_audit(prompt.audit_record(
+                    now,
+                    &prompt.approver_device,
+                    AuditDecision::Denied,
+                ))
+            };
+            self.persist_audit(&audit);
+            return;
+        }
+        let pending = {
+            let auth = self.auth.lock().expect("auth mutex poisoned");
+            auth.pending_requests.get(&request_id).cloned()
+        };
+        let Some(pending) = pending else {
+            return;
+        };
+        let binding_ok = message
+            .challenge
+            .as_ref()
+            .is_some_and(|challenge| challenge.as_str() == pending.challenge)
+            && message
+                .requester_device
+                .as_ref()
+                .is_some_and(|device| device.as_str() == pending.requester_device)
+            && message
+                .requester_key
+                .as_ref()
+                .is_some_and(|key| key.as_str() == pending.requester_key)
+            && message
+                .approver
+                .as_ref()
+                .is_some_and(|approver| approver.as_str() == pending.approver_device)
+            && pending.boot_generation == boot_generation
+            && pending.approver_device == inbound.sender_device
+            && !pending.approver_key_fingerprint.is_empty()
+            && pending.approver_key_fingerprint == inbound.sender_key_fingerprint
+            && pending.listener_device == own_device;
+        if !binding_ok {
+            tracing::debug!("rejected enrollment decision with mismatched binding");
+            return;
+        }
+        if let Ok(sender_key) = mxcat_matrix::identity::DeviceKey::parse(&inbound.sender_key)
+            && sender_key.short_fingerprint() != inbound.sender_key_fingerprint
+        {
+            return;
+        }
+        if now >= pending.expires_at_ms {
+            let audit = {
+                let mut auth = self.auth.lock().expect("auth mutex poisoned");
+                auth.pending_requests.remove(&request_id);
+                auth.mark_closed(&request_id, "expired");
+                auth.record_audit(pending.audit_record(
+                    now,
+                    &pending.approver_device,
+                    AuditDecision::Expired,
+                ))
+            };
+            self.persist_audit(&audit);
+            return;
+        }
+        let mut auth = self.auth.lock().expect("auth mutex poisoned");
+        if let Err(error) = auth.sync_devices(&devices, now) {
+            tracing::debug!(%error, "failed to sync device snapshot for enrollment decision");
+            return;
+        }
+        let requester_ok = auth
+            .devices
+            .get(&pending.requester_device)
+            .is_some_and(|device| {
+                device.verified
+                    && device
+                        .key
+                        .as_deref()
+                        .and_then(|key| mxcat_matrix::identity::DeviceKey::parse(key).ok())
+                        .is_some_and(|key| {
+                            key.short_fingerprint() == pending.requester_key_fingerprint
+                        })
+            });
+        if !requester_ok {
+            auth.pending_requests.remove(&request_id);
+            auth.mark_closed(&request_id, "cancelled");
+            let audit = auth.record_audit(pending.audit_record(
+                now,
+                &pending.approver_device,
+                AuditDecision::Cancelled,
+            ));
+            drop(auth);
+            self.persist_audit(&audit);
+            return;
+        }
+        let approver_pinned = auth
+            .approver_key_fingerprint(&pending.approver_device)
+            .map(str::to_owned);
+        let approver_ok = approver_pinned.as_deref()
+            == Some(pending.approver_key_fingerprint.as_str())
+            && auth.is_approved_with_fingerprint(
+                &pending.approver_device,
+                &pending.approver_key_fingerprint,
+            )
+            && auth
+                .devices
+                .get(&pending.approver_device)
+                .is_some_and(|device| {
+                    device.verified
+                        && device
+                            .key
+                            .as_deref()
+                            .and_then(|key| mxcat_matrix::identity::DeviceKey::parse(key).ok())
+                            .is_some_and(|key| {
+                                key.short_fingerprint() == pending.approver_key_fingerprint
+                            })
+                });
+        if !approver_ok {
+            auth.pending_requests.remove(&request_id);
+            auth.mark_closed(&request_id, "cancelled");
+            let audit = auth.record_audit(pending.audit_record(
+                now,
+                &pending.approver_device,
+                AuditDecision::Cancelled,
+            ));
+            drop(auth);
+            self.persist_audit(&audit);
+            return;
+        }
+        match message.kind {
+            EnrollmentKind::EnrollmentApproval => {
+                let Ok((approved, _)) = auth.approve_pending(&request_id, now) else {
+                    return;
+                };
+                let approvals = auth.approvals.clone();
+                let audit = auth.record_audit(approved.audit_record(
+                    now,
+                    &approved.approver_device,
+                    AuditDecision::Approved,
+                ));
+                drop(auth);
+                self.persist_approvals(&approvals);
+                self.persist_audit(&audit);
+                self.spawn_sync_approvals(approvals);
+                if let Ok(confirmation) = proto::enrollment_confirmed(
+                    &approved.requester_device,
+                    &approved.request_id,
+                    approved.boot_generation,
+                    &approved.challenge,
+                    &approved.approver_device,
+                    now,
+                ) {
+                    self.spawn_send_enrollment(&approved.requester_device, confirmation);
                 }
             }
+            EnrollmentKind::EnrollmentDenial => {
+                auth.pending_requests.remove(&request_id);
+                auth.mark_closed(&request_id, "denied");
+                let audit = auth.record_audit(pending.audit_record(
+                    now,
+                    &pending.approver_device,
+                    AuditDecision::Denied,
+                ));
+                drop(auth);
+                self.persist_audit(&audit);
+                if let Ok(denial) = proto::enrollment_decision(
+                    EnrollmentKind::EnrollmentDenial,
+                    &pending.requester_device,
+                    &pending.request_id,
+                    pending.boot_generation,
+                    &pending.challenge,
+                    &pending.requester_device,
+                    &pending.requester_key,
+                    &pending.approver_device,
+                    now,
+                ) {
+                    self.spawn_send_enrollment(&pending.requester_device, denial);
+                }
+            }
+            _ => {}
         }
     }
 
     fn spawn_send_enrollment(&self, recipient: &str, message: EnrollmentMessage) {
         let backend = self.backend.clone();
         let recipient = recipient.to_owned();
+        let kind = message.kind.as_str();
         tokio::spawn(async move {
             if let Err(error) = backend.send_enrollment(&recipient, message).await {
-                tracing::debug!(%error, "enrollment send failed");
+                tracing::warn!(%error, %recipient, kind, "enrollment send failed for recipient");
             }
         });
     }
-}
-
-fn instance_from_boot_generation(value: u64) -> mxcat_protocol::InstanceId {
-    let mut bytes = [0u8; 16];
-    bytes[8..].copy_from_slice(&value.to_be_bytes());
-    mxcat_protocol::InstanceId::new(&hex::encode(bytes)).expect("encoded instance id")
 }
 
 fn spawn_inbound_driver(

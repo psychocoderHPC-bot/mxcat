@@ -356,6 +356,7 @@ impl EngineHandler for MockEngine {
                         request: "req-123".into(),
                         device: "NEW_ID".into(),
                         expires_in_ms: Some(60_000),
+                        confirmation_phrase: None,
                     }],
                 }),
                 EngineCommand::Approve { request } => {

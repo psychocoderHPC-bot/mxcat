@@ -1064,6 +1064,9 @@ pub struct ApprovalRequestInfo {
     /// Optional remaining lifetime in milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_in_ms: Option<u64>,
+    /// Optional short confirmation phrase shown on requester and approver.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation_phrase: Option<String>,
 }
 
 /// Job status row.

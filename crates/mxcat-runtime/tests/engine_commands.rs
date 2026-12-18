@@ -618,6 +618,7 @@ async fn totp_policy_and_reserved_control_fail_closed() {
                 require_verified_device: true,
             }],
         },
+        audit_log: mxcat_runtime::store::AuditLog::empty(),
     };
     let error = engine.restore(state).await.unwrap_err();
     assert_eq!(error.code, "AUTH_UNSUPPORTED");

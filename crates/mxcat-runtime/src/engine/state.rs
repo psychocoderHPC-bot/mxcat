@@ -17,8 +17,8 @@ use super::proto::random_hex_16;
 use super::{EngineError, proto::now_ms};
 use crate::ipc::ApprovalRequestInfo;
 use crate::store::{
-    ApprovalState, ApprovedDevice, ApproverRecord, RestoredState, ServicePolicyRecord,
-    ServicePolicyState, StoredCredentials,
+    ApprovalState, ApprovedDevice, ApproverRecord, AuditLog, AuditRecord, RestoredState,
+    ServicePolicyRecord, ServicePolicyState, StoredCredentials,
 };
 
 /// Maximum pending delegated enrollment requests.
@@ -29,8 +29,14 @@ pub const ENROLLMENT_EXPIRY_MS: u64 = 120_000;
 pub const ENROLLMENT_RATE_WINDOW_MS: u64 = 60_000;
 /// Maximum enrollment requests per requester per window.
 pub const ENROLLMENT_RATE_MAX: usize = 5;
+/// Minimum authenticated enrollment-message deduplication window (2 minutes).
+pub const ENROLLMENT_DEDUP_MS: u64 = 120_000;
+/// Bounded enrollment deduplication cache capacity.
+pub const ENROLLMENT_DEDUP_CAPACITY: usize = 2048;
+/// Bounded closed-request memory for single-use decisions.
+pub const CLOSED_REQUEST_CAPACITY: usize = 256;
 
-/// One pending delegated-enrollment request on this listener/profile.
+/// One pending delegated-enrollment request or prompt on this profile.
 #[derive(Debug, Clone)]
 pub struct PendingApproval {
     /// Request identifier (32 lowercase hex).
@@ -43,14 +49,43 @@ pub struct PendingApproval {
     pub requester_key_fingerprint: String,
     /// Named approver device id.
     pub approver_device: String,
-    /// Random challenge identifier.
+    /// Pinned short fingerprint of the named approver key.
+    pub approver_key_fingerprint: String,
+    /// Listener device that owns this request/confirmation.
+    pub listener_device: String,
+    /// Random 128-bit challenge identifier.
     pub challenge: String,
     /// Human-comparable confirmation phrase.
     pub confirmation_phrase: String,
+    /// Listener boot generation binding.
+    pub boot_generation: u64,
     /// Creation wall time.
     pub created_at_ms: u64,
     /// Expiry wall time.
     pub expires_at_ms: u64,
+}
+
+impl PendingApproval {
+    /// Build a bounded audit record carrying only identifiers and decision
+    /// metadata (never keys, tokens, SDP or payload bytes).
+    pub fn audit_record(
+        &self,
+        timestamp_ms: u64,
+        actor_device: &str,
+        decision: crate::store::AuditDecision,
+    ) -> AuditRecord {
+        AuditRecord {
+            timestamp_ms,
+            actor_device: actor_device.to_owned(),
+            decision,
+            request_id: Some(self.request_id.clone()),
+            challenge_id: Some(self.challenge.clone()),
+            requester_device: Some(self.requester_device.clone()),
+            approver_device: Some(self.approver_device.clone()),
+            listener_device: Some(self.listener_device.clone()),
+            boot_generation: Some(self.boot_generation),
+        }
+    }
 }
 
 /// Restored credentials, approvals, policies and live local bindings.
@@ -69,11 +104,19 @@ pub struct AuthState {
     pub boot_generation: u64,
     /// Live backend identity when available.
     pub own_identity: Option<OwnIdentity>,
-    /// Pending enrollment requests awaiting local approval.
+    /// Pending enrollment requests awaiting approval or decision.
     pub pending_requests: BTreeMap<String, PendingApproval>,
+    /// Confirmation prompts received by a requester after a challenge.
+    pub requester_prompts: BTreeMap<String, PendingApproval>,
+    /// Bounded single-use decision memory (request id -> terminal label).
+    pub closed_requests: BTreeMap<String, String>,
+    /// Bounded durable enrollment/approval/revoke audit log.
+    pub audit_log: AuditLog,
     /// Per-requester enrollment rate windows.
     enrollment_rates: BTreeMap<String, VecDeque<u64>>,
-    /// Outgoing access request ids mapped to their target device.
+    /// Bounded authenticated enrollment message dedup cache.
+    enrollment_seen: BTreeMap<(String, String, String), u64>,
+    /// Outgoing access request message ids mapped to their target device.
     pub outgoing_requests: BTreeMap<String, String>,
     /// Last restored or refreshed device error, for diagnostics only.
     pub restore_complete: bool,
@@ -97,7 +140,11 @@ impl AuthState {
             boot_generation: now_ms().max(1),
             own_identity: None,
             pending_requests: BTreeMap::new(),
+            requester_prompts: BTreeMap::new(),
+            closed_requests: BTreeMap::new(),
+            audit_log: AuditLog::empty(),
             enrollment_rates: BTreeMap::new(),
+            enrollment_seen: BTreeMap::new(),
             outgoing_requests: BTreeMap::new(),
             restore_complete: false,
         }
@@ -123,13 +170,18 @@ impl AuthState {
                 EngineError::Storage(err)
             }
         })?;
+        state.audit_log.validate().map_err(EngineError::Storage)?;
         self.credentials = state.credentials;
         self.approvals = state.approvals;
         self.policies = state.policies;
+        self.audit_log = state.audit_log;
         self.devices.clear();
         self.adapter = None;
         self.pending_requests.clear();
+        self.requester_prompts.clear();
+        self.closed_requests.clear();
         self.enrollment_rates.clear();
+        self.enrollment_seen.clear();
         self.outgoing_requests.clear();
         self.boot_generation = now_ms().max(1);
         self.own_identity = None;
@@ -191,6 +243,126 @@ impl AuthState {
             .approvers
             .iter()
             .any(|approver| approver.device_id == device_id)
+    }
+
+    /// Pinned approver key fingerprint when `device_id` is configured.
+    pub fn approver_key_fingerprint(&self, device_id: &str) -> Option<&str> {
+        self.approvals
+            .approvers
+            .iter()
+            .find(|approver| approver.device_id == device_id)
+            .map(|approver| approver.key_fingerprint.as_str())
+    }
+
+    /// Pinned approved-peer key fingerprint when `device_id` has approval.
+    pub fn approved_key_fingerprint(&self, device_id: &str) -> Option<&str> {
+        self.approvals
+            .approved_devices
+            .iter()
+            .find(|device| device.device_id == device_id)
+            .map(|device| device.key_fingerprint.as_str())
+    }
+
+    /// Whether `device_id` holds local approval pinned to `fingerprint`.
+    pub fn is_approved_with_fingerprint(&self, device_id: &str, fingerprint: &str) -> bool {
+        !fingerprint.is_empty() && self.approved_key_fingerprint(device_id) == Some(fingerprint)
+    }
+
+    /// Local device key fingerprint from the live identity or device snapshot.
+    pub fn own_key_fingerprint(&self) -> Option<String> {
+        let device_id = self.own_device_id()?;
+        let key = self
+            .own_identity
+            .as_ref()
+            .and_then(|identity| identity.device_key.as_deref())
+            .or_else(|| {
+                self.devices
+                    .get(&device_id)
+                    .and_then(|device| device.key.as_deref())
+            })?;
+        DeviceKey::parse(key)
+            .ok()
+            .map(|key| key.short_fingerprint())
+    }
+
+    /// Record an audit decision in memory and return the bounded snapshot.
+    pub fn record_audit(&mut self, record: AuditRecord) -> AuditLog {
+        self.audit_log.push(record);
+        self.audit_log.clone()
+    }
+
+    /// Whether an authenticated enrollment message id was already seen inside
+    /// the two-minute deduplication window. Returns true for a replay.
+    pub fn check_enrollment_replay(
+        &mut self,
+        sender_device: &str,
+        sender_key_fingerprint: &str,
+        message_id: &str,
+        now: u64,
+    ) -> bool {
+        self.enrollment_seen.retain(|_, expires| *expires > now);
+        let key = (
+            sender_device.to_owned(),
+            sender_key_fingerprint.to_owned(),
+            message_id.to_owned(),
+        );
+        if self.enrollment_seen.contains_key(&key) {
+            return true;
+        }
+        while self.enrollment_seen.len() >= ENROLLMENT_DEDUP_CAPACITY {
+            let Some(oldest) = self
+                .enrollment_seen
+                .iter()
+                .min_by_key(|(_, expires)| **expires)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            self.enrollment_seen.remove(&oldest);
+        }
+        self.enrollment_seen
+            .insert(key, now.saturating_add(ENROLLMENT_DEDUP_MS));
+        false
+    }
+
+    /// Mark a request id as consumed with a terminal label (single-use).
+    pub fn mark_closed(&mut self, request_id: &str, state: &str) {
+        if self.closed_requests.len() >= CLOSED_REQUEST_CAPACITY
+            && let Some(first) = self.closed_requests.keys().next().cloned()
+        {
+            self.closed_requests.remove(&first);
+        }
+        self.closed_requests
+            .insert(request_id.to_owned(), state.to_owned());
+    }
+
+    /// Terminal label recorded for a consumed request id.
+    pub fn closed_state(&self, request_id: &str) -> Option<&str> {
+        self.closed_requests.get(request_id).map(String::as_str)
+    }
+
+    /// Atomically claim a pending request for one terminal decision.
+    pub fn claim_pending_decision(
+        &mut self,
+        request_id: &str,
+        label: &str,
+        now: u64,
+    ) -> Result<PendingApproval, EngineError> {
+        self.sweep_pending(now);
+        let pending = self
+            .pending_requests
+            .remove(request_id)
+            .ok_or_else(|| EngineError::NotFound("unknown approval request".into()))?;
+        self.mark_closed(request_id, label);
+        Ok(pending)
+    }
+
+    /// Restore a claimed decision when its outbound delivery failed before any
+    /// terminal state was delivered.
+    pub fn reopen_pending_decision(&mut self, pending: PendingApproval) {
+        self.closed_requests.remove(&pending.request_id);
+        self.pending_requests
+            .insert(pending.request_id.clone(), pending);
     }
 
     /// Ensure a `mxcat-matrix` adapter exists when the local identity is known.
@@ -376,28 +548,60 @@ impl AuthState {
         ))
     }
 
-    /// Remove expired pending approval requests.
+    /// Remove expired pending approval requests and requester prompts.
     pub fn sweep_pending(&mut self, now: u64) -> usize {
-        let before = self.pending_requests.len();
-        self.pending_requests
-            .retain(|_, request| now < request.expires_at_ms);
-        before - self.pending_requests.len()
+        let expired_requests: Vec<String> = self
+            .pending_requests
+            .iter()
+            .filter(|(_, request)| now >= request.expires_at_ms)
+            .map(|(request_id, _)| request_id.clone())
+            .collect();
+        for request_id in &expired_requests {
+            self.pending_requests.remove(request_id);
+            self.mark_closed(request_id, "expired");
+        }
+        let expired_prompts: Vec<String> = self
+            .requester_prompts
+            .iter()
+            .filter(|(_, prompt)| now >= prompt.expires_at_ms)
+            .map(|(request_id, _)| request_id.clone())
+            .collect();
+        for request_id in &expired_prompts {
+            self.requester_prompts.remove(request_id);
+            self.mark_closed(request_id, "expired");
+        }
+        expired_requests.len() + expired_prompts.len()
     }
 
-    /// Pending approval list for IPC output.
+    /// Pending approval list for IPC output, including received confirmation
+    /// prompts so both requester and approver can compare phrases.
     pub fn pending_infos(&mut self, now: u64) -> Vec<ApprovalRequestInfo> {
         self.sweep_pending(now);
-        self.pending_requests
+        let mut infos: Vec<ApprovalRequestInfo> = self
+            .pending_requests
             .values()
             .map(|request| ApprovalRequestInfo {
                 request: request.request_id.clone(),
                 device: request.requester_device.clone(),
                 expires_in_ms: Some(request.expires_at_ms.saturating_sub(now)),
+                confirmation_phrase: Some(request.confirmation_phrase.clone()),
             })
-            .collect()
+            .collect();
+        infos.extend(
+            self.requester_prompts
+                .values()
+                .map(|prompt| ApprovalRequestInfo {
+                    request: prompt.request_id.clone(),
+                    device: prompt.listener_device.clone(),
+                    expires_in_ms: Some(prompt.expires_at_ms.saturating_sub(now)),
+                    confirmation_phrase: Some(prompt.confirmation_phrase.clone()),
+                }),
+        );
+        infos.sort_by(|a, b| a.request.cmp(&b.request));
+        infos
     }
 
-    /// Check enrollment pending cap and rate limit for one requester.
+    /// Check enrollment pending cap, duplicate requester and rate limit.
     pub fn admit_enrollment_request(
         &mut self,
         requester_device: &str,
@@ -407,6 +611,15 @@ impl AuthState {
         if self.pending_requests.len() >= MAX_PENDING_APPROVALS {
             return Err(EngineError::Busy(
                 "maximum pending enrollment requests reached".into(),
+            ));
+        }
+        if self
+            .pending_requests
+            .values()
+            .any(|request| request.requester_device == requester_device)
+        {
+            return Err(EngineError::Busy(
+                "requester already has a pending enrollment request".into(),
             ));
         }
         let window = self
@@ -428,7 +641,7 @@ impl AuthState {
         Ok(())
     }
 
-    /// Record a pending enrollment request.
+    /// Record a freshly generated pending enrollment request on a listener.
     pub fn insert_pending_request(
         &mut self,
         mut request: PendingApproval,
@@ -442,15 +655,50 @@ impl AuthState {
             &request.requester_device,
             &request.requester_key,
             &request.approver_device,
+            &request.approver_key_fingerprint,
             self.boot_generation,
         );
         request.request_id = request_id.clone();
         request.challenge = challenge;
         request.confirmation_phrase = phrase;
+        request.boot_generation = self.boot_generation;
         request.created_at_ms = now;
         request.expires_at_ms = now.saturating_add(ENROLLMENT_EXPIRY_MS);
         self.pending_requests.insert(request_id.clone(), request);
         Ok(request_id)
+    }
+
+    /// Record a received challenge prompt on an approver or requester device.
+    pub fn insert_received_prompt(
+        &mut self,
+        request: PendingApproval,
+        requester_side: bool,
+    ) -> Result<(), EngineError> {
+        let request_id = request.request_id.clone();
+        if self.pending_requests.contains_key(&request_id)
+            || self.requester_prompts.contains_key(&request_id)
+            || self.closed_requests.contains_key(&request_id)
+        {
+            return Err(EngineError::AuthDenied(
+                "duplicate or replayed enrollment prompt".into(),
+            ));
+        }
+        if requester_side {
+            if self.requester_prompts.len() >= MAX_PENDING_APPROVALS {
+                return Err(EngineError::Busy(
+                    "maximum pending requester prompts reached".into(),
+                ));
+            }
+            self.requester_prompts.insert(request_id, request);
+        } else {
+            if self.pending_requests.len() >= MAX_PENDING_APPROVALS {
+                return Err(EngineError::Busy(
+                    "maximum pending enrollment requests reached".into(),
+                ));
+            }
+            self.pending_requests.insert(request_id, request);
+        }
+        Ok(())
     }
 
     /// Record local approval for a pending request.
@@ -464,6 +712,7 @@ impl AuthState {
             .pending_requests
             .remove(request_id)
             .ok_or_else(|| EngineError::NotFound("unknown approval request".into()))?;
+        self.mark_closed(request_id, "approved");
         let delegated_by =
             if self.own_device_id().as_deref() == Some(request.approver_device.as_str()) {
                 None
@@ -541,12 +790,14 @@ impl AuthState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn confirmation_phrase(
     challenge: &str,
     request_id: &str,
     requester_device: &str,
     requester_key: &str,
     approver_device: &str,
+    approver_key_fingerprint: &str,
     boot_generation: u64,
 ) -> String {
     let mut hasher = Sha256::new();
@@ -556,6 +807,7 @@ fn confirmation_phrase(
     hasher.update(requester_device.as_bytes());
     hasher.update(requester_key.as_bytes());
     hasher.update(approver_device.as_bytes());
+    hasher.update(approver_key_fingerprint.as_bytes());
     hasher.update(boot_generation.to_be_bytes());
     let digest = hasher.finalize();
     let text = hex::encode(&digest[..8]).to_ascii_uppercase();
@@ -589,4 +841,76 @@ pub fn approver_record_for(
 /// Device directory helper for tests and diagnostics.
 pub fn empty_directory() -> DeviceDirectory {
     DeviceDirectory::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pending(requester: &str) -> PendingApproval {
+        PendingApproval {
+            request_id: String::new(),
+            requester_device: requester.to_owned(),
+            requester_key: format!("{requester}-key"),
+            requester_key_fingerprint: format!("{requester}-fp"),
+            approver_device: "ADMIN".to_owned(),
+            approver_key_fingerprint: "ADMIN-fp".to_owned(),
+            listener_device: "WORK".to_owned(),
+            challenge: String::new(),
+            confirmation_phrase: String::new(),
+            boot_generation: 7,
+            created_at_ms: 1_000,
+            expires_at_ms: 1_000,
+        }
+    }
+
+    #[test]
+    fn pending_cap_rate_limit_expiry_and_single_use_are_bounded() {
+        let mut state = AuthState::new();
+        state.boot_generation = 7;
+        for index in 0..MAX_PENDING_APPROVALS {
+            let requester = format!("R{index}");
+            state.admit_enrollment_request(&requester, 1_000).unwrap();
+            let request_id = state
+                .insert_pending_request(pending(&requester), 1_000)
+                .unwrap();
+            let stored = state.pending_requests.get(&request_id).unwrap();
+            assert_eq!(stored.challenge.len(), 32);
+            assert_eq!(stored.expires_at_ms, 1_000 + ENROLLMENT_EXPIRY_MS);
+            assert_eq!(stored.boot_generation, 7);
+        }
+        assert!(state.admit_enrollment_request("R-NEW", 1_000).is_err());
+        // Expiry removes all pending requests and records them closed.
+        let expired = state.sweep_pending(1_000 + ENROLLMENT_EXPIRY_MS);
+        assert_eq!(expired, MAX_PENDING_APPROVALS);
+        assert!(state.pending_requests.is_empty());
+        assert_eq!(state.closed_requests.len(), MAX_PENDING_APPROVALS);
+
+        // Duplicate pending requester is refused even below the cap.
+        let mut state = AuthState::new();
+        state.admit_enrollment_request("R", 1_000).unwrap();
+        let request_id = state.insert_pending_request(pending("R"), 1_000).unwrap();
+        assert!(state.admit_enrollment_request("R", 1_001).is_err());
+        // Single-use claim and reopen on failed delivery.
+        let claimed = state
+            .claim_pending_decision(&request_id, "approved", 1_002)
+            .unwrap();
+        assert_eq!(state.closed_state(&request_id), Some("approved"));
+        assert!(
+            state
+                .claim_pending_decision(&request_id, "denied", 1_003)
+                .is_err()
+        );
+        state.reopen_pending_decision(claimed);
+        assert!(state.pending_requests.contains_key(&request_id));
+        assert_eq!(state.closed_state(&request_id), None);
+
+        // Rate limit is enforced per requester window.
+        let mut state = AuthState::new();
+        for _ in 0..ENROLLMENT_RATE_MAX {
+            state.admit_enrollment_request("R", 1_000).unwrap();
+        }
+        assert!(state.admit_enrollment_request("R", 1_000).is_err());
+        assert!(state.admit_enrollment_request("R", 61_000).is_ok());
+    }
 }

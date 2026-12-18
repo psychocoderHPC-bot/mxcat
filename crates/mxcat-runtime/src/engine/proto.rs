@@ -16,10 +16,11 @@ use mxcat_matrix::{OsRandom, RandomSource};
 use mxcat_protocol::sdp::{DtlsFingerprint as ProtoFingerprint, FingerprintAlgorithm};
 use mxcat_protocol::{
     AttemptId as ProtoAttemptId, AuthorizationMethod as ProtoAuthorizationMethod,
-    Availability as ProtoAvailability, DurationMs as ProtoDurationMs, EnrollmentKind,
-    EnrollmentMessage, IceCandidate, IceGeneration, InstanceId, Message, MessageId, MessageKind,
-    Port as ProtoPort, RefusalReason, RequestId as ProtoRequestId, ServiceMode, ServiceName,
-    SessionId as ProtoSessionId, TimestampMs,
+    Availability as ProtoAvailability, ChallengeId, ConfirmationPhrase,
+    DurationMs as ProtoDurationMs, EnrollmentKind, EnrollmentMessage, IceCandidate, IceGeneration,
+    InstanceId, Message, MessageId, MessageKind, PeerKey, Port as ProtoPort, RefusalReason,
+    RequestId as ProtoRequestId, ServiceMode, ServiceName, SessionId as ProtoSessionId,
+    TimestampMs,
 };
 use mxcat_tcp::{EndpointSelectors, parse_allow_from, resolve_connect_bind, resolve_listen_target};
 
@@ -562,6 +563,155 @@ pub fn enrollment_request(
             mxcat_protocol::PeerKey::new(requester_key)
                 .map_err(|err| EngineError::Protocol(err.to_string()))?,
         ),
+        approver: Some(proto_device(approver)?),
+        confirmation_phrase: None,
+        single_use: Some(true),
+    };
+    message
+        .validate()
+        .map_err(|err| EngineError::Protocol(err.to_string()))?;
+    Ok(message)
+}
+
+/// Encode a listener boot generation into a protocol instance identifier.
+pub fn instance_from_boot_generation(value: u64) -> InstanceId {
+    let mut bytes = [0u8; 16];
+    bytes[8..].copy_from_slice(&value.to_be_bytes());
+    InstanceId::new(&hex::encode(bytes)).expect("encoded instance id")
+}
+
+/// Decode a listener boot generation from a protocol instance identifier.
+pub fn boot_generation_from_instance(instance: &InstanceId) -> Result<u64, EngineError> {
+    let raw = hex::decode(instance.as_str())
+        .map_err(|_| EngineError::Protocol("invalid instance id".into()))?;
+    if raw.len() != 16 || raw[..8] != [0u8; 8] {
+        return Err(EngineError::Protocol("invalid instance id".into()));
+    }
+    Ok(u64::from_be_bytes(raw[8..].try_into().expect("8 bytes")))
+}
+
+/// Build an `enrollment_challenge` message bound to a listener boot generation.
+#[allow(clippy::too_many_arguments)]
+pub fn enrollment_challenge(
+    to: &str,
+    request_id: &str,
+    boot_generation: u64,
+    challenge: &str,
+    requester_device: &str,
+    requester_key: &str,
+    approver: &str,
+    confirmation_phrase: &str,
+    now_ms: u64,
+) -> Result<EnrollmentMessage, EngineError> {
+    let message = EnrollmentMessage {
+        v: mxcat_protocol::PROTOCOL_VERSION,
+        kind: EnrollmentKind::EnrollmentChallenge,
+        id: new_message_id()?,
+        to: proto_device(to)?,
+        sent_ms: TimestampMs::from_millis(now_ms),
+        ttl_ms: ProtoDurationMs::from_millis(DEFAULT_ENROLLMENT_TTL_MS),
+        request_id: Some(
+            ProtoRequestId::new(request_id)
+                .map_err(|err| EngineError::Protocol(err.to_string()))?,
+        ),
+        instance: Some(instance_from_boot_generation(boot_generation)),
+        challenge: Some(
+            ChallengeId::new(challenge).map_err(|err| EngineError::Protocol(err.to_string()))?,
+        ),
+        requester_device: Some(proto_device(requester_device)?),
+        requester_key: Some(
+            PeerKey::new(requester_key).map_err(|err| EngineError::Protocol(err.to_string()))?,
+        ),
+        approver: Some(proto_device(approver)?),
+        confirmation_phrase: Some(
+            ConfirmationPhrase::new(confirmation_phrase)
+                .map_err(|err| EngineError::Protocol(err.to_string()))?,
+        ),
+        single_use: Some(true),
+    };
+    message
+        .validate()
+        .map_err(|err| EngineError::Protocol(err.to_string()))?;
+    Ok(message)
+}
+
+/// Build a signed `enrollment_approval` or `enrollment_denial` decision.
+#[allow(clippy::too_many_arguments)]
+pub fn enrollment_decision(
+    kind: EnrollmentKind,
+    to: &str,
+    request_id: &str,
+    boot_generation: u64,
+    challenge: &str,
+    requester_device: &str,
+    requester_key: &str,
+    approver: &str,
+    now_ms: u64,
+) -> Result<EnrollmentMessage, EngineError> {
+    if !matches!(
+        kind,
+        EnrollmentKind::EnrollmentApproval | EnrollmentKind::EnrollmentDenial
+    ) {
+        return Err(EngineError::InvalidRequest(
+            "enrollment decision kind must be approval or denial".into(),
+        ));
+    }
+    let message = EnrollmentMessage {
+        v: mxcat_protocol::PROTOCOL_VERSION,
+        kind,
+        id: new_message_id()?,
+        to: proto_device(to)?,
+        sent_ms: TimestampMs::from_millis(now_ms),
+        ttl_ms: ProtoDurationMs::from_millis(DEFAULT_ENROLLMENT_TTL_MS),
+        request_id: Some(
+            ProtoRequestId::new(request_id)
+                .map_err(|err| EngineError::Protocol(err.to_string()))?,
+        ),
+        instance: Some(instance_from_boot_generation(boot_generation)),
+        challenge: Some(
+            ChallengeId::new(challenge).map_err(|err| EngineError::Protocol(err.to_string()))?,
+        ),
+        requester_device: Some(proto_device(requester_device)?),
+        requester_key: Some(
+            PeerKey::new(requester_key).map_err(|err| EngineError::Protocol(err.to_string()))?,
+        ),
+        approver: Some(proto_device(approver)?),
+        confirmation_phrase: None,
+        single_use: Some(true),
+    };
+    message
+        .validate()
+        .map_err(|err| EngineError::Protocol(err.to_string()))?;
+    Ok(message)
+}
+
+/// Build an `enrollment_confirmed` message returned to the requester after
+/// the listener persisted the peer grant.
+pub fn enrollment_confirmed(
+    to: &str,
+    request_id: &str,
+    boot_generation: u64,
+    challenge: &str,
+    approver: &str,
+    now_ms: u64,
+) -> Result<EnrollmentMessage, EngineError> {
+    let message = EnrollmentMessage {
+        v: mxcat_protocol::PROTOCOL_VERSION,
+        kind: EnrollmentKind::EnrollmentConfirmed,
+        id: new_message_id()?,
+        to: proto_device(to)?,
+        sent_ms: TimestampMs::from_millis(now_ms),
+        ttl_ms: ProtoDurationMs::from_millis(DEFAULT_ENROLLMENT_TTL_MS),
+        request_id: Some(
+            ProtoRequestId::new(request_id)
+                .map_err(|err| EngineError::Protocol(err.to_string()))?,
+        ),
+        instance: Some(instance_from_boot_generation(boot_generation)),
+        challenge: Some(
+            ChallengeId::new(challenge).map_err(|err| EngineError::Protocol(err.to_string()))?,
+        ),
+        requester_device: None,
+        requester_key: None,
         approver: Some(proto_device(approver)?),
         confirmation_phrase: None,
         single_use: Some(true),

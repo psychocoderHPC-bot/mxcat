@@ -43,6 +43,10 @@ pub const CREDENTIALS_ENTRY: &str = "credentials";
 pub const APPROVALS_FILE: &str = "approvals.json";
 /// Service policy metadata file name.
 pub const POLICIES_FILE: &str = "policies.json";
+/// Bounded enrollment audit log file name.
+pub const AUDIT_FILE: &str = "audit.json";
+/// Maximum retained audit records in the bounded in-profile audit log.
+pub const MAX_AUDIT_RECORDS: usize = 512;
 /// Diagnostics log file name used by helper text.
 pub const DEFAULT_LOG_FILE_NAME: &str = "mxcat.log";
 
@@ -824,6 +828,167 @@ impl Default for ApprovalState {
     }
 }
 
+/// Enrollment, approval and revocation decision kinds recorded in the audit log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditDecision {
+    /// Enrollment request admitted by a listener.
+    Requested,
+    /// Peer access approved locally or by a delegated approver.
+    Approved,
+    /// Enrollment request denied.
+    Denied,
+    /// Peer approval or grant revoked.
+    Revoked,
+    /// Listener confirmation returned to the requester.
+    Confirmed,
+    /// Delegated approver explicitly added.
+    ApproverAdded,
+    /// Delegated approver explicitly removed.
+    ApproverRemoved,
+    /// Pending enrollment request cancelled or invalidated.
+    Cancelled,
+    /// Pending enrollment request expired.
+    Expired,
+}
+
+impl AuditDecision {
+    /// Stable lowercase label for diagnostics and tests.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Requested => "requested",
+            Self::Approved => "approved",
+            Self::Denied => "denied",
+            Self::Revoked => "revoked",
+            Self::Confirmed => "confirmed",
+            Self::ApproverAdded => "approver_added",
+            Self::ApproverRemoved => "approver_removed",
+            Self::Cancelled => "cancelled",
+            Self::Expired => "expired",
+        }
+    }
+}
+
+/// One bounded audit record. It intentionally carries only timestamps,
+/// decision labels and identifiers; secrets, tokens, keys, SDP and payloads
+/// are excluded by schema.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditRecord {
+    /// Decision wall time in milliseconds.
+    pub timestamp_ms: u64,
+    /// Acting Matrix device identifier.
+    pub actor_device: String,
+    /// Decision kind.
+    pub decision: AuditDecision,
+    /// Optional enrollment request identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    /// Optional 128-bit challenge identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub challenge_id: Option<String>,
+    /// Optional requesting peer device identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requester_device: Option<String>,
+    /// Optional named approver device identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approver_device: Option<String>,
+    /// Optional listener device identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listener_device: Option<String>,
+    /// Optional listener boot generation binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_generation: Option<u64>,
+}
+
+impl AuditRecord {
+    /// Validate bounded identifier fields and hex request/challenge values.
+    pub fn validate(&self) -> Result<(), StoreError> {
+        validate_audit_device("actor device", &self.actor_device)?;
+        if let Some(value) = &self.request_id
+            && !mxcat_matrix::is_lowercase_hex_32(value)
+        {
+            return Err(StoreError::InvalidMetadata("audit request id"));
+        }
+        if let Some(value) = &self.challenge_id
+            && !mxcat_matrix::is_lowercase_hex_32(value)
+        {
+            return Err(StoreError::InvalidMetadata("audit challenge id"));
+        }
+        for (what, value) in [
+            ("audit requester device", self.requester_device.as_deref()),
+            ("audit approver device", self.approver_device.as_deref()),
+            ("audit listener device", self.listener_device.as_deref()),
+        ] {
+            if let Some(value) = value {
+                validate_audit_device(what, value)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate_audit_device(what: &'static str, value: &str) -> Result<(), StoreError> {
+    if value.is_empty()
+        || value.len() > 255
+        || value.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(StoreError::InvalidMetadata(what));
+    }
+    Ok(())
+}
+
+/// Bounded, versioned durable audit log persisted atomically in profile state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditLog {
+    /// Schema version.
+    pub schema_version: u32,
+    /// Retained records ordered oldest to newest, capped at
+    /// [`MAX_AUDIT_RECORDS`].
+    pub records: Vec<AuditRecord>,
+}
+
+impl AuditLog {
+    /// Empty schema-versioned audit log.
+    pub fn empty() -> Self {
+        Self {
+            schema_version: STATE_SCHEMA_VERSION,
+            records: Vec::new(),
+        }
+    }
+
+    /// Validate schema, record fields and bounded retention size.
+    pub fn validate(&self) -> Result<(), StoreError> {
+        if self.schema_version != STATE_SCHEMA_VERSION {
+            return Err(StoreError::UnsupportedSchema(self.schema_version));
+        }
+        if self.records.len() > MAX_AUDIT_RECORDS {
+            return Err(StoreError::InvalidMetadata("audit retention"));
+        }
+        for record in &self.records {
+            record.validate()?;
+        }
+        Ok(())
+    }
+
+    /// Append one validated record, dropping the oldest entry when the bounded
+    /// retention cap is reached.
+    pub fn push(&mut self, record: AuditRecord) {
+        if self.records.len() >= MAX_AUDIT_RECORDS {
+            let overflow = self.records.len() + 1 - MAX_AUDIT_RECORDS;
+            self.records.drain(..overflow);
+        }
+        self.records.push(record);
+    }
+}
+
+impl Default for AuditLog {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
 /// Versioned service policy metadata kept separate from credentials.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -907,6 +1072,8 @@ pub struct RestoredState {
     pub approvals: ApprovalState,
     /// Restored service policy metadata.
     pub policies: ServicePolicyState,
+    /// Restored bounded enrollment audit log.
+    pub audit_log: AuditLog,
 }
 
 impl RestoredState {
@@ -1091,6 +1258,14 @@ pub trait StateStore: Send + Sync {
     fn load_service_policies(&self) -> Result<ServicePolicyState, StoreError>;
     /// Insert or replace one service policy record.
     fn save_service_policy(&self, record: &ServicePolicyRecord) -> Result<(), StoreError>;
+    /// Load the bounded enrollment audit log.
+    fn load_audit_log(&self) -> Result<AuditLog, StoreError> {
+        Ok(AuditLog::empty())
+    }
+    /// Persist the bounded enrollment audit log atomically.
+    fn save_audit_log(&self, _audit: &AuditLog) -> Result<(), StoreError> {
+        Ok(())
+    }
     /// Unlock a deferred key provider with a passphrase and verify that any
     /// existing encrypted credentials decrypt. Wrong passphrases fail closed.
     fn unlock(&self, _passphrase: &str) -> Result<(), StoreError> {
@@ -1110,6 +1285,7 @@ pub trait StateStore: Send + Sync {
             credentials: self.load_credentials()?,
             approvals: self.load_approvals()?,
             policies: self.load_service_policies()?,
+            audit_log: self.load_audit_log()?,
         })
     }
 }
@@ -1183,6 +1359,10 @@ impl ProfileStateStore {
 
     fn policies_path(&self) -> PathBuf {
         self.root.join(POLICIES_FILE)
+    }
+
+    fn audit_path(&self) -> PathBuf {
+        self.root.join(AUDIT_FILE)
     }
 
     fn read_json<T: DeserializeOwned>(&self, path: &Path) -> Result<Option<T>, StoreError> {
@@ -1275,6 +1455,19 @@ impl StateStore for ProfileStateStore {
         state.validate()?;
         self.write_json(&self.policies_path(), &state)
     }
+
+    fn load_audit_log(&self) -> Result<AuditLog, StoreError> {
+        let Some(log) = self.read_json::<AuditLog>(&self.audit_path())? else {
+            return Ok(AuditLog::empty());
+        };
+        log.validate()?;
+        Ok(log)
+    }
+
+    fn save_audit_log(&self, audit: &AuditLog) -> Result<(), StoreError> {
+        audit.validate()?;
+        self.write_json(&self.audit_path(), audit)
+    }
 }
 
 /// In-memory state store used by unit tests and fake engines. It still uses
@@ -1289,6 +1482,7 @@ struct MemoryState {
     credentials: Option<StoredCredentials>,
     approvals: ApprovalState,
     policies: ServicePolicyState,
+    audit_log: AuditLog,
 }
 
 impl MemoryStateStore {
@@ -1337,6 +1531,16 @@ impl StateStore for MemoryStateStore {
             .retain(|existing| existing.service != record.service);
         guard.policies.policies.push(record.clone());
         guard.policies.validate()?;
+        Ok(())
+    }
+
+    fn load_audit_log(&self) -> Result<AuditLog, StoreError> {
+        Ok(self.inner.lock().unwrap().audit_log.clone())
+    }
+
+    fn save_audit_log(&self, audit: &AuditLog) -> Result<(), StoreError> {
+        audit.validate()?;
+        self.inner.lock().unwrap().audit_log = audit.clone();
         Ok(())
     }
 }

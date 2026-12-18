@@ -1,0 +1,874 @@
+// SPDX-FileCopyrightText: 2026 mxcat contributors
+// SPDX-License-Identifier: MPL-2.0
+
+mod engine_common;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use engine_common::*;
+use mxcat_protocol::{
+    DeviceId as ProtoDeviceId, DurationMs, EnrollmentKind, EnrollmentMessage, Message, MessageId,
+    PeerKey, TimestampMs,
+};
+use mxcat_runtime::store::{AUDIT_FILE, ApprovedDevice, AuditDecision, AuditLog};
+use mxcat_runtime::{
+    ApprovalRequestInfo, DaemonConfig, DaemonError, DaemonExitReport, EngineError, IpcClient,
+    IpcRequest, IpcResult, MatrixBackend, ProductionMatrixBackend, ProfilePaths, RuntimeEngine,
+    StateStore,
+};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+const USER: &str = "@alice:example.org";
+const NEW_KEY: &str = "curve-key-NEW-secret";
+const WORK_KEY: &str = "curve-key-WORK-secret";
+const ADMIN_KEY: &str = "curve-key-ADMIN-secret";
+const SPOOF_KEY: &str = "curve-key-SPOOF-secret";
+const ENROLL_TTL_MS: u64 = 120_000;
+
+struct DeviceRuntime {
+    paths: ProfilePaths,
+    cancel: CancellationToken,
+    handle: JoinHandle<Result<DaemonExitReport, DaemonError>>,
+    client: IpcClient,
+    store: Arc<dyn StateStore>,
+}
+
+struct Trio {
+    env: EngineEnv,
+    hub: Arc<LoopbackHub>,
+    new: DeviceRuntime,
+    work: DeviceRuntime,
+    admin: DeviceRuntime,
+}
+
+impl Trio {
+    async fn shutdown(self) {
+        let _keep_env = &self.env;
+        for device in [self.new, self.work, self.admin] {
+            device.cancel.cancel();
+            let report = device.handle.await.unwrap().unwrap();
+            assert_eq!(report.remaining_tasks, 0);
+        }
+    }
+}
+
+async fn spawn_device(
+    env: &EngineEnv,
+    hub: &Arc<LoopbackHub>,
+    profile: &str,
+    device: &str,
+    key: &str,
+) -> DeviceRuntime {
+    let paths = env.paths(profile);
+    let store = env.store(&paths);
+    let engine = Arc::new(RuntimeEngine::with_backends(
+        LoopbackBackend::new(hub.clone(), loopback_identity(USER, device, key)),
+        LoopbackRtcBackend::new(hub.clone(), device),
+    ));
+    let cancel = CancellationToken::new();
+    let handle = spawn_engine_daemon(
+        DaemonConfig::new(paths.clone()).unwrap(),
+        engine,
+        store.clone(),
+        cancel.clone(),
+    )
+    .await;
+    let client = ready_client(&paths).await;
+    DeviceRuntime {
+        paths,
+        cancel,
+        handle,
+        client,
+        store,
+    }
+}
+
+async fn setup_trio(remote_approver: bool) -> Trio {
+    let env = EngineEnv::new("enroll");
+    let hub = LoopbackHub::new();
+    hub.add_device(USER, "NEW", NEW_KEY, Some("new"), true);
+    hub.add_device(USER, "WORK", WORK_KEY, Some("work"), true);
+    hub.add_device(USER, "ADMIN", ADMIN_KEY, Some("admin"), true);
+    // Display label mimics ADMIN but device id is SPOOF.
+    hub.add_device(USER, "SPOOF", SPOOF_KEY, Some("ADMIN"), true);
+    let new_fp = key_fingerprint(NEW_KEY);
+    let work_fp = key_fingerprint(WORK_KEY);
+    let admin_fp = key_fingerprint(ADMIN_KEY);
+
+    let new_paths = env.paths("new");
+    {
+        let store = env.store(&new_paths);
+        store
+            .save_credentials(&credentials_for(USER, "NEW"))
+            .unwrap();
+        store
+            .save_approvals(&approvals_for(&[("WORK", &work_fp)]))
+            .unwrap();
+    }
+    let admin_paths = env.paths("admin");
+    {
+        let store = env.store(&admin_paths);
+        store
+            .save_credentials(&credentials_for(USER, "ADMIN"))
+            .unwrap();
+        store
+            .save_approvals(&approvals_for(&[("WORK", &work_fp)]))
+            .unwrap();
+    }
+    let work_paths = env.paths("work");
+    {
+        let store = env.store(&work_paths);
+        store
+            .save_credentials(&credentials_for(USER, "WORK"))
+            .unwrap();
+        let approvals = if remote_approver {
+            approvals_and_approvers(&[("ADMIN", &admin_fp)], &[("ADMIN", &admin_fp)])
+        } else {
+            approvals_for(&[])
+        };
+        store.save_approvals(&approvals).unwrap();
+    }
+    let _ = new_fp;
+    let new = spawn_device(&env, &hub, "new", "NEW", NEW_KEY).await;
+    let work = spawn_device(&env, &hub, "work", "WORK", WORK_KEY).await;
+    let admin = spawn_device(&env, &hub, "admin", "ADMIN", ADMIN_KEY).await;
+    Trio {
+        env,
+        hub,
+        new,
+        work,
+        admin,
+    }
+}
+
+async fn wait_for_approval(
+    client: &mut IpcClient,
+    device: &str,
+    request: Option<&str>,
+) -> ApprovalRequestInfo {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let IpcResult::Approvals { requests } = client.call(IpcRequest::Approvals).await.unwrap()
+            && let Some(found) = requests.into_iter().find(|entry| {
+                entry.device == device
+                    && request.is_none_or(|request_id| entry.request == request_id)
+            })
+        {
+            return found;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for approval prompt on {device}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn wait_until_approvals_empty(client: &mut IpcClient) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let IpcResult::Approvals { requests } = client.call(IpcRequest::Approvals).await.unwrap()
+            && requests.is_empty()
+        {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for approvals to clear"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn wait_until_grant(
+    store: &Arc<dyn StateStore>,
+    device: &str,
+    approver: &str,
+) -> ApprovedDevice {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(approvals) = store.load_approvals()
+            && let Some(found) = approvals.approved_devices.into_iter().find(|entry| {
+                entry.device_id == device && entry.delegated_by.as_deref() == Some(approver)
+            })
+        {
+            return found;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for delegated grant"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn wait_until_terminal_audit(store: &Arc<dyn StateStore>, request_id: &str) -> AuditLog {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(log) = store.load_audit_log()
+            && log.records.iter().any(|record| {
+                record.request_id.as_deref() == Some(request_id)
+                    && matches!(
+                        record.decision,
+                        AuditDecision::Approved | AuditDecision::Denied
+                    )
+            })
+        {
+            return log;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for terminal audit decision"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn request_new_access(trio: &mut Trio) -> ApprovalRequestInfo {
+    let requested = trio
+        .new
+        .client
+        .call(IpcRequest::RequestAccess {
+            device: "WORK".into(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(requested, IpcResult::AccessRequested { .. }));
+    wait_for_approval(&mut trio.admin.client, "NEW", None).await
+}
+
+fn proto_device(value: &str) -> ProtoDeviceId {
+    ProtoDeviceId::new(value).unwrap()
+}
+
+fn proto_id(byte: u8) -> MessageId {
+    MessageId::new(&hex::encode([byte; 16])).unwrap()
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_approver_flow_over_encrypted_enrollment_events() {
+    let mut trio = setup_trio(true).await;
+
+    // An unapproved verified device cannot be added as an approver on WORK.
+    let err = trio
+        .work
+        .client
+        .call(IpcRequest::ApproverAdd {
+            device: "NEW".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "TRUST_REQUIRED");
+
+    let admin_prompt = request_new_access(&mut trio).await;
+    let phrase = admin_prompt
+        .confirmation_phrase
+        .clone()
+        .expect("approver prompt phrase");
+    let work_pending =
+        wait_for_approval(&mut trio.work.client, "NEW", Some(&admin_prompt.request)).await;
+    let new_prompt =
+        wait_for_approval(&mut trio.new.client, "WORK", Some(&admin_prompt.request)).await;
+    assert_eq!(
+        work_pending.confirmation_phrase.as_deref(),
+        Some(phrase.as_str())
+    );
+    assert_eq!(
+        new_prompt.confirmation_phrase.as_deref(),
+        Some(phrase.as_str())
+    );
+
+    // Separate encrypted challenge events go to requester and approver with
+    // the same bindings and phrase, but distinct logical message ids.
+    let sent = trio.hub.sent_enrollments();
+    let to_new: Vec<_> = sent
+        .iter()
+        .filter(|(sender, recipient, message)| {
+            sender == "WORK"
+                && recipient == "NEW"
+                && message.kind == EnrollmentKind::EnrollmentChallenge
+        })
+        .collect();
+    let to_admin: Vec<_> = sent
+        .iter()
+        .filter(|(sender, recipient, message)| {
+            sender == "WORK"
+                && recipient == "ADMIN"
+                && message.kind == EnrollmentKind::EnrollmentChallenge
+        })
+        .collect();
+    assert_eq!(to_new.len(), 1);
+    assert_eq!(to_admin.len(), 1);
+    assert_eq!(to_new[0].2.request_id, to_admin[0].2.request_id);
+    assert_eq!(to_new[0].2.challenge, to_admin[0].2.challenge);
+    assert_eq!(
+        to_new[0].2.confirmation_phrase,
+        to_admin[0].2.confirmation_phrase
+    );
+    assert_ne!(to_new[0].2.id, to_admin[0].2.id);
+    assert_eq!(to_new[0].2.to.as_str(), "NEW");
+    assert_eq!(to_admin[0].2.to.as_str(), "ADMIN");
+    assert_eq!(
+        to_new[0].2.requester_device.as_ref().unwrap().as_str(),
+        "NEW"
+    );
+    assert_eq!(to_new[0].2.approver.as_ref().unwrap().as_str(), "ADMIN");
+    for (sender, recipient, _) in &sent {
+        assert!(*recipient != "*" && recipient != "AllDevices");
+        if *sender == "WORK" {
+            assert_ne!(*recipient, "WORK");
+        }
+    }
+
+    trio.admin
+        .client
+        .call(IpcRequest::Approve {
+            request: admin_prompt.request.clone(),
+        })
+        .await
+        .unwrap();
+    let grant = wait_until_grant(&trio.work.store, "NEW", "ADMIN").await;
+    assert_eq!(grant.key_fingerprint, key_fingerprint(NEW_KEY));
+    wait_until_approvals_empty(&mut trio.new.client).await;
+
+    // Non-transitive: approving NEW does not make NEW an approver on WORK.
+    match trio
+        .work
+        .client
+        .call(IpcRequest::ApproverList)
+        .await
+        .unwrap()
+    {
+        IpcResult::ApproverList { approvers } => assert_eq!(approvers, vec!["ADMIN".to_owned()]),
+        other => panic!("expected approver list, got {other:?}"),
+    }
+
+    let work_audit = trio.work.store.load_audit_log().unwrap();
+    let approved = work_audit
+        .records
+        .iter()
+        .find(|record| {
+            record.decision == AuditDecision::Approved
+                && record.requester_device.as_deref() == Some("NEW")
+        })
+        .expect("approved audit record");
+    assert_eq!(approved.actor_device, "ADMIN");
+    assert_eq!(approved.approver_device.as_deref(), Some("ADMIN"));
+    assert_eq!(approved.listener_device.as_deref(), Some("WORK"));
+    assert_eq!(
+        approved.request_id.as_deref(),
+        Some(admin_prompt.request.as_str())
+    );
+    assert!(approved.challenge_id.is_some());
+    assert!(
+        trio.admin
+            .store
+            .load_audit_log()
+            .unwrap()
+            .records
+            .iter()
+            .any(|record| record.decision == AuditDecision::Approved
+                && record.requester_device.as_deref() == Some("NEW"))
+    );
+
+    let audit_text =
+        std::fs::read_to_string(trio.work.paths.profile_state_dir.join(AUDIT_FILE)).unwrap();
+    for secret in [
+        NEW_KEY,
+        WORK_KEY,
+        ADMIN_KEY,
+        "access-NEW",
+        "refresh-NEW",
+        "access-WORK",
+        "refresh-WORK",
+        "\"sdp\"",
+        "\"payload\"",
+        "access_token",
+        "oauth",
+    ] {
+        assert!(!audit_text.contains(secret), "audit leaked {secret}");
+    }
+    assert!(!audit_text.contains("\"key\""));
+    trio.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deny_approve_race_and_replay_are_single_use() {
+    let mut trio = setup_trio(true).await;
+    let admin_prompt = request_new_access(&mut trio).await;
+    let request_id = admin_prompt.request.clone();
+    let mut admin_client_2 = ready_client(&trio.admin.paths).await;
+    let (approve_result, deny_result) = tokio::join!(
+        trio.admin.client.call(IpcRequest::Approve {
+            request: request_id.clone(),
+        }),
+        admin_client_2.call(IpcRequest::Deny {
+            request: request_id.clone(),
+        })
+    );
+    let approve_won = approve_result.is_ok();
+    assert_ne!(
+        approve_won,
+        deny_result.is_ok(),
+        "exactly one terminal decision must win"
+    );
+
+    let work_audit = wait_until_terminal_audit(&trio.work.store, &request_id).await;
+    let decision = if approve_won {
+        AuditDecision::Approved
+    } else {
+        AuditDecision::Denied
+    };
+    assert_eq!(
+        work_audit
+            .records
+            .iter()
+            .filter(|record| {
+                record.request_id.as_deref() == Some(request_id.as_str())
+                    && matches!(
+                        record.decision,
+                        AuditDecision::Approved | AuditDecision::Denied
+                    )
+            })
+            .count(),
+        1
+    );
+    assert!(work_audit.records.iter().any(|record| {
+        record.request_id.as_deref() == Some(request_id.as_str()) && record.decision == decision
+    }));
+
+    let sent = trio.hub.sent_enrollments();
+    let decision_message = sent
+        .iter()
+        .find(|(sender, recipient, message)| {
+            sender == "ADMIN"
+                && recipient == "WORK"
+                && matches!(
+                    message.kind,
+                    EnrollmentKind::EnrollmentApproval | EnrollmentKind::EnrollmentDenial
+                )
+        })
+        .expect("decision sent")
+        .2
+        .clone();
+    assert_eq!(
+        decision_message.kind,
+        if approve_won {
+            EnrollmentKind::EnrollmentApproval
+        } else {
+            EnrollmentKind::EnrollmentDenial
+        }
+    );
+    // Replay with the same id and with a fresh logical id: no second effect.
+    trio.hub
+        .deliver_enrollment_message("ADMIN", "WORK", decision_message.clone())
+        .unwrap();
+    let mut replay_new_id = decision_message;
+    replay_new_id.id = proto_id(0xaa);
+    trio.hub
+        .deliver_enrollment_message("ADMIN", "WORK", replay_new_id)
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let after = trio.work.store.load_audit_log().unwrap();
+    assert_eq!(
+        after
+            .records
+            .iter()
+            .filter(|record| {
+                record.request_id.as_deref() == Some(request_id.as_str())
+                    && matches!(
+                        record.decision,
+                        AuditDecision::Approved | AuditDecision::Denied
+                    )
+            })
+            .count(),
+        1
+    );
+    let approvals = trio.work.store.load_approvals().unwrap();
+    let new_grants = approvals
+        .approved_devices
+        .iter()
+        .filter(|entry| entry.device_id == "NEW")
+        .count();
+    assert_eq!(new_grants, usize::from(approve_won));
+    trio.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn swapped_requester_key_invalidates_pending_request() {
+    let mut trio = setup_trio(true).await;
+    let admin_prompt = request_new_access(&mut trio).await;
+    wait_for_approval(&mut trio.work.client, "NEW", Some(&admin_prompt.request)).await;
+
+    // Requester key changes after WORK emitted the challenge.
+    trio.hub
+        .add_device(USER, "NEW", "curve-key-NEW-swapped", Some("new"), true);
+    let err = trio
+        .admin
+        .client
+        .call(IpcRequest::Approve {
+            request: admin_prompt.request.clone(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "AUTH_DENIED");
+    // Even a signed decision with the stale challenge must fail at WORK after
+    // refreshing the requester's key state.
+    let challenge = trio
+        .hub
+        .sent_enrollments()
+        .into_iter()
+        .find(|(sender, recipient, message)| {
+            sender == "WORK"
+                && recipient == "ADMIN"
+                && message.kind == EnrollmentKind::EnrollmentChallenge
+                && message.request_id.as_ref().map(|id| id.as_str())
+                    == Some(admin_prompt.request.as_str())
+        })
+        .expect("challenge message")
+        .2;
+    let now = now_ms();
+    let stale_decision = EnrollmentMessage {
+        v: 1,
+        kind: EnrollmentKind::EnrollmentApproval,
+        id: proto_id(0x71),
+        to: proto_device("WORK"),
+        sent_ms: TimestampMs::from_millis(now),
+        ttl_ms: DurationMs::from_millis(ENROLL_TTL_MS),
+        request_id: challenge.request_id.clone(),
+        instance: challenge.instance.clone(),
+        challenge: challenge.challenge.clone(),
+        requester_device: challenge.requester_device.clone(),
+        requester_key: Some(PeerKey::new(NEW_KEY).unwrap()),
+        approver: Some(proto_device("ADMIN")),
+        confirmation_phrase: None,
+        single_use: Some(true),
+    };
+    trio.hub
+        .deliver_enrollment_message("ADMIN", "WORK", stale_decision)
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        !trio
+            .work
+            .store
+            .load_approvals()
+            .unwrap()
+            .approved_devices
+            .iter()
+            .any(|entry| entry.device_id == "NEW")
+    );
+    let work_audit = trio.work.store.load_audit_log().unwrap();
+    assert!(work_audit.records.iter().any(|record| {
+        record.request_id.as_deref() == Some(admin_prompt.request.as_str())
+            && record.decision == AuditDecision::Cancelled
+    }));
+    assert!(!work_audit.records.iter().any(|record| {
+        record.request_id.as_deref() == Some(admin_prompt.request.as_str())
+            && record.decision == AuditDecision::Approved
+    }));
+    trio.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn approver_removal_cancels_pending_and_revokes_derived_grants() {
+    let mut trio = setup_trio(true).await;
+    let first = request_new_access(&mut trio).await;
+    trio.admin
+        .client
+        .call(IpcRequest::Approve {
+            request: first.request.clone(),
+        })
+        .await
+        .unwrap();
+    wait_until_grant(&trio.work.store, "NEW", "ADMIN").await;
+
+    // Second request stays pending when ADMIN is removed.
+    let second = request_new_access(&mut trio).await;
+    assert_ne!(first.request, second.request);
+    wait_for_approval(&mut trio.work.client, "NEW", Some(&second.request)).await;
+
+    trio.work
+        .client
+        .call(IpcRequest::ApproverRemove {
+            device: "ADMIN".into(),
+        })
+        .await
+        .unwrap();
+    match trio
+        .work
+        .client
+        .call(IpcRequest::ApproverList)
+        .await
+        .unwrap()
+    {
+        IpcResult::ApproverList { approvers } => assert!(approvers.is_empty()),
+        other => panic!("expected approver list, got {other:?}"),
+    }
+    match trio.work.client.call(IpcRequest::Approvals).await.unwrap() {
+        IpcResult::Approvals { requests } => assert!(requests.is_empty()),
+        other => panic!("expected approvals, got {other:?}"),
+    }
+    let approvals = trio.work.store.load_approvals().unwrap();
+    assert!(
+        !approvals
+            .approved_devices
+            .iter()
+            .any(|entry| entry.device_id == "NEW")
+    );
+    assert!(approvals.approvers.is_empty());
+    let audit = trio.work.store.load_audit_log().unwrap();
+    assert!(audit.records.iter().any(|record| {
+        record.decision == AuditDecision::ApproverRemoved
+            && record.approver_device.as_deref() == Some("ADMIN")
+    }));
+    assert!(audit.records.iter().any(|record| {
+        record.decision == AuditDecision::Cancelled
+            && record.request_id.as_deref() == Some(second.request.as_str())
+    }));
+    assert!(audit.records.iter().any(|record| {
+        record.decision == AuditDecision::Revoked
+            && record.requester_device.as_deref() == Some("NEW")
+    }));
+
+    // ADMIN still holds its stale prompt; its decision must not grant WORK.
+    let stale = wait_for_approval(&mut trio.admin.client, "NEW", Some(&second.request)).await;
+    assert_eq!(stale.request, second.request);
+    let _ = trio
+        .admin
+        .client
+        .call(IpcRequest::Approve {
+            request: stale.request.clone(),
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        !trio
+            .work
+            .store
+            .load_approvals()
+            .unwrap()
+            .approved_devices
+            .iter()
+            .any(|entry| entry.device_id == "NEW")
+    );
+    assert!(
+        !trio
+            .work
+            .store
+            .load_audit_log()
+            .unwrap()
+            .records
+            .iter()
+            .any(|record| {
+                record.decision == AuditDecision::Approved
+                    && record.request_id.as_deref() == Some(second.request.as_str())
+            })
+    );
+    trio.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn room_protocol_spoof_label_and_unauthorized_decision_do_not_grant() {
+    let mut trio = setup_trio(true).await;
+    let admin_prompt = request_new_access(&mut trio).await;
+    wait_for_approval(&mut trio.work.client, "NEW", Some(&admin_prompt.request)).await;
+    let sent = trio.hub.sent_enrollments();
+    let challenge = sent
+        .iter()
+        .find(|(sender, recipient, message)| {
+            sender == "WORK"
+                && recipient == "ADMIN"
+                && message.kind == EnrollmentKind::EnrollmentChallenge
+        })
+        .expect("challenge to approver")
+        .2
+        .clone();
+    let now = now_ms();
+
+    // SPOOF has display label ADMIN but is not the named approver device.
+    let forged = EnrollmentMessage {
+        v: 1,
+        kind: EnrollmentKind::EnrollmentApproval,
+        id: proto_id(0x91),
+        to: proto_device("WORK"),
+        sent_ms: TimestampMs::from_millis(now),
+        ttl_ms: DurationMs::from_millis(ENROLL_TTL_MS),
+        request_id: challenge.request_id.clone(),
+        instance: challenge.instance.clone(),
+        challenge: challenge.challenge.clone(),
+        requester_device: challenge.requester_device.clone(),
+        requester_key: challenge.requester_key.clone(),
+        approver: Some(proto_device("ADMIN")),
+        confirmation_phrase: None,
+        single_use: Some(true),
+    };
+    trio.hub
+        .deliver_enrollment_message("SPOOF", "WORK", forged)
+        .unwrap();
+    let spoof_approver = EnrollmentMessage {
+        v: 1,
+        kind: EnrollmentKind::EnrollmentApproval,
+        id: proto_id(0x92),
+        to: proto_device("WORK"),
+        sent_ms: TimestampMs::from_millis(now),
+        ttl_ms: DurationMs::from_millis(ENROLL_TTL_MS),
+        request_id: challenge.request_id.clone(),
+        instance: challenge.instance.clone(),
+        challenge: challenge.challenge.clone(),
+        requester_device: challenge.requester_device.clone(),
+        requester_key: challenge.requester_key.clone(),
+        approver: Some(proto_device("SPOOF")),
+        confirmation_phrase: None,
+        single_use: Some(true),
+    };
+    trio.hub
+        .deliver_enrollment_message("SPOOF", "WORK", spoof_approver)
+        .unwrap();
+
+    // SPOOF cannot request access naming itself as approver.
+    let spoof_request = EnrollmentMessage {
+        v: 1,
+        kind: EnrollmentKind::EnrollmentRequest,
+        id: proto_id(0x94),
+        to: proto_device("WORK"),
+        sent_ms: TimestampMs::from_millis(now),
+        ttl_ms: DurationMs::from_millis(ENROLL_TTL_MS),
+        request_id: None,
+        instance: None,
+        challenge: None,
+        requester_device: Some(proto_device("SPOOF")),
+        requester_key: Some(PeerKey::new(SPOOF_KEY).unwrap()),
+        approver: Some(proto_device("SPOOF")),
+        confirmation_phrase: None,
+        single_use: Some(true),
+    };
+    trio.hub
+        .deliver_enrollment_message("SPOOF", "WORK", spoof_request)
+        .unwrap();
+
+    // Ordinary protocol-family message phrased/close-shaped cannot approve.
+    let close = Message::from_json_str(&format!(
+        r#"{{"v":1,"kind":"close","id":"{}","to":"WORK","service":"foo","sent_ms":{now},"ttl_ms":30000,"session":"{}"}}"#,
+        proto_id(0x95).as_str(),
+        hex::encode([0x55u8; 16])
+    ))
+    .unwrap();
+    trio.hub.inject_inbound_event(
+        "WORK",
+        mxcat_runtime::InboundEvent::Protocol(mxcat_runtime::InboundProtocol {
+            sender_device: "SPOOF".into(),
+            sender_key: SPOOF_KEY.into(),
+            sender_key_fingerprint: key_fingerprint(SPOOF_KEY),
+            verified: true,
+            approved: true,
+            message: close,
+        }),
+    );
+
+    // Expired enrollment request is ignored even from a verified device.
+    let expired = EnrollmentMessage {
+        v: 1,
+        kind: EnrollmentKind::EnrollmentRequest,
+        id: proto_id(0x96),
+        to: proto_device("WORK"),
+        sent_ms: TimestampMs::from_millis(now.saturating_sub(300_000)),
+        ttl_ms: DurationMs::from_millis(ENROLL_TTL_MS),
+        request_id: None,
+        instance: None,
+        challenge: None,
+        requester_device: Some(proto_device("NEW")),
+        requester_key: Some(PeerKey::new(NEW_KEY).unwrap()),
+        approver: Some(proto_device("WORK")),
+        confirmation_phrase: None,
+        single_use: Some(true),
+    };
+    trio.hub
+        .deliver_enrollment_message("NEW", "WORK", expired)
+        .unwrap();
+
+    // A remote approver authority change message is ignored; authority is a
+    // local explicit designation only.
+    let forged_approver_add = EnrollmentMessage {
+        v: 1,
+        kind: EnrollmentKind::ApproverAdd,
+        id: proto_id(0x97),
+        to: proto_device("WORK"),
+        sent_ms: TimestampMs::from_millis(now),
+        ttl_ms: DurationMs::from_millis(ENROLL_TTL_MS),
+        request_id: None,
+        instance: None,
+        challenge: None,
+        requester_device: None,
+        requester_key: None,
+        approver: Some(proto_device("SPOOF")),
+        confirmation_phrase: None,
+        single_use: None,
+    };
+    trio.hub
+        .deliver_enrollment_message("ADMIN", "WORK", forged_approver_add)
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let approvals = trio.work.store.load_approvals().unwrap();
+    assert!(
+        !approvals
+            .approved_devices
+            .iter()
+            .any(|entry| entry.device_id == "NEW" || entry.device_id == "SPOOF")
+    );
+    match trio
+        .work
+        .client
+        .call(IpcRequest::ApproverList)
+        .await
+        .unwrap()
+    {
+        IpcResult::ApproverList { approvers } => assert_eq!(approvers, vec!["ADMIN".to_owned()]),
+        other => panic!("expected approver list, got {other:?}"),
+    }
+    match trio.work.client.call(IpcRequest::Approvals).await.unwrap() {
+        IpcResult::Approvals { requests } => {
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].request, admin_prompt.request);
+            assert_eq!(requests[0].device, "NEW");
+        }
+        other => panic!("expected approvals, got {other:?}"),
+    }
+    trio.shutdown().await;
+}
+
+#[tokio::test]
+async fn live_enrollment_transport_without_attached_session_fails_closed() {
+    let backend = ProductionMatrixBackend::new();
+    let now = now_ms();
+    let message = EnrollmentMessage {
+        v: 1,
+        kind: EnrollmentKind::EnrollmentRequest,
+        id: proto_id(0x77),
+        to: proto_device("WORK"),
+        sent_ms: TimestampMs::from_millis(now),
+        ttl_ms: DurationMs::from_millis(ENROLL_TTL_MS),
+        request_id: None,
+        instance: None,
+        challenge: None,
+        requester_device: Some(proto_device("NEW")),
+        requester_key: Some(PeerKey::new(NEW_KEY).unwrap()),
+        approver: Some(proto_device("ADMIN")),
+        confirmation_phrase: None,
+        single_use: Some(true),
+    };
+    let error = backend.send_enrollment("WORK", message).await.unwrap_err();
+    assert!(matches!(error, EngineError::BackendUnavailable(_)));
+    let error = backend.next_inbound().await.unwrap_err();
+    assert!(matches!(error, EngineError::BackendUnavailable(_)));
+}

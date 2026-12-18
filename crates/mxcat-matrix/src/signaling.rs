@@ -15,8 +15,10 @@ use std::fmt;
 use serde_json::{Map, Value};
 use thiserror::Error;
 
-use crate::identity::{DeviceDirectory, DeviceId, DeviceKey, RequestId, UserId};
+use crate::identity::{DeviceDirectory, DeviceId, DeviceKey, UserId};
 use crate::{RandomError, RandomSource, is_lowercase_hex_32};
+pub use mxcat_protocol::{EnrollmentKind, EnrollmentMessage as EnrollmentEnvelope};
+use mxcat_protocol::{EnrollmentMessage, ProtocolError, TimestampMs as ProtoTimestampMs};
 
 /// Development event type names. Replace with an application-owned reverse-DNS
 /// prefix before release.
@@ -192,75 +194,6 @@ impl ProtocolEnvelope {
             instance: None,
             attempt: None,
             session: None,
-            extra: BTreeMap::new(),
-        }
-    }
-}
-
-/// Enrollment envelope kind (separate family/schema from protocol signaling).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EnrollmentKind {
-    AccessRequest,
-    RequesterPrompt,
-    ApproverPrompt,
-    Approval,
-    Denial,
-}
-
-impl EnrollmentKind {
-    fn parse(value: &str) -> Option<Self> {
-        Some(match value {
-            "access_request" => Self::AccessRequest,
-            "requester_prompt" => Self::RequesterPrompt,
-            "approver_prompt" => Self::ApproverPrompt,
-            "approval" => Self::Approval,
-            "denial" => Self::Denial,
-            _ => return None,
-        })
-    }
-
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::AccessRequest => "access_request",
-            Self::RequesterPrompt => "requester_prompt",
-            Self::ApproverPrompt => "approver_prompt",
-            Self::Approval => "approval",
-            Self::Denial => "denial",
-        }
-    }
-}
-
-/// Delegated-enrollment envelope. Separate event family and schema.
-#[derive(Clone, Debug, PartialEq)]
-pub struct EnrollmentEnvelope {
-    pub v: u32,
-    pub kind: EnrollmentKind,
-    pub id: MessageId,
-    pub to: DeviceId,
-    pub sent_ms: u64,
-    pub ttl_ms: u64,
-    pub request_id: Option<RequestId>,
-    pub extra: BTreeMap<String, Value>,
-}
-
-impl EnrollmentEnvelope {
-    /// Builds an enrollment envelope.
-    pub fn new(
-        kind: EnrollmentKind,
-        id: MessageId,
-        to: DeviceId,
-        request_id: Option<RequestId>,
-        sent_ms: u64,
-        ttl_ms: u64,
-    ) -> Self {
-        Self {
-            v: 1,
-            kind,
-            id,
-            to,
-            sent_ms,
-            ttl_ms,
-            request_id,
             extra: BTreeMap::new(),
         }
     }
@@ -593,6 +526,8 @@ pub enum SignalingError {
     RecipientNotAuthorized,
     #[error("refusing to send to the local device")]
     LocalRecipient,
+    #[error("refusing wildcard recipient")]
+    WildcardRecipient,
     #[error("backend error: {0}")]
     Backend(String),
     #[error(
@@ -706,10 +641,14 @@ impl SignalingService {
     fn check_dedup(
         &mut self,
         sender: &AuthenticatedSender,
-        logical_id: &MessageId,
+        logical_id: &str,
         now_ms: u64,
     ) -> Result<(), RejectReason> {
-        let key = DedupKey::new(&sender.device_id, &sender.key, logical_id);
+        let key = DedupKey {
+            peer_device_id: sender.device_id.as_str().to_owned(),
+            peer_key_fingerprint: sender.key.short_fingerprint(),
+            logical_id: logical_id.to_owned(),
+        };
         self.dedup.check_and_insert(key, now_ms)
     }
 
@@ -725,7 +664,7 @@ impl SignalingService {
             return Err(RejectReason::WrongFamily);
         }
         let envelope = decode_protocol_payload(&authenticated.payload, &self.own_device, now_ms)?;
-        self.check_dedup(&authenticated.sender, &envelope.id, now_ms)?;
+        self.check_dedup(&authenticated.sender, envelope.id.as_str(), now_ms)?;
         Ok(DecodedProtocolEvent {
             sender: authenticated.sender,
             envelope,
@@ -744,7 +683,7 @@ impl SignalingService {
             return Err(RejectReason::WrongFamily);
         }
         let envelope = decode_enrollment_payload(&authenticated.payload, &self.own_device, now_ms)?;
-        self.check_dedup(&authenticated.sender, &envelope.id, now_ms)?;
+        self.check_dedup(&authenticated.sender, envelope.id.as_str(), now_ms)?;
         Ok(AuthenticatedEnrollmentEvent {
             sender: authenticated.sender,
             envelope,
@@ -781,14 +720,15 @@ impl SignalingService {
         envelope: &EnrollmentEnvelope,
         now_ms: u64,
     ) -> Result<SendOutcome, SignalingError> {
-        let recipient_device = envelope.to.clone();
-        encode_enrollment_payload(envelope, &recipient_device, now_ms)?;
+        let recipient_device = DeviceId::parse(envelope.to.as_str())
+            .map_err(|_| SignalingError::Reject(RejectReason::MalformedPayload))?;
+        let bytes = encode_enrollment_payload(envelope, &recipient_device, now_ms)?;
         self.send_family(
             backend,
             directory,
             &recipient_device,
             EventFamily::Enrollment,
-            &enrollment_bytes(envelope)?,
+            &bytes,
         )
     }
 
@@ -806,6 +746,9 @@ impl SignalingService {
         }
         if recipient_device == &self.own_device {
             return Err(SignalingError::LocalRecipient);
+        }
+        if is_wildcard_device_id(recipient_device.as_str()) {
+            return Err(SignalingError::WildcardRecipient);
         }
         let record = directory
             .get(recipient_device)
@@ -893,31 +836,6 @@ fn envelope_bytes(envelope: &ProtocolEnvelope) -> Result<Vec<u8>, SignalingError
     Ok(bytes)
 }
 
-fn enrollment_bytes(envelope: &EnrollmentEnvelope) -> Result<Vec<u8>, SignalingError> {
-    let mut map = Map::new();
-    map.insert("v".into(), Value::from(envelope.v));
-    map.insert("kind".into(), Value::from(envelope.kind.as_str()));
-    map.insert("id".into(), Value::from(envelope.id.as_str()));
-    map.insert("to".into(), Value::from(envelope.to.as_str()));
-    map.insert("sent_ms".into(), Value::from(envelope.sent_ms));
-    map.insert("ttl_ms".into(), Value::from(envelope.ttl_ms));
-    if let Some(request_id) = &envelope.request_id {
-        map.insert("request_id".into(), Value::from(request_id.as_str()));
-    }
-    for (key, value) in &envelope.extra {
-        if map.contains_key(key) {
-            return Err(RejectReason::MalformedPayload.into());
-        }
-        map.insert(key.clone(), value.clone());
-    }
-    let bytes = serde_json::to_vec(&Value::Object(map))
-        .map_err(|_| SignalingError::Reject(RejectReason::MalformedPayload))?;
-    if bytes.len() > MAX_CONTROL_PAYLOAD {
-        return Err(RejectReason::PayloadTooLarge.into());
-    }
-    Ok(bytes)
-}
-
 /// Validates and encodes a protocol envelope addressed to `recipient_device`.
 pub fn encode_protocol_payload(
     envelope: &ProtocolEnvelope,
@@ -931,17 +849,48 @@ pub fn encode_protocol_payload(
     })
 }
 
-/// Encodes an enrollment envelope addressed to `recipient_device`.
+fn is_wildcard_device_id(value: &str) -> bool {
+    value == "*" || value.eq_ignore_ascii_case("AllDevices")
+}
+
+fn is_known_enrollment_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "enrollment_request"
+            | "enrollment_challenge"
+            | "enrollment_approval"
+            | "enrollment_denial"
+            | "enrollment_confirmed"
+            | "approver_add"
+            | "approver_remove"
+    )
+}
+
+fn map_enrollment_protocol_error(error: ProtocolError) -> RejectReason {
+    match error {
+        ProtocolError::UnsupportedVersion(_) => RejectReason::UnknownMajor,
+        ProtocolError::InvalidTtl { .. } => RejectReason::ExcessTtl,
+        ProtocolError::Expired => RejectReason::ExpiredEvent,
+        ProtocolError::ClockSkew(_) => RejectReason::FutureEvent,
+        ProtocolError::Oversized { .. } => RejectReason::PayloadTooLarge,
+        ProtocolError::MalformedJson(detail) if detail.contains("unknown variant") => {
+            RejectReason::UnknownKind
+        }
+        _ => RejectReason::MalformedPayload,
+    }
+}
+
+/// Validates and encodes a protocol enrollment message addressed to
+/// `recipient_device`.
 pub fn encode_enrollment_payload(
     envelope: &EnrollmentEnvelope,
     recipient_device: &DeviceId,
     now_ms: u64,
 ) -> Result<Vec<u8>, RejectReason> {
     validate_enrollment_envelope(envelope, recipient_device, now_ms)?;
-    enrollment_bytes(envelope).map_err(|err| match err {
-        SignalingError::Reject(reason) => reason,
-        _ => RejectReason::MalformedPayload,
-    })
+    envelope
+        .to_json_bytes()
+        .map_err(map_enrollment_protocol_error)
 }
 
 fn validate_common_time(
@@ -1006,6 +955,9 @@ fn validate_protocol_envelope(
         now_ms,
     )?;
     validate_service(envelope.service.as_deref(), envelope.kind)?;
+    if is_wildcard_device_id(envelope.to.as_str()) {
+        return Err(RejectReason::WrongRecipient);
+    }
     if envelope.to != *recipient_device {
         return Err(RejectReason::WrongRecipient);
     }
@@ -1041,17 +993,15 @@ fn validate_enrollment_envelope(
     recipient_device: &DeviceId,
     now_ms: u64,
 ) -> Result<(), RejectReason> {
-    validate_common_time(
-        envelope.v,
-        envelope.sent_ms,
-        envelope.ttl_ms,
-        MAX_ENROLLMENT_TTL_MS,
-        now_ms,
-    )?;
-    if envelope.to != *recipient_device {
+    if is_wildcard_device_id(envelope.to.as_str()) {
         return Err(RejectReason::WrongRecipient);
     }
-    Ok(())
+    if envelope.to.as_str() != recipient_device.as_str() {
+        return Err(RejectReason::WrongRecipient);
+    }
+    envelope
+        .validate_freshness(ProtoTimestampMs::from_millis(now_ms))
+        .map_err(map_enrollment_protocol_error)
 }
 
 fn take_string<'a>(
@@ -1154,7 +1104,9 @@ pub fn decode_protocol_payload(
     Ok(envelope)
 }
 
-/// Parses and validates a decrypted enrollment payload.
+/// Parses and validates a decrypted enrollment payload using the unified
+/// protocol enrollment schema. Size and version checks run before full
+/// serde parsing/validation.
 pub fn decode_enrollment_payload(
     bytes: &[u8],
     recipient_device: &DeviceId,
@@ -1165,39 +1117,20 @@ pub fn decode_enrollment_payload(
     }
     let value: Value = serde_json::from_slice(bytes).map_err(|_| RejectReason::MalformedPayload)?;
     let object = value.as_object().ok_or(RejectReason::MalformedPayload)?;
-    let v = object
-        .get("v")
-        .and_then(Value::as_u64)
-        .ok_or(RejectReason::MalformedPayload)?;
-    if v != 1 {
-        return Err(RejectReason::UnknownMajor);
+    match object.get("v") {
+        Some(Value::Number(number)) if number.as_u64() == Some(1) => {}
+        Some(Value::Number(number)) if number.as_u64().is_some() => {
+            return Err(RejectReason::UnknownMajor);
+        }
+        _ => return Err(RejectReason::MalformedPayload),
     }
-    let kind_text = take_string(object, "kind", true)?.ok_or(RejectReason::MalformedPayload)?;
-    let kind = EnrollmentKind::parse(kind_text).ok_or(RejectReason::UnknownKind)?;
-    let id_text = take_string(object, "id", true)?.ok_or(RejectReason::MalformedPayload)?;
-    let id = MessageId::parse(id_text)?;
-    let to_text = take_string(object, "to", true)?.ok_or(RejectReason::MalformedPayload)?;
-    let to = DeviceId::parse(to_text).map_err(|_| RejectReason::MalformedPayload)?;
-    let sent_ms = take_u64(object, "sent_ms")?;
-    let ttl_ms = take_u64(object, "ttl_ms")?;
-    let request_id = take_string(object, "request_id", false)?
-        .map(RequestId::parse)
-        .transpose()
-        .map_err(|_| RejectReason::MalformedPayload)?;
-    let extra = collect_extra(
-        object,
-        &["v", "kind", "id", "to", "sent_ms", "ttl_ms", "request_id"],
-    )?;
-    let envelope = EnrollmentEnvelope {
-        v: u32::try_from(v).map_err(|_| RejectReason::UnknownMajor)?,
-        kind,
-        id,
-        to,
-        sent_ms,
-        ttl_ms,
-        request_id,
-        extra,
-    };
+    if let Some(kind) = object.get("kind").and_then(Value::as_str)
+        && !is_known_enrollment_kind(kind)
+    {
+        return Err(RejectReason::UnknownKind);
+    }
+    let envelope =
+        EnrollmentMessage::from_json_bytes(bytes).map_err(map_enrollment_protocol_error)?;
     validate_enrollment_envelope(&envelope, recipient_device, now_ms)?;
     Ok(envelope)
 }
@@ -1546,6 +1479,57 @@ mod tests {
         );
     }
 
+    fn proto_id(byte: u8) -> mxcat_protocol::MessageId {
+        mxcat_protocol::MessageId::new(&hex::encode([byte; 16])).unwrap()
+    }
+
+    fn proto_device(value: &str) -> mxcat_protocol::DeviceId {
+        mxcat_protocol::DeviceId::new(value).unwrap()
+    }
+
+    fn enrollment_base(kind: EnrollmentKind) -> EnrollmentMessage {
+        EnrollmentMessage {
+            v: 1,
+            kind,
+            id: proto_id(1),
+            to: proto_device("LOCAL"),
+            sent_ms: mxcat_protocol::TimestampMs::from_millis(5_000),
+            ttl_ms: mxcat_protocol::DurationMs::from_millis(120_000),
+            request_id: None,
+            instance: None,
+            challenge: None,
+            requester_device: None,
+            requester_key: None,
+            approver: None,
+            confirmation_phrase: None,
+            single_use: None,
+        }
+    }
+
+    fn enrollment_request_message() -> EnrollmentMessage {
+        let mut message = enrollment_base(EnrollmentKind::EnrollmentRequest);
+        message.requester_device = Some(proto_device("PEER1"));
+        message.requester_key = Some(mxcat_protocol::PeerKey::new("peer-curve-key").unwrap());
+        message.approver = Some(proto_device("ADMIN"));
+        message.single_use = Some(true);
+        message
+    }
+
+    fn enrollment_challenge_message() -> EnrollmentMessage {
+        let mut message = enrollment_base(EnrollmentKind::EnrollmentChallenge);
+        message.request_id = Some(mxcat_protocol::RequestId::new(&hex::encode([4u8; 16])).unwrap());
+        message.instance = Some(mxcat_protocol::InstanceId::new(&hex::encode([5u8; 16])).unwrap());
+        message.challenge =
+            Some(mxcat_protocol::ChallengeId::new(&hex::encode([6u8; 16])).unwrap());
+        message.requester_device = Some(proto_device("PEER1"));
+        message.requester_key = Some(mxcat_protocol::PeerKey::new("peer-curve-key").unwrap());
+        message.approver = Some(proto_device("ADMIN"));
+        message.confirmation_phrase =
+            Some(mxcat_protocol::ConfirmationPhrase::new("amber fox river").unwrap());
+        message.single_use = Some(true);
+        message
+    }
+
     #[test]
     fn enrollment_family_is_separate_and_verified_unapproved_device_can_request() {
         let (user, local, peer, _peer2) = ids();
@@ -1553,26 +1537,17 @@ mod tests {
         // Verified but not mxcat-approved: allowed for enrollment family only.
         let directory = directory_with_peer(&peer, &key, false);
         let mut service = SignalingService::new(user.clone(), local.clone());
-        let mut random = SequenceRandom { byte: 3 };
-        let request_id = RequestId::parse(&hex::encode([4u8; 16])).unwrap();
-        let envelope = EnrollmentEnvelope::new(
-            EnrollmentKind::AccessRequest,
-            random_id(&mut random),
-            local.clone(),
-            Some(request_id),
-            5_000,
-            120_000,
-        );
+        let envelope = enrollment_request_message();
         let payload = encode_enrollment_payload(&envelope, &local, 5_000).unwrap();
         let event = encrypted_event(EVENT_TYPE_ENROLLMENT, &local, &peer, &key, &user, &payload);
         let decoded = service
             .receive_enrollment(&directory, event.clone(), 5_000)
             .unwrap();
-        assert_eq!(decoded.envelope.kind, EnrollmentKind::AccessRequest);
-        assert!(
-            service
-                .receive_enrollment(&directory, event.clone(), 5_000)
-                .is_err()
+        assert_eq!(decoded.envelope.kind, EnrollmentKind::EnrollmentRequest);
+        assert_eq!(decoded.envelope, envelope);
+        assert_eq!(
+            service.receive_enrollment(&directory, event.clone(), 5_000),
+            Err(RejectReason::Replay)
         );
         // The same bytes sent as protocol event are rejected.
         let mut wrong_family = event;
@@ -1581,10 +1556,10 @@ mod tests {
             service.receive_protocol(&directory, wrong_family, 5_000),
             Err(RejectReason::UnapprovedSender)
         );
-        // Protocol envelope sent under enrollment type is rejected as malformed/wrong family.
+        // Protocol envelope sent under enrollment type is rejected as malformed.
         let proto = ProtocolEnvelope::new(
             ProtocolKind::Discover,
-            random_id(&mut random),
+            random_id(&mut SequenceRandom { byte: 9 }),
             local.clone(),
             None,
             5_000,
@@ -1610,6 +1585,196 @@ mod tests {
             service.receive_enrollment(&directory, room_event, 5_000),
             Err(RejectReason::UnknownEventType)
         );
+    }
+
+    #[test]
+    fn enrollment_schema_maps_losslessly_between_protocol_and_matrix_wire() {
+        let mut samples = vec![enrollment_request_message(), enrollment_challenge_message()];
+        for kind in [
+            EnrollmentKind::EnrollmentApproval,
+            EnrollmentKind::EnrollmentDenial,
+        ] {
+            let mut message = enrollment_base(kind);
+            message.request_id =
+                Some(mxcat_protocol::RequestId::new(&hex::encode([4u8; 16])).unwrap());
+            message.instance =
+                Some(mxcat_protocol::InstanceId::new(&hex::encode([5u8; 16])).unwrap());
+            message.challenge =
+                Some(mxcat_protocol::ChallengeId::new(&hex::encode([6u8; 16])).unwrap());
+            message.requester_device = Some(proto_device("PEER1"));
+            message.requester_key = Some(mxcat_protocol::PeerKey::new("peer-curve-key").unwrap());
+            message.approver = Some(proto_device("ADMIN"));
+            message.single_use = Some(true);
+            samples.push(message);
+        }
+        let mut confirmed = enrollment_base(EnrollmentKind::EnrollmentConfirmed);
+        confirmed.request_id =
+            Some(mxcat_protocol::RequestId::new(&hex::encode([4u8; 16])).unwrap());
+        confirmed.instance =
+            Some(mxcat_protocol::InstanceId::new(&hex::encode([5u8; 16])).unwrap());
+        confirmed.challenge =
+            Some(mxcat_protocol::ChallengeId::new(&hex::encode([6u8; 16])).unwrap());
+        confirmed.approver = Some(proto_device("ADMIN"));
+        confirmed.single_use = Some(true);
+        samples.push(confirmed);
+        for kind in [EnrollmentKind::ApproverAdd, EnrollmentKind::ApproverRemove] {
+            let mut message = enrollment_base(kind);
+            message.approver = Some(proto_device("ADMIN"));
+            samples.push(message);
+        }
+        for message in samples {
+            let recipient = DeviceId::parse(message.to.as_str()).unwrap();
+            let encoded = encode_enrollment_payload(&message, &recipient, 5_000).unwrap();
+            // Protocol crate and matrix wire representation agree byte-for-byte
+            // on the logical field values.
+            let protocol_parsed = EnrollmentMessage::from_json_bytes(&encoded).unwrap();
+            assert_eq!(protocol_parsed, message);
+            let matrix_parsed = decode_enrollment_payload(&encoded, &recipient, 5_000).unwrap();
+            assert_eq!(matrix_parsed, message);
+            let protocol_bytes = protocol_parsed.to_json_bytes().unwrap();
+            assert_eq!(
+                decode_enrollment_payload(&protocol_bytes, &recipient, 5_000).unwrap(),
+                message
+            );
+        }
+    }
+
+    #[test]
+    fn enrollment_rejects_invalid_oversized_unknown_expired_and_cleartext() {
+        let (user, local, peer, _peer2) = ids();
+        let key = DeviceKey::parse("peer-curve-key").unwrap();
+        let directory = directory_with_peer(&peer, &key, false);
+        let mut service = SignalingService::new(user.clone(), local.clone());
+        let message = enrollment_challenge_message();
+        let payload = encode_enrollment_payload(&message, &local, 5_000).unwrap();
+        let value: Value = serde_json::from_slice(&payload).unwrap();
+
+        // Oversized before parsing.
+        let oversized = vec![b' '; MAX_CONTROL_PAYLOAD + 1];
+        assert_eq!(
+            decode_enrollment_payload(&oversized, &local, 5_000),
+            Err(RejectReason::PayloadTooLarge)
+        );
+        // Unknown major and kind.
+        let mut unknown_major = value.clone();
+        unknown_major["v"] = Value::from(2);
+        assert_eq!(
+            decode_enrollment_payload(&serde_json::to_vec(&unknown_major).unwrap(), &local, 5_000),
+            Err(RejectReason::UnknownMajor)
+        );
+        let mut unknown_kind = value.clone();
+        unknown_kind["kind"] = Value::from("bogus_kind");
+        assert_eq!(
+            decode_enrollment_payload(&serde_json::to_vec(&unknown_kind).unwrap(), &local, 5_000),
+            Err(RejectReason::UnknownKind)
+        );
+        assert_eq!(
+            decode_enrollment_payload(b"not json", &local, 5_000),
+            Err(RejectReason::MalformedPayload)
+        );
+        // Expiry and future skew.
+        assert_eq!(
+            decode_enrollment_payload(&payload, &local, 200_000),
+            Err(RejectReason::ExpiredEvent)
+        );
+        let mut future = value.clone();
+        future["sent_ms"] = Value::from(50_000);
+        assert_eq!(
+            decode_enrollment_payload(&serde_json::to_vec(&future).unwrap(), &local, 5_000),
+            Err(RejectReason::FutureEvent)
+        );
+        // TTL over 120 s.
+        let mut excess = value.clone();
+        excess["ttl_ms"] = Value::from(120_001);
+        assert_eq!(
+            decode_enrollment_payload(&serde_json::to_vec(&excess).unwrap(), &local, 5_000),
+            Err(RejectReason::ExcessTtl)
+        );
+        // Wrong recipient.
+        let other_recipient = DeviceId::parse("PEER2").unwrap();
+        assert_eq!(
+            decode_enrollment_payload(&payload, &other_recipient, 5_000),
+            Err(RejectReason::WrongRecipient)
+        );
+        // Cleartext rejected before decryption/parsing.
+        let mut cleartext =
+            encrypted_event(EVENT_TYPE_ENROLLMENT, &local, &peer, &key, &user, &payload);
+        cleartext.encryption = None;
+        assert_eq!(
+            service.receive_enrollment(&directory, cleartext, 5_000),
+            Err(RejectReason::Cleartext)
+        );
+        // Valid accepted once; replay rejected by dedup cache.
+        let event = encrypted_event(EVENT_TYPE_ENROLLMENT, &local, &peer, &key, &user, &payload);
+        service
+            .receive_enrollment(&directory, event.clone(), 5_000)
+            .unwrap();
+        assert_eq!(
+            service.receive_enrollment(&directory, event, 5_000),
+            Err(RejectReason::Replay)
+        );
+    }
+
+    #[test]
+    fn enrollment_send_is_explicit_and_tracks_failed_recipients_without_retry() {
+        let (user, local, peer, _peer2) = ids();
+        let key = DeviceKey::parse("peer-curve-key").unwrap();
+        let directory = directory_with_peer(&peer, &key, false);
+        let mut service = SignalingService::new(user.clone(), local.clone());
+        let mut request = enrollment_request_message();
+        // Send from local -> peer.
+        request.to = proto_device(peer.as_str());
+        request.requester_device = Some(proto_device(local.as_str()));
+        let mut backend = TestBackend::new();
+        assert_eq!(
+            service
+                .send_enrollment(&mut backend, &directory, &request, 5_000)
+                .unwrap(),
+            SendOutcome::Submitted
+        );
+        assert_eq!(backend.sent.len(), 1);
+        assert_eq!(backend.sent[0].event_type, EVENT_TYPE_ENROLLMENT);
+        let map = backend.sent[0].explicit_recipient_map();
+        assert_eq!(
+            map,
+            BTreeMap::from([(user.as_str().to_owned(), vec![peer.as_str().to_owned()])])
+        );
+        // Failed recipient is reported individually with no broadcast retry.
+        backend.failures = SendFailureMap::new(BTreeMap::from([(
+            user.as_str().to_owned(),
+            vec![peer.as_str().to_owned()],
+        )]));
+        match service.send_enrollment(&mut backend, &directory, &request, 5_000) {
+            Err(SignalingError::RecipientFailed(failures)) => {
+                assert_eq!(
+                    failures.get(user.as_str()).unwrap(),
+                    &vec![peer.as_str().to_owned()]
+                );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(backend.sent.len(), 2, "no retry or broadcast");
+        // Wildcard and local recipients rejected before backend I/O.
+        backend.failures = SendFailureMap::default();
+        assert!(mxcat_protocol::DeviceId::new("*").is_err());
+        assert!(mxcat_protocol::DeviceId::new("AllDevices").is_err());
+        for wildcard in ["*", "AllDevices"] {
+            let wildcard_device = DeviceId::parse(wildcard).unwrap();
+            let before = backend.sent.len();
+            assert_eq!(
+                service.prepare_send(&directory, &wildcard_device, EventFamily::Enrollment, b"{}"),
+                Err(SignalingError::WildcardRecipient)
+            );
+            assert_eq!(backend.sent.len(), before);
+        }
+        let mut local_message = request.clone();
+        local_message.to = proto_device(local.as_str());
+        let before = backend.sent.len();
+        assert_eq!(
+            service.send_enrollment(&mut backend, &directory, &local_message, 5_000),
+            Err(SignalingError::LocalRecipient)
+        );
+        assert_eq!(backend.sent.len(), before);
     }
 
     #[test]

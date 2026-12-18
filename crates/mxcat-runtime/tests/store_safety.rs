@@ -459,3 +459,98 @@ fn xdg_defaults_and_profile_validation() {
     }
     let _ = (CREDENTIALS_ENTRY, DaemonConfig::new(paths).unwrap());
 }
+
+#[test]
+fn audit_log_is_versioned_bounded_atomic_and_excludes_secrets() {
+    use mxcat_runtime::store::{
+        AUDIT_FILE, AuditDecision, AuditLog, AuditRecord, MAX_AUDIT_RECORDS,
+    };
+
+    let env = TestEnv::new();
+    let paths = env.paths("audit");
+    let store = ProfileStateStore::open(&paths, Arc::new(FastKeyProvider)).unwrap();
+    let record = AuditRecord {
+        timestamp_ms: 1_000,
+        actor_device: "ADMIN".into(),
+        decision: AuditDecision::Approved,
+        request_id: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+        challenge_id: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into()),
+        requester_device: Some("NEW".into()),
+        approver_device: Some("ADMIN".into()),
+        listener_device: Some("WORK".into()),
+        boot_generation: Some(42),
+    };
+    record.validate().unwrap();
+    let mut log = AuditLog::empty();
+    log.push(record.clone());
+    store.save_audit_log(&log).unwrap();
+    let path = paths.profile_state_dir.join(AUDIT_FILE);
+    assert_eq!(file_mode(&path), 0o600);
+    let parsed: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(parsed["schema_version"], 1);
+    let object = parsed["records"][0].as_object().unwrap();
+    for forbidden in [
+        "key",
+        "key_fingerprint",
+        "access_token",
+        "refresh_token",
+        "sdp",
+        "payload",
+        "secret",
+        "token",
+    ] {
+        assert!(!object.contains_key(forbidden), "audit field {forbidden}");
+    }
+    let text = String::from_utf8(fs::read(&path).unwrap()).unwrap();
+    for secret in [
+        "SECRET-SDP",
+        "access-token",
+        "refresh-token",
+        "curve-key",
+        "oauth",
+    ] {
+        assert!(!text.contains(secret));
+    }
+    let loaded = store.load_audit_log().unwrap();
+    assert_eq!(loaded, log);
+    assert_eq!(store.load_restored().unwrap().audit_log, log);
+
+    // Bounded retention drops oldest records.
+    let mut bounded = AuditLog::empty();
+    for index in 0..(MAX_AUDIT_RECORDS + 5) {
+        let mut entry = record.clone();
+        entry.timestamp_ms = index as u64;
+        bounded.push(entry);
+    }
+    assert_eq!(bounded.records.len(), MAX_AUDIT_RECORDS);
+    assert_eq!(bounded.records.first().unwrap().timestamp_ms, 5);
+    assert_eq!(
+        bounded.records.last().unwrap().timestamp_ms,
+        (MAX_AUDIT_RECORDS + 4) as u64
+    );
+    store.save_audit_log(&bounded).unwrap();
+    assert_eq!(
+        store.load_audit_log().unwrap().records.len(),
+        MAX_AUDIT_RECORDS
+    );
+
+    // Schema and identifier validation fail closed.
+    let mut bad = log.clone();
+    bad.schema_version = 2;
+    assert_eq!(
+        store.save_audit_log(&bad),
+        Err(StoreError::UnsupportedSchema(2))
+    );
+    let mut bad_id = log.clone();
+    bad_id.records[0].request_id = Some("NOT-HEX".into());
+    assert_eq!(
+        store.save_audit_log(&bad_id),
+        Err(StoreError::InvalidMetadata("audit request id"))
+    );
+    atomic_write_private(
+        &path,
+        b"{\"schema_version\":1,\"records\":[{\"unexpected\":1}]}",
+    )
+    .unwrap();
+    assert_eq!(store.load_audit_log(), Err(StoreError::Corrupt));
+}

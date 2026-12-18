@@ -204,6 +204,10 @@ pub const INVALID_ENROLLMENT_FIXTURES: &[JsonFixture] = json_fixtures![
         "approver_add_single_use",
         "enrollment/invalid/approver_add_single_use.json"
     ),
+    (
+        "enrollment_wildcard_recipient",
+        "enrollment/invalid/enrollment_wildcard_recipient.json"
+    ),
 ];
 
 /// Valid frame trace text (`name hex-bytes` lines, `-` for empty).

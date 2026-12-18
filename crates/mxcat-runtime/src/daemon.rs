@@ -234,6 +234,10 @@ impl fmt::Debug for EngineContext {
 /// Generic engine boundary. T8b supplies the concrete Matrix/RTC/TCP engine;
 /// T8a owns registry, lifecycle, store permissions and IPC.
 pub trait EngineHandler: Send + Sync + 'static {
+    /// Attach the daemon's profile state store so background engine tasks can
+    /// persist enrollment decisions and the bounded audit log.
+    fn attach_store(&self, _store: Arc<dyn StateStore>) {}
+
     /// Restore credentials, approvals and policy metadata at daemon startup.
     /// Jobs/sessions are deliberately absent from [`RestoredState`].
     fn restore<'a>(&'a self, _state: RestoredState) -> EngineFuture<'a, Result<(), IpcError>> {
@@ -1246,6 +1250,7 @@ impl Daemon {
             .credentials
             .as_ref()
             .map(|credentials| credentials.user_id.clone());
+        self.engine.attach_store(self.store.clone());
         self.engine
             .restore(restored)
             .await

@@ -273,6 +273,9 @@ fn validate_device_id(value: &str) -> Result<(), ProtocolError> {
     if value.is_empty() || value.len() > MAX_DEVICE_ID_BYTES {
         return Err(ProtocolError::InvalidDeviceId("length"));
     }
+    if value == "*" || value.eq_ignore_ascii_case("AllDevices") {
+        return Err(ProtocolError::InvalidDeviceId("wildcard"));
+    }
     for byte in value.bytes() {
         let ok = byte.is_ascii_alphanumeric()
             || matches!(byte, b'.' | b'_' | b'-' | b':' | b'@' | b'+' | b'/' | b'=');

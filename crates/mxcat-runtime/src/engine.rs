@@ -363,11 +363,16 @@ pub struct EngineInner {
     start_lock: tokio::sync::Mutex<()>,
     refresh_lock: tokio::sync::Mutex<()>,
     clock: Arc<dyn mxcat_matrix::Clock>,
+    pub(crate) store: Arc<Mutex<Option<Arc<dyn crate::store::StateStore>>>>,
 }
 
 impl EngineInner {
     pub(crate) fn now_ms(&self) -> u64 {
         self.clock.now_ms()
+    }
+
+    pub(crate) fn install_store(&self, store: Arc<dyn crate::store::StateStore>) {
+        *self.store.lock().expect("store slot mutex poisoned") = Some(store);
     }
 }
 
@@ -387,6 +392,7 @@ impl EngineInner {
             self.shutdown_token.clone(),
             tx.clone(),
             self.clock.clone(),
+            self.store.clone(),
         );
         let handle = tokio::spawn(async move {
             actor.run(rx).await;
@@ -474,6 +480,7 @@ impl RuntimeEngine {
                 start_lock: tokio::sync::Mutex::new(()),
                 refresh_lock: tokio::sync::Mutex::new(()),
                 clock,
+                store: Arc::new(Mutex::new(None)),
             }),
         }
     }
@@ -579,6 +586,10 @@ impl Drop for RuntimeEngine {
 }
 
 impl EngineHandler for RuntimeEngine {
+    fn attach_store(&self, store: Arc<dyn crate::store::StateStore>) {
+        self.inner.install_store(store);
+    }
+
     fn restore<'a>(&'a self, state: RestoredState) -> EngineFuture<'a, Result<(), IpcError>> {
         Box::pin(async move {
             let (approvals, credentials) = {
@@ -623,6 +634,7 @@ impl EngineHandler for RuntimeEngine {
         command: EngineCommand,
     ) -> EngineFuture<'a, Result<IpcResult, IpcError>> {
         Box::pin(async move {
+            self.inner.install_store(ctx.store.clone());
             let tx = self
                 .inner
                 .ensure_started()
@@ -643,6 +655,7 @@ impl EngineHandler for RuntimeEngine {
         events: JobEventSender,
     ) -> EngineFuture<'a, Result<(), IpcError>> {
         Box::pin(async move {
+            self.inner.install_store(ctx.store.clone());
             let tx = self
                 .inner
                 .ensure_started()

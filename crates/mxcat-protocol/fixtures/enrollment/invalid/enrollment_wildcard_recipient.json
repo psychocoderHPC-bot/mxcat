@@ -1,0 +1,12 @@
+{
+  "v": 1,
+  "kind": "enrollment_request",
+  "id": "0123456789abcdef0123456789abcdef",
+  "to": "AllDevices",
+  "sent_ms": 1800000000000,
+  "ttl_ms": 120000,
+  "requester_device": "HOME_ID",
+  "requester_key": "ed25519:AbCdEf0123456789+/=",
+  "approver": "ADMIN_ID",
+  "single_use": true
+}

@@ -13,9 +13,7 @@ use mxcat_matrix::identity::{
     DeviceCodeAction, DeviceCodePoll, DeviceCodeStatus, DeviceId as MatrixDeviceId, DeviceKey,
     RequestId as MatrixRequestId, ServerName, UserId,
 };
-use mxcat_protocol::{
-    ChallengeId, EnrollmentKind, EnrollmentMessage, InstanceId, PeerKey, TimestampMs,
-};
+use mxcat_protocol::EnrollmentKind;
 use tokio::sync::{mpsc, oneshot};
 
 use super::actor::{ActorMsg, CoreCommand};
@@ -29,8 +27,8 @@ use super::{EngineError, EngineInner, proto};
 use crate::daemon::{EngineCommand, EngineContext};
 use crate::ipc::{DeviceInfo, DoctorCheck, IpcResult};
 use crate::store::{
-    ApprovalState, ApprovedDevice, ApproverRecord, SecretText, ServicePolicyState,
-    StoredCredentials,
+    ApprovalState, ApprovedDevice, ApproverRecord, AuditDecision, AuditRecord, SecretText,
+    ServicePolicyState, StoredCredentials,
 };
 
 /// Dispatch one non-job engine command.
@@ -84,6 +82,42 @@ pub async fn handle_command(
 
 fn validate_device(value: &str) -> Result<CoreDeviceId, EngineError> {
     CoreDeviceId::new(value).map_err(EngineError::Core)
+}
+
+fn backend_own_key_fp(inner: &Arc<EngineInner>) -> Option<String> {
+    inner
+        .backend
+        .own_identity()
+        .and_then(|identity| identity.device_key)
+        .and_then(|key| DeviceKey::parse(&key).ok())
+        .map(|key| key.short_fingerprint())
+}
+
+fn local_key_fingerprint(inner: &Arc<EngineInner>, auth: &AuthState) -> Option<String> {
+    auth.own_key_fingerprint()
+        .or_else(|| backend_own_key_fp(inner))
+}
+
+fn simple_audit_record(
+    timestamp_ms: u64,
+    actor_device: impl Into<String>,
+    decision: AuditDecision,
+    requester_device: Option<String>,
+    approver_device: Option<String>,
+    listener_device: Option<String>,
+    boot_generation: Option<u64>,
+) -> AuditRecord {
+    AuditRecord {
+        timestamp_ms,
+        actor_device: actor_device.into(),
+        decision,
+        request_id: None,
+        challenge_id: None,
+        requester_device,
+        approver_device,
+        listener_device,
+        boot_generation,
+    }
 }
 
 fn matrix_server_name(user: &str) -> Result<ServerName, EngineError> {
@@ -695,7 +729,8 @@ async fn trust(
         DeviceKey::parse(key_text).map_err(|err| EngineError::InvalidRequest(err.to_string()))?;
     let fingerprint = key.short_fingerprint();
     let now = proto::now_ms();
-    let approvals;
+    let backend_fp = backend_own_key_fp(inner);
+    let (approvals, audit);
     {
         let mut auth = inner.auth.lock().expect("auth mutex poisoned");
         auth.sync_devices(&devices, now)?;
@@ -723,10 +758,26 @@ async fn trust(
             delegated_by: None,
             approved_at_ms: now,
         });
+        let own_device = auth.own_device_id().unwrap_or_else(|| "local".to_owned());
+        let boot_generation = auth.boot_generation;
+        let own_fp = local_key_fingerprint(inner, &auth).or(backend_fp);
+        let _ = own_fp;
         approvals = auth.approvals.clone();
+        audit = auth.record_audit(simple_audit_record(
+            now,
+            own_device.clone(),
+            AuditDecision::Approved,
+            Some(device.to_owned()),
+            None,
+            Some(own_device),
+            Some(boot_generation),
+        ));
     }
     ctx.store
         .save_approvals(&approvals)
+        .map_err(EngineError::Storage)?;
+    ctx.store
+        .save_audit_log(&audit)
         .map_err(EngineError::Storage)?;
     let _ = inner.backend.sync_approvals(&approvals).await;
     let _ = device_id;
@@ -742,7 +793,8 @@ async fn revoke(
     device: &str,
 ) -> Result<IpcResult, EngineError> {
     let core_device = validate_device(device)?;
-    let approvals;
+    let now = proto::now_ms();
+    let (approvals, audit);
     {
         let mut auth = inner.auth.lock().expect("auth mutex poisoned");
         auth.approvals
@@ -753,10 +805,24 @@ async fn revoke(
         {
             let _ = adapter.revoke_trust(&matrix_device);
         }
+        let own_device = auth.own_device_id().unwrap_or_else(|| "local".to_owned());
+        let boot_generation = auth.boot_generation;
         approvals = auth.approvals.clone();
+        audit = auth.record_audit(simple_audit_record(
+            now,
+            own_device.clone(),
+            AuditDecision::Revoked,
+            Some(device.to_owned()),
+            None,
+            Some(own_device),
+            Some(boot_generation),
+        ));
     }
     ctx.store
         .save_approvals(&approvals)
+        .map_err(EngineError::Storage)?;
+    ctx.store
+        .save_audit_log(&audit)
         .map_err(EngineError::Storage)?;
     let _ = inner.backend.sync_approvals(&approvals).await;
     let (reply_tx, reply_rx) = oneshot::channel();
@@ -1023,7 +1089,7 @@ async fn approver_add(
     }
     let now = proto::now_ms();
     let record = approver_record_for(&directory_device, now)?;
-    let approvals;
+    let (approvals, audit);
     {
         let mut auth = inner.auth.lock().expect("auth mutex poisoned");
         if !auth.is_approved(device) {
@@ -1043,10 +1109,24 @@ async fn approver_add(
             .approvers
             .retain(|entry| entry.device_id != device);
         auth.approvals.approvers.push(record);
+        let own_device = auth.own_device_id().unwrap_or_else(|| "local".to_owned());
+        let boot_generation = auth.boot_generation;
         approvals = auth.approvals.clone();
+        audit = auth.record_audit(simple_audit_record(
+            now,
+            own_device.clone(),
+            AuditDecision::ApproverAdded,
+            None,
+            Some(device.to_owned()),
+            Some(own_device),
+            Some(boot_generation),
+        ));
     }
     ctx.store
         .save_approvals(&approvals)
+        .map_err(EngineError::Storage)?;
+    ctx.store
+        .save_audit_log(&audit)
         .map_err(EngineError::Storage)?;
     let _ = inner.backend.sync_approvals(&approvals).await;
     Ok(IpcResult::ApproverAdded {
@@ -1074,15 +1154,51 @@ async fn approver_remove(
 ) -> Result<IpcResult, EngineError> {
     validate_device(device)?;
     let now = proto::now_ms();
-    let (revoked_devices, approvals);
+    let (revoked_devices, approvals, audit);
     {
         let mut auth = inner.auth.lock().expect("auth mutex poisoned");
+        let pending_before: Vec<PendingApproval> = auth
+            .pending_requests
+            .values()
+            .filter(|request| request.approver_device == device)
+            .cloned()
+            .collect();
         let (_record, revoked) = auth.remove_approver(device, now)?;
+        let own_device = auth.own_device_id().unwrap_or_else(|| "local".to_owned());
+        let boot_generation = auth.boot_generation;
+        auth.audit_log.push(simple_audit_record(
+            now,
+            own_device.clone(),
+            AuditDecision::ApproverRemoved,
+            None,
+            Some(device.to_owned()),
+            Some(own_device.clone()),
+            Some(boot_generation),
+        ));
+        for pending in &pending_before {
+            auth.audit_log
+                .push(pending.audit_record(now, &own_device, AuditDecision::Cancelled));
+        }
+        for revoked in &revoked {
+            auth.audit_log.push(simple_audit_record(
+                now,
+                own_device.clone(),
+                AuditDecision::Revoked,
+                Some(revoked.clone()),
+                Some(device.to_owned()),
+                Some(own_device.clone()),
+                Some(boot_generation),
+            ));
+        }
+        audit = auth.audit_log.clone();
         revoked_devices = revoked;
         approvals = auth.approvals.clone();
     }
     ctx.store
         .save_approvals(&approvals)
+        .map_err(EngineError::Storage)?;
+    ctx.store
+        .save_audit_log(&audit)
         .map_err(EngineError::Storage)?;
     let _ = inner.backend.sync_approvals(&approvals).await;
     for revoked in &revoked_devices {
@@ -1112,6 +1228,8 @@ async fn request_access(
 ) -> Result<IpcResult, EngineError> {
     let _ = ctx;
     validate_device(device)?;
+    let own_device;
+    let own_key_fp;
     {
         let auth = inner.auth.lock().expect("auth mutex poisoned");
         auth.credentials()?;
@@ -1120,27 +1238,25 @@ async fn request_access(
                 "access target must already be trusted locally".into(),
             ));
         }
+        own_device = auth
+            .own_device_id()
+            .ok_or_else(|| EngineError::LoginRequired("Matrix login is required".into()))?;
+        own_key_fp = local_key_fingerprint(inner, &auth);
     }
-    let own_device = {
-        let auth = inner.auth.lock().expect("auth mutex poisoned");
-        auth.own_device_id()
-            .ok_or_else(|| EngineError::LoginRequired("Matrix login is required".into()))?
-    };
-    let identity: Option<OwnIdentity> = inner.backend.own_identity().or_else(|| {
-        let auth = inner.auth.lock().expect("auth mutex poisoned");
-        auth.own_identity.clone()
-    });
-    let own_key = identity
+    let own_key = inner
+        .backend
+        .own_identity()
         .and_then(|identity| identity.device_key)
         .ok_or_else(|| {
             EngineError::BackendUnavailable(
                 "local device key is unavailable for delegated enrollment".into(),
             )
         })?;
+    let _ = own_key_fp;
     let now = proto::now_ms();
     let message = proto::enrollment_request(device, &own_device, &own_key, device, now)?;
+    let request_id = message.id.as_str().to_owned();
     inner.backend.send_enrollment(device, message).await?;
-    let request_id = proto::random_hex_16()?;
     {
         let mut auth = inner.auth.lock().expect("auth mutex poisoned");
         auth.outgoing_requests
@@ -1159,54 +1275,57 @@ fn approvals(inner: &Arc<EngineInner>) -> Result<IpcResult, EngineError> {
     Ok(IpcResult::Approvals { requests })
 }
 
-fn instance_from_boot_generation(value: u64) -> InstanceId {
-    let mut bytes = [0u8; 16];
-    bytes[8..].copy_from_slice(&value.to_be_bytes());
-    InstanceId::new(&hex::encode(bytes)).expect("encoded instance id")
+fn validate_local_approver(
+    inner: &Arc<EngineInner>,
+    auth: &AuthState,
+    pending: &PendingApproval,
+) -> Result<(String, String), EngineError> {
+    let own_device = auth
+        .own_device_id()
+        .ok_or_else(|| EngineError::LoginRequired("Matrix login is required".into()))?;
+    if pending.approver_device != own_device {
+        return Err(EngineError::AuthDenied(
+            "only the named approver can decide this request".into(),
+        ));
+    }
+    let own_fp = local_key_fingerprint(inner, auth).ok_or_else(|| {
+        EngineError::BackendUnavailable(
+            "local device key is unavailable for enrollment decision".into(),
+        )
+    })?;
+    if !pending.approver_key_fingerprint.is_empty() && pending.approver_key_fingerprint != own_fp {
+        return Err(EngineError::AuthDenied(
+            "approver identity key changed since the request".into(),
+        ));
+    }
+    Ok((own_device, own_fp))
 }
 
-fn enrollment_decision(
-    kind: EnrollmentKind,
-    request: &PendingApproval,
-    boot_generation: u64,
-    now: u64,
-) -> Result<EnrollmentMessage, EngineError> {
-    let message = EnrollmentMessage {
-        v: mxcat_protocol::PROTOCOL_VERSION,
-        kind,
-        id: proto::new_message_id()?,
-        to: proto::proto_device(&request.requester_device)?,
-        sent_ms: TimestampMs::from_millis(now),
-        ttl_ms: mxcat_protocol::DurationMs::from_millis(proto::DEFAULT_ENROLLMENT_TTL_MS),
-        request_id: Some(
-            mxcat_protocol::RequestId::new(&request.request_id)
-                .map_err(|err| EngineError::Protocol(err.to_string()))?,
-        ),
-        instance: Some(instance_from_boot_generation(boot_generation)),
-        challenge: Some(
-            ChallengeId::new(&request.challenge)
-                .map_err(|err| EngineError::Protocol(err.to_string()))?,
-        ),
-        requester_device: Some(proto::proto_device(&request.requester_device)?),
-        requester_key: Some(
-            PeerKey::new(&request.requester_key)
-                .map_err(|err| EngineError::Protocol(err.to_string()))?,
-        ),
-        approver: Some(proto::proto_device(&request.approver_device)?),
-        confirmation_phrase: if kind == EnrollmentKind::EnrollmentDenial {
-            None
-        } else {
-            Some(
-                mxcat_protocol::ConfirmationPhrase::new(&request.confirmation_phrase)
-                    .map_err(|err| EngineError::Protocol(err.to_string()))?,
-            )
-        },
-        single_use: Some(true),
-    };
-    message
-        .validate()
-        .map_err(|err| EngineError::Protocol(err.to_string()))?;
-    Ok(message)
+async fn verify_requester_fresh(
+    inner: &Arc<EngineInner>,
+    pending: &PendingApproval,
+) -> Result<(), EngineError> {
+    let devices = inner.backend.list_devices().await?;
+    let requester = devices
+        .iter()
+        .find(|device| device.device_id == pending.requester_device)
+        .ok_or_else(|| EngineError::AuthDenied("requesting device is no longer listed".into()))?;
+    if !requester.verified {
+        return Err(EngineError::AuthDenied(
+            "requesting device is no longer Matrix-verified".into(),
+        ));
+    }
+    let key_ok = requester
+        .key
+        .as_deref()
+        .and_then(|key| DeviceKey::parse(key).ok())
+        .is_some_and(|key| key.short_fingerprint() == pending.requester_key_fingerprint);
+    if !key_ok {
+        return Err(EngineError::AuthDenied(
+            "requesting device key changed since the access request".into(),
+        ));
+    }
+    Ok(())
 }
 
 async fn approve(
@@ -1218,6 +1337,7 @@ async fn approve(
         return Err(EngineError::InvalidRequest("invalid request id".into()));
     }
     let now = proto::now_ms();
+    let backend_fp = backend_own_key_fp(inner);
     let pending_snapshot = {
         let mut auth = inner.auth.lock().expect("auth mutex poisoned");
         auth.sweep_pending(now);
@@ -1226,49 +1346,94 @@ async fn approve(
             .cloned()
             .ok_or_else(|| EngineError::NotFound("unknown approval request".into()))?
     };
-    let devices = inner.backend.list_devices().await?;
-    let requester = devices
-        .iter()
-        .find(|device| device.device_id == pending_snapshot.requester_device)
-        .ok_or_else(|| EngineError::AuthDenied("requesting device is no longer listed".into()))?;
-    if !requester.verified {
-        return Err(EngineError::AuthDenied(
-            "requesting device is no longer Matrix-verified".into(),
-        ));
-    }
-    let key_ok = requester
-        .key
-        .as_deref()
-        .and_then(|key| DeviceKey::parse(key).ok())
-        .is_some_and(|key| key.short_fingerprint() == pending_snapshot.requester_key_fingerprint);
-    if !key_ok {
-        return Err(EngineError::AuthDenied(
-            "requesting device key changed since the access request".into(),
-        ));
-    }
-    let (pending, approvals, boot_generation);
-    {
-        let mut auth = inner.auth.lock().expect("auth mutex poisoned");
-        let (request_value, _) = auth.approve_pending(request, now)?;
-        pending = request_value;
-        approvals = auth.approvals.clone();
-        boot_generation = auth.boot_generation;
-    }
-    ctx.store
-        .save_approvals(&approvals)
-        .map_err(EngineError::Storage)?;
-    let _ = inner.backend.sync_approvals(&approvals).await;
-    if let Ok(message) = enrollment_decision(
-        EnrollmentKind::EnrollmentApproval,
-        &pending,
-        boot_generation,
-        now,
-    ) {
-        let _ = inner
+    verify_requester_fresh(inner, &pending_snapshot).await?;
+    let (own_device, own_fp, local) = {
+        let auth = inner.auth.lock().expect("auth mutex poisoned");
+        let (device, fp) =
+            validate_local_approver(inner, &auth, &pending_snapshot).or_else(|error| {
+                if let Some(fp) = backend_fp.clone() {
+                    let own = auth.own_device_id().unwrap_or_default();
+                    if pending_snapshot.approver_device == own
+                        && !pending_snapshot.approver_key_fingerprint.is_empty()
+                        && pending_snapshot.approver_key_fingerprint == fp
+                    {
+                        return Ok((own, fp));
+                    }
+                }
+                Err(error)
+            })?;
+        let local = pending_snapshot.listener_device == device;
+        (device, fp, local)
+    };
+    let _ = own_fp;
+    if local {
+        let (pending, approvals, audit) = {
+            let mut auth = inner.auth.lock().expect("auth mutex poisoned");
+            let (request_value, _) = auth.approve_pending(request, now)?;
+            let approvals = auth.approvals.clone();
+            let audit = auth.record_audit(request_value.audit_record(
+                now,
+                &own_device,
+                AuditDecision::Approved,
+            ));
+            (request_value, approvals, audit)
+        };
+        ctx.store
+            .save_approvals(&approvals)
+            .map_err(EngineError::Storage)?;
+        ctx.store
+            .save_audit_log(&audit)
+            .map_err(EngineError::Storage)?;
+        let _ = inner.backend.sync_approvals(&approvals).await;
+        if let Ok(message) = proto::enrollment_confirmed(
+            &pending.requester_device,
+            &pending.request_id,
+            pending.boot_generation,
+            &pending.challenge,
+            &pending.approver_device,
+            now,
+        ) && let Err(error) = inner
             .backend
             .send_enrollment(&pending.requester_device, message)
-            .await;
+            .await
+        {
+            tracing::debug!(%error, recipient=%pending.requester_device, "enrollment confirmation send failed");
+        }
+        return Ok(IpcResult::Approved {
+            request: request.to_owned(),
+        });
     }
+    let claimed = {
+        let mut auth = inner.auth.lock().expect("auth mutex poisoned");
+        auth.claim_pending_decision(request, "approved", now)?
+    };
+    let message = proto::enrollment_decision(
+        EnrollmentKind::EnrollmentApproval,
+        &claimed.listener_device,
+        &claimed.request_id,
+        claimed.boot_generation,
+        &claimed.challenge,
+        &claimed.requester_device,
+        &claimed.requester_key,
+        &own_device,
+        now,
+    )?;
+    if let Err(error) = inner
+        .backend
+        .send_enrollment(&claimed.listener_device, message)
+        .await
+    {
+        let mut auth = inner.auth.lock().expect("auth mutex poisoned");
+        auth.reopen_pending_decision(claimed);
+        return Err(error);
+    }
+    let audit = {
+        let mut auth = inner.auth.lock().expect("auth mutex poisoned");
+        auth.record_audit(claimed.audit_record(now, &own_device, AuditDecision::Approved))
+    };
+    ctx.store
+        .save_audit_log(&audit)
+        .map_err(EngineError::Storage)?;
     Ok(IpcResult::Approved {
         request: request.to_owned(),
     })
@@ -1279,33 +1444,101 @@ async fn deny(
     ctx: &EngineContext,
     request: &str,
 ) -> Result<IpcResult, EngineError> {
-    let _ = ctx;
     if request.is_empty() || request.len() > 128 || request.chars().any(char::is_control) {
         return Err(EngineError::InvalidRequest("invalid request id".into()));
     }
     let now = proto::now_ms();
-    let (pending, boot_generation);
-    {
+    let backend_fp = backend_own_key_fp(inner);
+    let pending_snapshot = {
         let mut auth = inner.auth.lock().expect("auth mutex poisoned");
         auth.sweep_pending(now);
-        let removed = auth
-            .pending_requests
-            .remove(request)
-            .ok_or_else(|| EngineError::NotFound("unknown approval request".into()))?;
-        pending = removed;
-        boot_generation = auth.boot_generation;
-    }
-    if let Ok(message) = enrollment_decision(
-        EnrollmentKind::EnrollmentDenial,
-        &pending,
-        boot_generation,
-        now,
-    ) {
-        let _ = inner
+        auth.pending_requests
+            .get(request)
+            .cloned()
+            .ok_or_else(|| EngineError::NotFound("unknown approval request".into()))?
+    };
+    let (own_device, own_fp, local) = {
+        let auth = inner.auth.lock().expect("auth mutex poisoned");
+        let (device, fp) =
+            validate_local_approver(inner, &auth, &pending_snapshot).or_else(|error| {
+                if let Some(fp) = backend_fp.clone() {
+                    let own = auth.own_device_id().unwrap_or_default();
+                    if pending_snapshot.approver_device == own
+                        && !pending_snapshot.approver_key_fingerprint.is_empty()
+                        && pending_snapshot.approver_key_fingerprint == fp
+                    {
+                        return Ok((own, fp));
+                    }
+                }
+                Err(error)
+            })?;
+        let local = pending_snapshot.listener_device == device;
+        (device, fp, local)
+    };
+    let _ = own_fp;
+    if local {
+        let (pending, audit) = {
+            let mut auth = inner.auth.lock().expect("auth mutex poisoned");
+            let pending = auth.claim_pending_decision(request, "denied", now)?;
+            let audit =
+                auth.record_audit(pending.audit_record(now, &own_device, AuditDecision::Denied));
+            (pending, audit)
+        };
+        ctx.store
+            .save_audit_log(&audit)
+            .map_err(EngineError::Storage)?;
+        if let Ok(message) = proto::enrollment_decision(
+            EnrollmentKind::EnrollmentDenial,
+            &pending.requester_device,
+            &pending.request_id,
+            pending.boot_generation,
+            &pending.challenge,
+            &pending.requester_device,
+            &pending.requester_key,
+            &pending.approver_device,
+            now,
+        ) && let Err(error) = inner
             .backend
             .send_enrollment(&pending.requester_device, message)
-            .await;
+            .await
+        {
+            tracing::debug!(%error, recipient=%pending.requester_device, "enrollment denial send failed");
+        }
+        return Ok(IpcResult::Denied {
+            request: request.to_owned(),
+        });
     }
+    let claimed = {
+        let mut auth = inner.auth.lock().expect("auth mutex poisoned");
+        auth.claim_pending_decision(request, "denied", now)?
+    };
+    let message = proto::enrollment_decision(
+        EnrollmentKind::EnrollmentDenial,
+        &claimed.listener_device,
+        &claimed.request_id,
+        claimed.boot_generation,
+        &claimed.challenge,
+        &claimed.requester_device,
+        &claimed.requester_key,
+        &own_device,
+        now,
+    )?;
+    if let Err(error) = inner
+        .backend
+        .send_enrollment(&claimed.listener_device, message)
+        .await
+    {
+        let mut auth = inner.auth.lock().expect("auth mutex poisoned");
+        auth.reopen_pending_decision(claimed);
+        return Err(error);
+    }
+    let audit = {
+        let mut auth = inner.auth.lock().expect("auth mutex poisoned");
+        auth.record_audit(claimed.audit_record(now, &own_device, AuditDecision::Denied))
+    };
+    ctx.store
+        .save_audit_log(&audit)
+        .map_err(EngineError::Storage)?;
     Ok(IpcResult::Denied {
         request: request.to_owned(),
     })

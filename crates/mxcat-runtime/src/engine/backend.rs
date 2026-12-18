@@ -713,10 +713,10 @@ mod production {
     };
     use mxcat_matrix::signaling::{
         EVENT_TYPE_ENROLLMENT, EVENT_TYPE_SIGNAL, EventFamily, IncomingTransportEvent,
-        ProtocolEnvelope, ProtocolKind, SignalingService,
+        ProtocolEnvelope, ProtocolKind, SignalingError, SignalingService,
     };
     use mxcat_matrix::turn::TurnCredentials as MatrixTurnCredentials;
-    use mxcat_protocol::{EnrollmentMessage, Message};
+    use mxcat_protocol::{EnrollmentKind, EnrollmentMessage, Message};
     use serde_json::{Map, Value};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -1616,15 +1616,109 @@ mod production {
 
         pub fn send_enrollment<'a>(
             &'a self,
-            _recipient: &'a str,
-            _message: EnrollmentMessage,
+            recipient: &'a str,
+            message: EnrollmentMessage,
         ) -> BackendFuture<'a, ()> {
-            Box::pin(async {
-                Err(EngineError::BackendUnavailable(
-                    "live enrollment transport is not wired between the protocol and \
-                     matrix enrollment schemas"
-                        .into(),
-                ))
+            Box::pin(async move {
+                let live = self.ensure_live()?;
+                let recipient_device = MatrixDeviceId::parse(recipient)
+                    .map_err(|_| EngineError::InvalidRequest("invalid recipient device".into()))?;
+                if recipient_device.as_str() == live.own_device.as_str() {
+                    return Err(EngineError::AuthDenied(
+                        "refusing enrollment message to the local device".into(),
+                    ));
+                }
+                if message.to.as_str() != recipient_device.as_str() {
+                    return Err(EngineError::InvalidRequest(
+                        "enrollment recipient does not match message target".into(),
+                    ));
+                }
+                message
+                    .validate()
+                    .map_err(|err| EngineError::Protocol(err.to_string()))?;
+                match message.kind {
+                    EnrollmentKind::EnrollmentRequest => {
+                        if message.requester_device.as_ref().map(|d| d.as_str())
+                            != Some(live.own_device.as_str())
+                        {
+                            return Err(EngineError::AuthDenied(
+                                "enrollment request must originate from this device".into(),
+                            ));
+                        }
+                    }
+                    EnrollmentKind::EnrollmentApproval | EnrollmentKind::EnrollmentDenial => {
+                        if message.approver.as_ref().map(|d| d.as_str())
+                            != Some(live.own_device.as_str())
+                        {
+                            return Err(EngineError::AuthDenied(
+                                "enrollment decision must be sent by the named approver device"
+                                    .into(),
+                            ));
+                        }
+                    }
+                    EnrollmentKind::EnrollmentChallenge => {
+                        let requester = message
+                            .requester_device
+                            .as_ref()
+                            .map(|device| device.as_str())
+                            .unwrap_or("");
+                        let approver = message
+                            .approver
+                            .as_ref()
+                            .map(|device| device.as_str())
+                            .unwrap_or("");
+                        if recipient_device.as_str() != requester
+                            && recipient_device.as_str() != approver
+                        {
+                            return Err(EngineError::AuthDenied(
+                                "enrollment challenge must target the requester or named approver"
+                                    .into(),
+                            ));
+                        }
+                    }
+                    EnrollmentKind::EnrollmentConfirmed
+                    | EnrollmentKind::ApproverAdd
+                    | EnrollmentKind::ApproverRemove => {}
+                }
+                let bytes = message
+                    .to_json_bytes()
+                    .map_err(|err| EngineError::Protocol(err.to_string()))?;
+                let directory = live.directory_snapshot();
+                let request = {
+                    let signaling = live.signaling.lock().expect("signaling mutex poisoned");
+                    signaling
+                        .prepare_send(
+                            &directory,
+                            &recipient_device,
+                            EventFamily::Enrollment,
+                            &bytes,
+                        )
+                        .map_err(|err| EngineError::AuthDenied(err.to_string()))?
+                };
+                let failures = live
+                    .sdk
+                    .send_encrypted_custom(
+                        &request.event_type,
+                        &request.recipient_user,
+                        &request.recipient_device,
+                        &request.payload,
+                    )
+                    .await
+                    .map_err(|err| EngineError::Backend(err.to_string()))?;
+                SignalingService::interpret_send_result(failures).map_err(|err| match err {
+                    SignalingError::RecipientFailed(failures) => {
+                        let summary = failures
+                            .iter()
+                            .map(|(user, devices)| format!("{user}: {}", devices.join(",")))
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        EngineError::Backend(format!(
+                            "enrollment delivery failed for recipients: {summary}"
+                        ))
+                    }
+                    other => EngineError::Backend(other.to_string()),
+                })?;
+                Ok(())
             })
         }
 
@@ -1668,17 +1762,31 @@ mod production {
                             let directory = live.directory_snapshot();
                             let now = crate::engine::proto::now_ms();
                             if event.event_type == EVENT_TYPE_ENROLLMENT {
-                                let mut signaling =
-                                    live.signaling.lock().expect("signaling mutex poisoned");
-                                match signaling.receive_enrollment(&directory, event, now) {
-                                    Ok(_) => tracing::debug!(
-                                        "authenticated live enrollment signal quarantined pending schema alignment"
-                                    ),
-                                    Err(reason) => {
-                                        tracing::debug!(%reason, "rejected inbound enrollment signal");
+                                let decoded = {
+                                    let mut signaling =
+                                        live.signaling.lock().expect("signaling mutex poisoned");
+                                    match signaling.receive_enrollment(&directory, event, now) {
+                                        Ok(decoded) => decoded,
+                                        Err(reason) => {
+                                            tracing::debug!(
+                                                %reason,
+                                                "rejected inbound enrollment event"
+                                            );
+                                            continue;
+                                        }
                                     }
-                                }
-                                continue;
+                                };
+                                let sender = decoded.sender;
+                                let sender_device = sender.device_id().as_str().to_owned();
+                                let sender_key = sender.key().as_str().to_owned();
+                                let sender_key_fingerprint = sender.key_fingerprint().to_owned();
+                                return Ok(Some(InboundEvent::Enrollment(InboundEnrollment {
+                                    sender_device,
+                                    sender_key,
+                                    sender_key_fingerprint,
+                                    verified: true,
+                                    message: decoded.envelope,
+                                })));
                             }
                             if event.event_type != EVENT_TYPE_SIGNAL {
                                 continue;
