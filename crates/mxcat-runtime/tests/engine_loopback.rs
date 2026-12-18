@@ -2309,3 +2309,250 @@ async fn trust_change_revokes_active_session_and_approval() {
     target_task.abort();
     setup.shutdown().await;
 }
+
+async fn spawn_listener_daemon(
+    env: &EngineEnv,
+    hub: &Arc<LoopbackHub>,
+    paths: &mxcat_runtime::ProfilePaths,
+    user: &str,
+    listener_key: &str,
+) -> (
+    CancellationToken,
+    tokio::task::JoinHandle<Result<mxcat_runtime::DaemonExitReport, mxcat_runtime::DaemonError>>,
+    mxcat_runtime::IpcClient,
+) {
+    let engine = Arc::new(RuntimeEngine::with_backends(
+        LoopbackBackend::new(
+            hub.clone(),
+            loopback_identity(user, "LISTENER1", listener_key),
+        ),
+        LoopbackRtcBackend::new(hub.clone(), "LISTENER1"),
+    ));
+    let cancel = CancellationToken::new();
+    let handle = spawn_engine_daemon(
+        DaemonConfig::new(paths.clone()).unwrap(),
+        engine,
+        env.store(paths),
+        cancel.clone(),
+    )
+    .await;
+    let client = ready_client(paths).await;
+    (cancel, handle, client)
+}
+
+async fn wait_for_socket_removal(paths: &mxcat_runtime::ProfilePaths) {
+    for _ in 0..200 {
+        if !paths.socket_path.exists() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removed_device_revokes_approval_and_persists_across_restart() {
+    let env = EngineEnv::new("device-removed");
+    let hub = LoopbackHub::new();
+    let user = "@alice:example.org";
+    let listener_key = "curve-key-LISTENER1";
+    let connector_key = "curve-key-CONNECTOR1";
+    hub.add_device(user, "LISTENER1", listener_key, Some("work"), true);
+    hub.add_device(user, "CONNECTOR1", connector_key, Some("home"), true);
+    let connector_fp = key_fingerprint(connector_key);
+    let paths = env.paths("listener");
+    {
+        let store = env.store(&paths);
+        store
+            .save_credentials(&credentials_for(user, "LISTENER1"))
+            .unwrap();
+        store
+            .save_approvals(&approvals_for(&[("CONNECTOR1", &connector_fp)]))
+            .unwrap();
+    }
+    let (cancel, handle, mut client) =
+        spawn_listener_daemon(&env, &hub, &paths, user, listener_key).await;
+    match client.call(IpcRequest::Devices).await.unwrap() {
+        IpcResult::Devices { devices } => {
+            let peer = devices
+                .iter()
+                .find(|device| device.device_id == "CONNECTOR1")
+                .expect("peer listed before removal");
+            assert!(peer.approved);
+        }
+        other => panic!("expected devices, got {other:?}"),
+    }
+
+    // The device disappears from the authoritative directory (matrix-sdk 0.21
+    // DeviceUpdates never reports deletions, so revalidation must catch it).
+    hub.remove_device("CONNECTOR1");
+    match client.call(IpcRequest::Devices).await.unwrap() {
+        IpcResult::Devices { devices } => {
+            assert!(
+                devices
+                    .iter()
+                    .all(|device| device.device_id != "CONNECTOR1"),
+                "removed device must not be listed from a stale directory"
+            );
+        }
+        other => panic!("expected devices, got {other:?}"),
+    }
+    let persisted = env.store(&paths).load_approvals().unwrap();
+    assert!(
+        persisted
+            .approved_devices
+            .iter()
+            .all(|device| device.device_id != "CONNECTOR1"),
+        "removed device approval must be removed from persistent state"
+    );
+    assert!(
+        hub.approvals_synced_to("LISTENER1")
+            .is_some_and(|approvals| {
+                approvals
+                    .approved_devices
+                    .iter()
+                    .all(|device| device.device_id != "CONNECTOR1")
+            }),
+        "removed device approval must be synced to the backend"
+    );
+
+    drop(client);
+    cancel.cancel();
+    let report = handle.await.unwrap().unwrap();
+    assert_eq!(report.remaining_tasks, 0);
+    wait_for_socket_removal(&paths).await;
+
+    // Restart with the persisted store; the removed device must stay unapproved.
+    let (cancel2, handle2, mut client2) =
+        spawn_listener_daemon(&env, &hub, &paths, user, listener_key).await;
+    match client2.call(IpcRequest::Devices).await.unwrap() {
+        IpcResult::Devices { devices } => {
+            assert!(
+                devices
+                    .iter()
+                    .all(|device| device.device_id != "CONNECTOR1")
+            );
+        }
+        other => panic!("expected devices, got {other:?}"),
+    }
+    let persisted2 = env.store(&paths).load_approvals().unwrap();
+    assert!(
+        persisted2
+            .approved_devices
+            .iter()
+            .all(|device| device.device_id != "CONNECTOR1"),
+        "stale approval must not survive restart"
+    );
+    assert!(
+        hub.approvals_synced_to("LISTENER1")
+            .is_some_and(|approvals| {
+                approvals
+                    .approved_devices
+                    .iter()
+                    .all(|device| device.device_id != "CONNECTOR1")
+            })
+    );
+    drop(client2);
+    cancel2.cancel();
+    let report2 = handle2.await.unwrap().unwrap();
+    assert_eq!(report2.remaining_tasks, 0);
+    let _ = env;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn key_changed_device_revokes_approval_and_persists_across_restart() {
+    let env = EngineEnv::new("device-key-change");
+    let hub = LoopbackHub::new();
+    let user = "@alice:example.org";
+    let listener_key = "curve-key-LISTENER1";
+    let connector_key = "curve-key-CONNECTOR1";
+    let rotated_key = "curve-key-CONNECTOR1-rotated";
+    hub.add_device(user, "LISTENER1", listener_key, Some("work"), true);
+    hub.add_device(user, "CONNECTOR1", connector_key, Some("home"), true);
+    let old_fp = key_fingerprint(connector_key);
+    let paths = env.paths("listener");
+    {
+        let store = env.store(&paths);
+        store
+            .save_credentials(&credentials_for(user, "LISTENER1"))
+            .unwrap();
+        store
+            .save_approvals(&approvals_for(&[("CONNECTOR1", &old_fp)]))
+            .unwrap();
+    }
+    let (cancel, handle, mut client) =
+        spawn_listener_daemon(&env, &hub, &paths, user, listener_key).await;
+    match client.call(IpcRequest::Devices).await.unwrap() {
+        IpcResult::Devices { devices } => {
+            let peer = devices
+                .iter()
+                .find(|device| device.device_id == "CONNECTOR1")
+                .expect("peer listed before key change");
+            assert!(peer.approved);
+        }
+        other => panic!("expected devices, got {other:?}"),
+    }
+
+    hub.set_device_key("CONNECTOR1", rotated_key, true);
+    let rotated_fp = key_fingerprint(rotated_key);
+    match client.call(IpcRequest::Devices).await.unwrap() {
+        IpcResult::Devices { devices } => {
+            let peer = devices
+                .iter()
+                .find(|device| device.device_id == "CONNECTOR1")
+                .expect("peer listed after key change");
+            assert!(
+                !peer.approved,
+                "key change must revoke local approval even when matrix reports verified"
+            );
+            assert_eq!(peer.fingerprint.as_deref(), Some(rotated_fp.as_str()));
+        }
+        other => panic!("expected devices, got {other:?}"),
+    }
+    let persisted = env.store(&paths).load_approvals().unwrap();
+    assert!(
+        persisted
+            .approved_devices
+            .iter()
+            .all(|device| device.device_id != "CONNECTOR1"),
+        "key change must remove persistent approval"
+    );
+    drop(client);
+    cancel.cancel();
+    let report = handle.await.unwrap().unwrap();
+    assert_eq!(report.remaining_tasks, 0);
+    wait_for_socket_removal(&paths).await;
+
+    // Inject the stale old-fingerprint approval again before restart; the
+    // rotated key must still invalidate it instead of re-applying it.
+    env.store(&paths)
+        .save_approvals(&approvals_for(&[("CONNECTOR1", &old_fp)]))
+        .unwrap();
+    let (cancel2, handle2, mut client2) =
+        spawn_listener_daemon(&env, &hub, &paths, user, listener_key).await;
+    match client2.call(IpcRequest::Devices).await.unwrap() {
+        IpcResult::Devices { devices } => {
+            let peer = devices
+                .iter()
+                .find(|device| device.device_id == "CONNECTOR1")
+                .expect("peer listed after restart");
+            assert!(
+                !peer.approved,
+                "stale approval must not be re-applied to a rotated key after restart"
+            );
+        }
+        other => panic!("expected devices, got {other:?}"),
+    }
+    let persisted2 = env.store(&paths).load_approvals().unwrap();
+    assert!(
+        persisted2
+            .approved_devices
+            .iter()
+            .all(|device| device.device_id != "CONNECTOR1"),
+        "stale approval for rotated key must not survive restart"
+    );
+    drop(client2);
+    cancel2.cancel();
+    let report2 = handle2.await.unwrap().unwrap();
+    assert_eq!(report2.remaining_tasks, 0);
+    let _ = env;
+}

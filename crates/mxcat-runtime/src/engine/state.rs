@@ -471,8 +471,9 @@ impl AuthState {
         Ok(())
     }
 
-    /// Drop approvals whose live device key no longer matches or which lost
-    /// Matrix verification. Returns true when approvals changed.
+    /// Drop approvals whose device is missing from the authoritative directory,
+    /// whose live key no longer matches, or which lost Matrix verification.
+    /// Missing/unknown devices fail closed. Returns true when approvals changed.
     pub fn reconcile_approvals(&mut self, devices: &[DirectoryDevice]) -> bool {
         let map: BTreeMap<&str, &DirectoryDevice> = devices
             .iter()
@@ -482,7 +483,9 @@ impl AuthState {
         let mut retained = Vec::with_capacity(self.approvals.approved_devices.len());
         for approval in &self.approvals.approved_devices {
             let Some(device) = map.get(approval.device_id.as_str()) else {
-                retained.push(approval.clone());
+                // A device missing from the authoritative directory fails
+                // closed: no approval may survive a removal or unknown device.
+                changed = true;
                 continue;
             };
             let fingerprint_matches = device.key.as_deref().and_then(|key| {
@@ -504,16 +507,15 @@ impl AuthState {
                 .iter()
                 .map(|device| device.device_id.clone())
                 .collect();
-            let device_ids: Vec<String> = self
-                .devices
-                .values()
-                .map(|device| device.device_id.clone())
-                .collect();
             if let Some(adapter) = self.adapter.as_mut() {
-                for device in device_ids {
-                    if !approved_ids.contains(&device)
-                        && let Ok(device_id) = MatrixDeviceId::parse(&device)
-                    {
+                let directory_ids: Vec<MatrixDeviceId> = adapter
+                    .directory
+                    .list()
+                    .into_iter()
+                    .map(|summary| summary.device_id)
+                    .collect();
+                for device_id in directory_ids {
+                    if !approved_ids.contains(device_id.as_str()) {
                         let _ = adapter.revoke_trust(&device_id);
                     }
                 }
@@ -1136,6 +1138,97 @@ mod tests {
             record.decision == AuditDecision::Cancelled
                 && record.request_id.as_deref() == Some("r-admin")
         }));
+    }
+
+    #[test]
+    fn reconcile_approvals_drops_missing_unverified_and_key_changed_devices() {
+        let mut state = AuthState::new();
+        state.own_identity = Some(OwnIdentity {
+            user_id: "@alice:example.org".to_owned(),
+            device_id: "SELF".to_owned(),
+            device_key: None,
+        });
+        let peer_key = DeviceKey::parse("curve-key-peer").unwrap();
+        let peer_fp = peer_key.short_fingerprint();
+        let missing_key = DeviceKey::parse("curve-key-missing").unwrap();
+        let changed_key = DeviceKey::parse("curve-key-changed").unwrap();
+        let unverified_key = DeviceKey::parse("curve-key-unverified").unwrap();
+        state.approvals = ApprovalState {
+            schema_version: 1,
+            approved_devices: vec![
+                ApprovedDevice {
+                    device_id: "PEER".to_owned(),
+                    key_fingerprint: peer_fp.clone(),
+                    delegated_by: None,
+                    approved_at_ms: 1,
+                },
+                ApprovedDevice {
+                    device_id: "MISSING".to_owned(),
+                    key_fingerprint: missing_key.short_fingerprint(),
+                    delegated_by: None,
+                    approved_at_ms: 1,
+                },
+                ApprovedDevice {
+                    device_id: "CHANGED".to_owned(),
+                    key_fingerprint: "old-fingerprint".to_owned(),
+                    delegated_by: None,
+                    approved_at_ms: 1,
+                },
+                ApprovedDevice {
+                    device_id: "UNVERIFIED".to_owned(),
+                    key_fingerprint: unverified_key.short_fingerprint(),
+                    delegated_by: None,
+                    approved_at_ms: 1,
+                },
+            ],
+            approvers: Vec::new(),
+        };
+        let devices = vec![
+            DirectoryDevice {
+                device_id: "SELF".to_owned(),
+                label: None,
+                key: None,
+                verified: true,
+            },
+            DirectoryDevice {
+                device_id: "PEER".to_owned(),
+                label: Some("peer".to_owned()),
+                key: Some(peer_key.as_str().to_owned()),
+                verified: true,
+            },
+            DirectoryDevice {
+                device_id: "CHANGED".to_owned(),
+                label: None,
+                key: Some(changed_key.as_str().to_owned()),
+                verified: true,
+            },
+            DirectoryDevice {
+                device_id: "UNVERIFIED".to_owned(),
+                label: None,
+                key: Some(unverified_key.as_str().to_owned()),
+                verified: false,
+            },
+        ];
+        state.sync_devices(&devices, 10).unwrap();
+        assert!(state.reconcile_approvals(&devices));
+        let remaining: Vec<&str> = state
+            .approvals
+            .approved_devices
+            .iter()
+            .map(|device| device.device_id.as_str())
+            .collect();
+        assert_eq!(remaining, vec!["PEER"]);
+        let adapter = state.adapter.as_ref().expect("adapter initialized");
+        for removed in ["MISSING", "CHANGED", "UNVERIFIED"] {
+            if let Ok(device_id) = MatrixDeviceId::parse(removed) {
+                assert!(
+                    adapter
+                        .directory
+                        .get(&device_id)
+                        .is_none_or(|record| { !record.approval.is_approved() })
+                );
+            }
+        }
     }
 
     #[test]

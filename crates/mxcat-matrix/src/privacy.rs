@@ -180,6 +180,9 @@ pub struct AllowedSyncSummary {
     pub device_list_changed_count: usize,
     pub device_list_left_count: usize,
     pub has_otk_counts: bool,
+    /// Whether the sync source requires fail-closed revalidation of locally
+    /// approved and pinned devices against the current SDK device directory.
+    pub trust_revalidation_required: bool,
 }
 
 /// Policy violation. Messages never include returned content.

@@ -403,8 +403,9 @@ async fn run_sync_loop(
                         return;
                     }
                 }
-                let summary_changed =
-                    summary.device_list_changed_count > 0 || summary.device_list_left_count > 0;
+                let summary_changed = summary.trust_revalidation_required
+                    || summary.device_list_changed_count > 0
+                    || summary.device_list_left_count > 0;
                 let attempt_device_refresh = device_update_pending || summary_changed;
                 device_update_pending = false;
                 if trust_refresh_pending || attempt_device_refresh {
@@ -475,9 +476,43 @@ async fn run_sync_loop(
                             return;
                         }
                         Err(error) => {
-                            tracing::debug!(%error, "trust refresh after sync change failed");
-                            if attempt_device_refresh {
-                                device_update_pending = true;
+                            tracing::warn!(%error, "trust refresh failed; stopping admissions until trust is revalidated");
+                            match error {
+                                SyncFailure::Terminal(message) => {
+                                    if !failed {
+                                        let _ = send_event(
+                                            &out,
+                                            SyncLoopEvent::Control(SyncControl::Failed {
+                                                reason: SyncFailure::Terminal(message.clone()),
+                                            }),
+                                            &cancel,
+                                        )
+                                        .await;
+                                    }
+                                    tracing::warn!(reason = %message, "terminal trust refresh failure; stopping sync");
+                                    return;
+                                }
+                                SyncFailure::Transient(message) => {
+                                    if !failed {
+                                        failed = true;
+                                        if !send_event(
+                                            &out,
+                                            SyncLoopEvent::Control(SyncControl::Failed {
+                                                reason: SyncFailure::Transient(message.clone()),
+                                            }),
+                                            &cancel,
+                                        )
+                                        .await
+                                        {
+                                            return;
+                                        }
+                                    }
+                                    tracing::debug!(reason = %message, "trust refresh failed; will retry before readmission");
+                                    device_update_pending = true;
+                                }
+                                SyncFailure::Privacy(_) => {
+                                    unreachable!("privacy trust refresh failure handled above")
+                                }
                             }
                         }
                     }

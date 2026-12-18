@@ -248,6 +248,17 @@ impl LoopbackHub {
         }
     }
 
+    pub fn set_device_key(&self, device_id: &str, key: &str, verified: bool) {
+        if let Some(device) = self.inner.lock().unwrap().devices.get_mut(device_id) {
+            device.key = key.to_owned();
+            device.verified = verified;
+        }
+    }
+
+    pub fn remove_device(&self, device_id: &str) {
+        self.inner.lock().unwrap().devices.remove(device_id);
+    }
+
     pub fn sent_enrollments(&self) -> Vec<(String, String, EnrollmentMessage)> {
         self.inner.lock().unwrap().enrollment_sent.clone()
     }
