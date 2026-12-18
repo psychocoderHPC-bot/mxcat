@@ -11,37 +11,41 @@ an application binary.
 
 ## Locked graph summary
 
-The lockfile was generated with Rust 1.100.1 (`cargo generate-lockfile`) and
-fetched with `cargo fetch --locked`. `Cargo.lock` uses format version 4 and
-contains 509 package entries: the 7 workspace crates plus 502 external crates.
-Every external package comes from the crates.io registry. There are no git,
-path-external, vendored or local-registry dependencies.
+The lockfile was generated with Rust 1.100.1 (`cargo generate-lockfile`) in
+T2a and updated in T2b for the bundled SQLite feature and the feasibility
+crate. `Cargo.lock` uses format version 4 and contains 510 package entries: the
+8 workspace crates plus 502 external crates. The T2b lockfile update adds only
+the `cc` build dependency to `libsqlite3-sys` and the `mxcat-feasibility`
+workspace package; no external version changed. Every external package comes
+from the crates.io registry. There are no git, path-external, vendored or
+local-registry dependencies.
 
 Package counts differ by view because Cargo metadata includes target-specific
 and optional lock entries, while `cargo tree` shows the selected host graph:
 
 | View | Packages | Notes |
 |---|---:|---|
-| `Cargo.lock` | 509 | 7 workspace crates + 502 crates.io packages |
-| `cargo metadata --locked` | 83 | default features, all target platforms |
-| `cargo metadata --locked --all-features` | 509 | workspace optional backends enabled |
-| `cargo metadata --locked --all-features --filter-platform aarch64-linux-android` | 464 | resolution only; Android does not compile or link yet |
-| `cargo tree --locked` (host) | 72 | default features, 65 external crates |
-| `cargo tree --locked --features mxcat-matrix/sdk` (host) | 315 | Matrix SDK backend only |
-| `cargo tree --locked --features mxcat-rtc/webrtc-backend` (host) | 221 | WebRTC backend only |
-| `cargo tree --locked --all-features` (host) | 390 | both optional backends |
+| `Cargo.lock` | 510 | 8 workspace crates + 502 crates.io packages |
+| `cargo metadata --locked` | 84 | default features, all target platforms |
+| `cargo metadata --locked --all-features` | 510 | workspace optional backends and feasibility probe enabled |
+| `cargo metadata --locked --all-features --filter-platform aarch64-linux-android` | 465 | resolution only; Android compile probe result below |
+| `cargo tree --locked` (host) | 73 | default features, 65 external crates |
+| `cargo tree --locked --features mxcat-matrix/sdk` (host) | 316 | Matrix SDK backend only |
+| `cargo tree --locked --features mxcat-rtc/webrtc-backend` (host) | 222 | WebRTC backend only |
+| `cargo tree --locked --all-features` (host) | 391 | both optional backends and feasibility probe |
 
 ## Reviewed sources and pinned versions
 
 Workspace pins use exact versions for the two protocol backends
 (`matrix-sdk =0.21.0`, `webrtc =0.21.4`) and semver ranges for the remaining
-libraries. `Cargo.toml` and every crate manifest already used these versions;
-no manifest dependency or feature change was needed to resolve the workspace.
-The following are the principal resolved versions. Cargo.lock is authoritative.
+libraries. T2b added the `bundled-sqlite` feature to the workspace `matrix-sdk`
+declaration and added `tools/feasibility` as a workspace member. No pinned
+backend version changed. The following are the principal resolved versions.
+Cargo.lock is authoritative.
 
 | Component | Pinned version | License (declared) | Resolved features or role |
 |---|---:|---|---|
-| `matrix-sdk` | 0.21.0 | Apache-2.0 | `e2e-encryption`, `sqlite`, `rustls-aws-lc-rs`, `experimental-send-custom-to-device`; defaults disabled |
+| `matrix-sdk` | 0.21.0 | Apache-2.0 | `e2e-encryption`, `sqlite`, `bundled-sqlite`, `rustls-aws-lc-rs`, `experimental-send-custom-to-device`; defaults disabled |
 | `matrix-sdk-base` | 0.21.0 | Apache-2.0 | e2e encryption and custom to-device support |
 | `matrix-sdk-common` | 0.21.0 | Apache-2.0 | SDK common types |
 | `matrix-sdk-crypto` | 0.21.0 | Apache-2.0 | Olm/Megolm crypto state |
@@ -58,7 +62,8 @@ The following are the principal resolved versions. Cargo.lock is authoritative.
 | `rustls-native-certs` / `rustls-platform-verifier` | 0.8.5 / 0.7.1 | MIT OR Apache-2.0 | platform trust store discovery |
 | `aws-lc-rs` / `aws-lc-sys` | 1.20.0 / 0.48.0 | ISC AND (Apache-2.0 OR ISC) / compound permissive expression | Matrix rustls crypto provider; native C/C++/assembly library |
 | `ring` | 0.17.14 | Apache-2.0 AND ISC | WebRTC `crypto-ring` provider; native C/assembly library |
-| `libsqlite3-sys` / `rusqlite` | 0.40.0 / 0.43.0 | MIT / MIT | SQLite store; links system `sqlite3`, minimum 3.45.3, not bundled |
+| `libsqlite3-sys` / `rusqlite` | 0.40.0 / 0.43.0 | MIT / MIT | SQLite store; bundled SQLite 3.54.1 compiled statically through `cc`, no system SQLite dependency |
+| `cc` | 1.15.0 | MIT OR Apache-2.0 | C/assembly compiler driver for bundled SQLite, `ring` and AWS-LC |
 | `tokio` / `tokio-util` | 1.54.2 / 0.7.20 | MIT OR Apache-2.0 | async runtime and utilities |
 | `serde` / `serde_json` | 1.0.230 / 1.0.157 | MIT OR Apache-2.0 | serialization |
 | `toml` | 1.2.3+spec-1.1.0 | MIT OR Apache-2.0 | configuration parsing |
@@ -72,6 +77,11 @@ The workspace manifest declares `rand`, `getrandom`, `sha2` and `hex` in
 Cargo reports these as unused workspace dependencies. The removed Go
 implementations and the excluded Rust candidates do not appear in `Cargo.lock`.
 
+`tools/feasibility` is an original MPL-2.0 workspace crate (`mxcat-feasibility`)
+with no default dependencies. Its non-default `backends` feature pulls the
+workspace `matrix-sdk`, `webrtc` and `tokio` declarations. It adds no external
+packages to the lockfile.
+
 ## Feature decisions
 
 ### Matrix SDK
@@ -83,12 +93,13 @@ declares:
 matrix-sdk = { version = "=0.21.0", default-features = false, features = [
     "e2e-encryption",
     "sqlite",
+    "bundled-sqlite",
     "rustls-aws-lc-rs",
     "experimental-send-custom-to-device",
 ] }
 ```
 
-The resolved `matrix-sdk` node has exactly those four features. Its default
+The resolved `matrix-sdk` node has exactly those five features. Its default
 feature set includes `automatic-room-key-forwarding`; that feature is absent
 from every resolved graph checked here, including the default, matrix-only,
 combined Linux and Android-filtered metadata. No other dependency enables
@@ -97,15 +108,20 @@ implements SDK verification QR support. Rendering an OAuth verification URL as
 a QR code does not require that feature.
 
 The `sqlite` feature resolves `matrix-sdk-sqlite` with `crypto-store`,
-`event-cache-store`, `media-store` and `state-store`. `bundled-sqlite` is not
-enabled, so `libsqlite3-sys` resolves without `bundled` and links the system
-SQLite library. It requires SQLite 3.45.3 or newer. The current container has
-runtime `libsqlite3.so.0` 3.45.1 and no `sqlite3.pc` or `sqlite3.h`;
-`cargo check -p mxcat-matrix --features sdk` still passed because the build
-script fell back to `-lsqlite3` and check mode does not perform the final link.
-T2b must provision `libsqlite3-dev` 3.45.3 or newer for a final link and runtime
-check, or the project must decide explicitly to enable `bundled-sqlite` in the
-workspace manifest. That decision is not changed by this lockfile task.
+`event-cache-store`, `media-store` and `state-store`. The additional
+`bundled-sqlite` feature enables `matrix-sdk-sqlite/bundled`, which resolves
+`rusqlite/bundled`, `rusqlite/modern_sqlite`, `libsqlite3-sys/bundled`,
+`libsqlite3-sys/bundled_bindings` and the `cc` build dependency.
+`libsqlite3-sys` 0.40.0 therefore compiles its bundled SQLite 3.54.1
+amalgamation (`sqlite3/sqlite3.c`, 9.58 MB) with `cc` instead of linking a
+system `libsqlite3`. Its default `min_sqlite_version_3_45_3` feature still
+resolves `pkg-config` and `vcpkg` build dependencies, but `build.rs` selects the
+bundled branch before those probes. Builds and CI must leave
+`LIBSQLITE3_SYS_USE_PKG_CONFIG` unset; setting it forces the system-library
+path and restores the SQLite 3.45.3 header and library requirement. The local
+container has no `sqlite3.h` or `sqlite3.pc` and only runtime
+`libsqlite3.so.0` 3.45.1, so the project enables bundled SQLite for portable
+Linux and CI builds.
 
 ### WebRTC
 
@@ -143,10 +159,12 @@ not contain `aws-lc-rs`.
 When both optional backends are enabled in one workspace build, the unified
 graph contains both providers: `rustls` resolves `aws-lc-rs`, `aws_lc_rs`,
 `ring`, `std` and `tls12`, and `rustls-webpki` resolves both `aws-lc-rs` and
-`ring` features. Matrix HTTP selects `aws-lc-rs`; WebRTC uses `ring`. T2b must
-verify the combined feature build and explicit provider selection, because
-Cargo feature unification cannot turn either feature off once both backends are
-linked.
+`ring` features. Matrix HTTP uses `aws-lc-rs` through reqwest/hyper-rustls; the
+WebRTC peer connection resolves `rtc::crypto::default_provider()` to the `ring`
+provider under `crypto-ring`. T2b verified this combined graph and built it into
+one release binary, where both providers remain enabled by Cargo feature
+unification and both native libraries are linked. There is no `openssl`,
+`openssl-sys` or `native-tls` crate in `Cargo.lock`.
 
 ### Native and transitive components
 
@@ -157,23 +175,139 @@ linked.
   in the resolved graph even though NASM is not required on this Linux host.
 - `ring` 0.17.14 links `ring_core_0_17_14_` and builds C/assembly sources
   through `cc` 1.15.0.
-- `libsqlite3-sys` 0.40.0 links the system `sqlite3` library and requires
-  SQLite 3.45.3 or newer. No SQLCipher or OpenSSL variant is selected.
+- `libsqlite3-sys` 0.40.0 builds its bundled SQLite 3.54.1 amalgamation into a
+  static library through `cc` 1.15.0. No SQLCipher, OpenSSL variant or system
+  `sqlite3` library is selected.
 - No other system C library is linked. Pure-Rust crates such as `rustls`,
   `rustls-webpki`, `ruma`, `vodozemac`, `rtc-sctp`, `rtc-ice` and the
   serialization stack account for the rest of the graph.
 
 Native build tools and system libraries must be present in CI and distribution
-build images: a C/C++ compiler and CMake for AWS-LC, and a compatible system
-SQLite development package when `sdk` is enabled without `bundled-sqlite`.
-Android cross-compilation and arm64 linkage remain pending the Android
-milestone and the T2b compile proof.
+build images: a C/C++ compiler and CMake for AWS-LC, and a C/C++ compiler for
+bundled SQLite and `ring`. No system SQLite development package is required for
+`sdk` builds with `bundled-sqlite`. The built release feasibility binary links
+both crypto libraries and bundled SQLite statically; its only dynamic
+dependencies are `libgcc_s`, `libm` and `libc` (see build and link evidence
+below). Android cross-compilation and arm64 linkage remain pending the Android
+milestone; the T2b probe below is blocked by the missing Android NDK toolchain.
+
+## Build and link feasibility (T2b)
+
+T2b proved full compile and link of the pinned Matrix and WebRTC feature
+graphs and of a workspace release build with all features. This is build and
+link feasibility only; it does not run a Matrix homeserver, TURN service, live
+sync, device verification or network transfer tests.
+
+`tools/feasibility` is the workspace crate `mxcat-feasibility`. Its default
+feature set is empty, so ordinary default workspace builds stay light. The
+non-default `backends` feature pulls the workspace `matrix-sdk`, `webrtc` and
+`tokio` declarations. Its library references `matrix-sdk` through
+`Client::builder().homeserver_url(...).sqlite_store(...).build()`, the
+encryption handle, `ToDeviceMessage`, and the
+`Client::send_encrypted_to_device` signature with `ToDeviceEventType`,
+`DeviceIdOrAllDevices`, `Raw<AnyToDeviceEventContent>` and the failure-map
+return type. It references `webrtc` through `MediaEngine::register_default_codecs`,
+`register_default_interceptors`, `PeerConnectionBuilder` with an event handler,
+the Tokio runtime, a loopback UDP bind and a 128 KiB data-channel send-buffer
+limit, then a control data channel, SDP offer and local description. The probe
+test and the `mxcat-feasibility` binary initialize a Matrix client with a
+temporary SQLite store and a local WebRTC peer connection without network I/O.
+On both hosts the test passed and the binary reported the client homeserver,
+zero rooms, an SDP offer, send-buffer limit 131072 and channel id 0.
+
+Hosts and clean-target build results (separate `CARGO_TARGET_DIR` per host,
+`/usr/bin/time -v` in each row; peak RSS is the maximum resident set size of the
+timed process tree):
+
+- **fwk394**: Linux 5.15.0-208-generic, x86_64, 28 CPUs, 125 GiB RAM, container
+  `337def6dbb2f`, rustc/cargo 1.100.1, gcc 13.3.0, cmake 3.28.3, runtime SQLite
+  3.45.1 with no `sqlite3.h` or `sqlite3.pc`, cargo-deny 0.22.3, reuse 6.3.0.
+  Target directory `/home/agent/mxcat-t2b/target-fwk394`.
+
+  | Command | Result | Wall time | Peak RSS |
+  |---|---|---:|---:|
+  | `cargo build --release --locked -p mxcat-cli --bin mxcat` | pass | 9.07 s | 479,016 KiB |
+  | `cargo check --workspace --all-features --locked` | pass | 55.65 s | 1,170,388 KiB |
+  | `cargo test --workspace --all-features --locked` | pass | 1:29.91 | 2,719,408 KiB |
+  | `cargo build --release --workspace --all-features --locked` | pass | 2:26.72 | 3,086,144 KiB |
+
+  The release `mxcat-feasibility` binary also ran successfully on fwk394; its
+  short run was logged without `/usr/bin/time`.
+
+- **picongpu-bot-cli-m84rm (local)**: Ubuntu 24.04.5, Linux 6.17.0-1033-oem,
+  x86_64, 14 CPUs, 30 GiB RAM, rustc/cargo 1.100.1, gcc 13.3.0, cmake 3.28.3,
+  runtime SQLite 3.45.1 with no `sqlite3.h` or `sqlite3.pc`, cargo-deny
+  0.22.3, reuse 6.3.0. Target directory
+  `/tmp/alpaka-orchestration/mxcat-run/T2b/target-local`. Another unrelated
+  Rust build ran concurrently on this shared local container during the
+  measurements, so local wall times are conservative.
+
+  | Command | Result | Wall time | Peak RSS |
+  |---|---|---:|---:|
+  | `cargo build --release --locked -p mxcat-cli --bin mxcat` | pass | 22.92 s | 472,756 KiB |
+  | `cargo check --workspace --all-features --locked` | pass | 2:14.36 | 1,170,192 KiB |
+  | `cargo test --workspace --all-features --locked` | pass | 3:05.51 | 2,718,772 KiB |
+  | `cargo build --release --workspace --all-features --locked` | pass | 6:05.61 | 2,957,312 KiB |
+  | release `mxcat-feasibility` run | pass | 0.41 s | 23,072 KiB |
+
+Additional local gates all passed: `cargo fmt --all -- --check` (0.13 s),
+`cargo clippy --workspace --all-targets --locked -- -D warnings` (9.99 s),
+`cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`
+(1:25.52), `cargo deny check` (6.90 s) and `reuse lint` (1.24 s).
+
+Both release binaries were inspected on both hosts:
+
+- The default `mxcat` binary is 428 KiB and dynamically links only
+  `libgcc_s.so.1` and `libc.so.6`. It contains facade code and does not
+  reference the backend libraries yet.
+- The all-features feasibility binary is 61 MiB and dynamically links only
+  `libgcc_s.so.1`, `libm.so.6` and `libc.so.6`. It has no `libsqlite3`,
+  `libssl` or `libcrypto` dynamic dependency. Counts of `nm -C` symbol matches
+  are 298 for `sqlite3_`, 1685 for `aws_lc` and 115 for `ring_core`, confirming
+  that the bundled SQLite and both crypto providers are linked into the final
+  binary.
+- `cargo test --workspace --all-features --locked` ran 18 test binaries and
+  doc-test harnesses with 4 passing unit tests (the three scaffold tests plus
+  `probe::tests::links_and_initializes_pinned_backends`) and no failures. The
+  feasibility test took 0.37 s on fwk394 and 1.00 s on the local host.
+
+Warnings in the compile, test and release logs are Cargo manifest warnings for
+the unused scaffold dependencies and the four unused workspace dependencies
+listed above. The feasibility crate, all-features release binary and clippy runs
+produced no compiler or clippy warnings. The resolved feature graphs were
+rechecked with `cargo tree --locked --all-features -e features -i matrix-sdk`,
+`-i webrtc`, `-i libsqlite3-sys`, `-i rusqlite`, `-i rustls`, `-i aws-lc-rs`,
+`-i ring` and `cargo tree --locked --all-features -d`: `matrix-sdk` resolves
+`bundled-sqlite`, `e2e-encryption`, `experimental-send-custom-to-device`,
+`rustls-aws-lc-rs` and `sqlite`; `automatic-room-key-forwarding` is absent;
+`webrtc` resolves `runtime-tokio` and `crypto-ring`; `libsqlite3-sys` resolves
+`bundled`, `bundled_bindings`, `cc`, `default`, `min_sqlite_version_3_45_3`,
+`pkg-config` and `vcpkg`; `rusqlite` resolves `bundled`, `modern_sqlite`,
+`cache`, `fallible_uint`, `hashlink` and `limits`.
+
+### Android probe (blocked)
+
+With the `aarch64-linux-android` rust-std installed, the local host ran
+`cargo check --workspace --all-features --locked --target aarch64-linux-android`
+and failed after 13.84 s (peak RSS 391,096 KiB, exit 101) in the `ring`
+0.17.14 build script:
+
+```text
+error occurred in cc-rs: failed to find tool "aarch64-linux-android-clang": No such file or directory (os error 2)
+```
+
+The host has no Android NDK/toolchain, so native C/assembly build scripts
+cannot compile for Android and no codegen or linkage occurred.
+`cargo metadata --locked --all-features --filter-platform aarch64-linux-android`
+succeeds with 465 packages. Android arm64 compile and link probes remain pending
+an NDK-equipped CI runner in the Android milestone.
 
 ## Licenses and notices
 
-`cargo deny check` reports `licenses ok` against the allow list in `deny.toml`.
-All 502 external lock entries declare license metadata. No package is
-copyleft-only and no package requires a license outside the allow list.
+`cargo deny check` reports `licenses ok` against the allow list in `deny.toml`
+in both T2a and T2b. All 502 external lock entries declare license metadata. No
+package is copyleft-only and no package requires a license outside the allow
+list.
 
 The main license families in the resolved graph are:
 
@@ -201,25 +335,35 @@ list remains conservative; `CDLA-Permissive-2.0` appears on a cross-platform
 lock entry (`webpki-root-certs` 1.0.12) that is not reached by the two Linux
 targets configured in `deny.toml`.
 
+The `bundled-sqlite` feature compiles the SQLite 3.54.1 amalgamation shipped
+inside `libsqlite3-sys` 0.40.0. The amalgamation is public-domain SQLite source
+and adds no new crate license to `cargo deny` output. Retain the SQLite
+public-domain notice in the binary distribution inventory together with the
+MIT notice for `libsqlite3-sys`. The `mxcat-feasibility` workspace crate is
+original MPL-2.0 code. The T2b `cargo deny check` run reported the same four
+`license-not-encountered` warnings and 20 duplicate-version warnings described
+below, with `advisories ok, bans ok, licenses ok, sources ok`.
+
 The project is MPL-2.0. Cargo dependencies retain their original licenses and
 SPDX attribution. For binary distributions, include the applicable upstream
-license texts and required notices, including Apache-2.0 NOTICE material where
-applicable, and make the corresponding source available as required by the
-project license and the third-party licenses. REUSE lint verifies file
-metadata for repository files; it does not replace the separate binary
-packaging and notice audit required before release. No upstream source,
-example, test fixture or header is copied into this repository.
+license texts and required notices, including Apache-2.0 NOTICE material and
+the SQLite public-domain notice where applicable, and make the corresponding
+source available as required by the project license and the third-party
+licenses. REUSE lint verifies file metadata for repository files; it does not
+replace the separate binary packaging and notice audit required before release.
+No upstream source, example, test fixture or header is copied into this
+repository.
 
 ## Security advisories, bans and sources
 
-The T2a run used cargo-deny 0.22.3 with the repository `deny.toml`:
+The T2a and T2b runs used cargo-deny 0.22.3 with the repository `deny.toml`:
 
 - `advisories ok`: no RUSTSEC advisory was reported for the locked graph. The
   `advisories.ignore` list is empty. The advisory database changes over time,
   so CI must rerun this gate on every change.
 - `bans ok`: no banned crates; `multiple-versions` is set to `warn` and
-  `wildcards` to `allow`. cargo-deny reported 20 duplicate-crate warnings on
-  the configured Linux targets: `aead`, `aes`, `base64`, `block-buffer`,
+  `wildcards` to `allow`. T2b reported the same 20 duplicate-version warnings
+  on the configured Linux targets: `aead`, `aes`, `base64`, `block-buffer`,
   `cipher`, `cpufeatures`, `crypto-common`, `ctr`, `digest`, `getrandom`,
   `hmac`, `inout`, `pem`, `rand`, `rand_core`, `sha2`, `syn`, `synstructure`,
   `thiserror` and `thiserror-impl`. They come mainly from the older crypto and
@@ -227,10 +371,14 @@ The T2a run used cargo-deny 0.22.3 with the repository `deny.toml`:
   stack used by `matrix-sdk` 0.21.0. The lockfile has 36 crate names with more
   than one version when all cross-platform and optional entries are counted.
   These warnings do not fail the policy.
-- `licenses ok`: results are described above.
+- `licenses ok`: results are described above, including the four
+  `license-not-encountered` warnings for unused allow-list entries.
 - `sources ok`: `unknown-registry` and `unknown-git` are denied; only
   `https://github.com/rust-lang/crates.io-index` is allowed and `allow-git` is
   empty. All third-party packages are crates.io registry packages.
+
+The T2b `cargo deny check` result ended with
+`advisories ok, bans ok, licenses ok, sources ok`.
 
 ## Candidates kept outside the build
 
@@ -263,7 +411,8 @@ build graph:
 ## Minimum supported Rust version
 
 The workspace uses edition 2024 and Cargo resolver 3. `Cargo.toml` does not yet
-set `[workspace.package] rust-version`. The highest explicit `rust-version`
+set `[workspace.package] rust-version`, and the member manifests do not inherit
+a `rust-version.workspace = true` field. The highest explicit `rust-version`
 among the resolved packages is **1.96**:
 
 - `matrix-sdk`, `matrix-sdk-base`, `matrix-sdk-common`, `matrix-sdk-crypto`,
@@ -275,10 +424,19 @@ among the resolved packages is **1.96**:
 
 The candidate minimum **1.96.0** recorded by T1 is consistent with these
 declarations, and the lockfile contains no package declaring a higher minimum.
-The lockfile was generated with stable Rust 1.100.1 and this container has only
-the stable 1.100.1 toolchain. A build and test run on Rust 1.96.0, and adding
-`rust-version = "1.96"` to the workspace after that run passes, remain pending
-for T2b/CI. The minimum-rust CI job currently names 1.96.0.
+T2b installed rustup toolchain 1.96.0 (`rustc 1.96.0 (ac68faa20 2026-05-25)`)
+and ran on the local host with target directory `target-local-196`:
+
+- `cargo +1.96.0 check --workspace --all-features --locked`: pass in 2:12.24,
+  peak RSS 1,217,256 KiB, zero warnings.
+- `cargo +1.96.0 test --workspace --locked`: pass in 0:24.56, peak RSS
+  487,188 KiB, zero warnings; the three scaffold unit tests passed.
+
+Setting `rust-version = "1.96"` in `[workspace.package]` and adding
+`rust-version.workspace = true` to every crate manifest (including
+`tools/feasibility`) remains a follow-up for the integrator, because T2b's
+authorized path scope did not include the other crate manifests. The
+minimum-rust CI job currently names 1.96.0.
 
 ## Benchmark and backend-change policy
 
@@ -307,8 +465,9 @@ silently update either backend.
 
 ## Commands used
 
-Run from the workspace root during T2a with Rust 1.100.1, cargo-deny 0.22.3 and
-reuse 6.3.0:
+T2a and T2b ran from the workspace root with Rust 1.100.1, cargo-deny 0.22.3
+and reuse 6.3.0 unless noted. The Rust 1.96.0 probes used rustup toolchain
+`1.96.0`.
 
 ```bash
 cargo generate-lockfile
@@ -323,21 +482,34 @@ cargo tree --locked --features mxcat-matrix/sdk -e features -i matrix-sdk
 cargo tree --locked --features mxcat-rtc/webrtc-backend -e features -i webrtc
 cargo tree --locked --all-features -e features -i matrix-sdk
 cargo tree --locked --all-features -e features -i webrtc
+cargo tree --locked --all-features -e features -i libsqlite3-sys
+cargo tree --locked --all-features -e features -i rusqlite
 cargo tree --locked --all-features -e features -i rustls
 cargo tree --locked --all-features -e features -i aws-lc-rs
+cargo tree --locked --all-features -e features -i aws-lc-sys
 cargo tree --locked --all-features -e features -i ring
-cargo tree --locked --all-features -e features -i libsqlite3-sys
 cargo tree --locked -d
 cargo tree --locked --all-features -d
 cargo check --workspace --locked
 cargo check -p mxcat-matrix --features sdk --locked
 cargo check -p mxcat-rtc --features webrtc-backend --locked
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo fmt --all -- --check
+cargo check --workspace --all-features --locked
 cargo test --workspace --locked
+cargo test --workspace --all-features --locked
+cargo build --release --locked -p mxcat-cli --bin mxcat
+cargo build --release --workspace --all-features --locked
+"$CARGO_TARGET_DIR/release/mxcat-feasibility"
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo fmt --all -- --check
 cargo deny check
 reuse lint
 git diff --check
+rustup toolchain install 1.96.0 --profile minimal --component rustfmt,clippy
+cargo +1.96.0 check --workspace --all-features --locked
+cargo +1.96.0 test --workspace --locked
+rustup target add aarch64-linux-android
+cargo check --workspace --all-features --locked --target aarch64-linux-android
 ```
 
 The default `cargo tree --locked -e features -i matrix-sdk` reports that no
@@ -345,11 +517,19 @@ such package is selected because the optional `sdk` feature is off, and default
 `cargo tree --locked -d` reports nothing. The feature-scoped tree commands show
 the resolved features listed above.
 
-Results: lock generation and locked fetch succeeded; default and feature-scoped
-checks, clippy, formatting, workspace tests (3 unit tests plus doc-test
-harnesses), REUSE lint, cargo deny and diff checking passed. The only warnings
-were Cargo manifest warnings for unused dependencies in the scaffold crates and
-the unused workspace dependencies noted above. Full workspace builds with both
-backends enabled, release binary linking, the Rust 1.96.0 toolchain run and
-Android arm64 compilation and linkage are pending T2b and the Android
-milestone.
+Results: T2a lock generation and locked fetch succeeded; default and
+feature-scoped checks, clippy, formatting, workspace tests, REUSE lint,
+cargo-deny and diff checking passed. T2b updated the lockfile minimally for
+`bundled-sqlite` and `mxcat-feasibility`, resolved and verified the combined
+feature graph, and passed all-features check, test, workspace release build and
+feasibility link/run on both fwk394 and the local host. `cargo fmt`, clippy with
+`-D warnings` (default and all-features), `cargo deny check` and `reuse lint`
+passed locally in T2b. Rust 1.96.0 all-features check and default tests passed.
+The only warnings were Cargo manifest warnings for unused scaffold dependencies
+and the four unused workspace dependencies (5 warning lines in the default
+release build, 31 in all-features build/test/clippy logs), plus the 20
+duplicate-version and four unmatched-allowance warnings from cargo-deny noted
+above. Android arm64 compilation and linkage are blocked at the `ring` build
+script by the missing Android NDK toolchain; live Matrix homeserver, sync,
+device-verification and TURN/network tests were not part of T2b and remain for
+later milestones.
