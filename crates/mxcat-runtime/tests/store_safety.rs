@@ -13,7 +13,8 @@ use common::*;
 use mxcat_runtime::{
     APPROVALS_FILE, CREDENTIALS_ENTRY, DaemonConfig, DaemonError, DaemonLock, FixedPeerUid,
     IpcServer, IpcServerError, POLICIES_FILE, PassphraseKeyProvider, PathEnv, ProfileStateStore,
-    StateStore, StoreError, atomic_write_private, open_private_log_file, validate_profile_name,
+    StateStore, StoreError, UnlockablePassphraseKeyProvider, atomic_write_private,
+    open_private_log_file, validate_profile_name,
 };
 
 #[tokio::test]
@@ -752,6 +753,116 @@ fn audit_log_is_versioned_bounded_atomic_and_excludes_secrets() {
     )
     .unwrap();
     assert_eq!(store.load_audit_log(), Err(StoreError::Corrupt));
+}
+
+#[test]
+fn stale_credential_revocation_marker_recovers_only_when_credentials_file_is_absent() {
+    use mxcat_runtime::store::CREDENTIALS_REVOKED_FILE;
+
+    let env = TestEnv::new();
+    let paths = env.paths("default");
+    let state_dir = paths.profile_state_dir.clone();
+    let provider = Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1));
+    let store = ProfileStateStore::open(&paths, provider).unwrap();
+    store.unlock("passphrase").unwrap();
+    let credentials = sample_credentials("STALE-REVOKED-TOKEN");
+    let marker_path = state_dir.join(CREDENTIALS_REVOKED_FILE);
+    let credentials_path = state_dir.join("credentials.enc");
+
+    // A marker left after the credential file was already removed is stale:
+    // there is nothing to restore, so startup and login may clear it.
+    store.save_credentials(&credentials).unwrap();
+    store.delete_credentials().unwrap();
+    store.mark_credentials_revoked("stale marker").unwrap();
+    assert!(!credentials_path.exists());
+    assert_eq!(file_mode(&marker_path), 0o600);
+    let marker_bytes = fs::read(&marker_path).unwrap();
+    assert!(
+        !marker_bytes
+            .windows("STALE-REVOKED-TOKEN".len())
+            .any(|window| window == b"STALE-REVOKED-TOKEN")
+    );
+    assert!(store.load_restored().unwrap().credentials.is_none());
+    assert!(!marker_path.exists());
+    assert!(store.credentials_revoked_reason().unwrap().is_none());
+
+    store.mark_credentials_revoked("stale marker").unwrap();
+    assert!(store.load_credentials().unwrap().is_none());
+    assert!(!marker_path.exists());
+    store.mark_credentials_revoked("stale marker").unwrap();
+    store.unlock("passphrase").unwrap();
+    assert!(!marker_path.exists());
+
+    // While the revoked credential file still exists, every path stays
+    // fail-closed and the marker is retained.
+    store.save_credentials(&credentials).unwrap();
+    store
+        .mark_credentials_revoked("credential deletion failed")
+        .unwrap();
+    assert!(matches!(
+        store.load_credentials(),
+        Err(StoreError::CredentialsRevoked(_))
+    ));
+    assert!(matches!(
+        store.load_restored(),
+        Err(StoreError::CredentialsRevoked(_))
+    ));
+    assert!(matches!(
+        store.unlock("passphrase"),
+        Err(StoreError::CredentialsRevoked(_))
+    ));
+    assert!(marker_path.exists() && credentials_path.exists());
+    store.delete_credentials().unwrap();
+    assert!(!marker_path.exists() && !credentials_path.exists());
+    assert!(store.load_restored().unwrap().credentials.is_none());
+
+    // An anomalous credential path keeps the marker fail-closed.
+    let outside_credentials = env.base.join("outside-credentials");
+    fs::write(&outside_credentials, b"not-credentials").unwrap();
+    set_mode(&outside_credentials, 0o600);
+    symlink(&outside_credentials, &credentials_path).unwrap();
+    store
+        .mark_credentials_revoked("credential deletion failed")
+        .unwrap();
+    assert_eq!(store.load_restored(), Err(StoreError::Symlink));
+    assert!(marker_path.exists());
+    fs::remove_file(&credentials_path).unwrap();
+    fs::remove_file(&marker_path).unwrap();
+
+    // Markers are private regular files: symlinks and unsafe modes fail
+    // closed and are never cleared.
+    let outside_marker = env.base.join("outside-revoked");
+    fs::write(&outside_marker, b"stale marker").unwrap();
+    set_mode(&outside_marker, 0o600);
+    symlink(&outside_marker, &marker_path).unwrap();
+    assert_eq!(store.load_restored(), Err(StoreError::Symlink));
+    assert!(
+        fs::symlink_metadata(&marker_path)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(fs::read(&outside_marker).unwrap(), b"stale marker");
+    fs::remove_file(&marker_path).unwrap();
+
+    fs::write(&marker_path, b"stale marker").unwrap();
+    set_mode(&marker_path, 0o644);
+    assert_eq!(store.load_restored(), Err(StoreError::UnsafePermissions));
+    assert!(marker_path.exists());
+    fs::remove_file(&marker_path).unwrap();
+
+    fs::create_dir(&marker_path).unwrap();
+    set_mode(&marker_path, 0o700);
+    assert_eq!(store.load_restored(), Err(StoreError::NotRegularFile));
+    assert!(marker_path.is_dir());
+    fs::remove_dir(&marker_path).unwrap();
+
+    // Marker writes stay private and bounded.
+    store.mark_credentials_revoked(&"x".repeat(1024)).unwrap();
+    assert_eq!(file_mode(&marker_path), 0o600);
+    assert_eq!(fs::read(&marker_path).unwrap().len(), 512);
+    store.delete_credentials().unwrap();
+    assert!(!marker_path.exists());
 }
 
 #[test]

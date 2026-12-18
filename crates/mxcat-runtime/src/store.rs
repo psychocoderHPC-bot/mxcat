@@ -1435,6 +1435,12 @@ pub trait StateStore: Send + Sync {
     fn clear_credentials_revoked(&self) -> Result<(), StoreError> {
         Ok(())
     }
+    /// Return a credential revocation reason that must still block restore and
+    /// login. Implementations may clear a stale marker only when no encrypted
+    /// credential file exists; the default keeps any marker fail-closed.
+    fn active_credentials_revoked_reason(&self) -> Result<Option<String>, StoreError> {
+        self.credentials_revoked_reason()
+    }
     /// Unlock a deferred key provider with a passphrase and verify that any
     /// existing encrypted credentials decrypt. Wrong passphrases fail closed.
     fn unlock(&self, _passphrase: &str) -> Result<(), StoreError> {
@@ -1453,7 +1459,7 @@ pub trait StateStore: Send + Sync {
         if let Some(reason) = self.approval_poison_reason()? {
             return Err(StoreError::ApprovalStatePoisoned(reason));
         }
-        if let Some(reason) = self.credentials_revoked_reason()? {
+        if let Some(reason) = self.active_credentials_revoked_reason()? {
             return Err(StoreError::CredentialsRevoked(reason));
         }
         Ok(RestoredState {
@@ -1522,10 +1528,19 @@ impl ProfileStateStore {
         Ok(Some(credentials))
     }
 
-    fn credential_file_exists(&self) -> bool {
+    fn credentials_file_present(&self) -> Result<bool, StoreError> {
         match fs::symlink_metadata(self.root.join("credentials.enc")) {
-            Ok(meta) => !meta.is_dir(),
-            Err(_) => false,
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(StoreError::Symlink);
+                }
+                if !meta.is_file() {
+                    return Err(StoreError::NotRegularFile);
+                }
+                Ok(true)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
         }
     }
 
@@ -1569,8 +1584,19 @@ impl ProfileStateStore {
 }
 
 impl StateStore for ProfileStateStore {
+    fn active_credentials_revoked_reason(&self) -> Result<Option<String>, StoreError> {
+        let Some(reason) = self.credentials_revoked_reason()? else {
+            return Ok(None);
+        };
+        if self.credentials_file_present()? {
+            return Ok(Some(reason));
+        }
+        self.clear_credentials_revoked()?;
+        Ok(None)
+    }
+
     fn load_credentials(&self) -> Result<Option<StoredCredentials>, StoreError> {
-        if let Some(reason) = self.credentials_revoked_reason()? {
+        if let Some(reason) = self.active_credentials_revoked_reason()? {
             return Err(StoreError::CredentialsRevoked(reason));
         }
         if self.is_locked() {
@@ -1589,20 +1615,23 @@ impl StateStore for ProfileStateStore {
     }
 
     fn unlock(&self, passphrase: &str) -> Result<(), StoreError> {
-        if let Some(reason) = self.credentials_revoked_reason()? {
+        if let Some(reason) = self.active_credentials_revoked_reason()? {
             return Err(StoreError::CredentialsRevoked(reason));
         }
         self.key_provider.unlock(passphrase)?;
-        if self.credential_file_exists() {
-            match self.read_credentials_raw() {
+        match self.credentials_file_present() {
+            Ok(true) => match self.read_credentials_raw() {
                 Ok(_) => Ok(()),
                 Err(_) => {
                     self.key_provider.lock();
                     Err(StoreError::UnlockFailed)
                 }
+            },
+            Ok(false) => Ok(()),
+            Err(_) => {
+                self.key_provider.lock();
+                Err(StoreError::UnlockFailed)
             }
-        } else {
-            Ok(())
         }
     }
 
@@ -1611,7 +1640,11 @@ impl StateStore for ProfileStateStore {
     }
 
     fn is_locked(&self) -> bool {
-        self.credential_file_exists() && !self.key_provider.is_unlocked()
+        match self.credentials_file_present() {
+            Ok(true) => !self.key_provider.is_unlocked(),
+            Ok(false) => false,
+            Err(_) => true,
+        }
     }
 
     fn delete_credentials(&self) -> Result<(), StoreError> {
@@ -1743,6 +1776,7 @@ impl StateStore for ProfileStateStore {
                     return Err(StoreError::NotRegularFile);
                 }
                 fs::remove_file(&path)?;
+                sync_dir(&self.root)?;
                 Ok(())
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -1777,10 +1811,24 @@ impl MemoryStateStore {
 }
 
 impl StateStore for MemoryStateStore {
-    fn load_credentials(&self) -> Result<Option<StoredCredentials>, StoreError> {
-        let guard = self.inner.lock().unwrap();
+    fn active_credentials_revoked_reason(&self) -> Result<Option<String>, StoreError> {
+        let mut guard = self.inner.lock().unwrap();
         if let Some(reason) = guard.credentials_revoked.clone() {
-            return Err(StoreError::CredentialsRevoked(reason));
+            if guard.credentials.is_some() {
+                return Ok(Some(reason));
+            }
+            guard.credentials_revoked = None;
+        }
+        Ok(None)
+    }
+
+    fn load_credentials(&self) -> Result<Option<StoredCredentials>, StoreError> {
+        let mut guard = self.inner.lock().unwrap();
+        if let Some(reason) = guard.credentials_revoked.clone() {
+            if guard.credentials.is_some() {
+                return Err(StoreError::CredentialsRevoked(reason));
+            }
+            guard.credentials_revoked = None;
         }
         Ok(guard.credentials.clone())
     }

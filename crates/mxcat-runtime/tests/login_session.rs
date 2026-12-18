@@ -1562,6 +1562,378 @@ async fn refresh_single_owner_and_terminal_revocation() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_revocation_marker_without_credentials_allows_fresh_login_and_clears_marker() {
+    let env = EngineEnv::new("stale-marker-login");
+    let paths = env.paths("default");
+    let state_dir = paths.profile_state_dir.clone();
+    let provider = Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1));
+    let store_impl = ProfileStateStore::open(&paths, provider).expect("open store");
+    store_impl.unlock("passphrase").expect("unlock store");
+    store_impl
+        .save_credentials(&refreshed_credentials("STALE-REVOKED-TOKEN", 10))
+        .expect("seed credentials");
+    store_impl.delete_credentials().expect("delete credentials");
+    store_impl
+        .mark_credentials_revoked("stale marker after credential delete")
+        .expect("write stale marker");
+    let marker_path = state_dir.join("credentials.revoked");
+    assert!(!state_dir.join("credentials.enc").exists());
+    assert_eq!(
+        fs::symlink_metadata(&marker_path)
+            .expect("marker metadata")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    let marker_bytes = fs::read(&marker_path).expect("read marker");
+    assert!(
+        !marker_bytes
+            .windows("STALE-REVOKED-TOKEN".len())
+            .any(|window| window == b"STALE-REVOKED-TOKEN")
+    );
+
+    let inner: Arc<dyn StateStore> = Arc::new(store_impl);
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let backend = Arc::new(MockLoginBackend::new());
+    let backend_trait: SharedBackend = backend.clone();
+    let engine = Arc::new(RuntimeEngine::with_backends_and_clock(
+        backend_trait.clone(),
+        Arc::new(UnavailableRtcBackend),
+        clock.clone(),
+    ));
+    let cancel = CancellationToken::new();
+    let handle = spawn_engine_daemon(
+        DaemonConfig::new(paths.clone()).expect("daemon config"),
+        engine,
+        inner.clone(),
+        cancel.clone(),
+    )
+    .await;
+    let mut client = ready_client(&paths).await;
+    assert!(
+        inner.credentials_revoked_reason().unwrap().is_none(),
+        "startup must clear a stale marker when credentials.enc is absent"
+    );
+    assert!(!marker_path.exists());
+    assert!(inner.load_credentials().unwrap().is_none());
+    assert!(
+        backend.state.lock().unwrap().restore_requests.is_empty(),
+        "revoked credentials must never be restored"
+    );
+
+    // Recreate a stale marker while the daemon is running. Fresh authenticated
+    // login must clear it and replace credentials without restoring revoked ones.
+    inner
+        .mark_credentials_revoked("stale marker during runtime")
+        .expect("write runtime stale marker");
+    backend.push_outcome(success_outcome(
+        "@alice:example.org",
+        "DEV-NEW",
+        "https://matrix.example.org",
+        "FRESH-ACCESS-TOKEN",
+    ));
+    let user = "@alice:example.org";
+    let started = client
+        .call(IpcRequest::Login {
+            user: user.to_owned(),
+            homeserver: None,
+            passphrase: Some(SecretText::new("STORE-PASSPHRASE-SECRET-E")),
+        })
+        .await
+        .expect("fresh login start");
+    let login_id = match started {
+        IpcResult::LoginStarted {
+            login_id: Some(login_id),
+            ..
+        } => login_id,
+        other => panic!("expected LoginStarted, got {other:?}"),
+    };
+    clock.advance(1_000);
+    let completed = client
+        .call(IpcRequest::LoginPoll { login_id })
+        .await
+        .expect("fresh login completion");
+    assert!(matches!(completed, IpcResult::LoginCompleted { .. }));
+    assert!(inner.credentials_revoked_reason().unwrap().is_none());
+    assert!(!marker_path.exists());
+
+    let reopened = ProfileStateStore::open(
+        &paths,
+        Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1)),
+    )
+    .expect("reopen store");
+    reopened
+        .unlock("STORE-PASSPHRASE-SECRET-E")
+        .expect("unlock fresh credentials");
+    let credentials = reopened
+        .load_credentials()
+        .expect("load fresh credentials")
+        .expect("fresh credentials present");
+    assert_eq!(credentials.user_id, user);
+    assert_eq!(credentials.device_id, "DEV-NEW");
+    assert_eq!(credentials.access_token.expose(), "FRESH-ACCESS-TOKEN");
+    scan_tree_for_secrets(&state_dir, &["STALE-REVOKED-TOKEN", "FRESH-ACCESS-TOKEN"]);
+    assert_private_permissions(&state_dir);
+
+    drop(client);
+    cancel.cancel();
+    let report = handle.await.expect("daemon join").expect("daemon result");
+    assert_eq!(report.remaining_tasks, 0);
+    assert!(wait_socket_gone(&paths).await);
+
+    // Restart restores only the fresh session, never the revoked token.
+    let restarted = Arc::new(RuntimeEngine::with_backends_and_clock(
+        backend_trait.clone(),
+        Arc::new(UnavailableRtcBackend),
+        clock.clone(),
+    ));
+    let cancel2 = CancellationToken::new();
+    let handle2 = spawn_engine_daemon(
+        DaemonConfig::new(paths.clone()).expect("restart config"),
+        restarted,
+        inner.clone(),
+        cancel2.clone(),
+    )
+    .await;
+    let client2 = ready_client(&paths).await;
+    assert!(inner.credentials_revoked_reason().unwrap().is_none());
+    {
+        let guard = backend.state.lock().unwrap();
+        let restored = guard
+            .restore_requests
+            .last()
+            .expect("fresh session restored");
+        assert_eq!(restored.user, user);
+        assert_eq!(restored.device, "DEV-NEW");
+    }
+    drop(client2);
+    cancel2.cancel();
+    let report = handle2
+        .await
+        .expect("restart join")
+        .expect("restart result");
+    assert_eq!(report.remaining_tasks, 0);
+    assert!(wait_socket_gone(&paths).await);
+    let _ = env;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revocation_marker_with_existing_credentials_still_fails_closed_on_restart() {
+    let env = EngineEnv::new("marker-existing-creds");
+    let paths = env.paths("default");
+    let provider = Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1));
+    let store_impl = ProfileStateStore::open(&paths, provider).expect("open store");
+    store_impl.unlock("passphrase").expect("unlock store");
+    store_impl
+        .save_credentials(&refreshed_credentials("REVOKED-TOKEN", 10))
+        .expect("seed credentials");
+    store_impl
+        .mark_credentials_revoked("credential deletion failed")
+        .expect("marker");
+    let inner: Arc<dyn StateStore> = Arc::new(store_impl);
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let backend = Arc::new(MockLoginBackend::new());
+    let backend_trait: SharedBackend = backend.clone();
+    let engine = Arc::new(RuntimeEngine::with_backends_and_clock(
+        backend_trait,
+        Arc::new(UnavailableRtcBackend),
+        clock,
+    ));
+    let cancel = CancellationToken::new();
+    let handle = spawn_engine_daemon(
+        DaemonConfig::new(paths.clone()).expect("daemon config"),
+        engine,
+        inner.clone(),
+        cancel,
+    )
+    .await;
+    let startup = handle.await.expect("daemon join");
+    assert!(
+        matches!(
+            startup,
+            Err(mxcat_runtime::DaemonError::Store(
+                StoreError::CredentialsRevoked(_)
+            ))
+        ),
+        "restart with revoked credentials present must fail closed: {startup:?}"
+    );
+    assert!(inner.credentials_revoked_reason().unwrap().is_some());
+    assert!(paths.profile_state_dir.join("credentials.enc").exists());
+    assert!(backend.state.lock().unwrap().restore_requests.is_empty());
+    assert!(matches!(
+        inner.load_restored(),
+        Err(StoreError::CredentialsRevoked(_))
+    ));
+    let _ = env;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn transient_delete_failure_retry_logout_clears_marker() {
+    let env = EngineEnv::new("marker-retry-logout");
+    let paths = env.paths("default");
+    let provider = Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1));
+    let store_impl = ProfileStateStore::open(&paths, provider).expect("open store");
+    store_impl.unlock("passphrase").expect("unlock store");
+    store_impl
+        .save_credentials(&refreshed_credentials("RETRY-LOGOUT-TOKEN", 10))
+        .expect("seed credentials");
+    let inner: Arc<dyn StateStore> = Arc::new(store_impl);
+    let controlled = ControlledStore::new(inner.clone());
+    controlled.set_fail_delete_credentials(true);
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let backend = Arc::new(MockLoginBackend::new());
+    let backend_trait: SharedBackend = backend.clone();
+    let engine = Arc::new(RuntimeEngine::with_backends_and_clock(
+        backend_trait.clone(),
+        Arc::new(UnavailableRtcBackend),
+        clock.clone(),
+    ));
+    let cancel = CancellationToken::new();
+    let handle = spawn_engine_daemon(
+        DaemonConfig::new(paths.clone()).expect("daemon config"),
+        engine,
+        controlled.clone(),
+        cancel.clone(),
+    )
+    .await;
+    let mut client = ready_client(&paths).await;
+    let error = client
+        .call(IpcRequest::Logout)
+        .await
+        .expect_err("logout deletion failure must fail closed");
+    assert_eq!(error.code, "STORAGE_FAILURE");
+    assert!(inner.credentials_revoked_reason().unwrap().is_some());
+    assert!(paths.profile_state_dir.join("credentials.enc").exists());
+
+    controlled.set_fail_delete_credentials(false);
+    let logout = client
+        .call(IpcRequest::Logout)
+        .await
+        .expect("retry logout after transient delete failure");
+    assert!(matches!(logout, IpcResult::LoggedOut { .. }));
+    assert!(inner.credentials_revoked_reason().unwrap().is_none());
+    assert!(!paths.profile_state_dir.join("credentials.enc").exists());
+
+    drop(client);
+    cancel.cancel();
+    let report = handle.await.expect("daemon join").expect("daemon result");
+    assert_eq!(report.remaining_tasks, 0);
+    assert!(wait_socket_gone(&paths).await);
+
+    let restarted = Arc::new(RuntimeEngine::with_backends_and_clock(
+        backend_trait,
+        Arc::new(UnavailableRtcBackend),
+        clock,
+    ));
+    let cancel2 = CancellationToken::new();
+    let handle2 = spawn_engine_daemon(
+        DaemonConfig::new(paths.clone()).expect("restart config"),
+        restarted,
+        controlled.clone(),
+        cancel2.clone(),
+    )
+    .await;
+    let client2 = ready_client(&paths).await;
+    assert!(inner.load_credentials().unwrap().is_none());
+    drop(client2);
+    cancel2.cancel();
+    let report = handle2
+        .await
+        .expect("restart join")
+        .expect("restart result");
+    assert_eq!(report.remaining_tasks, 0);
+    assert!(wait_socket_gone(&paths).await);
+    let _ = env;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn credential_marker_persistence_failure_still_poisons_fail_closed() {
+    let env = EngineEnv::new("marker-persist-fail");
+    let paths = env.paths("default");
+    let provider = Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1));
+    let store_impl = ProfileStateStore::open(&paths, provider).expect("open store");
+    store_impl.unlock("passphrase").expect("unlock store");
+    store_impl
+        .save_credentials(&refreshed_credentials("POISONED-TOKEN", 10))
+        .expect("seed credentials");
+    let inner: Arc<dyn StateStore> = Arc::new(store_impl);
+    let controlled = ControlledStore::new(inner.clone());
+    controlled.set_fail_delete_credentials(true);
+    controlled.set_fail_mark_credentials_revoked(true);
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let backend = Arc::new(MockLoginBackend::new());
+    let backend_trait: SharedBackend = backend.clone();
+    let engine = Arc::new(RuntimeEngine::with_backends_and_clock(
+        backend_trait.clone(),
+        Arc::new(UnavailableRtcBackend),
+        clock.clone(),
+    ));
+    let cancel = CancellationToken::new();
+    let handle = spawn_engine_daemon(
+        DaemonConfig::new(paths.clone()).expect("daemon config"),
+        engine,
+        controlled.clone(),
+        cancel.clone(),
+    )
+    .await;
+    let mut client = ready_client(&paths).await;
+    let restores_before = backend.state.lock().unwrap().restore_requests.len();
+    let error = client
+        .call(IpcRequest::Logout)
+        .await
+        .expect_err("marker persistence failure must fail closed");
+    assert_eq!(error.code, "STORAGE_FAILURE");
+    assert!(inner.credentials_revoked_reason().unwrap().is_none());
+    assert!(
+        inner.approval_poison_reason().unwrap().is_some(),
+        "failed marker persistence must poison approval state fail-closed"
+    );
+    assert!(paths.profile_state_dir.join("credentials.enc").exists());
+
+    drop(client);
+    cancel.cancel();
+    let report = handle.await.expect("daemon join").expect("daemon result");
+    assert_eq!(report.remaining_tasks, 0);
+    assert!(wait_socket_gone(&paths).await);
+
+    controlled.set_fail_delete_credentials(false);
+    controlled.set_fail_mark_credentials_revoked(false);
+    let restarted = Arc::new(RuntimeEngine::with_backends_and_clock(
+        backend_trait,
+        Arc::new(UnavailableRtcBackend),
+        clock,
+    ));
+    let handle2 = spawn_engine_daemon(
+        DaemonConfig::new(paths.clone()).expect("restart config"),
+        restarted,
+        controlled.clone(),
+        CancellationToken::new(),
+    )
+    .await;
+    let startup = handle2.await.expect("restart join");
+    assert!(
+        matches!(
+            startup,
+            Err(mxcat_runtime::DaemonError::Store(
+                StoreError::ApprovalStatePoisoned(_)
+            ))
+        ),
+        "restart after marker persistence failure must fail closed: {startup:?}"
+    );
+    assert_eq!(
+        backend.state.lock().unwrap().restore_requests.len(),
+        restores_before,
+        "poisoned restart must not restore the retained credentials"
+    );
+    assert!(matches!(
+        inner.load_restored(),
+        Err(StoreError::ApprovalStatePoisoned(_))
+    ));
+    let _ = env;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn credential_delete_failure_is_fail_closed_for_refresh_logout_and_restart() {
     let env = EngineEnv::new("credential-delete-fail");
     let paths = env.paths("default");
