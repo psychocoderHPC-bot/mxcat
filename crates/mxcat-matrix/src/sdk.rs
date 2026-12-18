@@ -28,8 +28,11 @@
 //!   preserves logical event IDs across application retries and never
 //!   broadcasts or widens recipients on failure.
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use matrix_sdk::authentication::oauth::registration::{
@@ -112,6 +115,10 @@ pub enum SdkError {
     MalformedSession,
     #[error("stored session contains room content; refusing to continue")]
     PrivacyRoomContentInStore,
+    #[error(
+        "privacy policy violation poisoned the SDK store; discard the profile state and log in with a fresh store"
+    )]
+    PrivacyPoisonedStore,
     #[error("privacy violation: {0}")]
     Privacy(PrivacyViolation),
     #[error("refresh failed: {0}")]
@@ -163,6 +170,115 @@ fn map_device_code_error(error: DeviceCodeLoginError) -> SdkError {
         }
         DeviceCodeLoginError::NotRegistered => SdkError::LoginFailed,
         _ => SdkError::LoginFailed,
+    }
+}
+
+/// Marker file persisted in the private SDK state directory after a privacy
+/// policy violation. Its presence poisons the store until the profile state is
+/// explicitly discarded and recreated.
+pub const PRIVACY_POISON_MARKER: &str = "privacy-poisoned";
+
+fn privacy_poison_marker_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(PRIVACY_POISON_MARKER)
+}
+
+/// Returns whether a persisted privacy-poison marker is present in
+/// `state_dir`. Missing marker is the only unpoisoned result; symlinks,
+/// non-regular entries, permission errors and other metadata failures fail
+/// closed as poisoned.
+#[must_use]
+pub fn store_is_poisoned(state_dir: &Path) -> bool {
+    match fs::symlink_metadata(privacy_poison_marker_path(state_dir)) {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
+}
+
+/// Persists the privacy-poison marker with private permissions. The state
+/// directory must already be a private directory owned by this user.
+pub fn mark_store_poisoned(state_dir: &Path) -> Result<(), SdkError> {
+    ensure_private_directory(state_dir)?;
+    let target = privacy_poison_marker_path(state_dir);
+    if let Ok(meta) = fs::symlink_metadata(&target) {
+        if meta.file_type().is_symlink() {
+            return Err(SdkError::Store(StoreError::Symlink));
+        }
+        if !meta.file_type().is_file() {
+            return Err(SdkError::Store(StoreError::Unavailable(
+                "privacy poison marker is not a regular file".into(),
+            )));
+        }
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let temp = state_dir.join(format!(
+        ".{PRIVACY_POISON_MARKER}.tmp-{}-{nanos}",
+        std::process::id()
+    ));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temp).map_err(StoreError::from)?;
+    if let Err(error) = file
+        .write_all(b"privacy-poisoned\n")
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = fs::remove_file(&temp);
+        return Err(SdkError::Store(StoreError::from(error)));
+    }
+    drop(file);
+    if let Err(error) = fs::rename(&temp, &target) {
+        let _ = fs::remove_file(&temp);
+        return Err(SdkError::Store(StoreError::from(error)));
+    }
+    Ok(())
+}
+
+/// Maximum pending device-list update users accumulated by the stream wrapper.
+const MAX_PENDING_DEVICE_UPDATES: usize = 1024;
+
+#[derive(Debug, Default)]
+struct DeviceUpdateTally {
+    changed_users: usize,
+}
+
+impl DeviceUpdateTally {
+    fn record_changed_users(&mut self, users: usize) {
+        self.changed_users = self
+            .changed_users
+            .saturating_add(users)
+            .min(MAX_PENDING_DEVICE_UPDATES);
+    }
+
+    fn take_changed_users(&mut self) -> usize {
+        std::mem::take(&mut self.changed_users)
+    }
+}
+
+fn allowed_sync_summary_from_counts(
+    next_batch_present: bool,
+    to_device_event_count: usize,
+    device_list_changed_count: usize,
+    device_list_left_count: usize,
+) -> AllowedSyncSummary {
+    AllowedSyncSummary {
+        next_batch_present,
+        to_device_event_count,
+        to_device_event_types: Vec::new(),
+        device_list_changed_count,
+        // matrix-sdk 0.21 drops sync `device_lists.left` during response
+        // processing. Device removals still appear as changed users and are
+        // detected by the directory refresh/revocation path.
+        device_list_left_count,
+        has_otk_counts: false,
     }
 }
 
@@ -349,6 +465,8 @@ pub struct SdkSessionInfo {
 pub struct SdkMatrix {
     client: Client,
     homeserver: ResolvedHomeserver,
+    state_dir: PathBuf,
+    device_update_tally: Arc<Mutex<DeviceUpdateTally>>,
 }
 
 impl SdkMatrix {
@@ -357,6 +475,9 @@ impl SdkMatrix {
     pub async fn connect(config: &SdkConfig) -> Result<Self, SdkError> {
         let homeserver = resolve_config_homeserver(config).await?;
         ensure_private_directory(&config.state_dir)?;
+        if store_is_poisoned(&config.state_dir) {
+            return Err(SdkError::PrivacyPoisonedStore);
+        }
         let secure_store = open_secure_store(config)?;
         let store_key = match secure_store.load("sdk-store-key")? {
             Some(bytes) if bytes.len() == 32 => bytes,
@@ -398,7 +519,24 @@ impl SdkMatrix {
             ));
         }
         harden_private_tree(&store_path)?;
-        Ok(Self { client, homeserver })
+        Ok(Self {
+            client,
+            homeserver,
+            state_dir: config.state_dir.clone(),
+            device_update_tally: Arc::new(Mutex::new(DeviceUpdateTally::default())),
+        })
+    }
+
+    /// Whether this live SDK store carries the persisted privacy-poison marker.
+    #[must_use]
+    pub fn is_store_poisoned(&self) -> bool {
+        store_is_poisoned(&self.state_dir)
+    }
+
+    /// Persists a privacy-poison marker in this SDK store's private state
+    /// directory so a restart cannot re-enable sync or restore/login.
+    pub fn mark_store_poisoned(&self) -> Result<(), SdkError> {
+        mark_store_poisoned(&self.state_dir)
     }
 
     /// Resolved homeserver.
@@ -532,6 +670,9 @@ impl SdkMatrix {
     /// Restores an OAuth session from credentials and refuses to continue if
     /// the store already contains room content.
     pub async fn restore_oauth_session(&self, credentials: &Credentials) -> Result<(), SdkError> {
+        if self.is_store_poisoned() {
+            return Err(SdkError::PrivacyPoisonedStore);
+        }
         if credentials.user_id.as_str()
             != self.client.user_id().map(RumaUserId::as_str).unwrap_or("")
             || self.client.session_meta().is_none()
@@ -698,7 +839,23 @@ impl SdkMatrix {
             .devices_stream()
             .await
             .map_err(map_sdk_error)?;
-        Ok(stream.map(|_| ()).boxed())
+        let tally = Arc::clone(&self.device_update_tally);
+        Ok(stream
+            .map(move |updates| {
+                let users: BTreeSet<_> = updates
+                    .new
+                    .keys()
+                    .chain(updates.changed.keys())
+                    .cloned()
+                    .collect();
+                if !users.is_empty() {
+                    let mut tally = tally
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    tally.record_changed_users(users.len());
+                }
+            })
+            .boxed())
     }
 
     /// Runs one filtered classic sync using the exact provided privacy plan
@@ -710,6 +867,9 @@ impl SdkMatrix {
         &self,
         plan: &SyncSettingsPlan,
     ) -> Result<AllowedSyncSummary, SdkError> {
+        if self.is_store_poisoned() {
+            return Err(SdkError::PrivacyPoisonedStore);
+        }
         let settings = filtered_sync_settings(plan)?;
         let response = self
             .client
@@ -717,22 +877,28 @@ impl SdkMatrix {
             .await
             .map_err(map_sdk_error)?;
         if !self.client.rooms().is_empty() {
+            let _ = self.mark_store_poisoned();
             return Err(SdkError::Privacy(PrivacyViolation::RoomContent));
         }
         if !response.presence.is_empty() {
+            let _ = self.mark_store_poisoned();
             return Err(SdkError::Privacy(PrivacyViolation::PresenceContent));
         }
         if !response.account_data.is_empty() {
+            let _ = self.mark_store_poisoned();
             return Err(SdkError::Privacy(PrivacyViolation::AccountDataContent));
         }
-        Ok(AllowedSyncSummary {
-            next_batch_present: !response.next_batch.is_empty(),
-            to_device_event_count: response.to_device.len(),
-            to_device_event_types: Vec::new(),
-            device_list_changed_count: 0,
-            device_list_left_count: 0,
-            has_otk_counts: false,
-        })
+        let changed = self
+            .device_update_tally
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take_changed_users();
+        Ok(allowed_sync_summary_from_counts(
+            !response.next_batch.is_empty(),
+            response.to_device.len(),
+            changed,
+            0,
+        ))
     }
 
     /// Runs one filtered classic sync and poisons `guard` on policy violation.
@@ -1393,6 +1559,104 @@ mod tests {
         ));
         harden_private_tree(&dir).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn production_summary_uses_device_update_counts() {
+        let mut tally = DeviceUpdateTally::default();
+        tally.record_changed_users(2);
+        tally.record_changed_users(1);
+        let changed = tally.take_changed_users();
+        assert_eq!(changed, 3);
+        assert_eq!(tally.take_changed_users(), 0);
+        let summary = allowed_sync_summary_from_counts(true, 4, changed, 0);
+        assert!(summary.next_batch_present);
+        assert_eq!(summary.to_device_event_count, 4);
+        assert_eq!(summary.device_list_changed_count, 3);
+        assert_eq!(summary.device_list_left_count, 0);
+        // The tally is bounded so a stuck stream cannot grow memory without limit.
+        let mut bounded = DeviceUpdateTally::default();
+        for _ in 0..(MAX_PENDING_DEVICE_UPDATES + 10) {
+            bounded.record_changed_users(1);
+        }
+        assert_eq!(bounded.take_changed_users(), MAX_PENDING_DEVICE_UPDATES);
+    }
+
+    async fn connect_offline(state_dir: &Path) -> Result<SdkMatrix, SdkError> {
+        let server = ServerName::parse("example.org").unwrap();
+        let config = SdkConfig::new(server, state_dir, "integration-passphrase")
+            .unwrap()
+            .with_homeserver_override("https://matrix.example.org")
+            .unwrap();
+        SdkMatrix::connect(&config).await
+    }
+
+    #[tokio::test]
+    async fn poisoned_store_persists_and_blocks_reconnect_and_restore_until_fresh_store() {
+        let base = std::env::temp_dir().join(format!(
+            "mxcat-sdk-poison-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        ensure_private_directory(&base).unwrap();
+        let poisoned_dir = base.join("poisoned");
+        let sdk = connect_offline(&poisoned_dir).await.expect("connect clean");
+        assert!(!sdk.is_store_poisoned());
+        sdk.mark_store_poisoned().expect("persist poison marker");
+        assert!(sdk.is_store_poisoned());
+        assert!(store_is_poisoned(&poisoned_dir));
+        // The marker is a private regular file in the state directory.
+        let marker = poisoned_dir.join(PRIVACY_POISON_MARKER);
+        let meta = std::fs::symlink_metadata(&marker).unwrap();
+        assert!(meta.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        }
+
+        let credentials = Credentials {
+            user_id: UserId::parse("@alice:example.org").unwrap(),
+            device_id: DeviceId::parse("DEV").unwrap(),
+            homeserver: "https://matrix.example.org".to_owned(),
+            access_token: "token".to_owned(),
+            refresh_token: None,
+            oauth_session_json: Some("{}".to_owned()),
+            saved_at_ms: 1,
+        };
+        // A live client can be poisoned after connect; restore must still refuse.
+        let live_sdk = connect_offline(&base.join("live"))
+            .await
+            .expect("live clean");
+        mark_store_poisoned(&base.join("live")).expect("poison live marker");
+        let error = live_sdk
+            .restore_oauth_session(&credentials)
+            .await
+            .expect_err("poisoned live store must refuse restore");
+        assert!(matches!(error, SdkError::PrivacyPoisonedStore));
+
+        // Reconnect (a daemon restart or login) refuses the same poisoned store.
+        let error = connect_offline(&poisoned_dir)
+            .await
+            .err()
+            .expect("poisoned store reconnect must fail");
+        assert!(matches!(error, SdkError::PrivacyPoisonedStore));
+
+        // Explicit fresh store path: a new state directory has no marker and connects.
+        let fresh_dir = base.join("fresh");
+        assert!(!store_is_poisoned(&fresh_dir));
+        let fresh = connect_offline(&fresh_dir)
+            .await
+            .expect("fresh store connects");
+        assert!(!fresh.is_store_poisoned());
+        assert!(fresh.restore_oauth_session(&credentials).await.is_err());
+        drop(fresh);
+        drop(sdk);
+        drop(live_sdk);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

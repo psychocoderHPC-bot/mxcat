@@ -15,12 +15,13 @@ use engine_common::{EngineEnv, ready_client, spawn_engine_daemon};
 use mxcat_protocol::{EnrollmentMessage, Message};
 use mxcat_runtime::engine::backend::BackendFuture;
 use mxcat_runtime::{
-    CREDENTIALS_SCHEMA_VERSION, DaemonConfig, DirectoryDevice, EngineContext, EngineError,
-    IpcClient, IpcRequest, IpcResult, LoginConfirmation, LoginPollOutcome, LoginStart,
-    LoginStartRequest, MatrixBackend, OwnIdentity, ProfilePaths, ProfileStateStore, RefreshOutcome,
+    CREDENTIALS_SCHEMA_VERSION, ConnectRequest, DaemonConfig, DirectoryDevice, EngineContext,
+    EngineError, IcePolicyWire, IpFamilyWire, IpcClient, IpcRequest, IpcResult, ListenRequest,
+    ListenerModeWire, LoginConfirmation, LoginPollOutcome, LoginStart, LoginStartRequest,
+    MatrixBackend, OwnIdentity, ProfilePaths, ProfileStateStore, RefreshOutcome,
     RestoreSessionRequest, RuntimeEngine, SecretText, SharedBackend, StateStore, StoreError,
-    StoredCredentials, UnavailableRtcBackend, UnlockablePassphraseKeyProvider, read_frame_bytes,
-    write_frame_body,
+    StoredCredentials, TurnModeWire, UnavailableRtcBackend, UnlockablePassphraseKeyProvider,
+    read_frame_bytes, write_frame_body,
 };
 use tokio::sync::Barrier;
 use tokio_util::sync::CancellationToken;
@@ -755,6 +756,54 @@ async fn device_code_login_persists_encrypted_session_and_unlock_restores() {
     assert_eq!(locked.code, "STORE_LOCKED");
     assert_eq!(locked.exit_code(), 3);
 
+    let ice = IcePolicyWire {
+        stun: Vec::new(),
+        no_stun: true,
+        turn: TurnModeWire::Off,
+        relay_only: false,
+        ip_family: IpFamilyWire::Auto,
+    };
+    let listen_request = ListenRequest {
+        name: "foo".into(),
+        target: "127.0.0.1:4096".into(),
+        mode: ListenerModeWire::Exclusive,
+        max_clients: None,
+        heartbeat_ms: 100,
+        timeout_ms: 300,
+        handshake_timeout_ms: 500,
+        ice: ice.clone(),
+    };
+    let connect_request = ConnectRequest {
+        name: "foo".into(),
+        bind: None,
+        interface: None,
+        port: Some(18080),
+        allow_from: Vec::new(),
+        device: None,
+        wait_ms: 0,
+        discovery_timeout_ms: 50,
+        ice: ice.clone(),
+    };
+    for request in [
+        IpcRequest::Listen {
+            job: listen_request.clone(),
+        },
+        IpcRequest::Connect {
+            job: connect_request.clone(),
+        },
+        IpcRequest::Discover {
+            name: None,
+            discovery_timeout_ms: Some(50),
+        },
+    ] {
+        let error = client
+            .call(request)
+            .await
+            .expect_err("direct listen/connect/discover must return STORE_LOCKED");
+        assert_eq!(error.code, "STORE_LOCKED");
+        assert_eq!(error.exit_code(), 3);
+    }
+
     let wrong = client
         .call(IpcRequest::Unlock {
             passphrase: SecretText::new("WRONG-PASSPHRASE"),
@@ -813,6 +862,41 @@ async fn device_code_login_persists_encrypted_session_and_unlock_restores() {
         }
         other => panic!("expected Devices, got {other:?}"),
     }
+    let listened = client
+        .call(IpcRequest::Listen {
+            job: listen_request,
+        })
+        .await
+        .expect("listen works after unlock");
+    assert!(matches!(listened, IpcResult::JobAccepted { .. }));
+    match client
+        .call(IpcRequest::Discover {
+            name: None,
+            discovery_timeout_ms: Some(50),
+        })
+        .await
+        .expect("discover works after unlock")
+    {
+        IpcResult::Discovered { .. } => {}
+        other => panic!("expected Discovered, got {other:?}"),
+    }
+    match client
+        .call(IpcRequest::Connect {
+            job: connect_request,
+        })
+        .await
+    {
+        Ok(_) => {}
+        Err(error) => assert!(
+            !matches!(error.code.as_str(), "STORE_LOCKED" | "LOGIN_REQUIRED"),
+            "connect after unlock must not be locked/login-gated: {error:?}"
+        ),
+    }
+    let _ = client
+        .call(IpcRequest::Stop {
+            selector: mxcat_runtime::StopSelectorWire::Name { name: "foo".into() },
+        })
+        .await;
     let unlocked_json = serde_json::to_string(&unlocked).expect("json");
     assert!(!unlocked_json.contains("STORE-PASSPHRASE-SECRET-E"));
     assert!(!unlocked_json.contains("ACCESS-TOKEN-SECRET-A"));

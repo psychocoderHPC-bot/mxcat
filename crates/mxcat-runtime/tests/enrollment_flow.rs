@@ -678,6 +678,134 @@ async fn approver_removal_cancels_pending_and_revokes_derived_grants() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trust_change_cancels_pending_and_revokes_derived_grants() {
+    let mut trio = setup_trio(true).await;
+    let first = request_new_access(&mut trio).await;
+    trio.admin
+        .client
+        .call(IpcRequest::Approve {
+            request: first.request.clone(),
+        })
+        .await
+        .unwrap();
+    wait_until_grant(&trio.work.store, "NEW", "ADMIN").await;
+
+    let second = request_new_access(&mut trio).await;
+    assert_ne!(first.request, second.request);
+    wait_for_approval(&mut trio.work.client, "NEW", Some(&second.request)).await;
+
+    trio.hub.deliver_sync_control(
+        "WORK",
+        mxcat_runtime::SyncControl::TrustChanged {
+            revoked_devices: vec!["ADMIN".into()],
+            changed_devices: Vec::new(),
+        },
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let approvals = trio.work.store.load_approvals().unwrap();
+        let persisted_ok = !approvals
+            .approved_devices
+            .iter()
+            .any(|entry| entry.device_id == "NEW" || entry.device_id == "ADMIN")
+            && approvals.approvers.is_empty();
+        let synced_ok = trio.hub.approvals_synced_to("WORK").is_some_and(|synced| {
+            !synced
+                .approved_devices
+                .iter()
+                .any(|entry| entry.device_id == "NEW" || entry.device_id == "ADMIN")
+                && synced.approvers.is_empty()
+        });
+        if persisted_ok && synced_ok {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "trust change must persist and sync derived grant and approver removal"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    match trio.work.client.call(IpcRequest::Approvals).await.unwrap() {
+        IpcResult::Approvals { requests } => assert!(requests.is_empty()),
+        other => panic!("expected approvals, got {other:?}"),
+    }
+    match trio
+        .work
+        .client
+        .call(IpcRequest::ApproverList)
+        .await
+        .unwrap()
+    {
+        IpcResult::ApproverList { approvers } => assert!(approvers.is_empty()),
+        other => panic!("expected approver list, got {other:?}"),
+    }
+    let audit = trio.work.store.load_audit_log().unwrap();
+    assert!(audit.records.iter().any(|record| {
+        record.decision == AuditDecision::Cancelled
+            && record.request_id.as_deref() == Some(second.request.as_str())
+    }));
+    assert!(audit.records.iter().any(|record| {
+        record.decision == AuditDecision::Revoked
+            && record.requester_device.as_deref() == Some("NEW")
+    }));
+    assert!(audit.records.iter().any(|record| {
+        record.decision == AuditDecision::ApproverRemoved
+            && record.approver_device.as_deref() == Some("ADMIN")
+    }));
+
+    // Both devices remain Matrix-verified, but the removed approval/approver must
+    // not be re-applied when the directory is refreshed.
+    match trio.work.client.call(IpcRequest::Devices).await.unwrap() {
+        IpcResult::Devices { devices } => {
+            for device in ["NEW", "ADMIN"] {
+                let entry = devices
+                    .iter()
+                    .find(|entry| entry.device_id == device)
+                    .expect("device listed");
+                assert!(entry.verified);
+                assert!(!entry.approved, "stale approval re-applied for {device}");
+            }
+        }
+        other => panic!("expected devices, got {other:?}"),
+    }
+
+    // ADMIN still holds its stale prompt; its decision must not grant WORK.
+    let stale = wait_for_approval(&mut trio.admin.client, "NEW", Some(&second.request)).await;
+    let _ = trio
+        .admin
+        .client
+        .call(IpcRequest::Approve {
+            request: stale.request.clone(),
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        !trio
+            .work
+            .store
+            .load_approvals()
+            .unwrap()
+            .approved_devices
+            .iter()
+            .any(|entry| entry.device_id == "NEW")
+    );
+    assert!(
+        !trio
+            .work
+            .store
+            .load_audit_log()
+            .unwrap()
+            .records
+            .iter()
+            .any(|record| {
+                record.decision == AuditDecision::Approved
+                    && record.request_id.as_deref() == Some(second.request.as_str())
+            })
+    );
+    trio.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn room_protocol_spoof_label_and_unauthorized_decision_do_not_grant() {
     let mut trio = setup_trio(true).await;
     let admin_prompt = request_new_access(&mut trio).await;
