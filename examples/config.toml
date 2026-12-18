@@ -47,6 +47,13 @@ timeout_seconds = 3
 # error, warn, info, debug, or trace.
 level = "warn"
 
+[privacy]
+# When true, mxcat login refuses the general broad-scope Matrix token with
+# STRICT_ISOLATION_REFUSED and explains the dedicated-account option. mxcat
+# cannot obtain or verify a server-enforced to-device-only token; use a
+# dedicated Matrix account without personal rooms for account-level isolation.
+strict_isolation = false
+
 [profiles.work]
 # Named profile selected with --profile work or MXCAT_PROFILE=work.
 [profiles.work.ice]
@@ -64,3 +71,6 @@ timeout_seconds = 5
 
 [profiles.work.log]
 level = "info"
+
+[profiles.work.privacy]
+strict_isolation = false

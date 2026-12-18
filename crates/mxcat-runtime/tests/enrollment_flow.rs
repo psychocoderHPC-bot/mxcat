@@ -131,9 +131,14 @@ async fn setup_trio(remote_approver: bool) -> Trio {
         store.save_approvals(&approvals).unwrap();
     }
     let _ = new_fp;
-    let new = spawn_device(&env, &hub, "new", "NEW", NEW_KEY).await;
-    let work = spawn_device(&env, &hub, "work", "WORK", WORK_KEY).await;
-    let admin = spawn_device(&env, &hub, "admin", "ADMIN", ADMIN_KEY).await;
+    let mut new = spawn_device(&env, &hub, "new", "NEW", NEW_KEY).await;
+    let mut work = spawn_device(&env, &hub, "work", "WORK", WORK_KEY).await;
+    let mut admin = spawn_device(&env, &hub, "admin", "ADMIN", ADMIN_KEY).await;
+    // Populate each profile's authenticated device directory so approval
+    // prompts can display the locally known device label and fingerprint.
+    for device in [&mut new, &mut work, &mut admin] {
+        device.client.call(IpcRequest::Devices).await.unwrap();
+    }
     Trio {
         env,
         hub,
@@ -286,6 +291,26 @@ async fn remote_approver_flow_over_encrypted_enrollment_events() {
         new_prompt.confirmation_phrase.as_deref(),
         Some(phrase.as_str())
     );
+    assert_eq!(admin_prompt.account.as_deref(), Some(USER));
+    assert_eq!(admin_prompt.device_label.as_deref(), Some("new"));
+    assert_eq!(
+        admin_prompt.fingerprint.as_deref(),
+        Some(key_fingerprint(NEW_KEY).as_str())
+    );
+    assert!(admin_prompt.expires_in_ms.is_some());
+    assert_eq!(work_pending.account.as_deref(), Some(USER));
+    assert_eq!(work_pending.device_label.as_deref(), Some("new"));
+    assert_eq!(
+        work_pending.fingerprint.as_deref(),
+        Some(key_fingerprint(NEW_KEY).as_str())
+    );
+    assert_eq!(new_prompt.account.as_deref(), Some(USER));
+    assert_eq!(new_prompt.device_label.as_deref(), Some("work"));
+    assert_eq!(
+        new_prompt.fingerprint.as_deref(),
+        Some(key_fingerprint(WORK_KEY).as_str())
+    );
+    assert!(new_prompt.expires_in_ms.is_some());
 
     // Separate encrypted challenge events go to requester and approver with
     // the same bindings and phrase, but distinct logical message ids.

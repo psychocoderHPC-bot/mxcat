@@ -174,6 +174,7 @@ fn design_workflow_examples_parse() {
         Action::Login(mxcat_cli::LoginSpec {
             user: "@rene:example.org".to_string(),
             homeserver: None,
+            strict_isolation: false,
         })
     );
     let invocation = parse(&[
@@ -188,6 +189,7 @@ fn design_workflow_examples_parse() {
         Action::Login(mxcat_cli::LoginSpec {
             user: "@rene:example.org".to_string(),
             homeserver: Some("https://matrix.example.org".to_string()),
+            strict_isolation: false,
         })
     );
 
@@ -706,6 +708,7 @@ fn malformed_uris_and_identifiers_are_rejected() {
         Action::Login(mxcat_cli::LoginSpec {
             user: "@rene:example.org".to_string(),
             homeserver: Some("https://matrix.example.org:8448/base/path".to_string()),
+            strict_isolation: false,
         })
     );
 

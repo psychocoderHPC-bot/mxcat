@@ -405,3 +405,86 @@ fn error_mapping_uses_core_and_tcp_exit_codes() {
         5
     );
 }
+
+#[test]
+fn privacy_doctor_and_approval_ipc_contract_fields() {
+    let login = IpcRequest::Login {
+        user: "@you:example.org".into(),
+        homeserver: None,
+        passphrase: None,
+        strict_isolation: true,
+    };
+    let frame = RequestFrame::new(request_id("privacy-login"), login.clone());
+    let encoded = encode_frame(&frame).expect("encode login");
+    let decoded: RequestFrame = decode_frame(&encoded).expect("decode login");
+    assert_eq!(decoded, frame);
+
+    // Legacy login frames without the field remain canonical at default false.
+    let legacy = serde_json::json!({
+        "protocol": 1,
+        "id": "legacy-login",
+        "required_features": ["login.device-code.v1"],
+        "request": {"op": "login", "user": "@you:example.org"}
+    });
+    let legacy_wire = encode_frame(&legacy).expect("encode legacy");
+    let legacy_decoded: RequestFrame = decode_frame(&legacy_wire).expect("decode legacy");
+    match legacy_decoded.request {
+        IpcRequest::Login {
+            strict_isolation, ..
+        } => assert!(!strict_isolation),
+        other => panic!("expected login, got {other:?}"),
+    }
+
+    let started = IpcResult::LoginStarted {
+        scope_warning: Some(mxcat_runtime::SCOPE_WARNING.to_owned()),
+        user: "@you:example.org".into(),
+        homeserver: Some("https://matrix.example.org".into()),
+        state: "device_code_pending".into(),
+        method: Some("device_code".into()),
+        login_id: Some("login-1".into()),
+        verification_uri: Some("https://verify.example/device".into()),
+        verification_uri_complete: None,
+        user_code: Some("ABCD-1234".into()),
+        interval_ms: Some(5_000),
+        expires_at_ms: Some(10_000),
+    };
+    let started_json = serde_json::to_value(&started).expect("login started json");
+    assert_eq!(started_json["scope_warning"], mxcat_runtime::SCOPE_WARNING);
+
+    let approval = mxcat_runtime::ApprovalRequestInfo {
+        request: "req-1".into(),
+        account: Some("@you:example.org".into()),
+        device_label: Some("mxcat@laptop".into()),
+        device: "DEVICE1".into(),
+        fingerprint: Some("ABCD 1234".into()),
+        expires_in_ms: Some(60_000),
+        confirmation_phrase: Some("WORD-WORD-WORD-WORD".into()),
+    };
+    let approval_json = serde_json::to_value(&approval).expect("approval json");
+    assert_eq!(approval_json["account"], "@you:example.org");
+    assert_eq!(approval_json["device_label"], "mxcat@laptop");
+    assert_eq!(approval_json["device"], "DEVICE1");
+    assert_eq!(approval_json["fingerprint"], "ABCD 1234");
+    assert_eq!(approval_json["expires_in_ms"], 60_000);
+    let approval_body = serde_json::to_vec(&approval).expect("approval body");
+    let parsed: mxcat_runtime::ApprovalRequestInfo =
+        mxcat_runtime::ipc::parse_strict(&approval_body).expect("strict approval");
+    assert_eq!(parsed, approval);
+
+    let doctor = IpcResult::Doctor {
+        checks: vec![mxcat_runtime::DoctorCheck {
+            name: "privacy_mode".into(),
+            ok: true,
+            detail: "filtered_sync_only".into(),
+        }],
+        effective_account: Some("@you:example.org".into()),
+        privacy_mode: Some("filtered_sync_only".into()),
+        isolation_mode: Some("standard".into()),
+        token_mode: Some("broad_oauth_client_scope".into()),
+    };
+    let doctor_json = serde_json::to_value(&doctor).expect("doctor json");
+    assert_eq!(doctor_json["effective_account"], "@you:example.org");
+    assert_eq!(doctor_json["privacy_mode"], "filtered_sync_only");
+    assert_eq!(doctor_json["isolation_mode"], "standard");
+    assert_eq!(doctor_json["token_mode"], "broad_oauth_client_scope");
+}

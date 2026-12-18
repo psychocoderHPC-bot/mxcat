@@ -46,6 +46,7 @@ struct ServerState {
     polls: usize,
     cancels: usize,
     login_passphrase_seen: bool,
+    strict_isolation_seen: bool,
     expires_at_ms: u64,
 }
 
@@ -87,12 +88,27 @@ fn spawn_fake_login_server(
                             user,
                             homeserver,
                             passphrase,
+                            strict_isolation,
                         } => {
+                            if strict_isolation {
+                                state.lock().unwrap().strict_isolation_seen = true;
+                            }
                             if passphrase.is_some() {
                                 state.lock().unwrap().login_passphrase_seen = true;
                             }
                             let now = now_ms();
-                            if matches!(mode, LoginMode::Unsupported) {
+                            if strict_isolation {
+                                let mut error = mxcat_runtime::IpcError::new(
+                                    "STRICT_ISOLATION_REFUSED",
+                                    "strict server-enforced isolation was requested, but mxcat only obtains broad Matrix Client-Server login tokens; use a dedicated Matrix account without personal rooms",
+                                    mxcat_core::ExitStatus::AuthorizationDenied,
+                                    false,
+                                );
+                                error.recovery = Some(
+                                    "Use a dedicated Matrix account for account-level isolation.".into(),
+                                );
+                                IpcResponse::Error { error }
+                            } else if matches!(mode, LoginMode::Unsupported) {
                                 state.lock().unwrap().expires_at_ms = 0;
                                 IpcResponse::Error {
                                     error: mxcat_runtime::IpcError::new(
@@ -119,6 +135,7 @@ fn spawn_fake_login_server(
                                 state.lock().unwrap().expires_at_ms = expires;
                                 let result = if matches!(mode, LoginMode::BrowserPkceSuccess) {
                                     IpcResult::LoginStarted {
+                                        scope_warning: Some(mxcat_runtime::SCOPE_WARNING.to_owned()),
                                         user,
                                         homeserver: homeserver
                                             .or_else(|| Some("https://matrix.example.org".into())),
@@ -135,6 +152,7 @@ fn spawn_fake_login_server(
                                     }
                                 } else {
                                     IpcResult::LoginStarted {
+                                        scope_warning: Some(mxcat_runtime::SCOPE_WARNING.to_owned()),
                                         user,
                                         homeserver: homeserver
                                             .or_else(|| Some("https://matrix.example.org".into())),
@@ -305,14 +323,21 @@ fn login_cli_polls_and_prints_only_safe_prompt_fields() {
     let (stdout, stderr) = output_text(&output);
     assert!(stderr.is_empty(), "stderr: {stderr}");
     let events = json_lines(&stdout);
-    assert_eq!(events.len(), 2, "stdout: {stdout}");
+    assert_eq!(events.len(), 3, "stdout: {stdout}");
     assert_eq!(events[0]["event"].as_str(), Some("result"));
-    assert_eq!(events[0]["action"].as_str(), Some("login"));
-    let start_message = events[0]["message"].as_str().unwrap();
+    assert_eq!(events[0]["action"].as_str(), Some("warning"));
+    assert!(
+        events[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Matrix login grants broad Client-Server API access")
+    );
+    assert_eq!(events[1]["action"].as_str(), Some("login"));
+    let start_message = events[1]["message"].as_str().unwrap();
     assert!(start_message.contains("https://verify.example/device"));
     assert!(start_message.contains("ABCD-1234"));
-    assert_eq!(events[1]["action"].as_str(), Some("login_completed"));
-    let complete_message = events[1]["message"].as_str().unwrap();
+    assert_eq!(events[2]["action"].as_str(), Some("login_completed"));
+    let complete_message = events[2]["message"].as_str().unwrap();
     assert!(complete_message.contains("@you:example.org"));
     assert!(complete_message.contains("DEV-NEW"));
     assert_no_login_secret(&stdout);
@@ -328,6 +353,8 @@ fn login_cli_polls_and_prints_only_safe_prompt_fields() {
     assert_eq!(human.status.code(), Some(0));
     let (stdout, stderr) = output_text(&human);
     assert!(stderr.is_empty(), "stderr: {stderr}");
+    assert!(stdout.contains("warning:"));
+    assert!(stdout.contains("Matrix login grants broad Client-Server API access"));
     assert!(stdout.contains("login:"));
     assert!(stdout.contains("https://verify.example/device"));
     assert!(stdout.contains("ABCD-1234"));
@@ -347,7 +374,9 @@ fn login_cli_denial_and_expiry_exit_cleanly_without_secrets() {
     assert_eq!(denied.status.code(), Some(10));
     let (stdout, stderr) = output_text(&denied);
     let stdout_events = json_lines(&stdout);
-    assert_eq!(stdout_events[0]["action"].as_str(), Some("login"));
+    assert_eq!(stdout_events.len(), 2, "stdout: {stdout}");
+    assert_eq!(stdout_events[0]["action"].as_str(), Some("warning"));
+    assert_eq!(stdout_events[1]["action"].as_str(), Some("login"));
     let errors = json_lines(&stderr);
     assert_eq!(errors.len(), 1, "stderr: {stderr}");
     assert_eq!(errors[0]["code"].as_str(), Some("LOGIN_DENIED"));
@@ -363,7 +392,9 @@ fn login_cli_denial_and_expiry_exit_cleanly_without_secrets() {
     assert_eq!(expired.status.code(), Some(3));
     let (stdout, stderr) = output_text(&expired);
     let stdout_events = json_lines(&stdout);
-    assert_eq!(stdout_events[0]["action"].as_str(), Some("login"));
+    assert_eq!(stdout_events.len(), 2, "stdout: {stdout}");
+    assert_eq!(stdout_events[0]["action"].as_str(), Some("warning"));
+    assert_eq!(stdout_events[1]["action"].as_str(), Some("login"));
     let errors = json_lines(&stderr);
     assert_eq!(errors.len(), 1, "stderr: {stderr}");
     assert_eq!(errors[0]["code"].as_str(), Some("LOGIN_EXPIRED"));
@@ -381,6 +412,9 @@ fn login_cli_ctrl_c_cancels_pending_flow_with_exit_130() {
     let (socket, state, server) =
         spawn_fake_login_server(&rt, &env, "default", LoginMode::PendingForever);
     let session = ChildSession::spawn(&env, &["--json", "login", "--user", "@you:example.org"]);
+    let warning_line = session.wait_line(Duration::from_secs(5));
+    let warning: serde_json::Value = serde_json::from_str(&warning_line).expect("json");
+    assert_eq!(warning["action"].as_str(), Some("warning"));
     let line = session.wait_line(Duration::from_secs(5));
     let event: serde_json::Value = serde_json::from_str(&line).expect("json");
     assert_eq!(event["action"].as_str(), Some("login"));
@@ -454,13 +488,14 @@ fn login_cli_browser_pkce_prints_url_without_tokens_and_completes() {
     let (stdout, stderr) = output_text(&output);
     assert!(stderr.is_empty(), "stderr: {stderr}");
     let events = json_lines(&stdout);
-    assert_eq!(events.len(), 2, "stdout: {stdout}");
-    assert_eq!(events[0]["action"].as_str(), Some("login"));
-    let start_message = events[0]["message"].as_str().unwrap();
+    assert_eq!(events.len(), 3, "stdout: {stdout}");
+    assert_eq!(events[0]["action"].as_str(), Some("warning"));
+    assert_eq!(events[1]["action"].as_str(), Some("login"));
+    let start_message = events[1]["message"].as_str().unwrap();
     assert!(start_message.contains("browser_pkce"));
     assert!(start_message.contains("https://auth.example.org/login?state=opaque"));
     assert!(!start_message.contains("user code"));
-    assert_eq!(events[1]["action"].as_str(), Some("login_completed"));
+    assert_eq!(events[2]["action"].as_str(), Some("login_completed"));
     assert_no_login_secret(&stdout);
     assert_no_login_secret(&stderr);
     assert!(state.lock().unwrap().polls >= 2);
@@ -479,7 +514,9 @@ fn login_cli_unsupported_diagnostic_exits_without_tokens() {
     let output = env.run(&["--json", "login", "--user", "@you:example.org"]);
     assert_eq!(output.status.code(), Some(3));
     let (stdout, stderr) = output_text(&output);
-    assert!(stdout.is_empty(), "stdout: {stdout}");
+    let events = json_lines(&stdout);
+    assert_eq!(events.len(), 1, "stdout: {stdout}");
+    assert_eq!(events[0]["action"].as_str(), Some("warning"));
     let errors = json_lines(&stderr);
     assert_eq!(errors.len(), 1, "stderr: {stderr}");
     assert_eq!(errors[0]["code"].as_str(), Some("LOGIN_UNSUPPORTED"));
@@ -491,6 +528,68 @@ fn login_cli_unsupported_diagnostic_exits_without_tokens() {
             .contains("device-code")
     );
     assert_no_login_secret(&stderr);
+    server.abort();
+    let _ = std::fs::remove_file(socket);
+}
+
+#[test]
+fn login_cli_strict_isolation_refuses_generic_token_with_dedicated_account_guidance() {
+    let env = TestEnv::new();
+    let rt = build_rt();
+    let (socket, state, server) = spawn_fake_login_server(&rt, &env, "default", LoginMode::Success);
+    let direct = env.run(&[
+        "--json",
+        "login",
+        "--user",
+        "@you:example.org",
+        "--strict-isolation",
+    ]);
+    assert_eq!(
+        direct.status.code(),
+        Some(10),
+        "stderr: {}",
+        output_text(&direct).1
+    );
+    let (stdout, stderr) = output_text(&direct);
+    let events = json_lines(&stdout);
+    assert_eq!(events.len(), 1, "stdout: {stdout}");
+    assert_eq!(events[0]["action"].as_str(), Some("warning"));
+    let errors = json_lines(&stderr);
+    assert_eq!(errors.len(), 1, "stderr: {stderr}");
+    assert_eq!(errors[0]["code"].as_str(), Some("STRICT_ISOLATION_REFUSED"));
+    assert_eq!(errors[0]["exit_status"].as_i64(), Some(10));
+    assert!(
+        errors[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("dedicated Matrix account")
+    );
+    assert!(state.lock().unwrap().strict_isolation_seen);
+    assert_no_login_secret(&stdout);
+    assert_no_login_secret(&stderr);
+
+    state.lock().unwrap().strict_isolation_seen = false;
+    let config_dir = env.config_home.join("mxcat");
+    std::fs::create_dir_all(&config_dir).expect("create config dir");
+    let config_path = config_dir.join("config.toml");
+    std::fs::write(&config_path, "[privacy]\nstrict_isolation = true\n").expect("write config");
+    let from_config = env.run(&[
+        "--config",
+        config_path.to_str().unwrap(),
+        "--json",
+        "login",
+        "--user",
+        "@you:example.org",
+    ]);
+    assert_eq!(
+        from_config.status.code(),
+        Some(10),
+        "stderr: {}",
+        output_text(&from_config).1
+    );
+    let errors = json_lines(&output_text(&from_config).1);
+    assert_eq!(errors[0]["code"].as_str(), Some("STRICT_ISOLATION_REFUSED"));
+    assert!(state.lock().unwrap().strict_isolation_seen);
     server.abort();
     let _ = std::fs::remove_file(socket);
 }

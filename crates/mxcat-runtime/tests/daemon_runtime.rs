@@ -657,6 +657,7 @@ async fn account_binding_and_logout_keep_policy_and_approvals() {
             user: "@other:example.org".into(),
             homeserver: None,
             passphrase: None,
+            strict_isolation: false,
         })
         .await
         .unwrap_err();
@@ -667,6 +668,7 @@ async fn account_binding_and_logout_keep_policy_and_approvals() {
             user: "@test:example.org".into(),
             homeserver: None,
             passphrase: None,
+            strict_isolation: false,
         })
         .await
         .unwrap();

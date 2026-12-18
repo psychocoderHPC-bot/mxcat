@@ -94,9 +94,9 @@ Command-specific arguments and options:
 
 | Command | Arguments and options |
 |---|---|
-| `login` | Required `-u/--user MATRIX_ID` (full `@local:server` Matrix ID). Optional `--homeserver HTTPS_URL` (HTTPS only, no credentials/query/fragment, host equal to the server-name host or a subdomain; skips well-known). Queries `auth_metadata`: prefers device-code, falls back to browser PKCE with a loopback callback, rejects legacy SSO/unavailable methods with `LOGIN_UNSUPPORTED`. |
+| `login` | Required `-u/--user MATRIX_ID` (full `@local:server` Matrix ID). Optional `--homeserver HTTPS_URL` (HTTPS only, no credentials/query/fragment, host equal to the server-name host or a subdomain; skips well-known). Optional `--strict-isolation` requests strict server-enforced isolation; mxcat refuses the broad-scope token before authorization with `STRICT_ISOLATION_REFUSED` (exit 10) and explains the dedicated-account option. Queries `auth_metadata`: prefers device-code, falls back to browser PKCE with a loopback callback, rejects legacy SSO/unavailable methods with `LOGIN_UNSUPPORTED`. Emits the broad OAuth scope warning before the passphrase prompt and authorization. |
 | `devices` | No command options. Lists own device IDs, labels, verification, mxcat approval state, and short fingerprints. |
-| `trust` | Required `-d/--device ID`. Requires a known Matrix-verified device and pins its key after the local user selects the device ID. |
+| `trust` | Required `-d/--device ID`. Emits the broad OAuth scope warning before pinning, requires a known Matrix-verified device, and pins its key after the local user selects the device ID. |
 | `revoke` | Required `-d/--device ID`. Revokes local approval, persists approvals, and closes active sessions for that peer. |
 | `verify` | Required `-d/--device ID`. Starts Matrix SAS verification toward an existing verified same-account device, displays SAS emoji/decimal symbols only on the controlling terminal, prompts `Matches the other device? [y/N]` with echo disabled, sends explicit confirm or mismatch, waits for completion and refreshes device state. Never auto-confirms; JSON mode omits SAS symbols and requires a terminal for confirmation. Ctrl+C cancels (exit 130). |
 | `discover` | Optional positional `NAME` or `-n/--name NAME`, never both; neither lists all available services. Optional `--discovery-timeout DURATION` (default `3s`). |
@@ -106,15 +106,17 @@ Command-specific arguments and options:
 | `stop` | Exactly one of `-n/--name NAME` or `--job JOB`; never both. Ambiguous name selection lists job IDs and exits 5. |
 | `daemon` | No command options. Runs the per-profile engine in the foreground. |
 | `logout` | No command options. Cancels profile jobs, attempts server logout, erases local credentials, and reports incomplete remote invalidation. |
-| `doctor` | Optional `--network`. Offline checks by default: profile, state directory, credentials/locked store, approvals, authorization policy, config path, and skipped network line. `--network` attempts an authenticated Matrix homeserver probe (`whoami`) through a live session; it does not probe STUN/TURN. |
+| `doctor` | Optional `--network`. Offline checks by default: profile, state directory, credentials/locked store, approvals, authorization policy, explicit config path, effective account, privacy mode, isolation mode, token mode, and skipped network line. `--network` attempts an authenticated Matrix homeserver probe (`whoami`) through a live session; it does not probe STUN/TURN. |
 | `completions` | Required `--shell bash|zsh|fish`. Writes the completion script to stdout. |
 | `approver add` | Required `-d/--device ID`. Requires an already locally trusted, Matrix-verified device. |
 | `approver list` | No subcommand options. Lists configured approver device IDs. |
 | `approver remove` | Required `-d/--device ID`. Removes the approver, invalidates its pending requests, and revokes grants derived from it by default. |
 | `request-access` | Required `-d/--device ID`. Requires an attached live Matrix session, a locally trusted target device, and a local device key; sends a validated enrollment request over encrypted to-device enrollment events. Live delivery is unverified. |
-| `approvals` | Lists bounded pending enrollment requests with expiry. |
+| `approvals` | Lists bounded pending enrollment requests with the effective account, device label, device ID, short fingerprint, expiry and confirmation phrase. |
 | `approve` | Required `--request REQUEST_ID`. Rechecks requester verification and key fingerprint before persisting a non-delegable grant, sends confirmation, and appends an audit record. |
 | `deny` | Required `--request REQUEST_ID`. Removes a pending request, attempts a denial message, and appends an audit record. |
+
+The `approvals` output displays each pending prompt's effective Matrix account, device label, device ID, short key fingerprint, remaining expiry and confirmation phrase; the same fields are carried in the `ApprovalRequestInfo` IPC result and are not written to logs.
 
 Delegated enrollment is wired over single-recipient encrypted enrollment events with authenticated sender user/key/verification, recipient, deduplication, and schema checks; the engine enforces the verified same-account enrollment-request exception, named approver authority, challenge/expiry/single-use checks, and approve/deny decisions. Loopback tests cover the remote approver flow, but live homeserver delivery is unverified and the production backend fails closed without an attached live session. Enrollment, approval, denial, approver add/remove, revocation, expiry, and cancellation decisions append to private `audit.json` (max 512 records, timestamps/decisions/identifiers only; no secrets).
 
@@ -147,7 +149,7 @@ Settings are resolved per invocation in increasing priority:
 
 Config path and profile are selected before reading configuration: `-c/--config` overrides `MXCAT_CONFIG`, otherwise `$XDG_CONFIG_HOME/mxcat/config.toml` (or `$HOME/.config/mxcat/config.toml`); `--profile` overrides `MXCAT_PROFILE`, otherwise `default`. An explicitly selected missing config file is an error; a missing default config file is ignored. Malformed TOML, unknown fields, invalid values, and a malformed effective timer combination are rejected with exit 2.
 
-Top-level `[ice]`, `[session]`, `[discovery]`, and `[log]` define the built-in `default` profile. Named profiles live under `[profiles.<name>]` with the same nested tables. A named profile does not inherit top-level tables; include its desired fields explicitly. Defining both top-level tables and `[profiles.default]` is an error.
+Top-level `[ice]`, `[session]`, `[discovery]`, `[log]`, and `[privacy]` define the built-in `default` profile. Named profiles live under `[profiles.<name>]` with the same nested tables. A named profile does not inherit top-level tables; include its desired fields explicitly. Defining both top-level tables and `[profiles.default]` is an error.
 
 Environment overrides allowed by the resolver:
 
@@ -192,6 +194,10 @@ timeout_seconds = 3
 # error, warn, info, debug, or trace.
 level = "warn"
 
+[privacy]
+# true refuses the general broad-scope login token with STRICT_ISOLATION_REFUSED.
+strict_isolation = false
+
 [profiles.work]
 # Named profiles are independent of the top-level tables.
 [profiles.work.ice]
@@ -209,9 +215,12 @@ timeout_seconds = 5
 
 [profiles.work.log]
 level = "info"
+
+[profiles.work.privacy]
+strict_isolation = false
 ```
 
-TOML fields ending in `_seconds` take integer seconds and must be positive except `wait_seconds`, which may be zero. Unknown tables or fields are rejected. Secrets, device pins, and tokens do not belong in configuration files or environment variables. See [examples/config.toml](../examples/config.toml).
+TOML fields ending in `_seconds` take integer seconds and must be positive except `wait_seconds`, which may be zero. `privacy.strict_isolation` is a boolean; when true, `mxcat login` refuses the general broad-scope Matrix token before authorization with `STRICT_ISOLATION_REFUSED` (exit 10) and explains the dedicated-account option. The explicit `login --strict-isolation` flag also enables this refusal. Unknown tables or fields are rejected. Secrets, device pins, and tokens do not belong in configuration files or environment variables. See [examples/config.toml](../examples/config.toml).
 
 ## Exit statuses and stable error codes
 
@@ -226,7 +235,7 @@ TOML fields ending in `_seconds` take integer seconds and must be positive excep
 | 7 | Negotiation or network failure | `NO_ICE_PATH`, `NEGOTIATION_FAILED`, `NETWORK_FAILURE`, `TARGET_RESOLUTION_FAILED`, `MATRIX_BACKEND_UNAVAILABLE`, `MATRIX_BACKEND_FAILURE`, `VERIFICATION_TIMEOUT`. Permit configured UDP/TURN, fix listener DNS, retry verification while the peer is online, or test on a LAN with `--no-stun --turn off`. |
 | 8 | Local socket failure | `ADDRESS_IN_USE`, `BIND_ADDRESS_REQUIRED`, `BIND_NOT_LOCAL`, `LOCAL_SOCKET_FAILURE`. Choose another local port, explicit `--bind`, or correct local address/interface. |
 | 9 | Daemon or storage failure | `DAEMON_FAILURE`, `STORAGE_FAILURE`, `IPC_FAILURE`, `RUNTIME_FAILURE`, unknown codes; also `doctor` check failures. Run `mxcat doctor`, fix private path ownership/permissions (0700/0600), or restart the daemon. |
-| 10 | Session authorization denied or unsupported | `AUTH_DENIED`, `AUTH_UNSUPPORTED`, `LOGIN_DENIED`, `LOGIN_ACCOUNT_MISMATCH`, `VERIFICATION_DENIED`, `VERIFICATION_UNSUPPORTED`, `VERIFICATION_MISMATCH`, `VERIFICATION_CANCELLED`, `VERIFICATION_INTERACTIVE_REQUIRED`. Verify/approve the device; v1 supports only `device-v1`, login denial stores no session, and SAS verification never auto-confirms. |
+| 10 | Session authorization denied or unsupported | `AUTH_DENIED`, `AUTH_UNSUPPORTED`, `LOGIN_DENIED`, `LOGIN_ACCOUNT_MISMATCH`, `STRICT_ISOLATION_REFUSED`, `VERIFICATION_DENIED`, `VERIFICATION_UNSUPPORTED`, `VERIFICATION_MISMATCH`, `VERIFICATION_CANCELLED`, `VERIFICATION_INTERACTIVE_REQUIRED`. Verify/approve the device; v1 supports only `device-v1`, login denial stores no session, strict isolation refuses broad-scope tokens with dedicated-account guidance, and SAS verification never auto-confirms. |
 | 130 | Interrupted foreground command | `INTERRUPTED`, `CANCELLED` (Ctrl+C/SIGTERM on foreground command, login, verification, or attach flow). Rerun when ready. |
 
 Errors print a stable code, message, recovery action, and exit status. In JSON mode the error is an `error` event on stderr with the same `exit_status` field. Unknown error codes fall back to exit 9.
@@ -251,7 +260,7 @@ Examples matching the implemented serializer:
 {"schema":1,"event":"error","code":"BUSY","message":"exclusive listener is busy","recovery":"Wait with `--wait DURATION`, use `--multi` on the listener, or stop the existing job.","exit_status":6}
 ```
 
-Login in JSON mode emits a `result` event with `action: "login"` containing the safe verification URL, user code, optional complete URL, poll interval and expiry, then `login_completed` on success. Pending polls are not emitted as separate events by the CLI loop. The internal device code, tokens, OAuth session JSON, and store passphrase are never placed in any event or log.
+`login` and `trust` emit a `result` event with `action: "warning"` containing the broad OAuth scope warning before their normal result; human mode prints the same warning as `warning: ...` on stdout. The warning is shown even with `--quiet` or redirected output and requires no terminal response. Login in JSON mode then emits a `result` event with `action: "login"` containing the safe verification URL, user code, optional complete URL, poll interval and expiry, then `login_completed` on success. Pending polls are not emitted as separate events by the CLI loop. The internal device code, tokens, OAuth session JSON, and store passphrase are never placed in any event or log.
 
 SAS verification JSON mode emits safe `verify_waiting`, `verify_prompt`, `verify`, and `verify_cancelled` result actions without emoji or decimal values. Prompts and SAS symbols stay on the controlling terminal, and no confirmation is sent without an explicit terminal answer.
 
@@ -278,7 +287,9 @@ Job ownership and foreground behavior:
 
 ## Login, device code, browser PKCE, passphrase, and unlock flows
 
-`mxcat login --user MATRIX_ID [--homeserver HTTPS_URL]`:
+`mxcat login --user MATRIX_ID [--homeserver HTTPS_URL] [--strict-isolation]`:
+
+Before any authorization, the CLI prints the broad OAuth scope warning as a warning result event in JSON mode or `warning: ...` on stdout in human mode; it is shown even for non-interactive/redirected output and requires no terminal confirmation. When `--strict-isolation` is supplied or `[privacy] strict_isolation = true` is selected, the daemon refuses the general broad-scope Matrix token before starting authorization with `STRICT_ISOLATION_REFUSED` (exit 10) and recovery text directing the user to a dedicated Matrix account without personal rooms; no session is stored or authorization started. The `login_started` IPC result also carries the warning text.
 
 1. The CLI prompts for the profile store passphrase on `/dev/tty` with echo disabled (`Matrix profile store passphrase:`) and sends it only over peer-verified local IPC. An empty entry or unavailable `/dev/tty` sends no passphrase; a fresh production login without a passphrase fails because the SDK store needs a passphrase.
 2. The daemon validates the full Matrix ID and optional HTTPS homeserver URL. By default the homeserver is resolved through `https://<server-name>/.well-known/matrix/client` with HTTPS base URL validation. An explicit override must be HTTPS without credentials/query/fragment, normalized, and have a host equal to the Matrix server-name host or a subdomain beneath it; it skips the well-known request, the SDK is built with well-known lookup disabled, and the effective client homeserver must match the approved base URL. Login reports the resolved homeserver URL. Live override behavior is unverified.
@@ -309,7 +320,7 @@ Unlock and restore:
 
 `mxcat daemon` runs the engine in the foreground for debugging or service management. It opens the profile store with a locked deferred passphrase provider, starts the daemon singleton lock/socket, restores approvals, policies, and (only after unlock) credentials, and exits on signal or after 60 seconds idle without jobs. It does not install systemd units.
 
-`mxcat doctor` sends offline checks to the daemon: valid profile name, private state directory, credentials status (locked store is reported as a failed check), approvals validity, authorization policy validity (`device-v1`; unknown/TOTP policy fails), explicit config path existence/private permissions when selected, and a network line. It does not report the effective account or privacy mode. Without `--network`, the network check is marked skipped. With `--network`, the backend attempts an authenticated homeserver operation (`whoami`) through a live Matrix session; it does not probe STUN or TURN. Any failed check yields exit status 9 with a trailing `STORAGE_FAILURE` error event; all checks passing yields 0. A locked store fails `doctor` until the profile is unlocked by a command that prompts for the passphrase or by logging in.
+`mxcat doctor` sends offline checks to the daemon: valid profile name, private state directory, credentials status (locked store is reported as a failed check), approvals validity, authorization policy validity (`device-v1`; unknown/TOTP policy fails), explicit config path existence/private permissions when selected, effective account (account/device/homeserver when readable, locked or not logged in otherwise), privacy mode (`filtered_sync_only; plaintext_room_fallback_disabled=true; server_enforced_isolation=false; dedicated_account_recommended=true`), isolation mode (`standard; strict_isolation=unsupported_refused; dedicated_account_recommended=true`), token mode (`broad_oauth_client_scope` for `urn:matrix:client:api:*`), and a network line. The same fields are returned as structured IPC fields (`effective_account`, `privacy_mode`, `isolation_mode`, `token_mode`) and appear in the human and JSON `doctor` result message. Without `--network`, the network check is marked skipped. With `--network`, the backend attempts an authenticated homeserver operation (`whoami`) through a live Matrix session; it does not probe STUN or TURN. Any failed check yields exit status 9 with a trailing `STORAGE_FAILURE` error event; all checks passing yields 0. A locked store fails `doctor` until the profile is unlocked by a command that prompts for the passphrase or by logging in.
 
 After login, restore/unlock, or live start, the daemon runs one filtered classic sync owner: it installs protocol/enrollment and device-list subscriptions before the first sync, revalidates the canonical room/presence/account-data exclusion on every request, backs off transient failures, emits typed sync-failure/restored/trust events (new admissions stop for at most a bounded 120-second grace period), refreshes trust on restore and device updates, and stops sync/admissions on a privacy violation until a fresh store is used. Live homeserver request shape/enforcement is unverified.
 

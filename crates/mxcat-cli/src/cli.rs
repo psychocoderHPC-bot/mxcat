@@ -308,6 +308,8 @@ pub struct LoginSpec {
     pub user: String,
     /// Optional validated HTTPS homeserver URL.
     pub homeserver: Option<String>,
+    /// Request strict server-enforced isolation and refuse broad-scope tokens.
+    pub strict_isolation: bool,
 }
 
 /// Normalized discovery arguments.
@@ -660,7 +662,11 @@ pub fn normalize(cli: Cli) -> Result<ParsedInvocation, CliError> {
                 .as_deref()
                 .map(validate_homeserver_url)
                 .transpose()?;
-            Action::Login(LoginSpec { user, homeserver })
+            Action::Login(LoginSpec {
+                user,
+                homeserver,
+                strict_isolation: args.strict_isolation,
+            })
         }
         ActionCommand::Devices => Action::Devices,
         ActionCommand::Trust(args) => Action::Trust {

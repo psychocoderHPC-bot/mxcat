@@ -51,6 +51,8 @@ pub const FEATURE_ENROLLMENT_V1: &str = "enrollment.v1";
 pub const FEATURE_ATTACH_V1: &str = "attach.v1";
 /// Mandatory capability for interactive device-code login, polling and unlock.
 pub const FEATURE_LOGIN_DEVICE_CODE_V1: &str = "login.device-code.v1";
+/// Broad Matrix OAuth scope warning disclosed before login/trust authorization.
+pub const SCOPE_WARNING: &str = mxcat_matrix::privacy::SCOPE_WARNING;
 /// Mandatory capability for interactive SAS device verification commands.
 pub const FEATURE_VERIFY_SAS_V1: &str = "verify.sas.v1";
 
@@ -469,6 +471,9 @@ pub enum IpcRequest {
         /// Optional profile store passphrase sent only over peer-verified local IPC.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         passphrase: Option<SecretText>,
+        /// Request strict server-enforced isolation; refuse a general broad-scope token.
+        #[serde(default, skip_serializing_if = "is_false")]
+        strict_isolation: bool,
     },
     /// Poll one pending device-code login flow.
     LoginPoll {
@@ -645,6 +650,7 @@ impl IpcRequest {
                 user,
                 homeserver,
                 passphrase,
+                strict_isolation: _,
             } => {
                 validate_short_text(user, 255, "user")?;
                 if let Some(server) = homeserver {
@@ -1112,8 +1118,17 @@ pub struct DoctorCheck {
 pub struct ApprovalRequestInfo {
     /// Request ID.
     pub request: String,
-    /// Requester device ID.
+    /// Matrix account that owns the approval prompt (display only, never logged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// Requester/listener device display label from the local directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_label: Option<String>,
+    /// Requester/target device ID.
     pub device: String,
+    /// Short device key fingerprint displayed with the prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
     /// Optional remaining lifetime in milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_in_ms: Option<u64>,
@@ -1181,6 +1196,9 @@ pub enum IpcResult {
     },
     /// Login flow started.
     LoginStarted {
+        /// Broad OAuth scope warning disclosed before authorization.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope_warning: Option<String>,
         /// Matrix user.
         user: String,
         /// Optional homeserver.
@@ -1349,6 +1367,18 @@ pub enum IpcResult {
     Doctor {
         /// Check results.
         checks: Vec<DoctorCheck>,
+        /// Effective Matrix account when readable, else `None`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effective_account: Option<String>,
+        /// Effective sync privacy mode label.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        privacy_mode: Option<String>,
+        /// Effective isolation mode label and strict-isolation policy.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        isolation_mode: Option<String>,
+        /// Effective Matrix token mode label.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token_mode: Option<String>,
     },
     /// Delegated approver list.
     ApproverList {
@@ -1470,8 +1500,17 @@ pub enum IpcEvent {
     ApprovalPending {
         /// Request ID.
         request: String,
+        /// Matrix account label for local display (never logged).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
+        /// Device display label from the local directory.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_label: Option<String>,
         /// Requester device ID.
         device: String,
+        /// Device key fingerprint.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fingerprint: Option<String>,
         /// Optional remaining lifetime.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expires_in_ms: Option<u64>,

@@ -137,6 +137,14 @@ pub struct ResolvedLogConfig {
     pub no_color: bool,
 }
 
+/// Effective privacy/isolation policy selected from configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedPrivacyConfig {
+    /// Request strict server-enforced isolation at login; broad-scope tokens
+    /// are refused with dedicated-account guidance.
+    pub strict_isolation: bool,
+}
+
 /// Effective settings for one invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedSettings {
@@ -161,6 +169,8 @@ pub struct ResolvedSettings {
     pub wait: DurationMs,
     /// Effective discovery round timeout.
     pub discovery_timeout: DurationMs,
+    /// Effective privacy/isolation policy.
+    pub privacy: ResolvedPrivacyConfig,
     /// Effective logging and color configuration.
     pub log: ResolvedLogConfig,
 }
@@ -195,6 +205,9 @@ impl ResolvedInvocation {
             Action::Discover(spec) => {
                 spec.discovery_timeout = self.settings.discovery_timeout;
             }
+            Action::Login(spec) if self.settings.privacy.strict_isolation => {
+                spec.strict_isolation = true;
+            }
             _ => {}
         }
         action
@@ -211,6 +224,7 @@ struct PartialSettings {
     wait: Option<DurationMs>,
     discovery_timeout: Option<DurationMs>,
     log_level: Option<LogLevel>,
+    strict_isolation: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -408,6 +422,7 @@ pub fn resolve_invocation_with_env(
         env_settings.no_color.unwrap_or(false)
     };
 
+    let strict_isolation = toml_settings.strict_isolation.unwrap_or(false);
     let settings = ResolvedSettings {
         profile,
         config_path,
@@ -419,6 +434,7 @@ pub fn resolve_invocation_with_env(
         handshake_timeout,
         wait,
         discovery_timeout,
+        privacy: ResolvedPrivacyConfig { strict_isolation },
         log: ResolvedLogConfig {
             verbose: invocation.log.verbose,
             quiet: invocation.log.quiet,
@@ -582,6 +598,10 @@ fn parse_config_table(table: &toml::Table, profile: &str) -> Result<PartialSetti
                 top_defined = true;
                 apply_log_table(require_table(value, "log")?, &mut top)?;
             }
+            "privacy" => {
+                top_defined = true;
+                apply_privacy_table(require_table(value, "privacy")?, &mut top)?;
+            }
             "profiles" => {
                 profiles_table = Some(require_table(value, "profiles")?);
             }
@@ -651,6 +671,12 @@ fn parse_profile_table(table: &toml::Table, profile: &str) -> Result<PartialSett
             "log" => {
                 apply_log_table(
                     require_table(value, &format!("profiles.{profile}.log"))?,
+                    &mut out,
+                )?;
+            }
+            "privacy" => {
+                apply_privacy_table(
+                    require_table(value, &format!("profiles.{profile}.privacy"))?,
                     &mut out,
                 )?;
             }
@@ -753,6 +779,23 @@ fn apply_discovery_table(
             }
             other => {
                 return Err(config_invalid(format!("unknown field `discovery.{other}`")));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn apply_privacy_table(table: &toml::Table, out: &mut PartialSettings) -> Result<(), ConfigError> {
+    for (key, value) in table {
+        match key.as_str() {
+            "strict_isolation" => {
+                let flag = value.as_bool().ok_or_else(|| {
+                    config_invalid("`privacy.strict_isolation` must be a boolean")
+                })?;
+                out.strict_isolation = Some(flag);
+            }
+            other => {
+                return Err(config_invalid(format!("unknown field `privacy.{other}`")));
             }
         }
     }

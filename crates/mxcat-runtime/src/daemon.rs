@@ -130,6 +130,8 @@ pub enum EngineCommand {
         homeserver: Option<String>,
         /// Optional profile store passphrase from peer-verified local IPC.
         passphrase: Option<SecretText>,
+        /// Request strict server-enforced isolation and refuse broad-scope tokens.
+        strict_isolation: bool,
     },
     /// Poll one pending device-code login flow.
     LoginPoll {
@@ -1094,6 +1096,7 @@ impl IpcConnectionHandler for DaemonHandler {
                     user,
                     homeserver,
                     passphrase,
+                    strict_isolation,
                 } => {
                     if let Some(bound) = &self.state.bound_account
                         && bound != &user
@@ -1113,6 +1116,7 @@ impl IpcConnectionHandler for DaemonHandler {
                                     user,
                                     homeserver,
                                     passphrase,
+                                    strict_isolation,
                                 },
                             )
                             .await

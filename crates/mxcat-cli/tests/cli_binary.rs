@@ -91,6 +91,43 @@ fn assert_error_json(output: &ProcessOutput, code: &str, exit: i32) -> Value {
     event
 }
 
+fn assert_error_json_with_warning(output: &ProcessOutput, code: &str, exit: i32) -> Value {
+    assert_eq!(
+        output.status.code(),
+        Some(exit),
+        "unexpected exit: {}",
+        output_text(output).1
+    );
+    let (stdout, stderr) = output_text(output);
+    let stdout_events = json_lines(&stdout);
+    assert_eq!(stdout_events.len(), 1, "expected warning stdout: {stdout}");
+    assert_eq!(stdout_events[0]["event"].as_str(), Some("result"));
+    assert_eq!(stdout_events[0]["action"].as_str(), Some("warning"));
+    assert!(
+        stdout_events[0]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("Matrix login grants broad"))
+    );
+    let events = json_lines(&stderr);
+    assert_eq!(events.len(), 1, "stderr: {stderr}");
+    let event = events[0].clone();
+    assert_eq!(event["schema"].as_u64(), Some(1));
+    assert_eq!(event["event"].as_str(), Some("error"));
+    assert_eq!(event["code"].as_str(), Some(code));
+    assert_eq!(event["exit_status"].as_i64(), Some(i64::from(exit)));
+    assert!(
+        event["message"]
+            .as_str()
+            .is_some_and(|message| !message.is_empty())
+    );
+    assert!(
+        event["recovery"]
+            .as_str()
+            .is_some_and(|recovery| !recovery.is_empty())
+    );
+    event
+}
+
 fn assert_no_secret(text: &str) {
     for marker in [
         "SECRETVALUE123",
@@ -421,8 +458,20 @@ fn mock_daemon_commands_json_human_and_exit_mapping() {
     assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
 
     let login = env.run(&["--json", "login", "--user", "@you:example.org"]);
-    let event = assert_result_json(&login, "login");
-    let message = event["message"].as_str().unwrap();
+    assert_eq!(login.status.code(), Some(0));
+    let (login_stdout, login_stderr) = output_text(&login);
+    assert!(login_stderr.is_empty(), "stderr: {login_stderr}");
+    let login_events = json_lines(&login_stdout);
+    assert_eq!(login_events.len(), 2, "stdout: {login_stdout}");
+    assert_eq!(login_events[0]["action"].as_str(), Some("warning"));
+    assert!(
+        login_events[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("broad Client-Server API access")
+    );
+    assert_eq!(login_events[1]["action"].as_str(), Some("login"));
+    let message = login_events[1]["message"].as_str().unwrap();
     assert!(message.contains("@you:example.org"));
     assert!(message.contains("not exposed"));
     assert!(!message.contains("token"));
@@ -432,12 +481,14 @@ fn mock_daemon_commands_json_human_and_exit_mapping() {
     assert_eq!(login_human.status.code(), Some(0));
     let (stdout, stderr) = output_text(&login_human);
     assert!(stderr.is_empty());
+    assert!(stdout.contains("warning:"));
+    assert!(stdout.contains("broad Client-Server API access"));
     assert!(stdout.contains("login:"));
     assert!(stdout.contains("@you:example.org"));
     assert!(stdout.contains("verification URL"));
 
     let login_fail = env.run(&["--json", "login", "--user", "@fail:example.org"]);
-    assert_error_json(&login_fail, "MATRIX_BACKEND_UNAVAILABLE", 7);
+    assert_error_json_with_warning(&login_fail, "MATRIX_BACKEND_UNAVAILABLE", 7);
 
     let devices = env.run(&["--json", "devices"]);
     let event = assert_result_json(&devices, "devices");
@@ -453,14 +504,25 @@ fn mock_daemon_commands_json_human_and_exit_mapping() {
     assert!(stdout.contains("WORK_ID"));
 
     let trust = env.run(&["--json", "trust", "--device", "WORK_ID"]);
-    let event = assert_result_json(&trust, "trust");
-    assert!(event["message"].as_str().unwrap().contains("WORK_ID"));
+    assert_eq!(trust.status.code(), Some(0));
+    let (trust_stdout, trust_stderr) = output_text(&trust);
+    assert!(trust_stderr.is_empty(), "stderr: {trust_stderr}");
+    let trust_events = json_lines(&trust_stdout);
+    assert_eq!(trust_events.len(), 2, "stdout: {trust_stdout}");
+    assert_eq!(trust_events[0]["action"].as_str(), Some("warning"));
+    assert_eq!(trust_events[1]["action"].as_str(), Some("trust"));
+    assert!(
+        trust_events[1]["message"]
+            .as_str()
+            .unwrap()
+            .contains("WORK_ID")
+    );
     let trust_fail = env.run(&["--json", "trust", "--device", "UNVERIFIED"]);
-    assert_error_json(&trust_fail, "TRUST_REQUIRED", 3);
+    assert_error_json_with_warning(&trust_fail, "TRUST_REQUIRED", 3);
     let trust_human = env.run(&["trust", "--device", "UNVERIFIED"]);
     assert_eq!(trust_human.status.code(), Some(3));
     let (stdout, stderr) = output_text(&trust_human);
-    assert!(stdout.is_empty());
+    assert!(stdout.contains("warning:"));
     assert!(stderr.contains("error [TRUST_REQUIRED]"));
     assert!(stderr.contains("recovery:"));
 
@@ -503,6 +565,10 @@ fn mock_daemon_commands_json_human_and_exit_mapping() {
     let message = event["message"].as_str().unwrap();
     assert!(message.contains("ok profile"));
     assert!(message.contains("network: skipped"));
+    assert!(message.contains("account: @you:example.org"));
+    assert!(message.contains("privacy_mode: filtered_sync_only"));
+    assert!(message.contains("isolation_mode: standard"));
+    assert!(message.contains("token_mode: broad_oauth_client_scope"));
     let doctor_network = env.run(&["--json", "doctor", "--network"]);
     let event = assert_result_json(&doctor_network, "doctor");
     assert!(
@@ -516,6 +582,8 @@ fn mock_daemon_commands_json_human_and_exit_mapping() {
     let (stdout, stderr) = output_text(&doctor_human);
     assert!(stderr.is_empty());
     assert!(stdout.contains("doctor:") && stdout.contains("ok profile"));
+    assert!(stdout.contains("account: @you:example.org"));
+    assert!(stdout.contains("privacy_mode: filtered_sync_only"));
 
     let approver_add = env.run(&["--json", "approver", "add", "--device", "ADMIN1"]);
     let event = assert_result_json(&approver_add, "approver-add");
@@ -542,6 +610,30 @@ fn mock_daemon_commands_json_human_and_exit_mapping() {
     let event = assert_result_json(&approvals, "approvals");
     let message = event["message"].as_str().unwrap();
     assert!(message.contains("req-123") && message.contains("NEW_ID"));
+    assert!(message.contains("account=@you:example.org"));
+    assert!(message.contains("device_label=mxcat@home"));
+    assert!(message.contains("fingerprint=EFGH 5678"));
+    assert!(message.contains("expires_in_ms=60000"));
+    let approvals_human = env.run(&["approvals"]);
+    assert_eq!(approvals_human.status.code(), Some(0));
+    let (stdout, stderr) = output_text(&approvals_human);
+    assert!(stderr.is_empty());
+    assert!(stdout.contains("account=@you:example.org"));
+    assert!(stdout.contains("device_label=mxcat@home"));
+    assert!(stdout.contains("fingerprint=EFGH 5678"));
+    let approval_log = env.base.join("approvals.log");
+    let approvals_logged = env.run(&[
+        "--log-level",
+        "debug",
+        "--log-file",
+        approval_log.to_str().unwrap(),
+        "--json",
+        "approvals",
+    ]);
+    assert_eq!(approvals_logged.status.code(), Some(0));
+    let log_contents = fs::read_to_string(&approval_log).unwrap_or_default();
+    assert!(!log_contents.contains("@you:example.org"));
+    assert!(!log_contents.contains("mxcat@home"));
     let approve = env.run(&["--json", "approve", "--request", "req-123"]);
     let event = assert_result_json(&approve, "approve");
     assert!(event["message"].as_str().unwrap().contains("req-123"));
@@ -750,7 +842,7 @@ fn production_live_matrix_errors_are_clean() {
     let paths = env.paths("default");
 
     let login = env.run(&["--json", "login", "--user", "@you:example.org"]);
-    let event = assert_error_json(&login, "MATRIX_BACKEND_UNAVAILABLE", 7);
+    let event = assert_error_json_with_warning(&login, "MATRIX_BACKEND_UNAVAILABLE", 7);
     assert_no_secret(event["message"].as_str().unwrap());
     assert_no_secret(event["recovery"].as_str().unwrap());
     let (_, stderr) = output_text(&login);
@@ -765,6 +857,8 @@ fn production_live_matrix_errors_are_clean() {
     let message = event["message"].as_str().unwrap();
     assert!(message.contains("ok profile"));
     assert!(message.contains("network: skipped"));
+    assert!(message.contains("account: none (not logged in)"));
+    assert!(message.contains("privacy_mode: filtered_sync_only"));
 
     let devices = env.run(&["--json", "devices"]);
     assert_error_json(&devices, "LOGIN_REQUIRED", 3);

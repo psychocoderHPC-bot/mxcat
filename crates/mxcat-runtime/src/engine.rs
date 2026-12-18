@@ -82,6 +82,9 @@ pub enum EngineError {
     /// No supported headless Matrix login method is available.
     #[error("login method unsupported: {0}")]
     LoginUnsupported(String),
+    /// Strict server-enforced isolation was requested; broad-scope login tokens are refused.
+    #[error("strict isolation refused: {0}")]
+    StrictIsolationRefused(String),
     /// Device-code authorization was denied.
     #[error("login denied: {0}")]
     LoginDenied(String),
@@ -196,6 +199,13 @@ impl EngineError {
                 ExitStatus::LoginOrTrustRequired,
                 false,
                 "Use a homeserver that supports OAuth device-code or browser PKCE login; mxcat never scrapes passwords or copies another client's token.",
+            ),
+            Self::StrictIsolationRefused(message) => ipc(
+                "STRICT_ISOLATION_REFUSED",
+                message,
+                ExitStatus::AuthorizationDenied,
+                false,
+                "Use a dedicated Matrix account without personal rooms for account-level isolation; mxcat only obtains broad Client-Server login tokens and cannot claim server-enforced to-device-only isolation.",
             ),
             Self::LoginDenied(message) => ipc(
                 "LOGIN_DENIED",

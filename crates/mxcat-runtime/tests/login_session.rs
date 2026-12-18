@@ -501,11 +501,13 @@ async fn device_code_login_persists_encrypted_session_and_unlock_restores() {
             user: user.to_owned(),
             homeserver: Some("https://matrix.example.org:8448/base/".to_owned()),
             passphrase: Some(passphrase.clone()),
+            strict_isolation: false,
         })
         .await
         .expect("login start");
     let login_id = match &started {
         IpcResult::LoginStarted {
+            scope_warning,
             login_id: Some(login_id),
             homeserver,
             verification_uri,
@@ -515,6 +517,7 @@ async fn device_code_login_persists_encrypted_session_and_unlock_restores() {
             expires_at_ms,
             ..
         } => {
+            assert_eq!(scope_warning.as_deref(), Some(mxcat_runtime::SCOPE_WARNING));
             assert_eq!(
                 homeserver.as_deref(),
                 Some("https://matrix.example.org:8448/base")
@@ -921,6 +924,7 @@ async fn device_code_denial_expiry_cancel_and_mismatch_leave_no_session() {
             user: user.to_owned(),
             homeserver: None,
             passphrase: passphrase.clone(),
+            strict_isolation: false,
         })
         .await
         .expect("start denied login");
@@ -952,6 +956,7 @@ async fn device_code_denial_expiry_cancel_and_mismatch_leave_no_session() {
             user: user.to_owned(),
             homeserver: None,
             passphrase: passphrase.clone(),
+            strict_isolation: false,
         })
         .await
         .expect("start expired login");
@@ -981,6 +986,7 @@ async fn device_code_denial_expiry_cancel_and_mismatch_leave_no_session() {
             user: user.to_owned(),
             homeserver: None,
             passphrase: passphrase.clone(),
+            strict_isolation: false,
         })
         .await
         .expect("start expiring login");
@@ -1009,6 +1015,7 @@ async fn device_code_denial_expiry_cancel_and_mismatch_leave_no_session() {
             user: user.to_owned(),
             homeserver: None,
             passphrase: passphrase.clone(),
+            strict_isolation: false,
         })
         .await
         .expect("start cancellable login");
@@ -1041,6 +1048,7 @@ async fn device_code_denial_expiry_cancel_and_mismatch_leave_no_session() {
             user: user.to_owned(),
             homeserver: None,
             passphrase: passphrase.clone(),
+            strict_isolation: false,
         })
         .await
         .expect("start mismatch login");
@@ -1075,6 +1083,7 @@ async fn device_code_denial_expiry_cancel_and_mismatch_leave_no_session() {
             user: user.to_owned(),
             homeserver: None,
             passphrase: passphrase.clone(),
+            strict_isolation: false,
         })
         .await
         .expect("start device mismatch login");
@@ -1119,6 +1128,7 @@ async fn device_code_denial_expiry_cancel_and_mismatch_leave_no_session() {
             user: user.to_owned(),
             homeserver: None,
             passphrase: passphrase.clone(),
+            strict_isolation: false,
         })
         .await
         .expect("start guest login");
@@ -1163,6 +1173,7 @@ async fn explicit_homeserver_validation_and_default_well_known() {
                 user: user.to_owned(),
                 homeserver: Some(invalid.to_owned()),
                 passphrase: Some(SecretText::new("pass")),
+                strict_isolation: false,
             })
             .await
             .expect_err("invalid homeserver");
@@ -1185,6 +1196,7 @@ async fn explicit_homeserver_validation_and_default_well_known() {
             user: user.to_owned(),
             homeserver: Some("https://matrix.example.org:8448/base/".to_owned()),
             passphrase: Some(SecretText::new("pass")),
+            strict_isolation: false,
         })
         .await
         .expect("valid explicit homeserver");
@@ -1227,6 +1239,7 @@ async fn explicit_homeserver_validation_and_default_well_known() {
             user: user.to_owned(),
             homeserver: None,
             passphrase: Some(SecretText::new("pass")),
+            strict_isolation: false,
         })
         .await
         .expect("default well-known login");
@@ -1270,6 +1283,7 @@ async fn login_ipc_requires_protocol_version_and_capability_feature() {
             user: "@alice:example.org".into(),
             homeserver: None,
             passphrase: None,
+            strict_isolation: false,
         },
     };
     write_frame_body(&mut stream, &serde_json::to_vec(&frame).unwrap())
@@ -1296,6 +1310,7 @@ async fn login_ipc_requires_protocol_version_and_capability_feature() {
             user: "@alice:example.org".into(),
             homeserver: None,
             passphrase: None,
+            strict_isolation: false,
         },
     };
     write_frame_body(&mut stream, &serde_json::to_vec(&frame).unwrap())
@@ -1544,6 +1559,7 @@ async fn browser_pkce_login_shows_url_without_tokens_and_completes() {
             user: user.to_owned(),
             homeserver: None,
             passphrase,
+            strict_isolation: false,
         })
         .await
         .expect("browser pkce start");
@@ -1631,6 +1647,7 @@ async fn browser_pkce_mismatch_expiry_and_unsupported_fail_closed() {
             user: user.to_owned(),
             homeserver: None,
             passphrase: passphrase.clone(),
+            strict_isolation: false,
         })
         .await
         .expect("browser pkce mismatch start");
@@ -1661,6 +1678,7 @@ async fn browser_pkce_mismatch_expiry_and_unsupported_fail_closed() {
             user: user.to_owned(),
             homeserver: None,
             passphrase: passphrase.clone(),
+            strict_isolation: false,
         })
         .await
         .expect("browser pkce expiry start");
@@ -1690,6 +1708,7 @@ async fn browser_pkce_mismatch_expiry_and_unsupported_fail_closed() {
             user: user.to_owned(),
             homeserver: None,
             passphrase,
+            strict_isolation: false,
         })
         .await
         .expect_err("unsupported login must fail with diagnostic");
@@ -1700,6 +1719,44 @@ async fn browser_pkce_mismatch_expiry_and_unsupported_fail_closed() {
             .message
             .contains("homeserver advertises neither OAuth device-code nor PKCE")
     );
+    assert!(fixture.store.load_credentials().unwrap().is_none());
+    stop_fixture(fixture).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn strict_isolation_login_refuses_broad_token_before_authorization() {
+    let mut fixture = start_fixture("strict-isolation").await;
+    let error = fixture
+        .client
+        .call(IpcRequest::Login {
+            user: "@alice:example.org".into(),
+            homeserver: None,
+            passphrase: Some(SecretText::new("STORE-PASSPHRASE-SECRET-E")),
+            strict_isolation: true,
+        })
+        .await
+        .expect_err("strict isolation must refuse broad-scope login");
+    assert_eq!(error.code, "STRICT_ISOLATION_REFUSED");
+    assert_eq!(error.exit_code(), 10);
+    assert!(
+        error.message.contains("dedicated Matrix account"),
+        "message: {}",
+        error.message
+    );
+    assert!(
+        error
+            .recovery
+            .as_deref()
+            .is_some_and(|recovery| recovery.contains("dedicated Matrix account"))
+    );
+    {
+        let guard = fixture.backend.state.lock().unwrap();
+        assert!(
+            guard.start_requests.is_empty(),
+            "authorization must not start when strict isolation is refused"
+        );
+        assert_eq!(guard.poll_calls, 0);
+    }
     assert!(fixture.store.load_credentials().unwrap().is_none());
     stop_fixture(fixture).await;
 }

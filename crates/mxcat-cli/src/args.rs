@@ -155,6 +155,10 @@ pub struct LoginArgs {
     /// Explicit HTTPS homeserver URL.
     #[arg(long = "homeserver", value_name = "HTTPS_URL")]
     pub homeserver: Option<String>,
+
+    /// Request strict server-enforced isolation and refuse a general broad-scope token.
+    #[arg(long = "strict-isolation", action = ArgAction::SetTrue)]
+    pub strict_isolation: bool,
 }
 
 /// Raw `--device` selector shared by management commands.

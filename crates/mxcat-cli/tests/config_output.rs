@@ -1309,3 +1309,73 @@ level = "debug"
     assert_eq!(job_a_again, job_a);
     assert_eq!(job_b.settings.profile, "work");
 }
+
+#[test]
+fn login_strict_isolation_cli_and_privacy_config() {
+    let direct = parse(&["login", "--user", "@you:example.org", "--strict-isolation"]);
+    match direct.action {
+        Action::Login(spec) => {
+            assert!(spec.strict_isolation);
+            assert_eq!(spec.user, "@you:example.org");
+        }
+        other => panic!("unexpected action {other:?}"),
+    }
+
+    let temp = TempDir::new();
+    let config = temp.write_config(
+        r#"
+[privacy]
+strict_isolation = true
+"#,
+    );
+    let config_path = path_str(&config);
+    let login = parse(&["login", "--user", "@you:example.org"]);
+    let resolved = resolve(&login, &[(ENV_CONFIG, config_path)]);
+    assert!(resolved.settings.privacy.strict_isolation);
+    match resolved.effective_action() {
+        Action::Login(spec) => assert!(spec.strict_isolation),
+        other => panic!("unexpected action {other:?}"),
+    }
+
+    let default = resolve(&login, &[]);
+    assert!(!default.settings.privacy.strict_isolation);
+    match default.effective_action() {
+        Action::Login(spec) => assert!(!spec.strict_isolation),
+        other => panic!("unexpected action {other:?}"),
+    }
+
+    let named_config = temp.write_named(
+        "named.toml",
+        r#"
+[profiles.work.privacy]
+strict_isolation = true
+"#,
+    );
+    let named = parse(&["--profile", "work", "login", "--user", "@you:example.org"]);
+    let resolved = resolve(&named, &[(ENV_CONFIG, path_str(&named_config))]);
+    assert!(resolved.settings.privacy.strict_isolation);
+    match resolved.effective_action() {
+        Action::Login(spec) => assert!(spec.strict_isolation),
+        other => panic!("unexpected action {other:?}"),
+    }
+
+    let invalid_type = temp.write_named(
+        "invalid-type.toml",
+        r#"
+[privacy]
+strict_isolation = "yes"
+"#,
+    );
+    let error = resolve_err(&login, &[(ENV_CONFIG, path_str(&invalid_type))]);
+    assert_eq!(error.code(), CONFIG_INVALID);
+
+    let unknown_field = temp.write_named(
+        "unknown-field.toml",
+        r#"
+[privacy]
+server_enforced = true
+"#,
+    );
+    let error = resolve_err(&login, &[(ENV_CONFIG, path_str(&unknown_field))]);
+    assert_eq!(error.code(), CONFIG_INVALID);
+}

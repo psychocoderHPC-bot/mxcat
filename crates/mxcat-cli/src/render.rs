@@ -100,6 +100,7 @@ pub fn render_ipc_result(result: IpcResult) -> CommandOutcome {
             ),
         ),
         IpcResult::LoginStarted {
+            scope_warning: _,
             user,
             homeserver,
             state,
@@ -314,27 +315,54 @@ pub fn render_ipc_result(result: IpcResult) -> CommandOutcome {
             };
             CommandOutcome::result("logout", message)
         }
-        IpcResult::Doctor { checks } => {
+        IpcResult::Doctor {
+            checks,
+            effective_account,
+            privacy_mode,
+            isolation_mode,
+            token_mode,
+        } => {
             let failed: Vec<&str> = checks
                 .iter()
                 .filter(|check| !check.ok)
                 .map(|check| check.name.as_str())
                 .collect();
-            let message = if checks.is_empty() {
+            let mut lines: Vec<String> = checks
+                .iter()
+                .map(|check| {
+                    format!(
+                        "{} {}: {}",
+                        if check.ok { "ok" } else { "FAIL" },
+                        check.name,
+                        check.detail
+                    )
+                })
+                .collect();
+            if effective_account.is_some() && !checks.iter().any(|c| c.name == "account") {
+                lines.push(format!(
+                    "ok account: {}",
+                    effective_account.as_deref().unwrap_or("-")
+                ));
+            }
+            if let Some(mode) = privacy_mode
+                && !checks.iter().any(|c| c.name == "privacy_mode")
+            {
+                lines.push(format!("ok privacy_mode: {mode}"));
+            }
+            if let Some(mode) = isolation_mode
+                && !checks.iter().any(|c| c.name == "isolation_mode")
+            {
+                lines.push(format!("ok isolation_mode: {mode}"));
+            }
+            if let Some(mode) = token_mode
+                && !checks.iter().any(|c| c.name == "token_mode")
+            {
+                lines.push(format!("ok token_mode: {mode}"));
+            }
+            let message = if lines.is_empty() {
                 "no checks ran".to_owned()
             } else {
-                checks
-                    .iter()
-                    .map(|check| {
-                        format!(
-                            "{} {}: {}",
-                            if check.ok { "ok" } else { "FAIL" },
-                            check.name,
-                            check.detail
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
+                lines.join("\n")
             };
             let exit_status = if failed.is_empty() { 0 } else { 9 };
             let trailing_error = if failed.is_empty() {
@@ -382,16 +410,18 @@ pub fn render_ipc_result(result: IpcResult) -> CommandOutcome {
                         let expires = request
                             .expires_in_ms
                             .map_or_else(|| "-".to_owned(), |ms| ms.to_string());
-                        match &request.confirmation_phrase {
-                            Some(phrase) => format!(
-                                "{} device={} expires_in_ms={expires} phrase={phrase}",
-                                request.request, request.device
-                            ),
-                            None => format!(
-                                "{} device={} expires_in_ms={expires}",
-                                request.request, request.device
-                            ),
+                        let mut line = format!(
+                            "{} account={} device_label={} device={} fingerprint={} expires_in_ms={expires}",
+                            request.request,
+                            request.account.as_deref().unwrap_or("-"),
+                            request.device_label.as_deref().unwrap_or("-"),
+                            request.device,
+                            request.fingerprint.as_deref().unwrap_or("-"),
+                        );
+                        if let Some(phrase) = &request.confirmation_phrase {
+                            line.push_str(&format!(" phrase={phrase}"));
                         }
+                        line
                     })
                     .collect::<Vec<_>>()
                     .join("\n")
