@@ -1,17 +1,19 @@
 // SPDX-FileCopyrightText: 2026 mxcat contributors
 // SPDX-License-Identifier: MPL-2.0
 
-//! Core model, error contract, authorization boundary and lease state machine.
+//! Core model, error contract, authorization boundary, lease state machine and
+//! deterministic session-machine skeleton.
 //!
 //! The crate is self-contained: it has no CLI, Matrix, Android, wire-schema or
-//! `mxcat-protocol` dependencies. The deterministic reducer in later work
-//! composes these pure types with injected time and tagged events.
+//! `mxcat-protocol` dependencies. The reducer composes these pure types with
+//! injected time and tagged events.
 
 #![forbid(unsafe_code)]
 
 pub mod auth;
 pub mod error;
 pub mod lease;
+pub mod machine;
 pub mod model;
 
 pub use auth::{
@@ -22,6 +24,10 @@ pub use error::{CoreError, CoreResult, ErrorCode, ExitStatus, RecoveryAction};
 pub use lease::{
     ControlPlaneGate, ControlPlaneState, Lease, LeaseCloseReason, LeaseConfig, LeaseState,
     MonotonicClock, MonotonicMs, Ping, PingNonce, Pong, PongOutcome,
+};
+pub use machine::{
+    ActiveSession, CancelReason, CloseReason, Command, Completion, CompletionPayload, Effect,
+    Input, PendingAttempt, RegisteredService, SessionMachine, StopTarget, Tick, TimerTick,
 };
 pub use model::{
     AttemptId, BindSpec, ChallengeHandle, ChallengeId, ConnectSpec, DeviceId, DurationMs,
