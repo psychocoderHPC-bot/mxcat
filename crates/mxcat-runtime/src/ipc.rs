@@ -1,0 +1,1985 @@
+// SPDX-FileCopyrightText: 2026 mxcat contributors
+// SPDX-License-Identifier: MPL-2.0
+
+//! Bounded length-prefixed JSON IPC for the per-user daemon.
+//!
+//! Every frame is a 4-byte big-endian payload length followed by JSON. Payloads
+//! are rejected above 64 KiB before allocation. Requests carry a protocol
+//! version, request ID, required capability features and a typed request;
+//! responses and events are separately typed. Unknown fields, unknown required
+//! features and protocol major mismatches fail closed.
+
+use std::collections::{BTreeSet, VecDeque};
+use std::fmt;
+use std::future::Future;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use mxcat_core::{CoreError, DeviceId, ExitStatus, Port, ServiceName, StunUri};
+use mxcat_tcp::{TcpError, parse_allow_from, parse_bind_endpoint, parse_target_endpoint};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::store::StoreError;
+
+pub use mxcat_protocol::MAX_IPC_FRAME_BYTES;
+
+/// Current IPC protocol version. A daemon rejects other protocol values.
+pub const IPC_PROTOCOL_VERSION: u16 = 1;
+/// Four-byte big-endian frame length header.
+pub const IPC_HEADER_BYTES: usize = 4;
+/// Maximum request IDs remembered per connection for duplicate detection.
+pub const MAX_SEEN_REQUEST_IDS: usize = 1024;
+/// Maximum buffered events on a client while waiting for a response.
+pub const MAX_PENDING_CLIENT_EVENTS: usize = 1024;
+/// Bounded outbound connection event queue.
+pub const CONNECTION_EVENT_BUFFER: usize = 64;
+/// Mandatory capability for protected listener/connect jobs.
+pub const FEATURE_FORWARDING_V1: &str = "forwarding.v1";
+/// Mandatory capability indicating the `device-v1` authorization policy is enforced.
+pub const FEATURE_AUTHZ_DEVICE_V1: &str = "authz.device-v1";
+/// Mandatory capability for delegated enrollment approval operations.
+pub const FEATURE_ENROLLMENT_V1: &str = "enrollment.v1";
+/// Mandatory capability for job attach/detach subscriptions.
+pub const FEATURE_ATTACH_V1: &str = "attach.v1";
+
+/// Default features supported by the runtime daemon.
+pub const DEFAULT_SUPPORTED_FEATURES: &[&str] = &[
+    FEATURE_FORWARDING_V1,
+    FEATURE_AUTHZ_DEVICE_V1,
+    FEATURE_ENROLLMENT_V1,
+    FEATURE_ATTACH_V1,
+];
+
+/// Validate a capability feature token.
+pub fn validate_feature_id(feature: &str) -> bool {
+    let bytes = feature.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Validated request identifier.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct RequestId(String);
+
+impl RequestId {
+    /// Validate a request identifier (1-64 safe ASCII characters).
+    pub fn new(value: &str) -> Result<Self, IpcError> {
+        let bytes = value.as_bytes();
+        if bytes.is_empty() || bytes.len() > 64 {
+            return Err(IpcError::invalid_request(
+                "request id must be 1 to 64 bytes",
+            ));
+        }
+        if !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return Err(IpcError::invalid_request(
+                "request id contains an unsupported character",
+            ));
+        }
+        Ok(Self(value.to_owned()))
+    }
+
+    /// Generate a process-unique request identifier.
+    pub fn generate() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let counter = NEXT.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos() as u64)
+            .unwrap_or(0);
+        Self(format!(
+            "req-{:x}-{:x}-{:x}",
+            std::process::id(),
+            nanos,
+            counter
+        ))
+    }
+
+    /// Borrow the identifier text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for RequestId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl fmt::Debug for RequestId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("RequestId").field(&self.0).finish()
+    }
+}
+
+impl<'de> Deserialize<'de> for RequestId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        Self::new(&value).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Protocol path encoding. UTF-8 paths use `text`. Non-UTF-8 paths are
+/// explicitly represented with a lossy display text plus `raw_hex` bytes; the
+/// daemon only uses the raw form where the operation permits a filesystem path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WirePath {
+    /// Display or exact UTF-8 text.
+    pub text: String,
+    /// Explicit raw Unix bytes as lowercase hexadecimal when not UTF-8.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_hex: Option<String>,
+}
+
+/// Maximum accepted wire path bytes.
+pub const MAX_WIRE_PATH_BYTES: usize = 4096;
+
+impl WirePath {
+    /// Encode a platform path, explicitly preserving non-UTF-8 bytes.
+    pub fn from_path(path: &Path) -> Result<Self, IpcError> {
+        #[cfg(unix)]
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = path.as_os_str().as_bytes();
+        if bytes.is_empty() || bytes.len() > MAX_WIRE_PATH_BYTES || bytes.contains(&0) {
+            return Err(IpcError::invalid_request("invalid wire path"));
+        }
+        let text = path.to_string_lossy().into_owned();
+        let raw_hex = if path.to_str().is_some() {
+            None
+        } else {
+            Some(hex::encode(bytes))
+        };
+        Ok(Self { text, raw_hex })
+    }
+
+    /// Decode back into a platform path. Lossless UTF-8 and explicit raw
+    /// bytes are accepted; invalid raw encodings are rejected.
+    pub fn to_path_buf(&self) -> Result<PathBuf, IpcError> {
+        if self.text.len() > MAX_WIRE_PATH_BYTES || self.text.contains('\0') {
+            return Err(IpcError::invalid_request("invalid wire path"));
+        }
+        if let Some(raw) = &self.raw_hex {
+            if raw.len() > MAX_WIRE_PATH_BYTES * 2 || raw.len() % 2 != 0 {
+                return Err(IpcError::invalid_request("invalid wire path encoding"));
+            }
+            let bytes = hex::decode(raw)
+                .map_err(|_| IpcError::invalid_request("invalid wire path encoding"))?;
+            if bytes.is_empty() || bytes.len() > MAX_WIRE_PATH_BYTES || bytes.contains(&0) {
+                return Err(IpcError::invalid_request("invalid wire path"));
+            }
+            #[cfg(unix)]
+            {
+                use std::ffi::OsString;
+                use std::os::unix::ffi::OsStringExt;
+                return Ok(PathBuf::from(OsString::from_vec(bytes)));
+            }
+            #[cfg(not(unix))]
+            {
+                return Err(IpcError::invalid_request(
+                    "raw non-UTF-8 paths are unsupported on this platform",
+                ));
+            }
+        }
+        Ok(PathBuf::from(&self.text))
+    }
+
+    /// Whether this path requires explicit raw byte decoding.
+    pub fn is_lossy_encoded(&self) -> bool {
+        self.raw_hex.is_some()
+    }
+}
+
+/// Listener capacity mode wire value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListenerModeWire {
+    /// One client session at a time.
+    Exclusive,
+    /// Multiple concurrent client sessions.
+    Multi,
+}
+
+/// TURN mode wire value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnModeWire {
+    /// Disabled.
+    Off,
+    /// Authorized Matrix TURN.
+    Matrix,
+}
+
+/// ICE transport family wire value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IpFamilyWire {
+    /// Automatic.
+    Auto,
+    /// IPv4 only.
+    Ipv4,
+    /// IPv6 only.
+    Ipv6,
+}
+
+/// ICE/network policy carried by job requests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IcePolicyWire {
+    /// Replacement STUN URI list; empty with `no_stun` false selects defaults.
+    pub stun: Vec<String>,
+    /// Disable standalone STUN.
+    pub no_stun: bool,
+    /// TURN mode.
+    pub turn: TurnModeWire,
+    /// Require a relay and forbid direct fallback.
+    pub relay_only: bool,
+    /// Transport family restriction.
+    pub ip_family: IpFamilyWire,
+}
+
+impl Default for IcePolicyWire {
+    fn default() -> Self {
+        Self {
+            stun: Vec::new(),
+            no_stun: false,
+            turn: TurnModeWire::Off,
+            relay_only: false,
+            ip_family: IpFamilyWire::Auto,
+        }
+    }
+}
+
+impl IcePolicyWire {
+    fn validate(&self) -> Result<(), IpcError> {
+        if self.no_stun && !self.stun.is_empty() {
+            return Err(IpcError::invalid_request(
+                "no_stun conflicts with an explicit stun list",
+            ));
+        }
+        if self.stun.len() > 16 {
+            return Err(IpcError::invalid_request("too many stun entries"));
+        }
+        for uri in &self.stun {
+            if uri.len() > 256 {
+                return Err(IpcError::invalid_request("stun URI too long"));
+            }
+            StunUri::parse(uri).map_err(|_| IpcError::invalid_request("invalid stun URI"))?;
+        }
+        if self.relay_only && self.turn != TurnModeWire::Matrix {
+            return Err(IpcError::invalid_request("relay_only requires turn matrix"));
+        }
+        Ok(())
+    }
+}
+
+/// Wire listen job specification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListenRequest {
+    /// Service name.
+    pub name: String,
+    /// Fixed target `HOST:PORT`.
+    pub target: String,
+    /// Exclusive or multi mode.
+    pub mode: ListenerModeWire,
+    /// Multi capacity; `None` uses the CLI default of four.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_clients: Option<u16>,
+    /// Heartbeat interval in milliseconds.
+    pub heartbeat_ms: u64,
+    /// Lease timeout in milliseconds.
+    pub timeout_ms: u64,
+    /// Handshake deadline in milliseconds.
+    pub handshake_timeout_ms: u64,
+    /// ICE/network policy.
+    pub ice: IcePolicyWire,
+}
+
+impl ListenRequest {
+    /// Validate service name, target, timings and mode.
+    pub fn validate(&self) -> Result<(), IpcError> {
+        ServiceName::new(&self.name)
+            .map_err(|_| IpcError::invalid_request("invalid service name"))?;
+        if self.target.is_empty() || self.target.len() > 1024 {
+            return Err(IpcError::invalid_request("invalid target endpoint"));
+        }
+        parse_target_endpoint(&self.target).map_err(|err| IpcError::from_tcp(&err))?;
+        match self.mode {
+            ListenerModeWire::Exclusive => {
+                if self.max_clients.is_some_and(|limit| limit != 1) {
+                    return Err(IpcError::invalid_request(
+                        "max_clients is invalid in exclusive mode",
+                    ));
+                }
+            }
+            ListenerModeWire::Multi => {
+                if let Some(limit) = self.max_clients
+                    && !(1..=16).contains(&limit)
+                {
+                    return Err(IpcError::invalid_request("max_clients out of range"));
+                }
+            }
+        }
+        if self.heartbeat_ms == 0 || self.timeout_ms == 0 || self.handshake_timeout_ms == 0 {
+            return Err(IpcError::invalid_request("durations must be positive"));
+        }
+        if self
+            .heartbeat_ms
+            .checked_mul(3)
+            .is_none_or(|min| self.timeout_ms < min)
+        {
+            return Err(IpcError::invalid_request(
+                "timeout must be at least three heartbeat intervals",
+            ));
+        }
+        self.ice.validate()?;
+        Ok(())
+    }
+}
+
+/// Wire connect job specification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectRequest {
+    /// Service name.
+    pub name: String,
+    /// Optional literal bind `IP:PORT`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind: Option<String>,
+    /// Optional interface name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface: Option<String>,
+    /// Optional port-only selector.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    /// Repeatable source restrictions.
+    pub allow_from: Vec<String>,
+    /// Optional remote device pin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    /// Busy wait budget in milliseconds (zero allowed).
+    pub wait_ms: u64,
+    /// Discovery timeout in milliseconds.
+    pub discovery_timeout_ms: u64,
+    /// ICE/network policy.
+    pub ice: IcePolicyWire,
+}
+
+impl ConnectRequest {
+    /// Validate service name, bind selectors, source restrictions and timings.
+    pub fn validate(&self) -> Result<(), IpcError> {
+        ServiceName::new(&self.name)
+            .map_err(|_| IpcError::invalid_request("invalid service name"))?;
+        if self.bind.is_some() && (self.interface.is_some() || self.port.is_some()) {
+            return Err(IpcError::invalid_request(
+                "bind cannot be combined with interface or port",
+            ));
+        }
+        if let Some(port) = self.port {
+            Port::new(port).map_err(|_| IpcError::invalid_request("invalid port"))?;
+        }
+        if let Some(bind) = &self.bind {
+            if bind.len() > 1024 {
+                return Err(IpcError::invalid_request("bind too long"));
+            }
+            let parsed = parse_bind_endpoint(bind).map_err(|err| IpcError::from_tcp(&err))?;
+            if !parsed.is_loopback() && self.allow_from.is_empty() {
+                return Err(IpcError::invalid_request(
+                    "non-loopback bind requires allow_from",
+                ));
+            }
+        }
+        if let Some(interface) = &self.interface
+            && (interface.is_empty() || interface.len() > 64)
+        {
+            return Err(IpcError::invalid_request("invalid interface name"));
+        }
+        if self.allow_from.len() > 32 {
+            return Err(IpcError::invalid_request("too many allow_from entries"));
+        }
+        if !self.allow_from.is_empty() {
+            parse_allow_from(self.allow_from.iter().map(String::as_str))
+                .map_err(|err| IpcError::from_tcp(&err))?;
+        }
+        if let Some(device) = &self.device {
+            DeviceId::new(device).map_err(|_| IpcError::invalid_request("invalid device id"))?;
+        }
+        if self.discovery_timeout_ms == 0 {
+            return Err(IpcError::invalid_request(
+                "discovery timeout must be positive",
+            ));
+        }
+        self.ice.validate()?;
+        Ok(())
+    }
+}
+
+/// Stop selector wire value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "selector", rename_all = "snake_case", deny_unknown_fields)]
+pub enum StopSelectorWire {
+    /// Select a unique local job by service name.
+    Name {
+        /// Service name.
+        name: String,
+    },
+    /// Select an exact local job ID.
+    Job {
+        /// Job ID.
+        job: String,
+    },
+}
+
+/// Typed IPC request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum IpcRequest {
+    /// Liveness and capability probe.
+    Ping,
+    /// Start Matrix login/device approval.
+    Login {
+        /// Full Matrix identifier.
+        user: String,
+        /// Optional HTTPS homeserver URL.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        homeserver: Option<String>,
+    },
+    /// List own devices and approval state.
+    Devices,
+    /// Approve a verified remote device.
+    Trust {
+        /// Remote device ID.
+        device: String,
+    },
+    /// Revoke local device approval and close active sessions.
+    Revoke {
+        /// Remote device ID.
+        device: String,
+    },
+    /// Discover available services.
+    Discover {
+        /// Optional service filter.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        /// Optional discovery timeout in milliseconds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        discovery_timeout_ms: Option<u64>,
+    },
+    /// Register a persistent listener job.
+    Listen {
+        /// Listener specification.
+        job: ListenRequest,
+    },
+    /// Register a foreground connector job.
+    Connect {
+        /// Connector specification.
+        job: ConnectRequest,
+    },
+    /// Show job status.
+    Status {
+        /// Optional exact job filter.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        job: Option<String>,
+    },
+    /// Stop exactly one job by name or job ID.
+    Stop {
+        /// Selector.
+        selector: StopSelectorWire,
+    },
+    /// Query daemon metadata and capabilities.
+    Daemon,
+    /// Cancel profile jobs, attempt server logout and erase credentials.
+    Logout,
+    /// Offline daemon/store/permission checks.
+    Doctor {
+        /// Explicit network probe opt-in.
+        network: bool,
+        /// Optional client config path for diagnostics.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        config_path: Option<WirePath>,
+    },
+    /// Generate shell completions (resolved offline by the CLI; rejected here).
+    Completions {
+        /// Shell name.
+        shell: String,
+    },
+    /// Add a delegated approver.
+    ApproverAdd {
+        /// Approver device ID.
+        device: String,
+    },
+    /// List delegated approvers.
+    ApproverList,
+    /// Remove a delegated approver.
+    ApproverRemove {
+        /// Approver device ID.
+        device: String,
+    },
+    /// Request access from an approver.
+    RequestAccess {
+        /// Approver device ID.
+        device: String,
+    },
+    /// List pending approval requests.
+    Approvals,
+    /// Approve a pending request.
+    Approve {
+        /// Request ID.
+        request: String,
+    },
+    /// Deny a pending request.
+    Deny {
+        /// Request ID.
+        request: String,
+    },
+    /// Attach the current connection to a job event stream.
+    Attach {
+        /// Job ID.
+        job: String,
+    },
+    /// Detach the current connection from a job event stream.
+    Detach {
+        /// Job ID.
+        job: String,
+    },
+}
+
+impl IpcRequest {
+    /// Capability features the sender must list for this request to execute.
+    pub fn mandatory_features(&self) -> Vec<String> {
+        match self {
+            Self::Listen { .. } | Self::Connect { .. } => vec![
+                FEATURE_FORWARDING_V1.to_owned(),
+                FEATURE_AUTHZ_DEVICE_V1.to_owned(),
+            ],
+            Self::ApproverAdd { .. }
+            | Self::ApproverList
+            | Self::ApproverRemove { .. }
+            | Self::RequestAccess { .. }
+            | Self::Approvals
+            | Self::Approve { .. }
+            | Self::Deny { .. } => vec![FEATURE_ENROLLMENT_V1.to_owned()],
+            Self::Attach { .. } | Self::Detach { .. } => vec![FEATURE_ATTACH_V1.to_owned()],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Validate fields before engine dispatch.
+    pub fn validate(&self) -> Result<(), IpcError> {
+        match self {
+            Self::Login { user, homeserver } => {
+                validate_short_text(user, 255, "user")?;
+                if let Some(server) = homeserver {
+                    validate_short_text(server, 512, "homeserver")?;
+                }
+            }
+            Self::Trust { device }
+            | Self::Revoke { device }
+            | Self::ApproverAdd { device }
+            | Self::ApproverRemove { device }
+            | Self::RequestAccess { device } => {
+                validate_device(device)?;
+            }
+            Self::Discover {
+                name,
+                discovery_timeout_ms,
+            } => {
+                if let Some(name) = name {
+                    ServiceName::new(name)
+                        .map_err(|_| IpcError::invalid_request("invalid service name"))?;
+                }
+                if discovery_timeout_ms
+                    .as_ref()
+                    .is_some_and(|value| *value == 0)
+                {
+                    return Err(IpcError::invalid_request(
+                        "discovery timeout must be positive",
+                    ));
+                }
+            }
+            Self::Listen { job } => job.validate()?,
+            Self::Connect { job } => job.validate()?,
+            Self::Status { job } => {
+                if let Some(job) = job {
+                    validate_job_id(job)?;
+                }
+            }
+            Self::Stop { selector } => match selector {
+                StopSelectorWire::Name { name } => {
+                    ServiceName::new(name)
+                        .map_err(|_| IpcError::invalid_request("invalid service name"))?;
+                }
+                StopSelectorWire::Job { job } => validate_job_id(job)?,
+            },
+            Self::Doctor { config_path, .. } => {
+                if let Some(path) = config_path {
+                    path.to_path_buf()?;
+                }
+            }
+            Self::Completions { shell } => {
+                validate_short_text(shell, 32, "shell")?;
+            }
+            Self::Approve { request } | Self::Deny { request } => {
+                validate_short_text(request, 128, "request id")?;
+            }
+            Self::Attach { job } | Self::Detach { job } => validate_job_id(job)?,
+            Self::Ping
+            | Self::Devices
+            | Self::Daemon
+            | Self::Logout
+            | Self::ApproverList
+            | Self::Approvals => {}
+        }
+        Ok(())
+    }
+}
+
+fn validate_short_text(value: &str, max: usize, what: &'static str) -> Result<(), IpcError> {
+    if value.is_empty() || value.len() > max || value.chars().any(|c| c.is_control()) {
+        return Err(IpcError::invalid_request(format!("invalid {what}")));
+    }
+    Ok(())
+}
+
+fn validate_device(device: &str) -> Result<(), IpcError> {
+    DeviceId::new(device).map_err(|_| IpcError::invalid_request("invalid device id"))?;
+    Ok(())
+}
+
+fn validate_job_id(job: &str) -> Result<(), IpcError> {
+    mxcat_core::JobId::new(job).map_err(|_| IpcError::invalid_request("invalid job id"))?;
+    Ok(())
+}
+
+/// Request frame envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RequestFrame {
+    /// Protocol version.
+    pub protocol: u16,
+    /// Request correlator.
+    pub id: RequestId,
+    /// Capability features the daemon must support and enforce.
+    pub required_features: Vec<String>,
+    /// Request payload.
+    pub request: IpcRequest,
+}
+
+impl RequestFrame {
+    /// Build a request frame with the protocol version and mandatory features.
+    pub fn new(id: RequestId, request: IpcRequest) -> Self {
+        let required_features = request.mandatory_features();
+        Self {
+            protocol: IPC_PROTOCOL_VERSION,
+            id,
+            required_features,
+            request,
+        }
+    }
+
+    /// Validate protocol major and capability requirements against a daemon.
+    pub fn validate_protocol(&self, supported_features: &[String]) -> Result<(), IpcError> {
+        if self.protocol != IPC_PROTOCOL_VERSION {
+            return Err(IpcError::version_mismatch());
+        }
+        for feature in &self.required_features {
+            if !validate_feature_id(feature) {
+                return Err(IpcError::invalid_request("invalid capability feature"));
+            }
+            if !supported_features.iter().any(|item| item == feature) {
+                return Err(IpcError::unsupported_feature(feature));
+            }
+        }
+        for mandatory in self.request.mandatory_features() {
+            if !self.required_features.contains(&mandatory) {
+                return Err(IpcError::missing_feature(&mandatory));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Response frame envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResponseFrame {
+    /// Protocol version.
+    pub protocol: u16,
+    /// Matching request ID.
+    pub id: RequestId,
+    /// Typed response.
+    pub response: IpcResponse,
+}
+
+/// Server response payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub enum IpcResponse {
+    /// Successful result.
+    Ok {
+        /// Typed result.
+        result: IpcResult,
+    },
+    /// Structured error with exit status mapping.
+    Error {
+        /// Error payload.
+        error: IpcError,
+    },
+}
+
+/// Structured IPC/core/tcp error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IpcError {
+    /// Stable uppercase error code.
+    pub code: String,
+    /// Bounded, non-secret message.
+    pub message: String,
+    /// Process exit status.
+    pub exit_status: u8,
+    /// Whether retry may succeed unchanged.
+    pub retryable: bool,
+    /// Optional concrete recovery text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<String>,
+}
+
+impl IpcError {
+    /// Build an error with explicit fields.
+    pub fn new(
+        code: impl Into<String>,
+        message: impl Into<String>,
+        status: ExitStatus,
+        retryable: bool,
+    ) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            exit_status: status.code(),
+            retryable,
+            recovery: None,
+        }
+    }
+
+    /// Map a core error preserving its stable code and exit status.
+    pub fn from_core(error: &CoreError) -> Self {
+        Self {
+            code: error.code_str().to_owned(),
+            message: error.to_string(),
+            exit_status: error.exit_code(),
+            retryable: error.is_retryable(),
+            recovery: Some(error.recovery().action.to_owned()),
+        }
+    }
+
+    /// Map a TCP adapter error preserving its specific code and exit status.
+    pub fn from_tcp(error: &TcpError) -> Self {
+        let core = error.to_core_error();
+        Self {
+            code: error.code_str().to_owned(),
+            message: error.to_string(),
+            exit_status: error.exit_status().code(),
+            retryable: core.is_retryable(),
+            recovery: Some(core.recovery().action.to_owned()),
+        }
+    }
+
+    /// Map a store error to daemon/storage exit status.
+    pub fn from_store(error: &StoreError) -> Self {
+        Self::new(
+            "STORAGE_FAILURE",
+            error.to_string(),
+            ExitStatus::DaemonOrStorage,
+            true,
+        )
+    }
+
+    /// Malformed or invalid request (exit 2).
+    pub fn invalid_request(message: impl Into<String>) -> Self {
+        Self::new("INVALID_REQUEST", message, ExitStatus::InvalidInput, false)
+    }
+
+    /// Malformed frame or JSON (exit 2).
+    pub fn malformed(message: impl Into<String>) -> Self {
+        Self::new("MALFORMED_FRAME", message, ExitStatus::InvalidInput, false)
+    }
+
+    /// Oversized frame (exit 2).
+    pub fn oversized(message: impl Into<String>) -> Self {
+        Self::new("OVERSIZED_FRAME", message, ExitStatus::InvalidInput, false)
+    }
+
+    /// Protocol major mismatch (exit 10, fail closed).
+    pub fn version_mismatch() -> Self {
+        Self::new(
+            "IPC_VERSION_MISMATCH",
+            format!("unsupported IPC protocol version; daemon requires {IPC_PROTOCOL_VERSION}"),
+            ExitStatus::AuthorizationDenied,
+            false,
+        )
+    }
+
+    /// Required capability not supported by daemon (exit 10, fail closed).
+    pub fn unsupported_feature(feature: &str) -> Self {
+        Self::new(
+            "UNSUPPORTED_FEATURE",
+            format!("daemon does not support required feature {feature}"),
+            ExitStatus::AuthorizationDenied,
+            false,
+        )
+    }
+
+    /// Request omitted a mandatory capability declaration (exit 10).
+    pub fn missing_feature(feature: &str) -> Self {
+        Self::new(
+            "MISSING_REQUIRED_FEATURE",
+            format!("request must declare required feature {feature}"),
+            ExitStatus::AuthorizationDenied,
+            false,
+        )
+    }
+
+    /// Duplicate request identifier on one connection (exit 2).
+    pub fn duplicate_request() -> Self {
+        Self::new(
+            "DUPLICATE_REQUEST_ID",
+            "request id was already used on this connection",
+            ExitStatus::InvalidInput,
+            false,
+        )
+    }
+
+    /// Peer uid mismatch (exit 10).
+    pub fn unauthorized_peer() -> Self {
+        Self::new(
+            "UNAUTHORIZED_PEER",
+            "peer uid is not permitted to access this profile daemon",
+            ExitStatus::AuthorizationDenied,
+            false,
+        )
+    }
+
+    /// Job/object not found (exit 2).
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::new("NOT_FOUND", message, ExitStatus::InvalidInput, false)
+    }
+
+    /// Ambiguous job selector (exit 5) with sorted job IDs.
+    pub fn ambiguous_job(name: &str, job_ids: &[String]) -> Self {
+        let mut err = Self::new(
+            "AMBIGUOUS_JOB",
+            format!(
+                "multiple jobs match name {name}; select one with stop --job: {}",
+                job_ids.join(", ")
+            ),
+            ExitStatus::Ambiguous,
+            false,
+        );
+        err.recovery = Some(format!(
+            "Run `mxcat stop --job JOB` with one of: {}",
+            job_ids.join(", ")
+        ));
+        err
+    }
+
+    /// Daemon failure (exit 9).
+    pub fn daemon_failure(message: impl Into<String>) -> Self {
+        Self::new("DAEMON_FAILURE", message, ExitStatus::DaemonOrStorage, true)
+    }
+
+    /// IPC transport failure (exit 9).
+    pub fn ipc_failure(message: impl Into<String>) -> Self {
+        Self::new("IPC_FAILURE", message, ExitStatus::DaemonOrStorage, true)
+    }
+
+    /// Numeric process exit code.
+    pub fn exit_code(&self) -> i32 {
+        i32::from(self.exit_status)
+    }
+
+    /// Parsed exit status when known.
+    pub fn exit_status_enum(&self) -> Option<ExitStatus> {
+        ExitStatus::from_code(self.exit_status)
+    }
+}
+
+impl fmt::Display for IpcError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for IpcError {}
+
+/// Device summary for `devices`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceInfo {
+    /// Device ID.
+    pub device_id: String,
+    /// Optional display label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Matrix verification state.
+    pub verified: bool,
+    /// Local mxcat approval state.
+    pub approved: bool,
+    /// Optional short fingerprint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+}
+
+/// Discovery match summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscoveryOffer {
+    /// Service name.
+    pub service: String,
+    /// Owning device ID.
+    pub device: String,
+    /// Offered service port.
+    pub port: u16,
+    /// Mode name.
+    pub mode: String,
+    /// Availability state.
+    pub availability: String,
+}
+
+/// One doctor check result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DoctorCheck {
+    /// Check name.
+    pub name: String,
+    /// Whether the check passed.
+    pub ok: bool,
+    /// Bounded detail without secrets or private addresses.
+    pub detail: String,
+}
+
+/// Pending approval request summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalRequestInfo {
+    /// Request ID.
+    pub request: String,
+    /// Requester device ID.
+    pub device: String,
+    /// Optional remaining lifetime in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_in_ms: Option<u64>,
+}
+
+/// Job status row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobInfo {
+    /// Job ID.
+    pub job: String,
+    /// Service name.
+    pub name: String,
+    /// Role (`listener` or `connect`).
+    pub role: String,
+    /// State label.
+    pub state: String,
+    /// Local listening port, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_port: Option<u16>,
+    /// Service port, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_port: Option<u16>,
+    /// Selected peer device, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<String>,
+    /// Path classification, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Job age in seconds.
+    pub age_seconds: u64,
+    /// Active stream count.
+    pub streams: u32,
+    /// Bytes received.
+    pub bytes_in: u64,
+    /// Bytes sent.
+    pub bytes_out: u64,
+}
+
+/// Successful typed result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum IpcResult {
+    /// Liveness result.
+    Pong {
+        /// Package version.
+        server_version: String,
+        /// Protocol version.
+        protocol: u16,
+        /// Supported capability features.
+        supported_features: Vec<String>,
+    },
+    /// Login flow started.
+    LoginStarted {
+        /// Matrix user.
+        user: String,
+        /// Optional homeserver.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        homeserver: Option<String>,
+        /// Flow state label.
+        state: String,
+    },
+    /// Own devices list.
+    Devices {
+        /// Device rows.
+        devices: Vec<DeviceInfo>,
+    },
+    /// Device approved.
+    Trusted {
+        /// Device ID.
+        device: String,
+    },
+    /// Device approval revoked.
+    Revoked {
+        /// Device ID.
+        device: String,
+    },
+    /// Discovery matches.
+    Discovered {
+        /// Offers.
+        services: Vec<DiscoveryOffer>,
+    },
+    /// Job registered by the daemon.
+    JobAccepted {
+        /// Job ID.
+        job: String,
+        /// Service name.
+        name: String,
+        /// Role label.
+        role: String,
+    },
+    /// Job status snapshot.
+    Status {
+        /// Job rows.
+        jobs: Vec<JobInfo>,
+    },
+    /// Named job stopped.
+    Stopped {
+        /// Stopped job ID.
+        job: String,
+    },
+    /// Daemon metadata.
+    DaemonInfo {
+        /// Process ID.
+        pid: u32,
+        /// Profile name.
+        profile: String,
+        /// Protocol version.
+        protocol: u16,
+        /// Supported capability features.
+        supported_features: Vec<String>,
+        /// Active job count.
+        active_jobs: usize,
+        /// Idle exit timeout in milliseconds.
+        idle_exit_ms: u64,
+    },
+    /// Logout completed locally.
+    LoggedOut {
+        /// Whether remote server invalidation could not be confirmed.
+        remote_invalidation_incomplete: bool,
+    },
+    /// Doctor checks.
+    Doctor {
+        /// Check results.
+        checks: Vec<DoctorCheck>,
+    },
+    /// Delegated approver list.
+    ApproverList {
+        /// Approver device IDs.
+        approvers: Vec<String>,
+    },
+    /// Delegated approver added.
+    ApproverAdded {
+        /// Device ID.
+        device: String,
+    },
+    /// Delegated approver removed.
+    ApproverRemoved {
+        /// Device ID.
+        device: String,
+    },
+    /// Access request created.
+    AccessRequested {
+        /// Request ID.
+        request: String,
+        /// Requested approver device.
+        device: String,
+    },
+    /// Pending approval requests.
+    Approvals {
+        /// Request summaries.
+        requests: Vec<ApprovalRequestInfo>,
+    },
+    /// Request approved.
+    Approved {
+        /// Request ID.
+        request: String,
+    },
+    /// Request denied.
+    Denied {
+        /// Request ID.
+        request: String,
+    },
+    /// Connection attached to a job.
+    Attached {
+        /// Job ID.
+        job: String,
+    },
+    /// Connection detached from a job.
+    Detached {
+        /// Job ID.
+        job: String,
+    },
+}
+
+/// Event frame sent asynchronously by the daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EventFrame {
+    /// Protocol version.
+    pub protocol: u16,
+    /// Event payload.
+    pub event: IpcEvent,
+}
+
+/// Typed event; contains no credentials, SDP, raw payloads or target
+/// endpoints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case", deny_unknown_fields)]
+pub enum IpcEvent {
+    /// Job lifecycle state changed.
+    JobState {
+        /// Job ID.
+        job: String,
+        /// Optional service name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        /// Optional role.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        /// State label.
+        state: String,
+    },
+    /// Connector or listener ready for use.
+    Ready {
+        /// Job ID.
+        job: String,
+        /// Service name.
+        name: String,
+        /// Role.
+        role: String,
+        /// Local socket/URL, if applicable.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        local: Option<String>,
+        /// Selected peer device, if known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer: Option<String>,
+        /// Path classification, if known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
+    /// Job ended with optional structured error.
+    JobEnded {
+        /// Job ID.
+        job: String,
+        /// Terminal status label.
+        status: String,
+        /// Optional error.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<IpcError>,
+    },
+    /// Job stream/byte counters updated.
+    Stats {
+        /// Job ID.
+        job: String,
+        /// Active streams.
+        streams: u32,
+        /// Bytes received.
+        bytes_in: u64,
+        /// Bytes sent.
+        bytes_out: u64,
+    },
+    /// A delegated enrollment request is pending approval.
+    ApprovalPending {
+        /// Request ID.
+        request: String,
+        /// Requester device ID.
+        device: String,
+        /// Optional remaining lifetime.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_in_ms: Option<u64>,
+    },
+    /// Daemon is shutting down.
+    DaemonShutdown,
+}
+
+/// Any frame sent from daemon to client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ServerFrame {
+    /// Request response.
+    Response(ResponseFrame),
+    /// Asynchronous event.
+    Event(EventFrame),
+}
+
+/// Frame read failure.
+#[derive(Debug)]
+pub enum FrameReadError {
+    /// Underlying I/O error or EOF.
+    Io(io::Error),
+    /// Zero-length frame.
+    EmptyFrame,
+    /// Declared payload length above the IPC limit.
+    Oversized {
+        /// Declared length.
+        len: usize,
+    },
+    /// Payload was syntactically valid JSON but violated the strict wire schema.
+    Malformed(&'static str),
+}
+
+impl fmt::Display for FrameReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => write!(f, "IPC I/O error: {}", error.kind()),
+            Self::EmptyFrame => f.write_str("empty IPC frame"),
+            Self::Oversized { len } => write!(f, "IPC frame of {len} bytes exceeds limit"),
+            Self::Malformed(reason) => write!(f, "malformed IPC frame: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for FrameReadError {}
+
+/// Encode a JSON payload with the length header, rejecting sizes above the
+/// 64 KiB limit before returning a buffer.
+pub fn encode_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, IpcError> {
+    let body =
+        serde_json::to_vec(value).map_err(|_| IpcError::malformed("failed to encode IPC frame"))?;
+    if body.is_empty() {
+        return Err(IpcError::malformed("empty IPC frame"));
+    }
+    if body.len() > MAX_IPC_FRAME_BYTES {
+        return Err(IpcError::oversized(format!(
+            "IPC frame of {} bytes exceeds limit {MAX_IPC_FRAME_BYTES}",
+            body.len()
+        )));
+    }
+    let mut frame = Vec::with_capacity(IPC_HEADER_BYTES + body.len());
+    frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&body);
+    Ok(frame)
+}
+
+/// Decode strictly: parse JSON, deserialize, then re-serialize and compare so
+/// unknown fields (including inside internally tagged enum variants) and
+/// non-canonical optional nulls fail closed.
+pub fn parse_strict<T: Serialize + DeserializeOwned>(body: &[u8]) -> Result<T, IpcError> {
+    let value: serde_json::Value =
+        serde_json::from_slice(body).map_err(|_| IpcError::malformed("malformed IPC JSON"))?;
+    let parsed: T = serde_json::from_value(value.clone())
+        .map_err(|_| IpcError::malformed("malformed IPC JSON"))?;
+    let canonical = serde_json::to_value(&parsed)
+        .map_err(|_| IpcError::malformed("failed to canonicalize IPC frame"))?;
+    if canonical != value {
+        return Err(IpcError::malformed(
+            "unknown or non-canonical field in IPC frame",
+        ));
+    }
+    Ok(parsed)
+}
+
+/// Decode a complete wire frame, validating the length prefix before parsing.
+pub fn decode_frame<T: Serialize + DeserializeOwned>(frame: &[u8]) -> Result<T, IpcError> {
+    if frame.len() < IPC_HEADER_BYTES {
+        return Err(IpcError::malformed("short IPC frame header"));
+    }
+    let len = u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]) as usize;
+    if len == 0 {
+        return Err(IpcError::malformed("empty IPC frame"));
+    }
+    if len > MAX_IPC_FRAME_BYTES {
+        return Err(IpcError::oversized(format!(
+            "IPC frame of {len} bytes exceeds limit {MAX_IPC_FRAME_BYTES}"
+        )));
+    }
+    if frame.len() != IPC_HEADER_BYTES + len {
+        return Err(IpcError::malformed("IPC frame length mismatch"));
+    }
+    parse_strict(&frame[IPC_HEADER_BYTES..])
+}
+
+/// Read one bounded length-prefixed frame.
+pub async fn read_frame_bytes<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<Vec<u8>, FrameReadError> {
+    let mut header = [0u8; IPC_HEADER_BYTES];
+    reader
+        .read_exact(&mut header)
+        .await
+        .map_err(FrameReadError::Io)?;
+    let len = u32::from_be_bytes(header) as usize;
+    if len == 0 {
+        return Err(FrameReadError::EmptyFrame);
+    }
+    if len > MAX_IPC_FRAME_BYTES {
+        return Err(FrameReadError::Oversized { len });
+    }
+    let mut body = vec![0u8; len];
+    reader
+        .read_exact(&mut body)
+        .await
+        .map_err(FrameReadError::Io)?;
+    Ok(body)
+}
+
+/// Write one bounded length-prefixed frame.
+pub async fn write_frame_body<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    body: &[u8],
+) -> Result<(), IpcError> {
+    if body.is_empty() {
+        return Err(IpcError::malformed("empty IPC frame"));
+    }
+    if body.len() > MAX_IPC_FRAME_BYTES {
+        return Err(IpcError::oversized(format!(
+            "IPC frame of {} bytes exceeds limit {MAX_IPC_FRAME_BYTES}",
+            body.len()
+        )));
+    }
+    writer
+        .write_all(&(body.len() as u32).to_be_bytes())
+        .await
+        .map_err(|err| IpcError::ipc_failure(format!("IPC write failed: {}", err.kind())))?;
+    writer
+        .write_all(body)
+        .await
+        .map_err(|err| IpcError::ipc_failure(format!("IPC write failed: {}", err.kind())))?;
+    writer
+        .flush()
+        .await
+        .map_err(|err| IpcError::ipc_failure(format!("IPC flush failed: {}", err.kind())))?;
+    Ok(())
+}
+
+async fn write_serialized<W: AsyncWrite + Unpin, T: Serialize>(
+    writer: &mut W,
+    value: &T,
+) -> Result<(), IpcError> {
+    let body =
+        serde_json::to_vec(value).map_err(|_| IpcError::malformed("failed to encode IPC frame"))?;
+    write_frame_body(writer, &body).await
+}
+
+async fn read_serialized<R: AsyncRead + Unpin, T: Serialize + DeserializeOwned>(
+    reader: &mut R,
+) -> Result<T, FrameReadError> {
+    let body = read_frame_bytes(reader).await?;
+    parse_strict(&body).map_err(|_| FrameReadError::Malformed("strict IPC schema mismatch"))
+}
+
+/// Peer credential source abstraction for testable UID enforcement.
+pub trait PeerUidSource: Send + Sync + 'static {
+    /// Return the peer UID of a connected Unix socket.
+    fn peer_uid(&self, stream: &UnixStream) -> Result<u32, String>;
+}
+
+/// Linux/Android `SO_PEERCRED` implementation using safe `nix` wrappers.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LinuxPeerUid;
+
+impl PeerUidSource for LinuxPeerUid {
+    fn peer_uid(&self, stream: &UnixStream) -> Result<u32, String> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let credentials =
+                nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::PeerCredentials)
+                    .map_err(|err| err.to_string())?;
+            Ok(credentials.uid())
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            let _ = stream;
+            Err("peer credentials are unsupported on this platform".into())
+        }
+    }
+}
+
+/// Injected fixed credential source for tests and restricted environments.
+#[derive(Debug, Clone, Copy)]
+pub struct FixedPeerUid(pub u32);
+
+impl PeerUidSource for FixedPeerUid {
+    fn peer_uid(&self, _stream: &UnixStream) -> Result<u32, String> {
+        Ok(self.0)
+    }
+}
+
+/// Bounded event sender given to handlers and job executors.
+#[derive(Debug, Clone)]
+pub struct EventSink {
+    sender: mpsc::Sender<IpcEvent>,
+}
+
+impl EventSink {
+    /// Wrap a bounded channel sender.
+    pub fn new(sender: mpsc::Sender<IpcEvent>) -> Self {
+        Self { sender }
+    }
+
+    /// Try to enqueue an event without blocking. Returns false when the
+    /// bounded buffer is full or the connection is gone.
+    pub fn try_send(&self, event: IpcEvent) -> bool {
+        self.sender.try_send(event).is_ok()
+    }
+
+    /// Await capacity and enqueue an event. Returns false if the connection
+    /// has closed.
+    pub async fn send(&self, event: IpcEvent) -> bool {
+        self.sender.send(event).await.is_ok()
+    }
+
+    /// Whether the receiving connection is still open.
+    pub fn is_closed(&self) -> bool {
+        self.sender.is_closed()
+    }
+}
+
+/// Per-connection context passed to request handlers.
+#[derive(Debug, Clone)]
+pub struct ConnectionContext {
+    /// Monotonic connection identifier within the daemon.
+    pub connection_id: u64,
+    /// Verified peer UID.
+    pub peer_uid: u32,
+    /// Profile name served by this daemon.
+    pub profile: String,
+    /// Bounded event sink for this connection.
+    pub events: EventSink,
+    /// Cancelled when the connection ends.
+    pub disconnect: CancellationToken,
+}
+
+type HandlerFuture<'a> = Pin<Box<dyn Future<Output = IpcResponse> + Send + 'a>>;
+type DisconnectFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+
+/// Abstract request dispatcher used by one IPC connection.
+pub trait IpcConnectionHandler: Send + Sync + 'static {
+    /// Handle one validated request frame.
+    fn handle_request<'a>(
+        &'a self,
+        ctx: &'a ConnectionContext,
+        frame: RequestFrame,
+    ) -> HandlerFuture<'a>;
+
+    /// Called once when the connection ends. Default is a no-op.
+    fn on_disconnect<'a>(&'a self, _ctx: &'a ConnectionContext) -> DisconnectFuture<'a> {
+        Box::pin(async {})
+    }
+}
+
+/// IPC server binding error.
+#[derive(Debug, thiserror::Error)]
+pub enum IpcServerError {
+    /// Socket directory failed private path validation.
+    #[error("unsafe socket directory: {0}")]
+    UnsafeDirectory(StoreError),
+    /// Socket path is a symlink.
+    #[error("refusing symlink at socket path")]
+    Symlink,
+    /// Socket path exists and is not a Unix socket.
+    #[error("socket path already exists and is not a socket")]
+    ExistingPath,
+    /// Socket filesystem operation failed.
+    #[error("socket I/O error: {0}")]
+    Io(String),
+    /// Socket owner or permission validation failed.
+    #[error("unsafe socket ownership or permissions")]
+    UnsafeSocket,
+}
+
+/// Unix socket IPC server with peer UID verification.
+pub struct IpcServer {
+    listener: UnixListener,
+    socket_path: PathBuf,
+    expected_uid: u32,
+    peer_uid_source: Arc<dyn PeerUidSource>,
+}
+
+impl fmt::Debug for IpcServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IpcServer")
+            .field("socket_path", &self.socket_path)
+            .field("expected_uid", &self.expected_uid)
+            .finish()
+    }
+}
+
+impl IpcServer {
+    /// Bind a private Unix socket. Refuses symlinks, non-socket existing files,
+    /// unsafe directory permissions and foreign ownership; sets mode 0600.
+    pub async fn bind(
+        socket_path: &Path,
+        expected_uid: u32,
+        peer_uid_source: Arc<dyn PeerUidSource>,
+    ) -> Result<Self, IpcServerError> {
+        #[cfg(unix)]
+        use std::os::unix::fs::FileTypeExt;
+        let parent = socket_path.parent().ok_or(IpcServerError::ExistingPath)?;
+        let parent_meta = std::fs::symlink_metadata(parent)
+            .map_err(|_| IpcServerError::UnsafeDirectory(StoreError::NotDirectory))?;
+        if parent_meta.file_type().is_symlink() {
+            return Err(IpcServerError::Symlink);
+        }
+        if !parent_meta.is_dir() {
+            return Err(IpcServerError::UnsafeDirectory(StoreError::NotDirectory));
+        }
+        crate::store::ensure_private_dir(parent).map_err(IpcServerError::UnsafeDirectory)?;
+        match std::fs::symlink_metadata(socket_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(IpcServerError::Symlink);
+                }
+                if !meta.file_type().is_socket() {
+                    return Err(IpcServerError::ExistingPath);
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    let uid =
+                        crate::store::current_uid().map_err(IpcServerError::UnsafeDirectory)?;
+                    if meta.uid() != uid {
+                        return Err(IpcServerError::UnsafeSocket);
+                    }
+                }
+                std::fs::remove_file(socket_path)
+                    .map_err(|err| IpcServerError::Io(err.kind().to_string()))?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(IpcServerError::Io(err.kind().to_string())),
+        }
+        let listener = UnixListener::bind(socket_path)
+            .map_err(|err| IpcServerError::Io(err.kind().to_string()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|err| IpcServerError::Io(err.kind().to_string()))?;
+            let meta = std::fs::symlink_metadata(socket_path)
+                .map_err(|err| IpcServerError::Io(err.kind().to_string()))?;
+            if meta.file_type().is_symlink() || meta.uid() != expected_uid {
+                let _ = std::fs::remove_file(socket_path);
+                return Err(IpcServerError::UnsafeSocket);
+            }
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                let _ = std::fs::remove_file(socket_path);
+                return Err(IpcServerError::UnsafeSocket);
+            }
+        }
+        Ok(Self {
+            listener,
+            socket_path: socket_path.to_path_buf(),
+            expected_uid,
+            peer_uid_source,
+        })
+    }
+
+    /// Socket path bound by this server.
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    /// Accept the next connection from the expected UID. Untrusted peers are
+    /// dropped without reading requests or sending data.
+    pub async fn accept_verified(&self) -> io::Result<UnixStream> {
+        loop {
+            let (stream, _addr) = self.listener.accept().await?;
+            match self.peer_uid_source.peer_uid(&stream) {
+                Ok(uid) if uid == self.expected_uid => return Ok(stream),
+                Ok(uid) => {
+                    tracing::warn!(
+                        peer_uid = uid,
+                        expected_uid = self.expected_uid,
+                        "denied IPC peer with foreign uid"
+                    );
+                    drop(stream);
+                }
+                Err(reason) => {
+                    tracing::warn!(reason = %reason, "denied IPC peer without verified credentials");
+                    drop(stream);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct SeenRequests {
+    seen: BTreeSet<RequestId>,
+    order: VecDeque<RequestId>,
+}
+
+impl SeenRequests {
+    /// Insert a new ID; returns false for a duplicate.
+    fn insert(&mut self, id: RequestId) -> bool {
+        if self.seen.contains(&id) {
+            return false;
+        }
+        if self.order.len() >= MAX_SEEN_REQUEST_IDS
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.seen.remove(&oldest);
+        }
+        self.seen.insert(id.clone());
+        self.order.push_back(id);
+        true
+    }
+}
+
+/// Configuration for one daemon connection.
+#[derive(Debug, Clone)]
+pub struct IpcConnectionConfig {
+    /// Supported capability features.
+    pub supported_features: Vec<String>,
+    /// Event queue capacity for this connection.
+    pub event_buffer: usize,
+}
+
+impl Default for IpcConnectionConfig {
+    fn default() -> Self {
+        Self {
+            supported_features: DEFAULT_SUPPORTED_FEATURES
+                .iter()
+                .map(|feature| (*feature).to_owned())
+                .collect(),
+            event_buffer: CONNECTION_EVENT_BUFFER,
+        }
+    }
+}
+
+fn invalid_request_id() -> RequestId {
+    RequestId("invalid".to_owned())
+}
+
+fn best_effort_request_id(body: &[u8]) -> RequestId {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| value.get("id")?.as_str().map(str::to_owned))
+        .and_then(|id| RequestId::new(&id).ok())
+        .unwrap_or_else(invalid_request_id)
+}
+
+/// Serve one verified connection until the client disconnects, the protocol
+/// fails closed, or shutdown is requested. Events are written through the same
+/// bounded writer as responses.
+pub async fn serve_connection<H: IpcConnectionHandler>(
+    stream: UnixStream,
+    ctx: ConnectionContext,
+    event_rx: mpsc::Receiver<IpcEvent>,
+    handler: Arc<H>,
+    config: IpcConnectionConfig,
+    shutdown: CancellationToken,
+) {
+    let (mut reader, mut writer) = stream.into_split();
+    let (frame_tx, mut frame_rx) = mpsc::channel::<Result<Vec<u8>, FrameReadError>>(4);
+    let reader_task = tokio::spawn(async move {
+        loop {
+            let result = read_frame_bytes(&mut reader).await;
+            let stop = result.is_err();
+            if frame_tx.send(result).await.is_err() || stop {
+                break;
+            }
+        }
+    });
+    let mut seen = SeenRequests::default();
+    let mut events_closed = false;
+    let mut event_rx = event_rx;
+
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => {
+                let _ = write_serialized(&mut writer, &EventFrame {
+                    protocol: IPC_PROTOCOL_VERSION,
+                    event: IpcEvent::DaemonShutdown,
+                }).await;
+                break;
+            }
+            maybe_event = event_rx.recv(), if !events_closed => {
+                match maybe_event {
+                    Some(event) => {
+                        if write_serialized(&mut writer, &EventFrame {
+                            protocol: IPC_PROTOCOL_VERSION,
+                            event,
+                        }).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => events_closed = true,
+                }
+            }
+            maybe_frame = frame_rx.recv() => {
+                let Some(frame) = maybe_frame else { break; };
+                let body = match frame {
+                    Ok(body) => body,
+                    Err(FrameReadError::Io(_)) => break,
+                    Err(FrameReadError::Oversized { len }) => {
+                        let response = ResponseFrame {
+                            protocol: IPC_PROTOCOL_VERSION,
+                            id: invalid_request_id(),
+                            response: IpcResponse::Error {
+                                error: IpcError::oversized(format!(
+                                    "IPC frame of {len} bytes exceeds limit {MAX_IPC_FRAME_BYTES}"
+                                )),
+                            },
+                        };
+                        let _ = write_serialized(&mut writer, &response).await;
+                        break;
+                    }
+                    Err(FrameReadError::EmptyFrame) => {
+                        let response = ResponseFrame {
+                            protocol: IPC_PROTOCOL_VERSION,
+                            id: invalid_request_id(),
+                            response: IpcResponse::Error {
+                                error: IpcError::malformed("empty IPC frame"),
+                            },
+                        };
+                        let _ = write_serialized(&mut writer, &response).await;
+                        break;
+                    }
+                    Err(FrameReadError::Malformed(reason)) => {
+                        let response = ResponseFrame {
+                            protocol: IPC_PROTOCOL_VERSION,
+                            id: invalid_request_id(),
+                            response: IpcResponse::Error {
+                                error: IpcError::malformed(reason),
+                            },
+                        };
+                        let _ = write_serialized(&mut writer, &response).await;
+                        break;
+                    }
+                };
+                let frame: RequestFrame = match parse_strict(&body) {
+                    Ok(frame) => frame,
+                    Err(_) => {
+                        let response = ResponseFrame {
+                            protocol: IPC_PROTOCOL_VERSION,
+                            id: best_effort_request_id(&body),
+                            response: IpcResponse::Error {
+                                error: IpcError::malformed("malformed IPC request or unknown field"),
+                            },
+                        };
+                        let _ = write_serialized(&mut writer, &response).await;
+                        break;
+                    }
+                };
+                if let Err(error) = frame.validate_protocol(&config.supported_features) {
+                    let response = ResponseFrame {
+                        protocol: IPC_PROTOCOL_VERSION,
+                        id: frame.id.clone(),
+                        response: IpcResponse::Error { error },
+                    };
+                    let _ = write_serialized(&mut writer, &response).await;
+                    break;
+                }
+                if !seen.insert(frame.id.clone()) {
+                    let response = ResponseFrame {
+                        protocol: IPC_PROTOCOL_VERSION,
+                        id: frame.id.clone(),
+                        response: IpcResponse::Error {
+                            error: IpcError::duplicate_request(),
+                        },
+                    };
+                    if write_serialized(&mut writer, &response).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                if let Err(error) = frame.request.validate() {
+                    let response = ResponseFrame {
+                        protocol: IPC_PROTOCOL_VERSION,
+                        id: frame.id.clone(),
+                        response: IpcResponse::Error { error },
+                    };
+                    if write_serialized(&mut writer, &response).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                let id = frame.id.clone();
+                let response = handler.handle_request(&ctx, frame).await;
+                let response = ResponseFrame {
+                    protocol: IPC_PROTOCOL_VERSION,
+                    id,
+                    response,
+                };
+                if write_serialized(&mut writer, &response).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    ctx.disconnect.cancel();
+    handler.on_disconnect(&ctx).await;
+    reader_task.abort();
+    let _ = reader_task.await;
+}
+
+/// IPC client for the per-user daemon.
+pub struct IpcClient {
+    stream: UnixStream,
+    pending_events: VecDeque<IpcEvent>,
+}
+
+impl fmt::Debug for IpcClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IpcClient")
+            .field("pending_events", &self.pending_events.len())
+            .finish()
+    }
+}
+
+impl IpcClient {
+    /// Connect to a Unix socket.
+    pub async fn connect(path: impl AsRef<Path>) -> Result<Self, IpcError> {
+        let stream = UnixStream::connect(path.as_ref()).await.map_err(|err| {
+            IpcError::ipc_failure(format!("daemon connection failed: {}", err.kind()))
+        })?;
+        Ok(Self::from_stream(stream))
+    }
+
+    /// Wrap an existing stream (tests or inherited descriptors).
+    pub fn from_stream(stream: UnixStream) -> Self {
+        Self {
+            stream,
+            pending_events: VecDeque::new(),
+        }
+    }
+
+    /// Send a request with a fresh request ID and mandatory features.
+    pub async fn call(&mut self, request: IpcRequest) -> Result<IpcResult, IpcError> {
+        let id = RequestId::generate();
+        self.call_with_id(id, request).await
+    }
+
+    /// Send a request with an explicit ID. Duplicate IDs are rejected by the
+    /// daemon, so callers must use a new ID per logical request.
+    pub async fn call_with_id(
+        &mut self,
+        id: RequestId,
+        request: IpcRequest,
+    ) -> Result<IpcResult, IpcError> {
+        let frame = RequestFrame::new(id.clone(), request);
+        self.send_request(&frame).await?;
+        loop {
+            let server_frame = self.recv_server_frame().await?;
+            match server_frame {
+                ServerFrame::Event(event) => {
+                    validate_event_protocol(&event)?;
+                    if self.pending_events.len() >= MAX_PENDING_CLIENT_EVENTS {
+                        return Err(IpcError::ipc_failure("pending IPC event buffer full"));
+                    }
+                    self.pending_events.push_back(event.event);
+                }
+                ServerFrame::Response(response) => {
+                    if response.protocol != IPC_PROTOCOL_VERSION {
+                        return Err(IpcError::version_mismatch());
+                    }
+                    if response.id != id {
+                        return Err(IpcError::ipc_failure(
+                            "daemon response id does not match request id",
+                        ));
+                    }
+                    return match response.response {
+                        IpcResponse::Ok { result } => Ok(result),
+                        IpcResponse::Error { error } => Err(error),
+                    };
+                }
+            }
+        }
+    }
+
+    /// Send a pre-built request frame.
+    pub async fn send_request(&mut self, frame: &RequestFrame) -> Result<(), IpcError> {
+        write_serialized(&mut self.stream, frame).await
+    }
+
+    /// Read one response or event frame.
+    pub async fn recv_server_frame(&mut self) -> Result<ServerFrame, IpcError> {
+        match read_serialized::<_, ServerFrame>(&mut self.stream).await {
+            Ok(frame) => Ok(frame),
+            Err(FrameReadError::Oversized { .. }) => {
+                Err(IpcError::oversized("daemon sent oversized IPC frame"))
+            }
+            Err(FrameReadError::EmptyFrame) => Err(IpcError::malformed("daemon sent empty frame")),
+            Err(FrameReadError::Malformed(reason)) => Err(IpcError::malformed(format!(
+                "daemon sent malformed frame: {reason}"
+            ))),
+            Err(FrameReadError::Io(err)) => Err(IpcError::ipc_failure(format!(
+                "daemon connection closed: {}",
+                err.kind()
+            ))),
+        }
+    }
+
+    /// Return the next queued event or wait for one. A response arriving while
+    /// waiting for an event is a protocol error.
+    pub async fn next_event(&mut self) -> Result<IpcEvent, IpcError> {
+        if let Some(event) = self.pending_events.pop_front() {
+            return Ok(event);
+        }
+        match self.recv_server_frame().await? {
+            ServerFrame::Event(event) => {
+                validate_event_protocol(&event)?;
+                Ok(event.event)
+            }
+            ServerFrame::Response(_) => Err(IpcError::ipc_failure(
+                "unexpected response while waiting for an event",
+            )),
+        }
+    }
+
+    /// Number of events buffered while waiting for responses.
+    pub fn pending_event_count(&self) -> usize {
+        self.pending_events.len()
+    }
+
+    /// Poll for a queued event without reading from the socket.
+    pub fn try_next_pending_event(&mut self) -> Option<IpcEvent> {
+        self.pending_events.pop_front()
+    }
+}
+
+fn validate_event_protocol(frame: &EventFrame) -> Result<(), IpcError> {
+    if frame.protocol != IPC_PROTOCOL_VERSION {
+        Err(IpcError::version_mismatch())
+    } else {
+        Ok(())
+    }
+}

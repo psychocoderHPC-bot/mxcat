@@ -1,0 +1,1393 @@
+// SPDX-FileCopyrightText: 2026 mxcat contributors
+// SPDX-License-Identifier: MPL-2.0
+
+//! Per-profile daemon: singleton lock, private socket, job registry and
+//! generic engine boundary.
+//!
+//! One daemon runs per Linux user and validated profile. Startup is serialized
+//! by an exclusive file lock; clients may wait for the socket to become ready.
+//! Listener jobs are daemon-owned and survive client disconnect. Connect jobs
+//! are foreground client-owned and cancel when their owning connection ends.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs::File;
+use std::future::Future;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use mxcat_core::{ExitStatus, JobId};
+use nix::fcntl::{OFlag, open};
+use nix::sys::stat::Mode;
+use thiserror::Error;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::ipc::{
+    ConnectRequest, ConnectionContext, DEFAULT_SUPPORTED_FEATURES, EventSink, IPC_PROTOCOL_VERSION,
+    IpcClient, IpcConnectionConfig, IpcConnectionHandler, IpcError, IpcEvent, IpcRequest,
+    IpcResponse, IpcResult, IpcServer, IpcServerError, JobInfo, LinuxPeerUid, ListenRequest,
+    PeerUidSource, RequestFrame, StopSelectorWire, serve_connection,
+};
+use crate::shutdown::{
+    DEFAULT_IDLE_EXIT, DEFAULT_SHUTDOWN_TIMEOUT, IdleTimer, Shutdown, exit_code_for_ipc,
+    spawn_signal_handler,
+};
+use crate::store::{
+    ProfilePaths, RestoredState, SecretKeyProvider, StateStore, StoreError, current_uid,
+    ensure_private_dir, validate_private_file,
+};
+
+/// Helper text only for an explicit systemd user service; the runtime does not
+/// install or write unit files. The daemon remains usable without systemd.
+pub const SYSTEMD_USER_UNIT_HINT: &str = "[Unit]\nDescription=mxcat profile daemon\n\n[Service]\nType=simple\nExecStart=/usr/bin/mxcat --profile %i daemon\nRestart=on-failure\n\n[Install]\nWantedBy=default.target";
+
+/// Default job ID prefix for listeners.
+const LISTENER_JOB_PREFIX: &str = "l";
+/// Default job ID prefix for connectors.
+const CONNECTOR_JOB_PREFIX: &str = "c";
+
+/// Boxed future used by the generic engine boundary.
+pub type EngineFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Job role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum JobRole {
+    /// Persistent listener daemon job.
+    Listener,
+    /// Foreground connector job owned by one client connection.
+    Connect,
+}
+
+impl JobRole {
+    /// Stable lowercase role label.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Listener => "listener",
+            Self::Connect => "connect",
+        }
+    }
+
+    /// Whether this role cancels when its owning connection disappears.
+    /// Listeners intentionally never follow client lifetime.
+    pub const fn cancels_on_disconnect(self) -> bool {
+        matches!(self, Self::Connect)
+    }
+}
+
+/// Validated job specification passed to the engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobSpec {
+    /// Persistent listener job.
+    Listen(ListenRequest),
+    /// Foreground connector job.
+    Connect(ConnectRequest),
+}
+
+impl JobSpec {
+    /// Role of this job.
+    pub const fn role(&self) -> JobRole {
+        match self {
+            Self::Listen(_) => JobRole::Listener,
+            Self::Connect(_) => JobRole::Connect,
+        }
+    }
+
+    /// Service name.
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Listen(request) => &request.name,
+            Self::Connect(request) => &request.name,
+        }
+    }
+}
+
+/// Job metadata passed to the engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobContext {
+    /// Assigned job ID.
+    pub job_id: String,
+    /// Service name.
+    pub name: String,
+    /// Job role.
+    pub role: JobRole,
+    /// Owning connection ID.
+    pub owner_connection_id: u64,
+}
+
+/// Non-job engine commands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngineCommand {
+    /// Start login/device authorization.
+    Login {
+        /// Full Matrix identifier.
+        user: String,
+        /// Optional homeserver URL.
+        homeserver: Option<String>,
+    },
+    /// List own devices.
+    Devices,
+    /// Approve a verified device.
+    Trust {
+        /// Device ID.
+        device: String,
+    },
+    /// Revoke device approval.
+    Revoke {
+        /// Device ID.
+        device: String,
+    },
+    /// Discover services.
+    Discover {
+        /// Optional service filter.
+        name: Option<String>,
+        /// Discovery timeout in milliseconds.
+        discovery_timeout_ms: Option<u64>,
+    },
+    /// Perform remote logout attempt.
+    Logout,
+    /// Offline/network doctor checks.
+    Doctor {
+        /// Explicit network probe flag.
+        network: bool,
+        /// Optional decoded config path supplied by the client.
+        config_path: Option<PathBuf>,
+    },
+    /// Add delegated approver.
+    ApproverAdd {
+        /// Approver device ID.
+        device: String,
+    },
+    /// List delegated approvers.
+    ApproverList,
+    /// Remove delegated approver.
+    ApproverRemove {
+        /// Approver device ID.
+        device: String,
+    },
+    /// Request access from an approver.
+    RequestAccess {
+        /// Approver device ID.
+        device: String,
+    },
+    /// List pending approval requests.
+    Approvals,
+    /// Approve a pending request.
+    Approve {
+        /// Request ID.
+        request: String,
+    },
+    /// Deny a pending request.
+    Deny {
+        /// Request ID.
+        request: String,
+    },
+}
+
+/// Engine invocation context. The state store capability is shared with the
+/// engine so it can persist approvals while policy metadata stays separate.
+#[derive(Clone)]
+pub struct EngineContext {
+    /// Profile name.
+    pub profile: String,
+    /// Resolved profile paths.
+    pub paths: ProfilePaths,
+    /// Profile state store.
+    pub store: Arc<dyn StateStore>,
+    /// Originating connection ID.
+    pub connection_id: u64,
+    /// Verified peer UID.
+    pub peer_uid: u32,
+}
+
+impl fmt::Debug for EngineContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EngineContext")
+            .field("profile", &self.profile)
+            .field("connection_id", &self.connection_id)
+            .field("peer_uid", &self.peer_uid)
+            .finish()
+    }
+}
+
+/// Generic engine boundary. T8b supplies the concrete Matrix/RTC/TCP engine;
+/// T8a owns registry, lifecycle, store permissions and IPC.
+pub trait EngineHandler: Send + Sync + 'static {
+    /// Restore credentials, approvals and policy metadata at daemon startup.
+    /// Jobs/sessions are deliberately absent from [`RestoredState`].
+    fn restore<'a>(&'a self, _state: RestoredState) -> EngineFuture<'a, Result<(), IpcError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Handle a non-job command.
+    fn handle_command<'a>(
+        &'a self,
+        ctx: &'a EngineContext,
+        command: EngineCommand,
+    ) -> EngineFuture<'a, Result<IpcResult, IpcError>>;
+
+    /// Execute a registered job until completion or cancellation. The engine
+    /// reports progress through `events` and must observe `cancel`.
+    fn start_job<'a>(
+        &'a self,
+        ctx: &'a EngineContext,
+        job: JobContext,
+        spec: JobSpec,
+        cancel: CancellationToken,
+        events: JobEventSender,
+    ) -> EngineFuture<'a, Result<(), IpcError>>;
+
+    /// Stop engine internals during graceful shutdown. Default is a no-op.
+    fn shutdown<'a>(&'a self) -> EngineFuture<'a, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// Daemon-owned handle for one job used by the engine to publish updates.
+#[derive(Clone)]
+pub struct JobEventSender {
+    registry: Arc<Mutex<JobRegistry>>,
+    job_id: String,
+}
+
+impl fmt::Debug for JobEventSender {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JobEventSender")
+            .field("job_id", &self.job_id)
+            .finish()
+    }
+}
+
+impl JobEventSender {
+    /// Job ID this sender publishes for.
+    pub fn job_id(&self) -> &str {
+        &self.job_id
+    }
+
+    /// Publish a state change.
+    pub fn state(&self, state: &str) {
+        let mut registry = self.registry.lock().unwrap();
+        registry.set_state(&self.job_id, state);
+    }
+
+    /// Publish readiness with display metadata.
+    pub fn ready(&self, local: Option<String>, peer: Option<String>, path: Option<String>) {
+        let mut registry = self.registry.lock().unwrap();
+        registry.mark_ready(&self.job_id, local, peer, path);
+    }
+
+    /// Publish stream/byte counters.
+    pub fn stats(&self, streams: u32, bytes_in: u64, bytes_out: u64) {
+        let mut registry = self.registry.lock().unwrap();
+        registry.update_stats(&self.job_id, streams, bytes_in, bytes_out);
+    }
+}
+
+#[derive(Debug, Clone)]
+struct JobEntry {
+    job_id: String,
+    name: String,
+    role: JobRole,
+    owner_connection_id: u64,
+    cancel: CancellationToken,
+    subscribers: BTreeMap<u64, EventSink>,
+    state: String,
+    local_port: Option<u16>,
+    service_port: Option<u16>,
+    peer: Option<String>,
+    path: Option<String>,
+    started_at: Instant,
+    streams: u32,
+    bytes_in: u64,
+    bytes_out: u64,
+}
+
+impl JobEntry {
+    fn to_info(&self) -> JobInfo {
+        JobInfo {
+            job: self.job_id.clone(),
+            name: self.name.clone(),
+            role: self.role.as_str().to_owned(),
+            state: self.state.clone(),
+            local_port: self.local_port,
+            service_port: self.service_port,
+            peer: self.peer.clone(),
+            path: self.path.clone(),
+            age_seconds: self.started_at.elapsed().as_secs(),
+            streams: self.streams,
+            bytes_in: self.bytes_in,
+            bytes_out: self.bytes_out,
+        }
+    }
+}
+
+/// Result of resolving a stop selector against a job table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopResolution {
+    /// Exactly one job matched.
+    Unique(String),
+    /// No job matched.
+    NotFound,
+    /// Several jobs matched the name; sorted job IDs are returned.
+    Ambiguous(Vec<String>),
+}
+
+/// Pure stop-selector resolution hook. Input items are `(job_id, name)`.
+pub fn resolve_stop_selector<'a, I>(jobs: I, selector: &StopSelectorWire) -> StopResolution
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    match selector {
+        StopSelectorWire::Job { job } => {
+            if jobs.into_iter().any(|(id, _)| id == job) {
+                StopResolution::Unique(job.clone())
+            } else {
+                StopResolution::NotFound
+            }
+        }
+        StopSelectorWire::Name { name } => {
+            let mut ids: Vec<String> = jobs
+                .into_iter()
+                .filter(|(_, job_name)| *job_name == name)
+                .map(|(id, _)| id.to_owned())
+                .collect();
+            ids.sort();
+            match ids.len() {
+                0 => StopResolution::NotFound,
+                1 => StopResolution::Unique(ids.remove(0)),
+                _ => StopResolution::Ambiguous(ids),
+            }
+        }
+    }
+}
+
+/// Multiplexed job registry with ownership and bounded event subscribers.
+#[derive(Debug)]
+pub struct JobRegistry {
+    jobs: BTreeMap<String, JobEntry>,
+    next_id: u64,
+    allow_duplicate_names: bool,
+}
+
+impl Default for JobRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl JobRegistry {
+    /// Create a registry that rejects duplicate service names.
+    pub fn new() -> Self {
+        Self {
+            jobs: BTreeMap::new(),
+            next_id: 1,
+            allow_duplicate_names: false,
+        }
+    }
+
+    /// Create a registry that permits duplicate names so the stop-selector
+    /// ambiguity hook can be exercised directly.
+    #[doc(hidden)]
+    pub fn new_allow_duplicate_names_for_test() -> Self {
+        Self {
+            jobs: BTreeMap::new(),
+            next_id: 1,
+            allow_duplicate_names: true,
+        }
+    }
+
+    /// Number of live jobs.
+    pub fn len(&self) -> usize {
+        self.jobs.len()
+    }
+
+    /// Whether no jobs are registered.
+    pub fn is_empty(&self) -> bool {
+        self.jobs.is_empty()
+    }
+
+    /// Test hook to register a job without an engine task, used to exercise
+    /// duplicate-name stop ambiguity directly.
+    #[doc(hidden)]
+    pub fn register_for_test(
+        &mut self,
+        spec: &JobSpec,
+        owner_connection_id: u64,
+    ) -> Result<String, IpcError> {
+        let (job_id, _cancel) = self.insert_job(spec, owner_connection_id, BTreeMap::new())?;
+        Ok(job_id)
+    }
+
+    fn insert_job(
+        &mut self,
+        spec: &JobSpec,
+        owner_connection_id: u64,
+        subscribers: BTreeMap<u64, EventSink>,
+    ) -> Result<(String, CancellationToken), IpcError> {
+        let name = spec.name().to_owned();
+        if !self.allow_duplicate_names && self.jobs.values().any(|job| job.name == name) {
+            return Err(IpcError::invalid_request(format!(
+                "duplicate local job name {name}"
+            )));
+        }
+        let role = spec.role();
+        let prefix = match role {
+            JobRole::Listener => LISTENER_JOB_PREFIX,
+            JobRole::Connect => CONNECTOR_JOB_PREFIX,
+        };
+        let job_id = loop {
+            let candidate = format!("{prefix}{}", self.next_id);
+            self.next_id = self.next_id.saturating_add(1);
+            if JobId::new(&candidate).is_ok() && !self.jobs.contains_key(&candidate) {
+                break candidate;
+            }
+        };
+        let cancel = CancellationToken::new();
+        let (local_port, service_port, peer) = match spec {
+            JobSpec::Listen(request) => (
+                None,
+                request
+                    .target
+                    .rsplit_once(':')
+                    .and_then(|(_, port)| port.parse::<u16>().ok()),
+                None,
+            ),
+            JobSpec::Connect(request) => (request.port, None, request.device.clone()),
+        };
+        self.jobs.insert(
+            job_id.clone(),
+            JobEntry {
+                job_id: job_id.clone(),
+                name,
+                role,
+                owner_connection_id,
+                cancel: cancel.clone(),
+                subscribers,
+                state: "registered".to_owned(),
+                local_port,
+                service_port,
+                peer,
+                path: None,
+                started_at: Instant::now(),
+                streams: 0,
+                bytes_in: 0,
+                bytes_out: 0,
+            },
+        );
+        Ok((job_id, cancel))
+    }
+
+    fn broadcast(&mut self, job_id: &str, event: IpcEvent) {
+        let Some(entry) = self.jobs.get_mut(job_id) else {
+            return;
+        };
+        entry
+            .subscribers
+            .retain(|_, sink| sink.try_send(event.clone()));
+    }
+
+    fn set_state(&mut self, job_id: &str, state: &str) {
+        let event = {
+            let Some(entry) = self.jobs.get_mut(job_id) else {
+                return;
+            };
+            entry.state = state.to_owned();
+            IpcEvent::JobState {
+                job: entry.job_id.clone(),
+                name: Some(entry.name.clone()),
+                role: Some(entry.role.as_str().to_owned()),
+                state: state.to_owned(),
+            }
+        };
+        self.broadcast(job_id, event);
+    }
+
+    fn mark_ready(
+        &mut self,
+        job_id: &str,
+        local: Option<String>,
+        peer: Option<String>,
+        path: Option<String>,
+    ) {
+        let event = {
+            let Some(entry) = self.jobs.get_mut(job_id) else {
+                return;
+            };
+            entry.state = "ready".to_owned();
+            if let Some(local) = &local {
+                entry.local_port = local
+                    .rsplit_once(':')
+                    .and_then(|(_, port)| port.parse::<u16>().ok())
+                    .or(entry.local_port);
+            }
+            if let Some(peer) = &peer {
+                entry.peer = Some(peer.clone());
+            }
+            if let Some(path) = &path {
+                entry.path = Some(path.clone());
+            }
+            IpcEvent::Ready {
+                job: entry.job_id.clone(),
+                name: entry.name.clone(),
+                role: entry.role.as_str().to_owned(),
+                local,
+                peer,
+                path,
+            }
+        };
+        self.broadcast(job_id, event);
+    }
+
+    fn update_stats(&mut self, job_id: &str, streams: u32, bytes_in: u64, bytes_out: u64) {
+        let event = {
+            let Some(entry) = self.jobs.get_mut(job_id) else {
+                return;
+            };
+            entry.streams = streams;
+            entry.bytes_in = bytes_in;
+            entry.bytes_out = bytes_out;
+            IpcEvent::Stats {
+                job: entry.job_id.clone(),
+                streams,
+                bytes_in,
+                bytes_out,
+            }
+        };
+        self.broadcast(job_id, event);
+    }
+
+    fn attach(
+        &mut self,
+        job_id: &str,
+        connection_id: u64,
+        sink: EventSink,
+    ) -> Result<(), IpcError> {
+        let entry = self
+            .jobs
+            .get_mut(job_id)
+            .ok_or_else(|| IpcError::not_found("job not found"))?;
+        entry.subscribers.insert(connection_id, sink);
+        Ok(())
+    }
+
+    fn detach(&mut self, job_id: &str, connection_id: u64) -> Result<(), IpcError> {
+        let entry = self
+            .jobs
+            .get_mut(job_id)
+            .ok_or_else(|| IpcError::not_found("job not found"))?;
+        entry.subscribers.remove(&connection_id);
+        Ok(())
+    }
+
+    fn status(&self, job: Option<&str>) -> Result<Vec<JobInfo>, IpcError> {
+        if let Some(job_id) = job {
+            let entry = self
+                .jobs
+                .get(job_id)
+                .ok_or_else(|| IpcError::not_found("job not found"))?;
+            return Ok(vec![entry.to_info()]);
+        }
+        Ok(self.jobs.values().map(JobEntry::to_info).collect())
+    }
+
+    fn remove_job(&mut self, job_id: &str, status: &str, error: Option<IpcError>) -> bool {
+        let Some(entry) = self.jobs.remove(job_id) else {
+            return false;
+        };
+        entry.cancel.cancel();
+        let event = IpcEvent::JobEnded {
+            job: job_id.to_owned(),
+            status: status.to_owned(),
+            error,
+        };
+        for (_, sink) in entry.subscribers {
+            let _ = sink.try_send(event.clone());
+        }
+        true
+    }
+
+    /// Resolve and stop exactly one job by name or job ID.
+    pub fn stop_by_selector(&mut self, selector: &StopSelectorWire) -> Result<String, IpcError> {
+        let resolution = {
+            let pairs: Vec<(&str, &str)> = self
+                .jobs
+                .values()
+                .map(|entry| (entry.job_id.as_str(), entry.name.as_str()))
+                .collect();
+            resolve_stop_selector(pairs, selector)
+        };
+        match resolution {
+            StopResolution::Unique(job_id) => {
+                self.remove_job(&job_id, "stopped", None);
+                Ok(job_id)
+            }
+            StopResolution::NotFound => Err(IpcError::not_found("job not found")),
+            StopResolution::Ambiguous(ids) => {
+                let name = match selector {
+                    StopSelectorWire::Name { name } => name.as_str(),
+                    StopSelectorWire::Job { .. } => "",
+                };
+                Err(IpcError::ambiguous_job(name, &ids))
+            }
+        }
+    }
+
+    fn cancel_for_connection(&mut self, connection_id: u64) -> Vec<String> {
+        let ids: Vec<String> = self
+            .jobs
+            .values()
+            .filter(|entry| {
+                entry.role.cancels_on_disconnect() && entry.owner_connection_id == connection_id
+            })
+            .map(|entry| entry.job_id.clone())
+            .collect();
+        for id in &ids {
+            self.remove_job(id, "client_disconnect", None);
+        }
+        ids
+    }
+
+    fn cancel_all(&mut self, status: &str) -> Vec<String> {
+        let ids: Vec<String> = self.jobs.keys().cloned().collect();
+        for id in &ids {
+            self.remove_job(id, status, None);
+        }
+        ids
+    }
+
+    fn finish_job(&mut self, job_id: &str, status: &str, error: Option<IpcError>) {
+        self.remove_job(job_id, status, error);
+    }
+}
+
+/// Daemon startup configuration.
+#[derive(Clone)]
+pub struct DaemonConfig {
+    /// Validated profile paths.
+    pub paths: ProfilePaths,
+    /// UID allowed to connect to the socket.
+    pub expected_uid: u32,
+    /// Idle exit timeout with no jobs.
+    pub idle_timeout: Duration,
+    /// Supported capability features.
+    pub supported_features: Vec<String>,
+    /// Peer credential source.
+    pub peer_uid_source: Arc<dyn PeerUidSource>,
+    /// Bounded per-connection event queue.
+    pub event_buffer: usize,
+    /// Graceful shutdown wait.
+    pub shutdown_timeout: Duration,
+    /// Install SIGINT/SIGTERM handlers (explicit foreground daemon mode).
+    pub install_signal_handlers: bool,
+}
+
+impl fmt::Debug for DaemonConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DaemonConfig")
+            .field("paths", &self.paths)
+            .field("expected_uid", &self.expected_uid)
+            .field("idle_timeout", &self.idle_timeout)
+            .field("supported_features", &self.supported_features)
+            .field("event_buffer", &self.event_buffer)
+            .field("shutdown_timeout", &self.shutdown_timeout)
+            .field("install_signal_handlers", &self.install_signal_handlers)
+            .finish()
+    }
+}
+
+impl DaemonConfig {
+    /// Create a foreground/test configuration with default feature support.
+    pub fn new(paths: ProfilePaths) -> Result<Self, DaemonError> {
+        let expected_uid = current_uid().map_err(DaemonError::Store)?;
+        Ok(Self {
+            paths,
+            expected_uid,
+            idle_timeout: DEFAULT_IDLE_EXIT,
+            supported_features: DEFAULT_SUPPORTED_FEATURES
+                .iter()
+                .map(|feature| (*feature).to_owned())
+                .collect(),
+            peer_uid_source: Arc::new(LinuxPeerUid),
+            event_buffer: crate::ipc::CONNECTION_EVENT_BUFFER,
+            shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
+            install_signal_handlers: false,
+        })
+    }
+
+    /// Explicit foreground `mxcat daemon` mode with signal handling.
+    pub fn foreground(paths: ProfilePaths) -> Result<Self, DaemonError> {
+        let mut config = Self::new(paths)?;
+        config.install_signal_handlers = true;
+        Ok(config)
+    }
+
+    /// Override supported features (capability downgrade for tests).
+    pub fn with_supported_features(mut self, features: Vec<String>) -> Self {
+        self.supported_features = features;
+        self
+    }
+
+    /// Override peer credential source.
+    pub fn with_peer_uid_source(mut self, source: Arc<dyn PeerUidSource>) -> Self {
+        self.peer_uid_source = source;
+        self
+    }
+
+    /// Override idle timeout.
+    pub fn with_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.idle_timeout = timeout;
+        self
+    }
+}
+
+/// Daemon error.
+#[derive(Debug, Error)]
+pub enum DaemonError {
+    /// Another daemon already holds this profile lock.
+    #[error("daemon already running for this profile")]
+    AlreadyRunning,
+    /// Path or permission validation failed.
+    #[error("daemon path error: {0}")]
+    Store(StoreError),
+    /// Socket bind failed.
+    #[error("socket error: {0}")]
+    Socket(#[from] IpcServerError),
+    /// Engine restore failed closed.
+    #[error("engine restore failed: {0}")]
+    Restore(IpcError),
+    /// Generic I/O failure.
+    #[error("daemon I/O error: {0}")]
+    Io(String),
+}
+
+/// Map a daemon error to the CLI exit status contract.
+pub fn exit_code_for_daemon_error(error: &DaemonError) -> i32 {
+    match error {
+        DaemonError::AlreadyRunning => {
+            exit_code_for_ipc(&IpcError::daemon_failure("already running"))
+        }
+        DaemonError::Store(_) | DaemonError::Socket(_) | DaemonError::Io(_) => {
+            exit_code_for_ipc(&IpcError::daemon_failure("daemon failure"))
+        }
+        DaemonError::Restore(err) => exit_code_for_ipc(err),
+    }
+}
+
+/// Exclusive profile lock guard.
+pub struct DaemonLock {
+    file: File,
+    path: PathBuf,
+}
+
+impl fmt::Debug for DaemonLock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DaemonLock")
+            .field("path", &self.path)
+            .finish()
+    }
+}
+
+impl DaemonLock {
+    /// Acquire the exclusive non-blocking lock in a private runtime directory.
+    pub fn acquire(path: &Path) -> Result<Self, DaemonError> {
+        let parent = path
+            .parent()
+            .ok_or(DaemonError::Store(StoreError::NotDirectory))?;
+        ensure_private_dir(parent).map_err(DaemonError::Store)?;
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() {
+                return Err(DaemonError::Store(StoreError::Symlink));
+            }
+            validate_private_file(&meta).map_err(DaemonError::Store)?;
+        }
+        let flags = OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW;
+        let fd = open(path, flags, Mode::from_bits_truncate(0o600))
+            .map_err(|err| DaemonError::Store(StoreError::Io(err.to_string())))?;
+        let file = File::from(fd);
+        let meta = file
+            .metadata()
+            .map_err(|err| DaemonError::Store(err.into()))?;
+        validate_private_file(&meta).map_err(DaemonError::Store)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self {
+                file,
+                path: path.to_path_buf(),
+            }),
+            Err(std::fs::TryLockError::WouldBlock) => Err(DaemonError::AlreadyRunning),
+            Err(std::fs::TryLockError::Error(err)) => Err(DaemonError::Io(err.kind().to_string())),
+        }
+    }
+
+    /// Lock file path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for DaemonLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+/// Why the daemon exited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DaemonExitReason {
+    /// External cancellation or signal.
+    ShutdownRequested,
+    /// Idle timeout with no jobs.
+    IdleTimeout,
+}
+
+/// Daemon exit report for cleanup verification and service tooling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaemonExitReport {
+    /// Exit reason.
+    pub reason: DaemonExitReason,
+    /// Tracked tasks still running when the shutdown wait ended.
+    pub remaining_tasks: usize,
+    /// Whether the shutdown wait timed out.
+    pub shutdown_timed_out: bool,
+    /// Whether the socket path was removed during cleanup.
+    pub socket_removed: bool,
+    /// Jobs removed/cancelled during shutdown.
+    pub stopped_jobs: usize,
+}
+
+struct DaemonState {
+    config: DaemonConfig,
+    engine: Arc<dyn EngineHandler>,
+    store: Arc<dyn StateStore>,
+    registry: Arc<Mutex<JobRegistry>>,
+    activity: Arc<IdleTimer>,
+    connection_counter: AtomicU64,
+    shutdown: Shutdown,
+    bound_account: Option<String>,
+}
+
+impl DaemonState {
+    fn engine_context(&self, ctx: &ConnectionContext) -> EngineContext {
+        EngineContext {
+            profile: self.config.paths.profile.clone(),
+            paths: self.config.paths.clone(),
+            store: self.store.clone(),
+            connection_id: ctx.connection_id,
+            peer_uid: ctx.peer_uid,
+        }
+    }
+
+    fn connection_config(&self) -> IpcConnectionConfig {
+        IpcConnectionConfig {
+            supported_features: self.config.supported_features.clone(),
+            event_buffer: self.config.event_buffer,
+        }
+    }
+
+    fn registry(&self) -> std::sync::MutexGuard<'_, JobRegistry> {
+        self.registry.lock().unwrap()
+    }
+}
+
+struct DaemonHandler {
+    state: Arc<DaemonState>,
+}
+
+impl DaemonHandler {
+    fn spawn_job(
+        self: &Arc<Self>,
+        engine_ctx: EngineContext,
+        job_ctx: JobContext,
+        spec: JobSpec,
+        cancel: CancellationToken,
+        events: JobEventSender,
+    ) {
+        let state = self.state.clone();
+        let shutdown = state.shutdown.clone();
+        let registry = state.registry.clone();
+        let activity = state.activity.clone();
+        let job_id = job_ctx.job_id.clone();
+        shutdown.spawn(async move {
+            let engine = state.engine.clone();
+            let mut future = engine.start_job(&engine_ctx, job_ctx, spec, cancel.clone(), events);
+            let outcome = tokio::select! {
+                _ = cancel.cancelled() => None,
+                result = &mut future => Some(result),
+            };
+            drop(future);
+            let (status, error) = match outcome {
+                None => ("cancelled".to_owned(), None),
+                Some(Ok(())) => ("ended".to_owned(), None),
+                Some(Err(error)) => ("failed".to_owned(), Some(error)),
+            };
+            {
+                let mut guard = registry.lock().unwrap();
+                guard.finish_job(&job_id, &status, error);
+            }
+            activity.touch();
+        });
+    }
+
+    async fn handle_logout(
+        &self,
+        _ctx: &ConnectionContext,
+        engine_ctx: EngineContext,
+    ) -> Result<IpcResult, IpcError> {
+        {
+            let mut registry = self.state.registry();
+            registry.cancel_all("logout");
+        }
+        self.state.activity.touch();
+        let engine_result = self
+            .state
+            .engine
+            .handle_command(&engine_ctx, EngineCommand::Logout)
+            .await;
+        self.state
+            .store
+            .delete_credentials()
+            .map_err(|err| IpcError::from_store(&err))?;
+        match engine_result {
+            Ok(result) => Ok(result),
+            Err(_) => Ok(IpcResult::LoggedOut {
+                remote_invalidation_incomplete: true,
+            }),
+        }
+    }
+
+    async fn handle_start_job(
+        &self,
+        ctx: &ConnectionContext,
+        engine_ctx: EngineContext,
+        spec: JobSpec,
+    ) -> Result<IpcResult, IpcError> {
+        let role = spec.role();
+        let name = spec.name().to_owned();
+        let (job_id, cancel) = {
+            let mut registry = self.state.registry();
+            let mut subscribers = BTreeMap::new();
+            subscribers.insert(ctx.connection_id, ctx.events.clone());
+            registry.insert_job(&spec, ctx.connection_id, subscribers)?
+        };
+        self.state.activity.touch();
+        let job_ctx = JobContext {
+            job_id: job_id.clone(),
+            name: name.clone(),
+            role,
+            owner_connection_id: ctx.connection_id,
+        };
+        let events = JobEventSender {
+            registry: self.state.registry.clone(),
+            job_id: job_id.clone(),
+        };
+        let handler = Arc::new(Self {
+            state: self.state.clone(),
+        });
+        // Only used for spawning; reuses the same tracked task machinery.
+        handler.spawn_job(engine_ctx, job_ctx, spec, cancel, events);
+        Ok(IpcResult::JobAccepted {
+            job: job_id,
+            name,
+            role: role.as_str().to_owned(),
+        })
+    }
+}
+
+impl IpcConnectionHandler for DaemonHandler {
+    fn handle_request<'a>(
+        &'a self,
+        ctx: &'a ConnectionContext,
+        frame: RequestFrame,
+    ) -> Pin<Box<dyn Future<Output = IpcResponse> + Send + 'a>> {
+        Box::pin(async move {
+            self.state.activity.touch();
+            let engine_ctx = self.state.engine_context(ctx);
+            let result: Result<IpcResult, IpcError> = match frame.request {
+                IpcRequest::Ping => Ok(IpcResult::Pong {
+                    server_version: env!("CARGO_PKG_VERSION").to_owned(),
+                    protocol: IPC_PROTOCOL_VERSION,
+                    supported_features: self.state.config.supported_features.clone(),
+                }),
+                IpcRequest::Status { job } => self
+                    .state
+                    .registry()
+                    .status(job.as_deref())
+                    .map(|jobs| IpcResult::Status { jobs }),
+                IpcRequest::Stop { selector } => self
+                    .state
+                    .registry()
+                    .stop_by_selector(&selector)
+                    .map(|job| IpcResult::Stopped { job }),
+                IpcRequest::Daemon => {
+                    let active_jobs = self.state.registry().len();
+                    Ok(IpcResult::DaemonInfo {
+                        pid: std::process::id(),
+                        profile: self.state.config.paths.profile.clone(),
+                        protocol: IPC_PROTOCOL_VERSION,
+                        supported_features: self.state.config.supported_features.clone(),
+                        active_jobs,
+                        idle_exit_ms: self.state.config.idle_timeout.as_millis() as u64,
+                    })
+                }
+                IpcRequest::Completions { .. } => Err(IpcError::invalid_request(
+                    "completions are generated offline by the CLI",
+                )),
+                IpcRequest::Logout => self.handle_logout(ctx, engine_ctx).await,
+                IpcRequest::Login { user, homeserver } => {
+                    if let Some(bound) = &self.state.bound_account
+                        && bound != &user
+                    {
+                        Err(IpcError::new(
+                            "ACCOUNT_MISMATCH",
+                            "profile is already bound to a different Matrix account",
+                            ExitStatus::InvalidInput,
+                            false,
+                        ))
+                    } else {
+                        self.state
+                            .engine
+                            .handle_command(&engine_ctx, EngineCommand::Login { user, homeserver })
+                            .await
+                    }
+                }
+                IpcRequest::Listen { job } => {
+                    self.handle_start_job(ctx, engine_ctx, JobSpec::Listen(job))
+                        .await
+                }
+                IpcRequest::Connect { job } => {
+                    self.handle_start_job(ctx, engine_ctx, JobSpec::Connect(job))
+                        .await
+                }
+                IpcRequest::Attach { job } => {
+                    let result = self
+                        .state
+                        .registry()
+                        .attach(&job, ctx.connection_id, ctx.events.clone())
+                        .map(|()| IpcResult::Attached { job });
+                    self.state.activity.touch();
+                    result
+                }
+                IpcRequest::Detach { job } => {
+                    let result = self
+                        .state
+                        .registry()
+                        .detach(&job, ctx.connection_id)
+                        .map(|()| IpcResult::Detached { job });
+                    self.state.activity.touch();
+                    result
+                }
+                request => {
+                    let command = match request {
+                        IpcRequest::Devices => EngineCommand::Devices,
+                        IpcRequest::Trust { device } => EngineCommand::Trust { device },
+                        IpcRequest::Revoke { device } => EngineCommand::Revoke { device },
+                        IpcRequest::Discover {
+                            name,
+                            discovery_timeout_ms,
+                        } => EngineCommand::Discover {
+                            name,
+                            discovery_timeout_ms,
+                        },
+                        IpcRequest::Doctor {
+                            network,
+                            config_path,
+                        } => {
+                            let config_path = match config_path {
+                                Some(path) => match path.to_path_buf() {
+                                    Ok(path) => Some(path),
+                                    Err(error) => return IpcResponse::Error { error },
+                                },
+                                None => None,
+                            };
+                            EngineCommand::Doctor {
+                                network,
+                                config_path,
+                            }
+                        }
+                        IpcRequest::ApproverAdd { device } => EngineCommand::ApproverAdd { device },
+                        IpcRequest::ApproverList => EngineCommand::ApproverList,
+                        IpcRequest::ApproverRemove { device } => {
+                            EngineCommand::ApproverRemove { device }
+                        }
+                        IpcRequest::RequestAccess { device } => {
+                            EngineCommand::RequestAccess { device }
+                        }
+                        IpcRequest::Approvals => EngineCommand::Approvals,
+                        IpcRequest::Approve { request } => EngineCommand::Approve { request },
+                        IpcRequest::Deny { request } => EngineCommand::Deny { request },
+                        _ => unreachable!("handled above"),
+                    };
+                    self.state.engine.handle_command(&engine_ctx, command).await
+                }
+            };
+            self.state.activity.touch();
+            match result {
+                Ok(result) => IpcResponse::Ok { result },
+                Err(error) => IpcResponse::Error { error },
+            }
+        })
+    }
+
+    fn on_disconnect<'a>(
+        &'a self,
+        ctx: &'a ConnectionContext,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            self.state.activity.touch();
+            let cancelled = {
+                let mut registry = self.state.registry();
+                registry.cancel_for_connection(ctx.connection_id)
+            };
+            if !cancelled.is_empty() {
+                tracing::info!(
+                    jobs = cancelled.len(),
+                    "cancelled client-owned jobs on disconnect"
+                );
+            }
+        })
+    }
+}
+
+/// The daemon runtime owner.
+pub struct Daemon {
+    config: DaemonConfig,
+    engine: Arc<dyn EngineHandler>,
+    store: Arc<dyn StateStore>,
+}
+
+impl fmt::Debug for Daemon {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Daemon")
+            .field("config", &self.config)
+            .finish()
+    }
+}
+
+impl Daemon {
+    /// Compose a daemon with a generic engine and state store.
+    pub fn new(
+        config: DaemonConfig,
+        engine: Arc<dyn EngineHandler>,
+        store: Arc<dyn StateStore>,
+    ) -> Self {
+        Self {
+            config,
+            engine,
+            store,
+        }
+    }
+
+    /// Run until cancelled, idle for the configured timeout, or a signal.
+    pub async fn run(self) -> Result<DaemonExitReport, DaemonError> {
+        self.run_until(CancellationToken::new()).await
+    }
+
+    /// Run with an externally owned cancellation token (tests or embedding).
+    pub async fn run_until(
+        self,
+        external: CancellationToken,
+    ) -> Result<DaemonExitReport, DaemonError> {
+        let paths = self.config.paths.clone();
+        paths.prepare_runtime().map_err(DaemonError::Store)?;
+        let _lock = DaemonLock::acquire(&paths.lock_path)?;
+        paths.prepare_state().map_err(DaemonError::Store)?;
+
+        let restored = self.store.load_restored().map_err(DaemonError::Store)?;
+        let bound_account = restored
+            .credentials
+            .as_ref()
+            .map(|credentials| credentials.user_id.clone());
+        self.engine
+            .restore(restored)
+            .await
+            .map_err(DaemonError::Restore)?;
+
+        let server = IpcServer::bind(
+            &paths.socket_path,
+            self.config.expected_uid,
+            self.config.peer_uid_source.clone(),
+        )
+        .await?;
+
+        let shutdown = Shutdown::new();
+        let token = shutdown.token();
+        let exit_reason = Arc::new(AtomicU8::new(0));
+        let state = Arc::new(DaemonState {
+            config: self.config.clone(),
+            engine: self.engine.clone(),
+            store: self.store.clone(),
+            registry: Arc::new(Mutex::new(JobRegistry::new())),
+            activity: Arc::new(IdleTimer::new(self.config.idle_timeout)),
+            connection_counter: AtomicU64::new(1),
+            shutdown: shutdown.clone(),
+            bound_account,
+        });
+
+        {
+            let token = shutdown.token();
+            let external = external.clone();
+            shutdown.spawn(async move {
+                tokio::select! {
+                    _ = external.cancelled() => token.cancel(),
+                    _ = token.cancelled() => {}
+                }
+            });
+        }
+        if self.config.install_signal_handlers {
+            spawn_signal_handler(&shutdown);
+        }
+
+        {
+            let idle_state = state.clone();
+            let token = shutdown.token();
+            let reason = exit_reason.clone();
+            shutdown.spawn(async move {
+                let is_idle = {
+                    let registry = idle_state.registry.clone();
+                    move || registry.lock().unwrap().is_empty()
+                };
+                let cancelled = token.cancelled();
+                tokio::pin!(cancelled);
+                tokio::select! {
+                    _ = &mut cancelled => {}
+                    fired = idle_state.activity.wait_until_idle(is_idle, &token) => {
+                        if fired {
+                            reason.store(1, Ordering::SeqCst);
+                            token.cancel();
+                        }
+                    }
+                }
+            });
+        }
+
+        let handler = Arc::new(DaemonHandler {
+            state: state.clone(),
+        });
+        let connection_config = state.connection_config();
+        let mut accept_error: Option<io::Error> = None;
+        loop {
+            tokio::select! {
+                _ = token.cancelled() => break,
+                accepted = server.accept_verified() => match accepted {
+                    Ok(stream) => {
+                        let connection_id = state.connection_counter.fetch_add(1, Ordering::Relaxed);
+                        let (event_tx, event_rx) = mpsc::channel(self.config.event_buffer);
+                        let ctx = ConnectionContext {
+                            connection_id,
+                            peer_uid: self.config.expected_uid,
+                            profile: paths.profile.clone(),
+                            events: EventSink::new(event_tx),
+                            disconnect: CancellationToken::new(),
+                        };
+                        let handler = handler.clone();
+                        let config = connection_config.clone();
+                        let connection_token = token.clone();
+                        shutdown.spawn(async move {
+                            serve_connection(stream, ctx, event_rx, handler, config, connection_token).await;
+                        });
+                    }
+                    Err(error) => {
+                        accept_error = Some(error);
+                        break;
+                    }
+                }
+            }
+        }
+
+        shutdown.cancel();
+        let stopped_jobs = {
+            let mut registry = state.registry();
+            registry.cancel_all("shutdown").len()
+        };
+        self.engine.shutdown().await;
+        let wait_report = shutdown.shutdown(self.config.shutdown_timeout).await;
+        #[cfg(unix)]
+        use std::os::unix::fs::FileTypeExt;
+        let socket_removed = match std::fs::symlink_metadata(&paths.socket_path) {
+            Ok(meta) => {
+                if meta.file_type().is_socket() || meta.is_file() {
+                    match std::fs::remove_file(&paths.socket_path) {
+                        Ok(()) => true,
+                        Err(_) => false,
+                    }
+                } else {
+                    false
+                }
+            }
+            Err(_) => false,
+        };
+        if let Some(error) = accept_error {
+            tracing::error!(kind = ?error.kind(), "daemon accept loop failed");
+        }
+        let reason = if exit_reason.load(Ordering::SeqCst) == 1 {
+            DaemonExitReason::IdleTimeout
+        } else {
+            DaemonExitReason::ShutdownRequested
+        };
+        Ok(DaemonExitReport {
+            reason,
+            remaining_tasks: wait_report.remaining_tasks,
+            shutdown_timed_out: wait_report.timed_out,
+            socket_removed,
+            stopped_jobs,
+        })
+    }
+}
+
+/// Attempt one connection to an already-running daemon.
+pub async fn try_connect(paths: &ProfilePaths) -> Result<IpcClient, IpcError> {
+    IpcClient::connect(&paths.socket_path).await
+}
+
+/// Poll for daemon readiness until timeout.
+pub async fn wait_for_ready(
+    paths: &ProfilePaths,
+    timeout: Duration,
+) -> Result<IpcClient, DaemonError> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Ok(client) = IpcClient::connect(&paths.socket_path).await {
+            return Ok(client);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(DaemonError::Io(
+                "timed out waiting for the profile daemon to become ready".into(),
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Connect to the profile daemon, invoking `start` when it is not yet ready.
+/// The daemon's file lock serializes concurrent startup; a loser observing
+/// [`DaemonError::AlreadyRunning`] still waits for the winner's socket.
+pub async fn connect_or_start<F, Fut>(
+    paths: &ProfilePaths,
+    timeout: Duration,
+    start: F,
+) -> Result<IpcClient, DaemonError>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<(), DaemonError>>,
+{
+    if let Ok(client) = IpcClient::connect(&paths.socket_path).await {
+        return Ok(client);
+    }
+    match start().await {
+        Ok(()) | Err(DaemonError::AlreadyRunning) => {}
+        Err(err) => return Err(err),
+    }
+    wait_for_ready(paths, timeout).await
+}
+
+/// Convenience helper for tests and embedders that already hold an engine.
+pub fn default_store_for(
+    paths: &ProfilePaths,
+    key_provider: Arc<dyn SecretKeyProvider>,
+) -> Result<Arc<dyn StateStore>, StoreError> {
+    let store = crate::store::ProfileStateStore::open(paths, key_provider)?;
+    Ok(Arc::new(store))
+}

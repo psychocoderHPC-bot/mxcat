@@ -1,0 +1,220 @@
+// SPDX-FileCopyrightText: 2026 mxcat contributors
+// SPDX-License-Identifier: MPL-2.0
+
+mod common;
+
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::sync::Arc;
+
+use common::*;
+use mxcat_core::{CoreError, ErrorCode, ExitStatus};
+use mxcat_runtime::{
+    DaemonError, LogError, LogLevel, LogOptions, StoreError, build_dispatch,
+    exit_code_for_daemon_error, exit_code_for_ipc, exit_code_for_status, redact_log_line,
+    resolve_log_level,
+};
+use mxcat_tcp::TcpError;
+
+#[test]
+fn redaction_removes_secrets_sdp_private_addresses_and_long_tokens() {
+    let line = "peer 192.168.1.25:4096 service 10.0.0.7 loopback 127.0.0.1";
+    let redacted = redact_log_line(line);
+    assert!(!redacted.contains("192.168"));
+    assert!(!redacted.contains("10.0.0.7"));
+    assert!(!redacted.contains("127.0.0.1"));
+    assert!(redacted.contains("<redacted-ip>"));
+
+    let token_line =
+        "access_token=abc123secret refresh_token: \"xyz789\" Authorization: Bearer topsecrettoken";
+    let redacted = redact_log_line(token_line);
+    assert!(!redacted.contains("abc123secret"));
+    assert!(!redacted.contains("xyz789"));
+    assert!(!redacted.contains("topsecrettoken"));
+    assert!(redacted.contains("<redacted>"));
+
+    let sdp =
+        "v=0\r\na=fingerprint:sha-256 AA:BB:CC\na=candidate:1 1 udp 1 192.168.1.2 5000 typ host";
+    let redacted = redact_log_line(sdp);
+    assert_eq!(redacted, "[redacted: sdp or payload omitted]");
+
+    let v6 = redact_log_line("peer [fd00::1]:8080 and 2001:db8::5 connected");
+    assert!(!v6.contains("fd00::1"));
+    assert!(!v6.contains("2001:db8::5"));
+    assert!(v6.contains("<redacted-ip>"));
+
+    let payload = redact_log_line("payload=RAW-PAYLOAD-SECRET sdp=offer-body");
+    assert!(!payload.contains("RAW-PAYLOAD-SECRET"));
+    assert!(!payload.contains("offer-body"));
+
+    let long_token = "a".repeat(40);
+    let redacted = redact_log_line(&format!("value {long_token} done"));
+    assert!(!redacted.contains(&long_token));
+    assert!(redacted.contains("<redacted-token>"));
+
+    assert_eq!(
+        redact_log_line("daemon started profile default"),
+        "daemon started profile default"
+    );
+}
+
+#[test]
+fn logging_dispatch_redacts_log_file_and_filters_level() {
+    let env = TestEnv::new();
+    let paths = env.paths("default");
+    paths.prepare_state().unwrap();
+    let log_path = paths.profile_state_dir.join("mxcat.log");
+    let options = LogOptions {
+        verbose: 0,
+        quiet: false,
+        level: Some(LogLevel::Info),
+        log_file: Some(log_path.clone()),
+    };
+    let dispatch = build_dispatch(&options).expect("dispatch");
+    tracing::dispatcher::with_default(&dispatch, || {
+        tracing::info!(
+            secret = "SUPERSECRET",
+            "connected {} with access_token={} and refresh_token=REFRESHSECRET",
+            "192.168.10.20",
+            "TOPSECRET"
+        );
+        tracing::debug!("debug line should be filtered");
+        tracing::warn!("warn marker 172.16.0.5");
+    });
+    let contents = fs::read_to_string(&log_path).expect("log contents");
+    assert!(contents.contains("connected"), "{contents}");
+    assert!(contents.contains("warn marker"), "{contents}");
+    assert!(contents.contains("<redacted>"), "{contents}");
+    assert!(!contents.contains("SUPERSECRET"), "{contents}");
+    assert!(!contents.contains("TOPSECRET"), "{contents}");
+    assert!(!contents.contains("REFRESHSECRET"), "{contents}");
+    assert!(!contents.contains("192.168.10.20"), "{contents}");
+    assert!(!contents.contains("172.16.0.5"), "{contents}");
+    assert!(
+        !contents.contains("debug line should be filtered"),
+        "{contents}"
+    );
+    assert_eq!(file_mode(&log_path), 0o600);
+}
+
+#[test]
+fn log_file_symlink_and_unsafe_mode_rejected_by_dispatch() {
+    let env = TestEnv::new();
+    let paths = env.paths("default");
+    paths.prepare_state().unwrap();
+    let dir = paths.profile_state_dir.clone();
+    let target = env.base.join("target.log");
+    fs::write(&target, b"").unwrap();
+    set_mode(&target, 0o600);
+    let link = dir.join("link.log");
+    symlink(&target, &link).unwrap();
+    let options = LogOptions {
+        log_file: Some(link),
+        ..LogOptions::default()
+    };
+    assert!(matches!(
+        build_dispatch(&options),
+        Err(LogError::UnsafeLogFile(StoreError::Symlink))
+    ));
+
+    let unsafe_file = dir.join("unsafe.log");
+    fs::write(&unsafe_file, b"").unwrap();
+    set_mode(&unsafe_file, 0o644);
+    let options = LogOptions {
+        log_file: Some(unsafe_file),
+        ..LogOptions::default()
+    };
+    assert!(matches!(
+        build_dispatch(&options),
+        Err(LogError::UnsafeLogFile(StoreError::UnsafePermissions))
+    ));
+}
+
+#[test]
+fn log_level_hook_matches_cli_precedence_and_validation() {
+    let opts = |verbose, quiet, level| LogOptions {
+        verbose,
+        quiet,
+        level,
+        log_file: None,
+    };
+    assert_eq!(
+        resolve_log_level(&opts(0, false, None)).unwrap(),
+        LogLevel::Warn
+    );
+    assert_eq!(
+        resolve_log_level(&opts(0, true, None)).unwrap(),
+        LogLevel::Error
+    );
+    assert_eq!(
+        resolve_log_level(&opts(1, false, None)).unwrap(),
+        LogLevel::Info
+    );
+    assert_eq!(
+        resolve_log_level(&opts(2, false, None)).unwrap(),
+        LogLevel::Debug
+    );
+    assert_eq!(
+        resolve_log_level(&opts(3, false, None)).unwrap(),
+        LogLevel::Trace
+    );
+    assert_eq!(
+        resolve_log_level(&opts(0, false, Some(LogLevel::Error))).unwrap(),
+        LogLevel::Error
+    );
+    assert!(resolve_log_level(&opts(1, true, None)).is_err());
+    assert!(resolve_log_level(&opts(1, false, Some(LogLevel::Info))).is_err());
+    assert!(resolve_log_level(&opts(4, false, None)).is_err());
+    assert_eq!(LogLevel::parse("debug"), Some(LogLevel::Debug));
+    assert_eq!(LogLevel::parse("nope"), None);
+}
+
+#[test]
+fn exit_status_mapping_helpers_cover_core_tcp_ipc_and_daemon() {
+    assert_eq!(exit_code_for_status(ExitStatus::Success), 0);
+    assert_eq!(exit_code_for_status(ExitStatus::Interrupted), 130);
+    let core = CoreError::new(ErrorCode::StorageFailure, "x");
+    assert_eq!(mxcat_runtime::exit_code_for_core(&core), 9);
+    let tcp = TcpError::TargetAddressDenied("x".into());
+    assert_eq!(mxcat_runtime::exit_code_for_tcp(&tcp), 2);
+    let tcp_bind = TcpError::AddressInUse("x".into());
+    assert_eq!(mxcat_runtime::exit_code_for_tcp(&tcp_bind), 8);
+    let ipc = mxcat_runtime::IpcError::version_mismatch();
+    assert_eq!(exit_code_for_ipc(&ipc), 10);
+    assert_eq!(
+        exit_code_for_ipc(&mxcat_runtime::IpcError::duplicate_request()),
+        2
+    );
+    assert_eq!(exit_code_for_daemon_error(&DaemonError::AlreadyRunning), 9);
+    assert_eq!(exit_code_for_daemon_error(&DaemonError::Restore(ipc)), 10);
+}
+
+#[test]
+fn long_log_lines_are_truncated_and_redacted() {
+    let env = TestEnv::new();
+    let paths = env.paths("default");
+    paths.prepare_state().unwrap();
+    let log_path = paths.profile_state_dir.join("long.log");
+    let dispatch = build_dispatch(&LogOptions {
+        log_file: Some(log_path.clone()),
+        ..LogOptions::default()
+    })
+    .unwrap();
+    tracing::dispatcher::with_default(&dispatch, || {
+        let huge = "A".repeat(16 * 1024);
+        tracing::warn!("start access_token=LEAKME {} end", huge);
+    });
+    let contents = fs::read_to_string(&log_path).unwrap();
+    assert!(!contents.contains("LEAKME"));
+    assert!(!contents.contains(&"A".repeat(1024)));
+    assert!(contents.contains("[truncated]") || contents.contains("<redacted"));
+}
+
+#[test]
+fn store_error_mapping_has_no_secret_and_unsafe_log_is_error() {
+    let err = mxcat_runtime::IpcError::from_store(&StoreError::UnsafePermissions);
+    assert_eq!(err.code, "STORAGE_FAILURE");
+    assert_eq!(err.exit_code(), 9);
+    assert!(!format!("{err:?}").contains("SECRET"));
+    let _ = Arc::new(LogOptions::default());
+}

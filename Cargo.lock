@@ -2615,13 +2615,19 @@ dependencies = [
 name = "mxcat-runtime"
 version = "0.1.0"
 dependencies = [
+ "hex",
  "mxcat-core",
  "mxcat-matrix",
  "mxcat-protocol",
  "mxcat-rtc",
  "mxcat-tcp",
+ "nix",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
 ]
