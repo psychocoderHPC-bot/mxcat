@@ -143,11 +143,34 @@ jobs:
       - name: Run protocol crate tests
         # The stable workspace test command also covers this crate.
         run: cargo test -p mxcat-protocol --locked
-    # Protocol fuzzing is pending: the protocol crate currently has
-    # deterministic malformed, oversized and corrupt fixture tests, but no
-    # reviewed cargo-fuzz target exists in the workspace. Add a pinned fuzzing
-    # job once a reviewed harness is committed; do not treat fixture tests as
-    # coverage for fuzzing.
+
+  fuzz:
+    name: Protocol fuzzing (cargo-fuzz)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install nightly Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: nightly
+          components: rustfmt
+      - name: Install pinned cargo-fuzz
+        # Explicit +nightly overrides rust-toolchain.toml channel = stable.
+        run: cargo +nightly install cargo-fuzz --version 0.13.2 --locked
+      - name: Check fuzz harness formatting
+        run: cargo +nightly fmt --manifest-path fuzz/Cargo.toml -- --check
+      - name: Check fuzz harness manifest
+        run: cargo +nightly metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 > /dev/null
+      - name: Run bounded protocol fuzz smoke
+        # Each target runs for 60 seconds; fixtures cover deterministic cases.
+        run: |
+          for target in frame_decode message_decode enrollment_decode; do
+            cargo +nightly fuzz run "$target" -- -max_total_time=60 -rss_limit_mb=2048
+          done
 
   docs:
     name: Documentation and links
@@ -243,6 +266,40 @@ jobs:
       - name: Check Android arm64 all-features compile
         run: cargo check --workspace --all-features --locked --target aarch64-linux-android
 
+  linux-arm64:
+    name: Linux arm64 cross-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install native build dependencies and arm64 cross compiler
+        # Bundled SQLite uses cc; AWS-LC needs CMake and Perl. No libsqlite3-dev.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config perl \
+            gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+      - name: Configure Linux arm64 cross-compilation environment
+        run: |
+          {
+            echo "CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc"
+            echo "CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++"
+            echo "AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar"
+            echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc"
+          } >> "$GITHUB_ENV"
+      - name: Install stable Rust toolchain with Linux arm64 target
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: aarch64-unknown-linux-gnu
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Check Linux arm64 all-features compile
+        run: cargo check --workspace --all-features --locked --target aarch64-unknown-linux-gnu
+
   reuse:
     name: REUSE lint
     runs-on: ubuntu-latest
@@ -280,4 +337,7 @@ jobs:
           tar -xzf "$RUNNER_TEMP/cargo-deny.tar.gz" -C "$RUNNER_TEMP"
           sudo install -m 0755 "$RUNNER_TEMP/cargo-deny-0.22.3-x86_64-unknown-linux-musl/cargo-deny" /usr/local/bin/cargo-deny
       - name: Check advisories, licenses, bans and sources
+        run: cargo deny check
+      - name: Check fuzz harness dependency policy
+        working-directory: fuzz
         run: cargo deny check
