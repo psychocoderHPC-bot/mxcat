@@ -513,6 +513,16 @@ impl EngineInner {
             true
         };
         self.revoke_refresh_owner();
+        self.delete_credentials_fail_closed(store)?;
+        Ok(cleared)
+    }
+
+    /// Delete stored credentials, writing the durable revocation marker on
+    /// failure and poisoning approvals if the marker cannot be persisted.
+    pub(crate) fn delete_credentials_fail_closed(
+        &self,
+        store: &dyn StateStore,
+    ) -> Result<(), EngineError> {
         if let Err(error) = store.delete_credentials() {
             let reason = format!("credential deletion failed during session clear: {error}");
             tracing::debug!(%error, "failed to delete stored credentials during session clear");
@@ -523,14 +533,11 @@ impl EngineInner {
                 );
                 // Last-resort durable fail-closed marker; never report a clean
                 // clear when stale credentials might still restore.
-                let _ = self.approval_gate.fail(reason, Some(store));
-                return Err(EngineError::Storage(error));
+                let _ = self.approval_gate.fail(reason.clone(), Some(store));
             }
-            return Err(EngineError::Storage(
-                crate::store::StoreError::CredentialsRevoked(reason),
-            ));
+            return Err(EngineError::Storage(StoreError::CredentialsRevoked(reason)));
         }
-        Ok(cleared)
+        Ok(())
     }
 
     /// Clear the local session, credentials and session-bound enrollment state
@@ -538,16 +545,6 @@ impl EngineInner {
     /// approval-state poisoning so cleanup remains fail-closed.
     pub(crate) async fn clear_session(&self, store: &dyn StateStore) -> Result<bool, EngineError> {
         self.clear_session_matching(store, None).await
-    }
-
-    /// Clear the local session only if it still matches `expected`, so a
-    /// stale refresh outcome cannot clear a newer login.
-    pub(crate) async fn clear_session_if_current(
-        &self,
-        store: &dyn StateStore,
-        expected: &StoredCredentials,
-    ) -> Result<bool, EngineError> {
-        self.clear_session_matching(store, Some(expected)).await
     }
 }
 

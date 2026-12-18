@@ -431,6 +431,7 @@ impl Fixture {
             store: self.store.clone(),
             connection_id: 1,
             peer_uid: 1000,
+            strict_isolation: false,
         }
     }
 
@@ -528,7 +529,7 @@ async fn scheduler_refreshes_before_expiry_persists_and_surfaces_state() {
         .await
         .expect("doctor")
     {
-        IpcResult::Doctor { checks } => {
+        IpcResult::Doctor { checks, .. } => {
             let check = checks
                 .iter()
                 .find(|check| check.name == "auth_refresh")
@@ -664,7 +665,7 @@ async fn transient_refresh_failure_retries_then_expiry_fails_closed() {
         .await
         .expect("doctor")
     {
-        IpcResult::Doctor { checks } => {
+        IpcResult::Doctor { checks, .. } => {
             let check = checks
                 .iter()
                 .find(|check| check.name == "auth_refresh")
@@ -717,7 +718,7 @@ async fn terminal_revocation_fails_closed_and_requires_login() {
         .await
         .expect("doctor")
     {
-        IpcResult::Doctor { checks } => {
+        IpcResult::Doctor { checks, .. } => {
             let check = checks
                 .iter()
                 .find(|check| check.name == "auth_refresh")
@@ -943,6 +944,7 @@ async fn refresh_then_new_login_preserves_new_session_credentials() {
             user: "@alice:example.org".into(),
             homeserver: None,
             passphrase: None,
+            strict_isolation: false,
         })
         .await
         .expect("new login");
@@ -1094,6 +1096,7 @@ async fn direct_refresh_persistence_failure_fails_closed() {
         store: store.clone(),
         connection_id: 1,
         peer_uid: 1000,
+        strict_isolation: false,
     };
     let error = engine
         .refresh_session(&ctx)

@@ -2523,6 +2523,7 @@ mod tests {
             access_token: SecretText::new("token"),
             refresh_token: None,
             oauth_session_json: None,
+            access_token_expires_at_ms: None,
             saved_at_ms: 1,
         });
         let key = DeviceKey::parse("curve-key-peer").unwrap();

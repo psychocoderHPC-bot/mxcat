@@ -1306,6 +1306,7 @@ fn locked_store_disclosure_consent_precedes_unlock_and_decline_starts_nothing() 
         access_token: SecretText::new("ACCESS-TOKEN-LOCKED-SECRET"),
         refresh_token: None,
         oauth_session_json: None,
+        access_token_expires_at_ms: None,
         saved_at_ms: 1,
     })
     .expect("save credentials");

@@ -563,6 +563,7 @@ async fn start_policy_fixture(
                 access_token: SecretText::new("SEED-ACCESS-TOKEN"),
                 refresh_token: None,
                 oauth_session_json: None,
+                access_token_expires_at_ms: None,
                 saved_at_ms: 1,
             })
             .expect("seed credentials");
@@ -1715,6 +1716,7 @@ async fn stale_revocation_marker_without_credentials_allows_fresh_login_and_clea
             user: user.to_owned(),
             homeserver: None,
             passphrase: Some(SecretText::new("STORE-PASSPHRASE-SECRET-E")),
+            strict_isolation: false,
         })
         .await
         .expect("fresh login start");
@@ -2048,6 +2050,7 @@ async fn credential_delete_failure_is_fail_closed_for_refresh_logout_and_restart
         store: controlled.clone(),
         connection_id: 1,
         peer_uid: 1000,
+        strict_isolation: false,
     };
     let terminal_error = engine
         .refresh_session(&ctx)
@@ -2388,6 +2391,7 @@ impl SeededFixture {
             store: self.store.clone(),
             connection_id: 1,
             peer_uid: 1000,
+            strict_isolation: false,
         }
     }
 

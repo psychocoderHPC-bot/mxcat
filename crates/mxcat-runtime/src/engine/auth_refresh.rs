@@ -229,7 +229,7 @@ fn superseded_result(current: Option<StoredCredentials>) -> Result<StoredCredent
 }
 
 enum FailClosedOutcome {
-    Applied { deletion_failed: bool },
+    Applied { deletion_error: Option<EngineError> },
     Superseded(Option<StoredCredentials>),
 }
 
@@ -403,24 +403,22 @@ impl EngineInner {
         store: Option<&Arc<dyn StateStore>>,
         expected: Option<RefreshSnapshot>,
     ) -> FailClosedOutcome {
-        let mut auth = self.auth.lock().expect("auth mutex poisoned");
-        if let Some(expected) = expected
-            && let SnapshotCheck::Superseded(current) =
-                check_refresh_snapshot_locked(&auth, expected)
         {
-            return FailClosedOutcome::Superseded(current);
+            let mut auth = self.auth.lock().expect("auth mutex poisoned");
+            if let Some(expected) = expected
+                && let SnapshotCheck::Superseded(current) =
+                    check_refresh_snapshot_locked(&auth, expected)
+            {
+                return FailClosedOutcome::Superseded(current);
+            }
+            auth.credentials = None;
+            auth.own_identity = None;
+            auth.bump_credentials_epoch();
+            self.revoke_refresh_owner();
         }
-        let mut deletion_failed = false;
-        if let Some(store) = store
-            && store.delete_credentials().is_err()
-        {
-            deletion_failed = true;
-        }
-        auth.credentials = None;
-        auth.own_identity = None;
-        auth.bump_credentials_epoch();
-        self.revoke_refresh_owner();
-        FailClosedOutcome::Applied { deletion_failed }
+        let deletion_error =
+            store.and_then(|store| self.delete_credentials_fail_closed(store.as_ref()).err());
+        FailClosedOutcome::Applied { deletion_error }
     }
 
     async fn fail_refresh_closed(
@@ -433,8 +431,8 @@ impl EngineInner {
     ) -> Result<StoredCredentials, EngineError> {
         match self.apply_fail_closed_locked(Some(store), Some(observed)) {
             FailClosedOutcome::Superseded(current) => superseded_result(current),
-            FailClosedOutcome::Applied { deletion_failed } => {
-                let status = if deletion_failed {
+            FailClosedOutcome::Applied { deletion_error } => {
+                let status = if deletion_error.is_some() {
                     AuthRefreshStatus::FailedClosed {
                         at_ms: self.now_ms(),
                         reason: "credential deletion failed".to_owned(),
@@ -445,7 +443,7 @@ impl EngineInner {
                 self.set_auth_refresh_status(status);
                 tracing::warn!(event = log_event, "automatic OAuth refresh failed closed");
                 let _ = self.backend.shutdown().await;
-                Err(error)
+                Err(deletion_error.unwrap_or(error))
             }
         }
     }
@@ -707,12 +705,12 @@ async fn fail_closed(
     log_event: &'static str,
     expected: Option<RefreshSnapshot>,
 ) {
-    let FailClosedOutcome::Applied { deletion_failed } =
+    let FailClosedOutcome::Applied { deletion_error } =
         inner.apply_fail_closed_locked(store, expected)
     else {
         return;
     };
-    let status = if deletion_failed {
+    let status = if deletion_error.is_some() {
         AuthRefreshStatus::FailedClosed {
             at_ms: inner.now_ms(),
             reason: "credential deletion failed".to_owned(),
