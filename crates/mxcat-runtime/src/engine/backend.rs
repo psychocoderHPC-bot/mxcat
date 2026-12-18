@@ -705,11 +705,12 @@ mod production {
     use futures_util::StreamExt;
     use mxcat_matrix::identity::{
         Credentials as MatrixCredentials, DeviceDirectory, DeviceId as MatrixDeviceId, DeviceKey,
-        UserId, VerificationState,
+        DeviceUpdate as MatrixDeviceUpdate, UserId, VerificationState,
     };
     use mxcat_matrix::privacy::{AllowedSyncSummary, SyncSettingsPlan};
     use mxcat_matrix::sdk::{
-        RefreshClass, SdkConfig, SdkError, SdkMatrix, SdkSessionInfo, map_to_device_message,
+        FetchedDevice, RefreshClass, SdkConfig, SdkError, SdkMatrix, SdkSessionInfo,
+        map_to_device_message,
     };
     use mxcat_matrix::signaling::{
         EVENT_TYPE_ENROLLMENT, EVENT_TYPE_SIGNAL, EventFamily, IncomingTransportEvent,
@@ -774,48 +775,133 @@ mod production {
 
         async fn refresh_directory(
             &self,
-        ) -> Result<
-            (
-                Vec<mxcat_matrix::identity::DeviceUpdate>,
-                Vec<MatrixDeviceId>,
-            ),
-            SdkError,
-        > {
+        ) -> Result<(Vec<MatrixDeviceUpdate>, Vec<MatrixDeviceId>), SdkError> {
             let fetched = self.sdk.fetch_device_directory(&self.own_user).await?;
             let mut directory = self.directory.lock().expect("directory mutex poisoned");
-            let before: BTreeMap<MatrixDeviceId, bool> = directory
-                .list()
-                .into_iter()
-                .map(|summary| (summary.device_id, summary.approved))
-                .collect();
-            let mut seen = BTreeSet::new();
-            let mut updates = Vec::with_capacity(fetched.len());
-            let mut own_key = None;
-            for device in fetched {
-                seen.insert(device.device_id.clone());
-                if device.device_id == self.own_device {
-                    own_key = device.key.clone();
-                }
-                updates.push(directory.update_device(
-                    device.device_id,
-                    device.label,
-                    device.key,
-                    device.verified,
-                ));
-            }
-            let mut missing = Vec::new();
-            for (device_id, approved) in before {
-                if !seen.contains(&device_id) {
-                    if approved {
-                        missing.push(device_id.clone());
-                    }
-                    let _ = directory.revoke_matrix_session(&device_id);
-                }
-            }
+            let (updates, missing, own_key) =
+                revalidate_directory_with_fetch(&mut directory, &self.own_device, &fetched);
             if let Some(key) = own_key {
                 *self.own_key.lock().expect("own key mutex poisoned") = Some(key);
             }
             Ok((updates, missing))
+        }
+    }
+
+    fn revalidate_directory_with_fetch(
+        directory: &mut DeviceDirectory,
+        own_device: &MatrixDeviceId,
+        fetched: &[FetchedDevice],
+    ) -> (
+        Vec<MatrixDeviceUpdate>,
+        Vec<MatrixDeviceId>,
+        Option<DeviceKey>,
+    ) {
+        let mut seen = BTreeSet::new();
+        let mut updates = Vec::with_capacity(fetched.len());
+        let mut own_key = None;
+        for device in fetched {
+            seen.insert(device.device_id.clone());
+            if &device.device_id == own_device {
+                own_key = device.key.clone();
+            }
+            updates.push(directory.update_device(
+                device.device_id.clone(),
+                device.label.clone(),
+                device.key.clone(),
+                device.verified,
+            ));
+        }
+        let before: Vec<MatrixDeviceId> = directory
+            .list()
+            .into_iter()
+            .map(|summary| summary.device_id)
+            .collect();
+        let mut missing = Vec::new();
+        for device_id in before {
+            if !seen.contains(&device_id) {
+                if let Ok(update) = directory.revoke_matrix_session(&device_id) {
+                    updates.push(update);
+                }
+                missing.push(device_id);
+            }
+        }
+        (updates, missing, own_key)
+    }
+
+    /// Drops every persisted approval or approver that is missing from the
+    /// current directory, revoked, no longer verified, or pinned to a different
+    /// key. Unknown/missing devices fail closed. Returns the affected ids so the
+    /// sync loop can persist removal and revoke sessions and pending attempts.
+    fn reconcile_approvals_with_directory(
+        approvals: &mut ApprovalState,
+        directory: &DeviceDirectory,
+    ) -> (BTreeSet<String>, BTreeSet<String>) {
+        let mut revoked = BTreeSet::new();
+        let mut changed = BTreeSet::new();
+        let record_matches = |device_id: &str, fingerprint: &str| {
+            MatrixDeviceId::parse(device_id)
+                .ok()
+                .and_then(|device_id| directory.get(&device_id))
+                .is_some_and(|record| {
+                    !record.session_revoked
+                        && record.verification == VerificationState::Verified
+                        && record
+                            .key
+                            .as_ref()
+                            .map(DeviceKey::short_fingerprint)
+                            .as_deref()
+                            == Some(fingerprint)
+                })
+        };
+        approvals.approved_devices.retain(|approval| {
+            let valid = record_matches(&approval.device_id, &approval.key_fingerprint);
+            if !valid {
+                revoked.insert(approval.device_id.clone());
+                changed.insert(approval.device_id.clone());
+            }
+            valid
+        });
+        for approver in &approvals.approvers {
+            if !record_matches(&approver.device_id, &approver.key_fingerprint) {
+                revoked.insert(approver.device_id.clone());
+                changed.insert(approver.device_id.clone());
+            }
+        }
+        (revoked, changed)
+    }
+
+    fn trust_refresh_from_revalidation(
+        updates: Vec<MatrixDeviceUpdate>,
+        missing: Vec<MatrixDeviceId>,
+        approval_revoked: BTreeSet<String>,
+        approval_changed: BTreeSet<String>,
+    ) -> TrustRefresh {
+        let mut revoked = approval_revoked;
+        let mut changed = approval_changed;
+        for update in updates {
+            let Some(device_id) = update.device_id else {
+                continue;
+            };
+            let text = device_id.as_str().to_owned();
+            if update.approval_removed || update.session_revoked {
+                revoked.insert(text.clone());
+            }
+            if update.key_changed
+                || update.verification_reset
+                || update.approval_removed
+                || update.session_revoked
+            {
+                changed.insert(text);
+            }
+        }
+        for device_id in missing {
+            let text = device_id.as_str().to_owned();
+            revoked.insert(text.clone());
+            changed.insert(text);
+        }
+        TrustRefresh {
+            revoked_devices: revoked.into_iter().collect(),
+            changed_devices: changed.into_iter().collect(),
         }
     }
 
@@ -869,6 +955,7 @@ mod production {
     fn map_sync_sdk_failure(error: SdkError) -> SyncFailure {
         match error {
             SdkError::Privacy(violation) => SyncFailure::Privacy(violation),
+            SdkError::PrivacyPersistence { violation, .. } => SyncFailure::Privacy(violation),
             SdkError::PrivacyRoomContentInStore => {
                 SyncFailure::Privacy(mxcat_matrix::privacy::PrivacyViolation::RoomContent)
             }
@@ -948,39 +1035,28 @@ mod production {
 
         fn refresh_trust<'a>(&'a self) -> SyncFuture<'a, TrustRefresh> {
             Box::pin(async move {
+                // Unreachable/unknown directory state fails closed: a failed SDK
+                // device query is returned as a typed SyncFailure and the sync
+                // loop stops admissions until a later revalidation succeeds.
                 let (updates, missing) = self
                     .live
                     .refresh_directory()
                     .await
                     .map_err(map_sync_sdk_failure)?;
-                let approvals = self
-                    .approvals
-                    .lock()
-                    .expect("approvals mutex poisoned")
-                    .clone();
+                let directory = self.live.directory_snapshot();
+                let (approvals, approval_revoked, approval_changed) = {
+                    let mut guard = self.approvals.lock().expect("approvals mutex poisoned");
+                    let (revoked, changed) =
+                        reconcile_approvals_with_directory(&mut guard, &directory);
+                    (guard.clone(), revoked, changed)
+                };
                 self.live.apply_approvals(&approvals);
-                let mut revoked = BTreeSet::new();
-                let mut changed = BTreeSet::new();
-                for update in updates {
-                    if let Some(device_id) = update.device_id {
-                        let text = device_id.as_str().to_owned();
-                        if update.approval_removed || update.session_revoked {
-                            revoked.insert(text.clone());
-                        }
-                        if update.key_changed || update.verification_reset {
-                            changed.insert(text);
-                        }
-                    }
-                }
-                for device_id in missing {
-                    let text = device_id.as_str().to_owned();
-                    revoked.insert(text.clone());
-                    changed.insert(text);
-                }
-                Ok(TrustRefresh {
-                    revoked_devices: revoked.into_iter().collect(),
-                    changed_devices: changed.into_iter().collect(),
-                })
+                Ok(trust_refresh_from_revalidation(
+                    updates,
+                    missing,
+                    approval_revoked,
+                    approval_changed,
+                ))
             })
         }
     }
@@ -1052,9 +1128,17 @@ mod production {
                         .into(),
                 ));
             }
-            self.live_snapshot().ok_or_else(|| {
+            let live = self.live_snapshot().ok_or_else(|| {
                 EngineError::BackendUnavailable("no live Matrix session is attached".into())
-            })
+            })?;
+            if live.sdk.is_store_poisoned() {
+                self.privacy_poisoned.store(true, Ordering::SeqCst);
+                return Err(EngineError::BackendUnavailable(
+                    "privacy policy violation poisoned the live sync session; logout and login with a fresh store"
+                        .into(),
+                ));
+            }
+            Ok(live)
         }
 
         async fn stop_sync(&self) {
@@ -1757,7 +1841,12 @@ mod production {
 
         pub fn next_inbound<'a>(&'a self) -> BackendFuture<'a, Option<InboundEvent>> {
             Box::pin(async move {
-                if self.privacy_poisoned.load(Ordering::SeqCst) {
+                if self.privacy_poisoned.load(Ordering::SeqCst)
+                    || self
+                        .live_snapshot()
+                        .is_some_and(|live| live.sdk.is_store_poisoned())
+                {
+                    self.privacy_poisoned.store(true, Ordering::SeqCst);
                     return Err(EngineError::BackendUnavailable(
                         "privacy policy violation poisoned the live sync session; logout and login with a fresh store"
                             .into(),
@@ -1786,10 +1875,11 @@ mod production {
                                 if let Some(live) = self.live_snapshot()
                                     && let Err(error) = live.sdk.mark_store_poisoned()
                                 {
-                                    tracing::warn!(
+                                    tracing::error!(
                                         %error,
-                                        "failed to persist privacy poison marker"
+                                        "failed to persist privacy poison marker; failing closed"
                                     );
+                                    return Err(EngineError::PoisonPersistence(error.to_string()));
                                 }
                             }
                             return Ok(Some(InboundEvent::Sync(control)));
@@ -2309,6 +2399,234 @@ mod production {
             drop(sdk);
             drop(restarted);
             drop(inner);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn device_revalidation_detects_missing_key_change_and_unverified_without_stale_approvals() {
+            let own = MatrixDeviceId::parse("SELF").unwrap();
+            let self_key = DeviceKey::parse("curve-key-self").unwrap();
+            let peer = MatrixDeviceId::parse("PEER").unwrap();
+            let old_key = DeviceKey::parse("curve-key-old").unwrap();
+            let old_fp = old_key.short_fingerprint();
+            let new_key = DeviceKey::parse("curve-key-new").unwrap();
+            let approval = |fingerprint: &str| ApprovalState {
+                schema_version: 1,
+                approved_devices: vec![ApprovedDevice {
+                    device_id: "PEER".to_owned(),
+                    key_fingerprint: fingerprint.to_owned(),
+                    delegated_by: None,
+                    approved_at_ms: 1,
+                }],
+                approvers: Vec::new(),
+            };
+            let self_fetched = FetchedDevice {
+                device_id: own.clone(),
+                label: Some("self".to_owned()),
+                key: Some(self_key.clone()),
+                verified: true,
+            };
+
+            // Approved device removed from the current SDK directory.
+            let mut directory = DeviceDirectory::new();
+            directory.update_device(
+                peer.clone(),
+                Some("peer".to_owned()),
+                Some(old_key.clone()),
+                true,
+            );
+            directory.trust_device(&peer, &old_key, 1).unwrap();
+            let mut approvals = approval(&old_fp);
+            let (updates, missing, own_key) = revalidate_directory_with_fetch(
+                &mut directory,
+                &own,
+                std::slice::from_ref(&self_fetched),
+            );
+            assert_eq!(own_key, Some(self_key.clone()));
+            assert_eq!(missing, vec![peer.clone()]);
+            assert!(directory.get(&peer).unwrap().session_revoked);
+            assert!(!directory.get(&peer).unwrap().approval.is_approved());
+            assert!(updates.iter().any(|update| {
+                update.device_id.as_ref() == Some(&peer)
+                    && update.session_revoked
+                    && update.approval_removed
+            }));
+            let (revoked, changed) = reconcile_approvals_with_directory(&mut approvals, &directory);
+            assert!(approvals.approved_devices.is_empty());
+            let refresh = trust_refresh_from_revalidation(updates, missing, revoked, changed);
+            assert!(refresh.revoked_devices.contains(&"PEER".to_owned()));
+            assert!(refresh.changed_devices.contains(&"PEER".to_owned()));
+
+            // Persisted approval for a device missing from both directory and
+            // server (restart after remote deletion) must not survive.
+            let mut empty_directory = DeviceDirectory::new();
+            let mut stale = approval(&old_fp);
+            let (updates, missing, _) = revalidate_directory_with_fetch(
+                &mut empty_directory,
+                &own,
+                std::slice::from_ref(&self_fetched),
+            );
+            assert!(
+                updates
+                    .iter()
+                    .all(|update| update.device_id.as_ref() != Some(&peer))
+            );
+            assert!(missing.is_empty());
+            let (revoked, changed) =
+                reconcile_approvals_with_directory(&mut stale, &empty_directory);
+            assert!(stale.approved_devices.is_empty());
+            let refresh = trust_refresh_from_revalidation(updates, missing, revoked, changed);
+            assert!(refresh.revoked_devices.contains(&"PEER".to_owned()));
+
+            // Key change resets verification/approval even when the server
+            // reports the replacement key as verified.
+            let mut key_directory = DeviceDirectory::new();
+            key_directory.update_device(
+                peer.clone(),
+                Some("peer".to_owned()),
+                Some(old_key.clone()),
+                true,
+            );
+            key_directory.trust_device(&peer, &old_key, 1).unwrap();
+            let mut key_approvals = approval(&old_fp);
+            let changed_fetch = FetchedDevice {
+                device_id: peer.clone(),
+                label: Some("peer".to_owned()),
+                key: Some(new_key.clone()),
+                verified: true,
+            };
+            let (updates, missing, _) = revalidate_directory_with_fetch(
+                &mut key_directory,
+                &own,
+                &[self_fetched.clone(), changed_fetch],
+            );
+            assert!(missing.is_empty());
+            let record = key_directory.get(&peer).unwrap();
+            assert_eq!(record.key.as_ref(), Some(&new_key));
+            assert_eq!(record.verification, VerificationState::Reset);
+            assert!(!record.approval.is_approved());
+            assert!(updates.iter().any(|update| {
+                update.device_id.as_ref() == Some(&peer)
+                    && update.key_changed
+                    && update.verification_reset
+                    && update.approval_removed
+            }));
+            let (revoked, changed) =
+                reconcile_approvals_with_directory(&mut key_approvals, &key_directory);
+            assert!(key_approvals.approved_devices.is_empty());
+            let refresh = trust_refresh_from_revalidation(updates, missing, revoked, changed);
+            assert!(refresh.revoked_devices.contains(&"PEER".to_owned()));
+            assert!(refresh.changed_devices.contains(&"PEER".to_owned()));
+
+            // Unverified device also loses approval and cancels attempts.
+            let mut unverified_directory = DeviceDirectory::new();
+            unverified_directory.update_device(
+                peer.clone(),
+                Some("peer".to_owned()),
+                Some(old_key.clone()),
+                true,
+            );
+            unverified_directory
+                .trust_device(&peer, &old_key, 1)
+                .unwrap();
+            let mut unverified_approvals = approval(&old_fp);
+            let unverified_fetch = FetchedDevice {
+                device_id: peer.clone(),
+                label: Some("peer".to_owned()),
+                key: Some(old_key.clone()),
+                verified: false,
+            };
+            let (updates, missing, _) = revalidate_directory_with_fetch(
+                &mut unverified_directory,
+                &own,
+                &[self_fetched, unverified_fetch],
+            );
+            let record = unverified_directory.get(&peer).unwrap();
+            assert_eq!(record.verification, VerificationState::Reset);
+            assert!(!record.approval.is_approved());
+            assert!(updates.iter().any(|update| {
+                update.device_id.as_ref() == Some(&peer)
+                    && update.verification_reset
+                    && update.approval_removed
+            }));
+            let (revoked, changed) = reconcile_approvals_with_directory(
+                &mut unverified_approvals,
+                &unverified_directory,
+            );
+            assert!(unverified_approvals.approved_devices.is_empty());
+            let refresh = trust_refresh_from_revalidation(updates, missing, revoked, changed);
+            assert!(refresh.revoked_devices.contains(&"PEER".to_owned()));
+            assert!(refresh.changed_devices.contains(&"PEER".to_owned()));
+        }
+
+        #[tokio::test]
+        async fn poison_marker_failure_fails_closed_live_and_restart() {
+            let base = std::env::temp_dir().join(format!(
+                "mxcat-runtime-poison-failure-test-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&base).unwrap();
+            let state_dir = base.join("profile");
+            let server = mxcat_matrix::identity::ServerName::parse("example.org").unwrap();
+            let config = SdkConfig::new(server, &state_dir, "passphrase")
+                .unwrap()
+                .with_homeserver_override("https://matrix.example.org")
+                .unwrap();
+            let sdk = Arc::new(
+                SdkMatrix::connect(&config)
+                    .await
+                    .expect("clean offline connect"),
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o500))
+                    .unwrap();
+            }
+            let inner = ProductionInner::new();
+            let live = Arc::new(LiveShared::new(
+                sdk.clone(),
+                UserId::parse("@alice:example.org").unwrap(),
+                MatrixDeviceId::parse("DEV").unwrap(),
+            ));
+            *inner.live.lock().expect("live mutex poisoned") = Some(live);
+            let (tx, rx) = mpsc::channel(4);
+            tx.send(SyncLoopEvent::Control(
+                crate::engine::sync::SyncControl::PrivacyPoisoned(
+                    mxcat_matrix::privacy::PrivacyViolation::RoomContent,
+                ),
+            ))
+            .await
+            .unwrap();
+            *inner.inbound_rx.lock().await = Some(rx);
+            let error = inner
+                .next_inbound()
+                .await
+                .expect_err("failed poison marker persistence must return an error");
+            assert!(matches!(error, EngineError::PoisonPersistence(_)));
+            assert!(inner.privacy_poisoned.load(Ordering::SeqCst));
+            assert!(sdk.is_store_poisoned());
+            assert!(inner.ensure_live().is_err());
+            assert!(matches!(
+                SdkMatrix::connect(&config).await,
+                Err(SdkError::Store(_)) | Err(SdkError::PrivacyPoisonedStore)
+            ));
+            assert!(matches!(
+                ProductionInner::map_connect_error(SdkError::PrivacyPoisonedStore),
+                EngineError::BackendUnavailable(_)
+            ));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ =
+                    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700));
+            }
+            drop(inner);
+            drop(sdk);
             let _ = std::fs::remove_dir_all(&base);
         }
 

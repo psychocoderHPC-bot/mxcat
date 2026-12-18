@@ -32,6 +32,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -119,6 +120,14 @@ pub enum SdkError {
         "privacy policy violation poisoned the SDK store; discard the profile state and log in with a fresh store"
     )]
     PrivacyPoisonedStore,
+    #[error(
+        "privacy policy violation ({violation}) could not be persisted; refusing further sync and live operations: {source}"
+    )]
+    PrivacyPersistence {
+        violation: PrivacyViolation,
+        #[source]
+        source: StoreError,
+    },
     #[error("privacy violation: {0}")]
     Privacy(PrivacyViolation),
     #[error("refresh failed: {0}")]
@@ -180,6 +189,32 @@ pub const PRIVACY_POISON_MARKER: &str = "privacy-poisoned";
 
 fn privacy_poison_marker_path(state_dir: &Path) -> PathBuf {
     state_dir.join(PRIVACY_POISON_MARKER)
+}
+
+/// Proves the private state directory can create a private regular file before
+/// opening the SDK store. A state directory that cannot persist a future
+/// privacy-poison marker must fail closed at start rather than risk reopening a
+/// poisoned store.
+fn ensure_poison_marker_writable(state_dir: &Path) -> Result<(), SdkError> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let probe = state_dir.join(format!(
+        ".{PRIVACY_POISON_MARKER}.probe-{}-{nanos}",
+        std::process::id()
+    ));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(&probe).map_err(StoreError::from)?;
+    drop(file);
+    fs::remove_file(&probe).map_err(StoreError::from)?;
+    Ok(())
 }
 
 /// Returns whether a persisted privacy-poison marker is present in
@@ -274,11 +309,14 @@ fn allowed_sync_summary_from_counts(
         to_device_event_count,
         to_device_event_types: Vec::new(),
         device_list_changed_count,
-        // matrix-sdk 0.21 drops sync `device_lists.left` during response
-        // processing. Device removals still appear as changed users and are
-        // detected by the directory refresh/revocation path.
+        // matrix-sdk 0.21 drops deleted devices from `DeviceUpdates` and does
+        // not expose sync `device_lists.left`, so these counts alone cannot
+        // prove that no approved device was removed. Always require explicit
+        // fail-closed revalidation of locally approved/pinned devices against
+        // the current SDK device directory.
         device_list_left_count,
         has_otk_counts: false,
+        trust_revalidation_required: true,
     }
 }
 
@@ -448,6 +486,7 @@ pub fn open_secure_store(
 }
 
 /// One device key record fetched from the SDK crypto store.
+#[derive(Clone)]
 pub struct FetchedDevice {
     pub device_id: DeviceId,
     pub label: Option<String>,
@@ -467,6 +506,7 @@ pub struct SdkMatrix {
     homeserver: ResolvedHomeserver,
     state_dir: PathBuf,
     device_update_tally: Arc<Mutex<DeviceUpdateTally>>,
+    privacy_poisoned: AtomicBool,
 }
 
 impl SdkMatrix {
@@ -478,6 +518,7 @@ impl SdkMatrix {
         if store_is_poisoned(&config.state_dir) {
             return Err(SdkError::PrivacyPoisonedStore);
         }
+        ensure_poison_marker_writable(&config.state_dir)?;
         let secure_store = open_secure_store(config)?;
         let store_key = match secure_store.load("sdk-store-key")? {
             Some(bytes) if bytes.len() == 32 => bytes,
@@ -524,19 +565,31 @@ impl SdkMatrix {
             homeserver,
             state_dir: config.state_dir.clone(),
             device_update_tally: Arc::new(Mutex::new(DeviceUpdateTally::default())),
+            privacy_poisoned: AtomicBool::new(false),
         })
     }
 
-    /// Whether this live SDK store carries the persisted privacy-poison marker.
+    /// Whether this live SDK store is poisoned in memory or on disk.
     #[must_use]
     pub fn is_store_poisoned(&self) -> bool {
-        store_is_poisoned(&self.state_dir)
+        self.privacy_poisoned.load(Ordering::SeqCst) || store_is_poisoned(&self.state_dir)
     }
 
-    /// Persists a privacy-poison marker in this SDK store's private state
-    /// directory so a restart cannot re-enable sync or restore/login.
+    /// Marks this live client poisoned in memory and persists a privacy-poison
+    /// marker in its private state directory so a restart cannot re-enable sync
+    /// or restore/login. The in-memory poison is set even if persistence fails.
     pub fn mark_store_poisoned(&self) -> Result<(), SdkError> {
+        self.privacy_poisoned.store(true, Ordering::SeqCst);
         mark_store_poisoned(&self.state_dir)
+    }
+
+    fn fail_privacy(&self, violation: PrivacyViolation) -> SdkError {
+        self.privacy_poisoned.store(true, Ordering::SeqCst);
+        match mark_store_poisoned(&self.state_dir) {
+            Ok(()) => SdkError::Privacy(violation),
+            Err(SdkError::Store(source)) => SdkError::PrivacyPersistence { violation, source },
+            Err(other) => other,
+        }
     }
 
     /// Resolved homeserver.
@@ -877,16 +930,13 @@ impl SdkMatrix {
             .await
             .map_err(map_sdk_error)?;
         if !self.client.rooms().is_empty() {
-            let _ = self.mark_store_poisoned();
-            return Err(SdkError::Privacy(PrivacyViolation::RoomContent));
+            return Err(self.fail_privacy(PrivacyViolation::RoomContent));
         }
         if !response.presence.is_empty() {
-            let _ = self.mark_store_poisoned();
-            return Err(SdkError::Privacy(PrivacyViolation::PresenceContent));
+            return Err(self.fail_privacy(PrivacyViolation::PresenceContent));
         }
         if !response.account_data.is_empty() {
-            let _ = self.mark_store_poisoned();
-            return Err(SdkError::Privacy(PrivacyViolation::AccountDataContent));
+            return Err(self.fail_privacy(PrivacyViolation::AccountDataContent));
         }
         let changed = self
             .device_update_tally
@@ -914,6 +964,15 @@ impl SdkMatrix {
             Err(SdkError::Privacy(violation)) => {
                 let violation = guard.record_violation(violation);
                 Err(SdkError::Privacy(violation))
+            }
+            Err(
+                error @ SdkError::PrivacyPersistence {
+                    violation,
+                    source: _,
+                },
+            ) => {
+                let _ = guard.record_violation(violation);
+                Err(error)
             }
             Err(other) => Err(other),
         }
@@ -1574,6 +1633,10 @@ mod tests {
         assert_eq!(summary.to_device_event_count, 4);
         assert_eq!(summary.device_list_changed_count, 3);
         assert_eq!(summary.device_list_left_count, 0);
+        assert!(
+            summary.trust_revalidation_required,
+            "production sync summary must request fail-closed device revalidation"
+        );
         // The tally is bounded so a stuck stream cannot grow memory without limit.
         let mut bounded = DeviceUpdateTally::default();
         for _ in 0..(MAX_PENDING_DEVICE_UPDATES + 10) {
@@ -1657,6 +1720,74 @@ mod tests {
         drop(sdk);
         drop(live_sdk);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn poison_marker_write_failure_fails_closed_and_blocks_reopen() {
+        let base = std::env::temp_dir().join(format!(
+            "mxcat-sdk-poison-failure-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        ensure_private_directory(&base).unwrap();
+
+        // Path collision: the marker path is a directory, so persistence fails.
+        let collision = base.join("collision");
+        let sdk = connect_offline(&collision).await.expect("clean connect");
+        fs::create_dir(privacy_poison_marker_path(&collision)).unwrap();
+        assert!(sdk.mark_store_poisoned().is_err());
+        let error = sdk.fail_privacy(PrivacyViolation::RoomContent);
+        assert!(matches!(
+            error,
+            SdkError::PrivacyPersistence {
+                violation: PrivacyViolation::RoomContent,
+                ..
+            }
+        ));
+        assert!(sdk.is_store_poisoned(), "in-memory poison must persist");
+        assert!(store_is_poisoned(&collision));
+        drop(sdk);
+        let error = connect_offline(&collision)
+            .await
+            .err()
+            .expect("collided marker path must block reopen");
+        assert!(matches!(error, SdkError::PrivacyPoisonedStore));
+
+        // Read-only state directory: a fresh state that cannot persist a poison
+        // marker must not silently reopen after a violation.
+        let readonly = base.join("readonly");
+        let sdk = connect_offline(&readonly).await.expect("clean connect");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&readonly, fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        let error = sdk.fail_privacy(PrivacyViolation::PresenceContent);
+        if !privacy_poison_marker_path(&readonly).exists() {
+            assert!(matches!(
+                error,
+                SdkError::PrivacyPersistence {
+                    violation: PrivacyViolation::PresenceContent,
+                    ..
+                }
+            ));
+        }
+        assert!(sdk.is_store_poisoned());
+        drop(sdk);
+        let reopen = connect_offline(&readonly).await;
+        assert!(
+            reopen.is_err(),
+            "a state that failed to persist poison must fail closed on restart"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&readonly, fs::Permissions::from_mode(0o700));
+        }
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

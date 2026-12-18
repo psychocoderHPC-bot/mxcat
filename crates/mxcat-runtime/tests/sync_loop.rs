@@ -585,3 +585,136 @@ async fn ended_device_update_stream_stops_sync_fail_closed() {
         .expect("ended device stream loop did not stop");
     assert_eq!(source.sync_calls(), 1);
 }
+
+#[tokio::test]
+async fn every_sync_requests_fail_closed_trust_revalidation() {
+    let source = MockSource::new(vec![
+        ScriptedSync::Ok(AllowedSyncSummary {
+            trust_revalidation_required: true,
+            ..AllowedSyncSummary::default()
+        }),
+        ScriptedSync::Pending,
+    ]);
+    source.push_refresh(Ok(TrustRefresh {
+        revoked_devices: vec!["GONE".into()],
+        changed_devices: vec!["GONE".into()],
+    }));
+    let (tx, mut rx) = mpsc::channel(16);
+    let handle = spawn_filtered_sync(source.clone(), tx, CancellationToken::new(), test_timing());
+    let control = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            match rx.recv().await {
+                Some(SyncLoopEvent::Control(control)) => break control,
+                Some(_) => {}
+                None => panic!("channel closed"),
+            }
+        }
+    })
+    .await
+    .expect("trust revalidation timeout");
+    assert_eq!(
+        control,
+        SyncControl::TrustChanged {
+            revoked_devices: vec!["GONE".into()],
+            changed_devices: vec!["GONE".into()],
+        }
+    );
+    assert_eq!(source.state.lock().unwrap().refresh_calls, 1);
+    handle.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(1), handle.wait()).await;
+}
+
+#[tokio::test]
+async fn trust_revalidation_failure_stops_admissions_until_retry_succeeds() {
+    let source = MockSource::new(vec![
+        ScriptedSync::Ok(AllowedSyncSummary {
+            trust_revalidation_required: true,
+            ..AllowedSyncSummary::default()
+        }),
+        ScriptedSync::Ok(AllowedSyncSummary {
+            trust_revalidation_required: true,
+            ..AllowedSyncSummary::default()
+        }),
+        ScriptedSync::Pending,
+    ]);
+    source.push_refresh(Err(SyncFailure::Transient(
+        "device directory unreachable".into(),
+    )));
+    source.push_refresh(Ok(TrustRefresh {
+        revoked_devices: vec!["PEER".into()],
+        changed_devices: Vec::new(),
+    }));
+    let timing = SyncTiming {
+        success_delay: Duration::from_millis(1),
+        ..test_timing()
+    };
+    let (tx, mut rx) = mpsc::channel(16);
+    let handle = spawn_filtered_sync(source.clone(), tx, CancellationToken::new(), timing);
+    let mut controls = Vec::new();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            match rx.recv().await {
+                Some(SyncLoopEvent::Control(control)) => {
+                    controls.push(control.clone());
+                    if matches!(control, SyncControl::TrustRefreshed) {
+                        break;
+                    }
+                }
+                Some(_) => {}
+                None => panic!("channel closed"),
+            }
+        }
+    })
+    .await
+    .expect("trust revalidation retry timeout");
+    assert_eq!(controls.len(), 4, "controls: {controls:?}");
+    assert!(matches!(
+        &controls[0],
+        SyncControl::Failed {
+            reason: SyncFailure::Transient(_)
+        }
+    ));
+    assert_eq!(controls[1], SyncControl::Restored);
+    assert_eq!(
+        controls[2],
+        SyncControl::TrustChanged {
+            revoked_devices: vec!["PEER".into()],
+            changed_devices: Vec::new(),
+        }
+    );
+    assert_eq!(controls[3], SyncControl::TrustRefreshed);
+    assert_eq!(source.state.lock().unwrap().refresh_calls, 2);
+    handle.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(1), handle.wait()).await;
+}
+
+#[tokio::test]
+async fn terminal_trust_refresh_failure_stops_sync_fail_closed() {
+    let source = MockSource::new(vec![
+        ScriptedSync::Ok(AllowedSyncSummary {
+            trust_revalidation_required: true,
+            ..AllowedSyncSummary::default()
+        }),
+        ScriptedSync::Pending,
+    ]);
+    source.push_refresh(Err(SyncFailure::Terminal(
+        "matrix authentication required".into(),
+    )));
+    let (tx, mut rx) = mpsc::channel(16);
+    let handle = spawn_filtered_sync(source.clone(), tx, CancellationToken::new(), test_timing());
+    let event = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .expect("terminal trust refresh timeout")
+        .expect("event present");
+    assert!(matches!(
+        event,
+        SyncLoopEvent::Control(SyncControl::Failed {
+            reason: SyncFailure::Terminal(_)
+        })
+    ));
+    tokio::time::timeout(Duration::from_secs(1), handle.wait())
+        .await
+        .expect("terminal trust refresh loop did not stop");
+    assert_eq!(source.sync_calls(), 1);
+    assert_eq!(source.state.lock().unwrap().refresh_calls, 1);
+}

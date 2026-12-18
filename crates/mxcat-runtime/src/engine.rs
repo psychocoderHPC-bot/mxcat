@@ -133,6 +133,9 @@ pub enum EngineError {
     /// Live Matrix backend is not attached or configured.
     #[error("Matrix backend unavailable: {0}")]
     BackendUnavailable(String),
+    /// A privacy violation could not be persisted as a poison marker.
+    #[error("privacy poison marker could not be persisted; failing closed: {0}")]
+    PoisonPersistence(String),
     /// Live Matrix backend operation failed.
     #[error("Matrix backend failure: {0}")]
     Backend(String),
@@ -301,6 +304,13 @@ impl EngineError {
                 ExitStatus::NegotiationOrNetwork,
                 false,
                 "Attach a live Matrix session or run login before this operation.",
+            ),
+            Self::PoisonPersistence(message) => ipc(
+                "STORAGE_FAILURE",
+                message,
+                ExitStatus::DaemonOrStorage,
+                false,
+                "Discard the profile state and log in with a fresh store; do not reuse the poisoned state.",
             ),
             Self::Backend(message) => ipc(
                 "MATRIX_BACKEND_FAILURE",

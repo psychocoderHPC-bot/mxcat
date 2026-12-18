@@ -217,14 +217,14 @@ TOML fields ending in `_seconds` take integer seconds and must be positive excep
 |---:|---|---|
 | 0 | Clean stop, help/version, successful result | `OK`; completions/help/version. |
 | 2 | Invalid input or configuration | `INVALID_ARGUMENT`, `INVALID_ENDPOINT`, `INVALID_DURATION`, `TARGET_ADDRESS_DENIED`, `SOURCE_POLICY_REQUIRED`, `UNIMPLEMENTED_AUTH_FLAG`, `INVALID_SELECTOR`, `CONFIG_NOT_FOUND`, `CONFIG_INVALID`, `ENV_INVALID`, `ENV_FORBIDDEN`, `INVALID_SETTINGS`. Correct syntax, endpoint policy, or config/env values. |
-| 3 | Login or trust required | `LOGIN_REQUIRED`, `TRUST_REQUIRED`, `DEVICE_UNTRUSTED`, `VERIFICATION_REQUIRED`, `ENROLLMENT_REQUIRED`, `STORE_LOCKED`, `STORE_UNLOCK_FAILED`, `LOGIN_EXPIRED`. Run `mxcat login`, enter the correct store passphrase, or verify and `mxcat trust` the peer. |
+| 3 | Login or trust required | `LOGIN_REQUIRED`, `LOGIN_UNSUPPORTED`, `TRUST_REQUIRED`, `DEVICE_UNTRUSTED`, `VERIFICATION_REQUIRED`, `ENROLLMENT_REQUIRED`, `STORE_LOCKED`, `STORE_UNLOCK_FAILED`, `LOGIN_EXPIRED`. Run `mxcat login`, enter the correct store passphrase, or verify and `mxcat trust` the peer. |
 | 4 | No live matching response | `NO_LIVE_RESPONSE`, `NO_RESPONSE`, `PEER_UNREACHABLE`. Check peer online/trusted/reachable; a missing reply does not identify which condition applies. |
 | 5 | Ambiguous selection | `AMBIGUOUS`, `AMBIGUOUS_SELECTION`, `AMBIGUOUS_SERVICE`, `AMBIGUOUS_JOB`. Run `mxcat discover NAME` or `mxcat status` and select a device ID or job ID. |
 | 6 | Busy or queue deadline | `BUSY`, `BUSY_DEADLINE`, `QUEUE_DEADLINE`. Retry with `--wait`, enable `--multi`, or stop the existing job. |
 | 7 | Negotiation or network failure | `NO_ICE_PATH`, `NEGOTIATION_FAILED`, `NETWORK_FAILURE`, `TARGET_RESOLUTION_FAILED`, `MATRIX_BACKEND_UNAVAILABLE`, `MATRIX_BACKEND_FAILURE`. Permit configured UDP/TURN, fix listener DNS, or test on a LAN with `--no-stun --turn off`. |
 | 8 | Local socket failure | `ADDRESS_IN_USE`, `BIND_ADDRESS_REQUIRED`, `BIND_NOT_LOCAL`, `LOCAL_SOCKET_FAILURE`. Choose another local port, explicit `--bind`, or correct local address/interface. |
 | 9 | Daemon or storage failure | `DAEMON_FAILURE`, `STORAGE_FAILURE`, `IPC_FAILURE`, `RUNTIME_FAILURE`, unknown codes; also `doctor` check failures. Run `mxcat doctor`, fix private path ownership/permissions (0700/0600), or restart the daemon. |
-| 10 | Session authorization denied or unsupported | `AUTHORIZATION_DENIED`, `SESSION_AUTHORIZATION_DENIED`, `AUTHORIZATION_METHOD_UNSUPPORTED`, `UNSUPPORTED_AUTH_METHOD`, `TOTP_UNSUPPORTED`, `LOGIN_DENIED`, `LOGIN_ACCOUNT_MISMATCH`. Verify/approve the device; v1 supports only `device-v1` and login denial stores no session. |
+| 10 | Session authorization denied or unsupported | `AUTH_DENIED`, `AUTH_UNSUPPORTED`, `LOGIN_DENIED`, `LOGIN_ACCOUNT_MISMATCH`. Verify/approve the device; v1 supports only `device-v1` and login denial stores no session. |
 | 130 | Interrupted foreground command | `INTERRUPTED`, `CANCELLED` (Ctrl+C/SIGTERM on foreground command, login, or attach flow). Rerun when ready. |
 
 Errors print a stable code, message, recovery action, and exit status. In JSON mode the error is an `error` event on stderr with the same `exit_status` field. Unknown error codes fall back to exit 9.
