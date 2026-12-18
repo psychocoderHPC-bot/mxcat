@@ -1,0 +1,1167 @@
+// SPDX-FileCopyrightText: 2026 mxcat contributors
+// SPDX-License-Identifier: MPL-2.0
+
+//! Profile path resolution, private file safety and persistent state.
+//!
+//! State is split by profile under `$XDG_STATE_HOME/mxcat/<profile>` and runtime
+//! sockets/locks under `$XDG_RUNTIME_DIR/mxcat/<profile>`. Credentials are
+//! encrypted through a fail-closed key provider; approvals and service policy
+//! metadata are separate private files. Session ownership is never persisted,
+//! so a daemon restart restores credentials and approvals but no stale jobs.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use mxcat_matrix::secure_store::{
+    EncryptedFileStore, KeyProvider as MatrixKeyProvider,
+    PassphraseKeyProvider as MatrixPassphrase, SecureStore, StoreError as MatrixStoreError,
+};
+use nix::errno::Errno;
+use nix::fcntl::{OFlag, open};
+use nix::sys::stat::Mode;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Default profile name.
+pub const DEFAULT_PROFILE: &str = "default";
+/// Maximum profile name length matching service-name rules.
+pub const MAX_PROFILE_NAME_LEN: usize = 63;
+/// State schema version understood by this runtime.
+pub const STATE_SCHEMA_VERSION: u32 = 1;
+/// Encrypted credentials entry name.
+pub const CREDENTIALS_ENTRY: &str = "credentials";
+/// Approval metadata file name.
+pub const APPROVALS_FILE: &str = "approvals.json";
+/// Service policy metadata file name.
+pub const POLICIES_FILE: &str = "policies.json";
+/// Diagnostics log file name used by helper text.
+pub const DEFAULT_LOG_FILE_NAME: &str = "mxcat.log";
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Storage, path, permission and schema errors. No variant carries secret
+/// material.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum StoreError {
+    /// Profile name is invalid for path isolation.
+    #[error("invalid profile name")]
+    InvalidProfile,
+    /// Required XDG runtime/home environment is unavailable.
+    #[error("runtime or state directory unavailable: {0}")]
+    EnvironmentUnavailable(String),
+    /// Path contains a symlink where a private directory or file is required.
+    #[error("refusing symlink at private path")]
+    Symlink,
+    /// Private directory or file permissions are unsafe.
+    #[error("unsafe permissions on private path")]
+    UnsafePermissions,
+    /// Path is owned by another user.
+    #[error("private path is owned by another user")]
+    UnsafeOwner,
+    /// Expected directory was another file type.
+    #[error("private path is not a directory")]
+    NotDirectory,
+    /// Expected regular file was another file type.
+    #[error("private path is not a regular file")]
+    NotRegularFile,
+    /// Underlying filesystem error with a non-secret message.
+    #[error("storage I/O error: {0}")]
+    Io(String),
+    /// No protected key material is available; no plaintext fallback exists.
+    #[error("secret key provider unavailable: {0}")]
+    KeyProviderUnavailable(String),
+    /// Encrypted record failed authentication or is corrupt.
+    #[error("stored record is corrupt or authentication failed")]
+    Corrupt,
+    /// State file has a schema version this runtime does not understand.
+    #[error("unsupported state schema version {0}")]
+    UnsupportedSchema(u32),
+    /// Required metadata field is missing or invalid.
+    #[error("invalid stored metadata: {0}")]
+    InvalidMetadata(&'static str),
+    /// Policy requires an unsupported authorization method.
+    #[error("unsupported stored policy method")]
+    UnsupportedPolicy,
+    /// Platform lacks the required safe primitives.
+    #[error("this platform is unsupported")]
+    UnsupportedPlatform,
+}
+
+impl From<std::io::Error> for StoreError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err.kind().to_string())
+    }
+}
+
+impl From<MatrixStoreError> for StoreError {
+    fn from(err: MatrixStoreError) -> Self {
+        match err {
+            MatrixStoreError::Symlink => Self::Symlink,
+            MatrixStoreError::UnsafePermissions => Self::UnsafePermissions,
+            MatrixStoreError::UnsafeOwner => Self::UnsafeOwner,
+            MatrixStoreError::Corrupt => Self::Corrupt,
+            MatrixStoreError::InvalidName => Self::InvalidMetadata("entry name"),
+            MatrixStoreError::EmptyPassphrase => {
+                Self::KeyProviderUnavailable("empty passphrase".into())
+            }
+            MatrixStoreError::InvalidIterations => {
+                Self::KeyProviderUnavailable("invalid iteration count".into())
+            }
+            MatrixStoreError::Randomness => {
+                Self::KeyProviderUnavailable("randomness source failed".into())
+            }
+            MatrixStoreError::Unavailable(message) => Self::KeyProviderUnavailable(message),
+            MatrixStoreError::Io(message) => Self::Io(message),
+        }
+    }
+}
+
+/// Environment used for XDG path resolution. Tests inject this map instead of
+/// mutating process-global environment variables.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PathEnv {
+    /// `$HOME` used for conventional XDG defaults.
+    pub home: Option<PathBuf>,
+    /// `$XDG_CONFIG_HOME`.
+    pub xdg_config_home: Option<PathBuf>,
+    /// `$XDG_STATE_HOME`.
+    pub xdg_state_home: Option<PathBuf>,
+    /// `$XDG_RUNTIME_DIR`.
+    pub xdg_runtime_dir: Option<PathBuf>,
+}
+
+impl PathEnv {
+    /// Read the relevant XDG variables from the process environment. The
+    /// caller owns the snapshot; no mutation happens.
+    pub fn from_process_env() -> Self {
+        Self {
+            home: std::env::var_os("HOME").map(PathBuf::from),
+            xdg_config_home: std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from),
+            xdg_state_home: std::env::var_os("XDG_STATE_HOME").map(PathBuf::from),
+            xdg_runtime_dir: std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+        }
+    }
+
+    /// Resolve config, state and runtime paths for one validated profile.
+    pub fn resolve(&self, profile: &str) -> Result<ProfilePaths, StoreError> {
+        validate_profile_name(profile)?;
+        let home = self
+            .home
+            .as_deref()
+            .filter(|p| p.is_absolute())
+            .ok_or_else(|| {
+                StoreError::EnvironmentUnavailable(
+                    "HOME must point to an absolute directory".into(),
+                )
+            })?;
+        let config_home = match &self.xdg_config_home {
+            Some(path) => require_absolute(path, "XDG_CONFIG_HOME")?,
+            None => home.join(".config"),
+        };
+        let state_home = match &self.xdg_state_home {
+            Some(path) => require_absolute(path, "XDG_STATE_HOME")?,
+            None => home.join(".local/state"),
+        };
+        let runtime_base = self
+            .xdg_runtime_dir
+            .as_deref()
+            .filter(|p| p.is_absolute())
+            .ok_or_else(|| {
+                StoreError::EnvironmentUnavailable(
+                    "XDG_RUNTIME_DIR is unavailable; set it to a private user directory (0700) before running the daemon".into(),
+                )
+            })?;
+        let state_root = state_home.join("mxcat");
+        let profile_state_dir = state_root.join(profile);
+        let runtime_root = runtime_base.join("mxcat");
+        let runtime_dir = runtime_root.join(profile);
+        Ok(ProfilePaths {
+            profile: profile.to_owned(),
+            config_path: config_home.join("mxcat/config.toml"),
+            state_root,
+            profile_state_dir,
+            runtime_base: runtime_base.to_path_buf(),
+            runtime_root,
+            runtime_dir: runtime_dir.clone(),
+            socket_path: runtime_dir.join("daemon.sock"),
+            lock_path: runtime_dir.join("daemon.lock"),
+        })
+    }
+}
+
+fn require_absolute(path: &Path, key: &str) -> Result<PathBuf, StoreError> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        Err(StoreError::EnvironmentUnavailable(format!(
+            "{key} must be an absolute path"
+        )))
+    }
+}
+
+/// Resolve paths from the current process environment.
+pub fn resolve_paths(profile: &str) -> Result<ProfilePaths, StoreError> {
+    PathEnv::from_process_env().resolve(profile)
+}
+
+/// Validate a profile name using the service-name character rules.
+pub fn validate_profile_name(profile: &str) -> Result<(), StoreError> {
+    let bytes = profile.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_PROFILE_NAME_LEN {
+        return Err(StoreError::InvalidProfile);
+    }
+    if !bytes[0].is_ascii_alphanumeric() {
+        return Err(StoreError::InvalidProfile);
+    }
+    if !bytes[1..]
+        .iter()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        return Err(StoreError::InvalidProfile);
+    }
+    Ok(())
+}
+
+/// Resolved paths for one profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfilePaths {
+    /// Validated profile name.
+    pub profile: String,
+    /// `$XDG_CONFIG_HOME/mxcat/config.toml`.
+    pub config_path: PathBuf,
+    /// `$XDG_STATE_HOME/mxcat`.
+    pub state_root: PathBuf,
+    /// `$XDG_STATE_HOME/mxcat/<profile>`.
+    pub profile_state_dir: PathBuf,
+    /// `$XDG_RUNTIME_DIR`.
+    pub runtime_base: PathBuf,
+    /// `$XDG_RUNTIME_DIR/mxcat`.
+    pub runtime_root: PathBuf,
+    /// `$XDG_RUNTIME_DIR/mxcat/<profile>`.
+    pub runtime_dir: PathBuf,
+    /// Unix socket path inside `runtime_dir`.
+    pub socket_path: PathBuf,
+    /// Startup/singleton lock path inside `runtime_dir`.
+    pub lock_path: PathBuf,
+}
+
+impl ProfilePaths {
+    /// Resolve paths from the process environment.
+    pub fn resolve(profile: &str) -> Result<Self, StoreError> {
+        resolve_paths(profile)
+    }
+
+    /// Create or validate the private runtime directories. The base
+    /// `$XDG_RUNTIME_DIR` must already exist as a private user directory.
+    pub fn prepare_runtime(&self) -> Result<(), StoreError> {
+        validate_runtime_base(&self.runtime_base)?;
+        ensure_private_dir(&self.runtime_root)?;
+        ensure_private_dir(&self.runtime_dir)?;
+        Ok(())
+    }
+
+    /// Create or validate the private state directories.
+    pub fn prepare_state(&self) -> Result<(), StoreError> {
+        ensure_private_dir(&self.state_root)?;
+        ensure_private_dir(&self.profile_state_dir)?;
+        Ok(())
+    }
+}
+
+/// Return the current real user ID through a safe wrapper.
+pub fn current_uid() -> Result<u32, StoreError> {
+    Ok(nix::unistd::getuid().as_raw())
+}
+
+/// Return true when `path` is syntactically normalized without parent
+/// components. XDG paths are user supplied; refuse `..` before use.
+pub fn validate_safe_absolute_path(path: &Path) -> Result<(), StoreError> {
+    if !path.is_absolute() {
+        return Err(StoreError::InvalidMetadata("path must be absolute"));
+    }
+    for component in path.components() {
+        match component {
+            Component::ParentDir | Component::CurDir => {
+                return Err(StoreError::InvalidMetadata("path must be normalized"));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn validate_runtime_base(base: &Path) -> Result<(), StoreError> {
+    validate_safe_absolute_path(base)?;
+    let meta = fs::symlink_metadata(base).map_err(|_| {
+        StoreError::EnvironmentUnavailable(
+            "XDG_RUNTIME_DIR is unavailable; set it to a private user directory (0700) before running the daemon".into(),
+        )
+    })?;
+    validate_private_dir_meta(&meta)?;
+    Ok(())
+}
+
+fn validate_private_dir_meta(meta: &fs::Metadata) -> Result<(), StoreError> {
+    if meta.file_type().is_symlink() {
+        return Err(StoreError::Symlink);
+    }
+    if !meta.is_dir() {
+        return Err(StoreError::NotDirectory);
+    }
+    enforce_owner(meta)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(StoreError::UnsafePermissions);
+        }
+    }
+    Ok(())
+}
+
+fn enforce_owner(meta: &fs::Metadata) -> Result<(), StoreError> {
+    let uid = current_uid()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != uid {
+            return Err(StoreError::UnsafeOwner);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (meta, uid);
+    }
+    Ok(())
+}
+
+/// Create or validate a private directory (0700) owned by the current user.
+/// Missing ancestors are created privately; existing symlinks (including in
+/// ancestors), foreign owners and group/other permissions are refused.
+pub fn ensure_private_dir(path: &Path) -> Result<(), StoreError> {
+    validate_safe_absolute_path(path)?;
+    check_ancestors_no_symlink(path)?;
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            validate_private_dir_meta(&meta)?;
+            return Ok(());
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    let mut missing = Vec::new();
+    let mut cursor = Some(path);
+    while let Some(current) = cursor {
+        match fs::symlink_metadata(current) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(StoreError::Symlink);
+                }
+                if !meta.is_dir() {
+                    return Err(StoreError::NotDirectory);
+                }
+                enforce_owner(&meta)?;
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(current.to_path_buf());
+                cursor = current.parent();
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    for dir in missing.iter().rev() {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err.into()),
+        }
+        let meta = fs::symlink_metadata(dir)?;
+        validate_private_dir_meta(&meta)?;
+        set_mode(dir, 0o700)?;
+    }
+    let meta = fs::symlink_metadata(path)?;
+    validate_private_dir_meta(&meta)?;
+    Ok(())
+}
+
+fn check_ancestors_no_symlink(path: &Path) -> Result<(), StoreError> {
+    let mut cursor = path.parent();
+    while let Some(parent) = cursor {
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        match fs::symlink_metadata(parent) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(StoreError::Symlink);
+                }
+                if !meta.is_dir() {
+                    return Err(StoreError::NotDirectory);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+        cursor = parent.parent();
+    }
+    Ok(())
+}
+
+fn set_mode(path: &Path, mode: u32) -> Result<(), StoreError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+        let meta = fs::symlink_metadata(path)?;
+        if meta.permissions().mode() & 0o777 != mode {
+            return Err(StoreError::UnsafePermissions);
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+        Err(StoreError::UnsupportedPlatform)
+    }
+}
+
+/// Validate an existing private regular file (0600 with no execute bits).
+pub fn validate_private_file(meta: &fs::Metadata) -> Result<(), StoreError> {
+    if meta.file_type().is_symlink() {
+        return Err(StoreError::Symlink);
+    }
+    if !meta.is_file() {
+        return Err(StoreError::NotRegularFile);
+    }
+    enforce_owner(meta)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 || mode & 0o111 != 0 || mode != 0o600 {
+            return Err(StoreError::UnsafePermissions);
+        }
+    }
+    Ok(())
+}
+
+fn map_open_error(err: Errno) -> StoreError {
+    match err {
+        Errno::ELOOP => StoreError::Symlink,
+        Errno::ENOENT => StoreError::Io("not found".into()),
+        other => StoreError::Io(other.to_string()),
+    }
+}
+
+fn open_private_read(path: &Path) -> Result<File, StoreError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => validate_private_file(&meta)?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(StoreError::Io("not found".into()));
+        }
+        Err(err) => return Err(err.into()),
+    }
+    let flags = OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW;
+    let fd = open(path, flags, Mode::empty()).map_err(map_open_error)?;
+    let file = File::from(fd);
+    let meta = file.metadata()?;
+    validate_private_file(&meta)?;
+    Ok(file)
+}
+
+fn read_private_bytes(path: &Path) -> Result<Option<Vec<u8>>, StoreError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => validate_private_file(&meta)?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    }
+    let mut file = open_private_read(path)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+fn sync_dir(path: &Path) -> Result<(), StoreError> {
+    let dir = File::open(path)?;
+    dir.sync_all()?;
+    Ok(())
+}
+
+/// Atomically write a private file: temp file with mode 0600 in the same
+/// directory, `fsync`, rename and directory `fsync`. Symlinks and unsafe
+/// targets are refused.
+pub fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+    let parent = path.parent().ok_or(StoreError::InvalidMetadata("parent"))?;
+    let parent_meta = fs::symlink_metadata(parent)?;
+    validate_private_dir_meta(&parent_meta)?;
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        validate_private_file(&meta)?;
+    } else if let Err(err) = fs::symlink_metadata(path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(err.into());
+    }
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or(StoreError::InvalidMetadata("file name"))?;
+    if name.is_empty() || name.len() > 128 || name.contains('/') || name == "." || name == ".." {
+        return Err(StoreError::InvalidMetadata("file name"));
+    }
+    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(
+        ".tmp-{}-{}-{}-{name}",
+        std::process::id(),
+        counter,
+        hex::encode(random_suffix()),
+    ));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp)?;
+    let result = (|| -> Result<(), StoreError> {
+        set_mode(&tmp, 0o600)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)?;
+        sync_dir(parent)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn random_suffix() -> [u8; 8] {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let value = COUNTER.fetch_add(1, Ordering::Relaxed)
+        ^ ((std::process::id() as u64) << 32)
+        ^ std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+    value.to_be_bytes()
+}
+
+/// Open a private append-only diagnostic log file. Refuses symlinks, foreign
+/// owners, non-private files and group/world-writable parent directories.
+pub fn open_private_log_file(path: &Path) -> Result<File, StoreError> {
+    validate_safe_absolute_path(path)?;
+    let parent = path
+        .parent()
+        .ok_or(StoreError::InvalidMetadata("log parent"))?;
+    let parent_meta = fs::symlink_metadata(parent)?;
+    validate_private_dir_meta(&parent_meta)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if parent_meta.permissions().mode() & 0o022 != 0 {
+            return Err(StoreError::UnsafePermissions);
+        }
+    }
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        validate_private_file(&meta)?;
+    } else if let Err(err) = fs::symlink_metadata(path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(err.into());
+    }
+    let flags =
+        OFlag::O_WRONLY | OFlag::O_APPEND | OFlag::O_CREAT | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW;
+    let fd = open(path, flags, Mode::from_bits_truncate(0o600)).map_err(map_open_error)?;
+    let file = File::from(fd);
+    let meta = file.metadata()?;
+    validate_private_file(&meta)?;
+    Ok(file)
+}
+
+/// A secret UTF-8 string with redacted formatting and best-effort byte
+/// clearing on drop.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecretText(Vec<u8>);
+
+impl SecretText {
+    /// Wrap a secret string.
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into().into_bytes())
+    }
+
+    /// Borrow the secret text for a trusted consumer.
+    pub fn expose(&self) -> &str {
+        std::str::from_utf8(&self.0).unwrap_or("")
+    }
+
+    /// Whether the secret is empty.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl fmt::Debug for SecretText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SecretText(<redacted>)")
+    }
+}
+
+impl fmt::Display for SecretText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+impl Drop for SecretText {
+    fn drop(&mut self) {
+        self.0.fill(0);
+    }
+}
+
+impl Serialize for SecretText {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.expose())
+    }
+}
+
+impl<'de> Deserialize<'de> for SecretText {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        Ok(Self::new(value))
+    }
+}
+
+/// Persistent Matrix credentials. These are encrypted on disk; `Debug` never
+/// prints tokens.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoredCredentials {
+    /// Record schema version.
+    pub schema_version: u32,
+    /// Matrix account identifier.
+    pub user_id: String,
+    /// This installation's device identifier.
+    pub device_id: String,
+    /// Approved homeserver base URL.
+    pub homeserver: String,
+    /// Access token (secret).
+    pub access_token: SecretText,
+    /// Optional refresh token (secret).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<SecretText>,
+    /// Saved wall time in milliseconds.
+    pub saved_at_ms: u64,
+}
+
+impl fmt::Debug for StoredCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredCredentials")
+            .field("schema_version", &self.schema_version)
+            .field("user_id", &self.user_id)
+            .field("device_id", &self.device_id)
+            .field("homeserver", &self.homeserver)
+            .field("access_token", &self.access_token)
+            .field("refresh_token", &self.refresh_token)
+            .field("saved_at_ms", &self.saved_at_ms)
+            .finish()
+    }
+}
+
+impl StoredCredentials {
+    /// Validate schema and required non-secret fields.
+    pub fn validate(&self) -> Result<(), StoreError> {
+        if self.schema_version != STATE_SCHEMA_VERSION {
+            return Err(StoreError::UnsupportedSchema(self.schema_version));
+        }
+        if self.user_id.is_empty()
+            || self.user_id.len() > 255
+            || self.device_id.is_empty()
+            || self.device_id.len() > 255
+            || self.homeserver.is_empty()
+            || self.homeserver.len() > 512
+            || self.access_token.is_empty()
+        {
+            return Err(StoreError::InvalidMetadata("credentials fields"));
+        }
+        Ok(())
+    }
+}
+
+/// One explicitly approved peer device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovedDevice {
+    /// Peer Matrix device identifier.
+    pub device_id: String,
+    /// Pinned fingerprint or verified key identifier.
+    pub key_fingerprint: String,
+    /// Optional approver device provenance for delegated enrollment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_by: Option<String>,
+    /// Approval wall time in milliseconds.
+    pub approved_at_ms: u64,
+}
+
+/// Delegated approver grant metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApproverRecord {
+    /// Approver device identifier.
+    pub device_id: String,
+    /// Pinned approver key fingerprint.
+    pub key_fingerprint: String,
+    /// Granted wall time in milliseconds.
+    pub granted_at_ms: u64,
+}
+
+/// Persistent approvals, restored across daemon restarts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalState {
+    /// Schema version.
+    pub schema_version: u32,
+    /// Approved peer devices.
+    pub approved_devices: Vec<ApprovedDevice>,
+    /// Delegated approvers.
+    pub approvers: Vec<ApproverRecord>,
+}
+
+impl ApprovalState {
+    /// Empty schema-versioned state.
+    pub fn empty() -> Self {
+        Self {
+            schema_version: STATE_SCHEMA_VERSION,
+            approved_devices: Vec::new(),
+            approvers: Vec::new(),
+        }
+    }
+
+    /// Validate schema and unique identifiers.
+    pub fn validate(&self) -> Result<(), StoreError> {
+        if self.schema_version != STATE_SCHEMA_VERSION {
+            return Err(StoreError::UnsupportedSchema(self.schema_version));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for device in &self.approved_devices {
+            if device.device_id.is_empty()
+                || device.device_id.len() > 255
+                || device.key_fingerprint.is_empty()
+                || !seen.insert(device.device_id.as_str())
+            {
+                return Err(StoreError::InvalidMetadata("approved device"));
+            }
+        }
+        let mut approvers = std::collections::BTreeSet::new();
+        for approver in &self.approvers {
+            if approver.device_id.is_empty()
+                || approver.device_id.len() > 255
+                || approver.key_fingerprint.is_empty()
+                || !approvers.insert(approver.device_id.as_str())
+            {
+                return Err(StoreError::InvalidMetadata("approver"));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Default for ApprovalState {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+/// Versioned service policy metadata kept separate from credentials.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServicePolicyRecord {
+    /// Policy record schema version.
+    pub schema_version: u32,
+    /// Service name this policy applies to.
+    pub service: String,
+    /// Required authorization method identifier (`device-v1`).
+    pub required_method: String,
+    /// Whether verified device approval is mandatory.
+    pub require_verified_device: bool,
+}
+
+impl ServicePolicyRecord {
+    /// Validate schema, service name and supported authorization method.
+    pub fn validate(&self) -> Result<(), StoreError> {
+        if self.schema_version != STATE_SCHEMA_VERSION {
+            return Err(StoreError::UnsupportedSchema(self.schema_version));
+        }
+        mxcat_core::ServiceName::new(&self.service)
+            .map_err(|_| StoreError::InvalidMetadata("service policy name"))?;
+        if self.required_method != mxcat_core::AuthorizationMethod::DEVICE_V1_ID {
+            return Err(StoreError::UnsupportedPolicy);
+        }
+        if !self.require_verified_device {
+            return Err(StoreError::UnsupportedPolicy);
+        }
+        Ok(())
+    }
+}
+
+/// Service policy metadata file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServicePolicyState {
+    /// Schema version.
+    pub schema_version: u32,
+    /// Per-service policy records.
+    pub policies: Vec<ServicePolicyRecord>,
+}
+
+impl ServicePolicyState {
+    /// Empty schema-versioned state.
+    pub fn empty() -> Self {
+        Self {
+            schema_version: STATE_SCHEMA_VERSION,
+            policies: Vec::new(),
+        }
+    }
+
+    /// Validate schema and every record.
+    pub fn validate(&self) -> Result<(), StoreError> {
+        if self.schema_version != STATE_SCHEMA_VERSION {
+            return Err(StoreError::UnsupportedSchema(self.schema_version));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for policy in &self.policies {
+            policy.validate()?;
+            if !seen.insert(policy.service.as_str()) {
+                return Err(StoreError::InvalidMetadata("duplicate service policy"));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Default for ServicePolicyState {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+/// State restored at daemon startup. No session or job ownership is part of
+/// this record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoredState {
+    /// Restored credentials, if present and decryptable.
+    pub credentials: Option<StoredCredentials>,
+    /// Restored approved devices and approvers.
+    pub approvals: ApprovalState,
+    /// Restored service policy metadata.
+    pub policies: ServicePolicyState,
+}
+
+impl RestoredState {
+    /// Whether credentials were restored.
+    pub fn has_credentials(&self) -> bool {
+        self.credentials.is_some()
+    }
+
+    /// Number of restored approved devices.
+    pub fn approved_device_count(&self) -> usize {
+        self.approvals.approved_devices.len()
+    }
+}
+
+/// Secret key provider used for encrypted credential records. Implementations
+/// fail closed when protected key material is unavailable; there is no
+/// plaintext fallback.
+pub trait SecretKeyProvider: Send + Sync {
+    /// Derive 64 bytes of key material (encryption key + MAC key) for a
+    /// 16-byte salt.
+    fn derive_keys(&self, salt: &[u8; 16], out: &mut [u8; 64]) -> Result<(), StoreError>;
+}
+
+/// Production passphrase-backed key provider.
+pub struct PassphraseKeyProvider {
+    inner: MatrixPassphrase,
+}
+
+impl PassphraseKeyProvider {
+    /// Construct with the production minimum iteration count.
+    pub fn new(passphrase: &str) -> Result<Self, StoreError> {
+        let inner = MatrixPassphrase::new(passphrase)
+            .map_err(|err| StoreError::KeyProviderUnavailable(err.to_string()))?;
+        Ok(Self { inner })
+    }
+
+    /// Construct with an explicit iteration count for deterministic fixtures.
+    #[doc(hidden)]
+    pub fn with_iterations(passphrase: &str, iterations: u32) -> Result<Self, StoreError> {
+        let inner = MatrixPassphrase::with_iterations(passphrase, iterations)
+            .map_err(|err| StoreError::KeyProviderUnavailable(err.to_string()))?;
+        Ok(Self { inner })
+    }
+}
+
+impl SecretKeyProvider for PassphraseKeyProvider {
+    fn derive_keys(&self, salt: &[u8; 16], out: &mut [u8; 64]) -> Result<(), StoreError> {
+        MatrixKeyProvider::derive_keys(&self.inner, salt, out)
+            .map_err(|err| StoreError::KeyProviderUnavailable(err.to_string()))
+    }
+}
+
+impl fmt::Debug for PassphraseKeyProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PassphraseKeyProvider(<redacted>)")
+    }
+}
+
+struct KeyBridge(Arc<dyn SecretKeyProvider>);
+
+impl MatrixKeyProvider for KeyBridge {
+    fn derive_keys(&self, salt: &[u8], out: &mut [u8; 64]) -> Result<(), MatrixStoreError> {
+        let salt: &[u8; 16] = salt.try_into().map_err(|_| MatrixStoreError::Corrupt)?;
+        self.0
+            .derive_keys(salt, out)
+            .map_err(|err| MatrixStoreError::Unavailable(err.to_string()))
+    }
+}
+
+/// Abstract profile state persistence used by the daemon and engine adapters.
+pub trait StateStore: Send + Sync {
+    /// Load credentials, or `None` when no credentials are stored.
+    fn load_credentials(&self) -> Result<Option<StoredCredentials>, StoreError>;
+    /// Atomically save encrypted credentials.
+    fn save_credentials(&self, credentials: &StoredCredentials) -> Result<(), StoreError>;
+    /// Remove only credentials; approvals and policies remain.
+    fn delete_credentials(&self) -> Result<(), StoreError>;
+    /// Load approvals, returning empty defaults when no file exists.
+    fn load_approvals(&self) -> Result<ApprovalState, StoreError>;
+    /// Persist approvals atomically.
+    fn save_approvals(&self, approvals: &ApprovalState) -> Result<(), StoreError>;
+    /// Load service policy metadata.
+    fn load_service_policies(&self) -> Result<ServicePolicyState, StoreError>;
+    /// Insert or replace one service policy record.
+    fn save_service_policy(&self, record: &ServicePolicyRecord) -> Result<(), StoreError>;
+    /// Consolidate restored state at daemon startup.
+    fn load_restored(&self) -> Result<RestoredState, StoreError> {
+        Ok(RestoredState {
+            credentials: self.load_credentials()?,
+            approvals: self.load_approvals()?,
+            policies: self.load_service_policies()?,
+        })
+    }
+}
+
+/// File-backed profile state store.
+pub struct ProfileStateStore {
+    paths: ProfilePaths,
+    root: PathBuf,
+    secrets: EncryptedFileStore<KeyBridge>,
+    _key_provider: Arc<dyn SecretKeyProvider>,
+}
+
+impl fmt::Debug for ProfileStateStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProfileStateStore")
+            .field("profile", &self.paths.profile)
+            .field("root", &self.root)
+            .finish()
+    }
+}
+
+impl ProfileStateStore {
+    /// Open or create a private state store for `paths`. Requires a secret key
+    /// provider; missing or failing key material fails closed.
+    pub fn open(
+        paths: &ProfilePaths,
+        key_provider: Arc<dyn SecretKeyProvider>,
+    ) -> Result<Self, StoreError> {
+        paths.prepare_state()?;
+        ensure_private_dir(&paths.profile_state_dir)?;
+        let bridge = KeyBridge(key_provider.clone());
+        let secrets = EncryptedFileStore::open(&paths.profile_state_dir, bridge)?;
+        Ok(Self {
+            paths: paths.clone(),
+            root: paths.profile_state_dir.clone(),
+            secrets,
+            _key_provider: key_provider,
+        })
+    }
+
+    /// Profile paths backing this store.
+    pub fn paths(&self) -> &ProfilePaths {
+        &self.paths
+    }
+
+    /// Store root directory.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn approvals_path(&self) -> PathBuf {
+        self.root.join(APPROVALS_FILE)
+    }
+
+    fn policies_path(&self) -> PathBuf {
+        self.root.join(POLICIES_FILE)
+    }
+
+    fn read_json<T: DeserializeOwned>(&self, path: &Path) -> Result<Option<T>, StoreError> {
+        let Some(bytes) = read_private_bytes(path)? else {
+            return Ok(None);
+        };
+        serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|_| StoreError::Corrupt)
+    }
+
+    fn write_json<T: Serialize>(&self, path: &Path, value: &T) -> Result<(), StoreError> {
+        let bytes = serde_json::to_vec(value).map_err(|_| StoreError::Corrupt)?;
+        atomic_write_private(path, &bytes)
+    }
+}
+
+impl StateStore for ProfileStateStore {
+    fn load_credentials(&self) -> Result<Option<StoredCredentials>, StoreError> {
+        let Some(bytes) = self.secrets.load(CREDENTIALS_ENTRY)? else {
+            return Ok(None);
+        };
+        let credentials: StoredCredentials =
+            serde_json::from_slice(&bytes).map_err(|_| StoreError::Corrupt)?;
+        credentials.validate()?;
+        Ok(Some(credentials))
+    }
+
+    fn save_credentials(&self, credentials: &StoredCredentials) -> Result<(), StoreError> {
+        credentials.validate()?;
+        let bytes = serde_json::to_vec(credentials).map_err(|_| StoreError::Corrupt)?;
+        self.secrets.save(CREDENTIALS_ENTRY, &bytes)?;
+        Ok(())
+    }
+
+    fn delete_credentials(&self) -> Result<(), StoreError> {
+        self.secrets.delete(CREDENTIALS_ENTRY)?;
+        Ok(())
+    }
+
+    fn load_approvals(&self) -> Result<ApprovalState, StoreError> {
+        let Some(state) = self.read_json::<ApprovalState>(&self.approvals_path())? else {
+            return Ok(ApprovalState::empty());
+        };
+        state.validate()?;
+        Ok(state)
+    }
+
+    fn save_approvals(&self, approvals: &ApprovalState) -> Result<(), StoreError> {
+        approvals.validate()?;
+        self.write_json(&self.approvals_path(), approvals)
+    }
+
+    fn load_service_policies(&self) -> Result<ServicePolicyState, StoreError> {
+        let Some(state) = self.read_json::<ServicePolicyState>(&self.policies_path())? else {
+            return Ok(ServicePolicyState::empty());
+        };
+        state.validate()?;
+        Ok(state)
+    }
+
+    fn save_service_policy(&self, record: &ServicePolicyRecord) -> Result<(), StoreError> {
+        record.validate()?;
+        let mut state = self.load_service_policies()?;
+        state
+            .policies
+            .retain(|existing| existing.service != record.service);
+        state.policies.push(record.clone());
+        state.validate()?;
+        self.write_json(&self.policies_path(), &state)
+    }
+}
+
+/// In-memory state store used by unit tests and fake engines. It still uses
+/// the same validation rules; it is not a plaintext disk fallback.
+#[derive(Debug, Default)]
+pub struct MemoryStateStore {
+    inner: std::sync::Mutex<MemoryState>,
+}
+
+#[derive(Debug, Default)]
+struct MemoryState {
+    credentials: Option<StoredCredentials>,
+    approvals: ApprovalState,
+    policies: ServicePolicyState,
+}
+
+impl MemoryStateStore {
+    /// Empty in-memory store.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl StateStore for MemoryStateStore {
+    fn load_credentials(&self) -> Result<Option<StoredCredentials>, StoreError> {
+        Ok(self.inner.lock().unwrap().credentials.clone())
+    }
+
+    fn save_credentials(&self, credentials: &StoredCredentials) -> Result<(), StoreError> {
+        credentials.validate()?;
+        self.inner.lock().unwrap().credentials = Some(credentials.clone());
+        Ok(())
+    }
+
+    fn delete_credentials(&self) -> Result<(), StoreError> {
+        self.inner.lock().unwrap().credentials = None;
+        Ok(())
+    }
+
+    fn load_approvals(&self) -> Result<ApprovalState, StoreError> {
+        Ok(self.inner.lock().unwrap().approvals.clone())
+    }
+
+    fn save_approvals(&self, approvals: &ApprovalState) -> Result<(), StoreError> {
+        approvals.validate()?;
+        self.inner.lock().unwrap().approvals = approvals.clone();
+        Ok(())
+    }
+
+    fn load_service_policies(&self) -> Result<ServicePolicyState, StoreError> {
+        Ok(self.inner.lock().unwrap().policies.clone())
+    }
+
+    fn save_service_policy(&self, record: &ServicePolicyRecord) -> Result<(), StoreError> {
+        record.validate()?;
+        let mut guard = self.inner.lock().unwrap();
+        guard
+            .policies
+            .policies
+            .retain(|existing| existing.service != record.service);
+        guard.policies.policies.push(record.clone());
+        guard.policies.validate()?;
+        Ok(())
+    }
+}
+
+/// Convenience map of profile paths for tests or diagnostics.
+pub fn profile_paths_map(
+    profiles: &[&str],
+    env: &PathEnv,
+) -> Result<BTreeMap<String, ProfilePaths>, StoreError> {
+    let mut map = BTreeMap::new();
+    for profile in profiles {
+        map.insert((*profile).to_owned(), env.resolve(profile)?);
+    }
+    Ok(map)
+}

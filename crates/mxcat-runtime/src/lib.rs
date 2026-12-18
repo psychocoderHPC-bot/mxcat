@@ -1,9 +1,49 @@
 // SPDX-FileCopyrightText: 2026 mxcat contributors
 // SPDX-License-Identifier: MPL-2.0
 
-//! Runtime composition: adapters, persistence, shutdown and tracing.
+//! Runtime composition: bounded Unix IPC, per-profile daemon lifecycle,
+//! private persistence, graceful shutdown and redacted logging.
 //!
-//! Wiring of concrete adapters and lifecycle management arrives with the
-//! runtime stream.
+//! The runtime is self-contained around a generic [`daemon::EngineHandler`]
+//! boundary so concrete Matrix/WebRTC/TCP wiring can be added without changing
+//! IPC, store permissions, job ownership or shutdown semantics.
 
 #![forbid(unsafe_code)]
+
+pub mod daemon;
+pub mod ipc;
+pub mod shutdown;
+pub mod store;
+
+pub use daemon::{
+    Daemon, DaemonConfig, DaemonError, DaemonExitReason, DaemonExitReport, DaemonLock,
+    EngineCommand, EngineContext, EngineFuture, EngineHandler, JobContext, JobEventSender,
+    JobRegistry, JobRole, JobSpec, SYSTEMD_USER_UNIT_HINT, StopResolution, connect_or_start,
+    default_store_for, exit_code_for_daemon_error, resolve_stop_selector, try_connect,
+    wait_for_ready,
+};
+pub use ipc::{
+    ApprovalRequestInfo, CONNECTION_EVENT_BUFFER, ConnectRequest, ConnectionContext,
+    DEFAULT_SUPPORTED_FEATURES, DeviceInfo, DiscoveryOffer, DoctorCheck, EventFrame, EventSink,
+    FEATURE_ATTACH_V1, FEATURE_AUTHZ_DEVICE_V1, FEATURE_ENROLLMENT_V1, FEATURE_FORWARDING_V1,
+    FixedPeerUid, FrameReadError, IcePolicyWire, IpFamilyWire, IpcClient, IpcConnectionConfig,
+    IpcConnectionHandler, IpcError, IpcEvent, IpcRequest, IpcResponse, IpcResult, IpcServer,
+    IpcServerError, JobInfo, LinuxPeerUid, ListenRequest, ListenerModeWire, MAX_IPC_FRAME_BYTES,
+    PeerUidSource, RequestFrame, RequestId, ResponseFrame, ServerFrame, StopSelectorWire,
+    TurnModeWire, WirePath, decode_frame, encode_frame, read_frame_bytes, validate_feature_id,
+    write_frame_body,
+};
+pub use shutdown::{
+    DEFAULT_IDLE_EXIT, DEFAULT_SHUTDOWN_TIMEOUT, IdleTimer, LogError, LogLevel, LogOptions,
+    Shutdown, ShutdownReport, build_dispatch, exit_code_for_core, exit_code_for_ipc,
+    exit_code_for_status, exit_code_for_tcp, init_logging, redact_log_line, resolve_log_level,
+    spawn_signal_handler,
+};
+pub use store::{
+    APPROVALS_FILE, ApprovalState, ApprovedDevice, ApproverRecord, CREDENTIALS_ENTRY,
+    DEFAULT_PROFILE, MemoryStateStore, POLICIES_FILE, PassphraseKeyProvider, PathEnv, ProfilePaths,
+    ProfileStateStore, RestoredState, SecretKeyProvider, SecretText, ServicePolicyRecord,
+    ServicePolicyState, StateStore, StoreError, StoredCredentials, atomic_write_private,
+    current_uid, ensure_private_dir, open_private_log_file, resolve_paths, validate_private_file,
+    validate_profile_name,
+};

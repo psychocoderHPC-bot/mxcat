@@ -1,0 +1,2647 @@
+// SPDX-FileCopyrightText: 2026 mxcat contributors
+// SPDX-License-Identifier: MPL-2.0
+
+//! Deterministic core session machine, admission state machine and registry.
+//!
+//! Listener registration, generation tracking, serialized reservation and
+//! capacity accounting, encrypted control confirmation, authorization
+//! handoff, stream admission and teardown are deterministic transitions driven
+//! by injected time and events/completions. Async completions are tagged with
+//! session and listener generation; stale completions are dropped.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::auth::{Admission, AuthorizationMethod, AuthorizedSession, DenialCode, StreamPermit};
+use crate::error::{CoreError, ErrorCode};
+use crate::lease::{
+    ControlPlaneGate, Lease, LeaseCloseReason, LeaseConfig, LeaseState, MonotonicMs,
+};
+use crate::model::{
+    AttemptId, ChallengeHandle, ChallengeId, ConnectSpec, DEFAULT_PENDING_DECISION_TIMEOUT,
+    DeviceId, DurationMs, Generation, JobId, ListenSpec, Mode, Port, RequestId, ServiceName,
+    SessionId, VerifiedPeer,
+};
+
+/// Retry delay advertised with a BUSY admission response.
+pub const BUSY_RETRY_DELAY: DurationMs = DurationMs::from_millis(5_000);
+/// Maximum open streams allowed on one authorized session.
+pub const MAX_STREAMS_PER_SESSION: usize = 32;
+/// Maximum initial receive credit advertised in OPEN and OPEN_OK (64 KiB).
+pub const INITIAL_RECEIVE_CREDIT_BYTES: u32 = 64 * 1024;
+/// Bound on closed-session tombstones retained for stale-event queries.
+const MAX_CLOSED_SESSION_RECORDS: usize = 256;
+/// Bound on unique stream identifiers tracked per session (memory guard).
+const MAX_TRACKED_STREAM_IDS: usize = 4096;
+
+/// Injected monotonic timestamp in milliseconds for the reducer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Tick(u64);
+
+impl Tick {
+    /// Zero monotonic time.
+    pub const ZERO: Self = Self(0);
+
+    /// Construct from milliseconds.
+    pub const fn from_millis(milliseconds: u64) -> Self {
+        Self(milliseconds)
+    }
+
+    /// Milliseconds since the monotonic origin.
+    pub const fn as_millis(self) -> u64 {
+        self.0
+    }
+
+    /// Saturating addition of a duration.
+    pub const fn saturating_add(self, duration: DurationMs) -> Self {
+        Self(self.0.saturating_add(duration.as_millis()))
+    }
+}
+
+/// Reason a session is closed by the reducer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CloseReason {
+    /// The owning listener service stopped.
+    ServiceStopped,
+    /// The attempt or session was cancelled before completion.
+    Cancelled,
+    /// WebRTC or transport negotiation failed before authorization.
+    NegotiationFailed,
+    /// The grant handshake deadline elapsed before validated HELLO.
+    HandshakeTimeout,
+    /// A bounded pending policy decision deadline elapsed.
+    AuthorizationTimeout,
+    /// Local authorization policy denied the session.
+    AuthorizationDenied,
+    /// The required authorization method is unknown or unsupported.
+    AuthorizationUnsupported,
+    /// A stream or control bypass violated the session protocol.
+    ProtocolViolation,
+    /// The peer or local side explicitly closed the session.
+    ExplicitClose,
+    /// The peer device approval was revoked.
+    PeerRevoked,
+    /// The transport failed terminally.
+    TerminalFailure,
+    /// The active session lease deadline elapsed.
+    LeaseExpired,
+    /// The bounded control-plane grace period expired.
+    ControlGraceExpired,
+}
+
+/// Admission lifecycle state from the listener state table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AdmissionState {
+    /// Listener capacity is free for a reservation.
+    Available,
+    /// Capacity is claimed and a grant has been issued.
+    Reserved,
+    /// WebRTC negotiation is underway; no TCP traffic is allowed.
+    Negotiating,
+    /// Encrypted control channel and HELLO were confirmed; policy is deciding.
+    Authorizing,
+    /// Authorization succeeded, READY was sent and a lease is active.
+    Active,
+    /// Terminal state; capacity was released exactly once.
+    Closed,
+}
+
+/// Stable stream refusal and reset codes from the forwarding contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u16)]
+pub enum StreamError {
+    /// Connection or policy refused.
+    Refused = 1,
+    /// Target connection or handshake timed out.
+    Timeout = 2,
+    /// Stream, session or credit limit exceeded.
+    Limit = 3,
+    /// Protocol violation or malformed stream metadata.
+    Protocol = 4,
+    /// Local socket or I/O failure.
+    LocalIo = 5,
+}
+
+impl StreamError {
+    /// Numeric stable stream code.
+    pub const fn as_u16(self) -> u16 {
+        self as u16
+    }
+
+    /// Stable uppercase diagnostic name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Refused => "REFUSED",
+            Self::Timeout => "TIMEOUT",
+            Self::Limit => "LIMIT",
+            Self::Protocol => "PROTOCOL",
+            Self::LocalIo => "LOCAL_IO",
+        }
+    }
+}
+
+/// Phase of an accepted stream before or after target connection succeeds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StreamPhase {
+    /// Stream was authorized and target connection is pending.
+    Connecting,
+    /// Target connection succeeded and OPEN_OK was emitted.
+    Open,
+}
+
+/// Public stream admission and credit metadata for one session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StreamInfo {
+    phase: StreamPhase,
+    receive_credit: u32,
+}
+
+impl StreamInfo {
+    const fn new(phase: StreamPhase, receive_credit: u32) -> Self {
+        Self {
+            phase,
+            receive_credit,
+        }
+    }
+
+    /// Current stream phase.
+    pub const fn phase(self) -> StreamPhase {
+        self.phase
+    }
+
+    /// Advertised receive credit in bytes.
+    pub const fn receive_credit(self) -> u32 {
+        self.receive_credit
+    }
+}
+
+/// Result of an asynchronous listener-side target connection attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TargetConnectOutcome {
+    /// Target TCP connection succeeded.
+    Connected,
+    /// Target TCP connection failed with a stable stream code.
+    Failed(StreamError),
+}
+
+/// Policy decision delivered back to the reducer.
+///
+/// The opaque [`AuthorizedSession`] capability can only be minted by the
+/// authorization boundary, so `Granted` always carries a real policy result.
+#[derive(Debug, Clone)]
+pub enum AuthorizerDecision {
+    /// Policy granted access with a session-scoped capability.
+    Granted(AuthorizedSession),
+    /// Policy requires a bounded asynchronous decision.
+    Pending(ChallengeHandle),
+    /// Policy denied access with a stable reason.
+    Denied(DenialCode),
+}
+
+impl AuthorizerDecision {
+    /// Convert an [`Admission`] returned by a [`crate::auth::SessionAuthorizer`].
+    pub fn from_admission(admission: Admission) -> Self {
+        match admission {
+            Admission::Granted(capability) => Self::Granted(capability),
+            Admission::Pending(handle) => Self::Pending(handle),
+            Admission::Denied(code) => Self::Denied(code),
+        }
+    }
+}
+
+impl PartialEq for AuthorizerDecision {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Granted(left), Self::Granted(right)) => {
+                left.session_id() == right.session_id()
+                    && left.generation() == right.generation()
+                    && left.is_live() == right.is_live()
+            }
+            (Self::Pending(left), Self::Pending(right)) => left == right,
+            (Self::Denied(left), Self::Denied(right)) => left == right,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for AuthorizerDecision {}
+
+/// Inbound session handshake, stream and lifecycle events.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// Listener responds to a discovery with an offer.
+    Offer {
+        /// Service name.
+        service: ServiceName,
+        /// Request identifier.
+        request_id: RequestId,
+        /// Listener generation.
+        generation: Generation,
+        /// Verified requesting peer.
+        peer: VerifiedPeer,
+    },
+    /// Connector reserves one selected offer.
+    Reserve {
+        /// Service name.
+        service: ServiceName,
+        /// Request identifier.
+        request_id: RequestId,
+        /// Listener generation.
+        generation: Generation,
+        /// Verified requesting peer.
+        peer: VerifiedPeer,
+    },
+    /// Local WebRTC transport negotiation started for a reserved session.
+    NegotiationStarted {
+        /// Session identifier.
+        session_id: SessionId,
+        /// Listener generation.
+        generation: Generation,
+    },
+    /// Encrypted control channel confirmed the session, peer, HELLO and DTLS.
+    ControlConfirmed {
+        /// Session identifier.
+        session_id: SessionId,
+        /// Listener generation.
+        generation: Generation,
+        /// Authenticated peer observed by the trusted adapter.
+        peer: VerifiedPeer,
+        /// Authorization method reported in HELLO.
+        method: AuthorizationMethod,
+        /// Whether the DTLS fingerprints are bound to this control channel.
+        dtls_bound: bool,
+    },
+    /// Peer cancelled a pending reservation or session.
+    Cancel {
+        /// Session identifier.
+        session_id: SessionId,
+        /// Listener generation.
+        generation: Generation,
+    },
+    /// Peer sent an explicit close for a session.
+    ExplicitClose {
+        /// Session identifier.
+        session_id: SessionId,
+        /// Listener generation.
+        generation: Generation,
+    },
+    /// Negotiation or transport setup failed before authorization.
+    NegotiationFailed {
+        /// Session identifier.
+        session_id: SessionId,
+        /// Listener generation.
+        generation: Generation,
+    },
+    /// The transport failed terminally.
+    TerminalFailure {
+        /// Session identifier.
+        session_id: SessionId,
+        /// Listener generation.
+        generation: Generation,
+    },
+    /// Valid heartbeat hook for one active session and generation.
+    Heartbeat {
+        /// Session identifier.
+        session_id: SessionId,
+        /// Listener generation.
+        generation: Generation,
+    },
+    /// Connector opened a TCP stream channel and sent OPEN metadata.
+    StreamOpen {
+        /// Session identifier.
+        session_id: SessionId,
+        /// Listener generation.
+        generation: Generation,
+        /// Unique stream identifier within the session.
+        stream_id: u32,
+        /// Positive initial receive credit advertised by OPEN.
+        receive_credit: u32,
+    },
+    /// Peer closed one stream.
+    StreamClose {
+        /// Session identifier.
+        session_id: SessionId,
+        /// Listener generation.
+        generation: Generation,
+        /// Stream identifier.
+        stream_id: u32,
+    },
+    /// One stream failed without ending the session lease.
+    StreamFailure {
+        /// Session identifier.
+        session_id: SessionId,
+        /// Listener generation.
+        generation: Generation,
+        /// Stream identifier.
+        stream_id: u32,
+    },
+}
+
+/// Reason a pending connect attempt was removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CancelReason {
+    /// The command or caller cancelled the attempt.
+    Cancelled,
+    /// The owning service or job stopped.
+    ServiceStopped,
+    /// The selected peer device was revoked.
+    PeerRevoked,
+}
+
+/// Side effects returned by [`SessionMachine::step`] for adapters to execute.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Effect {
+    /// Start a listener for the assigned job and generation.
+    StartListener {
+        /// Service name.
+        service: ServiceName,
+        /// Assigned local job identifier.
+        job_id: JobId,
+        /// Assigned listener generation.
+        generation: Generation,
+        /// Validated listener specification.
+        spec: ListenSpec,
+    },
+    /// Stop the listener for this exact job and generation.
+    StopListener {
+        /// Service name.
+        service: ServiceName,
+        /// Assigned local job identifier.
+        job_id: JobId,
+        /// Stopped listener generation.
+        generation: Generation,
+    },
+    /// Close one active session exactly once.
+    CloseSession {
+        /// Session identifier.
+        session_id: SessionId,
+        /// Listener generation bound to the session.
+        generation: Generation,
+        /// Owning listener service.
+        service: ServiceName,
+        /// Remote peer device.
+        peer: DeviceId,
+        /// Why the session closed.
+        reason: CloseReason,
+    },
+    /// Tear down transport and state for a revoked peer session.
+    TeardownPeer {
+        /// Session identifier.
+        session_id: SessionId,
+        /// Listener generation bound to the session.
+        generation: Generation,
+        /// Owning listener service.
+        service: ServiceName,
+        /// Revoked peer device.
+        peer: DeviceId,
+    },
+    /// Start discovery or connection work for a pending attempt.
+    StartConnect {
+        /// Attempt identifier.
+        attempt_id: AttemptId,
+        /// Request identifier.
+        request_id: RequestId,
+        /// Assigned local job identifier.
+        job_id: JobId,
+        /// Service name.
+        service: ServiceName,
+        /// Selected peer device, or `None` while discovery is pending.
+        selected_device: Option<DeviceId>,
+        /// Validated connect specification.
+        spec: ConnectSpec,
+    },
+    /// Cancel a pending connect attempt.
+    CancelConnect {
+        /// Attempt identifier.
+        attempt_id: AttemptId,
+        /// Request identifier.
+        request_id: RequestId,
+        /// Assigned local job identifier.
+        job_id: JobId,
+        /// Service name.
+        service: ServiceName,
+        /// Selected peer device, or `None` while discovery is pending.
+        selected_device: Option<DeviceId>,
+        /// Why the attempt was removed.
+        reason: CancelReason,
+    },
+    /// Send an offer response for a live listener generation.
+    SendOffer {
+        /// Service name.
+        service: ServiceName,
+        /// Request identifier.
+        request_id: RequestId,
+        /// Listener generation.
+        generation: Generation,
+        /// Requesting peer device.
+        peer: DeviceId,
+        /// Listener target port; never includes the target host.
+        port: Port,
+        /// Sharing mode.
+        mode: Mode,
+        /// Whether capacity is currently available.
+        available: bool,
+    },
+    /// Send an admission grant to the selected requester.
+    SendGrant {
+        /// Service name.
+        service: ServiceName,
+        /// Request identifier.
+        request_id: RequestId,
+        /// Listener generation.
+        generation: Generation,
+        /// Granted session identifier.
+        session_id: SessionId,
+        /// Granted requester device.
+        peer: DeviceId,
+        /// Required authorization method.
+        authorization_method: AuthorizationMethod,
+        /// Handshake reservation deadline from grant through HELLO.
+        handshake_limit: DurationMs,
+        /// Heartbeat interval advertised to the connector.
+        heartbeat: DurationMs,
+        /// Lease timeout advertised to the connector.
+        lease_timeout: DurationMs,
+    },
+    /// Return BUSY with a retry delay to an unserved requester.
+    SendBusy {
+        /// Service name.
+        service: ServiceName,
+        /// Request identifier.
+        request_id: RequestId,
+        /// Listener generation.
+        generation: Generation,
+        /// Requesting peer device.
+        peer: DeviceId,
+        /// Retry delay for the waiting connector.
+        retry_after: DurationMs,
+    },
+    /// Ask the policy layer to begin authorization for one bound session.
+    BeginAuthorization {
+        /// Session identifier.
+        session_id: SessionId,
+        /// Listener generation.
+        generation: Generation,
+        /// Owning service.
+        service: ServiceName,
+        /// Authenticated peer and trust state.
+        peer: VerifiedPeer,
+        /// Authorization method reported in HELLO.
+        method: AuthorizationMethod,
+        /// Whether DTLS fingerprints are bound to the control channel.
+        dtls_bound: bool,
+        /// Bounded pending policy decision deadline.
+        decision_timeout: DurationMs,
+    },
+    /// Ask the policy layer to cancel pending authorization for a session.
+    CancelAuthorization {
+        /// Session identifier.
+        session_id: SessionId,
+        /// Listener generation.
+        generation: Generation,
+    },
+    /// Send READY on the control channel after policy granted access.
+    SendReady {
+        /// Session identifier.
+        session_id: SessionId,
+        /// Listener generation.
+        generation: Generation,
+        /// Owning service.
+        service: ServiceName,
+        /// Remote peer device.
+        peer: DeviceId,
+        /// Maximum open streams for this session.
+        max_streams: usize,
+        /// Initial per-stream receive credit in bytes.
+        initial_receive_credit: u32,
+    },
+    /// Allow stream admission for the authorized session.
+    EnableStreams {
+        /// Session identifier.
+        session_id: SessionId,
+        /// Listener generation.
+        generation: Generation,
+        /// Maximum open streams for this session.
+        max_streams: usize,
+        /// Initial per-stream receive credit in bytes.
+        initial_receive_credit: u32,
+    },
+    /// Accept an authorized stream open and permit target connection.
+    AcceptStream {
+        /// Session identifier.
+        session_id: SessionId,
+        /// Listener generation.
+        generation: Generation,
+        /// Unique stream identifier within the session.
+        stream_id: u32,
+        /// Capability minted from the live authorized session.
+        permit: StreamPermit,
+        /// Advertised receive credit in bytes.
+        receive_credit: u32,
+    },
+    /// Refuse a stream open or report a failed target connection.
+    RejectStream {
+        /// Session identifier.
+        session_id: SessionId,
+        /// Listener generation.
+        generation: Generation,
+        /// Stream identifier.
+        stream_id: u32,
+        /// Stable stream error code.
+        code: StreamError,
+    },
+    /// Send OPEN_OK after the target connection succeeded.
+    StreamOpenOk {
+        /// Session identifier.
+        session_id: SessionId,
+        /// Listener generation.
+        generation: Generation,
+        /// Stream identifier.
+        stream_id: u32,
+        /// Advertised receive credit in bytes.
+        receive_credit: u32,
+    },
+    /// Close one stream without affecting the session lease.
+    CloseStream {
+        /// Session identifier.
+        session_id: SessionId,
+        /// Listener generation.
+        generation: Generation,
+        /// Stream identifier.
+        stream_id: u32,
+    },
+    /// Dispose transport resources for a closing session or attempt.
+    DisposeTransport {
+        /// Session identifier.
+        session_id: SessionId,
+        /// Listener generation.
+        generation: Generation,
+        /// Owning service.
+        service: ServiceName,
+        /// Remote peer device.
+        peer: DeviceId,
+    },
+    /// Release one admission capacity slot exactly once.
+    ReleaseSlot {
+        /// Service name.
+        service: ServiceName,
+        /// Listener generation.
+        generation: Generation,
+        /// Session identifier.
+        session_id: SessionId,
+        /// Remote peer device.
+        peer: DeviceId,
+    },
+    /// Stable error outcome for a rejected or unknown input.
+    Error {
+        /// Stable error code.
+        code: ErrorCode,
+        /// Deterministic diagnostic detail.
+        detail: String,
+    },
+}
+
+/// Public stop selector accepted by [`Command::Stop`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum StopTarget {
+    /// Stop the active service or attempt with this local name.
+    Name(ServiceName),
+    /// Stop the active service or attempt with this job identifier.
+    Job(JobId),
+}
+
+impl From<ServiceName> for StopTarget {
+    fn from(value: ServiceName) -> Self {
+        Self::Name(value)
+    }
+}
+
+impl From<JobId> for StopTarget {
+    fn from(value: JobId) -> Self {
+        Self::Job(value)
+    }
+}
+
+/// Timer-driven reducer input for handshake, authorization and lease hooks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TimerTick {
+    /// Periodic timer evaluation at the supplied [`Tick`].
+    Tick,
+}
+
+/// Command input for the service registry and connect skeleton.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    /// Register a listener service.
+    Listen(ListenSpec),
+    /// Register a pending connect attempt.
+    Connect(ConnectSpec),
+    /// Stop a service or connect attempt by name or job identifier.
+    Stop(StopTarget),
+    /// Cancel a pending connect attempt by attempt identifier.
+    CancelAttempt(AttemptId),
+    /// Cancel a pending connect attempt by request identifier.
+    CancelRequest(RequestId),
+    /// Tear down sessions and attempts matching a revoked device.
+    Revoke(DeviceId),
+}
+
+/// Generic payload carried by tagged async completions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompletionPayload {
+    /// Register a session for an active listener generation.
+    SessionEstablished {
+        /// Owning listener service.
+        service: ServiceName,
+        /// Remote peer device.
+        peer: DeviceId,
+    },
+    /// Record activity for an existing session.
+    SessionActivity,
+    /// Remove an existing session completed by a peer or adapter.
+    SessionClosed,
+    /// Async policy decision for one authorizing session and challenge.
+    AuthorizationDecided {
+        /// Pending challenge identifier when a prior completion was pending.
+        challenge_id: Option<ChallengeId>,
+        /// Policy decision carrying at most one opaque capability.
+        decision: AuthorizerDecision,
+    },
+    /// Async result of connecting a listener-side target socket.
+    TargetConnectResult {
+        /// Stream identifier within the session.
+        stream_id: u32,
+        /// Connection result.
+        outcome: TargetConnectOutcome,
+    },
+}
+
+/// Tagged async completion bound to a session and listener generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Completion {
+    session_id: SessionId,
+    generation: Generation,
+    payload: CompletionPayload,
+}
+
+impl Completion {
+    /// Construct a completion tagged with its session and generation.
+    pub const fn new(
+        session_id: SessionId,
+        generation: Generation,
+        payload: CompletionPayload,
+    ) -> Self {
+        Self {
+            session_id,
+            generation,
+            payload,
+        }
+    }
+
+    /// Bound session identifier.
+    pub const fn session_id(&self) -> &SessionId {
+        &self.session_id
+    }
+
+    /// Bound listener generation.
+    pub const fn generation(&self) -> Generation {
+        self.generation
+    }
+
+    /// Completion payload.
+    pub const fn payload(&self) -> &CompletionPayload {
+        &self.payload
+    }
+}
+
+/// External input accepted by [`SessionMachine::step`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Input {
+    /// Service, connect, stop, cancel or revoke command.
+    Command(Command),
+    /// Timer tick.
+    Timer(TimerTick),
+    /// Tagged async operation completion.
+    Completion(Completion),
+    /// Inbound handshake, stream or lifecycle event.
+    Event(Event),
+}
+
+/// Registered listener service state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisteredService {
+    spec: ListenSpec,
+    job_id: JobId,
+    generation: Generation,
+    registered_at: Tick,
+}
+
+impl RegisteredService {
+    /// Registered listener specification.
+    pub const fn spec(&self) -> &ListenSpec {
+        &self.spec
+    }
+
+    /// Assigned local job identifier.
+    pub const fn job_id(&self) -> &JobId {
+        &self.job_id
+    }
+
+    /// Current listener generation.
+    pub const fn generation(&self) -> Generation {
+        self.generation
+    }
+
+    /// Time the service was registered.
+    pub const fn registered_at(&self) -> Tick {
+        self.registered_at
+    }
+}
+
+/// Active session tracked by the reducer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveSession {
+    session_id: SessionId,
+    generation: Generation,
+    service: ServiceName,
+    peer: DeviceId,
+    opened_at: Tick,
+    last_activity: Tick,
+}
+
+impl ActiveSession {
+    /// Session identifier.
+    pub const fn session_id(&self) -> &SessionId {
+        &self.session_id
+    }
+
+    /// Listener generation bound to the session.
+    pub const fn generation(&self) -> Generation {
+        self.generation
+    }
+
+    /// Owning listener service name.
+    pub const fn service(&self) -> &ServiceName {
+        &self.service
+    }
+
+    /// Remote peer device.
+    pub const fn peer(&self) -> &DeviceId {
+        &self.peer
+    }
+
+    /// Time the session was established.
+    pub const fn opened_at(&self) -> Tick {
+        self.opened_at
+    }
+
+    /// Last accepted session activity or establishment time.
+    pub const fn last_activity(&self) -> Tick {
+        self.last_activity
+    }
+}
+
+/// Listener admission record for one reserved or active session.
+#[derive(Debug, Clone)]
+pub struct SessionAdmission {
+    session_id: SessionId,
+    generation: Generation,
+    service: ServiceName,
+    peer: VerifiedPeer,
+    request_id: RequestId,
+    state: AdmissionState,
+    reserved_at: Tick,
+    handshake_deadline: Option<Tick>,
+    authorizing_deadline: Option<Tick>,
+    challenge: Option<ChallengeHandle>,
+    authorization: Option<AuthorizedSession>,
+    lease: Option<Lease>,
+    method: Option<AuthorizationMethod>,
+    dtls_bound: bool,
+    last_activity: Tick,
+    streams: BTreeMap<u32, StreamInfo>,
+    used_stream_ids: BTreeSet<u32>,
+    capacity_held: bool,
+}
+
+impl SessionAdmission {
+    /// Session identifier.
+    pub const fn session_id(&self) -> &SessionId {
+        &self.session_id
+    }
+
+    /// Listener generation bound to the session.
+    pub const fn generation(&self) -> Generation {
+        self.generation
+    }
+
+    /// Owning listener service.
+    pub const fn service(&self) -> &ServiceName {
+        &self.service
+    }
+
+    /// Remote peer device identifier.
+    pub fn peer(&self) -> &DeviceId {
+        self.peer.device_id()
+    }
+
+    /// Reservation request identifier.
+    pub const fn request_id(&self) -> &RequestId {
+        &self.request_id
+    }
+
+    /// Current admission state.
+    pub const fn state(&self) -> AdmissionState {
+        self.state
+    }
+
+    /// Time the slot was reserved.
+    pub const fn reserved_at(&self) -> Tick {
+        self.reserved_at
+    }
+
+    /// Grant-to-HELLO handshake deadline while negotiating.
+    pub const fn handshake_deadline(&self) -> Option<Tick> {
+        self.handshake_deadline
+    }
+
+    /// Bounded policy decision deadline while authorizing.
+    pub const fn authorizing_deadline(&self) -> Option<Tick> {
+        self.authorizing_deadline
+    }
+
+    /// Pending authorization challenge handle, if a decision is pending.
+    pub const fn challenge(&self) -> Option<&ChallengeHandle> {
+        self.challenge.as_ref()
+    }
+
+    /// Authorization method confirmed in HELLO.
+    pub const fn method(&self) -> Option<&AuthorizationMethod> {
+        self.method.as_ref()
+    }
+
+    /// Whether DTLS was bound when HELLO was confirmed.
+    pub const fn dtls_bound(&self) -> bool {
+        self.dtls_bound
+    }
+
+    /// Last accepted activity or authorization time.
+    pub const fn last_activity(&self) -> Tick {
+        self.last_activity
+    }
+
+    /// Whether a live capability matches this session and generation.
+    pub fn is_authorized(&self) -> bool {
+        self.authorization.as_ref().is_some_and(|session| {
+            session.is_live()
+                && session.session_id() == &self.session_id
+                && session.generation() == self.generation
+        })
+    }
+
+    /// Live authorization capability for this session, if authorized.
+    pub fn authorized_session(&self) -> Option<&AuthorizedSession> {
+        self.is_authorized()
+            .then_some(self.authorization.as_ref())
+            .flatten()
+    }
+
+    /// Active session lease, if authorization initialized it.
+    pub const fn lease(&self) -> Option<&Lease> {
+        self.lease.as_ref()
+    }
+
+    /// Current lease state, if a lease exists.
+    pub fn lease_state(&self) -> Option<LeaseState> {
+        self.lease.as_ref().map(Lease::state)
+    }
+
+    /// Number of currently open or connecting streams.
+    pub fn stream_count(&self) -> usize {
+        self.streams.len()
+    }
+
+    /// Number of stream identifiers ever used within this session.
+    pub fn used_stream_count(&self) -> usize {
+        self.used_stream_ids.len()
+    }
+
+    /// Stream metadata for one currently open or connecting stream.
+    pub fn stream(&self, stream_id: u32) -> Option<StreamInfo> {
+        self.streams.get(&stream_id).copied()
+    }
+
+    /// Whether this admission currently holds a capacity slot.
+    pub const fn capacity_held(&self) -> bool {
+        self.capacity_held
+    }
+}
+
+/// Pending connect attempt tracked before discovery and admission exist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingAttempt {
+    attempt_id: AttemptId,
+    request_id: RequestId,
+    job_id: JobId,
+    spec: ConnectSpec,
+    selected_device: Option<DeviceId>,
+    started_at: Tick,
+}
+
+impl PendingAttempt {
+    /// Attempt identifier.
+    pub const fn attempt_id(&self) -> &AttemptId {
+        &self.attempt_id
+    }
+
+    /// Request identifier.
+    pub const fn request_id(&self) -> &RequestId {
+        &self.request_id
+    }
+
+    /// Assigned local job identifier.
+    pub const fn job_id(&self) -> &JobId {
+        &self.job_id
+    }
+
+    /// Connect specification.
+    pub const fn spec(&self) -> &ConnectSpec {
+        &self.spec
+    }
+
+    /// Selected peer device, or `None` while discovery is pending.
+    pub const fn selected_device(&self) -> Option<&DeviceId> {
+        self.selected_device.as_ref()
+    }
+
+    /// Time the attempt was registered.
+    pub const fn started_at(&self) -> Tick {
+        self.started_at
+    }
+
+    fn service_name(&self) -> &ServiceName {
+        &self.spec.name
+    }
+}
+
+/// Deterministic reducer skeleton for services, sessions and connect attempts.
+#[derive(Debug, Default)]
+pub struct SessionMachine {
+    services: BTreeMap<ServiceName, RegisteredService>,
+    listener_generations: BTreeMap<ServiceName, Generation>,
+    sessions: BTreeMap<SessionId, ActiveSession>,
+    admissions: BTreeMap<SessionId, SessionAdmission>,
+    closed_admissions: BTreeMap<SessionId, CloseReason>,
+    attempts: BTreeMap<AttemptId, PendingAttempt>,
+    next_job_seq: u64,
+    next_attempt_seq: u64,
+    next_request_seq: u64,
+    next_session_seq: u64,
+    control_plane: ControlPlaneGate,
+    pending_effects: Vec<Effect>,
+}
+
+impl SessionMachine {
+    /// Create an empty machine.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Process one input at `now` and return the effects emitted by this step.
+    ///
+    /// The same effects are also appended to [`Self::pending_effects`] for
+    /// adapter or test inspection until drained.
+    pub fn step(&mut self, now: Tick, input: Input) -> Vec<Effect> {
+        let effects = match input {
+            Input::Command(command) => self.handle_command(now, command),
+            Input::Timer(TimerTick::Tick) => self.handle_tick(now),
+            Input::Completion(completion) => self.handle_completion(now, completion),
+            Input::Event(event) => self.handle_event(now, event),
+        };
+        self.pending_effects.extend(effects.iter().cloned());
+        effects
+    }
+
+    /// Registered services keyed by unique local name.
+    pub const fn services(&self) -> &BTreeMap<ServiceName, RegisteredService> {
+        &self.services
+    }
+
+    /// Registered service by local name.
+    pub fn service(&self, name: &ServiceName) -> Option<&RegisteredService> {
+        self.services.get(name)
+    }
+
+    /// Active sessions keyed by session identifier.
+    pub const fn sessions(&self) -> &BTreeMap<SessionId, ActiveSession> {
+        &self.sessions
+    }
+
+    /// Active session by identifier.
+    pub fn session(&self, session_id: &SessionId) -> Option<&ActiveSession> {
+        self.sessions.get(session_id)
+    }
+
+    /// Live listener admissions keyed by session identifier.
+    pub const fn admissions(&self) -> &BTreeMap<SessionId, SessionAdmission> {
+        &self.admissions
+    }
+
+    /// Live listener admission by identifier.
+    pub fn admission(&self, session_id: &SessionId) -> Option<&SessionAdmission> {
+        self.admissions.get(session_id)
+    }
+
+    /// Admission state for a live or recently closed session.
+    pub fn admission_state(&self, session_id: &SessionId) -> Option<AdmissionState> {
+        if let Some(admission) = self.admissions.get(session_id) {
+            return Some(admission.state());
+        }
+        self.closed_admissions
+            .contains_key(session_id)
+            .then_some(AdmissionState::Closed)
+    }
+
+    /// Reason a recently closed session ended.
+    pub fn closed_reason(&self, session_id: &SessionId) -> Option<CloseReason> {
+        self.closed_admissions.get(session_id).copied()
+    }
+
+    /// Listener admission overview: `Available` when capacity remains,
+    /// otherwise the most advanced occupancy state.
+    pub fn service_state(&self, name: &ServiceName) -> Option<AdmissionState> {
+        let record = self.services.get(name)?;
+        let occupied = self.occupied_slots(name, record.generation);
+        if occupied < record.spec.mode.max_clients() {
+            return Some(AdmissionState::Available);
+        }
+        for state in [
+            AdmissionState::Active,
+            AdmissionState::Authorizing,
+            AdmissionState::Negotiating,
+            AdmissionState::Reserved,
+        ] {
+            if self.admissions.values().any(|admission| {
+                admission.service == *name
+                    && admission.generation == record.generation
+                    && admission.state == state
+            }) {
+                return Some(state);
+            }
+        }
+        Some(AdmissionState::Active)
+    }
+
+    /// Control-plane gate hook (full sync/trust transitions arrive in T4b1b).
+    pub const fn control_plane(&self) -> &ControlPlaneGate {
+        &self.control_plane
+    }
+
+    /// Remaining client slots for one listener service.
+    pub fn available_slots(&self, name: &ServiceName) -> Option<u16> {
+        let record = self.services.get(name)?;
+        let occupied = self.occupied_slots(name, record.generation);
+        Some(record.spec.mode.max_clients().saturating_sub(occupied))
+    }
+
+    /// Pending connect attempts keyed by attempt identifier.
+    pub const fn attempts(&self) -> &BTreeMap<AttemptId, PendingAttempt> {
+        &self.attempts
+    }
+
+    /// Pending connect attempt by identifier.
+    pub fn attempt(&self, attempt_id: &AttemptId) -> Option<&PendingAttempt> {
+        self.attempts.get(attempt_id)
+    }
+
+    /// Pending connect attempt by request identifier.
+    pub fn attempt_by_request(&self, request_id: &RequestId) -> Option<&PendingAttempt> {
+        self.attempts
+            .values()
+            .find(|attempt| attempt.request_id == *request_id)
+    }
+
+    /// Effects queued by all steps since the last drain.
+    pub fn pending_effects(&self) -> &[Effect] {
+        &self.pending_effects
+    }
+
+    /// Remove and return all queued pending effects.
+    pub fn drain_effects(&mut self) -> Vec<Effect> {
+        std::mem::take(&mut self.pending_effects)
+    }
+
+    fn handle_command(&mut self, now: Tick, command: Command) -> Vec<Effect> {
+        match command {
+            Command::Listen(spec) => self.register_listen(now, spec),
+            Command::Connect(spec) => self.register_connect(now, spec),
+            Command::Stop(target) => self.stop_target(&target),
+            Command::CancelAttempt(attempt_id) => {
+                self.cancel_attempt(&attempt_id, CancelReason::Cancelled)
+            }
+            Command::CancelRequest(request_id) => self.cancel_request(&request_id),
+            Command::Revoke(device) => self.revoke_device(&device),
+        }
+    }
+
+    fn register_listen(&mut self, now: Tick, spec: ListenSpec) -> Vec<Effect> {
+        if let Err(error) = spec.validate() {
+            return error_effect(&error);
+        }
+        let name = spec.name.clone();
+        if self.name_in_use(&name) {
+            return error_effect_detail(
+                ErrorCode::InvalidSpec,
+                format!("service name already in use: {name}"),
+            );
+        }
+        let generation = match self.listener_generations.get(&name) {
+            Some(last) => match last.next() {
+                Ok(generation) => generation,
+                Err(error) => return error_effect(&error),
+            },
+            None => match Generation::new(1) {
+                Ok(generation) => generation,
+                Err(error) => return error_effect(&error),
+            },
+        };
+        let job_id = match self.next_job_id() {
+            Ok(job_id) => job_id,
+            Err(error) => return error_effect(&error),
+        };
+        self.listener_generations.insert(name.clone(), generation);
+        self.services.insert(
+            name.clone(),
+            RegisteredService {
+                spec: spec.clone(),
+                job_id: job_id.clone(),
+                generation,
+                registered_at: now,
+            },
+        );
+        vec![Effect::StartListener {
+            service: name,
+            job_id,
+            generation,
+            spec,
+        }]
+    }
+
+    fn register_connect(&mut self, now: Tick, spec: ConnectSpec) -> Vec<Effect> {
+        if let Err(error) = spec.validate() {
+            return error_effect(&error);
+        }
+        let name = spec.name.clone();
+        if self.name_in_use(&name) {
+            return error_effect_detail(
+                ErrorCode::InvalidSpec,
+                format!("service name already in use: {name}"),
+            );
+        }
+        let attempt_id = match self.next_attempt_id() {
+            Ok(attempt_id) => attempt_id,
+            Err(error) => return error_effect(&error),
+        };
+        let request_id = match self.next_request_id() {
+            Ok(request_id) => request_id,
+            Err(error) => return error_effect(&error),
+        };
+        let job_id = match self.next_job_id() {
+            Ok(job_id) => job_id,
+            Err(error) => return error_effect(&error),
+        };
+        let selected_device = spec.peer.clone();
+        self.attempts.insert(
+            attempt_id.clone(),
+            PendingAttempt {
+                attempt_id: attempt_id.clone(),
+                request_id: request_id.clone(),
+                job_id: job_id.clone(),
+                spec: spec.clone(),
+                selected_device: selected_device.clone(),
+                started_at: now,
+            },
+        );
+        vec![Effect::StartConnect {
+            attempt_id,
+            request_id,
+            job_id,
+            service: name,
+            selected_device,
+            spec,
+        }]
+    }
+
+    fn stop_target(&mut self, target: &StopTarget) -> Vec<Effect> {
+        match target {
+            StopTarget::Name(name) => {
+                if self.services.contains_key(name) {
+                    return self.stop_service(name);
+                }
+                let attempt_id = self
+                    .attempts
+                    .values()
+                    .find(|attempt| attempt.service_name() == name)
+                    .map(|attempt| attempt.attempt_id.clone());
+                match attempt_id {
+                    Some(attempt_id) => {
+                        self.cancel_attempt(&attempt_id, CancelReason::ServiceStopped)
+                    }
+                    None => self.unknown_stop(target),
+                }
+            }
+            StopTarget::Job(job_id) => {
+                let service_name = self
+                    .services
+                    .values()
+                    .find(|service| service.job_id == *job_id)
+                    .map(|service| service.spec.name.clone());
+                if let Some(service_name) = service_name {
+                    return self.stop_service(&service_name);
+                }
+                let attempt_id = self
+                    .attempts
+                    .values()
+                    .find(|attempt| attempt.job_id == *job_id)
+                    .map(|attempt| attempt.attempt_id.clone());
+                match attempt_id {
+                    Some(attempt_id) => {
+                        self.cancel_attempt(&attempt_id, CancelReason::ServiceStopped)
+                    }
+                    None => self.unknown_stop(target),
+                }
+            }
+        }
+    }
+
+    fn stop_service(&mut self, name: &ServiceName) -> Vec<Effect> {
+        let Some(service) = self.services.remove(name) else {
+            return error_effect_detail(ErrorCode::InvalidSpec, format!("unknown service: {name}"));
+        };
+        let mut effects = vec![Effect::StopListener {
+            service: name.clone(),
+            job_id: service.job_id,
+            generation: service.generation,
+        }];
+        let session_ids: Vec<SessionId> = self
+            .sessions
+            .iter()
+            .filter(|(_, session)| {
+                session.service == *name && session.generation == service.generation
+            })
+            .map(|(session_id, _)| session_id.clone())
+            .collect();
+        for session_id in session_ids {
+            if self.admissions.contains_key(&session_id) {
+                effects.extend(self.close_admission(
+                    &session_id,
+                    CloseReason::ServiceStopped,
+                    CloseEmission::Normal,
+                ));
+            } else if let Some(session) = self.sessions.remove(&session_id) {
+                effects.push(Effect::CloseSession {
+                    session_id: session.session_id,
+                    generation: session.generation,
+                    service: session.service,
+                    peer: session.peer,
+                    reason: CloseReason::ServiceStopped,
+                });
+            }
+        }
+        let pending_ids: Vec<SessionId> = self
+            .admissions
+            .iter()
+            .filter(|(_, admission)| {
+                admission.service == *name && admission.generation == service.generation
+            })
+            .map(|(session_id, _)| session_id.clone())
+            .collect();
+        for session_id in pending_ids {
+            effects.extend(self.close_admission(
+                &session_id,
+                CloseReason::ServiceStopped,
+                CloseEmission::Normal,
+            ));
+        }
+        effects
+    }
+
+    fn cancel_request(&mut self, request_id: &RequestId) -> Vec<Effect> {
+        let attempt_id = self
+            .attempts
+            .values()
+            .find(|attempt| attempt.request_id == *request_id)
+            .map(|attempt| attempt.attempt_id.clone());
+        match attempt_id {
+            Some(attempt_id) => self.cancel_attempt(&attempt_id, CancelReason::Cancelled),
+            None => error_effect_detail(
+                ErrorCode::InvalidSpec,
+                format!("unknown connect request: {request_id}"),
+            ),
+        }
+    }
+
+    fn cancel_attempt(&mut self, attempt_id: &AttemptId, reason: CancelReason) -> Vec<Effect> {
+        let Some(attempt) = self.attempts.remove(attempt_id) else {
+            return error_effect_detail(
+                ErrorCode::InvalidSpec,
+                format!("unknown connect attempt: {attempt_id}"),
+            );
+        };
+        let service = attempt.spec.name;
+        vec![Effect::CancelConnect {
+            attempt_id: attempt.attempt_id,
+            request_id: attempt.request_id,
+            job_id: attempt.job_id,
+            service,
+            selected_device: attempt.selected_device,
+            reason,
+        }]
+    }
+
+    fn revoke_device(&mut self, device: &DeviceId) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        let session_ids: Vec<SessionId> = self
+            .sessions
+            .iter()
+            .filter(|(_, session)| session.peer == *device)
+            .map(|(session_id, _)| session_id.clone())
+            .collect();
+        for session_id in session_ids {
+            if self.admissions.contains_key(&session_id) {
+                effects.extend(self.close_admission(
+                    &session_id,
+                    CloseReason::PeerRevoked,
+                    CloseEmission::Teardown,
+                ));
+            } else if let Some(session) = self.sessions.remove(&session_id) {
+                effects.push(Effect::TeardownPeer {
+                    session_id: session.session_id,
+                    generation: session.generation,
+                    service: session.service,
+                    peer: session.peer,
+                });
+            }
+        }
+        let pending_ids: Vec<SessionId> = self
+            .admissions
+            .values()
+            .filter(|admission| admission.peer.device_id() == device)
+            .map(|admission| admission.session_id.clone())
+            .collect();
+        for session_id in pending_ids {
+            effects.extend(self.close_admission(
+                &session_id,
+                CloseReason::PeerRevoked,
+                CloseEmission::Teardown,
+            ));
+        }
+        let attempt_ids: Vec<AttemptId> = self
+            .attempts
+            .values()
+            .filter(|attempt| attempt.selected_device.as_ref() == Some(device))
+            .map(|attempt| attempt.attempt_id.clone())
+            .collect();
+        for attempt_id in attempt_ids {
+            effects.extend(self.cancel_attempt(&attempt_id, CancelReason::PeerRevoked));
+        }
+        effects
+    }
+
+    fn handle_completion(&mut self, now: Tick, completion: Completion) -> Vec<Effect> {
+        match completion.payload {
+            CompletionPayload::SessionEstablished { service, peer } => {
+                let Some(record) = self.services.get(&service) else {
+                    return Vec::new();
+                };
+                if record.generation != completion.generation {
+                    return Vec::new();
+                }
+                if self.sessions.contains_key(&completion.session_id) {
+                    return Vec::new();
+                }
+                self.sessions.insert(
+                    completion.session_id.clone(),
+                    ActiveSession {
+                        session_id: completion.session_id,
+                        generation: completion.generation,
+                        service,
+                        peer,
+                        opened_at: now,
+                        last_activity: now,
+                    },
+                );
+                Vec::new()
+            }
+            CompletionPayload::SessionActivity => {
+                let Some(session) = self.sessions.get(&completion.session_id) else {
+                    return Vec::new();
+                };
+                if session.generation != completion.generation {
+                    return Vec::new();
+                }
+                let service = session.service.clone();
+                let Some(record) = self.services.get(&service) else {
+                    return Vec::new();
+                };
+                if record.generation != completion.generation {
+                    return Vec::new();
+                }
+                if let Some(session) = self.sessions.get_mut(&completion.session_id) {
+                    session.last_activity = now;
+                }
+                if let Some(admission) = self.admissions.get_mut(&completion.session_id)
+                    && admission.generation == completion.generation
+                {
+                    admission.last_activity = now;
+                }
+                Vec::new()
+            }
+            CompletionPayload::SessionClosed => {
+                if let Some(admission) = self.admissions.get(&completion.session_id) {
+                    if admission.generation != completion.generation {
+                        return Vec::new();
+                    }
+                    return self.close_admission(
+                        &completion.session_id,
+                        CloseReason::ExplicitClose,
+                        CloseEmission::Normal,
+                    );
+                }
+                let Some(session) = self.sessions.get(&completion.session_id) else {
+                    return Vec::new();
+                };
+                if session.generation != completion.generation {
+                    return Vec::new();
+                }
+                let service = session.service.clone();
+                let Some(record) = self.services.get(&service) else {
+                    return Vec::new();
+                };
+                if record.generation != completion.generation {
+                    return Vec::new();
+                }
+                self.sessions.remove(&completion.session_id);
+                Vec::new()
+            }
+            CompletionPayload::AuthorizationDecided {
+                challenge_id,
+                decision,
+            } => self.handle_authorization_decision(
+                now,
+                completion.session_id,
+                completion.generation,
+                challenge_id,
+                decision,
+            ),
+            CompletionPayload::TargetConnectResult { stream_id, outcome } => self
+                .handle_target_connect_result(
+                    completion.session_id,
+                    completion.generation,
+                    stream_id,
+                    outcome,
+                ),
+        }
+    }
+
+    fn handle_tick(&mut self, now: Tick) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        let monotonic_now = MonotonicMs::from_millis(now.as_millis());
+        let gate_state = self.control_plane.refresh(monotonic_now);
+        let live_ids: Vec<SessionId> = self.admissions.keys().cloned().collect();
+        for session_id in live_ids {
+            let pending_close = match self.admissions.get(&session_id) {
+                Some(admission) => match admission.state {
+                    AdmissionState::Reserved | AdmissionState::Negotiating => admission
+                        .handshake_deadline
+                        .filter(|deadline| now >= *deadline)
+                        .map(|_| CloseReason::HandshakeTimeout),
+                    AdmissionState::Authorizing => admission
+                        .authorizing_deadline
+                        .filter(|deadline| now >= *deadline)
+                        .map(|_| CloseReason::AuthorizationTimeout),
+                    _ => None,
+                },
+                None => None,
+            };
+            if let Some(reason) = pending_close {
+                effects.extend(self.close_admission(&session_id, reason, CloseEmission::Normal));
+                if reason == CloseReason::AuthorizationTimeout {
+                    effects.extend(error_effect_detail(
+                        ErrorCode::AuthDenied,
+                        "pending authorization decision deadline elapsed",
+                    ));
+                }
+                continue;
+            }
+            let closed_reason = match self.admissions.get_mut(&session_id) {
+                Some(admission) if admission.state == AdmissionState::Active => {
+                    admission.lease.as_mut().and_then(|lease| {
+                        (lease.enforce_control_plane(monotonic_now, gate_state)
+                            == LeaseState::Closed)
+                            .then(|| {
+                                lease
+                                    .close_reason()
+                                    .map(close_reason_from_lease)
+                                    .unwrap_or(CloseReason::LeaseExpired)
+                            })
+                    })
+                }
+                _ => None,
+            };
+            if let Some(reason) = closed_reason {
+                effects.extend(self.close_admission(&session_id, reason, CloseEmission::Normal));
+            }
+        }
+        effects
+    }
+
+    fn handle_event(&mut self, now: Tick, event: Event) -> Vec<Effect> {
+        match event {
+            Event::Offer {
+                service,
+                request_id,
+                generation,
+                peer,
+            } => self.handle_offer(service, request_id, generation, peer),
+            Event::Reserve {
+                service,
+                request_id,
+                generation,
+                peer,
+            } => self.handle_reserve(now, service, request_id, generation, peer),
+            Event::NegotiationStarted {
+                session_id,
+                generation,
+            } => self.handle_negotiation_started(now, &session_id, generation),
+            Event::ControlConfirmed {
+                session_id,
+                generation,
+                peer,
+                method,
+                dtls_bound,
+            } => self.handle_control_confirmed(
+                now,
+                &session_id,
+                generation,
+                peer,
+                method,
+                dtls_bound,
+            ),
+            Event::Cancel {
+                session_id,
+                generation,
+            } => self.handle_cancel(&session_id, generation),
+            Event::ExplicitClose {
+                session_id,
+                generation,
+            } => self.handle_explicit_close(&session_id, generation),
+            Event::NegotiationFailed {
+                session_id,
+                generation,
+            } => self.handle_negotiation_failed(&session_id, generation),
+            Event::TerminalFailure {
+                session_id,
+                generation,
+            } => self.handle_terminal_failure(&session_id, generation),
+            Event::Heartbeat {
+                session_id,
+                generation,
+            } => self.handle_heartbeat(now, &session_id, generation),
+            Event::StreamOpen {
+                session_id,
+                generation,
+                stream_id,
+                receive_credit,
+            } => self.handle_stream_open(&session_id, generation, stream_id, receive_credit),
+            Event::StreamClose {
+                session_id,
+                generation,
+                stream_id,
+            } => self.handle_stream_close(&session_id, generation, stream_id),
+            Event::StreamFailure {
+                session_id,
+                generation,
+                stream_id,
+            } => self.handle_stream_failure(&session_id, generation, stream_id),
+        }
+    }
+
+    fn handle_offer(
+        &self,
+        service: ServiceName,
+        request_id: RequestId,
+        generation: Generation,
+        peer: VerifiedPeer,
+    ) -> Vec<Effect> {
+        let Some(record) = self.services.get(&service) else {
+            return error_effect_detail(
+                ErrorCode::InvalidSpec,
+                format!("unknown service: {service}"),
+            );
+        };
+        if record.generation != generation {
+            return error_effect_detail(ErrorCode::InvalidSpec, "stale listener generation");
+        }
+        if !peer.is_verified() || !peer.is_approved() {
+            return error_effect_detail(
+                ErrorCode::AuthDenied,
+                "offer requires a verified and explicitly approved peer",
+            );
+        }
+        let available = self.occupied_slots(&service, generation) < record.spec.mode.max_clients();
+        vec![Effect::SendOffer {
+            service: record.spec.name.clone(),
+            request_id,
+            generation,
+            peer: peer.device_id().clone(),
+            port: record.spec.target.port(),
+            mode: record.spec.mode,
+            available,
+        }]
+    }
+
+    fn handle_reserve(
+        &mut self,
+        now: Tick,
+        service: ServiceName,
+        request_id: RequestId,
+        generation: Generation,
+        peer: VerifiedPeer,
+    ) -> Vec<Effect> {
+        let (handshake_limit, heartbeat, lease_timeout, max_clients) =
+            match self.services.get(&service) {
+                Some(record) => {
+                    if record.generation != generation {
+                        return error_effect_detail(
+                            ErrorCode::InvalidSpec,
+                            "stale listener generation",
+                        );
+                    }
+                    (
+                        record.spec.handshake_timeout,
+                        record.spec.heartbeat,
+                        record.spec.timeout,
+                        record.spec.mode.max_clients(),
+                    )
+                }
+                None => {
+                    return error_effect_detail(
+                        ErrorCode::InvalidSpec,
+                        format!("unknown service: {service}"),
+                    );
+                }
+            };
+        if !peer.is_verified() || !peer.is_approved() {
+            return error_effect_detail(
+                ErrorCode::AuthDenied,
+                "reservation requires a verified and explicitly approved peer",
+            );
+        }
+        let existing = self
+            .admissions
+            .values()
+            .find(|admission| {
+                admission.service == service
+                    && admission.generation == generation
+                    && admission.request_id == request_id
+            })
+            .cloned();
+        if let Some(admission) = existing {
+            if admission.peer != peer {
+                return error_effect_detail(
+                    ErrorCode::AuthDenied,
+                    "conflicting duplicate reservation for the same request",
+                );
+            }
+            return vec![Effect::SendGrant {
+                service,
+                request_id,
+                generation,
+                session_id: admission.session_id.clone(),
+                peer: admission.peer.device_id().clone(),
+                authorization_method: AuthorizationMethod::DeviceV1,
+                handshake_limit,
+                heartbeat,
+                lease_timeout,
+            }];
+        }
+        if self.occupied_slots(&service, generation) >= max_clients {
+            return vec![Effect::SendBusy {
+                service,
+                request_id,
+                generation,
+                peer: peer.device_id().clone(),
+                retry_after: BUSY_RETRY_DELAY,
+            }];
+        }
+        let session_id = match self.next_session_id() {
+            Ok(session_id) => session_id,
+            Err(error) => return error_effect(&error),
+        };
+        let admission = SessionAdmission {
+            session_id: session_id.clone(),
+            generation,
+            service: service.clone(),
+            peer,
+            request_id: request_id.clone(),
+            state: AdmissionState::Reserved,
+            reserved_at: now,
+            handshake_deadline: Some(now.saturating_add(handshake_limit)),
+            authorizing_deadline: None,
+            challenge: None,
+            authorization: None,
+            lease: None,
+            method: None,
+            dtls_bound: false,
+            last_activity: now,
+            streams: BTreeMap::new(),
+            used_stream_ids: BTreeSet::new(),
+            capacity_held: true,
+        };
+        let peer_id = admission.peer.device_id().clone();
+        self.admissions.insert(session_id.clone(), admission);
+        vec![Effect::SendGrant {
+            service,
+            request_id,
+            generation,
+            session_id,
+            peer: peer_id,
+            authorization_method: AuthorizationMethod::DeviceV1,
+            handshake_limit,
+            heartbeat,
+            lease_timeout,
+        }]
+    }
+
+    fn handle_negotiation_started(
+        &mut self,
+        now: Tick,
+        session_id: &SessionId,
+        generation: Generation,
+    ) -> Vec<Effect> {
+        let Some(admission) = self.admissions.get(session_id) else {
+            return Vec::new();
+        };
+        if admission.generation != generation || admission.state != AdmissionState::Reserved {
+            return Vec::new();
+        }
+        let service = admission.service.clone();
+        let handshake_deadline = admission.handshake_deadline;
+        if !self.service_generation_live(&service, generation) {
+            return Vec::new();
+        }
+        if handshake_deadline.is_some_and(|deadline| now >= deadline) {
+            let mut effects = self.close_admission(
+                session_id,
+                CloseReason::HandshakeTimeout,
+                CloseEmission::Normal,
+            );
+            effects.extend(error_effect_detail(
+                ErrorCode::NegotiationFailed,
+                "handshake deadline elapsed before validated HELLO",
+            ));
+            return effects;
+        }
+        if let Some(admission) = self.admissions.get_mut(session_id) {
+            admission.state = AdmissionState::Negotiating;
+        }
+        Vec::new()
+    }
+
+    fn handle_control_confirmed(
+        &mut self,
+        now: Tick,
+        session_id: &SessionId,
+        generation: Generation,
+        peer: VerifiedPeer,
+        method: AuthorizationMethod,
+        dtls_bound: bool,
+    ) -> Vec<Effect> {
+        let Some(admission) = self.admissions.get(session_id) else {
+            return Vec::new();
+        };
+        if admission.generation != generation {
+            return Vec::new();
+        }
+        let state = admission.state;
+        let service = admission.service.clone();
+        let reserved_peer = admission.peer.clone();
+        let handshake_deadline = admission.handshake_deadline;
+        if state == AdmissionState::Authorizing || state == AdmissionState::Active {
+            return Vec::new();
+        }
+        if handshake_deadline.is_some_and(|deadline| now >= deadline) {
+            let mut effects = self.close_admission(
+                session_id,
+                CloseReason::HandshakeTimeout,
+                CloseEmission::Normal,
+            );
+            effects.extend(error_effect_detail(
+                ErrorCode::NegotiationFailed,
+                "handshake deadline elapsed before validated HELLO",
+            ));
+            return effects;
+        }
+        if state == AdmissionState::Reserved {
+            let mut effects = self.close_admission(
+                session_id,
+                CloseReason::NegotiationFailed,
+                CloseEmission::Normal,
+            );
+            effects.extend(error_effect_detail(
+                ErrorCode::NegotiationFailed,
+                "control confirmation arrived before negotiation started",
+            ));
+            return effects;
+        }
+        if state != AdmissionState::Negotiating {
+            return Vec::new();
+        }
+        if !self.service_generation_live(&service, generation) {
+            return Vec::new();
+        }
+        if peer.device_id() != reserved_peer.device_id()
+            || !peer.is_verified()
+            || !peer.is_approved()
+        {
+            let mut effects = self.close_admission(
+                session_id,
+                CloseReason::AuthorizationDenied,
+                CloseEmission::Normal,
+            );
+            effects.extend(error_effect_detail(
+                ErrorCode::AuthDenied,
+                "control confirmation peer does not match the reservation",
+            ));
+            return effects;
+        }
+        if !dtls_bound {
+            let mut effects = self.close_admission(
+                session_id,
+                CloseReason::AuthorizationDenied,
+                CloseEmission::Normal,
+            );
+            effects.extend(error_effect_detail(
+                ErrorCode::AuthDenied,
+                "control confirmation is not bound to verified DTLS fingerprints",
+            ));
+            return effects;
+        }
+        if method != AuthorizationMethod::DeviceV1 || !method.is_supported() {
+            let mut effects = self.close_admission(
+                session_id,
+                CloseReason::AuthorizationUnsupported,
+                CloseEmission::Normal,
+            );
+            effects.extend(error_effect_detail(
+                ErrorCode::AuthUnsupported,
+                format!(
+                    "authorization method `{}` is not executable in v1",
+                    method.as_str()
+                ),
+            ));
+            return effects;
+        }
+        let mut effects = Vec::new();
+        if let Some(admission) = self.admissions.get_mut(session_id) {
+            admission.state = AdmissionState::Authorizing;
+            admission.peer = peer.clone();
+            admission.method = Some(method.clone());
+            admission.dtls_bound = dtls_bound;
+            admission.handshake_deadline = None;
+            admission.authorizing_deadline =
+                Some(now.saturating_add(DEFAULT_PENDING_DECISION_TIMEOUT));
+            admission.challenge = None;
+            effects.push(Effect::BeginAuthorization {
+                session_id: session_id.clone(),
+                generation,
+                service,
+                peer,
+                method,
+                dtls_bound,
+                decision_timeout: DEFAULT_PENDING_DECISION_TIMEOUT,
+            });
+        }
+        effects
+    }
+
+    fn handle_cancel(&mut self, session_id: &SessionId, generation: Generation) -> Vec<Effect> {
+        let Some(admission) = self.admissions.get(session_id) else {
+            return Vec::new();
+        };
+        if admission.generation != generation {
+            return Vec::new();
+        }
+        self.close_admission(session_id, CloseReason::Cancelled, CloseEmission::Normal)
+    }
+
+    fn handle_explicit_close(
+        &mut self,
+        session_id: &SessionId,
+        generation: Generation,
+    ) -> Vec<Effect> {
+        let Some(admission) = self.admissions.get(session_id) else {
+            return Vec::new();
+        };
+        if admission.generation != generation {
+            return Vec::new();
+        }
+        self.close_admission(
+            session_id,
+            CloseReason::ExplicitClose,
+            CloseEmission::Normal,
+        )
+    }
+
+    fn handle_negotiation_failed(
+        &mut self,
+        session_id: &SessionId,
+        generation: Generation,
+    ) -> Vec<Effect> {
+        let Some(admission) = self.admissions.get(session_id) else {
+            return Vec::new();
+        };
+        if admission.generation != generation || admission.state == AdmissionState::Active {
+            return Vec::new();
+        }
+        self.close_admission(
+            session_id,
+            CloseReason::NegotiationFailed,
+            CloseEmission::Normal,
+        )
+    }
+
+    fn handle_terminal_failure(
+        &mut self,
+        session_id: &SessionId,
+        generation: Generation,
+    ) -> Vec<Effect> {
+        let Some(admission) = self.admissions.get(session_id) else {
+            return Vec::new();
+        };
+        if admission.generation != generation {
+            return Vec::new();
+        }
+        self.close_admission(
+            session_id,
+            CloseReason::TerminalFailure,
+            CloseEmission::Normal,
+        )
+    }
+
+    fn handle_heartbeat(
+        &mut self,
+        now: Tick,
+        session_id: &SessionId,
+        generation: Generation,
+    ) -> Vec<Effect> {
+        let Some(admission) = self.admissions.get(session_id) else {
+            return Vec::new();
+        };
+        if admission.generation != generation || admission.state != AdmissionState::Active {
+            return Vec::new();
+        }
+        let service = admission.service.clone();
+        if !self.service_generation_live(&service, generation) {
+            return Vec::new();
+        }
+        if !admission.is_authorized() {
+            return self.close_admission(
+                session_id,
+                CloseReason::AuthorizationDenied,
+                CloseEmission::Normal,
+            );
+        }
+        let lease_closed = match self.admissions.get_mut(session_id) {
+            Some(admission) => {
+                admission.last_activity = now;
+                admission.lease.as_mut().is_some_and(|lease| {
+                    lease.refresh(MonotonicMs::from_millis(now.as_millis())) == LeaseState::Closed
+                })
+            }
+            None => false,
+        };
+        if lease_closed {
+            return self.close_admission(
+                session_id,
+                CloseReason::LeaseExpired,
+                CloseEmission::Normal,
+            );
+        }
+        if let Some(session) = self.sessions.get_mut(session_id) {
+            session.last_activity = now;
+        }
+        Vec::new()
+    }
+
+    fn handle_stream_open(
+        &mut self,
+        session_id: &SessionId,
+        generation: Generation,
+        stream_id: u32,
+        receive_credit: u32,
+    ) -> Vec<Effect> {
+        let Some(admission) = self.admissions.get(session_id) else {
+            return reject_stream(session_id, generation, stream_id, StreamError::Protocol);
+        };
+        if admission.generation != generation {
+            return reject_stream(session_id, generation, stream_id, StreamError::Protocol);
+        }
+        if admission.state != AdmissionState::Active {
+            let mut effects =
+                reject_stream(session_id, generation, stream_id, StreamError::Protocol);
+            effects.extend(self.close_admission(
+                session_id,
+                CloseReason::ProtocolViolation,
+                CloseEmission::Normal,
+            ));
+            effects.extend(error_effect_detail(
+                ErrorCode::AuthDenied,
+                "stream open attempted before authorization completed",
+            ));
+            return effects;
+        }
+        let service = admission.service.clone();
+        let authorized = admission.is_authorized();
+        let used = admission.used_stream_ids.contains(&stream_id);
+        let stream_count = admission.streams.len();
+        if !self.service_generation_live(&service, generation) || !authorized {
+            let mut effects =
+                reject_stream(session_id, generation, stream_id, StreamError::Refused);
+            effects.extend(self.close_admission(
+                session_id,
+                CloseReason::AuthorizationDenied,
+                CloseEmission::Normal,
+            ));
+            effects.extend(error_effect_detail(
+                ErrorCode::AuthDenied,
+                "stream open has no live session authorization",
+            ));
+            return effects;
+        }
+        if used {
+            return reject_stream(session_id, generation, stream_id, StreamError::Protocol);
+        }
+        if admission.used_stream_ids.len() >= MAX_TRACKED_STREAM_IDS {
+            return reject_stream(session_id, generation, stream_id, StreamError::Limit);
+        }
+        if stream_count >= MAX_STREAMS_PER_SESSION {
+            return reject_stream(session_id, generation, stream_id, StreamError::Limit);
+        }
+        if receive_credit == 0 {
+            return reject_stream(session_id, generation, stream_id, StreamError::Protocol);
+        }
+        if receive_credit > INITIAL_RECEIVE_CREDIT_BYTES {
+            return reject_stream(session_id, generation, stream_id, StreamError::Limit);
+        }
+        let permit = {
+            let Some(admission) = self.admissions.get(session_id) else {
+                return Vec::new();
+            };
+            let Some(capability) = admission.authorized_session() else {
+                let mut effects =
+                    reject_stream(session_id, generation, stream_id, StreamError::Refused);
+                effects.extend(self.close_admission(
+                    session_id,
+                    CloseReason::AuthorizationDenied,
+                    CloseEmission::Normal,
+                ));
+                return effects;
+            };
+            match capability.permit_stream(session_id, generation) {
+                Ok(permit) => permit,
+                Err(_) => {
+                    let mut effects =
+                        reject_stream(session_id, generation, stream_id, StreamError::Refused);
+                    effects.extend(self.close_admission(
+                        session_id,
+                        CloseReason::AuthorizationDenied,
+                        CloseEmission::Normal,
+                    ));
+                    return effects;
+                }
+            }
+        };
+        if let Some(admission) = self.admissions.get_mut(session_id) {
+            admission.used_stream_ids.insert(stream_id);
+            admission.streams.insert(
+                stream_id,
+                StreamInfo::new(StreamPhase::Connecting, receive_credit),
+            );
+        }
+        vec![Effect::AcceptStream {
+            session_id: session_id.clone(),
+            generation,
+            stream_id,
+            permit,
+            receive_credit,
+        }]
+    }
+
+    fn handle_stream_close(
+        &mut self,
+        session_id: &SessionId,
+        generation: Generation,
+        stream_id: u32,
+    ) -> Vec<Effect> {
+        let Some(admission) = self.admissions.get_mut(session_id) else {
+            return Vec::new();
+        };
+        if admission.generation != generation || admission.state != AdmissionState::Active {
+            return Vec::new();
+        }
+        if admission.streams.remove(&stream_id).is_none() {
+            return Vec::new();
+        }
+        vec![Effect::CloseStream {
+            session_id: session_id.clone(),
+            generation,
+            stream_id,
+        }]
+    }
+
+    fn handle_stream_failure(
+        &mut self,
+        session_id: &SessionId,
+        generation: Generation,
+        stream_id: u32,
+    ) -> Vec<Effect> {
+        let Some(admission) = self.admissions.get_mut(session_id) else {
+            return Vec::new();
+        };
+        if admission.generation != generation || admission.state != AdmissionState::Active {
+            return Vec::new();
+        }
+        if admission.streams.remove(&stream_id).is_none() {
+            return Vec::new();
+        }
+        vec![Effect::CloseStream {
+            session_id: session_id.clone(),
+            generation,
+            stream_id,
+        }]
+    }
+
+    fn handle_authorization_decision(
+        &mut self,
+        now: Tick,
+        session_id: SessionId,
+        generation: Generation,
+        challenge_id: Option<ChallengeId>,
+        decision: AuthorizerDecision,
+    ) -> Vec<Effect> {
+        let Some(admission) = self.admissions.get(&session_id) else {
+            return Vec::new();
+        };
+        if admission.generation != generation || admission.state != AdmissionState::Authorizing {
+            return Vec::new();
+        }
+        let service = admission.service.clone();
+        let pending_challenge = admission.challenge.clone();
+        let authorizing_deadline = admission.authorizing_deadline;
+        if !self.service_generation_live(&service, generation) {
+            return Vec::new();
+        }
+        if authorizing_deadline.is_some_and(|deadline| now >= deadline) {
+            let mut effects = self.close_admission(
+                &session_id,
+                CloseReason::AuthorizationTimeout,
+                CloseEmission::Normal,
+            );
+            effects.extend(error_effect_detail(
+                ErrorCode::AuthDenied,
+                "pending authorization decision deadline elapsed",
+            ));
+            return effects;
+        }
+        match decision {
+            AuthorizerDecision::Pending(handle) => {
+                if challenge_id.is_some() || pending_challenge.is_some() {
+                    return Vec::new();
+                }
+                if handle.session_id() != &session_id || handle.generation() != generation {
+                    return Vec::new();
+                }
+                if handle.deadline().is_zero() {
+                    return Vec::new();
+                }
+                if let Some(admission) = self.admissions.get_mut(&session_id) {
+                    admission.authorizing_deadline = Some(now.saturating_add(handle.deadline()));
+                    admission.challenge = Some(handle);
+                }
+                Vec::new()
+            }
+            AuthorizerDecision::Granted(capability) => {
+                if let Some(handle) = &pending_challenge {
+                    if challenge_id.as_ref() != Some(handle.challenge_id()) {
+                        return Vec::new();
+                    }
+                } else if challenge_id.is_some() {
+                    return Vec::new();
+                }
+                if !capability.permits_generation(&session_id, generation)
+                    || capability.live_generation() != Some(generation)
+                {
+                    let mut effects = self.close_admission(
+                        &session_id,
+                        CloseReason::AuthorizationDenied,
+                        CloseEmission::Normal,
+                    );
+                    effects.extend(error_effect_detail(
+                        ErrorCode::AuthDenied,
+                        "authorization capability is stale or invalid",
+                    ));
+                    return effects;
+                }
+                let (heartbeat, timeout) = match self.services.get(&service) {
+                    Some(record) => (record.spec.heartbeat, record.spec.timeout),
+                    None => return Vec::new(),
+                };
+                let lease_config = match LeaseConfig::new(heartbeat, timeout) {
+                    Ok(config) => config,
+                    Err(error) => {
+                        let mut effects = self.close_admission(
+                            &session_id,
+                            CloseReason::NegotiationFailed,
+                            CloseEmission::Normal,
+                        );
+                        effects.extend(error_effect(&error));
+                        return effects;
+                    }
+                };
+                let lease = Lease::activate(
+                    session_id.clone(),
+                    generation,
+                    lease_config,
+                    MonotonicMs::from_millis(now.as_millis()),
+                );
+                let peer_id = match self.admissions.get(&session_id) {
+                    Some(admission) => admission.peer.device_id().clone(),
+                    None => return Vec::new(),
+                };
+                if let Some(admission) = self.admissions.get_mut(&session_id) {
+                    admission.state = AdmissionState::Active;
+                    admission.authorization = Some(capability);
+                    admission.challenge = None;
+                    admission.handshake_deadline = None;
+                    admission.authorizing_deadline = None;
+                    admission.lease = Some(lease);
+                    admission.last_activity = now;
+                }
+                self.sessions.insert(
+                    session_id.clone(),
+                    ActiveSession {
+                        session_id: session_id.clone(),
+                        generation,
+                        service: service.clone(),
+                        peer: peer_id.clone(),
+                        opened_at: now,
+                        last_activity: now,
+                    },
+                );
+                vec![
+                    Effect::SendReady {
+                        session_id: session_id.clone(),
+                        generation,
+                        service,
+                        peer: peer_id,
+                        max_streams: MAX_STREAMS_PER_SESSION,
+                        initial_receive_credit: INITIAL_RECEIVE_CREDIT_BYTES,
+                    },
+                    Effect::EnableStreams {
+                        session_id,
+                        generation,
+                        max_streams: MAX_STREAMS_PER_SESSION,
+                        initial_receive_credit: INITIAL_RECEIVE_CREDIT_BYTES,
+                    },
+                ]
+            }
+            AuthorizerDecision::Denied(code) => {
+                if let Some(handle) = &pending_challenge {
+                    if challenge_id.as_ref() != Some(handle.challenge_id()) {
+                        return Vec::new();
+                    }
+                } else if challenge_id.is_some() {
+                    return Vec::new();
+                }
+                let reason = if code.is_unsupported() {
+                    CloseReason::AuthorizationUnsupported
+                } else {
+                    CloseReason::AuthorizationDenied
+                };
+                let error_code = if code.is_unsupported() {
+                    ErrorCode::AuthUnsupported
+                } else {
+                    ErrorCode::AuthDenied
+                };
+                let mut effects = self.close_admission(&session_id, reason, CloseEmission::Normal);
+                effects.extend(error_effect_detail(
+                    error_code,
+                    format!("session authorization denied: {}", code.as_str()),
+                ));
+                effects
+            }
+        }
+    }
+
+    fn handle_target_connect_result(
+        &mut self,
+        session_id: SessionId,
+        generation: Generation,
+        stream_id: u32,
+        outcome: TargetConnectOutcome,
+    ) -> Vec<Effect> {
+        let Some(admission) = self.admissions.get(&session_id) else {
+            return Vec::new();
+        };
+        if admission.generation != generation || admission.state != AdmissionState::Active {
+            return Vec::new();
+        }
+        let service = admission.service.clone();
+        if !self.service_generation_live(&service, generation) {
+            return Vec::new();
+        }
+        if !admission.is_authorized() {
+            return self.close_admission(
+                &session_id,
+                CloseReason::AuthorizationDenied,
+                CloseEmission::Normal,
+            );
+        }
+        let Some(info) = admission.stream(stream_id) else {
+            return Vec::new();
+        };
+        if info.phase() != StreamPhase::Connecting {
+            return Vec::new();
+        }
+        match outcome {
+            TargetConnectOutcome::Connected => {
+                if let Some(admission) = self.admissions.get_mut(&session_id)
+                    && let Some(stream) = admission.streams.get_mut(&stream_id)
+                {
+                    stream.phase = StreamPhase::Open;
+                }
+                vec![Effect::StreamOpenOk {
+                    session_id,
+                    generation,
+                    stream_id,
+                    receive_credit: info.receive_credit(),
+                }]
+            }
+            TargetConnectOutcome::Failed(code) => {
+                if let Some(admission) = self.admissions.get_mut(&session_id) {
+                    admission.streams.remove(&stream_id);
+                }
+                vec![Effect::RejectStream {
+                    session_id,
+                    generation,
+                    stream_id,
+                    code,
+                }]
+            }
+        }
+    }
+
+    fn close_admission(
+        &mut self,
+        session_id: &SessionId,
+        reason: CloseReason,
+        emission: CloseEmission,
+    ) -> Vec<Effect> {
+        let Some(mut admission) = self.admissions.remove(session_id) else {
+            return Vec::new();
+        };
+        let was_active =
+            admission.state == AdmissionState::Active || self.sessions.contains_key(session_id);
+        let was_authorizing = admission.state == AdmissionState::Authorizing;
+        let stream_ids: Vec<u32> = admission.streams.keys().copied().collect();
+        let capacity_held = admission.capacity_held;
+        if let Some(capability) = admission.authorization.as_ref() {
+            capability.invalidate();
+        }
+        if let Some(lease) = admission.lease.as_mut() {
+            lease.close(lease_close_reason(reason));
+        }
+        admission.capacity_held = false;
+        if was_active {
+            self.sessions.remove(session_id);
+        }
+        self.record_closed_admission(admission.session_id.clone(), reason);
+        let peer = admission.peer.device_id().clone();
+        let mut effects = Vec::new();
+        match emission {
+            CloseEmission::Teardown => effects.push(Effect::TeardownPeer {
+                session_id: admission.session_id.clone(),
+                generation: admission.generation,
+                service: admission.service.clone(),
+                peer: peer.clone(),
+            }),
+            CloseEmission::Normal if was_active => effects.push(Effect::CloseSession {
+                session_id: admission.session_id.clone(),
+                generation: admission.generation,
+                service: admission.service.clone(),
+                peer: peer.clone(),
+                reason,
+            }),
+            CloseEmission::Normal => {}
+        }
+        for stream_id in stream_ids {
+            effects.push(Effect::CloseStream {
+                session_id: admission.session_id.clone(),
+                generation: admission.generation,
+                stream_id,
+            });
+        }
+        if was_authorizing {
+            effects.push(Effect::CancelAuthorization {
+                session_id: admission.session_id.clone(),
+                generation: admission.generation,
+            });
+        }
+        effects.push(Effect::DisposeTransport {
+            session_id: admission.session_id.clone(),
+            generation: admission.generation,
+            service: admission.service.clone(),
+            peer: peer.clone(),
+        });
+        if capacity_held {
+            effects.push(Effect::ReleaseSlot {
+                service: admission.service,
+                generation: admission.generation,
+                session_id: admission.session_id,
+                peer,
+            });
+        }
+        effects
+    }
+
+    fn record_closed_admission(&mut self, session_id: SessionId, reason: CloseReason) {
+        if self.closed_admissions.len() >= MAX_CLOSED_SESSION_RECORDS
+            && !self.closed_admissions.contains_key(&session_id)
+            && let Some(first) = self.closed_admissions.keys().next().cloned()
+        {
+            self.closed_admissions.remove(&first);
+        }
+        self.closed_admissions.insert(session_id, reason);
+    }
+
+    fn occupied_slots(&self, service: &ServiceName, generation: Generation) -> u16 {
+        let mut occupied: u16 = 0;
+        for admission in self.admissions.values() {
+            if admission.service == *service && admission.generation == generation {
+                occupied = occupied.saturating_add(1);
+            }
+        }
+        for (session_id, session) in &self.sessions {
+            if session.service == *service
+                && session.generation == generation
+                && !self.admissions.contains_key(session_id)
+            {
+                occupied = occupied.saturating_add(1);
+            }
+        }
+        occupied
+    }
+
+    fn service_generation_live(&self, service: &ServiceName, generation: Generation) -> bool {
+        self.services
+            .get(service)
+            .is_some_and(|record| record.generation == generation)
+    }
+
+    fn next_session_id(&mut self) -> Result<SessionId, CoreError> {
+        let next = self
+            .next_session_seq
+            .checked_add(1)
+            .ok_or_else(|| CoreError::invalid_spec("session identifier sequence overflow"))?;
+        self.next_session_seq = next;
+        Ok(encoded_session_id(next))
+    }
+
+    fn unknown_stop(&self, target: &StopTarget) -> Vec<Effect> {
+        let detail = match target {
+            StopTarget::Name(name) => format!("unknown service name: {name}"),
+            StopTarget::Job(job_id) => format!("unknown job: {job_id}"),
+        };
+        error_effect_detail(ErrorCode::InvalidSpec, detail)
+    }
+
+    fn name_in_use(&self, name: &ServiceName) -> bool {
+        self.services.contains_key(name)
+            || self
+                .attempts
+                .values()
+                .any(|attempt| attempt.service_name() == name)
+    }
+
+    fn next_job_id(&mut self) -> Result<JobId, CoreError> {
+        let next = self
+            .next_job_seq
+            .checked_add(1)
+            .ok_or_else(|| CoreError::invalid_spec("job identifier sequence overflow"))?;
+        self.next_job_seq = next;
+        JobId::new(&format!("job-{next}"))
+    }
+
+    fn next_attempt_id(&mut self) -> Result<AttemptId, CoreError> {
+        let next = self
+            .next_attempt_seq
+            .checked_add(1)
+            .ok_or_else(|| CoreError::invalid_spec("attempt identifier sequence overflow"))?;
+        self.next_attempt_seq = next;
+        Ok(encoded_attempt_id(next))
+    }
+
+    fn next_request_id(&mut self) -> Result<RequestId, CoreError> {
+        let next = self
+            .next_request_seq
+            .checked_add(1)
+            .ok_or_else(|| CoreError::invalid_spec("request identifier sequence overflow"))?;
+        self.next_request_seq = next;
+        Ok(encoded_request_id(next))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseEmission {
+    Normal,
+    Teardown,
+}
+
+fn reject_stream(
+    session_id: &SessionId,
+    generation: Generation,
+    stream_id: u32,
+    code: StreamError,
+) -> Vec<Effect> {
+    vec![Effect::RejectStream {
+        session_id: session_id.clone(),
+        generation,
+        stream_id,
+        code,
+    }]
+}
+
+fn lease_close_reason(reason: CloseReason) -> LeaseCloseReason {
+    match reason {
+        CloseReason::ServiceStopped => LeaseCloseReason::ListenerStopped,
+        CloseReason::PeerRevoked => LeaseCloseReason::RevokedTrust,
+        CloseReason::TerminalFailure => LeaseCloseReason::TerminalFailure,
+        CloseReason::LeaseExpired => LeaseCloseReason::LeaseExpired,
+        CloseReason::ExplicitClose | CloseReason::Cancelled => LeaseCloseReason::PeerClosed,
+        CloseReason::ControlGraceExpired => LeaseCloseReason::ControlGraceExpired,
+        CloseReason::NegotiationFailed
+        | CloseReason::HandshakeTimeout
+        | CloseReason::AuthorizationTimeout
+        | CloseReason::AuthorizationDenied
+        | CloseReason::AuthorizationUnsupported
+        | CloseReason::ProtocolViolation => LeaseCloseReason::AuthorizationInvalidated,
+    }
+}
+
+fn close_reason_from_lease(reason: LeaseCloseReason) -> CloseReason {
+    match reason {
+        LeaseCloseReason::LeaseExpired => CloseReason::LeaseExpired,
+        LeaseCloseReason::TerminalFailure => CloseReason::TerminalFailure,
+        LeaseCloseReason::RevokedTrust => CloseReason::PeerRevoked,
+        LeaseCloseReason::ControlGraceExpired => CloseReason::ControlGraceExpired,
+        LeaseCloseReason::PeerClosed => CloseReason::ExplicitClose,
+        LeaseCloseReason::ListenerStopped => CloseReason::ServiceStopped,
+        LeaseCloseReason::AuthorizationInvalidated => CloseReason::AuthorizationDenied,
+    }
+}
+
+fn encoded_session_id(sequence: u64) -> SessionId {
+    let mut bytes = [0_u8; 16];
+    bytes[0] = 0x53;
+    bytes[8..].copy_from_slice(&sequence.to_be_bytes());
+    SessionId::from_bytes(bytes)
+}
+
+fn encoded_attempt_id(sequence: u64) -> AttemptId {
+    let mut bytes = [0_u8; 16];
+    bytes[8..].copy_from_slice(&sequence.to_be_bytes());
+    AttemptId::from_bytes(bytes)
+}
+
+fn encoded_request_id(sequence: u64) -> RequestId {
+    let mut bytes = [0_u8; 16];
+    bytes[0] = 1;
+    bytes[8..].copy_from_slice(&sequence.to_be_bytes());
+    RequestId::from_bytes(bytes)
+}
+
+fn error_effect(error: &CoreError) -> Vec<Effect> {
+    let detail = match error.detail() {
+        Some(detail) => detail.to_owned(),
+        None => error.code_str().to_owned(),
+    };
+    error_effect_detail(error.code(), detail)
+}
+
+fn error_effect_detail(code: ErrorCode, detail: impl Into<String>) -> Vec<Effect> {
+    vec![Effect::Error {
+        code,
+        detail: detail.into(),
+    }]
+}

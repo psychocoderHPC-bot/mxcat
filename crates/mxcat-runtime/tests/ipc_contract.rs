@@ -1,0 +1,407 @@
+// SPDX-FileCopyrightText: 2026 mxcat contributors
+// SPDX-License-Identifier: MPL-2.0
+
+mod common;
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use common::*;
+use mxcat_core::{CoreError, ErrorCode};
+use mxcat_runtime::{
+    DaemonConfig, FEATURE_FORWARDING_V1, FixedPeerUid, FrameReadError, IpcClient, IpcError,
+    IpcRequest, IpcResponse, IpcResult, LinuxPeerUid, MAX_IPC_FRAME_BYTES, PeerUidSource,
+    RequestFrame, ResponseFrame, ServerFrame, WirePath, decode_frame, encode_frame,
+    read_frame_bytes, write_frame_body,
+};
+use mxcat_tcp::TcpError;
+use tokio::io::AsyncWriteExt;
+use tokio::net::UnixStream;
+
+#[tokio::test]
+async fn frame_size_malformed_and_unknown_fields_rejected() {
+    let huge = "x".repeat(MAX_IPC_FRAME_BYTES + 1);
+    let error = encode_frame(&serde_json::Value::String(huge)).expect_err("oversized encode");
+    assert_eq!(error.code, "OVERSIZED_FRAME");
+    assert_eq!(error.exit_code(), 2);
+
+    let mut header = Vec::new();
+    header.extend_from_slice(&((MAX_IPC_FRAME_BYTES + 1) as u32).to_be_bytes());
+    let error = decode_frame::<RequestFrame>(&header).expect_err("oversized decode");
+    assert_eq!(error.code, "OVERSIZED_FRAME");
+
+    let (mut client, mut server) = tokio::io::duplex(64);
+    client.write_all(&header).await.unwrap();
+    let read_error = read_frame_bytes(&mut server)
+        .await
+        .expect_err("oversized read");
+    assert!(matches!(read_error, FrameReadError::Oversized { .. }));
+
+    let zero = [0u8; 4];
+    let mut zero_wire = Vec::new();
+    zero_wire.extend_from_slice(&zero);
+    let error = decode_frame::<RequestFrame>(&zero_wire).expect_err("empty frame");
+    assert_eq!(error.code, "MALFORMED_FRAME");
+
+    let body = b"not-json";
+    let mut malformed = Vec::new();
+    malformed.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    malformed.extend_from_slice(body);
+    let error = decode_frame::<RequestFrame>(&malformed).expect_err("malformed json");
+    assert_eq!(error.code, "MALFORMED_FRAME");
+
+    let unknown_field = serde_json::json!({
+        "protocol": 1,
+        "id": "req-1",
+        "required_features": [],
+        "request": {"op": "ping"},
+        "extra": true
+    });
+    let error = encode_frame(&unknown_field).and_then(|wire| decode_frame::<RequestFrame>(&wire));
+    assert!(error.is_err(), "unknown envelope field must be rejected");
+
+    let unknown_request_field = serde_json::json!({
+        "protocol": 1,
+        "id": "req-2",
+        "required_features": [],
+        "request": {"op": "ping", "extra": 1}
+    });
+    let error =
+        encode_frame(&unknown_request_field).and_then(|wire| decode_frame::<RequestFrame>(&wire));
+    assert!(error.is_err(), "unknown request field must be rejected");
+}
+
+#[tokio::test]
+async fn version_feature_and_missing_feature_fail_closed() {
+    let env = TestEnv::new();
+    let paths = env.paths("default");
+    let config = DaemonConfig::new(paths.clone())
+        .unwrap()
+        .with_supported_features(vec![FEATURE_FORWARDING_V1.to_owned()])
+        .with_peer_uid_source(std::sync::Arc::new(FixedPeerUid(
+            mxcat_runtime::current_uid().unwrap(),
+        )));
+    let engine = std::sync::Arc::new(MockEngine::new());
+    let store = env.store(&paths);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let handle = spawn_daemon(config, engine.clone(), store, cancel.clone()).await;
+    let mut client = ready_client(&paths).await;
+
+    let pong = client.call(IpcRequest::Ping).await.expect("ping");
+    assert!(matches!(pong, IpcResult::Pong { .. }));
+
+    let mut raw = UnixStream::connect(&paths.socket_path).await.unwrap();
+    let wrong_version = RequestFrame {
+        protocol: 2,
+        id: request_id("version"),
+        required_features: Vec::new(),
+        request: IpcRequest::Ping,
+    };
+    write_frame_body(&mut raw, &serde_json::to_vec(&wrong_version).unwrap())
+        .await
+        .unwrap();
+    let mut client_raw = IpcClient::from_stream(raw);
+    let response = client_raw
+        .recv_server_frame()
+        .await
+        .expect("version response");
+    match response {
+        ServerFrame::Response(ResponseFrame {
+            response: IpcResponse::Error { error },
+            ..
+        }) => {
+            assert_eq!(error.code, "IPC_VERSION_MISMATCH");
+            assert_eq!(error.exit_status, 10);
+        }
+        other => panic!("expected version error, got {other:?}"),
+    }
+
+    let listen = IpcRequest::Listen {
+        job: listen_request("foo", "127.0.0.1:4096"),
+    };
+    let error = client
+        .call(listen.clone())
+        .await
+        .expect_err("feature unsupported");
+    assert_eq!(error.code, "UNSUPPORTED_FEATURE");
+    assert_eq!(error.exit_status, 10);
+
+    // An old-style client omitting required features for a protected job is
+    // rejected before the engine can see it.
+    let mut raw = UnixStream::connect(&paths.socket_path).await.unwrap();
+    let old_style = RequestFrame {
+        protocol: 1,
+        id: request_id("old-style"),
+        required_features: Vec::new(),
+        request: listen,
+    };
+    write_frame_body(&mut raw, &serde_json::to_vec(&old_style).unwrap())
+        .await
+        .unwrap();
+    let mut client_raw = IpcClient::from_stream(raw);
+    let response = client_raw
+        .recv_server_frame()
+        .await
+        .expect("missing feature response");
+    match response {
+        ServerFrame::Response(ResponseFrame {
+            response: IpcResponse::Error { error },
+            ..
+        }) => {
+            assert_eq!(error.code, "MISSING_REQUIRED_FEATURE");
+            assert_eq!(error.exit_status, 10);
+        }
+        other => panic!("expected missing feature error, got {other:?}"),
+    }
+    assert!(engine.started_jobs().is_empty());
+
+    // Unknown required feature fails closed as well.
+    let mut raw = UnixStream::connect(&paths.socket_path).await.unwrap();
+    let unknown_feature = RequestFrame {
+        protocol: 1,
+        id: request_id("future-feature"),
+        required_features: vec!["future.feature".to_owned()],
+        request: IpcRequest::Ping,
+    };
+    write_frame_body(&mut raw, &serde_json::to_vec(&unknown_feature).unwrap())
+        .await
+        .unwrap();
+    let mut client_raw = IpcClient::from_stream(raw);
+    let response = client_raw
+        .recv_server_frame()
+        .await
+        .expect("unknown feature response");
+    match response {
+        ServerFrame::Response(ResponseFrame {
+            response: IpcResponse::Error { error },
+            ..
+        }) => assert_eq!(error.code, "UNSUPPORTED_FEATURE"),
+        other => panic!("expected unsupported feature error, got {other:?}"),
+    }
+
+    cancel.cancel();
+    let _ = handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn malformed_and_oversized_wire_frames_get_errors_without_panic() {
+    let env = TestEnv::new();
+    let paths = env.paths("default");
+    let config = DaemonConfig::new(paths.clone())
+        .unwrap()
+        .with_peer_uid_source(std::sync::Arc::new(FixedPeerUid(
+            mxcat_runtime::current_uid().unwrap(),
+        )));
+    let engine = std::sync::Arc::new(MockEngine::new());
+    let store = env.store(&paths);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let handle = spawn_daemon(config, engine, store, cancel.clone()).await;
+    let _client = ready_client(&paths).await;
+
+    let mut raw = UnixStream::connect(&paths.socket_path).await.unwrap();
+    let body = b"broken";
+    raw.write_all(&(body.len() as u32).to_be_bytes())
+        .await
+        .unwrap();
+    raw.write_all(body).await.unwrap();
+    let mut client = IpcClient::from_stream(raw);
+    let frame = client
+        .recv_server_frame()
+        .await
+        .expect("malformed response");
+    match frame {
+        ServerFrame::Response(ResponseFrame {
+            response: IpcResponse::Error { error },
+            ..
+        }) => assert_eq!(error.code, "MALFORMED_FRAME"),
+        other => panic!("expected malformed error, got {other:?}"),
+    }
+
+    let mut raw = UnixStream::connect(&paths.socket_path).await.unwrap();
+    raw.write_all(&((MAX_IPC_FRAME_BYTES + 1) as u32).to_be_bytes())
+        .await
+        .unwrap();
+    let mut client = IpcClient::from_stream(raw);
+    let frame = tokio::time::timeout(Duration::from_secs(2), client.recv_server_frame())
+        .await
+        .expect("response timeout")
+        .expect("oversized response");
+    match frame {
+        ServerFrame::Response(ResponseFrame {
+            response: IpcResponse::Error { error },
+            ..
+        }) => assert_eq!(error.code, "OVERSIZED_FRAME"),
+        other => panic!("expected oversized error, got {other:?}"),
+    }
+
+    cancel.cancel();
+    let _ = handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn duplicate_request_id_is_rejected_without_re_execution() {
+    let env = TestEnv::new();
+    let paths = env.paths("default");
+    let config = DaemonConfig::new(paths.clone()).unwrap();
+    let engine = std::sync::Arc::new(MockEngine::new());
+    let store = env.store(&paths);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let handle = spawn_daemon(config, engine.clone(), store, cancel.clone()).await;
+    let mut client = ready_client(&paths).await;
+
+    let frame = RequestFrame::new(request_id("dev-1"), IpcRequest::Devices);
+    client.send_request(&frame).await.unwrap();
+    match client.recv_server_frame().await.unwrap() {
+        ServerFrame::Response(ResponseFrame {
+            response:
+                IpcResponse::Ok {
+                    result: IpcResult::Devices { .. },
+                },
+            ..
+        }) => {}
+        other => panic!("expected devices result, got {other:?}"),
+    }
+    client.send_request(&frame).await.unwrap();
+    match client.recv_server_frame().await.unwrap() {
+        ServerFrame::Response(ResponseFrame {
+            response: IpcResponse::Error { error },
+            id,
+            ..
+        }) => {
+            assert_eq!(id.as_str(), "dev-1");
+            assert_eq!(error.code, "DUPLICATE_REQUEST_ID");
+            assert_eq!(error.exit_code(), 2);
+        }
+        other => panic!("expected duplicate error, got {other:?}"),
+    }
+    assert_eq!(engine.device_calls(), 1, "duplicate must not re-execute");
+    let result = client
+        .call_with_id(request_id("dev-2"), IpcRequest::Devices)
+        .await
+        .expect("fresh id works");
+    assert!(matches!(result, IpcResult::Devices { .. }));
+    assert_eq!(engine.device_calls(), 2);
+
+    cancel.cancel();
+    let _ = handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn peer_uid_accept_and_reject_via_injected_credentials() {
+    let uid = mxcat_runtime::current_uid().unwrap();
+
+    // Real Linux SO_PEERCRED path accepts the same user.
+    let env = TestEnv::new();
+    let paths = env.paths("default");
+    let config = DaemonConfig::new(paths.clone()).unwrap();
+    let engine = std::sync::Arc::new(MockEngine::new());
+    let store = env.store(&paths);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let handle = spawn_daemon(config, engine, store, cancel.clone()).await;
+    let mut client = ready_client(&paths).await;
+    assert!(matches!(
+        client.call(IpcRequest::Ping).await.unwrap(),
+        IpcResult::Pong { .. }
+    ));
+    assert!(
+        matches!(LinuxPeerUid.peer_uid(&UnixStream::connect(&paths.socket_path).await.unwrap()), Ok(found) if found == uid)
+    );
+    cancel.cancel();
+    let _ = handle.await.unwrap();
+
+    // Injected foreign UID is rejected without executing requests.
+    let env = TestEnv::new();
+    let paths = env.paths("default");
+    let config = DaemonConfig::new(paths.clone())
+        .unwrap()
+        .with_peer_uid_source(std::sync::Arc::new(FixedPeerUid(uid.wrapping_add(1))));
+    let engine = std::sync::Arc::new(MockEngine::new());
+    let store = env.store(&paths);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let handle = spawn_daemon(config, engine.clone(), store, cancel.clone()).await;
+    // The daemon binds asynchronously; wait for socket existence with a real
+    // short sleep rather than peer-accepting requests.
+    let mut raw = None;
+    for _ in 0..200 {
+        if let Ok(stream) = UnixStream::connect(&paths.socket_path).await {
+            raw = Some(stream);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let mut stream = raw.expect("socket bound");
+    let frame = RequestFrame::new(request_id("denied"), IpcRequest::Devices);
+    let _ = write_frame_body(&mut stream, &serde_json::to_vec(&frame).unwrap()).await;
+    let mut buffer = [0u8; 1];
+    let read = tokio::time::timeout(
+        Duration::from_millis(500),
+        tokio::io::AsyncReadExt::read(&mut stream, &mut buffer),
+    )
+    .await;
+    assert!(
+        matches!(read, Ok(Ok(0)) | Ok(Err(_))),
+        "foreign peer must be dropped"
+    );
+    assert_eq!(engine.device_calls(), 0);
+    assert!(engine.started_jobs().is_empty());
+    cancel.cancel();
+    let _ = handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn wire_path_preserves_non_utf8_bytes_explicitly() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let original = PathBuf::from(OsString::from_vec(b"logs/\xff\xfe-data.txt".to_vec()));
+    let wire = WirePath::from_path(&original).unwrap();
+    assert!(wire.is_lossy_encoded());
+    assert!(wire.text.contains('\u{fffd}'));
+    assert!(wire.raw_hex.is_some());
+    assert_eq!(wire.to_path_buf().unwrap(), original);
+
+    let request = IpcRequest::Doctor {
+        network: false,
+        config_path: Some(wire.clone()),
+    };
+    let frame = RequestFrame::new(request_id("doctor-path"), request);
+    let encoded = encode_frame(&frame).unwrap();
+    let decoded: RequestFrame = decode_frame(&encoded).unwrap();
+    assert_eq!(decoded, frame);
+
+    let invalid = WirePath {
+        text: "bad".into(),
+        raw_hex: Some("abc".into()),
+    };
+    assert!(invalid.to_path_buf().is_err());
+    let nul = WirePath {
+        text: "bad".into(),
+        raw_hex: Some("00".into()),
+    };
+    assert!(nul.to_path_buf().is_err());
+}
+
+#[test]
+fn error_mapping_uses_core_and_tcp_exit_codes() {
+    let core = CoreError::new(ErrorCode::AuthDenied, "denied");
+    let ipc = IpcError::from_core(&core);
+    assert_eq!(ipc.code, "AUTH_DENIED");
+    assert_eq!(ipc.exit_code(), 10);
+    assert!(!ipc.retryable);
+    assert!(ipc.recovery.is_some());
+
+    let tcp_bind = TcpError::AddressInUse("in use".into());
+    let ipc = IpcError::from_tcp(&tcp_bind);
+    assert_eq!(ipc.code, "ADDRESS_IN_USE");
+    assert_eq!(ipc.exit_code(), 8);
+    assert_eq!(mxcat_runtime::exit_code_for_tcp(&tcp_bind), 8);
+
+    let tcp_invalid = TcpError::InvalidEndpoint("bad".into());
+    let ipc = IpcError::from_tcp(&tcp_invalid);
+    assert_eq!(ipc.exit_code(), 2);
+    assert_eq!(mxcat_runtime::exit_code_for_core(&core), 10);
+    assert_eq!(
+        mxcat_runtime::exit_code_for_status(mxcat_core::ExitStatus::Ambiguous),
+        5
+    );
+}

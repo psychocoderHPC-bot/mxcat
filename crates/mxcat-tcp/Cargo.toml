@@ -15,6 +15,6 @@ bytes.workspace = true
 mxcat-core = { path = "../mxcat-core" }
 nix = { version = "=0.31.4", features = ["net"] }
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "net"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "time"] }
 tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
