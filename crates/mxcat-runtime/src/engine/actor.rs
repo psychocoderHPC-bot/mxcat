@@ -52,6 +52,10 @@ pub enum CoreCommand {
     Revoke(core::DeviceId),
 }
 
+/// Maximum attempts to obtain a fresh directory snapshot for one inbound
+/// enrollment decision when trust state changes during the fetch.
+const MAX_ENROLLMENT_DECISION_FETCH_ATTEMPTS: u8 = 3;
+
 /// Messages delivered to the engine actor.
 pub enum ActorMsg {
     StartJob {
@@ -85,6 +89,8 @@ pub enum ActorMsg {
     EnrollmentDecision {
         inbound: InboundEnrollment,
         devices: Result<Vec<DirectoryDevice>, String>,
+        trust_epoch: u64,
+        attempts: u8,
     },
     Session(SessionMsg),
     GrantSendFailed {
@@ -560,8 +566,13 @@ impl Actor {
                 tracing::error!(%detail, "approval persistence failed; stopping admissions");
                 self.apply_input(Input::Event(CoreEvent::SyncFailed), None);
             }
-            ActorMsg::EnrollmentDecision { inbound, devices } => {
-                self.handle_inbound_enrollment_decision(inbound, devices)
+            ActorMsg::EnrollmentDecision {
+                inbound,
+                devices,
+                trust_epoch,
+                attempts,
+            } => {
+                self.handle_inbound_enrollment_decision(inbound, devices, trust_epoch, attempts)
                     .await;
             }
             ActorMsg::Session(message) => self.handle_session_message(message),
@@ -3350,14 +3361,7 @@ impl Actor {
                 self.handle_enrollment_challenge(inbound, &own_device, now);
             }
             EnrollmentKind::EnrollmentApproval | EnrollmentKind::EnrollmentDenial => {
-                let backend = self.backend.clone();
-                let tx = self.tx.clone();
-                tokio::spawn(async move {
-                    let devices = backend.list_devices().await.map_err(|err| err.to_string());
-                    let _ = tx
-                        .send(ActorMsg::EnrollmentDecision { inbound, devices })
-                        .await;
-                });
+                self.spawn_enrollment_decision_fetch(inbound, 0);
             }
             EnrollmentKind::EnrollmentConfirmed => {
                 self.handle_enrollment_confirmed(inbound, &own_device, now)
@@ -3716,6 +3720,8 @@ impl Actor {
         &mut self,
         inbound: InboundEnrollment,
         devices: Result<Vec<DirectoryDevice>, String>,
+        trust_epoch: u64,
+        attempts: u8,
     ) {
         let Ok(devices) = devices else {
             tracing::debug!("failed to refresh device keys for enrollment decision");
@@ -3746,6 +3752,22 @@ impl Actor {
         if let Err(error) = self.approval_gate.ensure_available() {
             drop(operation);
             self.stop_admissions_for_approval_failure(&error);
+            return;
+        }
+        let stale_snapshot = {
+            let auth = self.auth.lock().expect("auth mutex poisoned");
+            auth.trust_epoch != trust_epoch
+        };
+        if stale_snapshot {
+            drop(operation);
+            if attempts + 1 < MAX_ENROLLMENT_DECISION_FETCH_ATTEMPTS {
+                self.spawn_enrollment_decision_fetch(inbound, attempts + 1);
+            } else {
+                tracing::warn!(
+                    attempts = attempts + 1,
+                    "dropping stale enrollment decision snapshot after trust changes"
+                );
+            }
             return;
         }
         let requester_pending = {
@@ -4043,6 +4065,26 @@ impl Actor {
             }
             DecisionPersist::None => {}
         }
+    }
+
+    fn spawn_enrollment_decision_fetch(&self, inbound: InboundEnrollment, attempts: u8) {
+        let backend = self.backend.clone();
+        let tx = self.tx.clone();
+        let trust_epoch = {
+            let auth = self.auth.lock().expect("auth mutex poisoned");
+            auth.trust_epoch
+        };
+        tokio::spawn(async move {
+            let devices = backend.list_devices().await.map_err(|err| err.to_string());
+            let _ = tx
+                .send(ActorMsg::EnrollmentDecision {
+                    inbound,
+                    devices,
+                    trust_epoch,
+                    attempts,
+                })
+                .await;
+        });
     }
 
     fn spawn_send_enrollment(&self, recipient: &str, message: EnrollmentMessage) {

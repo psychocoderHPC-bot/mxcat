@@ -362,6 +362,28 @@ pub struct LoopbackHub {
     inner: Mutex<HubState>,
 }
 
+pub struct ListDevicesBlock {
+    entered: Arc<tokio::sync::Semaphore>,
+    release: Arc<tokio::sync::Semaphore>,
+}
+
+impl ListDevicesBlock {
+    pub async fn wait_entered(&self, timeout: Duration) -> bool {
+        tokio::time::timeout(timeout, self.entered.acquire())
+            .await
+            .is_ok_and(|permit| permit.is_ok())
+    }
+
+    pub fn release(&self) {
+        self.release.add_permits(1);
+    }
+}
+
+struct ListDevicesGate {
+    device_id: String,
+    block: ListDevicesBlock,
+}
+
 #[derive(Clone, Debug)]
 pub enum LoopbackVerificationStartError {
     Unsupported(String),
@@ -408,6 +430,8 @@ struct HubState {
     verification_cancel_calls: BTreeMap<String, usize>,
     verification_counter: u64,
     list_devices_calls: usize,
+    list_devices_calls_by_device: BTreeMap<String, usize>,
+    list_devices_gates: VecDeque<ListDevicesGate>,
 }
 
 impl LoopbackHub {
@@ -446,6 +470,8 @@ impl LoopbackHub {
                 verification_cancel_calls: BTreeMap::new(),
                 verification_counter: 0,
                 list_devices_calls: 0,
+                list_devices_calls_by_device: BTreeMap::new(),
+                list_devices_gates: VecDeque::new(),
             }),
         })
     }
@@ -746,6 +772,58 @@ impl LoopbackHub {
         self.inner.lock().unwrap().list_devices_calls
     }
 
+    pub fn list_devices_calls_for(&self, device_id: &str) -> usize {
+        self.inner
+            .lock()
+            .unwrap()
+            .list_devices_calls_by_device
+            .get(device_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn approvals_sync_count(&self, device_id: &str) -> usize {
+        self.inner
+            .lock()
+            .unwrap()
+            .synced_approvals
+            .iter()
+            .filter(|(device, _)| device == device_id)
+            .count()
+    }
+
+    pub fn block_next_list_devices(&self, device_id: &str) -> ListDevicesBlock {
+        let block = ListDevicesBlock {
+            entered: Arc::new(tokio::sync::Semaphore::new(0)),
+            release: Arc::new(tokio::sync::Semaphore::new(0)),
+        };
+        let gate = ListDevicesGate {
+            device_id: device_id.to_owned(),
+            block: ListDevicesBlock {
+                entered: Arc::clone(&block.entered),
+                release: Arc::clone(&block.release),
+            },
+        };
+        self.inner
+            .lock()
+            .unwrap()
+            .list_devices_gates
+            .push_back(gate);
+        block
+    }
+
+    fn take_list_devices_gate(&self, device_id: &str) -> Option<ListDevicesBlock> {
+        let mut guard = self.inner.lock().unwrap();
+        let index = guard
+            .list_devices_gates
+            .iter()
+            .position(|gate| gate.device_id == device_id)?;
+        guard
+            .list_devices_gates
+            .remove(index)
+            .map(|gate| gate.block)
+    }
+
     pub fn inject_inbound_event(&self, recipient: &str, event: InboundEvent) {
         let guard = self.inner.lock().unwrap();
         if let Some(inbox) = guard.inboxes.get(recipient) {
@@ -947,9 +1025,13 @@ impl LoopbackHub {
         }
     }
 
-    fn list_devices(&self) -> Vec<DirectoryDevice> {
+    fn list_devices(&self, device_id: &str) -> Vec<DirectoryDevice> {
         let mut guard = self.inner.lock().unwrap();
         guard.list_devices_calls += 1;
+        *guard
+            .list_devices_calls_by_device
+            .entry(device_id.to_owned())
+            .or_default() += 1;
         guard
             .devices
             .iter()
@@ -1050,7 +1132,16 @@ impl MatrixBackend for LoopbackBackend {
     }
 
     fn list_devices<'a>(&'a self) -> BackendFuture<'a, Vec<DirectoryDevice>> {
-        Box::pin(async move { Ok(self.hub.list_devices()) })
+        let hub = Arc::clone(&self.hub);
+        let device_id = self.identity.device_id.clone();
+        Box::pin(async move {
+            let snapshot = hub.list_devices(&device_id);
+            if let Some(block) = hub.take_list_devices_gate(&device_id) {
+                block.entered.add_permits(1);
+                let _permit = block.release.acquire().await;
+            }
+            Ok(snapshot)
+        })
     }
 
     fn logout<'a>(&'a self) -> BackendFuture<'a, ()> {

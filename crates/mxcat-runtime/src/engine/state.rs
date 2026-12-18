@@ -208,6 +208,7 @@ impl AuthState {
         self.outgoing_requests.clear();
         self.boot_generation = now_ms().max(1);
         self.own_identity = None;
+        self.bump_trust_epoch();
         self.restore_complete = true;
         Ok(())
     }
@@ -414,74 +415,102 @@ impl AuthState {
         devices: &[DirectoryDevice],
         now: u64,
     ) -> Result<(), EngineError> {
-        self.devices = devices
+        let snapshot_devices: BTreeMap<String, DirectoryDevice> = devices
             .iter()
             .map(|device| (device.device_id.clone(), device.clone()))
             .collect();
-        self.bump_trust_epoch();
+        let mut changed = self.devices != snapshot_devices;
+        self.devices = snapshot_devices;
         if self.own_user_id().is_none() {
+            if changed {
+                self.bump_trust_epoch();
+            }
             return Ok(());
         }
         let approvals = self.approvals.approved_devices.clone();
         let approvers = self.approvals.approvers.clone();
-        let adapter = self.ensure_adapter()?;
-        for device in devices {
-            let Ok(device_id) = MatrixDeviceId::parse(&device.device_id) else {
-                continue;
-            };
-            let key = device
-                .key
-                .as_deref()
-                .and_then(|key| DeviceKey::parse(key).ok());
-            let update = adapter.update_device(
-                device_id.clone(),
-                device.label.clone(),
-                key.clone(),
-                device.verified,
-                device.cross_signed_by_owner,
-            );
-            if device.verified
-                && let Some(key) = &key
-            {
-                let needs_verify = adapter
-                    .directory
-                    .get(&device_id)
-                    .is_some_and(|record| record.verification != VerificationState::Verified);
-                if needs_verify {
-                    let _ = adapter.mark_verified(&device_id, key, true);
+        let adapter_result = (|| -> Result<(), EngineError> {
+            let adapter = self.ensure_adapter()?;
+            let directory_epoch = adapter.directory.epoch();
+            let enrolled_approvers = adapter.enrollment.list_approvers();
+            for device in devices {
+                let Ok(device_id) = MatrixDeviceId::parse(&device.device_id) else {
+                    continue;
+                };
+                let key = device
+                    .key
+                    .as_deref()
+                    .and_then(|key| DeviceKey::parse(key).ok());
+                let update = adapter.update_device(
+                    device_id.clone(),
+                    device.label.clone(),
+                    key.clone(),
+                    device.verified,
+                    device.cross_signed_by_owner,
+                );
+                if update.key_changed
+                    || update.verification_reset
+                    || update.approval_removed
+                    || update.session_revoked
+                {
+                    changed = true;
+                }
+                if device.verified
+                    && let Some(key) = &key
+                {
+                    // Only an explicit verification may clear a Reset state.
+                    let needs_verify = adapter
+                        .directory
+                        .get(&device_id)
+                        .is_some_and(|record| record.verification == VerificationState::Unverified);
+                    if needs_verify && adapter.mark_verified(&device_id, key, true).is_ok() {
+                        changed = true;
+                    }
                 }
             }
-            let _ = update;
-        }
-        for approval in &approvals {
-            let Ok(device_id) = MatrixDeviceId::parse(&approval.device_id) else {
-                continue;
-            };
-            let Some(record) = adapter.directory.get(&device_id).cloned() else {
-                continue;
-            };
-            if record.session_revoked || record.verification != VerificationState::Verified {
-                continue;
+            for approval in &approvals {
+                let Ok(device_id) = MatrixDeviceId::parse(&approval.device_id) else {
+                    continue;
+                };
+                let Some(record) = adapter.directory.get(&device_id).cloned() else {
+                    continue;
+                };
+                if record.session_revoked || record.verification != VerificationState::Verified {
+                    continue;
+                }
+                let Some(key) = record.key.clone() else {
+                    continue;
+                };
+                if key.short_fingerprint() != approval.key_fingerprint {
+                    continue;
+                }
+                if !record.approval.is_approved()
+                    && adapter
+                        .trust_device(&device_id, &key, approval.approved_at_ms.max(now))
+                        .is_ok()
+                {
+                    changed = true;
+                }
             }
-            let Some(key) = record.key.clone() else {
-                continue;
-            };
-            if key.short_fingerprint() != approval.key_fingerprint {
-                continue;
+            for approver in &approvers {
+                let Ok(device_id) = MatrixDeviceId::parse(&approver.device_id) else {
+                    continue;
+                };
+                let _ = adapter
+                    .enrollment
+                    .add_approver(&adapter.directory, &device_id);
             }
-            if !record.approval.is_approved() {
-                let _ = adapter.trust_device(&device_id, &key, approval.approved_at_ms.max(now));
+            if adapter.directory.epoch() != directory_epoch
+                || adapter.enrollment.list_approvers() != enrolled_approvers
+            {
+                changed = true;
             }
+            Ok(())
+        })();
+        if changed {
+            self.bump_trust_epoch();
         }
-        for approver in &approvers {
-            let Ok(device_id) = MatrixDeviceId::parse(&approver.device_id) else {
-                continue;
-            };
-            let _ = adapter
-                .enrollment
-                .add_approver(&adapter.directory, &device_id);
-        }
-        Ok(())
+        adapter_result
     }
 
     /// Drop approvals whose device is missing from the authoritative directory,
@@ -1261,6 +1290,182 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn state_with_own_identity() -> AuthState {
+        let mut state = AuthState::new();
+        state.own_identity = Some(OwnIdentity {
+            user_id: "@alice:example.org".to_owned(),
+            device_id: "WORK".to_owned(),
+            device_key: None,
+        });
+        state
+    }
+
+    fn directory_device(device_id: &str, key: &DeviceKey, verified: bool) -> DirectoryDevice {
+        DirectoryDevice {
+            device_id: device_id.to_owned(),
+            label: None,
+            key: Some(key.as_str().to_owned()),
+            verified,
+            cross_signed_by_owner: false,
+        }
+    }
+
+    #[test]
+    fn sync_devices_preserves_reset_until_explicit_verification() {
+        let mut state = state_with_own_identity();
+        let old_key = DeviceKey::parse("curve-key-peer-old").unwrap();
+        let new_key = DeviceKey::parse("curve-key-peer-new").unwrap();
+        let id = MatrixDeviceId::parse("PEER").unwrap();
+        state
+            .sync_devices(&[directory_device("PEER", &old_key, true)], 10)
+            .unwrap();
+        assert_eq!(
+            state
+                .adapter
+                .as_ref()
+                .unwrap()
+                .directory
+                .get(&id)
+                .unwrap()
+                .verification,
+            VerificationState::Verified
+        );
+        let epoch_after_key_rotation = {
+            state
+                .sync_devices(&[directory_device("PEER", &new_key, true)], 20)
+                .unwrap();
+            state.trust_epoch
+        };
+        assert_eq!(
+            state
+                .adapter
+                .as_ref()
+                .unwrap()
+                .directory
+                .get(&id)
+                .unwrap()
+                .verification,
+            VerificationState::Reset,
+            "key rotation must require explicit verification even when the snapshot reports verified"
+        );
+        state
+            .sync_devices(&[directory_device("PEER", &new_key, true)], 30)
+            .unwrap();
+        assert_eq!(
+            state
+                .adapter
+                .as_ref()
+                .unwrap()
+                .directory
+                .get(&id)
+                .unwrap()
+                .verification,
+            VerificationState::Reset,
+            "directory snapshots must not undo a Reset verification state"
+        );
+        assert_eq!(state.trust_epoch, epoch_after_key_rotation);
+        state
+            .adapter
+            .as_mut()
+            .unwrap()
+            .mark_verified(&id, &new_key, true)
+            .unwrap();
+        assert_eq!(
+            state
+                .adapter
+                .as_ref()
+                .unwrap()
+                .directory
+                .get(&id)
+                .unwrap()
+                .verification,
+            VerificationState::Verified
+        );
+    }
+
+    #[test]
+    fn sync_devices_bumps_epoch_only_when_directory_changes() {
+        let mut state = state_with_own_identity();
+        let key = DeviceKey::parse("curve-key-peer").unwrap();
+        let snapshot = [directory_device("PEER", &key, true)];
+        let epoch_before = state.trust_epoch;
+        state.sync_devices(&snapshot, 10).unwrap();
+        assert!(state.trust_epoch > epoch_before);
+        let epoch_after_first = state.trust_epoch;
+        state.sync_devices(&snapshot, 20).unwrap();
+        assert_eq!(
+            state.trust_epoch, epoch_after_first,
+            "unchanged sync must keep the trust epoch"
+        );
+        let changed = [directory_device("PEER", &key, false)];
+        state.sync_devices(&changed, 30).unwrap();
+        assert!(
+            state.trust_epoch > epoch_after_first,
+            "changed directory state must advance the trust epoch"
+        );
+    }
+
+    #[test]
+    fn restore_clears_devices_and_advances_trust_epoch() {
+        let mut state = state_with_own_identity();
+        let key = DeviceKey::parse("curve-key-peer").unwrap();
+        state
+            .sync_devices(&[directory_device("PEER", &key, true)], 10)
+            .unwrap();
+        assert!(state.adapter.is_some());
+        let epoch_before = state.trust_epoch;
+        state
+            .restore(RestoredState {
+                credentials: None,
+                approvals: ApprovalState::empty(),
+                policies: ServicePolicyState::empty(),
+                audit_log: AuditLog::empty(),
+            })
+            .unwrap();
+        assert_eq!(state.trust_epoch, epoch_before.wrapping_add(1));
+        assert!(state.devices.is_empty());
+        assert!(state.adapter.is_none());
+        assert!(state.restore_complete);
+    }
+
+    #[test]
+    fn apply_trust_change_resets_adapter_verification_and_bumps_epoch() {
+        let mut state = state_with_own_identity();
+        let key = DeviceKey::parse("curve-key-peer").unwrap();
+        state
+            .sync_devices(&[directory_device("PEER", &key, true)], 10)
+            .unwrap();
+        let id = MatrixDeviceId::parse("PEER").unwrap();
+        assert_eq!(
+            state
+                .adapter
+                .as_ref()
+                .unwrap()
+                .directory
+                .get(&id)
+                .unwrap()
+                .verification,
+            VerificationState::Verified
+        );
+        let epoch_before = state.trust_epoch;
+        let affected: BTreeSet<String> = ["PEER".to_owned()].into_iter().collect();
+        let outcome = state.apply_trust_change(&affected, 20);
+        assert!(outcome.revoked_devices.contains(&"PEER".to_owned()));
+        assert_eq!(state.trust_epoch, epoch_before.wrapping_add(1));
+        assert!(!state.devices.get("PEER").unwrap().verified);
+        assert_eq!(
+            state
+                .adapter
+                .as_ref()
+                .unwrap()
+                .directory
+                .get(&id)
+                .unwrap()
+                .verification,
+            VerificationState::Reset
+        );
     }
 
     #[test]

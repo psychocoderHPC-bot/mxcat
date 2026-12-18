@@ -3256,6 +3256,204 @@ async fn trust_changed_first_cannot_be_undone_by_stale_trust_command() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refresh_devices_rejects_stale_epoch_during_list_devices_await() {
+    let env = EngineEnv::new("refresh-stale-epoch");
+    let hub = LoopbackHub::new();
+    let user = "@alice:example.org";
+    let listener_key = "curve-key-LISTENER1";
+    let connector_key = "curve-key-CONNECTOR1";
+    let rotated_key = "curve-key-CONNECTOR1-rotated";
+    hub.add_device(user, "LISTENER1", listener_key, Some("work"), true);
+    hub.add_device(user, "CONNECTOR1", connector_key, Some("home"), true);
+    let connector_fp = key_fingerprint(connector_key);
+    let rotated_fp = key_fingerprint(rotated_key);
+    let paths = env.paths("listener");
+    let inner_store = env.store(&paths);
+    inner_store
+        .save_credentials(&credentials_for(user, "LISTENER1"))
+        .unwrap();
+    inner_store
+        .save_approvals(&approvals_for(&[("CONNECTOR1", &connector_fp)]))
+        .unwrap();
+    let engine = Arc::new(RuntimeEngine::with_backends(
+        LoopbackBackend::new(
+            hub.clone(),
+            loopback_identity(user, "LISTENER1", listener_key),
+        ),
+        LoopbackRtcBackend::new(hub.clone(), "LISTENER1"),
+    ));
+    let cancel = CancellationToken::new();
+    let handle = spawn_engine_daemon(
+        DaemonConfig::new(paths.clone()).unwrap(),
+        engine,
+        inner_store.clone(),
+        cancel.clone(),
+    )
+    .await;
+    let mut client = ready_client(&paths).await;
+
+    let block = hub.block_next_list_devices("LISTENER1");
+    let paths_for_call = paths.clone();
+    let devices_task = tokio::spawn(async move {
+        let mut client = ready_client(&paths_for_call).await;
+        client.call(IpcRequest::Devices).await
+    });
+    assert!(
+        block.wait_entered(Duration::from_secs(3)).await,
+        "Devices refresh must pause inside list_devices"
+    );
+    hub.set_device_key("CONNECTOR1", rotated_key, false);
+    hub.deliver_sync_control(
+        "LISTENER1",
+        mxcat_runtime::SyncControl::TrustChanged {
+            revoked_devices: vec!["CONNECTOR1".into()],
+            changed_devices: vec!["CONNECTOR1".into()],
+        },
+    );
+    wait_until(Duration::from_secs(3), || async {
+        let disk_revoked = inner_store.load_approvals().is_ok_and(|approvals| {
+            approvals
+                .approved_devices
+                .iter()
+                .all(|device| device.device_id != "CONNECTOR1")
+        });
+        let backend_revoked = hub
+            .approvals_synced_to("LISTENER1")
+            .is_some_and(|approvals| {
+                approvals
+                    .approved_devices
+                    .iter()
+                    .all(|device| device.device_id != "CONNECTOR1")
+            });
+        disk_revoked && backend_revoked
+    })
+    .await;
+    block.release();
+    let error = devices_task
+        .await
+        .unwrap()
+        .expect_err("stale refresh must fail closed");
+    assert_eq!(error.code, "TRUST_REQUIRED");
+
+    match client.call(IpcRequest::Devices).await.unwrap() {
+        IpcResult::Devices { devices } => {
+            let peer = devices
+                .iter()
+                .find(|device| device.device_id == "CONNECTOR1")
+                .expect("peer listed after fresh refresh");
+            assert!(!peer.approved);
+            assert!(!peer.verified);
+            assert_eq!(peer.fingerprint.as_deref(), Some(rotated_fp.as_str()));
+        }
+        other => panic!("expected Devices, got {other:?}"),
+    }
+    drop(client);
+    cancel.cancel();
+    let report = handle.await.unwrap().unwrap();
+    assert_eq!(report.remaining_tasks, 0);
+    let _ = env;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trust_changed_first_cannot_be_undone_by_stale_approver_add() {
+    let env = EngineEnv::new("approver-add-race");
+    let hub = LoopbackHub::new();
+    let user = "@alice:example.org";
+    let listener_key = "curve-key-LISTENER1";
+    let connector_key = "curve-key-CONNECTOR1";
+    let spoof_key = "curve-key-SPOOF1";
+    hub.add_device(user, "LISTENER1", listener_key, Some("work"), true);
+    hub.add_device(user, "CONNECTOR1", connector_key, Some("home"), true);
+    hub.add_device(user, "SPOOF", spoof_key, Some("spoof"), true);
+    let connector_fp = key_fingerprint(connector_key);
+    let missing_fp = key_fingerprint("curve-key-MISSING1");
+    let paths = env.paths("listener");
+    let inner_store = env.store(&paths);
+    inner_store
+        .save_credentials(&credentials_for(user, "LISTENER1"))
+        .unwrap();
+    inner_store
+        .save_approvals(&approvals_for(&[
+            ("CONNECTOR1", &connector_fp),
+            ("MISSING1", &missing_fp),
+        ]))
+        .unwrap();
+    let controlled = ControlledStore::new(inner_store.clone());
+    let engine = Arc::new(RuntimeEngine::with_backends(
+        LoopbackBackend::new(
+            hub.clone(),
+            loopback_identity(user, "LISTENER1", listener_key),
+        ),
+        LoopbackRtcBackend::new(hub.clone(), "LISTENER1"),
+    ));
+    let cancel = CancellationToken::new();
+    let handle = spawn_engine_daemon(
+        DaemonConfig::new(paths.clone()).unwrap(),
+        engine,
+        controlled.clone(),
+        cancel.clone(),
+    )
+    .await;
+    let client = ready_client(&paths).await;
+
+    // Block the approver-add refresh while refresh_devices holds the approval
+    // gate so its captured directory snapshot is stale when TrustChanged
+    // commits first.
+    controlled.arm_block_next_approval_save();
+    let paths_for_call = paths.clone();
+    let add_task = tokio::spawn(async move {
+        let mut client = ready_client(&paths_for_call).await;
+        client
+            .call(IpcRequest::ApproverAdd {
+                device: "CONNECTOR1".into(),
+            })
+            .await
+    });
+    assert!(
+        controlled.wait_for_blocked_approval_save(Duration::from_secs(3)),
+        "approver add must reach refresh approval persistence"
+    );
+    hub.deliver_sync_control(
+        "LISTENER1",
+        mxcat_runtime::SyncControl::TrustChanged {
+            revoked_devices: Vec::new(),
+            changed_devices: vec!["SPOOF".into()],
+        },
+    );
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    controlled.release_blocked_approval_save();
+    let error = add_task
+        .await
+        .unwrap()
+        .expect_err("stale approver add snapshot must fail closed");
+    assert_eq!(error.code, "TRUST_REQUIRED");
+    let approvals = inner_store.load_approvals().unwrap();
+    assert!(
+        approvals.approvers.is_empty(),
+        "stale approver add must not persist an approver"
+    );
+    let synced = hub
+        .approvals_synced_to("LISTENER1")
+        .expect("backend approvals synced");
+    assert!(
+        synced.approvers.is_empty(),
+        "stale approver add must not synchronize an approver"
+    );
+    let audit = inner_store.load_audit_log().unwrap();
+    assert!(
+        !audit
+            .records
+            .iter()
+            .any(|record| record.decision == mxcat_runtime::store::AuditDecision::ApproverAdded)
+    );
+    drop(client);
+    cancel.cancel();
+    let report = handle.await.unwrap().unwrap();
+    assert_eq!(report.remaining_tasks, 0);
+    let _ = env;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn backend_approval_sync_failure_writes_durable_poison_marker() {
     let env = EngineEnv::new("approval-sync-poison");
     let hub = LoopbackHub::new();

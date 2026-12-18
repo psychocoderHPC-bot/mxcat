@@ -504,6 +504,78 @@ async fn deny_approve_race_and_replay_are_single_use() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn enrollment_decision_refetches_when_trust_changes_during_device_fetch() {
+    let mut trio = setup_trio(true).await;
+    let admin_prompt = request_new_access(&mut trio).await;
+    let request_id = admin_prompt.request.clone();
+    wait_for_approval(&mut trio.work.client, "NEW", Some(&request_id)).await;
+    let rotated_spoof_fp = key_fingerprint("curve-key-SPOOF-rotated");
+    let work_calls_before = trio.hub.list_devices_calls_for("WORK");
+    let sync_before = trio.hub.approvals_sync_count("WORK");
+    let block = trio.hub.block_next_list_devices("WORK");
+    let admin_paths = trio.admin.paths.clone();
+    let approve_task = tokio::spawn(async move {
+        let mut client = ready_client(&admin_paths).await;
+        client
+            .call(IpcRequest::Approve {
+                request: request_id,
+            })
+            .await
+    });
+    assert!(
+        block.wait_entered(Duration::from_secs(3)).await,
+        "WORK enrollment decision fetch must pause in list_devices"
+    );
+    trio.hub
+        .set_device_key("SPOOF", "curve-key-SPOOF-rotated", false);
+    trio.hub.deliver_sync_control(
+        "WORK",
+        mxcat_runtime::SyncControl::TrustChanged {
+            revoked_devices: Vec::new(),
+            changed_devices: vec!["SPOOF".into()],
+        },
+    );
+    wait_until(Duration::from_secs(3), || async {
+        trio.hub.approvals_sync_count("WORK") > sync_before
+    })
+    .await;
+    block.release();
+    let approved = approve_task.await.unwrap().unwrap();
+    assert!(matches!(approved, IpcResult::Approved { .. }));
+    let grant = wait_until_grant(&trio.work.store, "NEW", "ADMIN").await;
+    assert_eq!(grant.key_fingerprint, key_fingerprint(NEW_KEY));
+    assert!(
+        trio.hub.list_devices_calls_for("WORK") >= work_calls_before + 2,
+        "stale enrollment decision snapshot must be refetched instead of applied"
+    );
+    match trio.work.client.call(IpcRequest::Devices).await.unwrap() {
+        IpcResult::Devices { devices } => {
+            let spoof = devices
+                .iter()
+                .find(|device| device.device_id == "SPOOF")
+                .expect("spoof listed");
+            assert!(!spoof.verified);
+            assert_eq!(
+                spoof.fingerprint.as_deref(),
+                Some(rotated_spoof_fp.as_str())
+            );
+            let new = devices
+                .iter()
+                .find(|device| device.device_id == "NEW")
+                .expect("new listed");
+            assert!(new.approved);
+        }
+        other => panic!("expected Devices, got {other:?}"),
+    }
+    let work_audit = trio.work.store.load_audit_log().unwrap();
+    assert!(work_audit.records.iter().any(|record| {
+        record.decision == AuditDecision::Approved
+            && record.request_id.as_deref() == Some(admin_prompt.request.as_str())
+    }));
+    trio.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn swapped_requester_key_invalidates_pending_request() {
     let mut trio = setup_trio(true).await;
     let admin_prompt = request_new_access(&mut trio).await;
