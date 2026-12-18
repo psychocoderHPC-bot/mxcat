@@ -42,6 +42,7 @@ use super::rtc::{
 use super::state::{AuthState, PendingApproval};
 use super::verify::{VerificationDecision, run_verification_driver};
 use super::{EngineError, ipc_error_from_core_code, proto};
+use crate::clock::{MonotonicInstant, SuspendAwareClock, sleep_until_monotonic};
 use crate::daemon::{EngineContext, JobContext, JobEventSender, JobRole, JobSpec};
 use crate::ipc::{DiscoveryOffer as IpcDiscoveryOffer, IpcError, IpcResult};
 use crate::store::{ApprovalState, AuditDecision, AuditLog, StateStore};
@@ -231,6 +232,7 @@ pub enum SessionCmd {
         pin: PinnedTarget,
         peer_ip: IpAddr,
         config: SessionConfig,
+        expiry: Option<Arc<dyn mxcat_tcp::SessionExpiry>>,
     },
     SendPing {
         nonce: String,
@@ -306,6 +308,7 @@ struct AttemptInfo {
 struct GrantParams {
     handshake_timeout: Duration,
     heartbeat: Duration,
+    lease_timeout: Duration,
 }
 
 struct SessionEntry {
@@ -332,12 +335,13 @@ struct SessionEntry {
     turn_refresh_at_ms: Option<u64>,
     turn_expires_at_ms: Option<u64>,
     turn_refresh_pending: bool,
+    lease_expiry: Option<Arc<LeaseDeadlineGuard>>,
 }
 
 struct PendingDiscovery {
     offers: BTreeMap<(String, String), IpcDiscoveryOffer>,
     reply: oneshot::Sender<Result<IpcResult, EngineError>>,
-    deadline: tokio::time::Instant,
+    deadline: Tick,
 }
 
 struct ConnectorInit {
@@ -348,6 +352,7 @@ struct ConnectorInit {
     ice: core::IcePolicy,
     handshake_timeout: Duration,
     heartbeat: Duration,
+    lease_timeout: Duration,
     peer_device: String,
 }
 
@@ -361,6 +366,35 @@ struct ListenerInit {
     expected_fingerprint: mxcat_rtc::DtlsFingerprint,
     handshake_timeout: Duration,
     ice: core::IcePolicy,
+}
+
+/// Lock-free suspend-aware deadline guard shared with TCP session tasks.
+struct LeaseDeadlineGuard {
+    clock: Arc<dyn SuspendAwareClock>,
+    deadline_ms: AtomicU64,
+}
+
+impl LeaseDeadlineGuard {
+    fn new(clock: Arc<dyn SuspendAwareClock>, deadline_ms: u64) -> Self {
+        Self {
+            clock,
+            deadline_ms: AtomicU64::new(deadline_ms),
+        }
+    }
+
+    fn refresh(&self, deadline_ms: u64) {
+        self.deadline_ms.fetch_max(deadline_ms, Ordering::AcqRel);
+    }
+}
+
+impl mxcat_tcp::SessionExpiry for LeaseDeadlineGuard {
+    fn is_expired(&self) -> bool {
+        self.clock.now_millis() >= self.deadline_ms.load(Ordering::Acquire)
+    }
+}
+
+fn duration_millis_saturating(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Engine actor owning mutable core/job/session state.
@@ -379,11 +413,12 @@ pub struct Actor {
     shutdown: CancellationToken,
     tx: mpsc::Sender<ActorMsg>,
     clock: Arc<dyn mxcat_matrix::Clock>,
+    monotonic_clock: Arc<dyn SuspendAwareClock>,
+    monotonic_origin_ms: u64,
     store: Arc<Mutex<Option<Arc<dyn StateStore>>>>,
     enrollment_decision_fetches: Arc<AtomicU64>,
     enrollment_decision_processed: Arc<AtomicU64>,
-    started_at: tokio::time::Instant,
-    last_tick_ms: u64,
+    started_at: tokio::time::Instant,    last_tick_ms: u64,
     machine: SessionMachine,
     jobs: BTreeMap<String, JobEntry>,
     job_by_name: BTreeMap<String, String>,
@@ -461,11 +496,13 @@ impl Actor {
         shutdown: CancellationToken,
         tx: mpsc::Sender<ActorMsg>,
         clock: Arc<dyn mxcat_matrix::Clock>,
+        monotonic_clock: Arc<dyn SuspendAwareClock>,
         store: Arc<Mutex<Option<Arc<dyn StateStore>>>>,
         machine: SessionMachine,
         enrollment_decision_fetches: Arc<AtomicU64>,
         enrollment_decision_processed: Arc<AtomicU64>,
     ) -> Self {
+        let monotonic_origin_ms = monotonic_clock.now_millis();
         Self {
             backend,
             rtc,
@@ -474,11 +511,12 @@ impl Actor {
             shutdown,
             tx,
             clock,
+            monotonic_clock,
+            monotonic_origin_ms,
             store,
             enrollment_decision_fetches,
             enrollment_decision_processed,
-            started_at: tokio::time::Instant::now(),
-            last_tick_ms: 0,
+            started_at: tokio::time::Instant::now(),            last_tick_ms: 0,
             machine,
             jobs: BTreeMap::new(),
             job_by_name: BTreeMap::new(),
@@ -494,10 +532,9 @@ impl Actor {
 
     fn now_tick(&mut self) -> Tick {
         let millis = self
-            .started_at
-            .elapsed()
-            .as_millis()
-            .min(u128::from(u64::MAX)) as u64;
+            .monotonic_clock
+            .now_millis()
+            .saturating_sub(self.monotonic_origin_ms);
         let monotonic = millis.max(self.last_tick_ms);
         self.last_tick_ms = monotonic;
         Tick::from_millis(monotonic)
@@ -537,6 +574,9 @@ impl Actor {
     }
 
     async fn handle_message(&mut self, message: ActorMsg) {
+        if !matches!(&message, ActorMsg::Tick | ActorMsg::Shutdown { .. }) {
+            self.expire_overdue_before_dispatch();
+        }
         match message {
             ActorMsg::StartJob {
                 ctx,
@@ -714,6 +754,7 @@ impl Actor {
             decisions_rx,
             cancel,
             timeout_ms,
+            self.monotonic_clock.clone(),
         ));
         let _ = reply.send(Ok(()));
     }
@@ -1022,6 +1063,24 @@ impl Actor {
             let effects = self.machine.step(now, input);
             for effect in effects {
                 self.handle_effect(effect, source.as_deref(), &mut queue);
+            }
+        }
+        self.sync_session_deadlines();
+    }
+
+    /// Keep TCP expiry guards aligned with core lease release deadlines.
+    fn sync_session_deadlines(&self) {
+        let origin_ms = self.monotonic_origin_ms;
+        for (session_id, entry) in &self.sessions {
+            let Some(guard) = entry.lease_expiry.as_ref() else {
+                continue;
+            };
+            if let Some(deadline) = self
+                .machine
+                .admission(session_id)
+                .and_then(|admission| admission.lease_release_deadline())
+            {
+                guard.refresh(origin_ms.saturating_add(deadline.as_millis()));
             }
         }
     }
@@ -1488,6 +1547,7 @@ impl Actor {
                 turn_refresh_at_ms: None,
                 turn_expires_at_ms: None,
                 turn_refresh_pending: false,
+                lease_expiry: None,
             },
         );
         self.spawn_send_protocol(
@@ -1580,6 +1640,7 @@ impl Actor {
             .unwrap_or(GrantParams {
                 handshake_timeout: Duration::from_secs(30),
                 heartbeat: Duration::from_secs(20),
+                lease_timeout: Duration::from_secs(120),
             });
         let (cmd_tx, cmd_rx) = mpsc::channel(16);
         self.sessions.insert(
@@ -1608,6 +1669,7 @@ impl Actor {
                 turn_refresh_at_ms: None,
                 turn_expires_at_ms: None,
                 turn_refresh_pending: false,
+                lease_expiry: None,
             },
         );
         let init = ConnectorInit {
@@ -1618,6 +1680,7 @@ impl Actor {
             ice: attempt.spec.ice.clone(),
             handshake_timeout: params.handshake_timeout,
             heartbeat: params.heartbeat,
+            lease_timeout: params.lease_timeout,
             peer_device: peer.to_string(),
         };
         spawn_connector_driver(
@@ -1626,6 +1689,7 @@ impl Actor {
             self.tx.clone(),
             self.shutdown.child_token(),
             self.clock.clone(),
+            self.monotonic_clock.clone(),
             init,
             cmd_rx,
         );
@@ -1695,6 +1759,18 @@ impl Actor {
             Some(auth) => auth,
             None => return,
         };
+        let Some(release_deadline) = self
+            .machine
+            .admission(&session_id)
+            .and_then(|admission| admission.lease_release_deadline())
+        else {
+            return;
+        };
+        let expiry = Arc::new(LeaseDeadlineGuard::new(
+            self.monotonic_clock.clone(),
+            self.monotonic_origin_ms
+                .saturating_add(release_deadline.as_millis()),
+        ));
         let Some(entry) = self.sessions.get_mut(&session_id) else {
             return;
         };
@@ -1707,6 +1783,7 @@ impl Actor {
         let Some(pin) = entry.pin.clone() else {
             return;
         };
+        entry.lease_expiry = Some(Arc::clone(&expiry));
         let _ = cmd_tx.try_send(SessionCmd::ListenerReady {
             max_streams: max_streams as u32,
             initial_receive_credit,
@@ -1715,6 +1792,7 @@ impl Actor {
             pin,
             peer_ip: "127.0.0.1".parse().expect("loopback ip"),
             config: session_config(),
+            expiry: Some(expiry),
         });
     }
 
@@ -1820,7 +1898,34 @@ impl Actor {
     }
 
     fn on_tick(&mut self) {
-        let now = tokio::time::Instant::now();
+        let now = self.now_tick();
+        self.run_timers(now);
+    }
+
+    /// Check overdue sessions and timers before dispatching or admitting work.
+    ///
+    /// A suspend/resume jump advances the suspend-aware clock without waking
+    /// tokio timers. Running the timer tick synchronously first ensures an
+    /// expired lease frees capacity and closes streams before a new
+    /// reservation, discovery offer, or other work is handled.
+    fn expire_overdue_before_dispatch(&mut self) {
+        let now = self.now_tick();
+        let discovery_overdue = self
+            .pending_discoveries
+            .values()
+            .any(|pending| pending.deadline <= now);
+        if discovery_overdue || self.machine.has_overdue_timers(now) {
+            self.run_timers(now);
+        }
+    }
+
+    fn run_timers(&mut self, now: Tick) {
+        self.expire_pending_discoveries(now);
+        self.schedule_turn_refreshes();
+        self.apply_input(Input::Timer(TimerTick::Tick), None);
+    }
+
+    fn expire_pending_discoveries(&mut self, now: Tick) {
         let expired: Vec<String> = self
             .pending_discoveries
             .iter()
@@ -1833,8 +1938,6 @@ impl Actor {
                 let _ = pending.reply.send(Ok(IpcResult::Discovered { services }));
             }
         }
-        self.schedule_turn_refreshes();
-        self.apply_input(Input::Timer(TimerTick::Tick), None);
     }
 
     fn schedule_turn_refreshes(&mut self) {
@@ -1922,12 +2025,13 @@ impl Actor {
                 self.spawn_send_protocol(&recipient, message, None);
             }
         }
+        let deadline = Tick::from_millis(self.now_tick().as_millis().saturating_add(timeout_ms));
         self.pending_discoveries.insert(
             request_id.as_str().to_owned(),
             PendingDiscovery {
                 offers: BTreeMap::new(),
                 reply,
-                deadline: tokio::time::Instant::now() + Duration::from_millis(timeout_ms),
+                deadline,
             },
         );
     }
@@ -2802,16 +2906,16 @@ impl Actor {
             .heartbeat_ms
             .map(|value| Duration::from_millis(value.as_millis()))
             .unwrap_or(Duration::from_secs(20));
-        let lease = message
+        let lease_timeout = message
             .lease_timeout_ms
             .map(|value| Duration::from_millis(value.as_millis()))
             .unwrap_or(Duration::from_secs(120));
-        let _ = lease;
         self.grant_params.insert(
             session_id.clone(),
             GrantParams {
                 handshake_timeout: handshake,
                 heartbeat,
+                lease_timeout,
             },
         );
         self.apply_input(
@@ -2973,6 +3077,7 @@ impl Actor {
             self.tx.clone(),
             self.shutdown.child_token(),
             self.clock.clone(),
+            self.monotonic_clock.clone(),
             init,
             cmd_rx,
         );
@@ -4661,26 +4766,40 @@ async fn apply_remote_candidates(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_connector_driver(
     backend: SharedBackend,
     rtc: SharedRtcBackend,
     tx: mpsc::Sender<ActorMsg>,
     shutdown: CancellationToken,
     clock: Arc<dyn mxcat_matrix::Clock>,
+    monotonic_clock: Arc<dyn SuspendAwareClock>,
     init: ConnectorInit,
     cmd_rx: mpsc::Receiver<SessionCmd>,
 ) {
     tokio::spawn(async move {
-        run_connector_driver(backend, rtc, tx, shutdown, clock, init, cmd_rx).await;
+        run_connector_driver(
+            backend,
+            rtc,
+            tx,
+            shutdown,
+            clock,
+            monotonic_clock,
+            init,
+            cmd_rx,
+        )
+        .await;
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_connector_driver(
     backend: SharedBackend,
     rtc: SharedRtcBackend,
     tx: mpsc::Sender<ActorMsg>,
     shutdown: CancellationToken,
     clock: Arc<dyn mxcat_matrix::Clock>,
+    monotonic_clock: Arc<dyn SuspendAwareClock>,
     init: ConnectorInit,
     mut cmd_rx: mpsc::Receiver<SessionCmd>,
 ) {
@@ -4820,7 +4939,7 @@ async fn run_connector_driver(
         generation,
         init.attempt_id.clone(),
     );
-    let deadline = tokio::time::Instant::now() + init.handshake_timeout;
+    let deadline = MonotonicInstant::after(monotonic_clock.as_ref(), init.handshake_timeout);
     tracing::debug!(
         session_id = %session_id,
         generation = generation.get(),
@@ -4880,7 +4999,7 @@ async fn run_connector_driver(
                 | Some(SessionCmd::SendPong { .. })
                 | Some(SessionCmd::RefreshTurn { .. }) => {}
             },
-            () = tokio::time::sleep_until(deadline) => {
+            _ = sleep_until_monotonic(monotonic_clock.clone(), deadline) => {
                 tracing::debug!(
                     session_id = %session_id,
                     generation = generation.get(),
@@ -4964,17 +5083,15 @@ async fn run_connector_driver(
                 | Some(SessionCmd::SendPong { .. })
                 | Some(SessionCmd::RefreshTurn { .. }) => {}
             },
-            result = tokio::time::timeout_at(deadline, peer.wait_connected()) => break match result {
-                Ok(result) => result,
-                Err(_) => {
-                    tracing::debug!(
-                        session_id = %session_id,
-                        generation = generation.get(),
-                        peer_device = %init.peer_device,
-                        "handshake deadline reached waiting for RTC transport connection"
-                    );
-                    Err(EngineError::Negotiation("handshake timed out".into()))
-                }
+            result = peer.wait_connected() => break result,
+            _ = sleep_until_monotonic(monotonic_clock.clone(), deadline) => {
+                tracing::debug!(
+                    session_id = %session_id,
+                    generation = generation.get(),
+                    peer_device = %init.peer_device,
+                    "handshake deadline reached waiting for RTC transport connection"
+                );
+                break Err(EngineError::Negotiation("handshake timed out".into()));
             },
         }
     };
@@ -5115,17 +5232,15 @@ async fn run_connector_driver(
                 | Some(SessionCmd::SendPong { .. })
                 | Some(SessionCmd::RefreshTurn { .. }) => {}
             },
-            result = tokio::time::timeout_at(deadline, peer.control_channel()) => break match result {
-                Ok(result) => result,
-                Err(_) => {
-                    tracing::debug!(
-                        session_id = %session_id,
-                        generation = generation.get(),
-                        peer_device = %init.peer_device,
-                        "handshake deadline reached waiting for control channel"
-                    );
-                    Err(EngineError::Negotiation("control channel timed out".into()))
-                }
+            result = peer.control_channel() => break result,
+            _ = sleep_until_monotonic(monotonic_clock.clone(), deadline) => {
+                tracing::debug!(
+                    session_id = %session_id,
+                    generation = generation.get(),
+                    peer_device = %init.peer_device,
+                    "handshake deadline reached waiting for control channel"
+                );
+                break Err(EngineError::Negotiation("control channel timed out".into()));
             },
         }
     };
@@ -5331,7 +5446,7 @@ async fn run_connector_driver(
                     return;
                 }
             },
-            () = tokio::time::sleep_until(deadline) => {
+            _ = sleep_until_monotonic(monotonic_clock.clone(), deadline) => {
                 tracing::debug!(
                     session_id = %session_id,
                     generation = generation.get(),
@@ -5345,6 +5460,13 @@ async fn run_connector_driver(
         }
     };
     let _ = ready;
+    let lease_timeout_ms = duration_millis_saturating(init.lease_timeout);
+    let expiry = Arc::new(LeaseDeadlineGuard::new(
+        monotonic_clock.clone(),
+        monotonic_clock
+            .now_millis()
+            .saturating_add(lease_timeout_ms),
+    ));
     let _ = tx
         .send(SessionMsg::Ready {
             session_id: session_id.clone(),
@@ -5396,12 +5518,15 @@ async fn run_connector_driver(
                 Some(SessionCmd::ConnectorReady { auth, listener, config }) => {
                     let transport: Arc<dyn mxcat_tcp::StreamTransport> =
                         Arc::new(RtcStreamTransport::new(peer.clone(), stats.clone()));
+                    let options = ConnectorOptions::new(config).with_expiry_guard(
+                        Arc::clone(&expiry) as Arc<dyn mxcat_tcp::SessionExpiry>,
+                    );
                     match ConnectorSession::new(
                         transport,
                         listener,
                         auth,
                         generation,
-                        ConnectorOptions::new(config),
+                        options,
                     ) {
                         Ok(session) => {
                             let local_addr = session.local_addr();
@@ -5494,11 +5619,22 @@ async fn run_connector_driver(
                         }
                         match message {
                             ControlMessage::Ping { nonce, .. } => {
+                                expiry.refresh(
+                                    monotonic_clock
+                                        .now_millis()
+                                        .saturating_add(lease_timeout_ms),
+                                );
                                 if let Ok(reply) = ControlMessage::heartbeat(true, &session_id, generation, &nonce) {
                                     let _ = send_control(&control, &reply).await;
                                 }
                             }
-                            ControlMessage::Pong { .. } => {}
+                            ControlMessage::Pong { .. } => {
+                                expiry.refresh(
+                                    monotonic_clock
+                                        .now_millis()
+                                        .saturating_add(lease_timeout_ms),
+                                );
+                            }
                             ControlMessage::Close { .. } => {
                                 tracing::debug!(
                                     session_id = %session_id,
@@ -5596,26 +5732,40 @@ async fn run_connector_driver(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_listener_driver(
     backend: SharedBackend,
     rtc: SharedRtcBackend,
     tx: mpsc::Sender<ActorMsg>,
     shutdown: CancellationToken,
     clock: Arc<dyn mxcat_matrix::Clock>,
+    monotonic_clock: Arc<dyn SuspendAwareClock>,
     init: ListenerInit,
     cmd_rx: mpsc::Receiver<SessionCmd>,
 ) {
     tokio::spawn(async move {
-        run_listener_driver(backend, rtc, tx, shutdown, clock, init, cmd_rx).await;
+        run_listener_driver(
+            backend,
+            rtc,
+            tx,
+            shutdown,
+            clock,
+            monotonic_clock,
+            init,
+            cmd_rx,
+        )
+        .await;
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_listener_driver(
     backend: SharedBackend,
     rtc: SharedRtcBackend,
     tx: mpsc::Sender<ActorMsg>,
     shutdown: CancellationToken,
     clock: Arc<dyn mxcat_matrix::Clock>,
+    monotonic_clock: Arc<dyn SuspendAwareClock>,
     init: ListenerInit,
     mut cmd_rx: mpsc::Receiver<SessionCmd>,
 ) {
@@ -5781,7 +5931,7 @@ async fn run_listener_driver(
         generation,
         init.attempt_id.clone(),
     );
-    let deadline = tokio::time::Instant::now() + init.handshake_timeout;
+    let deadline = MonotonicInstant::after(monotonic_clock.as_ref(), init.handshake_timeout);
     tracing::debug!(
         session_id = %session_id,
         generation = generation.get(),
@@ -5830,17 +5980,15 @@ async fn run_listener_driver(
                 | Some(SessionCmd::SendPong { .. })
                 | Some(SessionCmd::RefreshTurn { .. }) => {}
             },
-            result = tokio::time::timeout_at(deadline, peer.wait_connected()) => break match result {
-                Ok(result) => result,
-                Err(_) => {
-                    tracing::debug!(
-                        session_id = %session_id,
-                        generation = generation.get(),
-                        peer_device = %init.peer,
-                        "handshake deadline reached waiting for RTC transport connection"
-                    );
-                    Err(EngineError::Negotiation("handshake timed out".into()))
-                }
+            result = peer.wait_connected() => break result,
+            _ = sleep_until_monotonic(monotonic_clock.clone(), deadline) => {
+                tracing::debug!(
+                    session_id = %session_id,
+                    generation = generation.get(),
+                    peer_device = %init.peer,
+                    "handshake deadline reached waiting for RTC transport connection"
+                );
+                break Err(EngineError::Negotiation("handshake timed out".into()));
             },
         }
     };
@@ -5981,17 +6129,15 @@ async fn run_listener_driver(
                 | Some(SessionCmd::SendPong { .. })
                 | Some(SessionCmd::RefreshTurn { .. }) => {}
             },
-            result = tokio::time::timeout_at(deadline, peer.control_channel()) => break match result {
-                Ok(result) => result,
-                Err(_) => {
-                    tracing::debug!(
-                        session_id = %session_id,
-                        generation = generation.get(),
-                        peer_device = %init.peer,
-                        "handshake deadline reached waiting for control channel"
-                    );
-                    Err(EngineError::Negotiation("control channel timed out".into()))
-                }
+            result = peer.control_channel() => break result,
+            _ = sleep_until_monotonic(monotonic_clock.clone(), deadline) => {
+                tracing::debug!(
+                    session_id = %session_id,
+                    generation = generation.get(),
+                    peer_device = %init.peer,
+                    "handshake deadline reached waiting for control channel"
+                );
+                break Err(EngineError::Negotiation("control channel timed out".into()));
             },
         }
     };
@@ -6156,7 +6302,7 @@ async fn run_listener_driver(
                     return;
                 }
             },
-            () = tokio::time::sleep_until(deadline) => {
+            _ = sleep_until_monotonic(monotonic_clock.clone(), deadline) => {
                 tracing::debug!(
                     session_id = %session_id,
                     generation = generation.get(),
@@ -6207,6 +6353,7 @@ async fn run_listener_driver(
                     pin,
                     peer_ip,
                     config,
+                    expiry,
                 }) => {
                     tracing::debug!(
                         session_id = %session_id,
@@ -6214,7 +6361,16 @@ async fn run_listener_driver(
                         peer_device = %init.peer,
                         "listener authorization accepted"
                     );
-                    break (max_streams, initial_receive_credit, auth, bind, pin, peer_ip, config);
+                    break (
+                        max_streams,
+                        initial_receive_credit,
+                        auth,
+                        bind,
+                        pin,
+                        peer_ip,
+                        config,
+                        expiry,
+                    );
                 }
                 Some(SessionCmd::Close) | None => {
                     tracing::debug!(
@@ -6334,7 +6490,8 @@ async fn run_listener_driver(
             },
         }
     };
-    let (max_streams, initial_receive_credit, auth, bind, pin, peer_ip, config) = listener_ready;
+    let (max_streams, initial_receive_credit, auth, bind, pin, peer_ip, config, expiry) =
+        listener_ready;
     let ready =
         match ControlMessage::ready(&session_id, generation, max_streams, initial_receive_credit) {
             Ok(ready) => ready,
@@ -6406,21 +6563,22 @@ async fn run_listener_driver(
     let stats = Arc::new(StreamByteStats::default());
     let transport: Arc<dyn mxcat_tcp::StreamTransport> =
         Arc::new(RtcStreamTransport::new(peer.clone(), stats.clone()));
-    let session =
-        match ListenerSession::new(transport, auth, generation, bind, pin, peer_ip, config) {
-            Ok(session) => Arc::new(session),
-            Err(error) => {
-                tracing::debug!(
-                    session_id = %session_id,
-                    generation = generation.get(),
-                    %error,
-                    "listener TCP session setup failed"
-                );
-                fail(&tx, session_id.clone(), error.to_string()).await;
-                let _ = peer.close().await;
-                return;
-            }
-        };
+    let session = match ListenerSession::new_with_expiry(
+        transport, auth, generation, bind, pin, peer_ip, config, expiry,
+    ) {
+        Ok(session) => Arc::new(session),
+        Err(error) => {
+            tracing::debug!(
+                session_id = %session_id,
+                generation = generation.get(),
+                %error,
+                "listener TCP session setup failed"
+            );
+            fail(&tx, session_id.clone(), error.to_string()).await;
+            let _ = peer.close().await;
+            return;
+        }
+    };
     let _ = tx
         .send(SessionMsg::TcpStarted {
             session_id: session_id.clone(),

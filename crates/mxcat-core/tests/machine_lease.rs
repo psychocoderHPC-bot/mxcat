@@ -8,12 +8,12 @@
 
 use mxcat_core::lease::ManualClock;
 use mxcat_core::{
-    AdmissionState, AuthorizationMethod, AuthorizerDecision, BUSY_RETRY_DELAY, CloseReason,
-    Command, Completion, CompletionPayload, ControlPlaneState, DeviceId, DeviceV1Authorizer,
-    DurationMs, Effect, ErrorCode, Event, Generation, Input, LeaseState, ListenSpec,
-    ListenerPolicy, Mode, MonotonicClock, MonotonicMs, PingNonce, RequestId, ServiceName,
-    SessionAuthorizer, SessionId, SessionMachine, TargetConnectOutcome, TargetEndpoint, Tick,
-    TimerTick, VerifiedPeer, VerifiedSessionContext,
+    AdmissionState, AuthorizationMethod, AuthorizerDecision, BUSY_RETRY_DELAY, BindSpec,
+    CloseReason, Command, Completion, CompletionPayload, ConnectSpec, ControlPlaneState, DeviceId,
+    DeviceV1Authorizer, DurationMs, Effect, ErrorCode, Event, Generation, Input, LeaseState,
+    ListenSpec, ListenerPolicy, Mode, MonotonicClock, MonotonicMs, PingNonce, RequestId,
+    ServiceName, SessionAuthorizer, SessionId, SessionMachine, TargetConnectOutcome,
+    TargetEndpoint, Tick, TimerTick, VerifiedPeer, VerifiedSessionContext,
 };
 
 fn name(value: &str) -> ServiceName {
@@ -1019,4 +1019,52 @@ fn t23_overdue_lease_closes_before_io_and_never_auto_reconnects() {
     let after_close = machine.step(overdue_at, Input::Timer(TimerTick::Tick));
     assert_eq!(count_release(&after_close), 0);
     assert!(machine.admissions().is_empty());
+}
+
+#[test]
+fn has_overdue_timers_reports_lease_and_attempt_deadlines_after_jump() {
+    let mut machine = SessionMachine::new();
+    let service = name("svc");
+    let generation = listen_service(&mut machine, listen("svc"));
+    let peer_a = peer("HOME");
+    let mut authorizer = authorizer_for(std::slice::from_ref(&peer_a));
+    let (session_id, _) = authorize_session(
+        &mut machine,
+        &mut authorizer,
+        Tick::ZERO,
+        &service,
+        generation,
+        request(1),
+        peer_a,
+    );
+    assert!(!machine.has_overdue_timers(Tick::from_millis(19_999)));
+    assert!(machine.has_overdue_timers(Tick::from_millis(20_000)));
+    assert!(machine.has_overdue_timers(Tick::from_millis(60_000)));
+    assert!(machine.has_overdue_timers(Tick::from_millis(120_000)));
+    let closed = machine.step(Tick::from_millis(120_000), Input::Timer(TimerTick::Tick));
+    assert_eq!(count_release(&closed), 1);
+    assert_eq!(
+        machine.admission_state(&session_id),
+        Some(AdmissionState::Closed)
+    );
+    assert!(machine.admissions().is_empty());
+
+    let connect = ConnectSpec::new(name("client"), BindSpec::default()).expect("connect spec");
+    let started = machine.step(
+        Tick::from_millis(120_000),
+        Input::Command(Command::Connect(connect)),
+    );
+    assert!(
+        started
+            .iter()
+            .any(|effect| matches!(effect, Effect::StartConnect { .. }))
+    );
+    assert!(!machine.has_overdue_timers(Tick::from_millis(122_000)));
+    assert!(machine.has_overdue_timers(Tick::from_millis(123_000)));
+    let timed_out = machine.step(Tick::from_millis(123_000), Input::Timer(TimerTick::Tick));
+    assert!(
+        timed_out
+            .iter()
+            .any(|effect| matches!(effect, Effect::SendDiscover { .. }))
+    );
 }

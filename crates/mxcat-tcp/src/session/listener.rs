@@ -13,12 +13,12 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use super::{
-    AdmitError, HandshakeError, SessionConfig, SessionError, SessionStopReason, SessionStreamState,
-    StopController, StreamSlot, authorized_now, recv_handshake, send_handshake, send_open_err,
-    validate_live_session,
+    AdmitError, HandshakeError, SessionConfig, SessionError, SessionExpiry, SessionStopReason,
+    SessionStreamState, StopController, StreamSlot, authorized_now, expiry_expired, recv_handshake,
+    send_handshake, send_open_err, validate_live_session,
 };
 use crate::dial::{DialContext, DialError, OpenErrCode, dial_pinned_target};
-use crate::forward::forward_tcp_stream_with_send_window;
+use crate::forward::{ForwardError, forward_tcp_stream_with_send_window_and_expiry};
 use crate::policy::{EffectiveBind, PinnedConnectPlan, PinnedTarget, SourceDecision};
 use crate::stream_state::INITIAL_RECEIVE_WINDOW;
 use crate::transport::{StreamChannel, StreamTransport, TransportError, parse_stream_label};
@@ -32,6 +32,7 @@ struct ListenerRuntime {
     plan: PinnedConnectPlan,
     peer_ip: IpAddr,
     config: SessionConfig,
+    expiry: Option<Arc<dyn SessionExpiry>>,
     limits: NegotiatedLimits,
     state: Arc<SessionStreamState>,
     cancel: CancellationToken,
@@ -61,7 +62,28 @@ impl ListenerSession {
         peer_ip: IpAddr,
         config: SessionConfig,
     ) -> Result<Self, SessionError> {
+        Self::new_with_expiry(
+            transport, session, generation, bind, pin, peer_ip, config, None,
+        )
+    }
+
+    /// Start accepting incoming stream channels with a suspend-aware
+    /// authorization deadline guard checked on admission and forwarding.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_expiry(
+        transport: Arc<dyn StreamTransport>,
+        session: AuthorizedSession,
+        generation: Generation,
+        bind: EffectiveBind,
+        pin: PinnedTarget,
+        peer_ip: IpAddr,
+        config: SessionConfig,
+        expiry: Option<Arc<dyn SessionExpiry>>,
+    ) -> Result<Self, SessionError> {
         config.validate()?;
+        if expiry_expired(expiry.as_deref()) {
+            return Err(SessionError::Unauthorized);
+        }
         let permit = validate_live_session(&session, generation)?;
         if pin.generation() != generation {
             return Err(SessionError::Unauthorized);
@@ -82,6 +104,7 @@ impl ListenerSession {
             plan,
             peer_ip,
             config,
+            expiry,
             limits,
             state,
             cancel,
@@ -187,7 +210,7 @@ async fn listener_monitor_loop(rt: Arc<ListenerRuntime>) {
             () = rt.cancel.cancelled() => return,
             _ = interval.tick() => {}
         }
-        if !authorized_now(&rt.session, &rt.permit, rt.generation) {
+        if !authorized_now(&rt.session, &rt.permit, rt.generation, rt.expiry.as_deref()) {
             rt.stop.request(SessionStopReason::SessionLost);
             return;
         }
@@ -233,7 +256,7 @@ fn listener_admit_channel(rt: &Arc<ListenerRuntime>, channel: StreamChannel) {
         listener_reject(rt, channel, CloseCode::Protocol);
         return;
     }
-    if !authorized_now(&rt.session, &rt.permit, rt.generation) {
+    if !authorized_now(&rt.session, &rt.permit, rt.generation, rt.expiry.as_deref()) {
         listener_reject_with_stop(
             rt,
             channel,
@@ -347,8 +370,10 @@ async fn run_listener_stream(
         return Err(SessionError::Limit);
     }
 
-    if !authorized_now(&rt.session, &rt.permit, rt.generation) {
-        let live = rt.session.is_live() && rt.session.generation() == rt.generation;
+    if !authorized_now(&rt.session, &rt.permit, rt.generation, rt.expiry.as_deref()) {
+        let live = rt.session.is_live()
+            && rt.session.generation() == rt.generation
+            && !expiry_expired(rt.expiry.as_deref());
         let code = if live {
             CloseCode::Protocol
         } else {
@@ -402,9 +427,14 @@ async fn run_listener_stream(
                     return Err(SessionError::Transport(error));
                 }
             }
+            if !authorized_now(&rt.session, &rt.permit, rt.generation, rt.expiry.as_deref()) {
+                let _ = channel.close().await;
+                rt.stop.request(SessionStopReason::SessionLost);
+                return Err(SessionError::Unauthorized);
+            }
             let (tcp_read, tcp_write) = stream.into_split();
             let (outbound, inbound) = channel.into_io();
-            forward_tcp_stream_with_send_window(
+            match forward_tcp_stream_with_send_window_and_expiry(
                 tcp_read,
                 tcp_write,
                 inbound,
@@ -412,8 +442,17 @@ async fn run_listener_stream(
                 rt.config.stream,
                 receive_credit,
                 rt.cancel.clone(),
+                rt.expiry.clone(),
             )
-            .await?;
+            .await
+            {
+                Ok(()) => {}
+                Err(ForwardError::SessionExpired) => {
+                    rt.stop.request(SessionStopReason::SessionLost);
+                    return Err(SessionError::Unauthorized);
+                }
+                Err(error) => return Err(error.into()),
+            }
             Ok(())
         }
         Err(error) => {

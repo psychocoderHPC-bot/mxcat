@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use mxcat_core::{ExitStatus, JobId};
 use nix::fcntl::{OFlag, open};
@@ -27,6 +27,7 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::clock::{MonotonicInstant, SystemSuspendClock};
 use crate::ipc::{
     ConnectRequest, ConnectionContext, DEFAULT_SUPPORTED_FEATURES, EventSink, IPC_PROTOCOL_VERSION,
     IpcClient, IpcConnectionConfig, IpcConnectionHandler, IpcError, IpcEvent, IpcRequest,
@@ -357,7 +358,7 @@ struct JobEntry {
     service_port: Option<u16>,
     peer: Option<String>,
     path: Option<String>,
-    started_at: Instant,
+    started_at: MonotonicInstant,
     streams: u32,
     bytes_in: u64,
     bytes_out: u64,
@@ -374,7 +375,10 @@ impl JobEntry {
             service_port: self.service_port,
             peer: self.peer.clone(),
             path: self.path.clone(),
-            age_seconds: self.started_at.elapsed().as_secs(),
+            age_seconds: self
+                .started_at
+                .saturating_elapsed(&SystemSuspendClock)
+                .as_secs(),
             streams: self.streams,
             bytes_in: self.bytes_in,
             bytes_out: self.bytes_out,
@@ -529,7 +533,7 @@ impl JobRegistry {
                 service_port,
                 peer,
                 path: None,
-                started_at: Instant::now(),
+                started_at: MonotonicInstant::now(&SystemSuspendClock),
                 streams: 0,
                 bytes_in: 0,
                 bytes_out: 0,
@@ -1489,12 +1493,12 @@ pub async fn wait_for_ready(
     paths: &ProfilePaths,
     timeout: Duration,
 ) -> Result<IpcClient, DaemonError> {
-    let deadline = tokio::time::Instant::now() + timeout;
+    let deadline = MonotonicInstant::after(&SystemSuspendClock, timeout);
     loop {
         if let Ok(client) = IpcClient::connect(&paths.socket_path).await {
             return Ok(client);
         }
-        if tokio::time::Instant::now() >= deadline {
+        if deadline.is_expired(&SystemSuspendClock) {
             return Err(DaemonError::Io(
                 "timed out waiting for the profile daemon to become ready".into(),
             ));

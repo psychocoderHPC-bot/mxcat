@@ -14,12 +14,12 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use super::{
-    HandshakeError, SessionConfig, SessionError, SessionStopReason, SessionStreamState,
-    StopController, StreamSlot, authorized_now, recv_handshake, send_control_best_effort,
-    send_handshake, validate_live_session,
+    HandshakeError, SessionConfig, SessionError, SessionExpiry, SessionStopReason,
+    SessionStreamState, StopController, StreamSlot, authorized_now, expiry_expired, recv_handshake,
+    send_control_best_effort, send_handshake, validate_live_session,
 };
 use crate::endpoint::TcpError;
-use crate::forward::forward_tcp_stream_with_send_window;
+use crate::forward::{ForwardError, forward_tcp_stream_with_send_window_and_expiry};
 use crate::policy::{
     BoundAddressStatus, BoundTcpListener, EffectiveBind, InterfaceLookup, OsInterfaceLookup,
     SourceDecision,
@@ -33,6 +33,8 @@ pub struct ConnectorOptions {
     pub session: SessionConfig,
     /// Local address lookup used to detect bind-address removal.
     pub interface_lookup: Arc<dyn InterfaceLookup>,
+    /// Suspend-aware authorization expiry guard for accept and forward paths.
+    pub expiry: Option<Arc<dyn SessionExpiry>>,
 }
 
 impl ConnectorOptions {
@@ -41,12 +43,19 @@ impl ConnectorOptions {
         Self {
             session,
             interface_lookup: Arc::new(OsInterfaceLookup),
+            expiry: None,
         }
     }
 
     /// Replace the local interface/address lookup.
     pub fn with_interface_lookup(mut self, lookup: Arc<dyn InterfaceLookup>) -> Self {
         self.interface_lookup = lookup;
+        self
+    }
+
+    /// Attach a suspend-aware authorization deadline guard.
+    pub fn with_expiry_guard(mut self, expiry: Arc<dyn SessionExpiry>) -> Self {
+        self.expiry = Some(expiry);
         self
     }
 }
@@ -102,6 +111,7 @@ struct ConnectorRuntime {
     generation: Generation,
     bind: EffectiveBind,
     config: SessionConfig,
+    expiry: Option<Arc<dyn SessionExpiry>>,
     limits: NegotiatedLimits,
     state: Arc<SessionStreamState>,
     cancel: CancellationToken,
@@ -133,6 +143,9 @@ impl ConnectorSession {
         options: ConnectorOptions,
     ) -> Result<Self, SessionError> {
         options.session.validate()?;
+        if expiry_expired(options.expiry.as_deref()) {
+            return Err(SessionError::Unauthorized);
+        }
         let permit = validate_live_session(&session, generation)?;
         let local_addr = listener.listener.local_addr()?;
         let limits = NegotiatedLimits::new(options.session.stream.max_data_payload)
@@ -147,6 +160,7 @@ impl ConnectorSession {
             generation,
             bind: listener.bind,
             config: options.session,
+            expiry: options.expiry,
             limits,
             state,
             cancel,
@@ -259,7 +273,7 @@ async fn connector_monitor_loop(rt: Arc<ConnectorRuntime>) {
             () = rt.cancel.cancelled() => return,
             _ = interval.tick() => {}
         }
-        if !authorized_now(&rt.session, &rt.permit, rt.generation) {
+        if !authorized_now(&rt.session, &rt.permit, rt.generation, rt.expiry.as_deref()) {
             rt.stop.request(SessionStopReason::SessionLost);
             return;
         }
@@ -289,7 +303,7 @@ async fn connector_accept_loop(rt: Arc<ConnectorRuntime>, listener: TcpListener)
         };
         match accepted {
             Ok((socket, peer)) => {
-                if !authorized_now(&rt.session, &rt.permit, rt.generation) {
+                if !authorized_now(&rt.session, &rt.permit, rt.generation, rt.expiry.as_deref()) {
                     rt.stop.request(SessionStopReason::SessionLost);
                     drop(socket);
                     break;
@@ -343,7 +357,7 @@ async fn run_connector_stream(
     socket: TcpStream,
     id: u64,
 ) -> Result<(), SessionError> {
-    if !authorized_now(&rt.session, &rt.permit, rt.generation) {
+    if !authorized_now(&rt.session, &rt.permit, rt.generation, rt.expiry.as_deref()) {
         rt.stop.request(SessionStopReason::SessionLost);
         return Err(SessionError::Unauthorized);
     }
@@ -435,7 +449,7 @@ async fn run_connector_stream(
             }
             let (tcp_read, tcp_write) = socket.into_split();
             let (outbound, inbound) = channel.into_io();
-            forward_tcp_stream_with_send_window(
+            match forward_tcp_stream_with_send_window_and_expiry(
                 tcp_read,
                 tcp_write,
                 inbound,
@@ -443,8 +457,17 @@ async fn run_connector_stream(
                 rt.config.stream,
                 receive_credit,
                 rt.cancel.clone(),
+                rt.expiry.clone(),
             )
-            .await?;
+            .await
+            {
+                Ok(()) => {}
+                Err(ForwardError::SessionExpired) => {
+                    rt.stop.request(SessionStopReason::SessionLost);
+                    return Err(SessionError::Unauthorized);
+                }
+                Err(error) => return Err(error.into()),
+            }
             Ok(())
         }
         Frame::OpenErr(code) => {

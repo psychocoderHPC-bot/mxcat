@@ -590,6 +590,12 @@ struct MultiSetup {
 
 impl MultiSetup {
     async fn new() -> Self {
+        Self::new_with_monotonic_clock(Arc::new(mxcat_runtime::SystemSuspendClock)).await
+    }
+
+    async fn new_with_monotonic_clock(
+        monotonic_clock: Arc<dyn mxcat_runtime::SuspendAwareClock>,
+    ) -> Self {
         let env = EngineEnv::new("loopback-multi");
         let hub = LoopbackHub::new();
         let listener_key = "curve-key-LISTENER1";
@@ -624,12 +630,14 @@ impl MultiSetup {
                 .collect();
             store.save_approvals(&approvals_for(&peers)).unwrap();
         }
-        let listener_engine = Arc::new(RuntimeEngine::with_backends(
+        let listener_engine = Arc::new(RuntimeEngine::with_backends_and_clocks(
             LoopbackBackend::new(
                 hub.clone(),
                 loopback_identity("@alice:example.org", "LISTENER1", listener_key),
             ),
             LoopbackRtcBackend::new(hub.clone(), "LISTENER1"),
+            Arc::new(mxcat_runtime::SystemClock),
+            monotonic_clock.clone(),
         ));
         let listener_cancel = CancellationToken::new();
         let listener_handle = spawn_engine_daemon(
@@ -651,12 +659,14 @@ impl MultiSetup {
                     .save_approvals(&approvals_for(&[("LISTENER1", &listener_fp)]))
                     .unwrap();
             }
-            let engine = Arc::new(RuntimeEngine::with_backends(
+            let engine = Arc::new(RuntimeEngine::with_backends_and_clocks(
                 LoopbackBackend::new(
                     hub.clone(),
                     loopback_identity("@alice:example.org", device, key),
                 ),
                 LoopbackRtcBackend::new(hub.clone(), device),
+                Arc::new(mxcat_runtime::SystemClock),
+                monotonic_clock.clone(),
             ));
             let cancel = CancellationToken::new();
             let handle = spawn_engine_daemon(
@@ -698,6 +708,206 @@ impl MultiSetup {
             assert_eq!(report.remaining_tasks, 0);
         }
     }
+}
+
+struct ManualSuspendClock {
+    now_ms: AtomicU64,
+}
+
+impl ManualSuspendClock {
+    fn new(now_ms: u64) -> Arc<Self> {
+        Arc::new(Self {
+            now_ms: AtomicU64::new(now_ms),
+        })
+    }
+
+    fn advance_ms(&self, delta_ms: u64) -> u64 {
+        self.now_ms.fetch_add(delta_ms, Ordering::SeqCst) + delta_ms
+    }
+}
+
+impl mxcat_runtime::SuspendAwareClock for ManualSuspendClock {
+    fn now_millis(&self) -> u64 {
+        self.now_ms.load(Ordering::SeqCst)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn suspend_clock_jump_expires_lease_before_new_admission_and_blocks_stale_io() {
+    async fn advance_until_discovery_done(
+        clock: &ManualSuspendClock,
+        client: &mut mxcat_runtime::IpcClient,
+        job: &str,
+    ) {
+        loop {
+            let state = status_jobs(client)
+                .await
+                .into_iter()
+                .find(|job_info| job_info.job == job)
+                .map(|job_info| job_info.state);
+            match state.as_deref() {
+                Some("registered") | Some("starting") => {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                Some("discovering") => {
+                    clock.advance_ms(100);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                _ => return,
+            }
+        }
+    }
+
+    let clock = ManualSuspendClock::new(10_000_000);
+    let setup = MultiSetup::new_with_monotonic_clock(clock.clone()).await;
+    let mut listener_client = setup.listener_client().await;
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let target_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = target_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buffer = [0u8; 1024];
+                while let Ok(count) = stream.read(&mut buffer).await {
+                    if count == 0 {
+                        break;
+                    }
+                    if stream.write_all(&buffer[..count]).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    // Clock stepping stops as soon as discovery resolves, so the control
+    // handshake runs with a frozen clock and cannot expire on slow CI.
+    start_listen_with_handshake(
+        &mut listener_client,
+        target_addr.port(),
+        10_000,
+        30_000,
+        60_000,
+        mxcat_runtime::ListenerModeWire::Exclusive,
+        None,
+    )
+    .await;
+    let _ = wait_for_job_state(&mut listener_client, "listening").await;
+
+    let mut connector1 = setup.connector_client(0).await;
+    let mut connector2 = setup.connector_client(1).await;
+    let bind_port1 = free_loopback_port().await;
+    let job1 = start_connect_with_wait(&mut connector1, bind_port1, 60_000).await;
+    advance_until_discovery_done(&clock, &mut connector1, &job1).await;
+    let (ready1, local1, peer1, path1) = wait_for_ready_event(&mut connector1, "connect").await;
+    assert_eq!(ready1, job1);
+    assert_eq!(peer1.as_deref(), Some("LISTENER1"));
+    assert_eq!(path1.as_deref(), Some("direct"));
+    let old_addr: std::net::SocketAddr = local1.expect("connector1 local").parse().unwrap();
+    let before = b"before-suspend".to_vec();
+    assert_eq!(tcp_roundtrip(old_addr, before.clone()).await, before);
+
+    // Open an idle stream that must not forward bytes after the jump.
+    let mut stale_stream = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::net::TcpStream::connect(old_addr),
+    )
+    .await
+    .expect("stale stream connect timeout")
+    .expect("stale stream connect");
+    let before_stream = b"before-stale-stream";
+    stale_stream.write_all(before_stream).await.unwrap();
+    let mut echoed = [0u8; 19];
+    tokio::time::timeout(Duration::from_secs(3), stale_stream.read_exact(&mut echoed))
+        .await
+        .expect("stale stream echo timeout")
+        .expect("stale stream echo read");
+    assert_eq!(&echoed, before_stream);
+
+    // Simulate an OS suspend: boottime advances past the heartbeat (10 s),
+    // suspect (15 s), and release (30 s) deadlines while tokio timers and wall
+    // time do not advance. The next admission must observe the expired
+    // exclusive lease before granting work, not return BUSY.
+    clock.advance_ms(40_000);
+
+    // Before any new actor message or IPC call, stale stream I/O and a stale
+    // local connect must fail closed on the suspend-aware lease deadline.
+    let _ = stale_stream.write_all(b"after-jump").await;
+    let mut stale_reply = [0u8; 10];
+    match tokio::time::timeout(Duration::from_secs(2), stale_stream.read(&mut stale_reply)).await {
+        Ok(Ok(0)) | Ok(Err(_)) => {}
+        Ok(Ok(count)) => panic!("stale stream forwarded {count} bytes after suspend jump"),
+        Err(_) => panic!("stale stream read hung after suspend jump"),
+    }
+    match tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::net::TcpStream::connect(old_addr),
+    )
+    .await
+    {
+        Ok(Ok(mut stream)) => {
+            let _ = stream.write_all(b"stale-connect").await;
+            let mut reply = [0u8; 13];
+            match tokio::time::timeout(Duration::from_secs(2), stream.read(&mut reply)).await {
+                Ok(Ok(0)) | Ok(Err(_)) => {}
+                Ok(Ok(count)) => {
+                    panic!("stale connect forwarded {count} bytes after suspend jump")
+                }
+                Err(_) => panic!("stale connect read hung after suspend jump"),
+            }
+        }
+        Ok(Err(_)) => {}
+        Err(_) => panic!("stale connect attempt hung after suspend jump"),
+    }
+
+    let bind_port2 = free_loopback_port().await;
+    let job2 = start_connect_with_wait(&mut connector2, bind_port2, 60_000).await;
+    advance_until_discovery_done(&clock, &mut connector2, &job2).await;
+    let (ready2, local2, peer2, path2) = wait_for_ready_event(&mut connector2, "connect").await;
+    assert_eq!(ready2, job2);
+    assert_eq!(peer2.as_deref(), Some("LISTENER1"));
+    assert_eq!(path2.as_deref(), Some("direct"));
+    let new_addr: std::net::SocketAddr = local2.expect("connector2 local").parse().unwrap();
+    let after = b"after-resume".to_vec();
+    assert_eq!(tcp_roundtrip(new_addr, after.clone()).await, after);
+
+    let old_error = wait_for_job_ended(&mut connector1, &job1, Duration::from_secs(3)).await;
+    assert!(
+        old_error.is_some(),
+        "expired connector session must fail instead of auto-reconnecting"
+    );
+    wait_until(Duration::from_secs(3), || async {
+        tokio::net::TcpStream::connect(old_addr).await.is_err()
+    })
+    .await;
+    assert!(
+        status_jobs(&mut connector1)
+            .await
+            .iter()
+            .all(|job| job.name != "foo"),
+        "stale connector job must be removed"
+    );
+    assert!(
+        status_jobs(&mut connector2)
+            .await
+            .iter()
+            .any(|job| job.name == "foo" && job.state == "active"),
+        "fresh connector session must stay active"
+    );
+    assert!(
+        status_jobs(&mut listener_client)
+            .await
+            .iter()
+            .any(|job| job.name == "foo"),
+        "listener stays alive after suspend expiry"
+    );
+
+    stop_named_job(&mut connector2).await;
+    stop_named_job(&mut listener_client).await;
+    target_task.abort();
+    setup.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

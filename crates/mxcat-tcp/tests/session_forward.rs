@@ -9,11 +9,12 @@
 mod session_common;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use mxcat_tcp::{
     ConnectorListener, ConnectorOptions, ConnectorSession, ListenerSession, MemoryTransport,
-    SessionConfig, SessionError, SessionStopReason, StreamTransport,
+    SessionConfig, SessionError, SessionExpiry, SessionStopReason, StreamTransport,
 };
 use session_common::{
     TestLookup, authorized_session, hash_bytes, loopback_bind, pin_literal_target, pseudo_random,
@@ -498,4 +499,176 @@ async fn connector_session_requires_live_matching_generation() {
     );
     assert!(matches!(result, Err(SessionError::Unauthorized)));
     assert_eq!(connector_transport.open_count(), 0);
+}
+
+struct ToggleExpiry {
+    expired: AtomicBool,
+}
+
+impl ToggleExpiry {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            expired: AtomicBool::new(false),
+        })
+    }
+
+    fn expire(&self) {
+        self.expired.store(true, Ordering::SeqCst);
+    }
+}
+
+impl SessionExpiry for ToggleExpiry {
+    fn is_expired(&self) -> bool {
+        self.expired.load(Ordering::SeqCst)
+    }
+}
+
+struct GuardedStack {
+    connector: ConnectorSession,
+    listener: ListenerSession,
+    local_addr: std::net::SocketAddr,
+    connector_guard: Arc<ToggleExpiry>,
+    listener_guard: Arc<ToggleExpiry>,
+    target_task: tokio::task::JoinHandle<()>,
+}
+
+impl GuardedStack {
+    async fn start(seed: u8) -> Self {
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
+        let target_addr = target_listener.local_addr().expect("target address");
+        let target_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = target_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    loop {
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(count) => {
+                                if stream.write_all(&buf[..count]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let (connector_transport, listener_transport) = MemoryTransport::pair();
+        let connector_transport = Arc::new(connector_transport);
+        let listener_transport = Arc::new(listener_transport);
+        let (connector_auth, _, generation) = authorized_session(seed, 1);
+        let (listener_auth, _, _) = authorized_session(seed.wrapping_add(1), 1);
+        let connector_guard = ToggleExpiry::new();
+        let listener_guard = ToggleExpiry::new();
+        let lookup = Arc::new(TestLookup::loopback());
+        let local_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind connector listener");
+        let connector_listener =
+            ConnectorListener::from_tokio(local_listener, loopback_bind(40100));
+        let connector = ConnectorSession::new(
+            Arc::clone(&connector_transport) as Arc<dyn StreamTransport>,
+            connector_listener,
+            connector_auth,
+            generation,
+            ConnectorOptions::new(fast_config())
+                .with_interface_lookup(Arc::clone(&lookup) as Arc<dyn mxcat_tcp::InterfaceLookup>)
+                .with_expiry_guard(Arc::clone(&connector_guard) as Arc<dyn SessionExpiry>),
+        )
+        .expect("connector session");
+        let local_addr = connector.local_addr();
+        let pin = pin_literal_target(target_addr, generation, Duration::from_secs(5));
+        let listener = ListenerSession::new_with_expiry(
+            Arc::clone(&listener_transport) as Arc<dyn StreamTransport>,
+            listener_auth,
+            generation,
+            loopback_bind(40101),
+            pin,
+            "127.0.0.1".parse().expect("loopback IP"),
+            fast_config(),
+            Some(Arc::clone(&listener_guard) as Arc<dyn SessionExpiry>),
+        )
+        .expect("listener session");
+        Self {
+            connector,
+            listener,
+            local_addr,
+            connector_guard,
+            listener_guard,
+            target_task,
+        }
+    }
+
+    async fn shutdown(self) {
+        self.connector.shutdown().await;
+        self.listener.shutdown().await;
+        self.target_task.abort();
+    }
+}
+
+async fn assert_no_stale_echo(mut stream: TcpStream, payload: &[u8]) {
+    let _ = stream.write_all(payload).await;
+    let mut reply = vec![0u8; payload.len()];
+    match tokio::time::timeout(Duration::from_secs(2), stream.read(&mut reply)).await {
+        Ok(Ok(0)) | Ok(Err(_)) => {}
+        Ok(Ok(count)) => panic!("stale I/O forwarded {count} bytes after expiry"),
+        Err(_) => panic!("stale I/O read hung after expiry"),
+    }
+}
+
+#[tokio::test]
+async fn connector_expiry_guard_blocks_stale_accept_before_invalidation() {
+    let stack = GuardedStack::start(30).await;
+    stack.connector_guard.expire();
+    if let Ok(stream) =
+        tokio::time::timeout(Duration::from_secs(1), TcpStream::connect(stack.local_addr))
+            .await
+            .expect("stale connect timed out")
+    {
+        assert_no_stale_echo(stream, b"stale-accept").await;
+    }
+    let reason = tokio::time::timeout(Duration::from_secs(2), stack.connector.wait_stopped())
+        .await
+        .expect("connector stop timed out");
+    assert_eq!(reason, SessionStopReason::SessionLost);
+    stack.shutdown().await;
+}
+
+#[tokio::test]
+async fn expiry_guards_block_existing_stream_forwarding() {
+    let stack = GuardedStack::start(32).await;
+    let mut stream = connect_with_timeout(stack.local_addr).await;
+    stream.write_all(b"before-expiry").await.expect("app write");
+    let mut echo = [0u8; 13];
+    stream.read_exact(&mut echo).await.expect("app read");
+    assert_eq!(&echo, b"before-expiry");
+
+    stack.connector_guard.expire();
+    assert_no_stale_echo(stream, b"stale-stream").await;
+    let reason = tokio::time::timeout(Duration::from_secs(2), stack.connector.wait_stopped())
+        .await
+        .expect("connector stop timed out");
+    assert_eq!(reason, SessionStopReason::SessionLost);
+    stack.shutdown().await;
+
+    let listener_stack = GuardedStack::start(34).await;
+    let mut stream = connect_with_timeout(listener_stack.local_addr).await;
+    stream.write_all(b"before-expiry").await.expect("app write");
+    let mut echo = [0u8; 13];
+    stream.read_exact(&mut echo).await.expect("app read");
+    assert_eq!(&echo, b"before-expiry");
+
+    listener_stack.listener_guard.expire();
+    assert_no_stale_echo(stream, b"stale-listener").await;
+    let reason = tokio::time::timeout(
+        Duration::from_secs(2),
+        listener_stack.listener.wait_stopped(),
+    )
+    .await
+    .expect("listener stop timed out");
+    assert_eq!(reason, SessionStopReason::SessionLost);
+    listener_stack.shutdown().await;
 }

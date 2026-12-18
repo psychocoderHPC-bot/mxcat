@@ -31,7 +31,10 @@ pub use endpoint::{
     parse_bind_endpoint, parse_port_value, parse_target_endpoint, resolve_connect_bind,
     resolve_listen_target,
 };
-pub use forward::{ForwardError, forward_tcp_stream, forward_tcp_stream_with_send_window};
+pub use forward::{
+    ForwardError, forward_tcp_stream, forward_tcp_stream_with_send_window,
+    forward_tcp_stream_with_send_window_and_expiry,
+};
 pub use memory::MemoryTransport;
 pub use policy::{
     BoundAddressStatus, BoundTcpListener, DEFAULT_TARGET_CONNECT_BUDGET, EffectiveBind,
@@ -42,7 +45,8 @@ pub use policy::{
 };
 pub use session::{
     ConnectorListener, ConnectorOptions, ConnectorSession, DEFAULT_MONITOR_INTERVAL,
-    DEFAULT_OPEN_DEADLINE, ListenerSession, SessionConfig, SessionError, SessionStopReason,
+    DEFAULT_OPEN_DEADLINE, ListenerSession, SessionConfig, SessionError, SessionExpiry,
+    SessionStopReason,
 };
 pub use stream_state::{
     CONTROL_RESERVE_BYTES, DAEMON_QUEUE_LIMIT, EndpointRole, FlowWindow, HIGH_WATER_DENOMINATOR,
