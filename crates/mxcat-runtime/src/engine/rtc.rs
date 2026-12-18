@@ -137,6 +137,8 @@ pub struct RtcSessionRequest {
     pub generation: mxcat_core::Generation,
     /// Validated local network policy.
     pub network_policy: mxcat_rtc::NetworkPolicy,
+    /// Explicit confirmation of the pre-gathering STUN/TURN disclosure.
+    pub network_consent: bool,
     /// Session channel/stream limits.
     pub limits: mxcat_rtc::SessionLimits,
     /// Optional Matrix TURN credentials fetched before allocation.
@@ -490,8 +492,9 @@ mod webrtc_impl {
 
     pub async fn create(request: RtcSessionRequest) -> Result<Arc<dyn RtcPeer>, EngineError> {
         let rtc_generation = mxcat_rtc::Generation::new(request.generation.get());
-        let mut config =
-            AdapterConfig::new(rtc_generation, request.network_policy).with_limits(request.limits);
+        let mut config = AdapterConfig::new(rtc_generation, request.network_policy)
+            .with_limits(request.limits)
+            .with_network_consent(request.network_consent);
         if let Some(provider) = request.turn_provider {
             config = config.with_turn_provider(provider);
         } else if let Some(credentials) = request.turn_credentials {
@@ -512,6 +515,9 @@ mod webrtc_impl {
             RtcError::RelayPropertyLost => {
                 EngineError::NoIcePath("relay-only selected path is not relayed".into())
             }
+            RtcError::NetworkDisclosureRequired => EngineError::NetworkDisclosureRequired(
+                "STUN/TURN network disclosure confirmation is required before gathering".into(),
+            ),
             RtcError::BackendUnavailable => {
                 EngineError::BackendUnavailable("WebRTC backend is unavailable".into())
             }

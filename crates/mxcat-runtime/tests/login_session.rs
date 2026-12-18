@@ -930,6 +930,7 @@ async fn device_code_login_persists_encrypted_session_and_unlock_restores() {
         turn: TurnModeWire::Off,
         relay_only: false,
         ip_family: IpFamilyWire::Auto,
+        network_consent: false,
     };
     let listen_request = ListenRequest {
         name: "foo".into(),

@@ -44,7 +44,7 @@ use super::verify::{VerificationDecision, run_verification_driver};
 use super::{EngineError, ipc_error_from_core_code, proto};
 use crate::clock::{MonotonicInstant, SuspendAwareClock, sleep_until_monotonic};
 use crate::daemon::{EngineContext, JobContext, JobEventSender, JobRole, JobSpec};
-use crate::ipc::{DiscoveryOffer as IpcDiscoveryOffer, IpcError, IpcResult};
+use crate::ipc::{DiscoveryOffer as IpcDiscoveryOffer, IpcError, IpcResult, ObservedCandidateInfo};
 use crate::store::{ApprovalState, AuditDecision, AuditLog, StateStore};
 
 /// Core commands delivered from non-job engine commands.
@@ -287,6 +287,7 @@ struct JobEntry {
     completion: Option<oneshot::Sender<Result<(), IpcError>>>,
     core_job_id: Option<CoreJobId>,
     cancel_requested: bool,
+    network_consent: bool,
 }
 
 struct ListenerService {
@@ -295,6 +296,7 @@ struct ListenerService {
     spec: ListenSpec,
     pin: ListenerTargetPin,
     bind: EffectiveBind,
+    network_consent: bool,
 }
 
 struct AttemptInfo {
@@ -303,6 +305,7 @@ struct AttemptInfo {
     service: core::ServiceName,
     selected_device: Option<core::DeviceId>,
     spec: ConnectSpec,
+    network_consent: bool,
 }
 
 struct GrantParams {
@@ -350,6 +353,8 @@ struct ConnectorInit {
     service: core::ServiceName,
     attempt_id: core::AttemptId,
     ice: core::IcePolicy,
+    network_consent: bool,
+    events: JobEventSender,
     handshake_timeout: Duration,
     heartbeat: Duration,
     lease_timeout: Duration,
@@ -366,6 +371,8 @@ struct ListenerInit {
     expected_fingerprint: mxcat_rtc::DtlsFingerprint,
     handshake_timeout: Duration,
     ice: core::IcePolicy,
+    network_consent: bool,
+    events: JobEventSender,
 }
 
 /// Lock-free suspend-aware deadline guard shared with TCP session tasks.
@@ -892,13 +899,27 @@ impl Actor {
             let _ = reply.send(Err(error.to_ipc_error()));
             return;
         }
-        let parsed = match &spec {
-            JobSpec::Listen(request) => {
-                proto::listen_request_to_spec(request).map(JobSpecParse::Listen)
-            }
-            JobSpec::Connect(request) => {
-                proto::connect_request_to_spec(request).map(JobSpecParse::Connect)
-            }
+        let (parsed, network_consent) = match &spec {
+            JobSpec::Listen(request) => match ensure_network_disclosure(&request.ice) {
+                Ok(consent) => (
+                    proto::listen_request_to_spec(request).map(JobSpecParse::Listen),
+                    consent,
+                ),
+                Err(error) => {
+                    let _ = reply.send(Err(error.to_ipc_error()));
+                    return;
+                }
+            },
+            JobSpec::Connect(request) => match ensure_network_disclosure(&request.ice) {
+                Ok(consent) => (
+                    proto::connect_request_to_spec(request).map(JobSpecParse::Connect),
+                    consent,
+                ),
+                Err(error) => {
+                    let _ = reply.send(Err(error.to_ipc_error()));
+                    return;
+                }
+            },
         };
         let parsed = match parsed {
             Ok(parsed) => parsed,
@@ -922,6 +943,7 @@ impl Actor {
                 completion: Some(reply),
                 core_job_id: None,
                 cancel_requested: false,
+                network_consent,
             },
         );
         {
@@ -1462,6 +1484,11 @@ impl Actor {
             ));
             return;
         }
+        let network_consent = self
+            .jobs
+            .get(&daemon_job_id)
+            .map(|job| job.network_consent)
+            .unwrap_or(false);
         self.listeners.insert(
             service.clone(),
             ListenerService {
@@ -1470,6 +1497,7 @@ impl Actor {
                 spec,
                 pin,
                 bind,
+                network_consent,
             },
         );
         events.ready(None, None, None);
@@ -1578,6 +1606,11 @@ impl Actor {
         if let Some(job) = self.jobs.get_mut(&daemon_job_id) {
             job.core_job_id = Some(core_job_id.clone());
         }
+        let network_consent = self
+            .jobs
+            .get(&daemon_job_id)
+            .map(|job| job.network_consent)
+            .unwrap_or(false);
         self.attempts.insert(
             attempt_id.clone(),
             AttemptInfo {
@@ -1586,6 +1619,7 @@ impl Actor {
                 service: service.clone(),
                 selected_device: selected_device.clone(),
                 spec,
+                network_consent,
             },
         );
         self.set_job_state(&daemon_job_id, "discovering");
@@ -1674,12 +1708,19 @@ impl Actor {
                 lease_expiry: None,
             },
         );
+        let events = self
+            .jobs
+            .get(&attempt.daemon_job_id)
+            .map(|job| job.events.clone())
+            .expect("connect job remains registered while attempt is active");
         let init = ConnectorInit {
             session_id,
             generation,
             service,
             attempt_id,
             ice: attempt.spec.ice.clone(),
+            network_consent: attempt.network_consent,
+            events,
             handshake_timeout: params.handshake_timeout,
             heartbeat: params.heartbeat,
             lease_timeout: params.lease_timeout,
@@ -3029,11 +3070,17 @@ impl Actor {
             }),
             None,
         );
-        let ice = self
-            .listeners
-            .get(&service)
-            .map(|listener| listener.spec.ice.clone())
-            .unwrap_or_default();
+        let Some((ice, network_consent, events)) = self.listeners.get(&service).map(|listener| {
+            let events = self
+                .jobs
+                .get(&listener.daemon_job_id)
+                .map(|job| job.events.clone())
+                .expect("listener job remains registered while listener is active");
+            (listener.spec.ice.clone(), listener.network_consent, events)
+        }) else {
+            log_inbound_protocol_drop(message, peer_device, "listener_service_missing");
+            return;
+        };
         let (cmd_tx, cmd_rx) = mpsc::channel(16);
         let pending_candidates = if let Some(entry) = self.sessions.get_mut(&session_id) {
             entry.cmd_tx = Some(cmd_tx.clone());
@@ -3072,6 +3119,8 @@ impl Actor {
             expected_fingerprint,
             handshake_timeout,
             ice,
+            network_consent,
+            events,
         };
         spawn_listener_driver(
             self.backend.clone(),
@@ -4335,6 +4384,18 @@ enum TurnRefreshOutcome {
     FailedClosed(String),
 }
 
+fn ensure_network_disclosure(ice: &crate::ipc::IcePolicyWire) -> Result<bool, EngineError> {
+    let disclosure = proto::network_disclosure_for_wire(ice)?;
+    if disclosure.requires_confirmation() && !ice.network_consent {
+        return Err(EngineError::NetworkDisclosureRequired(format!(
+            "configured STUN/TURN hosts require confirmation before gathering: {}",
+            disclosure.stun_hosts.join(", ")
+        )));
+    }
+    Ok(ice.network_consent)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn create_rtc_peer(
     backend: &SharedBackend,
     rtc: &SharedRtcBackend,
@@ -4342,9 +4403,16 @@ async fn create_rtc_peer(
     session_id: &CoreSessionId,
     generation: CoreGeneration,
     ice: &core::IcePolicy,
+    network_consent: bool,
     clock: &Arc<dyn mxcat_matrix::Clock>,
 ) -> Result<CreatedRtcPeer, EngineError> {
     let network_policy = proto::rtc_network_policy(ice)?;
+    let disclosure = network_policy.disclosure();
+    if disclosure.requires_confirmation() && !network_consent {
+        return Err(EngineError::NetworkDisclosureRequired(
+            "configured STUN/TURN hosts require confirmation before gathering".into(),
+        ));
+    }
     let relay_only = ice.is_relay_only();
     let mut turn = None;
     if ice.turn() == core::TurnMode::Matrix {
@@ -4380,6 +4448,7 @@ async fn create_rtc_peer(
         session_id: session_id.to_string(),
         generation,
         network_policy,
+        network_consent,
         limits: mxcat_rtc::SessionLimits::default(),
         turn_credentials: turn.as_ref().map(|turn| turn.lease.credentials.clone()),
         turn_provider: turn
@@ -4550,6 +4619,22 @@ async fn send_session_failure(
     }
 }
 
+fn observed_candidate_info(event: &mxcat_rtc::LocalCandidateEvent) -> ObservedCandidateInfo {
+    let candidate_type = match event.candidate_type {
+        mxcat_rtc::CandidateKind::Host => "host",
+        mxcat_rtc::CandidateKind::ServerReflexive => "srflx",
+        mxcat_rtc::CandidateKind::PeerReflexive => "prflx",
+        mxcat_rtc::CandidateKind::Relay => "relay",
+        mxcat_rtc::CandidateKind::Unknown => "unknown",
+    };
+    ObservedCandidateInfo {
+        candidate_type: candidate_type.to_owned(),
+        address: event.observed_address(),
+        port: event.observed_port(),
+        protocol: event.observed_protocol(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_candidate_pump(
     peer: Arc<dyn RtcPeer>,
@@ -4561,6 +4646,7 @@ fn spawn_candidate_pump(
     session_id: CoreSessionId,
     generation: CoreGeneration,
     attempt_id: core::AttemptId,
+    events: JobEventSender,
 ) {
     tokio::spawn(async move {
         let mut sent_candidates: u64 = 0;
@@ -4600,6 +4686,7 @@ fn spawn_candidate_pump(
                     if candidate.candidate.candidate.is_empty() {
                         continue;
                     }
+                    events.observed_candidate(observed_candidate_info(&candidate));
                     let message = proto::message_ice(
                         &to,
                         &service,
@@ -4842,6 +4929,7 @@ async fn run_connector_driver(
         &session_id,
         generation,
         &init.ice,
+        init.network_consent,
         &clock,
     )
     .await
@@ -4940,6 +5028,7 @@ async fn run_connector_driver(
         init.session_id.clone(),
         generation,
         init.attempt_id.clone(),
+        init.events.clone(),
     );
     let deadline = MonotonicInstant::after(monotonic_clock.as_ref(), init.handshake_timeout);
     tracing::debug!(
@@ -5808,6 +5897,7 @@ async fn run_listener_driver(
         &session_id,
         generation,
         &init.ice,
+        init.network_consent,
         &clock,
     )
     .await
@@ -5932,6 +6022,7 @@ async fn run_listener_driver(
         init.session_id.clone(),
         generation,
         init.attempt_id.clone(),
+        init.events.clone(),
     );
     let deadline = MonotonicInstant::after(monotonic_clock.as_ref(), init.handshake_timeout);
     tracing::debug!(

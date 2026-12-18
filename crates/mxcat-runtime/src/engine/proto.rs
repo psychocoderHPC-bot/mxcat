@@ -26,7 +26,8 @@ use mxcat_tcp::{EndpointSelectors, parse_allow_from, resolve_connect_bind, resol
 
 use super::EngineError;
 use crate::ipc::{
-    ConnectRequest, IcePolicyWire, IpFamilyWire, ListenRequest, ListenerModeWire, TurnModeWire,
+    ConnectRequest, IcePolicyWire, IpFamilyWire, ListenRequest, ListenerModeWire,
+    NetworkDisclosureInfo, TurnModeWire,
 };
 
 /// Maximum TTL used for service signaling messages (30 s).
@@ -842,4 +843,33 @@ pub fn rtc_network_policy(policy: &CoreIcePolicy) -> Result<mxcat_rtc::NetworkPo
     };
     mxcat_rtc::NetworkPolicy::new(stun, turn, policy.is_relay_only(), family)
         .map_err(|err| EngineError::Negotiation(err.to_string()))
+}
+
+/// Build the safe pre-gathering network disclosure for one wire ICE policy.
+pub fn network_disclosure_for_wire(
+    policy: &IcePolicyWire,
+) -> Result<NetworkDisclosureInfo, EngineError> {
+    let core_policy = ice_policy_from_wire(policy)?;
+    let network_policy = rtc_network_policy(&core_policy)?;
+    Ok(network_disclosure_from_policy(&network_policy))
+}
+
+/// Build the safe pre-gathering network disclosure for one validated RTC policy.
+pub fn network_disclosure_from_policy(policy: &mxcat_rtc::NetworkPolicy) -> NetworkDisclosureInfo {
+    let disclosure = policy.disclosure();
+    NetworkDisclosureInfo {
+        stun_hosts: disclosure.stun_servers().to_vec(),
+        turn_mode: match disclosure.turn_mode() {
+            mxcat_rtc::TurnMode::Off => TurnModeWire::Off,
+            mxcat_rtc::TurnMode::Matrix => TurnModeWire::Matrix,
+        },
+        relay_only: disclosure.relay_only(),
+        ip_family: match disclosure.ip_family() {
+            mxcat_rtc::IpFamily::Any => IpFamilyWire::Auto,
+            mxcat_rtc::IpFamily::V4 => IpFamilyWire::Ipv4,
+            mxcat_rtc::IpFamily::V6 => IpFamilyWire::Ipv6,
+        },
+        contacts_external: disclosure.requires_confirmation(),
+        observed_metadata: disclosure.observed_metadata(),
+    }
 }

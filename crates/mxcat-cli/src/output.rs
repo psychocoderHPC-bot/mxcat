@@ -13,6 +13,7 @@ use std::fmt::Write as _;
 use std::io::{self, IsTerminal, Write};
 
 use clap::CommandFactory;
+use mxcat_runtime::ObservedCandidateInfo;
 
 use crate::BINARY_NAME;
 use crate::args::Cli;
@@ -73,6 +74,8 @@ pub fn exit_status_for_error_code(code: &str) -> i32 {
         | "SOURCE_POLICY_REQUIRED"
         | "UNIMPLEMENTED_AUTH_FLAG"
         | "INVALID_SELECTOR"
+        | "NETWORK_DISCLOSURE_REQUIRED"
+        | "NETWORK_DISCLOSURE_DECLINED"
         | CONFIG_NOT_FOUND
         | CONFIG_INVALID
         | ENV_INVALID
@@ -140,6 +143,12 @@ pub fn recovery_for_error_code(code: &str) -> &'static str {
         }
         "UNIMPLEMENTED_AUTH_FLAG" | "INVALID_SELECTOR" => {
             "Check `mxcat --help` and use only supported options and selectors."
+        }
+        "NETWORK_DISCLOSURE_REQUIRED" => {
+            "Run `mxcat listen` or `mxcat connect` with a controlling terminal and confirm the STUN/TURN disclosure, or use `--no-stun --turn off` for host candidates only."
+        }
+        "NETWORK_DISCLOSURE_DECLINED" => {
+            "No STUN/TURN gathering or job was started. Re-run and confirm the disclosure, or configure `--no-stun --turn off` / explicit `--stun` hosts."
         }
         CONFIG_NOT_FOUND => "Fix the explicit config path or create the configuration file.",
         CONFIG_INVALID => {
@@ -419,11 +428,50 @@ pub struct StatusJob {
     pub bytes_in: u64,
     /// Total bytes sent to the peer.
     pub bytes_out: u64,
+    /// Observed local ICE candidates for local diagnostics.
+    pub observed_candidates: Vec<ObservedCandidateInfo>,
+}
+
+fn candidate_json(candidate: &ObservedCandidateInfo) -> String {
+    let mut fields = vec![format!(
+        "\"candidate_type\":{}",
+        json_string(&candidate.candidate_type)
+    )];
+    if let Some(address) = &candidate.address {
+        fields.push(format!("\"address\":{}", json_string(address)));
+    }
+    if let Some(port) = candidate.port {
+        fields.push(format!("\"port\":{port}"));
+    }
+    if let Some(protocol) = &candidate.protocol {
+        fields.push(format!("\"protocol\":{}", json_string(protocol)));
+    }
+    format!("{{{}}}", fields.join(","))
+}
+
+fn candidate_label(candidate: &ObservedCandidateInfo) -> String {
+    let mut label = candidate.candidate_type.clone();
+    if let Some(address) = &candidate.address {
+        label.push(':');
+        label.push_str(address);
+        if let Some(port) = candidate.port {
+            label.push(':');
+            label.push_str(&port.to_string());
+        }
+    } else if let Some(port) = candidate.port {
+        label.push(':');
+        label.push_str(&port.to_string());
+    }
+    if let Some(protocol) = &candidate.protocol {
+        label.push('/');
+        label.push_str(protocol);
+    }
+    label
 }
 
 impl StatusJob {
     fn to_json_object(&self) -> String {
-        format!(
+        let mut out = format!(
             r#"{{"job":{},"role":{},"name":{},"local_port":{},"service_port":{},"peer":{},"path":{},"state":{},"age_seconds":{},"streams":{},"bytes_in":{},"bytes_out":{}}}"#,
             json_string(&self.job),
             json_string(&self.role),
@@ -437,7 +485,18 @@ impl StatusJob {
             self.streams,
             self.bytes_in,
             self.bytes_out,
-        )
+        );
+        if !self.observed_candidates.is_empty() {
+            let candidates = self
+                .observed_candidates
+                .iter()
+                .map(candidate_json)
+                .collect::<Vec<_>>()
+                .join(",");
+            out.pop();
+            out.push_str(&format!(r#","observed_candidates":[{candidates}]}}"#));
+        }
+        out
     }
 }
 
@@ -483,7 +542,7 @@ impl StatusEvent {
         let header = paint(
             color,
             "1",
-            "JOB  ROLE  NAME  LOCAL_PORT  SERVICE_PORT  PEER  PATH  STATE  AGE_S  STREAMS  BYTES_IN  BYTES_OUT",
+            "JOB  ROLE  NAME  LOCAL_PORT  SERVICE_PORT  PEER  PATH  STATE  AGE_S  STREAMS  BYTES_IN  BYTES_OUT  OBSERVED_CANDIDATES",
         );
         let mut out = format!("{header}\n");
         for job in &self.jobs {
@@ -495,9 +554,18 @@ impl StatusEvent {
                 .map_or_else(|| "-".to_string(), |port| port.to_string());
             let peer = job.peer.as_deref().unwrap_or("-");
             let path = job.path.as_deref().unwrap_or("-");
+            let candidates = if job.observed_candidates.is_empty() {
+                "-".to_owned()
+            } else {
+                job.observed_candidates
+                    .iter()
+                    .map(candidate_label)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
             writeln!(
                 &mut out,
-                "{}  {}  {}  {}  {}  {}  {}  {}  {}  {}  {}  {}",
+                "{}  {}  {}  {}  {}  {}  {}  {}  {}  {}  {}  {}  {}",
                 job.job,
                 job.role,
                 job.name,
@@ -510,6 +578,7 @@ impl StatusEvent {
                 job.streams,
                 job.bytes_in,
                 job.bytes_out,
+                candidates,
             )
             .expect("writing to String cannot fail");
         }

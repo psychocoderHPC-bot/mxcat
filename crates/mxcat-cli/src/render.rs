@@ -266,6 +266,10 @@ pub fn render_ipc_result(result: IpcResult) -> CommandOutcome {
         IpcResult::JobAccepted { job, name, role } => {
             CommandOutcome::result("job", format!("accepted job {job} name {name} role {role}"))
         }
+        IpcResult::NetworkDisclosureRequired { disclosure } => CommandOutcome::result(
+            "network_disclosure",
+            disclosure.render_text().trim_end().to_owned(),
+        ),
         IpcResult::Status { jobs } => {
             let jobs = jobs
                 .into_iter()
@@ -282,6 +286,7 @@ pub fn render_ipc_result(result: IpcResult) -> CommandOutcome {
                     streams: job.streams,
                     bytes_in: job.bytes_in,
                     bytes_out: job.bytes_out,
+                    observed_candidates: job.observed_candidates,
                 })
                 .collect();
             CommandOutcome {

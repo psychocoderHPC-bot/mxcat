@@ -815,21 +815,104 @@ impl ForegroundKind {
     }
 }
 
+fn set_network_consent(request: &mut IpcRequest, consent: bool) {
+    match request {
+        IpcRequest::Listen { job } => job.ice.network_consent = consent,
+        IpcRequest::Connect { job } => job.ice.network_consent = consent,
+        _ => {}
+    }
+}
+
+/// Run one foreground job request, handling the daemon's pre-gathering
+/// STUN/TURN disclosure requirement through the supplied confirmation callback.
+///
+/// The daemon returns `NetworkDisclosureRequired` before any locked-store
+/// unlock, Matrix restore, job creation, or engine start; only an explicit
+/// affirmative answer resends the request with `network_consent = true`.
+/// Refusal or a missing controlling terminal returns an error without unlocking
+/// the store or starting a job, backend session, or network gathering.
+pub async fn start_foreground_job<F, Fut>(
+    client: &mut IpcClient,
+    request: &mut IpcRequest,
+    mut confirm: F,
+) -> Result<mxcat_runtime::IpcResult, ErrorEvent>
+where
+    F: FnMut(mxcat_runtime::NetworkDisclosureInfo) -> Fut,
+    Fut: std::future::Future<Output = io::Result<Option<bool>>>,
+{
+    let mut prompted = false;
+    loop {
+        let result = call_with_unlock(client, request.clone())
+            .await
+            .map_err(|error| render::error_event_from_ipc(&error))?;
+        if let mxcat_runtime::IpcResult::NetworkDisclosureRequired { disclosure } = result {
+            if prompted {
+                return Err(ErrorEvent::new(
+                    "NETWORK_DISCLOSURE_REQUIRED",
+                    "daemon still requires STUN/TURN disclosure confirmation after confirmation",
+                ));
+            }
+            prompted = true;
+            let detail = disclosure.render_text();
+            match confirm(disclosure).await {
+                Ok(Some(true)) => {
+                    set_network_consent(request, true);
+                    continue;
+                }
+                Ok(Some(false)) => {
+                    return Err(ErrorEvent::new(
+                        "NETWORK_DISCLOSURE_DECLINED",
+                        format!(
+                            "STUN/TURN network disclosure was declined; no job or network gathering was started\n{}",
+                            detail.trim_end()
+                        ),
+                    ));
+                }
+                Ok(None) => {
+                    return Err(ErrorEvent::new(
+                        "NETWORK_DISCLOSURE_REQUIRED",
+                        format!(
+                            "a controlling terminal is required to confirm the STUN/TURN network disclosure; no job or network gathering was started\n{}",
+                            detail.trim_end()
+                        ),
+                    ));
+                }
+                Err(error) => {
+                    return Err(ErrorEvent::new(
+                        "NETWORK_DISCLOSURE_REQUIRED",
+                        format!(
+                            "failed to read STUN/TURN disclosure confirmation ({}); no job or network gathering was started\n{}",
+                            error.kind(),
+                            detail.trim_end()
+                        ),
+                    ));
+                }
+            }
+        }
+        return Ok(result);
+    }
+}
+
 async fn run_foreground(
     client: &mut IpcClient,
-    request: IpcRequest,
+    mut request: IpcRequest,
     kind: ForegroundKind,
     output: &Output,
     quiet: bool,
     verbose: u8,
 ) -> i32 {
-    let (job, _name, _role) = match call_with_unlock(client, request).await {
-        Ok(mxcat_runtime::IpcResult::JobAccepted { job, name, role }) => (job, name, role),
-        Ok(other) => return emit_outcome(output, render::render_ipc_result(other)),
-        Err(error) => {
-            let event = render::error_event_from_ipc(&error);
-            return write_stderr_error(output, &event);
-        }
+    let accepted = match start_foreground_job(client, &mut request, |disclosure| {
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        async move { client::prompt_network_disclosure(&disclosure.render_text(), cancel).await }
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(event) => return write_stderr_error(output, &event),
+    };
+    let (job, _name, _role) = match accepted {
+        mxcat_runtime::IpcResult::JobAccepted { job, name, role } => (job, name, role),
+        other => return emit_outcome(output, render::render_ipc_result(other)),
     };
 
     let mut attached = false;
@@ -1121,5 +1204,6 @@ fn ice_policy_wire(ice: &IcePolicy) -> IcePolicyWire {
             IceFamily::Ipv4 => IpFamilyWire::Ipv4,
             IceFamily::Ipv6 => IpFamilyWire::Ipv6,
         },
+        network_consent: false,
     }
 }

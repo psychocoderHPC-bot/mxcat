@@ -143,6 +143,9 @@ pub enum EngineError {
     /// No usable ICE path or relay-only property lost.
     #[error("no permitted ICE path: {0}")]
     NoIcePath(String),
+    /// STUN/TURN gathering requires explicit pre-gathering disclosure consent.
+    #[error("STUN/TURN network disclosure confirmation is required: {0}")]
+    NetworkDisclosureRequired(String),
     /// Local socket failure.
     #[error("local socket failure: {0}")]
     LocalSocket(String),
@@ -320,6 +323,13 @@ impl EngineError {
                 ExitStatus::NegotiationOrNetwork,
                 true,
                 "Configure a reachable STUN or Matrix TURN path and retry.",
+            ),
+            Self::NetworkDisclosureRequired(message) => ipc(
+                "NETWORK_DISCLOSURE_REQUIRED",
+                message,
+                ExitStatus::InvalidInput,
+                false,
+                "Review and confirm the STUN/TURN disclosure on a controlling terminal, or use `--no-stun --turn off` for host candidates only.",
             ),
             Self::LocalSocket(message) => ipc(
                 "LOCAL_SOCKET_FAILURE",

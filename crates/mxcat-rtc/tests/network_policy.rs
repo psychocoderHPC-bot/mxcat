@@ -442,3 +442,108 @@ fn credentials_debug_is_redacted() {
     assert!(text.contains("redacted"));
     assert!(!text.contains("turn-secret"));
 }
+
+#[test]
+fn disclosure_lists_configured_hosts_and_metadata_exposure() {
+    let default = NetworkPolicy::default().disclosure();
+    assert_eq!(default.stun_servers(), [DEFAULT_STUN_URI.to_owned()]);
+    assert_eq!(default.turn_mode(), TurnMode::Off);
+    assert!(!default.relay_only());
+    assert!(default.requires_confirmation());
+    let metadata = default.observed_metadata().join("\n");
+    assert!(metadata.contains("public source IP address"), "{metadata}");
+    assert!(metadata.contains("source UDP port"), "{metadata}");
+    assert!(metadata.contains("request timing"), "{metadata}");
+    assert!(
+        metadata.contains("server-reflexive candidates"),
+        "{metadata}"
+    );
+    assert!(!metadata.contains("TURN provider"), "{metadata}");
+
+    let custom = NetworkPolicy::from_stun_uris(
+        ["stun:stun.example.org:3478", "stun:[fd00::10]:3478"],
+        TurnMode::Matrix,
+        true,
+        IpFamily::V4,
+    );
+    assert!(custom.is_err(), "relay-only with explicit stun rejected");
+    let custom = NetworkPolicy::from_stun_uris(
+        ["stun:stun.example.org:3478", "stun:192.0.2.10:3478"],
+        TurnMode::Matrix,
+        false,
+        IpFamily::Any,
+    )
+    .unwrap()
+    .disclosure();
+    assert_eq!(
+        custom.stun_servers(),
+        [
+            "stun:stun.example.org:3478".to_owned(),
+            "stun:192.0.2.10:3478".to_owned()
+        ]
+    );
+    assert_eq!(custom.turn_mode(), TurnMode::Matrix);
+    assert!(custom.requires_confirmation());
+    let metadata = custom.observed_metadata().join("\n");
+    assert!(
+        metadata.contains("Matrix TURN relay candidates"),
+        "{metadata}"
+    );
+    assert!(
+        metadata.contains("relayed traffic volume and endpoints"),
+        "{metadata}"
+    );
+    assert!(
+        metadata.contains("GET /_matrix/client/v3/voip/turnServer"),
+        "{metadata}"
+    );
+    assert!(!metadata.contains("stun.cloudflare.com"), "{metadata}");
+
+    let host_only =
+        NetworkPolicy::new(StunOption::Disabled, TurnMode::Off, false, IpFamily::Any).unwrap();
+    let host_only = host_only.disclosure();
+    assert!(host_only.stun_servers().is_empty());
+    assert!(!host_only.requires_confirmation());
+    let metadata = host_only.observed_metadata().join("\n");
+    assert!(metadata.contains("Local host candidates"), "{metadata}");
+    assert!(!metadata.contains("configured STUN service"), "{metadata}");
+    assert!(!metadata.contains("Matrix TURN relay"), "{metadata}");
+
+    let relay_only =
+        NetworkPolicy::new(StunOption::Disabled, TurnMode::Matrix, true, IpFamily::Any).unwrap();
+    let relay_only = relay_only.disclosure();
+    assert!(relay_only.stun_servers().is_empty());
+    assert!(relay_only.relay_only());
+    assert_eq!(relay_only.turn_mode(), TurnMode::Matrix);
+    assert!(relay_only.requires_confirmation());
+}
+
+#[test]
+fn local_candidate_event_exposes_observed_ip_port_and_protocol() {
+    let event = mxcat_rtc::LocalCandidateEvent {
+        generation: mxcat_rtc::Generation::new(1),
+        candidate: mxcat_rtc::CandidateInit {
+            candidate: "candidate:1 1 udp 2122260223 192.0.2.44 40000 typ srflx".to_owned(),
+            ..mxcat_rtc::CandidateInit::default()
+        },
+        candidate_type: mxcat_rtc::CandidateKind::ServerReflexive,
+        address: None,
+        port: None,
+        protocol: None,
+        relay_protocol: None,
+        url: None,
+    };
+    assert_eq!(event.observed_address().as_deref(), Some("192.0.2.44"));
+    assert_eq!(event.observed_port(), Some(40000));
+    assert_eq!(event.observed_protocol().as_deref(), Some("udp"));
+
+    let explicit = mxcat_rtc::LocalCandidateEvent {
+        address: Some("198.51.100.7".to_owned()),
+        port: Some(5349),
+        protocol: Some("TCP".to_owned()),
+        ..event
+    };
+    assert_eq!(explicit.observed_address().as_deref(), Some("198.51.100.7"));
+    assert_eq!(explicit.observed_port(), Some(5349));
+    assert_eq!(explicit.observed_protocol().as_deref(), Some("TCP"));
+}

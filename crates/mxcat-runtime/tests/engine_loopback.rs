@@ -196,6 +196,7 @@ async fn start_listen_with_handshake(
             turn: mxcat_runtime::TurnModeWire::Off,
             relay_only: false,
             ip_family: mxcat_runtime::IpFamilyWire::Auto,
+            network_consent: false,
         },
     };
     match client
@@ -541,6 +542,7 @@ async fn start_connect_with_wait(
             turn: mxcat_runtime::TurnModeWire::Off,
             relay_only: false,
             ip_family: mxcat_runtime::IpFamilyWire::Auto,
+            network_consent: false,
         },
     };
     match client
@@ -3068,6 +3070,7 @@ async fn trust_change_persistence_failure_poisons_and_stops_admissions() {
             turn: mxcat_runtime::TurnModeWire::Off,
             relay_only: false,
             ip_family: mxcat_runtime::IpFamilyWire::Auto,
+            network_consent: false,
         },
     };
     let failed_job = match client
@@ -3933,6 +3936,140 @@ async fn listener_buffers_early_candidates_and_preserves_order() {
         "listener must apply early buffered candidates in signaling order"
     );
     assert!(setup.hub.remote_candidates_applied("CONNECTOR1") > 0);
+    stop_named_job(&mut connector_client).await;
+    stop_named_job(&mut listener_client).await;
+    drop(target_listener);
+    setup.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn status_reports_observed_local_candidates_with_ip_and_port() {
+    let setup = PairSetup::new(true).await;
+    setup.hub.emit_local_candidate_events("LISTENER1");
+    setup.hub.emit_local_candidate_events("CONNECTOR1");
+    let mut listener_client = setup.listener_client().await;
+    let mut connector_client = setup.connector_client().await;
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let (_connect_job, _local_addr) = establish_session(
+        &mut listener_client,
+        &mut connector_client,
+        target_addr.port(),
+        100,
+        500,
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let jobs = status_jobs(&mut listener_client).await;
+        if let Some(job) = jobs.iter().find(|job| job.role == "listener")
+            && let Some(candidate) = job.observed_candidates.first()
+        {
+            assert_eq!(candidate.candidate_type, "host");
+            assert_eq!(candidate.address.as_deref(), Some("127.0.0.1"));
+            assert_eq!(candidate.port, Some(40000));
+            assert_eq!(candidate.protocol.as_deref(), Some("udp"));
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "listener status never reported observed local candidate"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    stop_named_job(&mut connector_client).await;
+    stop_named_job(&mut listener_client).await;
+    drop(target_listener);
+    setup.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn status_redacts_observed_candidates_for_non_owner_connection() {
+    let setup = PairSetup::new(true).await;
+    setup.hub.emit_local_candidate_events("LISTENER1");
+    setup.hub.emit_local_candidate_events("CONNECTOR1");
+    let mut listener_client = setup.listener_client().await;
+    let mut connector_client = setup.connector_client().await;
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let (_connect_job, _local_addr) = establish_session(
+        &mut listener_client,
+        &mut connector_client,
+        target_addr.port(),
+        100,
+        500,
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let owner_job = loop {
+        let jobs = status_jobs(&mut listener_client).await;
+        if let Some(job) = jobs.iter().find(|job| job.role == "listener")
+            && let Some(candidate) = job.observed_candidates.first()
+        {
+            assert_eq!(candidate.candidate_type, "host");
+            assert_eq!(candidate.address.as_deref(), Some("127.0.0.1"));
+            assert_eq!(candidate.port, Some(40000));
+            assert_eq!(candidate.protocol.as_deref(), Some("udp"));
+            break job.job.clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "owner status never reported observed local candidate"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+
+    // A second same-UID connection sees the job row but not candidate address details.
+    let mut observer = setup.listener_client().await;
+    let jobs = status_jobs(&mut observer).await;
+    let observed = jobs
+        .iter()
+        .find(|job| job.job == owner_job)
+        .expect("non-owner status still lists the job");
+    let candidate = observed
+        .observed_candidates
+        .first()
+        .expect("redacted candidate type remains visible");
+    assert_eq!(candidate.candidate_type, "host");
+    assert_eq!(candidate.address, None);
+    assert_eq!(candidate.port, None);
+    assert_eq!(candidate.protocol, None);
+
+    // The single-job status selector applies the same owner scoping.
+    let selected = match observer
+        .call(IpcRequest::Status {
+            job: Some(owner_job.clone()),
+        })
+        .await
+        .expect("selected status")
+    {
+        IpcResult::Status { jobs } => jobs,
+        other => panic!("expected status, got {other:?}"),
+    };
+    let selected = selected.first().expect("selected job row");
+    assert_eq!(selected.job, owner_job);
+    assert_eq!(selected.observed_candidates[0].address, None);
+    assert_eq!(selected.observed_candidates[0].port, None);
+    assert_eq!(selected.observed_candidates[0].protocol, None);
+
+    let owner_selected = match listener_client
+        .call(IpcRequest::Status {
+            job: Some(owner_job),
+        })
+        .await
+        .expect("owner selected status")
+    {
+        IpcResult::Status { jobs } => jobs,
+        other => panic!("expected status, got {other:?}"),
+    };
+    let owner_candidate = owner_selected[0]
+        .observed_candidates
+        .first()
+        .expect("owner selected candidate");
+    assert_eq!(owner_candidate.address.as_deref(), Some("127.0.0.1"));
+    assert_eq!(owner_candidate.port, Some(40000));
+    assert_eq!(owner_candidate.protocol.as_deref(), Some("udp"));
+
     stop_named_job(&mut connector_client).await;
     stop_named_job(&mut listener_client).await;
     drop(target_listener);

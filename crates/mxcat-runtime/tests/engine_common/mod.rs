@@ -2170,6 +2170,7 @@ pub fn listen_request(
             turn: mxcat_runtime::TurnModeWire::Off,
             relay_only: false,
             ip_family: mxcat_runtime::IpFamilyWire::Auto,
+            network_consent: false,
         },
     }
 }
@@ -2195,6 +2196,7 @@ pub fn connect_request(
             turn: mxcat_runtime::TurnModeWire::Off,
             relay_only: false,
             ip_family: mxcat_runtime::IpFamilyWire::Auto,
+            network_consent: false,
         },
     }
 }

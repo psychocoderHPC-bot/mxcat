@@ -28,6 +28,7 @@ use mxcat_cli::output::{
     exit_status_for_error_code, man_page, prompt_destination, recovery_for_error_code,
     write_completion, write_man_page,
 };
+use mxcat_runtime::{IpFamilyWire, NetworkDisclosureInfo, ObservedCandidateInfo, TurnModeWire};
 use serde_json::Value;
 
 struct TempDir {
@@ -910,6 +911,7 @@ fn json_events_schema_and_error_mapping() {
         streams: 2,
         bytes_in: 100,
         bytes_out: 200,
+        observed_candidates: Vec::new(),
     }]);
     let parsed: Value = serde_json::from_str(&status.to_json_line()).expect("status JSON");
     assert_eq!(parsed["schema"], 1);
@@ -1008,6 +1010,7 @@ fn no_color_and_output_separation() {
         streams: 0,
         bytes_in: 0,
         bytes_out: 0,
+        observed_candidates: Vec::new(),
     }]);
     let result = ResultEvent::new("trust", "pinned WORK_ID");
 
@@ -1378,4 +1381,106 @@ server_enforced = true
     );
     let error = resolve_err(&login, &[(ENV_CONFIG, path_str(&unknown_field))]);
     assert_eq!(error.code(), CONFIG_INVALID);
+}
+
+#[test]
+fn network_disclosure_rendering_and_status_observed_candidates() {
+    let disclosure = NetworkDisclosureInfo {
+        stun_hosts: vec![
+            "stun:stun.example.org:3478".to_owned(),
+            "stun:192.0.2.10:3478".to_owned(),
+        ],
+        turn_mode: TurnModeWire::Matrix,
+        relay_only: false,
+        ip_family: IpFamilyWire::Auto,
+        contacts_external: true,
+        observed_metadata: vec![
+            "The configured STUN service observes your public source IP address, source UDP port, and request timing."
+                .to_owned(),
+            "Matrix TURN relay candidates expose relay IP addresses and ports; the TURN provider sees relayed traffic volume and endpoints."
+                .to_owned(),
+        ],
+    };
+    assert!(disclosure.requires_confirmation());
+    let text = disclosure.render_text();
+    assert!(text.contains("stun:stun.example.org:3478"), "{text}");
+    assert!(text.contains("stun:192.0.2.10:3478"), "{text}");
+    assert!(!text.contains("cloudflare"), "{text}");
+    assert!(text.contains("homeserver-provided Matrix relay"), "{text}");
+    assert!(text.contains("public source IP address"), "{text}");
+    assert!(text.contains("source UDP port"), "{text}");
+    assert!(text.contains("request timing"), "{text}");
+    assert!(
+        text.contains("relayed traffic volume and endpoints"),
+        "{text}"
+    );
+    assert!(
+        text.contains("refusal starts no network gathering"),
+        "{text}"
+    );
+
+    let host_only = NetworkDisclosureInfo {
+        stun_hosts: Vec::new(),
+        turn_mode: TurnModeWire::Off,
+        relay_only: false,
+        ip_family: IpFamilyWire::Auto,
+        contacts_external: false,
+        observed_metadata: vec!["Local host candidates expose local interface IP addresses and UDP ports to the direct peer.".to_owned()],
+    };
+    assert!(!host_only.requires_confirmation());
+    let text = host_only.render_text();
+    assert!(text.contains("none (standalone STUN disabled)"), "{text}");
+    assert!(
+        text.contains("No external STUN/TURN host is configured"),
+        "{text}"
+    );
+
+    let status = StatusEvent::new(vec![StatusJob {
+        job: "c7".to_string(),
+        role: "connector".to_string(),
+        name: "foo".to_string(),
+        local_port: Some(8080),
+        service_port: Some(4096),
+        peer: Some("WORK_ID".to_string()),
+        path: Some("direct".to_string()),
+        state: "active".to_string(),
+        age_seconds: 42,
+        streams: 2,
+        bytes_in: 100,
+        bytes_out: 200,
+        observed_candidates: vec![ObservedCandidateInfo {
+            candidate_type: "srflx".to_owned(),
+            address: Some("203.0.113.9".to_owned()),
+            port: Some(41234),
+            protocol: Some("udp".to_owned()),
+        }],
+    }]);
+    let parsed: Value = serde_json::from_str(&status.to_json_line()).expect("status JSON");
+    assert_eq!(parsed["schema"], 1);
+    assert_eq!(parsed["event"], "status");
+    assert_eq!(parsed["jobs"][0]["job"], "c7");
+    assert_eq!(
+        parsed["jobs"][0]["observed_candidates"][0]["candidate_type"],
+        "srflx"
+    );
+    assert_eq!(
+        parsed["jobs"][0]["observed_candidates"][0]["address"],
+        "203.0.113.9"
+    );
+    assert_eq!(parsed["jobs"][0]["observed_candidates"][0]["port"], 41234);
+    assert_eq!(
+        parsed["jobs"][0]["observed_candidates"][0]["protocol"],
+        "udp"
+    );
+    let human = status.render_human(false);
+    assert!(human.contains("OBSERVED_CANDIDATES"), "{human}");
+    assert!(human.contains("srflx:203.0.113.9:41234/udp"), "{human}");
+
+    // Status without observed candidates keeps the previous schema-1 shape.
+    let no_candidates = StatusEvent::new(vec![StatusJob {
+        observed_candidates: Vec::new(),
+        ..status.jobs[0].clone()
+    }]);
+    let parsed: Value = serde_json::from_str(&no_candidates.to_json_line()).expect("status JSON");
+    assert!(parsed["jobs"][0].get("observed_candidates").is_none());
 }
