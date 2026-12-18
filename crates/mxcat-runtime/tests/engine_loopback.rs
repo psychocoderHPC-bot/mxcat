@@ -3,7 +3,7 @@
 
 mod engine_common;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -213,6 +213,287 @@ async fn tcp_roundtrip(addr: std::net::SocketAddr, payload: Vec<u8>) -> Vec<u8> 
         .expect("roundtrip timeout")
         .expect("roundtrip orderly EOF");
     response
+}
+
+async fn http_get(addr: std::net::SocketAddr, path: &str) -> (String, Vec<u8>) {
+    let mut app =
+        tokio::time::timeout(Duration::from_secs(3), tokio::net::TcpStream::connect(addr))
+            .await
+            .expect("asset connect timeout")
+            .expect("asset connect local");
+    let request = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    app.write_all(request.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), app.read_to_end(&mut response))
+        .await
+        .expect("asset response timeout")
+        .expect("asset response read");
+    let split = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("HTTP header terminator")
+        + 4;
+    let headers = String::from_utf8(response[..split].to_vec()).expect("utf8 HTTP headers");
+    (headers, response[split..].to_vec())
+}
+
+fn decode_chunked(mut body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let line_end = body
+            .windows(2)
+            .position(|window| window == b"\r\n")
+            .expect("chunk size line terminator");
+        let size_text = std::str::from_utf8(&body[..line_end]).expect("chunk size utf8");
+        let size = usize::from_str_radix(size_text.trim(), 16).expect("hex chunk size");
+        body = &body[line_end + 2..];
+        if size == 0 {
+            assert_eq!(body, b"\r\n", "missing terminal chunk terminator");
+            break;
+        }
+        assert!(body.len() >= size + 2, "chunk payload truncated");
+        out.extend_from_slice(&body[..size]);
+        assert_eq!(&body[size..size + 2], b"\r\n", "chunk payload terminator");
+        body = &body[size + 2..];
+    }
+    out
+}
+
+fn masked_ws_frame(opcode: u8, payload: &[u8], mask: [u8; 4]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(14 + payload.len());
+    frame.push(0x80 | (opcode & 0x0F));
+    if payload.len() <= 125 {
+        frame.push(0x80 | u8::try_from(payload.len()).expect("short client frame length fits u8"));
+    } else if payload.len() <= usize::from(u16::MAX) {
+        frame.push(0x80 | 126);
+        frame.extend_from_slice(
+            &u16::try_from(payload.len())
+                .expect("medium client frame length fits u16")
+                .to_be_bytes(),
+        );
+    } else {
+        frame.push(0x80 | 127);
+        frame.extend_from_slice(
+            &u64::try_from(payload.len())
+                .expect("client frame length fits u64")
+                .to_be_bytes(),
+        );
+    }
+    frame.extend_from_slice(&mask);
+    for (index, byte) in payload.iter().enumerate() {
+        frame.push(byte ^ mask[index % 4]);
+    }
+    frame
+}
+
+async fn read_ws_server_frame(stream: &mut tokio::net::TcpStream) -> (u8, Vec<u8>) {
+    let mut head = [0u8; 2];
+    tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut head))
+        .await
+        .expect("WebSocket frame header timeout")
+        .expect("WebSocket frame header");
+    assert_eq!(head[0] & 0x80, 0x80, "server frame must set FIN");
+    assert_eq!(head[0] & 0x70, 0, "server frame RSV bits must be zero");
+    assert_eq!(head[1] & 0x80, 0, "server frames must not be masked");
+    let opcode = head[0] & 0x0F;
+    let payload_len = match head[1] & 0x7F {
+        length @ 0..=125 => usize::from(length),
+        126 => {
+            let mut bytes = [0u8; 2];
+            tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut bytes))
+                .await
+                .expect("WebSocket extended length timeout")
+                .expect("WebSocket extended length");
+            usize::from(u16::from_be_bytes(bytes))
+        }
+        127 => {
+            let mut bytes = [0u8; 8];
+            tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut bytes))
+                .await
+                .expect("WebSocket long length timeout")
+                .expect("WebSocket long length");
+            usize::try_from(u64::from_be_bytes(bytes)).expect("server frame length fits usize")
+        }
+        _ => unreachable!("7-bit WebSocket length field is at most 127"),
+    };
+    let mut payload = vec![0u8; payload_len];
+    tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut payload))
+        .await
+        .expect("WebSocket payload timeout")
+        .expect("WebSocket payload");
+    (opcode, payload)
+}
+
+async fn websocket_connect(
+    addr: std::net::SocketAddr,
+    path: &str,
+    key: &str,
+) -> tokio::net::TcpStream {
+    let mut app =
+        tokio::time::timeout(Duration::from_secs(3), tokio::net::TcpStream::connect(addr))
+            .await
+            .expect("WebSocket connect timeout")
+            .expect("WebSocket connect local");
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    app.write_all(request.as_bytes()).await.unwrap();
+    let mut headers = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        tokio::time::timeout(Duration::from_secs(3), app.read_exact(&mut byte))
+            .await
+            .expect("WebSocket handshake timeout")
+            .expect("WebSocket handshake read");
+        headers.push(byte[0]);
+        if headers.len() >= 4 && headers[headers.len() - 4..] == *b"\r\n\r\n" {
+            break;
+        }
+        assert!(headers.len() < 16 * 1024, "WebSocket handshake too large");
+    }
+    let text = String::from_utf8(headers).expect("utf8 WebSocket handshake");
+    assert!(
+        text.starts_with("HTTP/1.1 101 Switching Protocols\r\n"),
+        "unexpected WebSocket status: {text}"
+    );
+    let expected_accept = format!(
+        "Sec-WebSocket-Accept: {}\r\n",
+        http_ws::websocket_accept(key)
+    );
+    assert!(
+        text.contains(&expected_accept),
+        "missing WebSocket accept header: {text}"
+    );
+    app
+}
+
+async fn wait_for_job_streams(
+    label: &str,
+    client: &mut mxcat_runtime::IpcClient,
+    expected: u32,
+    timeout: Duration,
+) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let jobs = status_jobs(client).await;
+        if let Some(job) = jobs.iter().find(|job| job.name == "foo")
+            && job.streams == expected
+        {
+            return;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "{label}: timed out waiting for {expected} active streams; jobs={jobs:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn wait_for_atomic(label: &str, counter: &AtomicUsize, expected: usize, timeout: Duration) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let value = counter.load(Ordering::SeqCst);
+        if value == expected {
+            return;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "{label}: expected {expected}, observed {value}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn stop_named_job(client: &mut mxcat_runtime::IpcClient) {
+    let stopped = client
+        .call(IpcRequest::Stop {
+            selector: mxcat_runtime::StopSelectorWire::Name { name: "foo".into() },
+        })
+        .await
+        .unwrap();
+    assert!(matches!(stopped, IpcResult::Stopped { .. }));
+}
+
+struct BlockedTarget {
+    addr: std::net::SocketAddr,
+    blocked: Arc<AtomicUsize>,
+    echoed: Arc<AtomicUsize>,
+    blocked_streams: Arc<tokio::sync::Mutex<Vec<tokio::net::TcpStream>>>,
+    echo_mode: Arc<AtomicBool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl BlockedTarget {
+    async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let blocked = Arc::new(AtomicUsize::new(0));
+        let echoed = Arc::new(AtomicUsize::new(0));
+        let blocked_streams =
+            Arc::new(tokio::sync::Mutex::new(Vec::<tokio::net::TcpStream>::new()));
+        let echo_mode = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn({
+            let blocked = Arc::clone(&blocked);
+            let echoed = Arc::clone(&echoed);
+            let blocked_streams = Arc::clone(&blocked_streams);
+            let echo_mode = Arc::clone(&echo_mode);
+            async move {
+                let mut echoes = tokio::task::JoinSet::new();
+                loop {
+                    tokio::select! {
+                        biased;
+                        accepted = listener.accept() => {
+                            let Ok((mut stream, _)) = accepted else { break; };
+                            if echo_mode.load(Ordering::SeqCst) {
+                                echoed.fetch_add(1, Ordering::SeqCst);
+                                echoes.spawn(async move {
+                                    let mut buffer = [0u8; 1024];
+                                    loop {
+                                        match stream.read(&mut buffer).await {
+                                            Ok(0) => break,
+                                            Ok(count) => {
+                                                if stream.write_all(&buffer[..count]).await.is_err() {
+                                                    break;
+                                                }
+                                            }
+                                            Err(_) => break,
+                                        }
+                                    }
+                                    let _ = stream.shutdown().await;
+                                });
+                            } else {
+                                blocked.fetch_add(1, Ordering::SeqCst);
+                                blocked_streams.lock().await.push(stream);
+                            }
+                        }
+                        Some(_) = echoes.join_next(), if !echoes.is_empty() => {}
+                    }
+                }
+                echoes.abort_all();
+            }
+        });
+        Self {
+            addr,
+            blocked,
+            echoed,
+            blocked_streams,
+            echo_mode,
+            task,
+        }
+    }
+
+    async fn release_blocked(&self) {
+        self.echo_mode.store(true, Ordering::SeqCst);
+        self.blocked_streams.lock().await.clear();
+    }
+
+    async fn shutdown(self) {
+        self.task.abort();
+        let _ = self.task.await;
+        self.blocked_streams.lock().await.clear();
+    }
 }
 
 async fn start_connect(client: &mut mxcat_runtime::IpcClient, bind_port: u16) -> String {
@@ -1067,76 +1348,575 @@ async fn unauthorized_peer_and_unknown_method_are_denied_before_tcp() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn http_fixture_loads_assets_and_streams_over_loopback_session() {
+    assert_eq!(
+        http_ws::websocket_accept("dGhlIHNhbXBsZSBub25jZQ=="),
+        "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    );
+    let gate = http_ws::StreamGate::new();
+    let fixture = http_ws::HttpWsFixture::start(gate.clone()).await;
+    let target_port = fixture.addr.port();
     let setup = PairSetup::new(true).await;
     let mut listener_client = setup.listener_client().await;
     let mut connector_client = setup.connector_client().await;
-    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let target_addr = target_listener.local_addr().unwrap();
-    let target_task = tokio::spawn(async move {
-        while let Ok((mut stream, _)) = target_listener.accept().await {
-            let mut request = Vec::new();
-            let mut buffer = [0u8; 1024];
-            loop {
-                let count = match stream.read(&mut buffer).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(count) => count,
-                };
-                request.extend_from_slice(&buffer[..count]);
-                if request.windows(4).any(|window| window == b"\r\n\r\n") {
-                    break;
-                }
-            }
-            let text = String::from_utf8_lossy(&request);
-            let (path, body) = if text.starts_with("GET /index.html") {
-                ("/index.html", "mxcat-ok\n")
-            } else {
-                ("/asset.txt", "asset-body-streamed\n")
-            };
-            let _ = path;
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = stream.write_all(response.as_bytes()).await;
-            let _ = stream.shutdown().await;
-        }
-    });
     let (_connect_job, local_addr) = establish_session(
         &mut listener_client,
         &mut connector_client,
-        target_addr.port(),
+        target_port,
         100,
         600,
     )
     .await;
-    for (path, expected_body) in [
-        ("/index.html", "mxcat-ok\n"),
-        ("/asset.txt", "asset-body-streamed\n"),
-    ] {
-        let mut app = tokio::net::TcpStream::connect(local_addr).await.unwrap();
-        let request =
-            format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
-        app.write_all(request.as_bytes()).await.unwrap();
-        let mut response = Vec::new();
-        app.read_to_end(&mut response).await.unwrap();
-        let response = String::from_utf8(response).unwrap();
-        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
-        assert!(response.ends_with(expected_body), "{response}");
+
+    for (path, content_type, expected_body) in http_ws::ASSETS {
+        let (headers, body) = http_get(local_addr, path).await;
+        assert!(
+            headers.starts_with("HTTP/1.1 200 OK\r\n"),
+            "{path}: {headers}"
+        );
+        assert!(
+            headers.contains(&format!("Content-Type: {content_type}\r\n")),
+            "{path}: {headers}"
+        );
+        assert!(
+            headers.contains(&format!("Content-Length: {}\r\n", expected_body.len())),
+            "{path}: {headers}"
+        );
+        assert_eq!(body, expected_body, "asset {path} body mismatch");
     }
-    let _ = connector_client
-        .call(IpcRequest::Stop {
-            selector: mxcat_runtime::StopSelectorWire::Name { name: "foo".into() },
-        })
+    assert_eq!(
+        fixture.stats.http_requests.load(Ordering::SeqCst),
+        http_ws::ASSETS.len()
+    );
+
+    // Progressive chunked updates: the first chunk must be observed by the
+    // client while the fixture still holds the response open.
+    let mut app = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::net::TcpStream::connect(local_addr),
+    )
+    .await
+    .expect("stream connect timeout")
+    .expect("stream connect local");
+    app.write_all(b"GET /stream HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
         .await
         .unwrap();
-    let _ = listener_client
-        .call(IpcRequest::Stop {
-            selector: mxcat_runtime::StopSelectorWire::Name { name: "foo".into() },
-        })
+    let first_chunk = http_ws::STREAM_CHUNKS[0].as_bytes();
+    let second_chunk = http_ws::STREAM_CHUNKS[1].as_bytes();
+    let mut received = Vec::new();
+    let mut scratch = [0u8; 1024];
+    while !received
+        .windows(first_chunk.len())
+        .any(|window| window == first_chunk)
+    {
+        let count = tokio::time::timeout(Duration::from_secs(3), app.read(&mut scratch))
+            .await
+            .expect("first stream chunk timeout")
+            .expect("first stream chunk read");
+        assert!(count > 0, "stream ended before the first chunk arrived");
+        received.extend_from_slice(&scratch[..count]);
+    }
+    assert!(
+        !gate.is_released(),
+        "gate released before the test observed chunk 1"
+    );
+    assert_eq!(fixture.stats.stream_requests.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        fixture.stats.streams_finished.load(Ordering::SeqCst),
+        0,
+        "response completed before chunk 1 was observed"
+    );
+    assert!(
+        !received
+            .windows(second_chunk.len())
+            .any(|window| window == second_chunk),
+        "second chunk arrived while the response was still gated"
+    );
+    let first_phase_bytes = received.len();
+    assert!(first_phase_bytes > 0);
+
+    gate.release();
+    tokio::time::timeout(Duration::from_secs(5), app.read_to_end(&mut received))
+        .await
+        .expect("stream completion timeout")
+        .expect("stream completion read");
+    assert_eq!(
+        fixture.stats.streams_finished.load(Ordering::SeqCst),
+        1,
+        "response did not complete after release"
+    );
+    assert!(
+        received.len() > first_phase_bytes,
+        "client did not observe incremental bytes after chunk 1"
+    );
+    let split = received
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("stream header terminator")
+        + 4;
+    let headers = String::from_utf8(received[..split].to_vec()).expect("stream headers utf8");
+    assert!(
+        headers.starts_with("HTTP/1.1 200 OK\r\n"),
+        "unexpected stream status: {headers}"
+    );
+    assert!(
+        headers.contains("Transfer-Encoding: chunked\r\n"),
+        "stream response is not chunked: {headers}"
+    );
+    let body = decode_chunked(&received[split..]);
+    let expected_body = http_ws::STREAM_CHUNKS.concat();
+    assert_eq!(
+        String::from_utf8(body).expect("stream body utf8"),
+        expected_body
+    );
+
+    stop_named_job(&mut connector_client).await;
+    stop_named_job(&mut listener_client).await;
+    fixture.shutdown().await;
+    setup.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn websocket_echo_tabs_remain_independent_over_loopback_session() {
+    let gate = http_ws::StreamGate::new();
+    let fixture = http_ws::HttpWsFixture::start(gate.clone()).await;
+    let target_port = fixture.addr.port();
+    let setup = PairSetup::new(true).await;
+    let mut listener_client = setup.listener_client().await;
+    let mut connector_client = setup.connector_client().await;
+    let (_connect_job, local_addr) = establish_session(
+        &mut listener_client,
+        &mut connector_client,
+        target_port,
+        100,
+        600,
+    )
+    .await;
+
+    // Hold a streaming response after its first chunk while other sockets
+    // fetch assets and complete WebSocket echo exchanges.
+    let mut stream_app = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::net::TcpStream::connect(local_addr),
+    )
+    .await
+    .expect("stream connect timeout")
+    .expect("stream connect local");
+    stream_app
+        .write_all(b"GET /stream HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
         .await
         .unwrap();
-    target_task.abort();
+    let first_chunk = http_ws::STREAM_CHUNKS[0].as_bytes();
+    let mut stream_received = Vec::new();
+    let mut scratch = [0u8; 1024];
+    while !stream_received
+        .windows(first_chunk.len())
+        .any(|window| window == first_chunk)
+    {
+        let count = tokio::time::timeout(Duration::from_secs(3), stream_app.read(&mut scratch))
+            .await
+            .expect("first stream chunk timeout")
+            .expect("first stream chunk read");
+        assert!(count > 0, "stream ended before the first chunk arrived");
+        stream_received.extend_from_slice(&scratch[..count]);
+    }
+    assert!(!gate.is_released());
+
+    let (asset_headers, asset_body) = http_get(local_addr, "/app.js").await;
+    assert!(asset_headers.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert_eq!(asset_body, b"console.log('mxcat-stream');\n");
+    let (binary_headers, binary_body) = http_get(local_addr, "/binary.bin").await;
+    assert!(binary_headers.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert_eq!(binary_body, http_ws::ASSETS[3].2);
+
+    let keys = [
+        "dGhlIHNhbXBsZSBub25jZQ==",
+        "QUJDREVGR0hJSktMTU5PUA==",
+        "aGVsbG8td2Vic29ja2V0IQ==",
+        "bXhjYXQtdGFiLTAxMjM0NQ==",
+    ];
+    let barrier = Arc::new(tokio::sync::Barrier::new(keys.len()));
+    let mut tabs = Vec::new();
+    for (tab, key) in keys.into_iter().enumerate() {
+        let barrier = Arc::clone(&barrier);
+        tabs.push(tokio::spawn(async move {
+            let mut app = websocket_connect(local_addr, "/ws", key).await;
+            let _ = barrier.wait().await;
+            let mask = [
+                0x37u8.wrapping_add(u8::try_from(tab).expect("tab fits u8")),
+                0xFA,
+                0x21,
+                0x3D,
+            ];
+            for round in 0..3 {
+                let payload = format!("tab-{tab}-round-{round}");
+                app.write_all(&masked_ws_frame(0x1, payload.as_bytes(), mask))
+                    .await
+                    .unwrap();
+                let (opcode, echo) = read_ws_server_frame(&mut app).await;
+                assert_eq!(opcode, 0x1);
+                assert_eq!(
+                    echo,
+                    payload.as_bytes(),
+                    "tab {tab} round {round} received another tab's echo"
+                );
+            }
+            let long_payload = format!("tab-{tab}-long-{}", "x".repeat(180));
+            app.write_all(&masked_ws_frame(0x1, long_payload.as_bytes(), mask))
+                .await
+                .unwrap();
+            let (opcode, echo) = read_ws_server_frame(&mut app).await;
+            assert_eq!(opcode, 0x1);
+            assert_eq!(echo, long_payload.as_bytes());
+            app.write_all(&masked_ws_frame(0x8, &[0x03, 0xE8], mask))
+                .await
+                .unwrap();
+            let (opcode, close_payload) = read_ws_server_frame(&mut app).await;
+            assert_eq!(opcode, 0x8);
+            assert_eq!(close_payload.as_slice(), &[0x03, 0xE8]);
+        }));
+    }
+    for tab in tabs {
+        tokio::time::timeout(Duration::from_secs(10), tab)
+            .await
+            .expect("WebSocket tab timeout")
+            .expect("WebSocket tab panicked");
+    }
+    assert!(!gate.is_released());
+    assert_eq!(
+        fixture.stats.streams_finished.load(Ordering::SeqCst),
+        0,
+        "paused stream completed while tabs were active"
+    );
+    assert_eq!(fixture.stats.websocket_upgrades.load(Ordering::SeqCst), 4);
+    assert_eq!(
+        fixture
+            .stats
+            .websocket_frames_received
+            .load(Ordering::SeqCst),
+        20
+    );
+    assert_eq!(
+        fixture.stats.unmasked_client_frames.load(Ordering::SeqCst),
+        0,
+        "client text/close frames must carry the RFC 6455 mask bit"
+    );
+    assert_eq!(fixture.stats.http_requests.load(Ordering::SeqCst), 2);
+
+    gate.release();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        stream_app.read_to_end(&mut stream_received),
+    )
+    .await
+    .expect("paused stream completion timeout")
+    .expect("paused stream completion read");
+    assert_eq!(fixture.stats.streams_finished.load(Ordering::SeqCst), 1);
+    let split = stream_received
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("stream header terminator")
+        + 4;
+    assert_eq!(
+        String::from_utf8(decode_chunked(&stream_received[split..])).expect("stream body utf8"),
+        http_ws::STREAM_CHUNKS.concat()
+    );
+
+    stop_named_job(&mut connector_client).await;
+    stop_named_job(&mut listener_client).await;
+    fixture.shutdown().await;
+    setup.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn load_32_streams_blocked_receiver_keeps_control_responsive_and_cleans_up() {
+    let setup = PairSetup::new(true).await;
+    let target = BlockedTarget::start().await;
+    let mut listener_client = setup.listener_client().await;
+    let mut connector_client = setup.connector_client().await;
+    let (_connect_job, local_addr) = establish_session(
+        &mut listener_client,
+        &mut connector_client,
+        target.addr.port(),
+        100,
+        500,
+    )
+    .await;
+
+    let mut apps = Vec::with_capacity(32);
+    for _ in 0..32 {
+        let stream = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::net::TcpStream::connect(local_addr),
+        )
+        .await
+        .expect("connect timeout")
+        .expect("connect local");
+        apps.push(stream);
+    }
+    wait_for_atomic(
+        "target blocked accepts",
+        &target.blocked,
+        32,
+        Duration::from_secs(5),
+    )
+    .await;
+    wait_for_job_streams(
+        "connector",
+        &mut connector_client,
+        32,
+        Duration::from_secs(5),
+    )
+    .await;
+    wait_for_job_streams("listener", &mut listener_client, 32, Duration::from_secs(5)).await;
+
+    // The 33rd socket is refused by the connector limit and never dials the
+    // target. The exact OPEN_ERR(CloseCode::Limit) wire code is asserted in
+    // the mxcat-tcp session limit tests; the runtime loopback harness exposes
+    // the local socket closure and active stream count.
+    let extra_connect = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::net::TcpStream::connect(local_addr),
+    )
+    .await
+    .expect("33rd connect timeout");
+    let refused = match extra_connect {
+        Ok(mut extra) => {
+            let mut byte = [0u8; 1];
+            let result = tokio::time::timeout(Duration::from_secs(2), extra.read(&mut byte))
+                .await
+                .expect("33rd socket close timeout");
+            matches!(result, Ok(0) | Err(_))
+        }
+        Err(_) => true,
+    };
+    assert!(
+        refused,
+        "33rd local socket stayed open beyond the stream limit"
+    );
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        target.blocked.load(Ordering::SeqCst),
+        32,
+        "the 33rd stream reached the target"
+    );
+    wait_for_job_streams(
+        "connector after refusal",
+        &mut connector_client,
+        32,
+        Duration::from_secs(2),
+    )
+    .await;
+    wait_for_job_streams(
+        "listener after refusal",
+        &mut listener_client,
+        32,
+        Duration::from_secs(2),
+    )
+    .await;
+
+    // Push data toward the blocked receiver. Backpressure must stop accepting
+    // more bytes while every writer task remains alive and pending.
+    let total_written = Arc::new(AtomicU64::new(0));
+    let writers_completed = Arc::new(AtomicUsize::new(0));
+    let writers_exited = Arc::new(AtomicUsize::new(0));
+    let mut writers = Vec::new();
+    for mut app in apps {
+        let total_written = Arc::clone(&total_written);
+        let writers_completed = Arc::clone(&writers_completed);
+        let writers_exited = Arc::clone(&writers_exited);
+        writers.push(tokio::spawn(async move {
+            let chunk = vec![0xABu8; 16 * 1024];
+            let target_bytes = 32 * 1024 * 1024usize;
+            let mut written = 0usize;
+            while written < target_bytes {
+                if app.write_all(&chunk).await.is_err() {
+                    writers_exited.fetch_add(1, Ordering::SeqCst);
+                    return;
+                }
+                written += chunk.len();
+                total_written.fetch_add(chunk.len() as u64, Ordering::SeqCst);
+            }
+            writers_completed.fetch_add(1, Ordering::SeqCst);
+            writers_exited.fetch_add(1, Ordering::SeqCst);
+        }));
+    }
+    let mut last_written = 0u64;
+    let mut stable_samples = 0u8;
+    let stall_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let current = total_written.load(Ordering::SeqCst);
+        if current > 0 && current == last_written {
+            stable_samples += 1;
+            if stable_samples >= 3 {
+                break;
+            }
+        } else {
+            last_written = current;
+            stable_samples = 0;
+        }
+        assert!(
+            tokio::time::Instant::now() < stall_deadline,
+            "blocked writers did not stabilize: accepted {current} bytes"
+        );
+        assert_eq!(
+            writers_exited.load(Ordering::SeqCst),
+            0,
+            "a writer exited while the receiver was blocked"
+        );
+    }
+    let stalled_bytes = total_written.load(Ordering::SeqCst);
+    assert!(
+        stalled_bytes > 0,
+        "no stream data was accepted before backpressure"
+    );
+    assert_eq!(writers_completed.load(Ordering::SeqCst), 0);
+    assert_eq!(writers_exited.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        target.blocked.load(Ordering::SeqCst),
+        32,
+        "target accepted another stream under blocked load"
+    );
+
+    // Keep polling status beyond the 500 ms lease timeout (heartbeat 100 ms).
+    // The job must stay active with 32 streams and IPC/engine discovery must
+    // remain responsive.
+    let poll_start = tokio::time::Instant::now();
+    let mut polls = 0usize;
+    while poll_start.elapsed() < Duration::from_millis(1_200) {
+        let connector_jobs =
+            tokio::time::timeout(Duration::from_secs(1), status_jobs(&mut connector_client))
+                .await
+                .expect("connector status stalled under blocked streams");
+        let listener_jobs =
+            tokio::time::timeout(Duration::from_secs(1), status_jobs(&mut listener_client))
+                .await
+                .expect("listener status stalled under blocked streams");
+        for (label, jobs) in [("connector", &connector_jobs), ("listener", &listener_jobs)] {
+            let job = jobs
+                .iter()
+                .find(|job| job.name == "foo")
+                .unwrap_or_else(|| panic!("{label} job disappeared under blocked load"));
+            assert_eq!(
+                job.state, "active",
+                "{label} lease expired under blocked load"
+            );
+            assert_eq!(
+                job.streams, 32,
+                "{label} stream count changed under blocked load"
+            );
+        }
+        polls += 1;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        polls >= 5,
+        "too few status polls completed under blocked load: {polls}"
+    );
+    let discovered = tokio::time::timeout(
+        Duration::from_secs(2),
+        connector_client.call(IpcRequest::Discover {
+            name: Some("foo".into()),
+            discovery_timeout_ms: Some(400),
+        }),
+    )
+    .await
+    .expect("discovery stalled under blocked streams")
+    .expect("discovery request failed");
+    match discovered {
+        IpcResult::Discovered { services } => assert!(
+            services
+                .iter()
+                .any(|offer| offer.service == "foo" && offer.device == "LISTENER1"),
+            "discovery offer missing under load: {services:?}"
+        ),
+        other => panic!("expected discovered, got {other:?}"),
+    }
+    assert_eq!(
+        writers_exited.load(Ordering::SeqCst),
+        0,
+        "writers progressed while the receiver stayed blocked"
+    );
+    assert_eq!(
+        stalled_bytes,
+        total_written.load(Ordering::SeqCst),
+        "bytes continued to be accepted under blocked load"
+    );
+
+    // Close blocked streams and release the target sockets. All stream state
+    // must drain and a fresh stream must succeed on the same session.
+    for writer in &writers {
+        writer.abort();
+    }
+    for writer in writers {
+        let _ = writer.await;
+    }
+    target.release_blocked().await;
+    wait_for_job_streams(
+        "connector after drain",
+        &mut connector_client,
+        0,
+        Duration::from_secs(5),
+    )
+    .await;
+    wait_for_job_streams(
+        "listener after drain",
+        &mut listener_client,
+        0,
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let mut reopened = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::net::TcpStream::connect(local_addr),
+    )
+    .await
+    .expect("reopen connect timeout")
+    .expect("reopen connect local");
+    wait_for_atomic(
+        "echo target accept",
+        &target.echoed,
+        1,
+        Duration::from_secs(3),
+    )
+    .await;
+    reopened
+        .write_all(b"recovered-after-blocked-load")
+        .await
+        .unwrap();
+    reopened.shutdown().await.unwrap();
+    let mut echoed = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), reopened.read_to_end(&mut echoed))
+        .await
+        .expect("reopen echo timeout")
+        .unwrap();
+    assert_eq!(echoed, b"recovered-after-blocked-load");
+    drop(reopened);
+    wait_for_job_streams(
+        "connector after reopen",
+        &mut connector_client,
+        0,
+        Duration::from_secs(5),
+    )
+    .await;
+    wait_for_job_streams(
+        "listener after reopen",
+        &mut listener_client,
+        0,
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(target.blocked.load(Ordering::SeqCst), 32);
+    assert_eq!(target.echoed.load(Ordering::SeqCst), 1);
+
+    stop_named_job(&mut connector_client).await;
+    stop_named_job(&mut listener_client).await;
+    wait_until(Duration::from_secs(3), || async {
+        tokio::net::TcpStream::connect(local_addr).await.is_err()
+    })
+    .await;
+    target.shutdown().await;
     setup.shutdown().await;
 }
 
