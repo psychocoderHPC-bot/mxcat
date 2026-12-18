@@ -3,7 +3,7 @@
 
 # mxcat
 
-mxcat reaches a named TCP service on another computer, container, or private LAN you control without opening a public port, using Matrix for encrypted device discovery and WebRTC for the data path. **Status: Linux v1 implementation at commit `5608c86` with final two-host validation recorded in [Testing and verification](docs/testing.md); live device-code Matrix login, Element SAS verification, mutual trust, and TURN-relayed `listen`/`connect` transfers (small HTTP, 64 MiB, and two concurrent 8 MiB downloads) are verified, and gitleaks 8.30.1 reports no leaks. Delegated enrollment, TURN expiry/refresh and relay-only live behavior, OpenCode/browser, Podman/DNS, suspend, foreign UID, live privacy room-marker, Android runtime, and release packaging remain pending; no release tag or published binary artifact exists.**
+mxcat reaches a named TCP service on another computer, container, or private LAN you control without opening a public port, using Matrix for encrypted device discovery and WebRTC for the data path. **Status: Linux v1 implementation at commit `5608c86` with final two-host validation recorded in [Testing and verification](docs/testing.md); live device-code Matrix login, Element SAS verification, mutual trust, and TURN-relayed `listen`/`connect` transfers (small HTTP, 64 MiB, and two concurrent 8 MiB downloads) are verified, and gitleaks 8.30.1 reports no leaks. Delegated enrollment, TURN expiry/refresh and relay-only live behavior, OpenCode/browser, Podman/DNS, suspend, foreign UID, live privacy room-marker, Android runtime, and final release tagging/publishing remain pending (packaging automation and procedure are prepared in `scripts/package-release.sh` and [docs/release.md](docs/release.md)); no release tag or published binary artifact exists.**
 
 ## Quick start
 
@@ -85,7 +85,7 @@ The expected body from the synthetic fixture is `mxcat-ok`. It serves one genera
 - **Automatic token refresh:** single-owner session refresh, mismatch handling, and terminal revocation deletion are implemented and tested, but automatic scheduling of OAuth token refresh before expiry is not yet wired into the daemon.
 - **Android:** no Android app, UniFFI/FFI crate, Gradle project, or APK exists. The workspace `cargo check --workspace --all-features --locked --target aarch64-linux-android` compile probe passed locally with NDK r27c (compile-only), and CI has an `android-arm64` job that repeats the probe with NDK r27c; runtime, JNI, APK linkage, and device behavior remain pending.
 - **TOTP:** deferred; v1 uses only `device-v1`, and reserved `2fa`/`totp-v1` identifiers and flags are rejected rather than ignored.
-- **Release:** no release tag, published binary, source archive, checksum set, notice bundle, or package exists yet.
+- **Release:** packaging automation (`scripts/package-release.sh`) and procedure ([docs/release.md](docs/release.md)) are prepared and validated without publishing; no release tag, published binary, published source archive, checksum set, notice bundle, or package exists yet.
 
 ## How it works
 
@@ -109,7 +109,7 @@ cargo build --release --locked -p mxcat-cli --bin mxcat
 ./target/release/mxcat --help
 ```
 
-Installation is a copy of `target/release/mxcat` into a directory on your `PATH` or invoking it by path. The default build enables the production Matrix SDK and WebRTC backends through `mxcat-runtime` default features. No prebuilt release binaries, system packages, or crates.io publication exist. Production feature combinations and packaging are tracked in [dependencies](docs/dependencies.md) and [CHANGELOG](CHANGELOG.md).
+Installation is a copy of `target/release/mxcat` into a directory on your `PATH` or invoking it by path. The default build enables the production Matrix SDK and WebRTC backends through `mxcat-runtime` default features. No prebuilt release binaries, system packages, or crates.io publication exist. Production feature combinations and packaging are tracked in [dependencies](docs/dependencies.md) and [CHANGELOG](CHANGELOG.md); release packaging automation and artifacts are documented in [docs/release.md](docs/release.md).
 
 ## First-use commands
 
@@ -197,7 +197,7 @@ Precedence is command line, then `MXCAT_` environment overrides, then the select
 - Same-account Matrix login grants broad Client-Server access; filtered sync is data minimization, not a permission boundary, and a privacy violation poisons the session until a fresh store is used. The guard runs after the sync response, so SDK storage may process a hostile response before rejection; no persistence-before-callback test exists. The broad-scope warning is not rendered by the login CLI, `mxcat doctor` does not report effective account or privacy mode, and there is no server-enforced isolation option. A dedicated Matrix account is recommended for strict isolation.
 - No OS keyring/Secret Service backend is implemented; the passphrase-derived encrypted file store is self-contained and not a reviewed AEAD/keyring design. No interactive pre-gathering STUN/TURN disclosure prompt is wired yet.
 - Automatic OAuth token refresh scheduling before expiry is not wired; single-owner refresh is implemented and tested as a primitive.
-- No release tag, published binary, source archive, checksum set, or package exists yet.
+- No release tag, published binary, published source archive, checksum set, or package exists yet; packaging automation is prepared in [docs/release.md](docs/release.md).
 
 ## Security and privacy
 
@@ -214,6 +214,7 @@ Credentials are stored in a passphrase-encrypted private file store and restored
 - [Android milestone](docs/android.md): future library boundary, lifecycle, local port, approval UI, permissions, and test plan.
 - [Testing](docs/testing.md): final two-host validation at `5608c86`, live Matrix/TURN test evidence, reproducible commands, timings, the traceability matrix for T01-T24, A01-A08, R01-R06, C01-C06, E01-E08, and pending external gates.
 - [Dependencies](docs/dependencies.md): reviewed sources, locked versions, features, licenses, advisories, and backend-change policy.
+- [Release packaging](docs/release.md): packaging script, deterministic source/binary/license artifacts, checksum verification, notices/license bundle, build/install instructions, and pending tag/publication steps.
 - [Example configuration](examples/config.toml) and [local HTTP fixture](examples/local-http-demo.sh).
 - [Contributing](CONTRIBUTING.md), [Security policy](SECURITY.md), and [Changelog](CHANGELOG.md).
 
@@ -221,7 +222,7 @@ Credentials are stored in a passphrase-encrypted private file store and restored
 
 mxcat is licensed under the Mozilla Public License 2.0 (`MPL-2.0`). The canonical license text is [LICENSES/MPL-2.0.txt](LICENSES/MPL-2.0.txt) and [LICENSE](LICENSE). Third-party dependencies retain their own licenses; see [dependencies](docs/dependencies.md).
 
-The source is available at <https://github.com/psychocoderHPC-bot/mxcat>. Every release is expected to provide a matching source archive, build instructions, notices, and checksums as described by the design; no release or binary artifact exists yet. Source for a distributed binary must remain available under the MPL-2.0, and applicable upstream license texts and notices must accompany distributions.
+The source is available at <https://github.com/psychocoderHPC-bot/mxcat>. Every release is expected to provide a matching source archive, build instructions, notices, and checksums as described by the design; release packaging automation and procedure are in [docs/release.md](docs/release.md), and no release tag or published artifact exists yet. Source for a distributed binary must remain available under the MPL-2.0, and applicable upstream license texts and notices must accompany distributions.
 
 ## Contributing and security reporting
 

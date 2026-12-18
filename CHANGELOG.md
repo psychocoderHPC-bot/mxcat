@@ -3,7 +3,7 @@
 
 # Changelog
 
-All notable changes to mxcat are recorded in this file. The project is pre-release: no version has been tagged and no binary or source archive artifact exists yet. Items under Unreleased describe the current repository snapshot, including the sync, login, TURN, and enrollment work; final release-binary/two-host validation and live Matrix/TURN/Android verification remain pending.
+All notable changes to mxcat are recorded in this file. The project is pre-release: no version has been tagged and no release artifact has been published; packaging automation is prepared. Items under Unreleased describe the current repository snapshot, including the sync, login, TURN, and enrollment work; final release-binary/two-host validation, tag/publication, and live Matrix/TURN/Android verification remain pending.
 
 ## Unreleased
 
@@ -22,6 +22,7 @@ All notable changes to mxcat are recorded in this file. The project is pre-relea
 - CI workflow covering formatting, workspace check, clippy, tests, documentation build, release binary build, REUSE lint, cargo-deny, secret scan, documentation checks, and an Android arm64 workspace compile probe with NDK r27c; all actions pinned to full commit SHAs. The same Android arm64 all-features compile probe passed locally with NDK r27c (compile-only; no app, JNI, APK, or device test).
 - Documentation: [README](README.md), [CLI reference](docs/cli.md), [getting started](docs/getting-started.md), [authentication and approval](docs/authentication.md), [networking](docs/networking.md), [protocol v1](docs/protocol-v1.md), [security](docs/security.md), [Android milestone](docs/android.md), [dependencies](docs/dependencies.md), [contributing](CONTRIBUTING.md), and [security policy](SECURITY.md).
 - Example configuration in [examples/config.toml](examples/config.toml) with `[ice]`, `[session]`, `[discovery]`, `[log]`, and `[profiles.<name>]` tables; synthetic local HTTP fixture in [examples/local-http-demo.sh](examples/local-http-demo.sh); documentation checker `scripts/check-docs.sh`.
+- Release packaging automation in `scripts/package-release.sh` and procedure in [docs/release.md](docs/release.md): strict clean/tag/version checks, deterministic tracked-file source archive, verified Linux release binary packaging, API-generated `mxcat(1)` man page via `crates/mxcat-cli/examples/mxcat-man.rs`, generated third-party notices/license bundle from the locked binary dependency graph and registry license files, and `SHA256SUMS`; no tag or published release is created.
 
 ### Changed
 
@@ -44,7 +45,7 @@ All notable changes to mxcat are recorded in this file. The project is pre-relea
 - Live encrypted delegated-enrollment delivery between real devices and SDK recipient-failure behavior; transport, remote approver flow, audit persistence, and approve/deny logic are wired and loopback-tested. Live-gated `mxcat-matrix` tests remain ignored/pending.
 - Live public STUN, live Matrix TURN relay/relay-only and provider expiry behavior, NAT traversal, and two-machine OpenCode/browser smoke.
 - Android app, UniFFI/FFI crate, Gradle project, Keystore integration, lifecycle code, and APK.
-- Final release-binary smoke tests, two-host validation, test-matrix report (T11), and release packaging/tag/checksums/notices.
+- Final release-binary smoke tests, two-host validation, test-matrix report (T11), final tag creation, publication, and controller verification of generated checksums/notices (packaging automation and procedure are prepared in `scripts/package-release.sh` and [docs/release.md](docs/release.md)).
 
 ### Known limitations
 
@@ -57,7 +58,7 @@ All notable changes to mxcat are recorded in this file. The project is pre-relea
 - The broad OAuth scope warning text is defined in the privacy module but is not rendered by the login CLI; `mxcat doctor` does not report effective account or privacy mode; there is no server-enforced isolation mode or generic-token refusal option.
 - Filtered sync runs with the canonical filter on every request, including restart and reconnect, and a violation poisons the session until a fresh store is used; the guard checks after the sync response, so SDK storage may process a hostile response before rejection and no persistence-before-callback test exists. Live homeserver enforcement is unverified.
 - Single-owner OAuth session refresh is implemented/tested as a primitive, but automatic refresh scheduling before token expiry is not wired into the daemon.
-- No release tag, matching source archive, binary package, checksum set, or notice bundle has been produced.
+- No release tag or published matching source archive, binary package, checksum set, or notice bundle exists; packaging automation and procedure are prepared in [docs/release.md](docs/release.md).
 - One Matrix account with verified devices is required. Standard Matrix login grants broad Client-Server access; filtered sync is not a permission boundary, and a dedicated Matrix account is recommended for strict isolation.
 - Exclusive listeners admit one client session; busy clients wait on the client up to the wait budget. Forced takeover is not supported.
 - Public and wildcard binds, peer-chosen targets, arbitrary UDP, SOCKS, transparent VPN, raw Matrix payload transport, automatic background reconnection after ownership loss, and persistent global service registration are excluded from v1.

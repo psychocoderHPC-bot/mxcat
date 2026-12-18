@@ -72,7 +72,7 @@ mxcat completions --shell zsh > "${fpath[1]}/_mxcat"
 mxcat completions --shell fish > ~/.config/fish/completions/mxcat.fish
 ```
 
-There is no `mxcat man` subcommand. The man page is generated from the same clap model through the library functions `mxcat_cli::output::man_page()` and `mxcat_cli::output::write_man_page()`, which are exercised by the CLI tests. Packaging or documentation builds can call those functions to write `mxcat.1`; do not expect a binary flag for man generation.
+There is no `mxcat man` subcommand. The man page is generated from the same clap model through the library functions `mxcat_cli::output::man_page()` and `mxcat_cli::output::write_man_page()`, which are exercised by the CLI tests. The `mxcat-cli` example `crates/mxcat-cli/examples/mxcat-man.rs` calls `mxcat_cli::output::man_page()`, and `scripts/package-release.sh` uses it to generate `mxcat.1` and install it at `share/man/man1/mxcat.1` in the binary package; do not expect a binary flag for man generation.
 
 ## Command reference
 
