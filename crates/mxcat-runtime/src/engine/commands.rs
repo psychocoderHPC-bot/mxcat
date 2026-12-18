@@ -301,6 +301,8 @@ async fn login(
                 "authorization returned a different Matrix account".into(),
             ));
         }
+        let mut credentials = credentials.clone();
+        inner.stamp_credentials_expiry(&mut credentials, now);
         credentials.validate().map_err(EngineError::Storage)?;
         if let Some(expected) = &reported_homeserver
             && credentials.homeserver != *expected
@@ -310,7 +312,7 @@ async fn login(
             ));
         }
         ctx.store
-            .save_credentials(credentials)
+            .save_credentials(&credentials)
             .map_err(EngineError::Storage)?;
         let mut auth = inner.auth.lock().expect("auth mutex poisoned");
         auth.credentials = Some(credentials.clone());
@@ -569,8 +571,9 @@ async fn login_poll(
         }
         LoginPollOutcome::Success {
             confirmation,
-            credentials,
+            mut credentials,
         } => {
+            inner.stamp_credentials_expiry(&mut credentials, now);
             if let Err(error) = validate_login_success(pending, &confirmation, &credentials) {
                 *guard = None;
                 drop(guard);
@@ -1196,6 +1199,7 @@ async fn logout(
         }
     }
     let _ = ctx.store.delete_credentials();
+    inner.set_auth_refresh_status(super::auth_refresh::AuthRefreshStatus::Idle);
     Ok(IpcResult::LoggedOut {
         remote_invalidation_incomplete,
     })
@@ -1301,6 +1305,12 @@ async fn doctor(
         name: "credentials".into(),
         ok: credentials_ok,
         detail: credentials_detail,
+    });
+    let (refresh_ok, refresh_detail) = inner.auth_refresh_status().doctor_check();
+    checks.push(DoctorCheck {
+        name: "auth_refresh".into(),
+        ok: refresh_ok,
+        detail: refresh_detail,
     });
     checks.push(DoctorCheck {
         name: "approvals".into(),

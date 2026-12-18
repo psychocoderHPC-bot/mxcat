@@ -24,16 +24,19 @@ pub use daemon::{
     wait_for_ready,
 };
 pub use engine::{
-    ControlError, ControlMessage, DeviceUpdateStream, DirectoryDevice, EngineError, EventStream,
+    AuthRefreshPolicy, AuthRefreshStatus, AuthRefreshTimer, ControlError, ControlMessage,
+    DEFAULT_OAUTH_ACCESS_TOKEN_LIFETIME_MS, DEFAULT_OAUTH_REFRESH_MARGIN_MS,
+    DEFAULT_OAUTH_REFRESH_RETRY_MS, DeviceUpdateStream, DirectoryDevice, EngineError, EventStream,
     FilteredSyncSource, InboundEnrollment, InboundEvent, InboundProtocol, LoginConfirmation,
-    LoginPollOutcome, LoginStart, LoginStartRequest, ManagedTurnProvider, MatrixBackend,
-    OwnIdentity, ProductionMatrixBackend, RefreshOutcome, RestoreSessionRequest, RtcBackend,
-    RtcChannel, RtcPeer, RtcRole, RtcSessionRequest, RtcStreamTransport, RuntimeEngine,
-    SasEmojiPrompt, SasPrompt, SharedBackend, SharedRtcBackend, StreamByteStats, SyncControl,
-    SyncFailure, SyncFuture, SyncLoopEvent, SyncLoopHandle, SyncSubscriptions, SyncTiming,
-    SystemClock, TrustRefresh, TurnCredentialsLease, UnavailableRtcBackend, VerificationCancelKind,
-    VerificationFailure, VerificationFailureKind, VerificationOutcome, VerificationSnapshot,
-    VerificationStatus, WebrtcBackend, spawn_filtered_sync,
+    LoginPollOutcome, LoginStart, LoginStartRequest, MAX_OAUTH_REFRESH_RETRY_MS,
+    MAX_OAUTH_REFRESH_WAIT_MS, ManagedTurnProvider, MatrixBackend, OwnIdentity,
+    ProductionMatrixBackend, RefreshOutcome, RestoreSessionRequest, RtcBackend, RtcChannel,
+    RtcPeer, RtcRole, RtcSessionRequest, RtcStreamTransport, RuntimeEngine, SasEmojiPrompt,
+    SasPrompt, SharedBackend, SharedRtcBackend, StreamByteStats, SyncControl, SyncFailure,
+    SyncFuture, SyncLoopEvent, SyncLoopHandle, SyncSubscriptions, SyncTiming, SystemClock,
+    TokioAuthRefreshTimer, TrustRefresh, TurnCredentialsLease, UnavailableRtcBackend,
+    VerificationCancelKind, VerificationFailure, VerificationFailureKind, VerificationOutcome,
+    VerificationSnapshot, VerificationStatus, WebrtcBackend, spawn_filtered_sync,
 };
 pub use ipc::{
     ApprovalRequestInfo, CONNECTION_EVENT_BUFFER, ConnectRequest, ConnectionContext,

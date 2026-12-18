@@ -686,6 +686,11 @@ pub struct StoredCredentials {
     /// Serialized Matrix SDK OAuth session (contains tokens; secret).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth_session_json: Option<SecretText>,
+    /// Optional modeled access-token expiry in wall milliseconds. Records
+    /// written before this field existed remain readable; the runtime anchors
+    /// their refresh schedule from `saved_at_ms` or first observation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_token_expires_at_ms: Option<u64>,
     /// Saved wall time in milliseconds.
     pub saved_at_ms: u64,
 }
@@ -700,6 +705,10 @@ impl fmt::Debug for StoredCredentials {
             .field("access_token", &self.access_token)
             .field("refresh_token", &self.refresh_token)
             .field("oauth_session_json", &self.oauth_session_json)
+            .field(
+                "access_token_expires_at_ms",
+                &self.access_token_expires_at_ms,
+            )
             .field("saved_at_ms", &self.saved_at_ms)
             .finish()
     }

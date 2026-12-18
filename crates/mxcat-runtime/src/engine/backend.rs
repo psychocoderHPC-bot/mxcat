@@ -116,6 +116,7 @@ pub struct LoginConfirmation {
 
 /// Outcome of one device-code poll.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum LoginPollOutcome {
     /// Authorization is still pending.
     Pending,
@@ -164,6 +165,7 @@ impl std::fmt::Debug for RestoreSessionRequest {
 
 /// Outcome of a token refresh attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum RefreshOutcome {
     /// Refreshed and still bound to the same account and device.
     Refreshed {
@@ -1406,7 +1408,6 @@ mod production {
         sync_task: Mutex<Option<SyncLoopHandle>>,
         privacy_poisoned: AtomicBool,
         install_lock: Mutex<()>,
-        refresh_lock: Mutex<()>,
         verifications: StdMutex<BTreeMap<String, ActiveProductionVerification>>,
     }
 
@@ -1421,7 +1422,6 @@ mod production {
                 sync_task: Mutex::new(None),
                 privacy_poisoned: AtomicBool::new(false),
                 install_lock: Mutex::new(()),
-                refresh_lock: Mutex::new(()),
                 verifications: StdMutex::new(BTreeMap::new()),
             }
         }
@@ -1932,7 +1932,6 @@ mod production {
 
         pub fn refresh_session<'a>(&'a self, now_ms: u64) -> BackendFuture<'a, RefreshOutcome> {
             Box::pin(async move {
-                let _guard = self.refresh_lock.lock().await;
                 let live = self.ensure_live()?;
                 match live
                     .sdk
@@ -2795,6 +2794,7 @@ mod production {
                 .oauth_session_json
                 .as_ref()
                 .map(|session| SecretText::new(session.clone())),
+            access_token_expires_at_ms: None,
             saved_at_ms: now_ms,
         };
         stored.validate().map_err(EngineError::Storage)?;
@@ -2813,6 +2813,7 @@ mod production {
             access_token: SecretText::new(credentials.access_token),
             refresh_token: credentials.refresh_token.map(SecretText::new),
             oauth_session_json: credentials.oauth_session_json.map(SecretText::new),
+            access_token_expires_at_ms: None,
             saved_at_ms: now_ms,
         };
         stored.validate().map_err(EngineError::Storage)?;
@@ -2974,6 +2975,7 @@ mod production {
                 access_token: SecretText::new("token".to_owned()),
                 refresh_token: None,
                 oauth_session_json: Some(SecretText::new("{\"oauth\":\"x\"}".to_owned())),
+                access_token_expires_at_ms: None,
                 saved_at_ms: 1,
             };
             let inner = ProductionInner::new();

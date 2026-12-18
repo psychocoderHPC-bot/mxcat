@@ -270,6 +270,7 @@ pub fn credentials_for(user: &str, device: &str) -> StoredCredentials {
         access_token: SecretText::new(format!("access-{device}")),
         refresh_token: Some(SecretText::new(format!("refresh-{device}"))),
         oauth_session_json: None,
+        access_token_expires_at_ms: None,
         saved_at_ms: 1,
     }
 }

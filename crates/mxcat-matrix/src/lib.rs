@@ -15,6 +15,7 @@
 pub mod adapter;
 pub mod identity;
 pub mod privacy;
+pub mod refresh;
 #[cfg(feature = "sdk")]
 pub mod sdk;
 pub mod secure_store;
