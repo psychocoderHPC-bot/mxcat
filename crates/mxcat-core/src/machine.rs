@@ -14,7 +14,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::auth::{Admission, AuthorizationMethod, AuthorizedSession, DenialCode, StreamPermit};
 use crate::error::{CoreError, ErrorCode};
 use crate::lease::{
-    ControlPlaneGate, Lease, LeaseCloseReason, LeaseConfig, LeaseState, MonotonicMs,
+    ControlPlaneGate, ControlPlaneState, Lease, LeaseCloseReason, LeaseConfig, LeaseState,
+    MAX_OUTSTANDING_PINGS, MonotonicMs, PingNonce, Pong, PongOutcome,
 };
 use crate::model::{
     AttemptId, ChallengeHandle, ChallengeId, ConnectSpec, DEFAULT_PENDING_DECISION_TIMEOUT,
@@ -305,6 +306,37 @@ pub enum Event {
         /// Listener generation.
         generation: Generation,
     },
+    /// Peer heartbeat PING bound to one session and generation.
+    Ping {
+        /// Session identifier.
+        session_id: SessionId,
+        /// Listener generation.
+        generation: Generation,
+        /// Fresh nonce chosen by the peer.
+        nonce: PingNonce,
+    },
+    /// Peer heartbeat PONG replying to one outstanding local PING nonce.
+    Pong {
+        /// Session identifier.
+        session_id: SessionId,
+        /// Listener generation.
+        generation: Generation,
+        /// Echoed nonce from a local PING.
+        nonce: PingNonce,
+    },
+    /// Transient ICE or transport disruption; the session becomes suspect.
+    TransientDisruption {
+        /// Session identifier.
+        session_id: SessionId,
+        /// Listener generation.
+        generation: Generation,
+    },
+    /// Matrix sync failed; stop new admissions and start control-plane grace.
+    SyncFailed,
+    /// Matrix sync restored; admissions stay closed until trust refresh.
+    SyncRestored,
+    /// Trust refresh completed after sync restoration.
+    TrustRefreshed,
     /// Connector opened a TCP stream channel and sent OPEN metadata.
     StreamOpen {
         /// Session identifier.
@@ -513,6 +545,24 @@ pub enum Effect {
         max_streams: usize,
         /// Initial per-stream receive credit in bytes.
         initial_receive_credit: u32,
+    },
+    /// Send a heartbeat PING with a fresh nonce for this session.
+    SendPing {
+        /// Session identifier.
+        session_id: SessionId,
+        /// Listener generation.
+        generation: Generation,
+        /// Fresh nonce for the peer to echo.
+        nonce: PingNonce,
+    },
+    /// Answer an inbound heartbeat PING with a PONG for this session.
+    SendPong {
+        /// Session identifier.
+        session_id: SessionId,
+        /// Listener generation.
+        generation: Generation,
+        /// Nonce echoed from the inbound PING.
+        nonce: PingNonce,
     },
     /// Allow stream admission for the authorized session.
     EnableStreams {
@@ -800,6 +850,12 @@ impl ActiveSession {
     }
 }
 
+#[derive(Debug, Clone)]
+struct InboundPingRecord {
+    nonce: PingNonce,
+    expires_at: MonotonicMs,
+}
+
 /// Listener admission record for one reserved or active session.
 #[derive(Debug, Clone)]
 pub struct SessionAdmission {
@@ -820,6 +876,7 @@ pub struct SessionAdmission {
     last_activity: Tick,
     streams: BTreeMap<u32, StreamInfo>,
     used_stream_ids: BTreeSet<u32>,
+    inbound_pings: Vec<InboundPingRecord>,
     capacity_held: bool,
 }
 
@@ -915,6 +972,37 @@ impl SessionAdmission {
         self.lease.as_ref().map(Lease::state)
     }
 
+    /// Lease close reason, if the lease has closed.
+    pub fn lease_close_reason(&self) -> Option<LeaseCloseReason> {
+        self.lease.as_ref().and_then(Lease::close_reason)
+    }
+
+    /// Suspect transition deadline derived from the last valid response.
+    pub fn lease_suspect_deadline(&self) -> Option<Tick> {
+        self.lease
+            .as_ref()
+            .map(|lease| Tick::from_millis(lease.suspect_deadline().as_millis()))
+    }
+
+    /// Release deadline derived from the last valid response.
+    pub fn lease_release_deadline(&self) -> Option<Tick> {
+        self.lease
+            .as_ref()
+            .map(|lease| Tick::from_millis(lease.release_deadline().as_millis()))
+    }
+
+    /// Next scheduled heartbeat PING time.
+    pub fn lease_next_ping_at(&self) -> Option<Tick> {
+        self.lease
+            .as_ref()
+            .map(|lease| Tick::from_millis(lease.next_ping_at().as_millis()))
+    }
+
+    /// Number of outstanding local PING nonces.
+    pub fn lease_outstanding_ping_count(&self) -> usize {
+        self.lease.as_ref().map_or(0, Lease::outstanding_ping_count)
+    }
+
     /// Number of currently open or connecting streams.
     pub fn stream_count(&self) -> usize {
         self.streams.len()
@@ -996,6 +1084,7 @@ pub struct SessionMachine {
     next_attempt_seq: u64,
     next_request_seq: u64,
     next_session_seq: u64,
+    next_nonce_seq: u64,
     control_plane: ControlPlaneGate,
     pending_effects: Vec<Effect>,
 }
@@ -1091,9 +1180,26 @@ impl SessionMachine {
         Some(AdmissionState::Active)
     }
 
-    /// Control-plane gate hook (full sync/trust transitions arrive in T4b1b).
+    /// Listener-wide control-plane gate.
     pub const fn control_plane(&self) -> &ControlPlaneGate {
         &self.control_plane
+    }
+
+    /// Current control-plane state.
+    pub const fn control_plane_state(&self) -> ControlPlaneState {
+        self.control_plane.state()
+    }
+
+    /// Whether new admissions are currently permitted.
+    pub const fn admissions_allowed(&self) -> bool {
+        self.control_plane.admissions_allowed()
+    }
+
+    /// Active control-plane grace deadline, when in `SyncGrace`.
+    pub fn control_plane_grace_deadline(&self) -> Option<Tick> {
+        self.control_plane
+            .grace_deadline()
+            .map(|deadline| Tick::from_millis(deadline.as_millis()))
     }
 
     /// Remaining client slots for one listener service.
@@ -1128,6 +1234,53 @@ impl SessionMachine {
     /// Remove and return all queued pending effects.
     pub fn drain_effects(&mut self) -> Vec<Effect> {
         std::mem::take(&mut self.pending_effects)
+    }
+
+    fn enforce_active_lease(
+        &mut self,
+        now: Tick,
+        session_id: &SessionId,
+        generation: Generation,
+    ) -> Option<Vec<Effect>> {
+        let monotonic_now = MonotonicMs::from_millis(now.as_millis());
+        let gate_state = self.control_plane.refresh(monotonic_now);
+        let closed_reason = match self.admissions.get_mut(session_id) {
+            Some(admission)
+                if admission.generation == generation
+                    && admission.state == AdmissionState::Active =>
+            {
+                match admission.lease.as_mut() {
+                    Some(lease) => {
+                        let state = lease.enforce_control_plane(monotonic_now, gate_state);
+                        (state == LeaseState::Closed).then(|| {
+                            lease
+                                .close_reason()
+                                .map(close_reason_from_lease)
+                                .unwrap_or(CloseReason::LeaseExpired)
+                        })
+                    }
+                    None => None,
+                }
+            }
+            _ => None,
+        };
+        closed_reason.map(|reason| self.close_admission(session_id, reason, CloseEmission::Normal))
+    }
+
+    fn close_grace_expired_admissions(&mut self, now: Tick) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        let session_ids: Vec<SessionId> = self.admissions.keys().cloned().collect();
+        for session_id in session_ids {
+            effects.extend(self.close_admission(
+                &session_id,
+                CloseReason::ControlGraceExpired,
+                CloseEmission::Normal,
+            ));
+        }
+        let _ = self
+            .control_plane
+            .acknowledge_grace_expired(MonotonicMs::from_millis(now.as_millis()));
+        effects
     }
 
     fn handle_command(&mut self, now: Tick, command: Command) -> Vec<Effect> {
@@ -1495,6 +1648,7 @@ impl SessionMachine {
             ),
             CompletionPayload::TargetConnectResult { stream_id, outcome } => self
                 .handle_target_connect_result(
+                    now,
                     completion.session_id,
                     completion.generation,
                     stream_id,
@@ -1533,24 +1687,96 @@ impl SessionMachine {
                 }
                 continue;
             }
-            let closed_reason = match self.admissions.get_mut(&session_id) {
-                Some(admission) if admission.state == AdmissionState::Active => {
-                    admission.lease.as_mut().and_then(|lease| {
-                        (lease.enforce_control_plane(monotonic_now, gate_state)
-                            == LeaseState::Closed)
-                            .then(|| {
-                                lease
-                                    .close_reason()
-                                    .map(close_reason_from_lease)
-                                    .unwrap_or(CloseReason::LeaseExpired)
-                            })
-                    })
-                }
-                _ => None,
-            };
-            if let Some(reason) = closed_reason {
-                effects.extend(self.close_admission(&session_id, reason, CloseEmission::Normal));
+            if gate_state == ControlPlaneState::GraceExpired {
+                effects.extend(self.close_admission(
+                    &session_id,
+                    CloseReason::ControlGraceExpired,
+                    CloseEmission::Normal,
+                ));
+                continue;
             }
+            let lease_action = match self.admissions.get_mut(&session_id) {
+                Some(admission) if admission.state == AdmissionState::Active => {
+                    match admission.lease.as_mut() {
+                        Some(lease) => {
+                            let poll = lease.poll(monotonic_now);
+                            if poll.state == LeaseState::Closed {
+                                LeaseTickAction::Close(
+                                    lease
+                                        .close_reason()
+                                        .map(close_reason_from_lease)
+                                        .unwrap_or(CloseReason::LeaseExpired),
+                                )
+                            } else if poll.ping_due {
+                                let lateness = monotonic_now
+                                    .as_millis()
+                                    .saturating_sub(lease.next_ping_at().as_millis());
+                                // After a timer stall that skipped more than one
+                                // heartbeat while already suspect and with no
+                                // outstanding probe, do not emit a lone catch-up PING.
+                                let catch_up_suppressed = poll.state == LeaseState::Suspect
+                                    && lease.outstanding_ping_count() == 0
+                                    && lateness >= lease.config().heartbeat().as_millis();
+                                if catch_up_suppressed {
+                                    LeaseTickAction::None
+                                } else {
+                                    LeaseTickAction::PingDue
+                                }
+                            } else {
+                                LeaseTickAction::None
+                            }
+                        }
+                        None => LeaseTickAction::None,
+                    }
+                }
+                _ => LeaseTickAction::None,
+            };
+            match lease_action {
+                LeaseTickAction::Close(reason) => {
+                    effects.extend(self.close_admission(
+                        &session_id,
+                        reason,
+                        CloseEmission::Normal,
+                    ));
+                }
+                LeaseTickAction::PingDue => {
+                    let nonce = match self.next_ping_nonce() {
+                        Ok(nonce) => nonce,
+                        Err(error) => {
+                            effects.extend(error_effect(&error));
+                            continue;
+                        }
+                    };
+                    let Some(generation) = self
+                        .admissions
+                        .get(&session_id)
+                        .map(SessionAdmission::generation)
+                    else {
+                        continue;
+                    };
+                    let issued = match self
+                        .admissions
+                        .get_mut(&session_id)
+                        .and_then(|admission| admission.lease.as_mut())
+                    {
+                        Some(lease) => lease.issue_ping(monotonic_now, nonce.clone()),
+                        None => Ok(None),
+                    };
+                    match issued {
+                        Ok(Some(_)) => effects.push(Effect::SendPing {
+                            session_id,
+                            generation,
+                            nonce,
+                        }),
+                        Ok(None) => {}
+                        Err(error) => effects.extend(error_effect(&error)),
+                    }
+                }
+                LeaseTickAction::None => {}
+            }
+        }
+        if self.control_plane.state() == ControlPlaneState::GraceExpired {
+            let _ = self.control_plane.acknowledge_grace_expired(monotonic_now);
         }
         effects
     }
@@ -1607,12 +1833,29 @@ impl SessionMachine {
                 session_id,
                 generation,
             } => self.handle_heartbeat(now, &session_id, generation),
+            Event::Ping {
+                session_id,
+                generation,
+                nonce,
+            } => self.handle_ping(now, session_id, generation, nonce),
+            Event::Pong {
+                session_id,
+                generation,
+                nonce,
+            } => self.handle_pong(now, session_id, generation, nonce),
+            Event::TransientDisruption {
+                session_id,
+                generation,
+            } => self.handle_transient_disruption(now, &session_id, generation),
+            Event::SyncFailed => self.handle_sync_failed(now),
+            Event::SyncRestored => self.handle_sync_restored(now),
+            Event::TrustRefreshed => self.handle_trust_refreshed(now),
             Event::StreamOpen {
                 session_id,
                 generation,
                 stream_id,
                 receive_credit,
-            } => self.handle_stream_open(&session_id, generation, stream_id, receive_credit),
+            } => self.handle_stream_open(now, &session_id, generation, stream_id, receive_credit),
             Event::StreamClose {
                 session_id,
                 generation,
@@ -1725,7 +1968,11 @@ impl SessionMachine {
                 lease_timeout,
             }];
         }
-        if self.occupied_slots(&service, generation) >= max_clients {
+        self.control_plane
+            .refresh(MonotonicMs::from_millis(now.as_millis()));
+        if !self.control_plane.admissions_allowed()
+            || self.occupied_slots(&service, generation) >= max_clients
+        {
             return vec![Effect::SendBusy {
                 service,
                 request_id,
@@ -1756,6 +2003,7 @@ impl SessionMachine {
             last_activity: now,
             streams: BTreeMap::new(),
             used_stream_ids: BTreeSet::new(),
+            inbound_pings: Vec::new(),
             capacity_held: true,
         };
         let peer_id = admission.peer.device_id().clone();
@@ -2012,21 +2260,11 @@ impl SessionMachine {
                 CloseEmission::Normal,
             );
         }
-        let lease_closed = match self.admissions.get_mut(session_id) {
-            Some(admission) => {
-                admission.last_activity = now;
-                admission.lease.as_mut().is_some_and(|lease| {
-                    lease.refresh(MonotonicMs::from_millis(now.as_millis())) == LeaseState::Closed
-                })
-            }
-            None => false,
-        };
-        if lease_closed {
-            return self.close_admission(
-                session_id,
-                CloseReason::LeaseExpired,
-                CloseEmission::Normal,
-            );
+        if let Some(effects) = self.enforce_active_lease(now, session_id, generation) {
+            return effects;
+        }
+        if let Some(admission) = self.admissions.get_mut(session_id) {
+            admission.last_activity = now;
         }
         if let Some(session) = self.sessions.get_mut(session_id) {
             session.last_activity = now;
@@ -2034,19 +2272,251 @@ impl SessionMachine {
         Vec::new()
     }
 
+    fn handle_ping(
+        &mut self,
+        now: Tick,
+        session_id: SessionId,
+        generation: Generation,
+        nonce: PingNonce,
+    ) -> Vec<Effect> {
+        let Some(admission) = self.admissions.get(&session_id) else {
+            return Vec::new();
+        };
+        if admission.generation != generation || admission.state != AdmissionState::Active {
+            return Vec::new();
+        }
+        let service = admission.service.clone();
+        if !self.service_generation_live(&service, generation) {
+            return Vec::new();
+        }
+        if !admission.is_authorized() {
+            return self.close_admission(
+                &session_id,
+                CloseReason::AuthorizationDenied,
+                CloseEmission::Normal,
+            );
+        }
+        if let Some(effects) = self.enforce_active_lease(now, &session_id, generation) {
+            return effects;
+        }
+        let monotonic_now = MonotonicMs::from_millis(now.as_millis());
+        let Some(timeout) = self
+            .admissions
+            .get(&session_id)
+            .and_then(|admission| admission.lease.as_ref())
+            .map(|lease| lease.config().timeout())
+        else {
+            return Vec::new();
+        };
+        let duplicate = match self.admissions.get_mut(&session_id) {
+            Some(admission) => {
+                admission
+                    .inbound_pings
+                    .retain(|record| record.expires_at > monotonic_now);
+                if admission
+                    .inbound_pings
+                    .iter()
+                    .any(|record| record.nonce == nonce)
+                {
+                    true
+                } else {
+                    if admission.inbound_pings.len() >= MAX_OUTSTANDING_PINGS {
+                        admission.inbound_pings.remove(0);
+                    }
+                    admission.inbound_pings.push(InboundPingRecord {
+                        nonce: nonce.clone(),
+                        expires_at: monotonic_now.saturating_add(timeout),
+                    });
+                    false
+                }
+            }
+            None => return Vec::new(),
+        };
+        if duplicate {
+            return Vec::new();
+        }
+        vec![Effect::SendPong {
+            session_id,
+            generation,
+            nonce,
+        }]
+    }
+
+    fn handle_pong(
+        &mut self,
+        now: Tick,
+        session_id: SessionId,
+        generation: Generation,
+        nonce: PingNonce,
+    ) -> Vec<Effect> {
+        let Some(admission) = self.admissions.get(&session_id) else {
+            return Vec::new();
+        };
+        if admission.generation != generation || admission.state != AdmissionState::Active {
+            return Vec::new();
+        }
+        let service = admission.service.clone();
+        if !self.service_generation_live(&service, generation) {
+            return Vec::new();
+        }
+        if !admission.is_authorized() {
+            return self.close_admission(
+                &session_id,
+                CloseReason::AuthorizationDenied,
+                CloseEmission::Normal,
+            );
+        }
+        if let Some(effects) = self.enforce_active_lease(now, &session_id, generation) {
+            return effects;
+        }
+        let monotonic_now = MonotonicMs::from_millis(now.as_millis());
+        let pong = Pong::new(session_id.clone(), generation, nonce);
+        let action = match self.admissions.get_mut(&session_id) {
+            Some(admission) => match admission.lease.as_mut() {
+                Some(lease) => {
+                    let outcome = lease.receive_pong(monotonic_now, &pong);
+                    let state = lease.state();
+                    let close_reason = lease
+                        .close_reason()
+                        .map(close_reason_from_lease)
+                        .unwrap_or(CloseReason::LeaseExpired);
+                    match outcome {
+                        PongOutcome::Accepted { .. } if state != LeaseState::Closed => {
+                            admission.last_activity = now;
+                            PongAction::Accepted
+                        }
+                        _ if state == LeaseState::Closed => PongAction::Closed(close_reason),
+                        _ => PongAction::Ignored,
+                    }
+                }
+                None => PongAction::Ignored,
+            },
+            None => PongAction::Ignored,
+        };
+        match action {
+            PongAction::Accepted => {
+                if let Some(session) = self.sessions.get_mut(&session_id) {
+                    session.last_activity = now;
+                }
+                Vec::new()
+            }
+            PongAction::Closed(reason) => {
+                self.close_admission(&session_id, reason, CloseEmission::Normal)
+            }
+            PongAction::Ignored => Vec::new(),
+        }
+    }
+
+    fn handle_transient_disruption(
+        &mut self,
+        now: Tick,
+        session_id: &SessionId,
+        generation: Generation,
+    ) -> Vec<Effect> {
+        let Some(admission) = self.admissions.get(session_id) else {
+            return Vec::new();
+        };
+        if admission.generation != generation || admission.state != AdmissionState::Active {
+            return Vec::new();
+        }
+        let service = admission.service.clone();
+        if !self.service_generation_live(&service, generation) {
+            return Vec::new();
+        }
+        if !admission.is_authorized() {
+            return self.close_admission(
+                session_id,
+                CloseReason::AuthorizationDenied,
+                CloseEmission::Normal,
+            );
+        }
+        if let Some(effects) = self.enforce_active_lease(now, session_id, generation) {
+            return effects;
+        }
+        let monotonic_now = MonotonicMs::from_millis(now.as_millis());
+        let closed_reason = match self.admissions.get_mut(session_id) {
+            Some(admission) => match admission.lease.as_mut() {
+                Some(lease) => {
+                    let state = lease.on_transient_disruption(monotonic_now);
+                    (state == LeaseState::Closed).then(|| {
+                        lease
+                            .close_reason()
+                            .map(close_reason_from_lease)
+                            .unwrap_or(CloseReason::LeaseExpired)
+                    })
+                }
+                None => None,
+            },
+            None => None,
+        };
+        match closed_reason {
+            Some(reason) => self.close_admission(session_id, reason, CloseEmission::Normal),
+            None => Vec::new(),
+        }
+    }
+
+    fn handle_sync_failed(&mut self, now: Tick) -> Vec<Effect> {
+        let monotonic_now = MonotonicMs::from_millis(now.as_millis());
+        if self.control_plane.on_sync_failure(monotonic_now) == ControlPlaneState::GraceExpired {
+            return self.close_grace_expired_admissions(now);
+        }
+        Vec::new()
+    }
+
+    fn handle_sync_restored(&mut self, now: Tick) -> Vec<Effect> {
+        let monotonic_now = MonotonicMs::from_millis(now.as_millis());
+        let mut effects = Vec::new();
+        if self.control_plane.refresh(monotonic_now) == ControlPlaneState::GraceExpired {
+            effects.extend(self.close_grace_expired_admissions(now));
+        }
+        let _ = self.control_plane.on_sync_restored(monotonic_now);
+        effects
+    }
+
+    fn handle_trust_refreshed(&mut self, now: Tick) -> Vec<Effect> {
+        let monotonic_now = MonotonicMs::from_millis(now.as_millis());
+        let mut effects = Vec::new();
+        if self.control_plane.refresh(monotonic_now) == ControlPlaneState::GraceExpired {
+            effects.extend(self.close_grace_expired_admissions(now));
+        }
+        if let Err(error) = self.control_plane.complete_trust_refresh(monotonic_now) {
+            effects.extend(error_effect(&error));
+        }
+        effects
+    }
+
     fn handle_stream_open(
         &mut self,
+        now: Tick,
         session_id: &SessionId,
         generation: Generation,
         stream_id: u32,
         receive_credit: u32,
     ) -> Vec<Effect> {
+        let Some((admission_generation, admission_state)) = self
+            .admissions
+            .get(session_id)
+            .map(|admission| (admission.generation, admission.state))
+        else {
+            return reject_stream(session_id, generation, stream_id, StreamError::Protocol);
+        };
+        if admission_generation != generation {
+            return reject_stream(session_id, generation, stream_id, StreamError::Protocol);
+        }
+        if admission_state == AdmissionState::Active
+            && let Some(mut effects) = self.enforce_active_lease(now, session_id, generation)
+        {
+            effects.extend(reject_stream(
+                session_id,
+                generation,
+                stream_id,
+                StreamError::Protocol,
+            ));
+            return effects;
+        }
         let Some(admission) = self.admissions.get(session_id) else {
             return reject_stream(session_id, generation, stream_id, StreamError::Protocol);
         };
-        if admission.generation != generation {
-            return reject_stream(session_id, generation, stream_id, StreamError::Protocol);
-        }
         if admission.state != AdmissionState::Active {
             let mut effects =
                 reject_stream(session_id, generation, stream_id, StreamError::Protocol);
@@ -2253,6 +2723,20 @@ impl SessionMachine {
                     ));
                     return effects;
                 }
+                self.control_plane
+                    .refresh(MonotonicMs::from_millis(now.as_millis()));
+                if !self.control_plane.admissions_allowed() {
+                    let mut effects = self.close_admission(
+                        &session_id,
+                        CloseReason::AuthorizationDenied,
+                        CloseEmission::Normal,
+                    );
+                    effects.extend(error_effect_detail(
+                        ErrorCode::TrustRequired,
+                        "control plane unavailable; trust refresh required before admitting peers",
+                    ));
+                    return effects;
+                }
                 let (heartbeat, timeout) = match self.services.get(&service) {
                     Some(record) => (record.spec.heartbeat, record.spec.timeout),
                     None => return Vec::new(),
@@ -2346,6 +2830,7 @@ impl SessionMachine {
 
     fn handle_target_connect_result(
         &mut self,
+        now: Tick,
         session_id: SessionId,
         generation: Generation,
         stream_id: u32,
@@ -2373,6 +2858,9 @@ impl SessionMachine {
         };
         if info.phase() != StreamPhase::Connecting {
             return Vec::new();
+        }
+        if let Some(effects) = self.enforce_active_lease(now, &session_id, generation) {
+            return effects;
         }
         match outcome {
             TargetConnectOutcome::Connected => {
@@ -2509,6 +2997,18 @@ impl SessionMachine {
             .is_some_and(|record| record.generation == generation)
     }
 
+    fn next_ping_nonce(&mut self) -> Result<PingNonce, CoreError> {
+        let next = self
+            .next_nonce_seq
+            .checked_add(1)
+            .ok_or_else(|| CoreError::invalid_spec("PING nonce sequence overflow"))?;
+        self.next_nonce_seq = next;
+        let mut bytes = [0_u8; 16];
+        bytes[0] = 0x50;
+        bytes[8..].copy_from_slice(&next.to_be_bytes());
+        Ok(PingNonce::from_bytes(bytes))
+    }
+
     fn next_session_id(&mut self) -> Result<SessionId, CoreError> {
         let next = self
             .next_session_seq
@@ -2566,6 +3066,18 @@ impl SessionMachine {
 enum CloseEmission {
     Normal,
     Teardown,
+}
+
+enum LeaseTickAction {
+    None,
+    Close(CloseReason),
+    PingDue,
+}
+
+enum PongAction {
+    Accepted,
+    Closed(CloseReason),
+    Ignored,
 }
 
 fn reject_stream(
