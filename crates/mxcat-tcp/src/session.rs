@@ -1,0 +1,567 @@
+// SPDX-FileCopyrightText: 2026 mxcat contributors
+// SPDX-License-Identifier: MPL-2.0
+
+//! Session-level TCP integration.
+//!
+//! The connector starts a local TCP listener only after authorization and
+//! READY. It applies the local source policy, allocates unique stream
+//! identifiers, opens ordered reliable stream channels, performs the
+//! `OPEN`/`OPEN_OK` handshake and runs the bidirectional forwarder.
+//!
+//! The listener accepts incoming stream channels, rechecks the live
+//! authorization capability and generation, applies local source policy and
+//! limits, dials the pinned target and replies `OPEN_OK` or `OPEN_ERR`.
+//! Stream failures affect only the owning stream; session loss cancels all
+//! streams, closes the local listener and releases queue-budget reservations
+//! exactly once.
+
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use mxcat_core::{AuthorizedSession, Generation, StreamPermit};
+use mxcat_protocol::ProtocolError;
+use mxcat_protocol::codec::{CloseCode, Frame, NegotiatedLimits};
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
+
+use crate::dial::DialError;
+use crate::endpoint::TcpError;
+use crate::forward::ForwardError;
+use crate::stream_state::{
+    INITIAL_RECEIVE_WINDOW, MAX_STREAMS_PER_SESSION, QueueBudget, QueueBudgets, QueueLimitError,
+    QueueScope, StreamConfig, StreamStateError,
+};
+use crate::transport::{MAX_STREAM_ID, MAX_TRACKED_STREAM_IDS, StreamChannel, TransportError};
+
+mod connector;
+mod listener;
+
+pub use connector::{ConnectorListener, ConnectorOptions, ConnectorSession};
+pub use listener::ListenerSession;
+
+/// Default handshake deadline for `OPEN`/`OPEN_OK`/`OPEN_ERR`.
+pub const DEFAULT_OPEN_DEADLINE: Duration = Duration::from_secs(5);
+/// Default interval for session-liveness and bound-address checks.
+pub const DEFAULT_MONITOR_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Session-level TCP configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionConfig {
+    /// Stream limits, windows and queue budgets.
+    pub stream: StreamConfig,
+    /// Deadline for the opening stream handshake.
+    pub open_deadline: Duration,
+    /// Poll interval for authorization liveness and local address presence.
+    pub monitor_interval: Duration,
+}
+
+impl Default for SessionConfig {
+    fn default() -> Self {
+        Self {
+            stream: StreamConfig::default(),
+            open_deadline: DEFAULT_OPEN_DEADLINE,
+            monitor_interval: DEFAULT_MONITOR_INTERVAL,
+        }
+    }
+}
+
+impl SessionConfig {
+    /// Validate configuration bounds before starting tasks.
+    pub fn validate(&self) -> Result<(), SessionError> {
+        if self.open_deadline.is_zero() {
+            return Err(SessionError::InvalidConfig(
+                "open handshake deadline must be positive".to_owned(),
+            ));
+        }
+        if self.monitor_interval.is_zero() {
+            return Err(SessionError::InvalidConfig(
+                "monitor interval must be positive".to_owned(),
+            ));
+        }
+        if self.stream.initial_receive_window == 0 {
+            return Err(SessionError::InvalidConfig(
+                "initial receive window must be positive".to_owned(),
+            ));
+        }
+        if self.stream.initial_receive_window > INITIAL_RECEIVE_WINDOW {
+            return Err(SessionError::InvalidConfig(format!(
+                "initial receive window {} exceeds protocol maximum {INITIAL_RECEIVE_WINDOW}",
+                self.stream.initial_receive_window
+            )));
+        }
+        if self.stream.max_streams_per_session == 0 {
+            return Err(SessionError::InvalidConfig(
+                "maximum open streams must be positive".to_owned(),
+            ));
+        }
+        if self.stream.max_streams_per_session > MAX_STREAMS_PER_SESSION {
+            return Err(SessionError::InvalidConfig(format!(
+                "maximum open streams {} exceeds protocol limit {MAX_STREAMS_PER_SESSION}",
+                self.stream.max_streams_per_session
+            )));
+        }
+        NegotiatedLimits::new(self.stream.max_data_payload).map_err(|error| {
+            SessionError::InvalidConfig(format!("invalid negotiated DATA payload limit: {error}"))
+        })?;
+        QueueBudgets::from_config(&self.stream).map_err(|error| {
+            SessionError::InvalidConfig(format!("invalid queue budget configuration: {error}"))
+        })?;
+        Ok(())
+    }
+}
+
+/// Reason a session stopped accepting or forwarding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SessionStopReason {
+    /// Local shutdown was requested.
+    Shutdown,
+    /// The authorized session capability was invalidated or its generation changed.
+    SessionLost,
+    /// The bound local address disappeared from the host or interface.
+    AddressRemoved,
+    /// Querying the local address set failed; stop fail-closed.
+    AddressCheckFailed,
+    /// The local listening socket failed.
+    ListenerError,
+    /// The stream transport ended or failed.
+    TransportClosed,
+}
+
+/// Session-layer integration error.
+#[derive(Debug, thiserror::Error)]
+pub enum SessionError {
+    /// Configuration or capability construction was invalid.
+    #[error("invalid session configuration: {0}")]
+    InvalidConfig(String),
+    /// Session capability is not live or does not match the generation.
+    #[error("session authorization is not live or does not match the listener generation")]
+    Unauthorized,
+    /// The stream was refused by the peer with an OPEN_ERR code.
+    #[error("stream {id} refused with OPEN_ERR {code:?}")]
+    StreamRefused {
+        /// Stream identifier.
+        id: u64,
+        /// Wire close code.
+        code: CloseCode,
+    },
+    /// The opening handshake did not finish before its deadline.
+    #[error("stream {id} open handshake timed out")]
+    HandshakeTimeout {
+        /// Stream identifier.
+        id: u64,
+    },
+    /// Stream, identifier or queue admission was rejected.
+    #[error("stream limit reached")]
+    Limit,
+    /// The session exhausted its unique stream identifier space.
+    #[error("stream identifier space exhausted")]
+    StreamIdExhausted,
+    /// The transport returned or received a malformed channel/frame.
+    #[error("invalid stream channel or handshake frame")]
+    InvalidChannel,
+    /// Queue-budget admission was rejected.
+    #[error("queue limit exceeded: {0}")]
+    QueueLimit(#[from] QueueLimitError),
+    /// Stream transport provider failure.
+    #[error("stream transport error: {0}")]
+    Transport(#[from] TransportError),
+    /// Protocol validation failure.
+    #[error("protocol error: {0}")]
+    Protocol(#[from] ProtocolError),
+    /// Local source policy denied the peer before any target connection.
+    #[error("local source policy denied the peer")]
+    SourceDenied,
+    /// Local TCP policy construction or socket failure.
+    #[error("TCP error: {0}")]
+    Tcp(#[from] TcpError),
+    /// Stream forwarder failure.
+    #[error("stream forwarding failed: {0}")]
+    Forward(#[from] ForwardError),
+    /// Pinned target dial failure.
+    #[error("target dial failed: {0}")]
+    Dial(#[from] DialError),
+    /// Local I/O failure.
+    #[error("local I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    /// The session or stream was cancelled.
+    #[error("session cancelled")]
+    Cancelled,
+}
+
+#[derive(Debug)]
+pub(crate) enum AdmitError {
+    DuplicateStream,
+    IdSpaceExhausted,
+    StreamLimit,
+    QueueLimit,
+}
+
+struct StreamStateInner {
+    next_id: u64,
+    seen: HashSet<u64>,
+    active: usize,
+    max_streams: usize,
+}
+
+struct SharedBudgetState {
+    session: QueueBudget,
+    daemon: QueueBudget,
+}
+
+pub(crate) struct SessionStreamState {
+    inner: Mutex<StreamStateInner>,
+    budgets: Mutex<SharedBudgetState>,
+    idle: Notify,
+}
+
+impl SessionStreamState {
+    pub(crate) fn new(config: &StreamConfig) -> Result<Arc<Self>, SessionError> {
+        let session = QueueBudget::with_control_reserve(
+            QueueScope::Session,
+            config.session_queue_limit,
+            config.control_reserve,
+        )
+        .map_err(|error| {
+            SessionError::InvalidConfig(format!("invalid session queue limit: {error}"))
+        })?;
+        let daemon = QueueBudget::with_control_reserve(
+            QueueScope::Daemon,
+            config.daemon_queue_limit,
+            config.control_reserve,
+        )
+        .map_err(|error| {
+            SessionError::InvalidConfig(format!("invalid daemon queue limit: {error}"))
+        })?;
+        Ok(Arc::new(Self {
+            inner: Mutex::new(StreamStateInner {
+                next_id: 1,
+                seen: HashSet::new(),
+                active: 0,
+                max_streams: config.max_streams_per_session,
+            }),
+            budgets: Mutex::new(SharedBudgetState { session, daemon }),
+            idle: Notify::new(),
+        }))
+    }
+
+    fn reserve_budget(
+        &self,
+        inner: &mut StreamStateInner,
+        amount: usize,
+    ) -> Result<(), AdmitError> {
+        let mut budgets = self.budgets.lock().expect("session budget mutex poisoned");
+        budgets
+            .session
+            .try_reserve(amount)
+            .map_err(|_| AdmitError::QueueLimit)?;
+        if budgets.daemon.try_reserve(amount).is_err() {
+            let _ = budgets.session.release(amount);
+            return Err(AdmitError::QueueLimit);
+        }
+        inner.active += 1;
+        Ok(())
+    }
+
+    pub(crate) fn admit_connector(
+        self: &Arc<Self>,
+        initial_credit: usize,
+    ) -> Result<(u64, StreamSlot), AdmitError> {
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("session stream state mutex poisoned");
+        if inner.active >= inner.max_streams {
+            return Err(AdmitError::StreamLimit);
+        }
+        if inner.next_id > MAX_STREAM_ID {
+            return Err(AdmitError::IdSpaceExhausted);
+        }
+        self.reserve_budget(&mut inner, initial_credit)?;
+        let id = inner.next_id;
+        inner.next_id += 1;
+        inner.seen.insert(id);
+        drop(inner);
+        Ok((
+            id,
+            StreamSlot {
+                state: Arc::clone(self),
+                amount: initial_credit,
+            },
+        ))
+    }
+
+    pub(crate) fn admit_listener(
+        self: &Arc<Self>,
+        id: u64,
+        initial_credit: usize,
+    ) -> Result<StreamSlot, AdmitError> {
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("session stream state mutex poisoned");
+        if inner.seen.contains(&id) {
+            return Err(AdmitError::DuplicateStream);
+        }
+        if inner.seen.len() >= MAX_TRACKED_STREAM_IDS {
+            return Err(AdmitError::IdSpaceExhausted);
+        }
+        if inner.active >= inner.max_streams {
+            return Err(AdmitError::StreamLimit);
+        }
+        self.reserve_budget(&mut inner, initial_credit)?;
+        inner.seen.insert(id);
+        drop(inner);
+        Ok(StreamSlot {
+            state: Arc::clone(self),
+            amount: initial_credit,
+        })
+    }
+
+    fn release(&self, amount: usize) {
+        {
+            let mut budgets = self.budgets.lock().expect("session budget mutex poisoned");
+            let session = budgets.session.release(amount);
+            let daemon = budgets.daemon.release(amount);
+            debug_assert!(
+                session.is_ok(),
+                "session budget release failed: {session:?}"
+            );
+            debug_assert!(daemon.is_ok(), "daemon budget release failed: {daemon:?}");
+        }
+        {
+            let mut inner = self
+                .inner
+                .lock()
+                .expect("session stream state mutex poisoned");
+            inner.active = inner.active.saturating_sub(1);
+        }
+        self.idle.notify_waiters();
+    }
+
+    pub(crate) fn active_streams(&self) -> usize {
+        self.inner
+            .lock()
+            .expect("session stream state mutex poisoned")
+            .active
+    }
+
+    pub(crate) fn session_reserved_bytes(&self) -> usize {
+        self.budgets
+            .lock()
+            .expect("session budget mutex poisoned")
+            .session
+            .used()
+    }
+
+    pub(crate) fn daemon_reserved_bytes(&self) -> usize {
+        self.budgets
+            .lock()
+            .expect("session budget mutex poisoned")
+            .daemon
+            .used()
+    }
+
+    pub(crate) async fn wait_idle(&self) {
+        loop {
+            let notified = self.idle.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.active_streams() == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+pub(crate) struct StreamSlot {
+    state: Arc<SessionStreamState>,
+    amount: usize,
+}
+
+impl Drop for StreamSlot {
+    fn drop(&mut self) {
+        self.state.release(self.amount);
+    }
+}
+
+pub(crate) struct StopController {
+    reason: Mutex<Option<SessionStopReason>>,
+    notify: Notify,
+    cancel: CancellationToken,
+}
+
+impl StopController {
+    pub(crate) fn new(cancel: CancellationToken) -> Self {
+        Self {
+            reason: Mutex::new(None),
+            notify: Notify::new(),
+            cancel,
+        }
+    }
+
+    pub(crate) fn request(&self, reason: SessionStopReason) {
+        {
+            let mut slot = self.reason.lock().expect("stop reason mutex poisoned");
+            if slot.is_none() {
+                *slot = Some(reason);
+            }
+        }
+        self.cancel.cancel();
+        self.notify.notify_waiters();
+    }
+
+    pub(crate) fn mark_if_none(&self, reason: SessionStopReason) {
+        let changed = {
+            let mut slot = self.reason.lock().expect("stop reason mutex poisoned");
+            if slot.is_none() {
+                *slot = Some(reason);
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.notify.notify_waiters();
+        }
+    }
+
+    pub(crate) fn reason(&self) -> Option<SessionStopReason> {
+        *self.reason.lock().expect("stop reason mutex poisoned")
+    }
+
+    pub(crate) async fn wait(&self) -> SessionStopReason {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(reason) = self.reason() {
+                return reason;
+            }
+            notified.await;
+        }
+    }
+}
+
+pub(crate) fn validate_live_session(
+    session: &AuthorizedSession,
+    generation: Generation,
+) -> Result<StreamPermit, SessionError> {
+    session
+        .ensure_live()
+        .map_err(|_| SessionError::Unauthorized)?;
+    if session.generation() != generation {
+        return Err(SessionError::Unauthorized);
+    }
+    let session_id = session.session_id().clone();
+    session
+        .permit_stream(&session_id, generation)
+        .map_err(|_| SessionError::Unauthorized)
+}
+
+pub(crate) fn authorized_now(
+    session: &AuthorizedSession,
+    permit: &StreamPermit,
+    generation: Generation,
+) -> bool {
+    if session.generation() != generation || permit.generation() != generation {
+        return false;
+    }
+    match session.permit_stream(permit.session_id(), generation) {
+        Ok(fresh) => fresh == *permit,
+        Err(_) => false,
+    }
+}
+
+pub(crate) enum HandshakeError {
+    Timeout,
+    Cancelled,
+    Transport(TransportError),
+}
+
+fn remaining_before(deadline: Instant) -> Result<Duration, HandshakeError> {
+    let remaining = deadline
+        .checked_duration_since(Instant::now())
+        .unwrap_or_default();
+    if remaining.is_zero() {
+        Err(HandshakeError::Timeout)
+    } else {
+        Ok(remaining)
+    }
+}
+
+pub(crate) async fn send_handshake(
+    channel: &StreamChannel,
+    frame: Frame,
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> Result<(), HandshakeError> {
+    let remaining = remaining_before(deadline)?;
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(HandshakeError::Cancelled),
+        result = tokio::time::timeout(remaining, channel.send(frame)) => match result {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(HandshakeError::Transport(error)),
+            Err(_) => Err(HandshakeError::Timeout),
+        },
+    }
+}
+
+pub(crate) async fn recv_handshake(
+    channel: &mut StreamChannel,
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> Result<Option<Frame>, HandshakeError> {
+    let remaining = remaining_before(deadline)?;
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(HandshakeError::Cancelled),
+        result = tokio::time::timeout(remaining, channel.recv()) => match result {
+            Ok(Ok(frame)) => Ok(frame),
+            Ok(Err(error)) => Err(HandshakeError::Transport(error)),
+            Err(_) => Err(HandshakeError::Timeout),
+        },
+    }
+}
+
+pub(crate) async fn send_control_best_effort(
+    channel: &StreamChannel,
+    frame: Frame,
+    timeout: Duration,
+) {
+    let _ = tokio::time::timeout(timeout, channel.send(frame)).await;
+}
+
+pub(crate) async fn send_open_err(channel: &StreamChannel, code: CloseCode, timeout: Duration) {
+    send_control_best_effort(channel, Frame::OpenErr(code), timeout).await;
+}
+
+impl From<StreamStateError> for SessionError {
+    fn from(error: StreamStateError) -> Self {
+        SessionError::InvalidConfig(error.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connector_stream_ids_are_unique_and_capped_at_4096() {
+        let state = SessionStreamState::new(&StreamConfig::default()).expect("stream state");
+        for expected in 1..=MAX_STREAM_ID {
+            let (id, slot) = state.admit_connector(1).expect("stream admitted");
+            assert_eq!(id, expected);
+            drop(slot);
+        }
+        assert_eq!(state.active_streams(), 0);
+        assert_eq!(state.session_reserved_bytes(), 0);
+        assert_eq!(state.daemon_reserved_bytes(), 0);
+        assert!(matches!(
+            state.admit_connector(1),
+            Err(AdmitError::IdSpaceExhausted)
+        ));
+    }
+}

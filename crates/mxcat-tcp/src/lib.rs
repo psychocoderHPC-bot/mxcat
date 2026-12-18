@@ -6,15 +6,21 @@
 //! authorization-gated target dialing.
 //!
 //! The stream stage adds bidirectional TCP-to-frame forwarding with credit
-//! flow control, half-close handling and cancellation-aware teardown.
+//! flow control, half-close handling and cancellation-aware teardown. The
+//! session stage integrates the forwarder with a local connector listener,
+//! incoming listener stream handling, authorization rechecks, limits, source
+//! policy and bounded frame-queue stream transports.
 
 #![forbid(unsafe_code)]
 
 pub mod dial;
 pub mod endpoint;
 pub mod forward;
+pub mod memory;
 pub mod policy;
+pub mod session;
 pub mod stream_state;
+pub mod transport;
 
 pub use dial::{
     DialContext, DialError, OPEN_ERR_LIMIT, OPEN_ERR_LOCAL_IO, OPEN_ERR_PROTOCOL, OPEN_ERR_REFUSED,
@@ -25,13 +31,18 @@ pub use endpoint::{
     parse_bind_endpoint, parse_port_value, parse_target_endpoint, resolve_connect_bind,
     resolve_listen_target,
 };
-pub use forward::{ForwardError, forward_tcp_stream};
+pub use forward::{ForwardError, forward_tcp_stream, forward_tcp_stream_with_send_window};
+pub use memory::MemoryTransport;
 pub use policy::{
     BoundAddressStatus, BoundTcpListener, DEFAULT_TARGET_CONNECT_BUDGET, EffectiveBind,
     InterfaceLookup, LAN_SHARING_WARNING, ListenerTargetPin, LocalTargetDetail, OsInterfaceLookup,
     OsTargetResolver, PinnedConnectPlan, PinnedTarget, SourceDecision, SourcePolicy,
     TargetPinConfig, TargetResolver, bind_tcp_listener, canonical_socket_addr, prepare_bind,
     resolve_interface_v4,
+};
+pub use session::{
+    ConnectorListener, ConnectorOptions, ConnectorSession, DEFAULT_MONITOR_INTERVAL,
+    DEFAULT_OPEN_DEADLINE, ListenerSession, SessionConfig, SessionError, SessionStopReason,
 };
 pub use stream_state::{
     CONTROL_RESERVE_BYTES, DAEMON_QUEUE_LIMIT, EndpointRole, FlowWindow, HIGH_WATER_DENOMINATOR,
@@ -40,4 +51,9 @@ pub use stream_state::{
     QueueLimitError, QueueScope, SESSION_QUEUE_LIMIT, STREAM_QUEUE_LIMIT, StreamConfig,
     StreamEvent, StreamStateError, StreamTermination, chunk_data, high_water, low_water,
     max_chunk_len,
+};
+pub use transport::{
+    BoxFuture, DEFAULT_FRAME_QUEUE_CAPACITY, DEFAULT_INCOMING_CHANNEL_CAPACITY, MAX_STREAM_ID,
+    MAX_TRACKED_STREAM_IDS, STREAM_LABEL_PREFIX, StreamChannel, StreamTransport, TransportError,
+    parse_stream_label, stream_label,
 };

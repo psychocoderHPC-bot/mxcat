@@ -1,0 +1,615 @@
+// SPDX-FileCopyrightText: 2026 mxcat contributors
+// SPDX-License-Identifier: MPL-2.0
+
+//! Session error-path coverage: T15 target down/timeout/late restart and local
+//! port in use, E05 source filtering, listener OPEN validation, authorization
+//! rechecks and queue-budget refusal.
+
+#![forbid(unsafe_code)]
+
+mod session_common;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use mxcat_protocol::codec::{CloseCode, Frame};
+use mxcat_tcp::{
+    ConnectorListener, ConnectorOptions, ConnectorSession, INITIAL_RECEIVE_WINDOW, InterfaceLookup,
+    ListenerSession, MemoryTransport, SessionConfig, SessionError, SessionStopReason, StreamConfig,
+    StreamTransport, TcpErrorCode, TransportError, parse_bind_endpoint, prepare_bind, stream_label,
+};
+use session_common::{
+    TestLookup, authorized_session, loopback_bind, pin_literal_target,
+    restricted_bind_denying_loopback, wait_for,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+fn fast_config() -> SessionConfig {
+    SessionConfig {
+        open_deadline: Duration::from_secs(2),
+        monitor_interval: Duration::from_millis(10),
+        ..SessionConfig::default()
+    }
+}
+
+async fn connect_local(addr: std::net::SocketAddr) -> TcpStream {
+    tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(addr))
+        .await
+        .expect("local connect timed out")
+        .expect("local connect failed")
+}
+
+async fn echo_target(listener: TcpListener) {
+    loop {
+        let (mut stream, _) = match listener.accept().await {
+            Ok(value) => value,
+            Err(_) => return,
+        };
+        tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            loop {
+                match stream.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if stream.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = stream.shutdown().await;
+        });
+    }
+}
+
+async fn assert_no_target_connection(listener: &TcpListener) {
+    match tokio::time::timeout(Duration::from_millis(100), listener.accept()).await {
+        Err(_) => {}
+        Ok(Ok((_stream, peer))) => panic!("unexpected target connection from {peer}"),
+        Ok(Err(error)) => panic!("target listener failed: {error}"),
+    }
+}
+
+async fn raw_open(transport: &MemoryTransport, id: u64) -> mxcat_tcp::StreamChannel {
+    let channel = transport.open_stream(id).await.expect("open raw stream");
+    assert_eq!(channel.label(), stream_label(id));
+    channel
+        .send(Frame::Open {
+            receive_credit: INITIAL_RECEIVE_WINDOW,
+        })
+        .await
+        .expect("send OPEN");
+    channel
+}
+
+async fn recv_frame(channel: &mut mxcat_tcp::StreamChannel) -> Frame {
+    tokio::time::timeout(Duration::from_secs(2), channel.recv())
+        .await
+        .expect("frame recv timeout")
+        .expect("frame recv error")
+        .expect("frame missing")
+}
+
+#[tokio::test]
+async fn t15_target_down_refused_then_late_restart_next_stream_works() {
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
+    let target_addr = target_listener.local_addr().expect("target address");
+    drop(target_listener);
+
+    let (connector_transport, listener_transport) = MemoryTransport::pair();
+    let connector_transport = Arc::new(connector_transport);
+    let listener_transport = Arc::new(listener_transport);
+    let (_, _, generation) = authorized_session(31, 1);
+    let (listener_auth, _, _) = authorized_session(32, 1);
+    let pin = pin_literal_target(target_addr, generation, Duration::from_secs(1));
+    let listener = ListenerSession::new(
+        Arc::clone(&listener_transport) as Arc<dyn StreamTransport>,
+        listener_auth,
+        generation,
+        loopback_bind(42000),
+        pin,
+        "127.0.0.1".parse().expect("loopback IP"),
+        fast_config(),
+    )
+    .expect("listener session");
+
+    let mut down = raw_open(&connector_transport, 1).await;
+    assert_eq!(
+        recv_frame(&mut down).await,
+        Frame::OpenErr(CloseCode::Refused)
+    );
+    let _ = down.close().await;
+    wait_for("refused stream cleanup", Duration::from_secs(2), || {
+        listener.active_streams() == 0
+    })
+    .await;
+
+    let restart_listener = TcpListener::bind(target_addr)
+        .await
+        .expect("restart target on same address");
+    let target_task = tokio::spawn(echo_target(restart_listener));
+    let mut recovered = raw_open(&connector_transport, 2).await;
+    assert_eq!(
+        recv_frame(&mut recovered).await,
+        Frame::OpenOk {
+            receive_credit: INITIAL_RECEIVE_WINDOW
+        }
+    );
+    recovered
+        .send(Frame::Data(b"late".to_vec()))
+        .await
+        .expect("send DATA");
+    recovered.send(Frame::Fin).await.expect("send FIN");
+    let mut saw_data = false;
+    let mut saw_fin = false;
+    let mut sent_fin_ack = false;
+    while !saw_data || !saw_fin {
+        match recv_frame(&mut recovered).await {
+            Frame::Data(payload) => {
+                assert_eq!(payload, b"late");
+                saw_data = true;
+            }
+            Frame::Fin => {
+                saw_fin = true;
+                if !sent_fin_ack {
+                    recovered.send(Frame::FinAck).await.expect("send FIN_ACK");
+                    sent_fin_ack = true;
+                }
+            }
+            Frame::FinAck | Frame::WindowUpdate { .. } => {}
+            Frame::OpenOk { .. } | Frame::OpenErr(_) | Frame::Reset(_) => {
+                panic!("unexpected frame after recovery")
+            }
+            Frame::Open { .. } => panic!("unexpected OPEN after recovery"),
+        }
+    }
+    let _ = recovered.close().await;
+    tokio::time::timeout(Duration::from_secs(3), listener.wait_idle())
+        .await
+        .expect("listener idle timeout");
+    listener.shutdown().await;
+    assert_eq!(listener.active_streams(), 0);
+    assert_eq!(listener.session_reserved_bytes(), 0);
+    assert_eq!(listener.tracked_tasks(), 0);
+    target_task.abort();
+    let _ = target_task.await;
+}
+
+#[tokio::test]
+async fn t15_connector_closes_local_socket_on_open_err_and_recovers() {
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
+    let target_addr = target_listener.local_addr().expect("target address");
+    drop(target_listener);
+
+    let (connector_transport, listener_transport) = MemoryTransport::pair();
+    let connector_transport = Arc::new(connector_transport);
+    let listener_transport = Arc::new(listener_transport);
+    let (connector_auth, _, generation) = authorized_session(33, 1);
+    let (listener_auth, _, _) = authorized_session(34, 1);
+    let lookup = Arc::new(TestLookup::loopback());
+    let local_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind connector listener");
+    let connector = ConnectorSession::new(
+        Arc::clone(&connector_transport) as Arc<dyn StreamTransport>,
+        ConnectorListener::from_tokio(local_listener, loopback_bind(42001)),
+        connector_auth,
+        generation,
+        ConnectorOptions::new(fast_config())
+            .with_interface_lookup(Arc::clone(&lookup) as Arc<dyn InterfaceLookup>),
+    )
+    .expect("connector session");
+    let local_addr = connector.local_addr();
+    let pin = pin_literal_target(target_addr, generation, Duration::from_secs(1));
+    let listener = ListenerSession::new(
+        Arc::clone(&listener_transport) as Arc<dyn StreamTransport>,
+        listener_auth,
+        generation,
+        loopback_bind(42002),
+        pin,
+        "127.0.0.1".parse().expect("loopback IP"),
+        fast_config(),
+    )
+    .expect("listener session");
+
+    let mut failing = connect_local(local_addr).await;
+    let mut byte = [0u8; 1];
+    let result = tokio::time::timeout(Duration::from_secs(2), failing.read(&mut byte))
+        .await
+        .expect("refused local socket read timeout");
+    assert!(matches!(result, Ok(0) | Err(_)));
+    drop(failing);
+
+    let restart_listener = TcpListener::bind(target_addr)
+        .await
+        .expect("restart target");
+    let target_task = tokio::spawn(echo_target(restart_listener));
+    let mut ok = connect_local(local_addr).await;
+    ok.write_all(b"recovered").await.expect("write recovered");
+    ok.shutdown().await.expect("half-close recovered");
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), ok.read_to_end(&mut response))
+        .await
+        .expect("recovered read timeout")
+        .expect("recovered read error");
+    assert_eq!(response, b"recovered");
+    drop(ok);
+    connector.wait_idle().await;
+    listener.wait_idle().await;
+    connector.shutdown().await;
+    listener.shutdown().await;
+    assert_eq!(connector.active_streams(), 0);
+    assert_eq!(listener.active_streams(), 0);
+    assert_eq!(connector.session_reserved_bytes(), 0);
+    assert_eq!(listener.session_reserved_bytes(), 0);
+    assert_eq!(connector.tracked_tasks(), 0);
+    assert_eq!(listener.tracked_tasks(), 0);
+    target_task.abort();
+    let _ = target_task.await;
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[tokio::test]
+async fn t15_full_backlog_maps_to_open_err_timeout_code_2() {
+    let (backlog_listener, addr) = session_common::full_backlog_listener();
+    let _filler = std::net::TcpStream::connect(addr).expect("fill listen backlog");
+    let (connector_transport, listener_transport) = MemoryTransport::pair();
+    let connector_transport = Arc::new(connector_transport);
+    let listener_transport = Arc::new(listener_transport);
+    let (_, _, generation) = authorized_session(35, 1);
+    let (listener_auth, _, _) = authorized_session(36, 1);
+    let pin = pin_literal_target(addr, generation, Duration::from_millis(150));
+    let listener = ListenerSession::new(
+        Arc::clone(&listener_transport) as Arc<dyn StreamTransport>,
+        listener_auth,
+        generation,
+        loopback_bind(42003),
+        pin,
+        "127.0.0.1".parse().expect("loopback IP"),
+        fast_config(),
+    )
+    .expect("listener session");
+
+    let mut channel = raw_open(&connector_transport, 1).await;
+    let reply = tokio::time::timeout(Duration::from_secs(2), channel.recv())
+        .await
+        .expect("timeout reply timeout")
+        .expect("timeout recv error")
+        .expect("timeout frame");
+    assert_eq!(reply, Frame::OpenErr(CloseCode::Timeout));
+    let _ = channel.close().await;
+    wait_for("timeout stream cleanup", Duration::from_secs(2), || {
+        listener.active_streams() == 0
+    })
+    .await;
+    listener.shutdown().await;
+    assert_eq!(listener.active_streams(), 0);
+    assert_eq!(listener.session_reserved_bytes(), 0);
+    drop(_filler);
+    drop(backlog_listener);
+}
+
+#[tokio::test]
+async fn t15_local_port_in_use_maps_address_in_use() {
+    let occupied = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind occupied port");
+    let port = occupied.local_addr().expect("occupied address").port();
+    let lookup = TestLookup::loopback();
+    let bind = parse_bind_endpoint(&format!("127.0.0.1:{port}")).expect("bind spec");
+    let effective = prepare_bind(&bind, &[], None, &lookup).expect("effective bind");
+    let error = effective
+        .bind_listener()
+        .expect_err("occupied port must fail");
+    assert_eq!(error.code(), TcpErrorCode::AddressInUse);
+    assert_eq!(error.code_str(), "ADDRESS_IN_USE");
+    drop(occupied);
+}
+
+#[tokio::test]
+async fn e05_source_denied_produces_no_stream_and_no_target_connection() {
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
+    let target_addr = target_listener.local_addr().expect("target address");
+    let (connector_transport, listener_transport) = MemoryTransport::pair();
+    let connector_transport = Arc::new(connector_transport);
+    let listener_transport = Arc::new(listener_transport);
+    let (connector_auth, _, generation) = authorized_session(37, 1);
+    let (listener_auth, _, _) = authorized_session(38, 1);
+    let lookup = Arc::new(TestLookup::with_addresses(&["192.168.50.10"]));
+    let local_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind connector listener");
+    let connector = ConnectorSession::new(
+        Arc::clone(&connector_transport) as Arc<dyn StreamTransport>,
+        ConnectorListener::from_tokio(local_listener, restricted_bind_denying_loopback()),
+        connector_auth,
+        generation,
+        ConnectorOptions::new(fast_config())
+            .with_interface_lookup(Arc::clone(&lookup) as Arc<dyn InterfaceLookup>),
+    )
+    .expect("connector session");
+    let local_addr = connector.local_addr();
+    let pin = pin_literal_target(target_addr, generation, Duration::from_secs(5));
+    let listener = ListenerSession::new(
+        Arc::clone(&listener_transport) as Arc<dyn StreamTransport>,
+        listener_auth,
+        generation,
+        loopback_bind(42004),
+        pin,
+        "127.0.0.1".parse().expect("loopback IP"),
+        fast_config(),
+    )
+    .expect("listener session");
+
+    let mut denied = connect_local(local_addr).await;
+    let mut byte = [0u8; 1];
+    let result = tokio::time::timeout(Duration::from_secs(2), denied.read(&mut byte))
+        .await
+        .expect("denied local socket read timeout");
+    assert!(matches!(result, Ok(0) | Err(_)));
+    assert_eq!(connector_transport.open_count(), 0);
+    assert_eq!(connector.active_streams(), 0);
+    assert_no_target_connection(&target_listener).await;
+
+    connector.shutdown().await;
+    listener.shutdown().await;
+    assert_eq!(connector.active_streams(), 0);
+    assert_eq!(listener.active_streams(), 0);
+    assert_eq!(connector.tracked_tasks(), 0);
+    assert_eq!(listener.tracked_tasks(), 0);
+}
+
+#[tokio::test]
+async fn listener_source_denied_refuses_without_target_connection() {
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
+    let target_addr = target_listener.local_addr().expect("target address");
+    let (connector_transport, listener_transport) = MemoryTransport::pair();
+    let connector_transport = Arc::new(connector_transport);
+    let listener_transport = Arc::new(listener_transport);
+    let (_, _, generation) = authorized_session(39, 1);
+    let (listener_auth, _, _) = authorized_session(40, 1);
+    let pin = pin_literal_target(target_addr, generation, Duration::from_secs(5));
+    let listener = ListenerSession::new(
+        Arc::clone(&listener_transport) as Arc<dyn StreamTransport>,
+        listener_auth,
+        generation,
+        loopback_bind(42005),
+        pin,
+        "192.0.2.44".parse().expect("denied peer IP"),
+        fast_config(),
+    )
+    .expect("listener session");
+
+    let mut channel = raw_open(&connector_transport, 1).await;
+    assert_eq!(
+        recv_frame(&mut channel).await,
+        Frame::OpenErr(CloseCode::Refused)
+    );
+    let _ = channel.close().await;
+    assert_no_target_connection(&target_listener).await;
+    wait_for("source denied cleanup", Duration::from_secs(2), || {
+        listener.active_streams() == 0
+    })
+    .await;
+    listener.shutdown().await;
+    assert_eq!(listener.session_reserved_bytes(), 0);
+    assert_eq!(listener.tracked_tasks(), 0);
+}
+
+#[tokio::test]
+async fn listener_rejects_invalid_open_credit_and_non_open_first_frame() {
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
+    let target_addr = target_listener.local_addr().expect("target address");
+    let (connector_transport, listener_transport) = MemoryTransport::pair();
+    let connector_transport = Arc::new(connector_transport);
+    let listener_transport = Arc::new(listener_transport);
+    let (_, _, generation) = authorized_session(41, 1);
+    let (listener_auth, _, _) = authorized_session(42, 1);
+    let pin = pin_literal_target(target_addr, generation, Duration::from_secs(5));
+    let listener = ListenerSession::new(
+        Arc::clone(&listener_transport) as Arc<dyn StreamTransport>,
+        listener_auth,
+        generation,
+        loopback_bind(42006),
+        pin,
+        "127.0.0.1".parse().expect("loopback IP"),
+        fast_config(),
+    )
+    .expect("listener session");
+
+    // Zero credit is a protocol violation (code 4).
+    let mut zero = connector_transport.open_stream(1).await.expect("open 1");
+    zero.send(Frame::Open { receive_credit: 0 })
+        .await
+        .expect("send zero credit");
+    assert_eq!(
+        recv_frame(&mut zero).await,
+        Frame::OpenErr(CloseCode::Protocol)
+    );
+    let _ = zero.close().await;
+
+    // Credit above the protocol ceiling is a limit refusal (code 3).
+    let mut oversized = connector_transport.open_stream(2).await.expect("open 2");
+    oversized
+        .send(Frame::Open {
+            receive_credit: u32::MAX,
+        })
+        .await
+        .expect("send oversized credit");
+    assert_eq!(
+        recv_frame(&mut oversized).await,
+        Frame::OpenErr(CloseCode::Limit)
+    );
+    let _ = oversized.close().await;
+
+    // A non-OPEN first frame is a protocol violation (code 4).
+    let mut wrong = connector_transport.open_stream(3).await.expect("open 3");
+    wrong
+        .send(Frame::Data(vec![1]))
+        .await
+        .expect("send data first");
+    assert_eq!(
+        recv_frame(&mut wrong).await,
+        Frame::OpenErr(CloseCode::Protocol)
+    );
+    let _ = wrong.close().await;
+
+    assert_no_target_connection(&target_listener).await;
+    wait_for("invalid open cleanup", Duration::from_secs(2), || {
+        listener.active_streams() == 0
+    })
+    .await;
+    listener.shutdown().await;
+    assert_eq!(listener.session_reserved_bytes(), 0);
+    assert_eq!(listener.tracked_tasks(), 0);
+}
+
+#[tokio::test]
+async fn listener_requires_live_authorization_per_open() {
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
+    let target_addr = target_listener.local_addr().expect("target address");
+    let (connector_transport, listener_transport) = MemoryTransport::pair();
+    let connector_transport = Arc::new(connector_transport);
+    let listener_transport = Arc::new(listener_transport);
+    let (_, _, generation) = authorized_session(43, 1);
+    let (listener_auth, _, _) = authorized_session(44, 1);
+    let pin = pin_literal_target(target_addr, generation, Duration::from_secs(5));
+    let mut config = fast_config();
+    config.monitor_interval = Duration::from_secs(5);
+    let listener = ListenerSession::new(
+        Arc::clone(&listener_transport) as Arc<dyn StreamTransport>,
+        listener_auth.clone(),
+        generation,
+        loopback_bind(42007),
+        pin,
+        "127.0.0.1".parse().expect("loopback IP"),
+        config,
+    )
+    .expect("listener session");
+    listener_auth.invalidate();
+
+    let mut channel = raw_open(&connector_transport, 1).await;
+    let reply = tokio::time::timeout(Duration::from_secs(2), channel.recv())
+        .await
+        .expect("unauthorized reply timeout");
+    match reply {
+        Ok(Some(Frame::OpenErr(CloseCode::Refused))) => {}
+        Ok(None) | Err(TransportError::Closed) => {}
+        other => panic!("unexpected unauthorized reply: {other:?}"),
+    }
+    let _ = channel.close().await;
+    assert_no_target_connection(&target_listener).await;
+    let reason = tokio::time::timeout(Duration::from_secs(2), listener.wait_stopped())
+        .await
+        .expect("listener stop timeout");
+    assert_eq!(reason, SessionStopReason::SessionLost);
+    listener.shutdown().await;
+    assert_eq!(listener.active_streams(), 0);
+    assert_eq!(listener.session_reserved_bytes(), 0);
+    assert_eq!(listener.tracked_tasks(), 0);
+
+    // Constructing a listener from an already invalidated session fails.
+    let (_connector2, listener2) = MemoryTransport::pair();
+    let listener2 = Arc::new(listener2);
+    let pin2 = pin_literal_target(target_addr, generation, Duration::from_secs(5));
+    let result = ListenerSession::new(
+        Arc::clone(&listener2) as Arc<dyn StreamTransport>,
+        listener_auth,
+        generation,
+        loopback_bind(42008),
+        pin2,
+        "127.0.0.1".parse().expect("loopback IP"),
+        fast_config(),
+    );
+    assert!(matches!(result, Err(SessionError::Unauthorized)));
+}
+
+#[tokio::test]
+async fn listener_queue_budget_refuses_third_stream_with_code_3() {
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
+    let target_addr = target_listener.local_addr().expect("target address");
+    let (connector_transport, listener_transport) = MemoryTransport::pair();
+    let connector_transport = Arc::new(connector_transport);
+    let listener_transport = Arc::new(listener_transport);
+    let (_, _, generation) = authorized_session(45, 1);
+    let (listener_auth, _, _) = authorized_session(46, 1);
+    let pin = pin_literal_target(target_addr, generation, Duration::from_secs(5));
+    let mut config = fast_config();
+    config.stream = StreamConfig {
+        control_reserve: 1024,
+        session_queue_limit: 2 * INITIAL_RECEIVE_WINDOW as usize + 1024,
+        ..StreamConfig::default()
+    };
+    let listener = ListenerSession::new(
+        Arc::clone(&listener_transport) as Arc<dyn StreamTransport>,
+        listener_auth,
+        generation,
+        loopback_bind(42009),
+        pin,
+        "127.0.0.1".parse().expect("loopback IP"),
+        config,
+    )
+    .expect("listener session");
+
+    let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let target_task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            let (stream, _) = target_listener.accept().await.expect("target accept");
+            held.push(stream);
+        }
+        let _ = accepted_tx.send(());
+        let _ = release_rx.await;
+        drop(held);
+    });
+
+    let mut channels = Vec::new();
+    for id in 1..=2u64 {
+        let mut channel = raw_open(&connector_transport, id).await;
+        assert_eq!(
+            recv_frame(&mut channel).await,
+            Frame::OpenOk {
+                receive_credit: INITIAL_RECEIVE_WINDOW
+            }
+        );
+        channels.push(channel);
+    }
+    tokio::time::timeout(Duration::from_secs(2), accepted_rx)
+        .await
+        .expect("target accept timeout")
+        .expect("target accept dropped");
+    wait_for("two budget streams", Duration::from_secs(2), || {
+        listener.active_streams() == 2
+    })
+    .await;
+
+    let mut third = raw_open(&connector_transport, 3).await;
+    assert_eq!(
+        recv_frame(&mut third).await,
+        Frame::OpenErr(CloseCode::Limit)
+    );
+    let _ = third.close().await;
+    assert_eq!(listener.active_streams(), 2);
+    assert_eq!(
+        listener.session_reserved_bytes(),
+        2 * INITIAL_RECEIVE_WINDOW as usize
+    );
+
+    drop(channels);
+    let _ = release_tx.send(());
+    tokio::time::timeout(Duration::from_secs(3), listener.wait_idle())
+        .await
+        .expect("listener idle timeout");
+    listener.shutdown().await;
+    assert_eq!(listener.active_streams(), 0);
+    assert_eq!(listener.session_reserved_bytes(), 0);
+    assert_eq!(listener.daemon_reserved_bytes(), 0);
+    assert_eq!(listener.tracked_tasks(), 0);
+    tokio::time::timeout(Duration::from_secs(2), target_task)
+        .await
+        .expect("target task timeout")
+        .expect("target task panicked");
+}

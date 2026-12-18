@@ -104,11 +104,42 @@ impl Shared {
 /// cancellation return typed errors after both forwarding tasks stopped and
 /// queue budgets were released.
 pub async fn forward_tcp_stream<R, W>(
+    tcp_read: R,
+    tcp_write: W,
+    transport_in: mpsc::Receiver<Frame>,
+    transport_out: mpsc::Sender<Frame>,
+    config: StreamConfig,
+    cancel: CancellationToken,
+) -> Result<(), ForwardError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    forward_tcp_stream_with_send_window(
+        tcp_read,
+        tcp_write,
+        transport_in,
+        transport_out,
+        config,
+        config.initial_receive_window,
+        cancel,
+    )
+    .await
+}
+
+/// Forward bytes with a separately negotiated peer send window.
+///
+/// The receive window advertised in `OPEN`/`OPEN_OK` and the send window
+/// granted by the peer `OPEN`/`OPEN_OK` are exchanged independently. This
+/// variant applies the peer-granted initial send credit while keeping the
+/// local advertised receive credit unchanged.
+pub async fn forward_tcp_stream_with_send_window<R, W>(
     mut tcp_read: R,
     mut tcp_write: W,
     mut transport_in: mpsc::Receiver<Frame>,
     transport_out: mpsc::Sender<Frame>,
     config: StreamConfig,
+    peer_send_window: u32,
     cancel: CancellationToken,
 ) -> Result<(), ForwardError>
 where
@@ -122,6 +153,11 @@ where
             "initial_receive_window must be positive",
         ));
     }
+    if peer_send_window == 0 {
+        return Err(ForwardError::InvalidConfig(
+            "peer_send_window must be positive",
+        ));
+    }
     let max_chunk = max_chunk_len(config.max_data_payload)
         .map_err(|_| ForwardError::InvalidConfig("max_data_payload must be positive"))?;
 
@@ -129,9 +165,18 @@ where
     inbound_budget.try_reserve(config.initial_receive_window as usize)?;
     let outbound_budget = QueueBudgets::from_config(&config)?;
 
+    let mut flow = FlowWindow::new(config.initial_receive_window);
+    if peer_send_window < config.initial_receive_window {
+        flow.consume_send_credit((config.initial_receive_window - peer_send_window) as usize)
+            .map_err(|_| ForwardError::InvalidConfig("peer send window could not be applied"))?;
+    } else if peer_send_window > config.initial_receive_window {
+        flow.apply_window_update(peer_send_window - config.initial_receive_window)
+            .map_err(|_| ForwardError::InvalidConfig("peer send window could not be applied"))?;
+    }
+
     let shared = Shared {
         state: Mutex::new(SharedState {
-            flow: FlowWindow::new(config.initial_receive_window),
+            flow,
             half_close: HalfCloseState::new(EndpointRole::Connector),
             outbound_budget,
             inbound_budget,
