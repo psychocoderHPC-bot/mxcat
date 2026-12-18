@@ -13,6 +13,7 @@
 #![forbid(unsafe_code)]
 
 pub mod adapter;
+pub mod event_namespace;
 pub mod identity;
 pub mod privacy;
 #[cfg(feature = "sdk")]

@@ -67,6 +67,7 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::adapter::MatrixAdapter;
+use crate::event_namespace::{EVENT_TYPE_ENROLLMENT, EVENT_TYPE_SIGNAL};
 use crate::identity::{
     self, AuthMetadata, Credentials, DeviceDirectory, DeviceId, DeviceKey, DeviceUpdate,
     IdentityError, ResolvedHomeserver, ServerName, UserId, WhoAmI,
@@ -77,10 +78,9 @@ use crate::secure_store::{
     ensure_private_directory, harden_private_tree,
 };
 use crate::signaling::{
-    EVENT_TYPE_ENROLLMENT, EVENT_TYPE_SIGNAL, EncryptionAlgorithm, EncryptionMetadata,
-    EnrollmentEnvelope, EventFamily, IncomingTransportEvent, ProtocolEnvelope, RejectReason,
-    SendOutcome, SignalingError, SignalingService, encode_enrollment_payload,
-    encode_protocol_payload,
+    EncryptionAlgorithm, EncryptionMetadata, EnrollmentEnvelope, EventFamily,
+    IncomingTransportEvent, ProtocolEnvelope, RejectReason, SendOutcome, SignalingError,
+    SignalingService, encode_enrollment_payload, encode_protocol_payload,
 };
 use crate::turn::{TurnError, TurnServerWire};
 use crate::verification::{
@@ -1742,7 +1742,7 @@ fn map_encryption_info(info: &EncryptionInfo) -> Result<EncryptionMetadata, Reje
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::signaling::EVENT_TYPE_SIGNAL;
+    use crate::event_namespace::EVENT_TYPE_SIGNAL;
     use matrix_sdk::ruma::OwnedUserId;
     use matrix_sdk::ruma::api::client::filter::FilterDefinition;
     use matrix_sdk::ruma::events::AnyToDeviceEvent;

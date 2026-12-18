@@ -16,7 +16,7 @@ Live Matrix login/verification/signaling/enrollment, real-account filtered sync 
 - The explicit `--homeserver` override validates HTTPS syntax and host binding (server-name host or subdomain), skips well-known, disables SDK well-known lookup, and checks the effective client homeserver; live use is unverified.
 - Login selects method from `auth_metadata`: OAuth device authorization preferred, browser PKCE with a loopback callback fallback, legacy SSO rejected with a diagnostic; live login method behavior is unverified.
 
-Use an application-owned reverse-DNS prefix before release. The development prefix in this snapshot is `org.example.mxcat.v1` for `org.example.mxcat.v1.signal` and `org.example.mxcat.v1.enrollment`; the production prefix replaces it before the first release.
+Protocol v1 uses the fixed application-owned reverse-DNS event namespace `de.hzdr.mxcat.v1` for `de.hzdr.mxcat.v1.signal` and `de.hzdr.mxcat.v1.enrollment`. Design section 4.4 requires an application-owned reverse-DNS prefix before release and leaves the exact name to the owner; this release adopts the controller institutional reverse DNS `de.hzdr.mxcat.v1` as the documented production namespace. The namespace is not user-configurable. Wire-string stability is a compatibility assumption for protocol v1: changing the namespace is wire-incompatible and requires a new protocol major version or explicit compatibility handling such as dual subscriptions during a migration.
 
 ## Transport and trust checks
 
@@ -131,7 +131,7 @@ The following examples are illustrative; field names follow the implemented prot
 
 ## Enrollment event family
 
-Delegated enrollment uses a separate encrypted event family (`org.example.mxcat.v1.enrollment`), not the service messages above. The protocol crate defines `EnrollmentMessage` with no `service` field, a 120-second TTL ceiling, bounded 16 KiB control payload, 128-bit challenge, requester device/key bindings, approver device, confirmation phrase, `single_use: true` validation, and kinds `enrollment_request`, `enrollment_challenge`, `enrollment_approval`, `enrollment_denial`, `enrollment_confirmed`, `approver_add`, and `approver_remove`.
+Delegated enrollment uses a separate encrypted event family (`de.hzdr.mxcat.v1.enrollment`), not the service messages above. The protocol crate defines `EnrollmentMessage` with no `service` field, a 120-second TTL ceiling, bounded 16 KiB control payload, 128-bit challenge, requester device/key bindings, approver device, confirmation phrase, `single_use: true` validation, and kinds `enrollment_request`, `enrollment_challenge`, `enrollment_approval`, `enrollment_denial`, `enrollment_confirmed`, `approver_add`, and `approver_remove`.
 
 Implemented behavior and tests:
 
@@ -295,7 +295,7 @@ Limits count application queues separately from stack buffering. At 32 streams, 
 
 - `v` identifies the protocol major version. Reject unknown major versions and malformed or missing required fields. V1 carries only the `device-v1` authorization method; `2fa` and `totp-v1` are reserved and rejected until implemented.
 - Unknown required message types fail closed. `AUTH_CHALLENGE`, `AUTH_RESPONSE`, and `AUTH_DENIED` are reserved as critical types. Never downgrade methods or fall back to plaintext, rooms, or another crypto implementation.
-- The service event prefix is an application-owned reverse-DNS prefix; this snapshot uses `org.example.mxcat.v1` and must finalize the production prefix before release.
+- The service event namespace is the fixed application-owned reverse-DNS value `de.hzdr.mxcat.v1` (`de.hzdr.mxcat.v1.signal` and `de.hzdr.mxcat.v1.enrollment`). It is not user-configurable; changing it is wire-incompatible and requires a protocol major version bump or explicit compatibility handling.
 - CLI option spellings and ordering are a separate contract from the wire protocol. There is no compatibility alias required for the old two-positional CLI before release.
 - Matrix SDK changes in the experimental custom to-device send API are adapter maintenance; a change must never trigger plaintext delivery, room fallback, or a second crypto implementation. Reject changing backend pins unless the lock, policy gates, and compatibility tests rerun.
 

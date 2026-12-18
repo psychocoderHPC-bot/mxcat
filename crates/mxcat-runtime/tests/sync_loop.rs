@@ -10,13 +10,12 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
+use mxcat_matrix::event_namespace::EVENT_TYPE_SIGNAL;
 use mxcat_matrix::identity::{DeviceId, DeviceKey, UserId};
 use mxcat_matrix::privacy::{
     AllowedSyncSummary, PRIVACY_FILTER_JSON, PrivacyViolation, SyncSettingsPlan,
 };
-use mxcat_matrix::signaling::{
-    EVENT_TYPE_SIGNAL, EncryptionAlgorithm, EncryptionMetadata, IncomingTransportEvent,
-};
+use mxcat_matrix::signaling::{EncryptionAlgorithm, EncryptionMetadata, IncomingTransportEvent};
 use mxcat_runtime::{
     FilteredSyncSource, SyncControl, SyncFailure, SyncFuture, SyncLoopEvent, SyncSubscriptions,
     SyncTiming, TrustRefresh, spawn_filtered_sync,

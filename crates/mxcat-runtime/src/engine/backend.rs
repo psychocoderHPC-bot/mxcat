@@ -1037,6 +1037,7 @@ mod production {
     use std::time::Duration;
 
     use futures_util::StreamExt;
+    use mxcat_matrix::event_namespace::{EVENT_TYPE_ENROLLMENT, EVENT_TYPE_SIGNAL};
     use mxcat_matrix::identity::{
         Credentials as MatrixCredentials, DeviceDirectory, DeviceId as MatrixDeviceId, DeviceKey,
         DeviceUpdate as MatrixDeviceUpdate, UserId, VerificationState,
@@ -1047,8 +1048,8 @@ mod production {
         SdkVerification, map_to_device_message,
     };
     use mxcat_matrix::signaling::{
-        EVENT_TYPE_ENROLLMENT, EVENT_TYPE_SIGNAL, EventFamily, IncomingTransportEvent,
-        ProtocolEnvelope, ProtocolKind, SignalingError, SignalingService,
+        EventFamily, IncomingTransportEvent, ProtocolEnvelope, ProtocolKind, SignalingError,
+        SignalingService,
     };
     use mxcat_matrix::turn::TurnCredentials as MatrixTurnCredentials;
     use mxcat_protocol::{EnrollmentKind, EnrollmentMessage, Message};
