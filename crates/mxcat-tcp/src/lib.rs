@@ -14,6 +14,7 @@
 pub mod dial;
 pub mod endpoint;
 pub mod policy;
+pub mod stream_state;
 
 pub use dial::{
     DialContext, DialError, OPEN_ERR_LIMIT, OPEN_ERR_LOCAL_IO, OPEN_ERR_PROTOCOL, OPEN_ERR_REFUSED,
@@ -30,4 +31,12 @@ pub use policy::{
     OsTargetResolver, PinnedConnectPlan, PinnedTarget, SourceDecision, SourcePolicy,
     TargetPinConfig, TargetResolver, bind_tcp_listener, canonical_socket_addr, prepare_bind,
     resolve_interface_v4,
+};
+pub use stream_state::{
+    CONTROL_RESERVE_BYTES, DAEMON_QUEUE_LIMIT, EndpointRole, FlowWindow, HIGH_WATER_DENOMINATOR,
+    HIGH_WATER_NUMERATOR, HalfCloseState, INITIAL_RECEIVE_WINDOW, LOW_WATER_DENOMINATOR,
+    LOW_WATER_NUMERATOR, MAX_DATA_PAYLOAD, MAX_STREAMS_PER_SESSION, QueueBudget, QueueBudgets,
+    QueueLimitError, QueueScope, SESSION_QUEUE_LIMIT, STREAM_QUEUE_LIMIT, StreamConfig,
+    StreamEvent, StreamStateError, StreamTermination, chunk_data, high_water, low_water,
+    max_chunk_len,
 };
