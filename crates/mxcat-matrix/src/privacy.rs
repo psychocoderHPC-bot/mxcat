@@ -364,6 +364,7 @@ impl PrivacyGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::event_namespace::EVENT_TYPE_SIGNAL;
 
     #[test]
     fn required_filter_is_exact_and_validated() {
@@ -420,21 +421,21 @@ mod tests {
     #[test]
     fn guard_allows_to_device_and_device_lists_without_room_content() {
         let mut guard = PrivacyGuard::new();
-        let body = r#"{
+        let body = format!(
+            r#"{{
             "next_batch":"s123",
-            "rooms":{"join":{},"invite":{},"leave":{},"knock":{}},
-            "presence":{"events":[]},
-            "account_data":{"events":[]},
-            "to_device":{"events":[{"type":"org.example.mxcat.v1.signal","sender":"@alice:example.org","content":{"ciphertext":"opaque"}}]},
-            "device_lists":{"changed":["@alice:example.org"],"left":[]},
-            "device_one_time_keys_count":{"signed_curve25519":1}
-        }"#;
-        let summary = guard.inspect_sync_response(body).unwrap();
-        assert_eq!(summary.to_device_event_count, 1);
-        assert_eq!(
-            summary.to_device_event_types,
-            vec!["org.example.mxcat.v1.signal"]
+            "rooms":{{"join":{{}},"invite":{{}},"leave":{{}},"knock":{{}}}},
+            "presence":{{"events":[]}},
+            "account_data":{{"events":[]}},
+            "to_device":{{"events":[{{"type":"{}","sender":"@alice:example.org","content":{{"ciphertext":"opaque"}}}}]}},
+            "device_lists":{{"changed":["@alice:example.org"],"left":[]}},
+            "device_one_time_keys_count":{{"signed_curve25519":1}}
+        }}"#,
+            EVENT_TYPE_SIGNAL
         );
+        let summary = guard.inspect_sync_response(&body).unwrap();
+        assert_eq!(summary.to_device_event_count, 1);
+        assert_eq!(summary.to_device_event_types, vec![EVENT_TYPE_SIGNAL]);
         assert_eq!(summary.device_list_changed_count, 1);
         assert!(summary.next_batch_present);
         assert!(summary.has_otk_counts);

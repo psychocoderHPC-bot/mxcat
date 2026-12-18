@@ -20,10 +20,8 @@ use crate::{RandomError, RandomSource, is_lowercase_hex_32};
 pub use mxcat_protocol::{EnrollmentKind, EnrollmentMessage as EnrollmentEnvelope};
 use mxcat_protocol::{EnrollmentMessage, ProtocolError, TimestampMs as ProtoTimestampMs};
 
-/// Development event type names. Replace with an application-owned reverse-DNS
-/// prefix before release.
-pub const EVENT_TYPE_SIGNAL: &str = "org.example.mxcat.v1.signal";
-pub const EVENT_TYPE_ENROLLMENT: &str = "org.example.mxcat.v1.enrollment";
+/// Canonical protocol v1 event namespace and event types.
+pub use crate::event_namespace::{EVENT_NAMESPACE, EVENT_TYPE_ENROLLMENT, EVENT_TYPE_SIGNAL};
 
 /// Maximum decrypted control payload before encryption.
 pub const MAX_CONTROL_PAYLOAD: usize = 16 * 1024;

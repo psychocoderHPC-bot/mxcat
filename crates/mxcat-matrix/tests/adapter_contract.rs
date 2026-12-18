@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::fmt::Display;
 
 use mxcat_matrix::adapter::{EnrollmentConfig, EnrollmentError, EnrollmentManager};
+use mxcat_matrix::event_namespace::{EVENT_NAMESPACE, EVENT_TYPE_ENROLLMENT, EVENT_TYPE_SIGNAL};
 use mxcat_matrix::identity::{
     ApprovalState, DeviceDirectory, DeviceId, DeviceKey, RequestId, UserId, VerificationState,
 };
@@ -16,9 +17,8 @@ use mxcat_matrix::privacy::{
     validate_privacy_filter_json,
 };
 use mxcat_matrix::signaling::{
-    EVENT_TYPE_SIGNAL, EncryptedSendRequest, EventFamily, ProtocolEnvelope, ProtocolKind,
-    SendFailureMap, SendOutcome, SignalingError, SignalingService, ToDeviceBackend,
-    encode_protocol_payload,
+    EncryptedSendRequest, EventFamily, ProtocolEnvelope, ProtocolKind, SendFailureMap, SendOutcome,
+    SignalingError, SignalingService, ToDeviceBackend, encode_protocol_payload,
 };
 use mxcat_matrix::turn::{
     TurnCredentialProvider, TurnCredentials, TurnError, TurnFetcher, TurnLeaseOutcome,
@@ -93,8 +93,11 @@ fn public_filter_and_privacy_guard_contract() {
     let plan = SyncSettingsPlan::filtered();
     plan.validate().unwrap();
     let mut guard = PrivacyGuard::new();
-    let allowed = r#"{"next_batch":"x","rooms":{"join":{}},"to_device":{"events":[{"type":"org.example.mxcat.v1.signal"}]}}"#;
-    let summary = guard.inspect_sync_response(allowed).unwrap();
+    let allowed = format!(
+        r#"{{"next_batch":"x","rooms":{{"join":{{}}}},"to_device":{{"events":[{{"type":"{}"}}]}}}}"#,
+        EVENT_TYPE_SIGNAL
+    );
+    let summary = guard.inspect_sync_response(&allowed).unwrap();
     assert_eq!(summary.to_device_event_count, 1);
     let leak = r#"{"rooms":{"join":{"!r:example.org":{"timeline":{"events":[{"type":"m.room.message","content":{"body":"LEAK"}}]}}}}}"#;
     let violation = guard.inspect_sync_response(leak).unwrap_err();
@@ -102,8 +105,35 @@ fn public_filter_and_privacy_guard_contract() {
     assert_contains(&violation.to_string(), "room content");
     assert!(!violation.to_string().contains("LEAK"));
     assert_eq!(
-        guard.inspect_sync_response(allowed),
+        guard.inspect_sync_response(&allowed),
         Err(PrivacyViolation::Poisoned)
+    );
+}
+
+#[test]
+fn public_event_namespace_contract() {
+    assert_eq!(EVENT_NAMESPACE, "de.hzdr.mxcat.v1");
+    assert_eq!(EVENT_TYPE_SIGNAL, "de.hzdr.mxcat.v1.signal");
+    assert_eq!(EVENT_TYPE_ENROLLMENT, "de.hzdr.mxcat.v1.enrollment");
+    assert_eq!(
+        EventFamily::from_event_type(EVENT_TYPE_SIGNAL),
+        Some(EventFamily::Protocol)
+    );
+    assert_eq!(
+        EventFamily::from_event_type(EVENT_TYPE_ENROLLMENT),
+        Some(EventFamily::Enrollment)
+    );
+    assert!(!EVENT_NAMESPACE.contains("org.example"));
+    assert!(!EVENT_TYPE_SIGNAL.contains("org.example"));
+    assert!(!EVENT_TYPE_ENROLLMENT.contains("org.example"));
+    let retired = ["org", "example", "mxcat", "v1"].join(".");
+    assert_eq!(
+        EventFamily::from_event_type(&format!("{retired}.signal")),
+        None
+    );
+    assert_eq!(
+        EventFamily::from_event_type(&format!("{retired}.enrollment")),
+        None
     );
 }
 

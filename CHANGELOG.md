@@ -30,6 +30,7 @@ All notable changes to mxcat are recorded in this file. The project is pre-relea
 - CLI reference documents actual help output, man-page/completions generation, full command/option reference, ordering rules, precedence, exit statuses, JSON schema 1, concurrent jobs/profiles/IPC, login/unlock flows, enrollment transport, and config examples.
 - Documentation no longer claims a Secret Service keyring backend, live delegated-enrollment delivery, live TURN relay, live Matrix sync/enrollment, system SQLite dependency, or live Matrix/STUN/TURN results. It states that the behavior guard checks after the sync response and no persistence-before-callback test exists.
 - Encrypted credential store schema version 2 persists serialized SDK OAuth session material and restores live sessions over peer-verified IPC after passphrase unlock; version 1 records remain readable. Private state also includes bounded `audit.json`.
+- Protocol v1 custom Matrix event namespace finalized to the application-owned reverse-DNS value `de.hzdr.mxcat.v1` (`de.hzdr.mxcat.v1.signal` and `de.hzdr.mxcat.v1.enrollment`), adopted from controller institutional reverse DNS and centralized in `mxcat_matrix::event_namespace`; the wire strings are fixed for protocol v1, not user-configurable, and validated by namespace and retired-prefix regression tests.
 
 ### Validation recorded for this snapshot
 
