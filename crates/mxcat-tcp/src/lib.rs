@@ -5,14 +5,14 @@
 //! listener-side DNS pinning, canonical local socket construction and
 //! authorization-gated target dialing.
 //!
-//! Frame forwarding, half-close and credit flow control belong to the TCP
-//! stream stage. This crate exposes the validated endpoint, pin, local bind
-//! and pinned-dial types that stage consumes.
+//! The stream stage adds bidirectional TCP-to-frame forwarding with credit
+//! flow control, half-close handling and cancellation-aware teardown.
 
 #![forbid(unsafe_code)]
 
 pub mod dial;
 pub mod endpoint;
+pub mod forward;
 pub mod policy;
 pub mod stream_state;
 
@@ -25,6 +25,7 @@ pub use endpoint::{
     parse_bind_endpoint, parse_port_value, parse_target_endpoint, resolve_connect_bind,
     resolve_listen_target,
 };
+pub use forward::{ForwardError, forward_tcp_stream};
 pub use policy::{
     BoundAddressStatus, BoundTcpListener, DEFAULT_TARGET_CONNECT_BUDGET, EffectiveBind,
     InterfaceLookup, LAN_SHARING_WARNING, ListenerTargetPin, LocalTargetDetail, OsInterfaceLookup,

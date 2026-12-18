@@ -1,0 +1,572 @@
+// SPDX-FileCopyrightText: 2026 mxcat contributors
+// SPDX-License-Identifier: MPL-2.0
+
+//! Bidirectional TCP-to-stream frame forwarder.
+//!
+//! One forwarder bridges a TCP connection (split into read and write halves)
+//! and an already-open stream transport represented by two bounded frame
+//! channels. It performs chunked DATA framing, credit-based flow control in
+//! both directions, byte-exact delivery, half-close handling with delayed
+//! reverse data, and cancellation-aware teardown.
+//!
+//! This stage starts after the stream handshake (`OPEN`/`OPEN_OK`) completed.
+//! Both sides advertise the configured initial receive window. Inbound
+//! `WINDOW_UPDATE` frames replenish the peer-granted send window; outbound
+//! `WINDOW_UPDATE` frames are sent only after the corresponding DATA bytes were
+//! written to the local TCP socket. No timers are used so a legitimately slow
+//! reverse response is never cut off.
+
+use std::io;
+
+use mxcat_protocol::ProtocolError;
+use mxcat_protocol::codec::{CloseCode, Frame, FrameOpcode, NegotiatedLimits};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{Mutex, Notify, mpsc};
+use tokio_util::sync::CancellationToken;
+
+use crate::stream_state::{
+    EndpointRole, FlowWindow, HalfCloseState, QueueBudgets, QueueLimitError, StreamConfig,
+    StreamEvent, StreamStateError, chunk_data, max_chunk_len,
+};
+
+/// Errors reported by [`forward_tcp_stream`].
+#[derive(Debug, thiserror::Error)]
+pub enum ForwardError {
+    /// Stream configuration cannot be used by the forwarder.
+    #[error("invalid stream configuration: {0}")]
+    InvalidConfig(&'static str),
+    /// Invalid frame encoding or invariant detected before processing.
+    #[error("protocol error: {0}")]
+    Protocol(#[from] ProtocolError),
+    /// Stream state machine rejected a frame or lifecycle transition.
+    #[error("stream state error: {0}")]
+    State(#[from] StreamStateError),
+    /// Queue budget rejected a reservation or the initial credit reserve.
+    #[error("queue limit error: {0}")]
+    QueueLimit(#[from] QueueLimitError),
+    /// Handshake control frame arrived after stream setup.
+    #[error("unexpected stream frame: {0:?}")]
+    UnexpectedFrame(FrameOpcode),
+    /// Local TCP read failed.
+    #[error("TCP read failed: {0}")]
+    TcpRead(#[source] io::Error),
+    /// Local TCP write failed.
+    #[error("TCP write failed: {0}")]
+    TcpWrite(#[source] io::Error),
+    /// Local TCP write-half shutdown failed.
+    #[error("TCP write-half shutdown failed: {0}")]
+    TcpShutdown(#[source] io::Error),
+    /// Peer reset the stream with the given close code.
+    #[error("peer reset stream: {0:?}")]
+    Reset(CloseCode),
+    /// A transport channel closed before graceful half-close completed.
+    #[error("stream transport closed unexpectedly")]
+    TransportClosed,
+    /// The supplied cancellation token was cancelled.
+    #[error("stream forwarding cancelled")]
+    Cancelled,
+}
+
+struct SharedState {
+    flow: FlowWindow,
+    half_close: HalfCloseState,
+    outbound_budget: QueueBudgets,
+    inbound_budget: QueueBudgets,
+}
+
+struct Shared {
+    state: Mutex<SharedState>,
+    window_updated: Notify,
+    stop: CancellationToken,
+    external: CancellationToken,
+}
+
+impl Shared {
+    fn stop_result(&self) -> Result<(), ForwardError> {
+        if self.external.is_cancelled() {
+            Err(ForwardError::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Forward bytes between one TCP connection and a bounded stream frame duplex.
+///
+/// `transport_in` carries peer frames (`DATA`, `FIN`, `FIN_ACK`, `RESET`,
+/// `WINDOW_UPDATE`) and `transport_out` carries local frames. The stream is
+/// assumed to be open; `OPEN`, `OPEN_OK` and `OPEN_ERR` are rejected as
+/// protocol violations.
+///
+/// The function returns `Ok(())` only for a complete graceful close: both
+/// FINs and both FIN_ACKs were exchanged. Peer `RESET`, unexpected channel
+/// closure, malformed frames, credit violations, local I/O failures and
+/// cancellation return typed errors after both forwarding tasks stopped and
+/// queue budgets were released.
+pub async fn forward_tcp_stream<R, W>(
+    mut tcp_read: R,
+    mut tcp_write: W,
+    mut transport_in: mpsc::Receiver<Frame>,
+    transport_out: mpsc::Sender<Frame>,
+    config: StreamConfig,
+    cancel: CancellationToken,
+) -> Result<(), ForwardError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let limits = NegotiatedLimits::new(config.max_data_payload)
+        .map_err(|_| ForwardError::InvalidConfig("max_data_payload must be in 1..=16384"))?;
+    if config.initial_receive_window == 0 {
+        return Err(ForwardError::InvalidConfig(
+            "initial_receive_window must be positive",
+        ));
+    }
+    let max_chunk = max_chunk_len(config.max_data_payload)
+        .map_err(|_| ForwardError::InvalidConfig("max_data_payload must be positive"))?;
+
+    let mut inbound_budget = QueueBudgets::from_config(&config)?;
+    inbound_budget.try_reserve(config.initial_receive_window as usize)?;
+    let outbound_budget = QueueBudgets::from_config(&config)?;
+
+    let shared = Shared {
+        state: Mutex::new(SharedState {
+            flow: FlowWindow::new(config.initial_receive_window),
+            half_close: HalfCloseState::new(EndpointRole::Connector),
+            outbound_budget,
+            inbound_budget,
+        }),
+        window_updated: Notify::new(),
+        stop: cancel.child_token(),
+        external: cancel,
+    };
+
+    let uplink = async {
+        let result =
+            tcp_to_transport(&shared, &mut tcp_read, &transport_out, config, max_chunk).await;
+        if result.is_err() {
+            shared.stop.cancel();
+        }
+        result
+    };
+    let downlink = async {
+        let result = transport_to_tcp(
+            &shared,
+            &mut tcp_write,
+            &mut transport_in,
+            &transport_out,
+            &limits,
+        )
+        .await;
+        if result.is_err() {
+            shared.stop.cancel();
+        }
+        result
+    };
+
+    let (uplink_result, downlink_result) = tokio::join!(uplink, downlink);
+
+    {
+        let mut state = shared.state.lock().await;
+        state.outbound_budget.release_all();
+        state.inbound_budget.release_all();
+    }
+
+    match (uplink_result, downlink_result) {
+        (Err(error), _) => Err(error),
+        (_, Err(error)) => Err(error),
+        (Ok(()), Ok(())) => Ok(()),
+    }
+}
+
+fn min_budget_available(budgets: &QueueBudgets) -> usize {
+    budgets
+        .stream()
+        .available()
+        .min(budgets.session().available())
+        .min(budgets.daemon().available())
+}
+
+fn fail_stream<T>(
+    shared: &Shared,
+    transport_out: &mpsc::Sender<Frame>,
+    code: CloseCode,
+    error: ForwardError,
+) -> Result<T, ForwardError> {
+    let _ = transport_out.try_send(Frame::Reset(code));
+    shared.stop.cancel();
+    Err(error)
+}
+
+async fn send_frame(
+    shared: &Shared,
+    transport_out: &mpsc::Sender<Frame>,
+    frame: Frame,
+) -> Result<(), ForwardError> {
+    let result = tokio::select! {
+        biased;
+        () = shared.stop.cancelled() => return shared.stop_result(),
+        result = transport_out.send(frame) => result,
+    };
+    match result {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            shared.stop.cancel();
+            Err(ForwardError::TransportClosed)
+        }
+    }
+}
+
+async fn emit_uplink_events(
+    shared: &Shared,
+    transport_out: &mpsc::Sender<Frame>,
+    events: Vec<StreamEvent>,
+) -> Result<bool, ForwardError> {
+    let mut closed = false;
+    for event in events {
+        match event {
+            StreamEvent::SendFin => {
+                send_frame(shared, transport_out, Frame::Fin).await?;
+            }
+            StreamEvent::SendFinAck => {
+                send_frame(shared, transport_out, Frame::FinAck).await?;
+            }
+            StreamEvent::Close | StreamEvent::Reset | StreamEvent::SessionClosed => {
+                shared.stop.cancel();
+                closed = true;
+            }
+        }
+    }
+    Ok(closed)
+}
+
+async fn tcp_to_transport<R: AsyncRead + Unpin>(
+    shared: &Shared,
+    tcp_read: &mut R,
+    transport_out: &mpsc::Sender<Frame>,
+    config: StreamConfig,
+    max_chunk: usize,
+) -> Result<(), ForwardError> {
+    let mut buf = vec![0u8; max_chunk];
+    loop {
+        if shared.stop.is_cancelled() {
+            return shared.stop_result();
+        }
+        let read_limit = {
+            let state = shared.state.lock().await;
+            let send_available = usize::try_from(state.flow.send_available()).unwrap_or(usize::MAX);
+            let budget_available = min_budget_available(&state.outbound_budget);
+            max_chunk.min(send_available).min(budget_available)
+        };
+        if read_limit == 0 {
+            tokio::select! {
+                biased;
+                () = shared.stop.cancelled() => return shared.stop_result(),
+                _ = transport_out.closed() => {
+                    shared.stop.cancel();
+                    return Err(ForwardError::TransportClosed);
+                }
+                _ = shared.window_updated.notified() => {}
+            }
+            continue;
+        }
+
+        let read_result = tokio::select! {
+            biased;
+            () = shared.stop.cancelled() => return shared.stop_result(),
+            _ = transport_out.closed() => {
+                shared.stop.cancel();
+                return Err(ForwardError::TransportClosed);
+            }
+            result = tcp_read.read(&mut buf[..read_limit]) => result,
+        };
+        let read_len = match read_result {
+            Ok(0) => {
+                let events = {
+                    let mut state = shared.state.lock().await;
+                    if shared.stop.is_cancelled() {
+                        return shared.stop_result();
+                    }
+                    match state.half_close.on_local_eof() {
+                        Ok(events) => events,
+                        Err(error) => {
+                            return fail_stream(
+                                shared,
+                                transport_out,
+                                CloseCode::LocalIo,
+                                error.into(),
+                            );
+                        }
+                    }
+                };
+                emit_uplink_events(shared, transport_out, events).await?;
+                return Ok(());
+            }
+            Ok(read_len) => read_len,
+            Err(error) => {
+                return fail_stream(
+                    shared,
+                    transport_out,
+                    CloseCode::LocalIo,
+                    ForwardError::TcpRead(error),
+                );
+            }
+        };
+
+        let chunks = chunk_data(&buf[..read_len], config.max_data_payload)?;
+        for chunk in chunks {
+            let len = chunk.len();
+            {
+                let mut state = shared.state.lock().await;
+                if shared.stop.is_cancelled() {
+                    return shared.stop_result();
+                }
+                if let Err(error) = state.outbound_budget.try_reserve(len) {
+                    return fail_stream(shared, transport_out, CloseCode::Limit, error.into());
+                }
+                if let Err(error) = state.flow.consume_send_credit(len) {
+                    let _ = state.outbound_budget.release(len);
+                    return fail_stream(shared, transport_out, CloseCode::Protocol, error.into());
+                }
+                if let Err(error) = state.half_close.enqueue_local_data(len) {
+                    let _ = state.outbound_budget.release(len);
+                    return fail_stream(shared, transport_out, CloseCode::Protocol, error.into());
+                }
+            }
+
+            let frame = Frame::Data(chunk.to_vec());
+            let send_result = tokio::select! {
+                biased;
+                () = shared.stop.cancelled() => None,
+                result = transport_out.send(frame) => Some(result),
+            };
+            match send_result {
+                None => {
+                    let mut state = shared.state.lock().await;
+                    let _ = state.outbound_budget.release(len);
+                    return shared.stop_result();
+                }
+                Some(Err(_)) => {
+                    let mut state = shared.state.lock().await;
+                    let _ = state.outbound_budget.release(len);
+                    shared.stop.cancel();
+                    return Err(ForwardError::TransportClosed);
+                }
+                Some(Ok(())) => {}
+            }
+
+            let events = {
+                let mut state = shared.state.lock().await;
+                if let Err(error) = state.outbound_budget.release(len) {
+                    return fail_stream(shared, transport_out, CloseCode::LocalIo, error.into());
+                }
+                match state.half_close.on_local_data_sent(len) {
+                    Ok(events) => events,
+                    Err(error) => {
+                        return fail_stream(
+                            shared,
+                            transport_out,
+                            CloseCode::Protocol,
+                            error.into(),
+                        );
+                    }
+                }
+            };
+            if emit_uplink_events(shared, transport_out, events).await? {
+                return Ok(());
+            }
+        }
+    }
+}
+
+async fn transport_to_tcp<W: AsyncWrite + Unpin>(
+    shared: &Shared,
+    tcp_write: &mut W,
+    transport_in: &mut mpsc::Receiver<Frame>,
+    transport_out: &mpsc::Sender<Frame>,
+    limits: &NegotiatedLimits,
+) -> Result<(), ForwardError> {
+    loop {
+        let frame = tokio::select! {
+            biased;
+            () = shared.stop.cancelled() => return shared.stop_result(),
+            frame = transport_in.recv() => frame,
+            _ = transport_out.closed() => {
+                shared.stop.cancel();
+                return Err(ForwardError::TransportClosed);
+            }
+        };
+        let Some(frame) = frame else {
+            {
+                let mut state = shared.state.lock().await;
+                let _ = state.half_close.on_session_loss();
+            }
+            shared.stop.cancel();
+            return Err(ForwardError::TransportClosed);
+        };
+        if let Err(error) = frame.validate(limits) {
+            return fail_stream(
+                shared,
+                transport_out,
+                CloseCode::Protocol,
+                ForwardError::Protocol(error),
+            );
+        }
+
+        match frame {
+            Frame::Data(payload) => {
+                let len = payload.len();
+                let accepted = {
+                    let mut state = shared.state.lock().await;
+                    if shared.stop.is_cancelled() {
+                        return shared.stop_result();
+                    }
+                    if let Err(error) = state.half_close.on_remote_data(len) {
+                        Err(ForwardError::from(error))
+                    } else {
+                        state.flow.accept_data(len).map_err(ForwardError::from)
+                    }
+                };
+                if let Err(error) = accepted {
+                    return fail_stream(shared, transport_out, CloseCode::Protocol, error);
+                }
+
+                let write_result = tokio::select! {
+                    biased;
+                    () = shared.stop.cancelled() => return shared.stop_result(),
+                    _ = transport_out.closed() => {
+                        shared.stop.cancel();
+                        return Err(ForwardError::TransportClosed);
+                    }
+                    result = tcp_write.write_all(&payload) => result,
+                };
+                if let Err(error) = write_result {
+                    return fail_stream(
+                        shared,
+                        transport_out,
+                        CloseCode::LocalIo,
+                        ForwardError::TcpWrite(error),
+                    );
+                }
+
+                let increment = {
+                    let mut state = shared.state.lock().await;
+                    state.flow.acknowledge_tcp_write(len)
+                };
+                let increment = match increment {
+                    Ok(increment) => increment,
+                    Err(error) => {
+                        return fail_stream(
+                            shared,
+                            transport_out,
+                            CloseCode::Protocol,
+                            error.into(),
+                        );
+                    }
+                };
+                if increment > 0 {
+                    send_frame(shared, transport_out, Frame::WindowUpdate { increment }).await?;
+                }
+            }
+            Frame::WindowUpdate { increment } => {
+                let outcome = {
+                    let mut state = shared.state.lock().await;
+                    if shared.stop.is_cancelled() {
+                        return shared.stop_result();
+                    }
+                    state.flow.apply_window_update(increment)
+                };
+                if let Err(error) = outcome {
+                    return fail_stream(shared, transport_out, CloseCode::Protocol, error.into());
+                }
+                shared.window_updated.notify_one();
+            }
+            Frame::Fin => {
+                let events = {
+                    let mut state = shared.state.lock().await;
+                    if shared.stop.is_cancelled() {
+                        return shared.stop_result();
+                    }
+                    state.half_close.on_remote_fin()
+                };
+                let events = match events {
+                    Ok(events) => events,
+                    Err(error) => {
+                        return fail_stream(
+                            shared,
+                            transport_out,
+                            CloseCode::Protocol,
+                            error.into(),
+                        );
+                    }
+                };
+                let send_ack = events.contains(&StreamEvent::SendFinAck);
+                let close = events.contains(&StreamEvent::Close);
+                if send_ack {
+                    let shutdown_result = tokio::select! {
+                        biased;
+                        () = shared.stop.cancelled() => return shared.stop_result(),
+                        _ = transport_out.closed() => {
+                            shared.stop.cancel();
+                            return Err(ForwardError::TransportClosed);
+                        }
+                        result = tcp_write.shutdown() => result,
+                    };
+                    if let Err(error) = shutdown_result {
+                        return fail_stream(
+                            shared,
+                            transport_out,
+                            CloseCode::LocalIo,
+                            ForwardError::TcpShutdown(error),
+                        );
+                    }
+                    send_frame(shared, transport_out, Frame::FinAck).await?;
+                }
+                if close {
+                    shared.stop.cancel();
+                    return Ok(());
+                }
+            }
+            Frame::FinAck => {
+                let events = {
+                    let mut state = shared.state.lock().await;
+                    if shared.stop.is_cancelled() {
+                        return shared.stop_result();
+                    }
+                    state.half_close.on_fin_ack()
+                };
+                let events = match events {
+                    Ok(events) => events,
+                    Err(error) => {
+                        return fail_stream(
+                            shared,
+                            transport_out,
+                            CloseCode::Protocol,
+                            error.into(),
+                        );
+                    }
+                };
+                if events.contains(&StreamEvent::Close) {
+                    shared.stop.cancel();
+                    return Ok(());
+                }
+            }
+            Frame::Reset(code) => {
+                {
+                    let mut state = shared.state.lock().await;
+                    let _ = state.half_close.on_reset();
+                }
+                shared.stop.cancel();
+                return Err(ForwardError::Reset(code));
+            }
+            Frame::Open { .. } | Frame::OpenOk { .. } | Frame::OpenErr(_) => {
+                return fail_stream(
+                    shared,
+                    transport_out,
+                    CloseCode::Protocol,
+                    ForwardError::UnexpectedFrame(frame.opcode()),
+                );
+            }
+        }
+    }
+}
