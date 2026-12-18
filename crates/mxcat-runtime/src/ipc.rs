@@ -1206,18 +1206,22 @@ pub struct ApprovalRequestInfo {
 }
 
 /// One observed local ICE candidate summary for status/diagnostics.
+///
+/// Address, port, and protocol are returned only to the IPC connection that
+/// owns the job; other same-UID daemon connections receive the candidate type
+/// with those optional network-detail fields omitted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ObservedCandidateInfo {
     /// Candidate type (`host`, `srflx`, `prflx`, `relay` or `unknown`).
     pub candidate_type: String,
-    /// Observed address, when available.
+    /// Observed address, when available to the job owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
-    /// Observed port, when available.
+    /// Observed port, when available to the job owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
-    /// Transport protocol (`udp` or `tcp`), when available.
+    /// Transport protocol (`udp` or `tcp`), when available to the job owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<String>,
 }
@@ -1254,7 +1258,7 @@ pub struct JobInfo {
     pub bytes_in: u64,
     /// Bytes sent.
     pub bytes_out: u64,
-    /// Observed local ICE candidates for local diagnostics.
+    /// Observed local ICE candidates; network details are owner-connection only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub observed_candidates: Vec<ObservedCandidateInfo>,
 }

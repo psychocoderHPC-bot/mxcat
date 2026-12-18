@@ -8,7 +8,8 @@ use std::sync::Arc;
 use common::*;
 use mxcat_runtime::{
     DaemonConfig, FixedPeerUid, IcePolicyWire, IpFamilyWire, IpcRequest, IpcResult, ListenRequest,
-    RequestFrame, TurnModeWire, decode_frame, encode_frame, network_disclosure_for_wire,
+    ProfileStateStore, RequestFrame, StateStore, TurnModeWire, UnlockablePassphraseKeyProvider,
+    decode_frame, encode_frame, network_disclosure_for_wire,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -150,6 +151,98 @@ async fn daemon_requires_disclosure_before_starting_stun_turn_jobs() {
         .await
         .expect("host-only listen");
     assert!(matches!(result, IpcResult::JobAccepted { .. }));
+
+    cancel.cancel();
+    let _ = handle.await.expect("daemon join");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn locked_store_requests_disclosure_before_unlock_or_backend_start() {
+    let env = TestEnv::new();
+    let paths = env.paths("default");
+    let seed = ProfileStateStore::open(
+        &paths,
+        Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1)),
+    )
+    .expect("seed store");
+    seed.unlock("locked-test-passphrase").expect("unlock seed");
+    seed.save_credentials(&sample_credentials("ACCESS-TOKEN-LOCKED"))
+        .expect("save credentials");
+    drop(seed);
+    let locked = ProfileStateStore::open(
+        &paths,
+        Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1)),
+    )
+    .expect("reopen locked");
+    assert!(locked.is_locked());
+    let store: Arc<dyn StateStore> = Arc::new(locked);
+    let config = DaemonConfig::new(paths.clone())
+        .unwrap()
+        .with_peer_uid_source(Arc::new(FixedPeerUid(
+            mxcat_runtime::current_uid().unwrap(),
+        )));
+    let engine = Arc::new(MockEngine::new());
+    let cancel = CancellationToken::new();
+    let handle = spawn_daemon(
+        config,
+        engine.clone() as Arc<dyn mxcat_runtime::EngineHandler>,
+        store.clone(),
+        cancel.clone(),
+    )
+    .await;
+    let mut client = ready_client(&paths).await;
+
+    // External STUN/TURN policy on a locked store returns the disclosure first:
+    // no STORE_LOCKED unlock prompt, Matrix restore, or backend job occurs.
+    let mut external = listen_request("foo", "127.0.0.1:4096");
+    external.ice = IcePolicyWire::default();
+    let result = client
+        .call(IpcRequest::Listen {
+            job: external.clone(),
+        })
+        .await
+        .expect("external listen");
+    let disclosure = match result {
+        IpcResult::NetworkDisclosureRequired { disclosure } => disclosure,
+        other => panic!("expected disclosure before lock check, got {other:?}"),
+    };
+    assert!(disclosure.requires_confirmation());
+    assert_eq!(disclosure.stun_hosts, vec!["stun:stun.cloudflare.com:3478"]);
+    assert!(store.is_locked());
+    assert!(engine.started_jobs().is_empty());
+    assert_eq!(engine.running_jobs(), 0);
+    let commands = engine.data().commands.clone();
+    assert!(
+        !commands.iter().any(|command| command.starts_with("Unlock")),
+        "disclosure must be returned before any unlock command: {commands:?}"
+    );
+
+    // Host-only policy needs no consent and keeps the prior locked-store flow.
+    let mut host_only = listen_request("bar", "127.0.0.1:4097");
+    host_only.ice = host_only_ice();
+    let locked_error = client
+        .call(IpcRequest::Listen { job: host_only })
+        .await
+        .expect_err("host-only locked listen");
+    assert_eq!(locked_error.code, "STORE_LOCKED");
+    assert!(store.is_locked());
+
+    // Explicit consent does not unlock by itself; the store lock still gates the job.
+    let mut consented = external;
+    consented.ice.network_consent = true;
+    let locked_error = client
+        .call(IpcRequest::Listen { job: consented })
+        .await
+        .expect_err("consented locked listen");
+    assert_eq!(locked_error.code, "STORE_LOCKED");
+    assert!(store.is_locked());
+    assert!(engine.started_jobs().is_empty());
+    assert_eq!(engine.running_jobs(), 0);
+    let commands = engine.data().commands.clone();
+    assert!(
+        !commands.iter().any(|command| command.starts_with("Unlock")),
+        "no unlock command may be issued before consent/unlock: {commands:?}"
+    );
 
     cancel.cancel();
     let _ = handle.await.expect("daemon join");

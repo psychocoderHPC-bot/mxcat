@@ -807,10 +807,11 @@ fn set_network_consent(request: &mut IpcRequest, consent: bool) {
 /// Run one foreground job request, handling the daemon's pre-gathering
 /// STUN/TURN disclosure requirement through the supplied confirmation callback.
 ///
-/// The daemon returns `NetworkDisclosureRequired` without creating a job or
-/// starting the engine; only an explicit affirmative answer resends the request
-/// with `network_consent = true`. Refusal or a missing controlling terminal
-/// returns an error and starts no job or network gathering.
+/// The daemon returns `NetworkDisclosureRequired` before any locked-store
+/// unlock, Matrix restore, job creation, or engine start; only an explicit
+/// affirmative answer resends the request with `network_consent = true`.
+/// Refusal or a missing controlling terminal returns an error without unlocking
+/// the store or starting a job, backend session, or network gathering.
 pub async fn start_foreground_job<F, Fut>(
     client: &mut IpcClient,
     request: &mut IpcRequest,

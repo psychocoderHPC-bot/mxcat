@@ -11,14 +11,20 @@ use std::fs;
 use std::io::Read;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::process::{Command, Output as ProcessOutput, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common::*;
 use mxcat_runtime::{
-    IcePolicyWire, IpFamilyWire, IpcClient, IpcRequest, IpcResult, ListenRequest, ListenerModeWire,
-    TurnModeWire,
+    CREDENTIALS_SCHEMA_VERSION, Daemon, DaemonConfig, EngineCommand, EngineContext, EngineFuture,
+    EngineHandler, IcePolicyWire, IpFamilyWire, IpcClient, IpcError, IpcRequest, IpcResult,
+    JobContext, JobEventSender, JobSpec, ListenRequest, ListenerModeWire, ProfileStateStore,
+    SecretText, StateStore, StoredCredentials, TurnModeWire, UnlockablePassphraseKeyProvider,
+    wait_for_ready,
 };
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 
 fn build_rt() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
@@ -988,4 +994,190 @@ fn stun_turn_disclosure_consent_gate_is_fail_closed_and_deterministic() {
     let report = daemon.finish(&rt);
     assert!(report.socket_removed);
     assert!(!paths.socket_path.exists());
+}
+
+#[derive(Default)]
+struct LockedOrderingEngine {
+    unlock_calls: AtomicUsize,
+    job_starts: AtomicUsize,
+}
+
+impl EngineHandler for LockedOrderingEngine {
+    fn handle_command<'a>(
+        &'a self,
+        _ctx: &'a EngineContext,
+        command: EngineCommand,
+    ) -> EngineFuture<'a, Result<IpcResult, IpcError>> {
+        Box::pin(async move {
+            match command {
+                EngineCommand::Unlock { .. } => {
+                    self.unlock_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(IpcResult::Unlocked {
+                        user: None,
+                        device: None,
+                        homeserver: None,
+                    })
+                }
+                other => Err(IpcError::invalid_request(format!(
+                    "unexpected engine command in locked ordering test: {other:?}"
+                ))),
+            }
+        })
+    }
+
+    fn start_job<'a>(
+        &'a self,
+        _ctx: &'a EngineContext,
+        _job: JobContext,
+        _spec: JobSpec,
+        cancel: CancellationToken,
+        _events: JobEventSender,
+    ) -> EngineFuture<'a, Result<(), IpcError>> {
+        Box::pin(async move {
+            self.job_starts.fetch_add(1, Ordering::SeqCst);
+            cancel.cancelled().await;
+            Ok(())
+        })
+    }
+}
+
+#[test]
+fn locked_store_disclosure_consent_precedes_unlock_and_decline_starts_nothing() {
+    let env = TestEnv::new();
+    let rt = build_rt();
+    let paths = env.paths("default");
+
+    // Seed encrypted credentials, then reopen with a deferred provider so the
+    // profile store starts locked exactly like a daemon restart.
+    let seed = ProfileStateStore::open(
+        &paths,
+        Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1)),
+    )
+    .expect("seed store");
+    seed.unlock("locked-consent-passphrase")
+        .expect("unlock seed");
+    seed.save_credentials(&StoredCredentials {
+        schema_version: CREDENTIALS_SCHEMA_VERSION,
+        user_id: "@locked:example.org".into(),
+        device_id: "DEV-LOCKED".into(),
+        homeserver: "https://matrix.example.org".into(),
+        access_token: SecretText::new("ACCESS-TOKEN-LOCKED-SECRET"),
+        refresh_token: None,
+        oauth_session_json: None,
+        saved_at_ms: 1,
+    })
+    .expect("save credentials");
+    drop(seed);
+    let locked = ProfileStateStore::open(
+        &paths,
+        Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1)),
+    )
+    .expect("reopen locked store");
+    assert!(locked.is_locked());
+    let store: Arc<dyn StateStore> = Arc::new(locked);
+
+    let engine = Arc::new(LockedOrderingEngine::default());
+    let cancel = CancellationToken::new();
+    let config = DaemonConfig::new(paths.clone()).expect("daemon config");
+    let handle = rt.spawn(
+        Daemon::new(
+            config,
+            engine.clone() as Arc<dyn EngineHandler>,
+            store.clone(),
+        )
+        .run_until(cancel.clone()),
+    );
+
+    let engine_probe = engine.clone();
+    let declined_error = rt.block_on(async {
+        let mut client = wait_for_ready(&paths, Duration::from_secs(3))
+            .await
+            .expect("daemon ready");
+        let mut request = IpcRequest::Listen {
+            job: ListenRequest {
+                name: "foo".into(),
+                target: "127.0.0.1:4096".into(),
+                mode: ListenerModeWire::Exclusive,
+                max_clients: None,
+                heartbeat_ms: 20_000,
+                timeout_ms: 120_000,
+                handshake_timeout_ms: 30_000,
+                ice: IcePolicyWire {
+                    stun: vec!["stun:stun.example.org:3478".into()],
+                    no_stun: false,
+                    turn: TurnModeWire::Off,
+                    relay_only: false,
+                    ip_family: IpFamilyWire::Auto,
+                    network_consent: false,
+                },
+            },
+        };
+        let declined =
+            mxcat_cli::run::start_foreground_job(&mut client, &mut request, move |disclosure| {
+                let engine_probe = engine_probe.clone();
+                async move {
+                    assert_eq!(disclosure.stun_hosts, vec!["stun:stun.example.org:3478"]);
+                    assert_eq!(
+                        engine_probe.unlock_calls.load(Ordering::SeqCst),
+                        0,
+                        "consent prompt must happen before any unlock/backend restore"
+                    );
+                    assert_eq!(engine_probe.job_starts.load(Ordering::SeqCst), 0);
+                    Ok::<_, std::io::Error>(Some(false))
+                }
+            })
+            .await;
+        let error = match declined {
+            Ok(other) => panic!("declined disclosure must not start a job: {other:?}"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code, "NETWORK_DISCLOSURE_DECLINED");
+        assert_eq!(error.exit_status, 2);
+        assert!(error.message.contains("stun:stun.example.org:3478"));
+
+        // The store is still locked after refusal: host-only effort reports the
+        // lock without invoking the engine or unlocking the store.
+        let host_only = IpcRequest::Listen {
+            job: ListenRequest {
+                name: "bar".into(),
+                target: "127.0.0.1:4097".into(),
+                mode: ListenerModeWire::Exclusive,
+                max_clients: None,
+                heartbeat_ms: 20_000,
+                timeout_ms: 120_000,
+                handshake_timeout_ms: 30_000,
+                ice: IcePolicyWire {
+                    stun: Vec::new(),
+                    no_stun: true,
+                    turn: TurnModeWire::Off,
+                    relay_only: false,
+                    ip_family: IpFamilyWire::Auto,
+                    network_consent: false,
+                },
+            },
+        };
+        let locked = client
+            .call(host_only)
+            .await
+            .expect_err("host-only request on locked store must not start");
+        assert_eq!(locked.code, "STORE_LOCKED");
+        error
+    });
+    assert_eq!(declined_error.code, "NETWORK_DISCLOSURE_DECLINED");
+    assert!(status_jobs(&rt, &paths).is_empty());
+    assert_eq!(engine.unlock_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(engine.job_starts.load(Ordering::SeqCst), 0);
+    assert!(store.is_locked());
+
+    cancel.cancel();
+    let report = rt
+        .block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), handle)
+                .await
+                .expect("daemon shutdown timed out")
+                .expect("daemon join")
+        })
+        .expect("daemon report");
+    assert_eq!(report.remaining_tasks, 0);
+    assert!(report.socket_removed);
 }

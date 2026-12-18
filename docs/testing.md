@@ -9,7 +9,7 @@ Historical chain: earlier reports recorded `6a3bf85` (T10c documentation merge),
 
 Live device-code login, Element SAS verification, mutual trust, and TURN-relayed listen/connect forwarding are recorded below from the two-host live run; the remaining external gates are listed as `PARTIAL` or `PENDING-EXTERNAL` with the exact gate still required. No real Matrix ID, passphrase, or device ID is recorded here.
 
-> **NET-1 addendum:** Branch `mxcat/network-disclosure` on base `7bcf3102a323e9669450c3ddff524e1c5e17f437` wires the pre-gathering STUN/TURN disclosure gate and status observed-candidate reporting; its `hal` validation is recorded under [NET-1 pre-gathering disclosure validation](#net-1-pre-gathering-disclosure-validation). The two-host live run above predates this gate and did not exercise the interactive disclosure prompt. Deterministic tests use mock/injected backends and make no public STUN/TURN network calls; live interactive confirmation and a controlled STUN/TURN lab remain pending.
+> **NET-1 addendum:** Branch `mxcat/network-disclosure` on base `7bcf3102a323e9669450c3ddff524e1c5e17f437` wires the pre-gathering STUN/TURN disclosure gate and status observed-candidate reporting; its `hal` validation is recorded under [NET-1 pre-gathering disclosure validation](#net-1-pre-gathering-disclosure-validation). Follow-up review fixes on top of `acb22839e0af89a443f9734eb98a217418a4c4dd` order external-policy disclosure before locked-store unlock and Matrix restore/sync and restrict observed candidate network details to the owning IPC connection. The two-host live run above predates this gate and did not exercise the interactive disclosure prompt. Deterministic tests use mock/injected backends and make no public STUN/TURN network calls; live interactive confirmation and a controlled STUN/TURN lab remain pending.
 
 ## Environments
 
@@ -37,39 +37,39 @@ Additional toolchain and harness facts:
 
 ## NET-1 pre-gathering disclosure validation
 
-This addendum validates the disclosure change on `hal` only (no live Matrix/TURN/STUN network calls, no live host/profile reuse). Base commit `7bcf310` is the T16 trust-hardening branch; no live two-host rerun was performed for this change.
+This addendum validates the disclosure change on `hal` only (no live Matrix/TURN/STUN network calls, no live host/profile reuse). Base commit `7bcf310` is the T16 trust-hardening branch; the follow-up fixes validate the tree on top of `acb2283`. No live two-host rerun was performed for this change.
 
 Implemented behavior:
 
 - `mxcat-rtc` computes a `NetworkDisclosure` for the effective policy: configured STUN URIs (scheme/host/port), TURN mode, relay-only and IP-family settings, and observed/contacted metadata (local interface IP/ports, STUN-observed public source IP/UDP port/timing and server-reflexive candidates, Matrix TURN relay IP/ports and relayed volume/endpoints, Matrix routing metadata; relay-only reports suppression of non-relay local candidates). `AdapterConfig::validate` rejects external STUN/TURN policies without explicit consent with `RtcError::NetworkDisclosureRequired` before TURN provider lookup or WebRTC session creation.
-- The daemon's `Listen`/`Connect` handling returns the typed `network_disclosure_required` IPC result containing the safe disclosure and creates no job/engine start when the effective policy contacts external STUN/TURN and `network_consent` is false. `network_consent` is an optional schema-compatible field omitted from canonical wire JSON when false. The engine repeats the check before RTC peer creation and carries consent into `RtcSessionRequest`/`AdapterConfig`.
-- The CLI handles the disclosure result by printing the disclosure and `Allow mxcat to contact these STUN/TURN services and gather ICE candidates? [y/N]` on `/dev/tty` with echo off; `--json` keeps stdout machine-readable. Only explicit `y`/`yes` resends the request with `network_consent = true`; refusal, empty input, missing controlling terminal, or prompt read failure returns `NETWORK_DISCLOSURE_DECLINED`/`NETWORK_DISCLOSURE_REQUIRED` (exit 2) with the disclosure in the error message and starts no job or network gathering. Host-only `--no-stun --turn off` needs no external confirmation.
-- After gathering, local candidate events are reported to the job registry as observed type/address/port/protocol summaries for `status` (JSON optional `observed_candidates` omitted when empty; human status adds an `OBSERVED_CANDIDATES` column). Logs remain address-redacted.
+- The daemon's `Listen`/`Connect` handling returns the typed `network_disclosure_required` IPC result containing the safe disclosure and creates no job/engine start when the effective policy contacts external STUN/TURN and `network_consent` is false. This check runs before the locked-store check, so a locked store is not unlocked and no Matrix session restore/sync starts before external-policy disclosure consent; refusal leaves the store locked and performs no unlock, backend start, or network gathering. Host-only `--no-stun --turn off` keeps the prior locked-store check flow. `network_consent` is an optional schema-compatible field omitted from canonical wire JSON when false. The engine repeats the check before RTC peer creation and carries consent into `RtcSessionRequest`/`AdapterConfig`.
+- The CLI handles the disclosure result by printing the disclosure and `Allow mxcat to contact these STUN/TURN services and gather ICE candidates? [y/N]` on `/dev/tty` with echo off; `--json` keeps stdout machine-readable. Only explicit `y`/`yes` resends the request with `network_consent = true`; refusal, empty input, missing controlling terminal, or prompt read failure returns `NETWORK_DISCLOSURE_DECLINED`/`NETWORK_DISCLOSURE_REQUIRED` (exit 2) with the disclosure in the error message and starts no unlock, Matrix session restore/sync, job, or network gathering. Host-only `--no-stun --turn off` needs no external confirmation.
+- After gathering, local candidate events are reported to the job registry as observed type/address/port/protocol summaries. `status` returns candidate `address`, `port`, and `protocol` only to the IPC connection that owns the job; other same-UID daemon connections receive `candidate_type` only with those fields omitted (JSON optional `observed_candidates` omitted when empty; human status adds an `OBSERVED_CANDIDATES` column). Job metadata remains visible to same-UID daemon clients, and logs remain address-redacted.
 
 Tests added (deterministic/mocked/injected):
 
 - `mxcat-rtc` `tests/network_policy.rs`: `disclosure_lists_configured_hosts_and_metadata_exposure`, `local_candidate_event_exposes_observed_ip_port_and_protocol`.
 - `mxcat-rtc` `tests/webrtc_loopback.rs`: `rtc_gathering_refuses_unconfirmed_stun_turn_before_provider_or_gather` (recording TURN provider asserts zero calls; host-only still builds).
-- `mxcat-runtime` `tests/network_disclosure.rs`: `daemon_requires_disclosure_before_starting_stun_turn_jobs` (default/custom STUN and Matrix TURN rendering, no engine start on refusal, consent starts job, host-only accepted non-interactively), `disclosure_wire_and_old_frames_stay_compatible`.
-- `mxcat-runtime` `tests/engine_loopback.rs`: `status_reports_observed_local_candidates_with_ip_and_port` (fake candidate event surfaces host 127.0.0.1:40000/udp).
+- `mxcat-runtime` `tests/network_disclosure.rs`: `daemon_requires_disclosure_before_starting_stun_turn_jobs` (default/custom STUN and Matrix TURN rendering, no engine start on refusal, consent starts job, host-only accepted non-interactively), `locked_store_requests_disclosure_before_unlock_or_backend_start` (locked profile returns disclosure before unlock/Matrix restore, host-only still returns `STORE_LOCKED`, explicit consent alone does not unlock), `disclosure_wire_and_old_frames_stay_compatible`.
+- `mxcat-runtime` `tests/engine_loopback.rs`: `status_reports_observed_local_candidates_with_ip_and_port` (fake candidate event surfaces host 127.0.0.1:40000/udp), `status_redacts_observed_candidates_for_non_owner_connection` (owner status keeps address/port/protocol; second same-UID connection and single-job selector see candidate_type only).
 - `mxcat-cli` `tests/config_output.rs`: `network_disclosure_rendering_and_status_observed_candidates` (configured-host/metadata rendering, optional status field compatibility).
-- `mxcat-cli` `tests/cli_binary.rs`: `stun_turn_disclosure_consent_gate_is_fail_closed_and_deterministic` (non-interactive JSON/human fail closed, injected callback refusal/missing-terminal start no job, explicit confirmation starts one job).
+- `mxcat-cli` `tests/cli_binary.rs`: `stun_turn_disclosure_consent_gate_is_fail_closed_and_deterministic` (non-interactive JSON/human fail closed, injected callback refusal/missing-terminal start no job, explicit confirmation starts one job), `locked_store_disclosure_consent_precedes_unlock_and_decline_starts_nothing` (injected consent callback fires before any engine unlock on a locked store; decline and locked host-only request perform no unlock, backend start, or job creation and leave the store locked).
 
-Final validation on `hal` (separate `CARGO_TARGET_DIR=/home/agent/mxcat-hal-net1-target`, `CARGO_BUILD_JOBS=16`, detached runs with `setsid -w ... </dev/null`; no public STUN/TURN calls; base `7bcf310` plus NET-1 changes):
+Final validation on `hal` (separate `CARGO_TARGET_DIR=/home/agent/mxcat-hal-t24-target`, `CARGO_BUILD_JOBS=16`, detached runs with `setsid -w ... </dev/null`; no public STUN/TURN calls; tree on top of `acb2283`; target directory was cold, so test timings include dependency compilation):
 
 | Check | Result |
 |---|---|
-| `cargo test -p mxcat-runtime --all-features --locked` | passed; 139 passed, 0 failed, 0 ignored (50.67 s) |
-| `cargo test -p mxcat-rtc --features webrtc-backend --locked` | passed; 44 passed, 0 failed, 0 ignored (6.63 s) |
-| `cargo test -p mxcat-cli --locked` | passed; 49 passed, 0 failed, 0 ignored (29.80 s) |
-| `cargo clippy -p mxcat-runtime -p mxcat-rtc -p mxcat-cli --all-targets --all-features --locked -- -D warnings` | passed; exit 0 (8.11 s) |
-| `cargo fmt --all -- --check` | passed; exit 0 (1.24 s) |
-| `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked` | passed; exit 0 (8.31 s) |
-| `bash scripts/check-docs.sh` | passed; exit 0 (0.12 s) |
-| `reuse lint` | passed; exit 0 (0.94 s) |
-| `git diff --check` | passed locally on the committed source tree |
+| `cargo test -p mxcat-runtime --all-features --locked` | passed; 141 passed, 0 failed, 0 ignored (131.94 s) |
+| `cargo test -p mxcat-rtc --features webrtc-backend --locked` | passed; 44 passed, 0 failed, 0 ignored (24.11 s) |
+| `cargo test -p mxcat-cli --locked` | passed; 50 passed, 0 failed, 0 ignored (82.90 s) |
+| `cargo clippy -p mxcat-runtime -p mxcat-rtc -p mxcat-cli --all-targets --all-features --locked -- -D warnings` | passed; exit 0 (60.06 s) |
+| `cargo fmt --all -- --check` | passed; exit 0 (1.27 s) |
+| `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked` | passed; exit 0 (45.42 s) |
+| `bash scripts/check-docs.sh` | passed; exit 0 (0.13 s) |
+| `reuse lint` | passed; exit 0 (0.91 s) |
+| `git diff --check` | passed; exit 0 |
 
-The test counts include the existing T16 behavior plus three new runtime tests (139 total), three new RTC tests (44 total), and two new CLI tests (49 total); existing tests and assertions were preserved (mock CLI foreground fixtures use explicit host-only `--no-stun --turn off` to avoid the new external-STUN confirmation prompt in non-TTY tests, and the runtime common test helper marks consent for its default external-STUN mock job fixture).
+The test counts include the existing T16 behavior plus five new runtime tests over T16 (141 total: three from NET-1 plus two follow-up), three new RTC tests (44 total), and three new CLI tests over T16 (50 total: two from NET-1 plus one follow-up); existing tests and assertions were preserved (mock CLI foreground fixtures use explicit host-only `--no-stun --turn off` to avoid the new external-STUN confirmation prompt in non-TTY tests, and the runtime common test helper marks consent for its default external-STUN mock job fixture).
 
 Pending live/controlled-lab work (not claimed by this addendum): interactive confirmation against a real `/dev/tty` and public/controlled STUN/TURN providers, verification that configured-host rendering matches actual network destinations with packet capture in a controlled lab, live TURN credential expiry/refresh and live `--relay-only` (existing T17/R06 gaps), and a live two-host rerun through the new disclosure gate. No public STUN/TURN network calls are made by these tests.
 

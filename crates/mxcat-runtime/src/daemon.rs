@@ -380,7 +380,20 @@ struct JobEntry {
 }
 
 impl JobEntry {
-    fn to_info(&self) -> JobInfo {
+    fn to_info(&self, include_candidate_details: bool) -> JobInfo {
+        let observed_candidates = if include_candidate_details {
+            self.observed_candidates.clone()
+        } else {
+            self.observed_candidates
+                .iter()
+                .map(|candidate| ObservedCandidateInfo {
+                    candidate_type: candidate.candidate_type.clone(),
+                    address: None,
+                    port: None,
+                    protocol: None,
+                })
+                .collect()
+        };
         JobInfo {
             job: self.job_id.clone(),
             name: self.name.clone(),
@@ -394,7 +407,7 @@ impl JobEntry {
             streams: self.streams,
             bytes_in: self.bytes_in,
             bytes_out: self.bytes_out,
-            observed_candidates: self.observed_candidates.clone(),
+            observed_candidates,
         }
     }
 }
@@ -673,15 +686,20 @@ impl JobRegistry {
         Ok(())
     }
 
-    fn status(&self, job: Option<&str>) -> Result<Vec<JobInfo>, IpcError> {
+    fn status(&self, job: Option<&str>, connection_id: u64) -> Result<Vec<JobInfo>, IpcError> {
         if let Some(job_id) = job {
             let entry = self
                 .jobs
                 .get(job_id)
                 .ok_or_else(|| IpcError::not_found("job not found"))?;
-            return Ok(vec![entry.to_info()]);
+            let include_candidate_details = entry.owner_connection_id == connection_id;
+            return Ok(vec![entry.to_info(include_candidate_details)]);
         }
-        Ok(self.jobs.values().map(JobEntry::to_info).collect())
+        Ok(self
+            .jobs
+            .values()
+            .map(|entry| entry.to_info(entry.owner_connection_id == connection_id))
+            .collect())
     }
 
     fn remove_job(&mut self, job_id: &str, status: &str, error: Option<IpcError>) -> bool {
@@ -1054,12 +1072,15 @@ impl DaemonHandler {
         engine_ctx: EngineContext,
         spec: JobSpec,
     ) -> Result<IpcResult, IpcError> {
-        if self.state.store.is_locked() {
-            return Err(IpcError::from_store(&StoreError::Locked));
-        }
+        // Pre-network disclosure must happen before any locked-store unlock,
+        // Matrix session restore, or sync start triggered by the client.
+        // Host-only policies require no consent and keep the lock check first.
         let disclosure = spec.network_disclosure()?;
         if disclosure.requires_confirmation() && !spec.ice().network_consent {
             return Ok(IpcResult::NetworkDisclosureRequired { disclosure });
+        }
+        if self.state.store.is_locked() {
+            return Err(IpcError::from_store(&StoreError::Locked));
         }
         let role = spec.role();
         let name = spec.name().to_owned();
@@ -1111,7 +1132,7 @@ impl IpcConnectionHandler for DaemonHandler {
                 IpcRequest::Status { job } => self
                     .state
                     .registry()
-                    .status(job.as_deref())
+                    .status(job.as_deref(), ctx.connection_id)
                     .map(|jobs| IpcResult::Status { jobs }),
                 IpcRequest::Stop { selector } => self
                     .state
