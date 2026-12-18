@@ -9,8 +9,3 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 repository.workspace = true
-
-[dependencies]
-mxcat-protocol = { path = "../mxcat-protocol" }
-serde.workspace = true
-thiserror.workspace = true

@@ -1,9 +1,31 @@
 // SPDX-FileCopyrightText: 2026 mxcat contributors
 // SPDX-License-Identifier: MPL-2.0
 
-//! Commands, events, discovery, authorization policy, leases and session state.
+//! Core model, error contract, authorization boundary and lease state machine.
 //!
-//! The public API stays free of CLI, Android and Matrix SDK types. The
-//! deterministic reducer and state machine are implemented by the core stream.
+//! The crate is self-contained: it has no CLI, Matrix, Android, wire-schema or
+//! `mxcat-protocol` dependencies. The deterministic reducer in later work
+//! composes these pure types with injected time and tagged events.
 
 #![forbid(unsafe_code)]
+
+pub mod auth;
+pub mod error;
+pub mod lease;
+pub mod model;
+
+pub use auth::{
+    Admission, AuthorizationMethod, AuthorizedSession, DenialCode, DeviceV1Authorizer,
+    ListenerPolicy, SessionAuthorizer, StreamPermit,
+};
+pub use error::{CoreError, CoreResult, ErrorCode, ExitStatus, RecoveryAction};
+pub use lease::{
+    ControlPlaneGate, ControlPlaneState, Lease, LeaseCloseReason, LeaseConfig, LeaseState,
+    MonotonicClock, MonotonicMs, Ping, PingNonce, Pong, PongOutcome,
+};
+pub use model::{
+    AttemptId, BindSpec, ChallengeHandle, ChallengeId, ConnectSpec, DeviceId, DurationMs,
+    Generation, IcePolicy, IpFamily, JobId, ListenSpec, Mode, Port, RequestId, ServiceName,
+    SessionId, SourcePrefix, StunPolicy, StunUri, TargetEndpoint, TurnMode, VerifiedPeer,
+    VerifiedSessionContext,
+};

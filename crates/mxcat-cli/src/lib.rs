@@ -1,12 +1,45 @@
 // SPDX-FileCopyrightText: 2026 mxcat contributors
 // SPDX-License-Identifier: MPL-2.0
 
-//! CLI library facade for the `mxcat` binary: IPC client, daemon entry point
-//! and human and JSON rendering.
+//! CLI library facade for the `mxcat` binary.
 //!
-//! Command parsing and rendering arrive with the CLI stream.
+//! This crate owns the clap command model (`args`), validation and
+//! normalization into typed invocation values (`cli`), per-invocation
+//! configuration/environment resolution (`config`), and versioned output,
+//! error mapping, completions and man page generation (`output`). IPC client
+//! wiring, daemon dispatch and the executable entry point arrive in later
+//! slices.
 
 #![forbid(unsafe_code)]
 
+pub mod args;
+pub mod cli;
+pub mod config;
+pub mod output;
+
 /// Installed binary name.
 pub const BINARY_NAME: &str = "mxcat";
+
+pub use args::Cli;
+pub use cli::{
+    Action, ApproverAction, BindSpec, CliError, ConnectJob, DiscoverSpec, DurationMs, IceFamily,
+    IcePolicy, ListenerJob, ListenerMode, LogConfig, LogLevel, LoginSpec, ParseError,
+    ParsedInvocation, ServiceName, Shell, SourcePrefix, StopSelector, StunEndpoint, StunHost,
+    StunScheme, TargetEndpoint, TargetHost, TurnMode, normalize, parse_invocation_from,
+};
+pub use config::{
+    CONFIG_INVALID, CONFIG_NOT_FOUND, ConfigError, DEFAULT_CONFIG_RELATIVE_PATH, ENV_CONFIG,
+    ENV_DISCOVERY_TIMEOUT, ENV_FORBIDDEN, ENV_HANDSHAKE_TIMEOUT, ENV_HEARTBEAT, ENV_INVALID,
+    ENV_LOG_LEVEL, ENV_NO_COLOR, ENV_PROFILE, ENV_STUN, ENV_TIMEOUT, ENV_TURN, ENV_WAIT,
+    INVALID_SETTINGS, MANDATORY_AUTH_METHOD, ResolvedInvocation, ResolvedLogConfig,
+    ResolvedSettings, resolve_invocation, resolve_invocation_with_env,
+};
+pub use output::{
+    EXIT_AMBIGUOUS_SELECTION, EXIT_AUTHORIZATION_DENIED, EXIT_BUSY_OR_DEADLINE,
+    EXIT_DAEMON_OR_STORAGE, EXIT_INTERRUPTED, EXIT_INVALID_INPUT, EXIT_LOCAL_SOCKET,
+    EXIT_LOGIN_OR_TRUST_REQUIRED, EXIT_NEGOTIATION_OR_NETWORK, EXIT_NO_LIVE_RESPONSE, EXIT_SUCCESS,
+    ErrorEvent, ErrorMetadata, Output, PromptDestination, ReadyEvent, ResultEvent, StatusEvent,
+    StatusJob, color_enabled, command, completion_script, completion_script_string, error_metadata,
+    exit_status_for_error_code, man_page, prompt_destination, recovery_for_error_code,
+    write_completion, write_man_page, write_prompt,
+};

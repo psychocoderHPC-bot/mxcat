@@ -20,6 +20,8 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
+clap_complete = "4.6.12"
+clap_mangen = "0.3.4"
 mxcat-core = { path = "../mxcat-core" }
 mxcat-protocol = { path = "../mxcat-protocol" }
 mxcat-runtime = { path = "../mxcat-runtime" }
