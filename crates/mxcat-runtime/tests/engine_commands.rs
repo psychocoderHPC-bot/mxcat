@@ -19,8 +19,8 @@ async fn command_dispatch_identity_devices_trust_approver_doctor_logout() {
     let env = EngineEnv::new("commands");
     let hub = LoopbackHub::new();
     let admin_key = "curve-key-ADMIN1";
-    let peer_key = "curve-key-PEER1";
-    let unverified_key = "curve-key-UNVERIFIED1";
+    let peer_key = "test-fixture-peer-one";
+    let unverified_key = "test-fixture-unverified";
     hub.add_device(
         "@alice:example.org",
         "ADMIN1",
@@ -452,9 +452,9 @@ async fn restart_restores_approvals_not_sessions_and_profile_isolated() {
     let env = EngineEnv::new("restore");
     let hub = LoopbackHub::new();
     let admin_key = "curve-key-ADMIN1";
-    let peer_key = "curve-key-PEER1";
-    let peer2_key = "curve-key-PEER2";
-    let other_key = "curve-key-OTHER1";
+    let peer_key = "test-fixture-peer-one";
+    let peer2_key = "test-fixture-peer-two";
+    let other_key = "test-fixture-other";
     hub.add_device("@alice:example.org", "ADMIN1", admin_key, None, true);
     hub.add_device("@alice:example.org", "PEER1", peer_key, None, true);
     hub.add_device("@alice:example.org", "PEER2", peer2_key, None, true);
