@@ -15,7 +15,7 @@ use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -321,12 +321,34 @@ pub fn key_fingerprint(device_key: &str) -> String {
         .short_fingerprint()
 }
 
+#[derive(Clone)]
 pub struct LoopbackDevice {
     pub user_id: String,
     pub label: Option<String>,
     pub key: String,
     pub verified: bool,
     pub cross_signed_by_owner: bool,
+}
+
+fn loopback_protocol_event(
+    guard: &HubState,
+    sender_device: &str,
+    message: Message,
+) -> Result<InboundEvent, EngineError> {
+    let sender = guard
+        .devices
+        .get(sender_device)
+        .ok_or_else(|| EngineError::Backend("unknown loopback sender".into()))?;
+    let key = DeviceKey::parse(&sender.key)
+        .map_err(|_| EngineError::Backend("invalid loopback key".into()))?;
+    Ok(InboundEvent::Protocol(InboundProtocol {
+        sender_device: sender_device.to_owned(),
+        sender_key: sender.key.clone(),
+        sender_key_fingerprint: key.short_fingerprint(),
+        verified: sender.verified,
+        approved: true,
+        message,
+    }))
 }
 
 struct PendingRtc {
@@ -372,6 +394,12 @@ struct HubState {
     candidate_gated_devices: BTreeSet<String>,
     local_candidate_devices: BTreeSet<String>,
     applied_remote_candidates: BTreeMap<String, usize>,
+    applied_candidate_strings: BTreeMap<String, Vec<String>>,
+    fail_approval_sync: BTreeSet<String>,
+    defer_rtc_offer_until_ice_done: BTreeSet<String>,
+    deferred_protocol: BTreeMap<String, (String, Message)>,
+    wait_connected_stalled: BTreeSet<String>,
+    multi_local_candidate_devices: BTreeSet<String>,
     verifications: BTreeMap<String, LoopbackVerification>,
     verification_scripts: BTreeMap<String, VecDeque<VerificationStatus>>,
     verification_start_errors: BTreeMap<String, LoopbackVerificationStartError>,
@@ -404,6 +432,12 @@ impl LoopbackHub {
                 candidate_gated_devices: BTreeSet::new(),
                 local_candidate_devices: BTreeSet::new(),
                 applied_remote_candidates: BTreeMap::new(),
+                applied_candidate_strings: BTreeMap::new(),
+                fail_approval_sync: BTreeSet::new(),
+                defer_rtc_offer_until_ice_done: BTreeSet::new(),
+                deferred_protocol: BTreeMap::new(),
+                wait_connected_stalled: BTreeSet::new(),
+                multi_local_candidate_devices: BTreeSet::new(),
                 verifications: BTreeMap::new(),
                 verification_scripts: BTreeMap::new(),
                 verification_start_errors: BTreeMap::new(),
@@ -558,6 +592,73 @@ impl LoopbackHub {
             .unwrap_or(0)
     }
 
+    pub fn remote_candidates_seen(&self, device_id: &str) -> Vec<String> {
+        self.inner
+            .lock()
+            .unwrap()
+            .applied_candidate_strings
+            .get(device_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn set_fail_approval_sync(&self, device_id: &str, fail: bool) {
+        let mut guard = self.inner.lock().unwrap();
+        if fail {
+            guard.fail_approval_sync.insert(device_id.to_owned());
+        } else {
+            guard.fail_approval_sync.remove(device_id);
+        }
+    }
+
+    fn should_fail_approval_sync(&self, device_id: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .fail_approval_sync
+            .contains(device_id)
+    }
+
+    pub fn defer_rtc_offer_until_ice_done(&self, device_id: &str) {
+        self.inner
+            .lock()
+            .unwrap()
+            .defer_rtc_offer_until_ice_done
+            .insert(device_id.to_owned());
+    }
+
+    pub fn stall_wait_connected(&self, device_id: &str) {
+        self.inner
+            .lock()
+            .unwrap()
+            .wait_connected_stalled
+            .insert(device_id.to_owned());
+    }
+
+    pub fn emit_multiple_local_candidates(&self, device_id: &str) {
+        self.inner
+            .lock()
+            .unwrap()
+            .multi_local_candidate_devices
+            .insert(device_id.to_owned());
+    }
+
+    fn multi_local_candidates(&self, device_id: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .multi_local_candidate_devices
+            .contains(device_id)
+    }
+
+    fn wait_connected_stalled(&self, device_id: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .wait_connected_stalled
+            .contains(device_id)
+    }
+
     fn remote_candidate_required(&self, device_id: &str) -> bool {
         self.inner
             .lock()
@@ -574,12 +675,17 @@ impl LoopbackHub {
             .contains(device_id)
     }
 
-    fn record_remote_candidate(&self, device_id: &str) {
+    fn record_remote_candidate(&self, device_id: &str, candidate: String) {
         let mut guard = self.inner.lock().unwrap();
         *guard
             .applied_remote_candidates
             .entry(device_id.to_owned())
             .or_default() += 1;
+        guard
+            .applied_candidate_strings
+            .entry(device_id.to_owned())
+            .or_default()
+            .push(candidate);
     }
 
     pub fn script_verification_polls(
@@ -756,30 +862,44 @@ impl LoopbackHub {
         recipient: &str,
         message: Message,
     ) -> Result<(), EngineError> {
-        let guard = self.inner.lock().unwrap();
+        let mut guard = self.inner.lock().unwrap();
         if guard.frozen_control.contains(sender_device) {
             return Ok(());
         }
-        let sender = guard
-            .devices
-            .get(sender_device)
-            .ok_or_else(|| EngineError::Backend("unknown loopback sender".into()))?;
+        if guard.defer_rtc_offer_until_ice_done.contains(sender_device)
+            && message.kind == mxcat_protocol::MessageKind::RtcOffer
+        {
+            guard
+                .deferred_protocol
+                .insert(recipient.to_owned(), (sender_device.to_owned(), message));
+            return Ok(());
+        }
+        let release_deferred = message.kind == mxcat_protocol::MessageKind::IceDone;
+        let event = loopback_protocol_event(&guard, sender_device, message)?;
         let inbox = guard
             .inboxes
             .get(recipient)
+            .cloned()
             .ok_or_else(|| EngineError::Backend("unknown loopback recipient".into()))?;
-        let key = DeviceKey::parse(&sender.key)
-            .map_err(|_| EngineError::Backend("invalid loopback key".into()))?;
         inbox
-            .send(InboundEvent::Protocol(InboundProtocol {
-                sender_device: sender_device.to_owned(),
-                sender_key: sender.key.clone(),
-                sender_key_fingerprint: key.short_fingerprint(),
-                verified: sender.verified,
-                approved: true,
-                message,
-            }))
-            .map_err(|_| EngineError::BackendUnavailable("loopback inbox closed".into()))
+            .send(event)
+            .map_err(|_| EngineError::BackendUnavailable("loopback inbox closed".into()))?;
+        if release_deferred
+            && let Some((deferred_sender, deferred_message)) =
+                guard.deferred_protocol.remove(recipient)
+        {
+            let deferred_event =
+                loopback_protocol_event(&guard, &deferred_sender, deferred_message)?;
+            let deferred_inbox = guard
+                .inboxes
+                .get(recipient)
+                .cloned()
+                .ok_or_else(|| EngineError::Backend("unknown loopback recipient".into()))?;
+            deferred_inbox
+                .send(deferred_event)
+                .map_err(|_| EngineError::BackendUnavailable("loopback inbox closed".into()))?;
+        }
+        Ok(())
     }
 
     fn deliver_enrollment(
@@ -997,6 +1117,11 @@ impl MatrixBackend for LoopbackBackend {
 
     fn sync_approvals<'a>(&'a self, approvals: &'a ApprovalState) -> BackendFuture<'a, ()> {
         Box::pin(async move {
+            if self.hub.should_fail_approval_sync(&self.identity.device_id) {
+                return Err(EngineError::Backend(
+                    "injected approval sync failure".into(),
+                ));
+            }
             self.hub
                 .inner
                 .lock()
@@ -1310,7 +1435,7 @@ struct LoopbackRtcPeer {
     require_remote_candidate: bool,
     emit_local_candidate: bool,
     remote_candidate_applied: AtomicBool,
-    local_candidate_emitted: AtomicBool,
+    local_candidate_index: AtomicU64,
     candidate_notify: tokio::sync::Notify,
 }
 
@@ -1366,7 +1491,7 @@ impl RtcBackend for LoopbackRtcBackend {
                 require_remote_candidate,
                 emit_local_candidate,
                 remote_candidate_applied: AtomicBool::new(false),
-                local_candidate_emitted: AtomicBool::new(false),
+                local_candidate_index: AtomicU64::new(0),
                 candidate_notify: tokio::sync::Notify::new(),
             }) as Arc<dyn RtcPeer>)
         })
@@ -1489,10 +1614,11 @@ impl RtcPeer for LoopbackRtcPeer {
 
     fn add_remote_candidate<'a>(
         &'a self,
-        _candidate: &'a RemoteCandidate,
+        candidate: &'a RemoteCandidate,
     ) -> RtcFuture<'a, CandidateOutcome> {
         Box::pin(async move {
-            self.hub.record_remote_candidate(&self.local_device);
+            self.hub
+                .record_remote_candidate(&self.local_device, candidate.candidate.candidate.clone());
             if self.require_remote_candidate {
                 self.remote_candidate_applied.store(true, Ordering::Release);
                 self.candidate_notify.notify_waiters();
@@ -1503,23 +1629,31 @@ impl RtcPeer for LoopbackRtcPeer {
 
     fn next_signaling_event<'a>(&'a self) -> RtcFuture<'a, SignalingEvent> {
         Box::pin(async move {
-            if self.emit_local_candidate
-                && !self.local_candidate_emitted.swap(true, Ordering::AcqRel)
-            {
-                return Ok(SignalingEvent::LocalCandidate(LocalCandidateEvent {
-                    generation: self.generation,
-                    candidate: CandidateInit {
-                        candidate: "candidate:1 1 udp 2122260223 127.0.0.1 40000 typ host"
-                            .to_owned(),
-                        ..CandidateInit::default()
-                    },
-                    candidate_type: CandidateKind::Host,
-                    address: None,
-                    port: None,
-                    protocol: None,
-                    relay_protocol: None,
-                    url: None,
-                }));
+            if self.emit_local_candidate {
+                let index = self.local_candidate_index.fetch_add(1, Ordering::AcqRel);
+                let limit = if self.hub.multi_local_candidates(&self.local_device) {
+                    2
+                } else {
+                    1
+                };
+                if index < limit {
+                    let port = 40_000 + index;
+                    return Ok(SignalingEvent::LocalCandidate(LocalCandidateEvent {
+                        generation: self.generation,
+                        candidate: CandidateInit {
+                            candidate: format!(
+                                "candidate:1 1 udp 2122260223 127.0.0.1 {port} typ host"
+                            ),
+                            ..CandidateInit::default()
+                        },
+                        candidate_type: CandidateKind::Host,
+                        address: None,
+                        port: None,
+                        protocol: None,
+                        relay_protocol: None,
+                        url: None,
+                    }));
+                }
             }
             Ok(SignalingEvent::IceGatheringComplete {
                 generation: self.generation,
@@ -1554,6 +1688,9 @@ impl RtcPeer for LoopbackRtcPeer {
         Box::pin(async move {
             if let Some(message) = self.hub.take_wait_connected_no_ice_path(&self.local_device) {
                 return Err(EngineError::NoIcePath(message));
+            }
+            if self.hub.wait_connected_stalled(&self.local_device) {
+                return std::future::pending::<Result<(), EngineError>>().await;
             }
             if !self.connected.load(Ordering::Acquire) {
                 return Err(EngineError::Negotiation(

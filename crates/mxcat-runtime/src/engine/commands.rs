@@ -121,11 +121,17 @@ fn save_audit(
 
 async fn sync_approvals(
     inner: &Arc<EngineInner>,
+    ctx: &EngineContext,
     approvals: &ApprovalState,
 ) -> Result<(), EngineError> {
-    approval::sync_approvals(&inner.approval_gate, &inner.backend, approvals)
-        .await
-        .map_err(|error| report_approval_failure(inner, error))
+    approval::sync_approvals(
+        &inner.approval_gate,
+        &inner.backend,
+        Some(ctx.store.as_ref()),
+        approvals,
+    )
+    .await
+    .map_err(|error| report_approval_failure(inner, error))
 }
 
 fn backend_own_key_fp(inner: &Arc<EngineInner>) -> Option<String> {
@@ -727,7 +733,7 @@ async fn verify_start(
     device: &str,
 ) -> Result<IpcResult, EngineError> {
     let _matrix_device = validate_verify_device(device)?;
-    let (devices, _) = refresh_devices(inner, ctx).await?;
+    let (devices, _, _) = refresh_devices(inner, ctx).await?;
     let own_device = {
         let auth = inner.auth.lock().expect("auth mutex poisoned");
         auth.own_device_id()
@@ -821,7 +827,7 @@ async fn verify_poll(
                 }
             }
             VerificationStatus::Done => {
-                refresh_devices(inner, ctx).await?;
+                let _ = refresh_devices(inner, ctx).await?;
                 finish_verification(actor_tx, ctx.connection_id).await;
                 Ok(IpcResult::VerifyCompleted {
                     device: device.to_owned(),
@@ -905,37 +911,45 @@ async fn verify_cancel(
 async fn refresh_devices(
     inner: &Arc<EngineInner>,
     ctx: &EngineContext,
-) -> Result<(Vec<super::backend::DirectoryDevice>, ApprovalState), EngineError> {
+) -> Result<(Vec<super::backend::DirectoryDevice>, ApprovalState, u64), EngineError> {
     if ctx.store.is_locked() {
         return Err(EngineError::StoreLocked(
             "profile store is locked; passphrase required".into(),
         ));
     }
-    {
+    let epoch_before = {
         let auth = inner.auth.lock().expect("auth mutex poisoned");
         auth.credentials()?;
-    }
+        auth.trust_epoch
+    };
     let devices = inner.backend.list_devices().await?;
     let now = proto::now_ms();
     let _operation = inner.approval_gate.lock().await?;
     let changed;
     let approvals;
+    let epoch;
     {
         let mut auth = inner.auth.lock().expect("auth mutex poisoned");
+        if auth.trust_epoch != epoch_before {
+            return Err(EngineError::TrustRequired(
+                "device trust state changed during refresh; retry".into(),
+            ));
+        }
         changed = auth.reconcile_approvals(&devices);
         auth.sync_devices(&devices, now)?;
         approvals = auth.approvals.clone();
+        epoch = auth.trust_epoch;
     }
     if changed {
         save_approvals(inner, ctx, &approvals)?;
     }
-    sync_approvals(inner, &approvals).await?;
+    sync_approvals(inner, ctx, &approvals).await?;
     drop(_operation);
-    Ok((devices, approvals))
+    Ok((devices, approvals, epoch))
 }
 
 async fn devices(inner: &Arc<EngineInner>, ctx: &EngineContext) -> Result<IpcResult, EngineError> {
-    let (devices, _) = refresh_devices(inner, ctx).await?;
+    let (devices, _, _) = refresh_devices(inner, ctx).await?;
     let auth = inner.auth.lock().expect("auth mutex poisoned");
     let mut rows = Vec::with_capacity(devices.len());
     for device in devices {
@@ -970,7 +984,7 @@ async fn trust(
     device: &str,
 ) -> Result<IpcResult, EngineError> {
     let device_id = validate_device(device)?;
-    let (devices, _) = refresh_devices(inner, ctx).await?;
+    let (devices, _, snapshot_epoch) = refresh_devices(inner, ctx).await?;
     let directory_device = devices
         .iter()
         .find(|entry| entry.device_id == device)
@@ -994,12 +1008,32 @@ async fn trust(
     let (approvals, audit);
     {
         let mut auth = inner.auth.lock().expect("auth mutex poisoned");
-        auth.sync_devices(&devices, now)?;
+        if auth.trust_epoch != snapshot_epoch {
+            return Err(EngineError::TrustRequired(
+                "device trust state changed while approving; retry".into(),
+            ));
+        }
+        let current = auth
+            .devices
+            .get(device)
+            .cloned()
+            .ok_or_else(|| EngineError::TrustRequired("device is not known".into()))?;
+        if !current.verified {
+            return Err(EngineError::TrustRequired(
+                "device key is not Matrix-verified".into(),
+            ));
+        }
+        if current.key.as_deref() != Some(key_text) {
+            return Err(EngineError::TrustRequired(
+                "device key changed; fresh verification is required".into(),
+            ));
+        }
         let adapter = auth.ensure_adapter()?;
         let matrix_device = MatrixDeviceId::parse(device)
             .map_err(|err| EngineError::InvalidRequest(err.to_string()))?;
         let verified = adapter.directory.get(&matrix_device).is_some_and(|record| {
-            record.verification == mxcat_matrix::identity::VerificationState::Verified
+            !record.session_revoked
+                && record.verification == mxcat_matrix::identity::VerificationState::Verified
                 && record.key.as_ref() == Some(&key)
         });
         if !verified {
@@ -1019,6 +1053,7 @@ async fn trust(
             delegated_by: None,
             approved_at_ms: now,
         });
+        auth.bump_trust_epoch();
         let own_device = auth.own_device_id().unwrap_or_else(|| "local".to_owned());
         let boot_generation = auth.boot_generation;
         let own_fp = local_key_fingerprint(inner, &auth).or(backend_fp);
@@ -1036,7 +1071,7 @@ async fn trust(
     }
     save_approvals(inner, ctx, &approvals)?;
     save_audit(inner, ctx, &audit)?;
-    sync_approvals(inner, &approvals).await?;
+    sync_approvals(inner, ctx, &approvals).await?;
     drop(_operation);
     let _ = device_id;
     Ok(IpcResult::Trusted {
@@ -1064,6 +1099,7 @@ async fn revoke(
         {
             let _ = adapter.revoke_trust(&matrix_device);
         }
+        auth.bump_trust_epoch();
         let own_device = auth.own_device_id().unwrap_or_else(|| "local".to_owned());
         let boot_generation = auth.boot_generation;
         approvals = auth.approvals.clone();
@@ -1080,7 +1116,7 @@ async fn revoke(
     let persist_result = async {
         save_approvals(inner, ctx, &approvals)?;
         save_audit(inner, ctx, &audit)?;
-        sync_approvals(inner, &approvals).await?;
+        sync_approvals(inner, ctx, &approvals).await?;
         Ok::<(), EngineError>(())
     }
     .await;
@@ -1342,7 +1378,7 @@ async fn approver_add(
     device: &str,
 ) -> Result<IpcResult, EngineError> {
     validate_device(device)?;
-    let (devices, _) = refresh_devices(inner, ctx).await?;
+    let (devices, _, snapshot_epoch) = refresh_devices(inner, ctx).await?;
     let directory_device = devices
         .iter()
         .find(|entry| entry.device_id == device)
@@ -1353,21 +1389,53 @@ async fn approver_add(
             "approver device is not verified".into(),
         ));
     }
+    let _ = approver_record_for(&directory_device, proto::now_ms())?;
     let now = proto::now_ms();
-    let record = approver_record_for(&directory_device, now)?;
     let _operation = inner.approval_gate.lock().await?;
     let (approvals, audit);
     {
         let mut auth = inner.auth.lock().expect("auth mutex poisoned");
+        if auth.trust_epoch != snapshot_epoch {
+            return Err(EngineError::TrustRequired(
+                "device trust state changed while adding approver; retry".into(),
+            ));
+        }
+        let current = auth
+            .devices
+            .get(device)
+            .cloned()
+            .ok_or_else(|| EngineError::TrustRequired("approver device is not known".into()))?;
+        if !current.verified {
+            return Err(EngineError::TrustRequired(
+                "approver device is not verified".into(),
+            ));
+        }
+        let record = approver_record_for(&current, now)?;
+        let key = current
+            .key
+            .as_deref()
+            .and_then(|key| DeviceKey::parse(key).ok())
+            .ok_or_else(|| {
+                EngineError::TrustRequired("approver device has no pinned key".into())
+            })?;
         if !auth.is_approved(device) {
             return Err(EngineError::TrustRequired(
                 "approver device must already be trusted locally".into(),
             ));
         }
-        auth.sync_devices(&devices, now)?;
         let adapter = auth.ensure_adapter()?;
         let matrix_device = MatrixDeviceId::parse(device)
             .map_err(|err| EngineError::InvalidRequest(err.to_string()))?;
+        let verified = adapter.directory.get(&matrix_device).is_some_and(|record| {
+            !record.session_revoked
+                && record.verification == mxcat_matrix::identity::VerificationState::Verified
+                && record.key.as_ref() == Some(&key)
+        });
+        if !verified {
+            return Err(EngineError::TrustRequired(
+                "approver device is not verified for the current key".into(),
+            ));
+        }
         adapter
             .enrollment
             .add_approver(&adapter.directory, &matrix_device)
@@ -1376,6 +1444,7 @@ async fn approver_add(
             .approvers
             .retain(|entry| entry.device_id != device);
         auth.approvals.approvers.push(record);
+        auth.bump_trust_epoch();
         let own_device = auth.own_device_id().unwrap_or_else(|| "local".to_owned());
         let boot_generation = auth.boot_generation;
         approvals = auth.approvals.clone();
@@ -1391,7 +1460,7 @@ async fn approver_add(
     }
     save_approvals(inner, ctx, &approvals)?;
     save_audit(inner, ctx, &audit)?;
-    sync_approvals(inner, &approvals).await?;
+    sync_approvals(inner, ctx, &approvals).await?;
     drop(_operation);
     Ok(IpcResult::ApproverAdded {
         device: device.to_owned(),
@@ -1462,7 +1531,7 @@ async fn approver_remove(
     let persist_result = async {
         save_approvals(inner, ctx, &approvals)?;
         save_audit(inner, ctx, &audit)?;
-        sync_approvals(inner, &approvals).await?;
+        sync_approvals(inner, ctx, &approvals).await?;
         Ok::<(), EngineError>(())
     }
     .await;
@@ -1649,7 +1718,7 @@ async fn approve(
             };
             save_approvals(inner, ctx, &approvals)?;
             save_audit(inner, ctx, &audit)?;
-            sync_approvals(inner, &approvals).await?;
+            sync_approvals(inner, ctx, &approvals).await?;
             drop(_operation);
             pending
         };

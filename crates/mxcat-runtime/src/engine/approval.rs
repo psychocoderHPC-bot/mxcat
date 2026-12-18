@@ -132,15 +132,19 @@ pub(crate) fn persist_audit(
 /// The gate is deliberately still held here: backend synchronization is local
 /// pinned-directory state, and awaiting it under the operation lock keeps the
 /// backend from receiving an older approval snapshot after a newer one. No
-/// network or SDK request is performed by `sync_approvals`.
+/// network or SDK request is performed by `sync_approvals`. The production
+/// backend applies approvals in memory without fallible I/O, but a backend
+/// error still fails closed and writes the durable poison marker whenever a
+/// store handle is available.
 pub(crate) async fn sync_approvals(
     gate: &ApprovalGate,
     backend: &SharedBackend,
+    store: Option<&dyn StateStore>,
     approvals: &ApprovalState,
 ) -> Result<(), EngineError> {
     if let Err(error) = backend.sync_approvals(approvals).await {
         let detail = format!("failed to synchronize approvals to backend: {error}");
-        return Err(gate.fail(detail, None));
+        return Err(gate.fail(detail, store));
     }
     Ok(())
 }
