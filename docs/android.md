@@ -1,0 +1,87 @@
+<!-- SPDX-FileCopyrightText: 2026 mxcat contributors -->
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
+# Android milestone
+
+Android support is a later milestone and is not implemented in this repository snapshot. No Android app, UniFFI crate, FFI bindings, Gradle project, or APK exists yet. The Android app reuses the same protocol v1 and Rust engine as the Linux release; the Linux listener and protocol remain unchanged.
+
+## Status
+
+- Future milestone: not started in code, no downloadable artifact.
+- Target architecture: Kotlin with Jetpack Compose and UniFFI, using a Rust library built for `arm64-v8a` plus `x86_64` emulator tests.
+- Priority: `connect` and device approval first. The app reuses the same protocol fixtures and engine as Linux and must interoperate with an unmodified released Linux listener.
+- v1 parity: the `device-v1` authorization boundary; TOTP remains deferred and reserved flags are rejected until implemented.
+
+## Architecture and library boundary
+
+```text
+Android UI (Kotlin, Jetpack Compose, main thread)
+        |
+        v
+mxcat Android library (UniFFI)
+        |
+        v
+Rust engine (mxcat-core, mxcat-protocol, mxcat-matrix, mxcat-rtc, mxcat-tcp)
+```
+
+- Add `crates/mxcat-ffi/` during this milestone. Expose stable commands, events, and opaque handles. The core public API keeps CLI, Android, and Matrix SDK types out of its boundary.
+- Android calls the engine directly, without Unix IPC and without a Linux daemon. Keep one runtime per application and profile; the engine owns Matrix credentials, the encrypted store, discovery, admission, and TCP streams.
+- Commands are cancellable asynchronous calls. Events are subscribed with lifecycle-safe subscriptions; callbacks never require blocking the UI thread. Marshal UI updates onto the main thread.
+- No polling loops, access tokens, device codes, OTPs, or crypto material in UI state snapshots. Show only user-facing state such as account, device ID, verification state, pending request, service, local port, state, and path.
+- Keep the same state machine and authorization capability boundary as Linux: Matrix grant reserves capacity, encrypted WebRTC control confirmation and HELLO are verified, local policy authorizes, READY is sent, and only then may a local listener socket bind and accept streams.
+- Preserve protocol v1 limits, deduplication, lease timers, and error codes. Android uses elapsed realtime for suspend-aware deadlines. Capabilities and error codes map to the same recovery guidance as the Linux CLI.
+
+## Engine lifecycle and background limits
+
+- Start ongoing, user-initiated forwarding while the activity is visible and show a foreground notification with a Disconnect action.
+- Validate the applicable foreground service type, permissions, time limits, and distribution policy against the actual target SDK. Do not assume perpetual background operation or immediate delivery of an approval prompt to a stopped app.
+- Support opening the app to review pending approvals. A requester waiting for approval must be able to retry or continue after returning to the foreground; approval expiration remains binding.
+- Handle activity backgrounding, locked screen, Doze, process death, and mobile-to-Wi-Fi transitions. If connectivity cannot be restored within the original active lease, close old TCP streams and require fresh connection intent.
+- Never transfer an old session to a different device, replay partially transmitted requests, or silently reattach a TCP stream to a new session. A new connection requires fresh admission.
+- Cancel jobs cleanly when the user disconnects or the foreground service ends; restore engine state from encrypted persistence, never stale sessions.
+
+## Local port and browser handoff
+
+- Bind the connector socket to `127.0.0.1` only, using an ephemeral or user-selected local port. Reject public and wildcard binds. A port collision returns a specific local socket error and requires a different port; never silently switch ports.
+- After the listener sends READY and the client verifies the session, bind the local socket. Open the exact returned URL only after READY, through an Android browser intent.
+- Provide a custom local port field and validate decimal ports 1 to 65535. A default can use the offered target port, but the UI shows the actual bound address.
+- No VPN permission or root requirement. Check local-network permissions again at release time for the target SDK.
+- The browser sends the local Host and Origin and may have certificate or origin assumptions about the original port. Document supported application settings and do not disable browser protections.
+
+## Screens and approval UI
+
+The Android UI covers:
+
+- Account choice and device-code or supported native login, with a clear distinction between Matrix sign-in, cross-signing device verification, and mxcat approval.
+- SAS verification with local symbol comparison and cancellation/expiry handling. Do not approve unexpected or mismatched requests.
+- Trusted device management, including labels, device IDs, verification, approval state, and short fingerprints.
+- Pending approval review: list bounded requests with requester, expiry, and short confirmation phrase; approve or deny explicitly. Approver privileges are not transitive.
+- Service discovery with device IDs and ambiguity handling; pin a device for sensitive services.
+- Custom local port, connection status, direct or relayed path, Open browser, and Disconnect.
+- Clear error and recovery messages for missing trust, ambiguous names, busy leases, clock errors, blocked UDP, missing TURN, port collisions, and storage or key errors, without exposing secrets or remote network details.
+
+Approval prompts require the app to be running with a live engine session or opened to review pending requests. Do not promise immediate push delivery to a stopped app or approval through an ordinary Matrix chat message.
+
+## Permissions and storage
+
+- Declare `INTERNET`. Declare only permissions required by the chosen foreground service type and validated Android release policy; no root or VPN permission.
+- Protect a random store key with Android Keystore. Keep the encrypted Matrix crypto store and credentials in app-private storage.
+- Exclude credentials, crypto databases, and sensitive settings from Android backup and device transfer. A restore requires a fresh verified device session with new verification and approval.
+- Keep tokens, device codes, SDP, raw payloads, and persistent private addresses out of logs, notifications, screenshots where avoidable, and UI state snapshots.
+- The app never scrapes passwords or copies tokens from another Matrix client. A complete independent session import is allowed only with its matching crypto store, matching the Linux rule.
+
+## Test plan
+
+Required before claiming Android support:
+
+- Build and link the Rust library for `arm64-v8a`; run protocol and engine tests on `x86_64` emulator.
+- Verify interoperation with an unmodified released Linux listener: discovery, approval, connect, multiple streams, TCP half-close, bounded queues, and graceful stop.
+- Exercise device-code login, SAS verification, approval/deny, approval expiry, revoked credentials, stale sessions, and reinstall with a new device ID.
+- Test a browser and a native client through a forwarded local port, including multiple profiles and local port collision.
+- Test app background, locked screen, Doze, process death, mobile/Wi-Fi transition, foreground notification Disconnect, and battery consumption.
+- Verify that reconnect after lease expiry closes old streams and requires fresh intent, and that an old session never transfers to another device.
+- Verify Keystore protection and backup/device-transfer exclusion; confirm a restored install needs fresh verification.
+- Confirm UI state, logs, notifications, and crash output contain no credentials, tokens, OTPs, SDP, raw payloads, or persistent private addresses.
+- Record device models, Android versions, target SDK, server versions, and measured battery/connectivity behavior with actual results. Mark unavailable hardware or provider checks as pending.
+
+See [Protocol v1](protocol-v1.md), [Authentication](authentication.md), and [Security](security.md) for the shared engine contract.

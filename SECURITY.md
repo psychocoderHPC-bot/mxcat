@@ -1,0 +1,50 @@
+<!-- SPDX-FileCopyrightText: 2026 mxcat contributors -->
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
+# Security policy
+
+## Supported versions
+
+No release has been tagged and no binary artifact exists yet. Security fixes target the `main` branch during development. Version support windows will be recorded here once v1 releases are published.
+
+The mxcat repository snapshot is an early scaffold with the CLI and engine under implementation. The controls in [docs/security.md](docs/security.md) are design requirements; end-to-end Matrix, WebRTC, STUN, TURN, and packaging verification remains pending. Do not treat this policy or the design as an audit result.
+
+## Reporting a vulnerability
+
+Use GitHub private vulnerability reporting for this repository:
+
+<https://github.com/psychocoderHPC-bot/mxcat/security/advisories/new>
+
+Route status: this is the intended private channel, but it requires that repository administrators enable and monitor GitHub private vulnerability reporting. A dedicated monitored security contact address still needs to be chosen and documented before the first release; no address is invented here. If the private reporting form is unavailable, do not post exploit details in a public issue. Contact the repository maintainers through the least public channel available and wait for a private route to be confirmed.
+
+Do not open a public issue, discussion, or pull request containing exploit details, credentials, tokens, real homeserver names, private addresses, or captured personal data.
+
+## What to include
+
+Provide only what is needed to reproduce and triage:
+
+- A concise description of the issue and its security impact.
+- Affected commit or branch, operating system, toolchain, and dependency versions if relevant.
+- Reproduction steps using disposable data, synthetic fixtures, and test accounts you own.
+- Relevant logs with tokens, device codes, SDP, raw payloads, secrets, and persistent private addresses removed.
+- Any suggested fix or mitigation, if available.
+- Whether the issue affects the Linux CLI, Matrix adapter, WebRTC or TCP layer, protocol v1, documentation, or packaging.
+
+Never send live Matrix passwords, access tokens, device codes, TOTP secrets, private keys, or production service data.
+
+## Scope and safe testing
+
+In scope: mxcat source and documentation in this repository, its default configurations and network policy, CLI and daemon boundaries, protocol v1, approval and revocation flows, storage handling, logging, and packaged artifacts when they exist.
+
+Out of scope or requiring separate coordination: upstream Matrix SDK, WebRTC, crypto, or system library vulnerabilities should also be reported to the relevant upstream project. Do not test against accounts, services, or machines you do not own or lack explicit permission to test. Do not access, exfiltrate, or modify other people's data. Avoid denial-of-service testing against shared infrastructure, production homeservers, or public STUN/TURN services.
+
+## Handling and disclosure
+
+Maintainers will acknowledge and triage reports on a best-effort basis through the monitored private route once it is configured. No response-time or disclosure deadline is promised here. Please allow time for investigation and a coordinated fix before public disclosure. Reporters are encouraged to keep details private until a fix or mitigation is available and a disclosure plan is agreed.
+
+## Related documentation
+
+- [Security](docs/security.md): threat model, controls, and residual risks.
+- [Authentication and approval](docs/authentication.md): login, verification, approval, revocation, and privacy limits.
+- [Protocol v1](docs/protocol-v1.md): event schemas, admission states, and wire limits.
+- [Networking](docs/networking.md): binds, source restrictions, DNS pinning, STUN, and TURN.

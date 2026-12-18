@@ -1,0 +1,33 @@
+# SPDX-FileCopyrightText: 2026 mxcat contributors
+# SPDX-License-Identifier: MPL-2.0
+#
+# Example mxcat configuration.
+# Default path: $XDG_CONFIG_HOME/mxcat/config.toml
+#               (usually ~/.config/mxcat/config.toml)
+# Select another file with -c/--config or MXCAT_CONFIG.
+#
+# Precedence: command line > MXCAT_ environment > selected TOML profile
+# > built-in defaults. Identity grants, OTPs, secrets, device pins, and
+# tokens never belong in this file or in environment variables.
+
+[ice]
+# Public STUN is contacted only when listed here and not disabled by
+# --no-stun. The list is a complete replacement: remove the default entry
+# to stop contacting the public host. Both peers configure their own policy.
+# An empty array or --no-stun disables standalone STUN gathering.
+stun = ["stun:stun.cloudflare.com:3478"]
+
+# "off" is the default. Use "matrix" to add authenticated homeserver
+# relays, or pass --turn matrix on the command line. --relay-only requires
+# an effective matrix relay policy and never falls back to a direct path.
+turn = "off"
+
+[session]
+# All durations use integer seconds in TOML.
+# Heartbeat interval; timeout must be at least three heartbeat intervals.
+heartbeat_seconds = 20
+timeout_seconds = 120
+# From grant through authenticated control confirmation.
+handshake_seconds = 30
+# Busy retry budget on connect; --no-wait equals 0 seconds.
+wait_seconds = 150

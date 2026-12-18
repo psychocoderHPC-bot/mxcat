@@ -1,0 +1,235 @@
+<!-- SPDX-FileCopyrightText: 2026 mxcat contributors -->
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
+# Networking
+
+mxcat has two TCP roles. A `listen` job owns a persistent service on the service machine and connects outward to a fixed local target only when an authorized client opens a TCP stream. A `connect` job owns the local TCP listening socket on the machine where you run it. The default bind is loopback; a private LAN bind is explicit and requires source restrictions. Neither role changes router settings, edits a firewall, enables UPnP, or binds a public address. Standard unprivileged ports work without root.
+
+Live Matrix discovery, public STUN, and Matrix TURN paths are pending controlled two-machine verification in this repository. The behavior below is the v1 design contract.
+
+## TCP target and local bind
+
+| Role | Full option | Shorthand | If omitted |
+|---|---|---|---|
+| `listen` | `--target HOST:PORT` | `-T HOST:PORT` | Require a target or `-p PORT`; `-p` expands to `127.0.0.1:PORT` |
+| `connect` | `--bind IP:PORT` | `-b IP:PORT` | Bind `127.0.0.1` on the offered port |
+| `connect` on an interface | `--interface IFNAME -p PORT` | `-i IFNAME -p PORT` | With only `--interface`, use the offered port |
+
+`-p/--port PORT` is port-only shorthand for loopback and conflicts with an explicit `--target` or `--bind` that already contains a port. Reject `--target` on `connect` and `--bind` or `--interface` on `listen`. Reject simultaneous bind and interface selectors. Ports are decimal 1 to 65535; `-t` remains the lease timeout option.
+
+Examples:
+
+```bash
+# Service machine: forward a local service on 127.0.0.1:4096
+mxcat listen foo --target 127.0.0.1:4096
+mxcat listen foo -p 4096
+
+# Client machine: bind loopback 127.0.0.1:8080 locally
+mxcat connect foo --bind 127.0.0.1:8080
+mxcat connect foo -p 8080
+
+# Client machine: use the local port that matches the listener target
+mxcat connect foo
+```
+
+The target is configured locally and fixed for one listener generation. A peer can never choose a destination host or port, turn a service into a general LAN proxy, or supply target addresses through offers, SDP metadata, OPEN frames, or remote diagnostics. Changing the target requires a new listener generation and fresh admission.
+
+## Endpoint syntax and address policy
+
+- Accept canonical dotted IPv4, bracketed IPv6 such as `[::1]:8080`, and DNS names including single-label container names for listener targets. Require an explicit port for DNS names and IPv6.
+- Reject abbreviated or ambiguous numeric hosts such as `127.0.01`, unbracketed IPv6 with a port, zone IDs in v1, URLs, credentials, paths, CIDR targets, and wildcards. Normalize IPv4-mapped IPv6 before policy checks.
+- Explicit binds must be literal local IP addresses that are currently assigned. Interface selection resolves the interface name to exactly one eligible IPv4 address at startup; zero or multiple matches fail with `BIND_ADDRESS_REQUIRED` and suggest `--bind`. Use an explicit bracketed IPv6 address and an IPv6-only socket to avoid dual-stack surprises. Device selection does not force egress routing or require `SO_BINDTODEVICE`; never silently choose another NIC or switch to a wildcard. If the bound address is removed, the job stops.
+- For v1, application endpoints must be unicast loopback, RFC 1918 IPv4, or IPv6 unique-local addresses. Reject unspecified, link-local, multicast, broadcast, and public addresses. Apply this policy to every DNS answer before dialing; mixed permitted and forbidden answers reject the set.
+- ICE and configured STUN/TURN endpoints are separate from this application address policy and do not inherit it.
+- Non-loopback binds require at least one explicit `--allow-from CIDR`; see [Sharing a client socket on a LAN](#sharing-a-client-socket-on-a-lan).
+
+For a named listener target, the listener daemon resolves the name in its own namespace during listener setup, validates the entire returned address set, and pins the approved socket addresses for that listener generation. It never passes the original hostname to a second resolver during connect. Retries use only pinned addresses within the overall 5 second connect budget. An IP pin does not protect against IP reassignment. If a Podman container moves to a different address, restart the listener to resolve the name again. Use application TLS and verify the service identity for sensitive endpoints. The listener resolves locally without probing the service before an authorized stream request.
+
+Distinct failure codes include `INVALID_ENDPOINT`, `TARGET_RESOLUTION_FAILED`, `TARGET_ADDRESS_DENIED`, `BIND_ADDRESS_REQUIRED`, `BIND_NOT_LOCAL`, `SOURCE_POLICY_REQUIRED`, and `ADDRESS_IN_USE`. Detailed addresses are shown only to the local job owner and redacted in logs; remote OPEN failures keep generic stream error codes.
+
+## Podman container DNS
+
+On the service side, with the mxcat daemon on a DNS-enabled container network:
+
+```bash
+mxcat listen alpaka --target alpakaContainer:12345
+```
+
+On the other Linux machine:
+
+```bash
+mxcat connect alpaka --bind 127.0.0.1:8080
+```
+
+The listener daemon resolves `alpakaContainer` in its own network namespace. The connecting machine needs neither Podman nor a DNS entry for the container. A service reached from a separate container must accept connections on its container-facing address.
+
+Podman registers names and aliases on DNS-enabled networks, but a host process does not automatically share that resolver. Either:
+
+1. Put the listener daemon in a container on the same DNS-enabled network, or
+2. Publish the application port to host loopback when creating the application container, for example `--publish 127.0.0.1:18080:12345`, then run `mxcat listen alpaka --target 127.0.0.1:18080` on that host.
+
+An unrelated container's loopback will not reach the published socket. A service reached from a separate container must accept connections on its container-facing address. mxcat needs no Podman socket access and no elevated privileges.
+
+## Home Assistant and home LAN example
+
+Suppose an always-on machine can reach a separate web application on `192.168.10.42:8080`, or Home Assistant itself on `192.168.10.20:8123`. Run the listener on that machine or another authorized host with the same reachability. Substitute actual addresses.
+
+```bash
+# At home, on a machine that can reach the LAN application
+mxcat listen home-ui --target 192.168.10.42:8080
+
+# On a remote laptop
+mxcat connect home-ui --bind 127.0.0.1:18080
+```
+
+Open `http://127.0.0.1:18080` on the laptop if the destination speaks HTTP. The application sees the listener-side network source address, possibly translated by its container network. Keep the application's authentication enabled.
+
+To forward Home Assistant itself, use its reachable address and actual port:
+
+```bash
+mxcat listen ha --target 192.168.10.20:8123
+```
+
+A Home Assistant OS deployment needs an appropriate app or container packaging arrangement. The Linux binary design does not by itself provide a Home Assistant app, add-on, or supervisor integration. A second trusted computer can run its own `connect`; add `--multi` on the listener for simultaneous independent clients, because exclusive mode admits only one client session.
+
+```text
+Laptop browser -> mxcat connect 127.0.0.1:18080
+               <-> encrypted WebRTC <-> mxcat listen on home host
+                                              -> LAN TCP to 192.168.10.42:8080
+```
+
+## Sharing a client socket on a LAN
+
+A different scenario is a workstation running `connect` on behalf of a second device that has no mxcat installation. Prefer independent verified clients where feasible. To share, name the exact workstation address and allowed source:
+
+```bash
+# Remote workstation owns 192.168.50.10
+mxcat connect home-ui --bind 192.168.50.10:18080 --allow-from 192.168.50.21/32
+
+# Equivalent when the workstation has exactly one eligible IPv4 address on enp3s0
+mxcat connect home-ui --interface enp3s0 -p 18080 --allow-from 192.168.50.21/32
+```
+
+The second device at `192.168.50.21` connects to `192.168.50.10:18080`. This intentionally creates a LAN-accessible TCP socket. Requirements and consequences:
+
+- At least one explicit `--allow-from CIDR` is required for a non-loopback bind. Repeat the option to allow several source networks.
+- Entries must match the bind address family and private ranges; catch-all prefixes are rejected. `--allow-from` is rejected for loopback binds.
+- The source restriction applies to the actual accepted TCP peer before a stream is created. Denied sockets are dropped without any target connection. Host firewall rules still apply independently.
+- Identity is never inferred from a source IP or forwarded HTTP headers. Other devices using the shared socket share the workstation's authorized mxcat session; they do not individually authenticate through Matrix or a future mxcat TOTP prompt.
+- mxcat shows the effective bind and a LAN-sharing warning locally before accepting clients. Exclusive mode limits mxcat sessions and cannot distinguish people behind a shared connector.
+- Keep application login enabled and use application TLS on untrusted LANs or for sensitive services. Explicit source filtering and host firewall rules are essential.
+
+Public bind addresses, wildcard binds, and public destination targets are rejected in v1.
+
+## Direct and relayed paths
+
+Each endpoint controls its own network policy. The default gathers host candidates and public STUN server-reflexive candidates and prefers a working direct path. No public TURN account is assumed.
+
+- **Direct path:** ICE finds a candidate pair that connects the two peers, for example on a LAN or through working NAT mappings. STUN discovers the public address and port observed by the STUN service.
+- **Relayed path:** when `--turn matrix` is selected and the homeserver provides authorized relays, TURN relays encrypted WebRTC packets. DTLS still protects payloads between mxcat processes. A TURN provider sees relayed volume and endpoints.
+- **No path:** if UDP or NAT rules block a direct path and no usable authorized relay exists, mxcat reports `NO_ICE_PATH`. STUN alone cannot solve every network restriction.
+- **Path reporting:** verify selected candidate pair statistics before claiming direct or relayed operation. Report unknown while statistics are unavailable.
+
+A working call in Element does not establish that the Matrix TURN endpoint is available to mxcat; modern Matrix calling systems can use other infrastructure. mxcat retrieves Matrix TURN with authenticated `GET /_matrix/client/v3/voip/turnServer` through the SDK, keeps URI list, username, password, and TTL in memory, respects URI schemes and TLS validation, refreshes before future allocations, and tests credential expiry behavior.
+
+## Public STUN and privacy disclosure
+
+The default STUN URI is `stun:stun.cloudflare.com:3478` over UDP. This is a third-party dependency with no availability guarantee. It learns a source address, port, and timing. Direct peers learn network candidates; Matrix sees routing metadata; a TURN provider sees relayed traffic volume and endpoints. Application data remains encrypted by DTLS, and application authentication should stay enabled.
+
+On first network use, mxcat discloses the configured STUN or TURN host and the observed IP and port metadata before gathering candidates. A server supplied by a peer never replaces local configuration. No embedded credentials or hidden public defaults are appended by a library. When STUN is overridden or disabled, the default public hostname is not resolved or contacted.
+
+Each endpoint configures its own network policy. Configure both endpoints if external STUN must never be contacted.
+
+## STUN override and TURN modes
+
+```bash
+# Default public STUN
+mxcat listen foo -p 4096
+
+# Alternative on each end, replacing the default completely
+mxcat listen foo -p 4096 --stun stun:stun.example.org:3478
+mxcat connect foo -p 8080 --stun stun:stun.example.org:3478
+
+# Internal STUN override
+mxcat listen foo -p 4096 --stun stun:internal.example:3478
+
+# Host candidates only for a LAN test
+mxcat connect foo -p 8080 --no-stun --turn off
+
+# Optional authenticated homeserver relays
+mxcat connect foo -p 8080 --no-stun --turn matrix
+```
+
+| Policy | Behavior |
+|---|---|
+| Default | Gather host and public STUN candidates; prefer a working direct path; no public TURN account assumed |
+| `--stun URI` | Replace the list completely; repeat the option for multiple URIs; validate `stun:host:port` and bracketed IPv6 with ports; no embedded credentials |
+| `--no-stun` | Disable standalone STUN gathering; conflicts with `--stun` |
+| `--turn off` | Default; no TURN relay |
+| `--turn matrix` | Add authenticated homeserver-provided relays; local STUN policy stays independent; warns and continues with configured direct candidates on ordinary relay failure |
+| `--no-stun --turn matrix` | No standalone STUN service, but TURN allocations can still expose mapped addresses |
+| `--relay-only` | Require a local TURN relay; requires effective `--turn matrix`; suppress standalone STUN and non-relay candidates; reject explicit `--stun`; fail closed on any loss of relayed property; never fall back to direct |
+
+`--relay-only` and address-family restrictions must be configured on both peers when both must enforce them. Explicit `-4/--ipv4` or `-6/--ipv6` filters ICE transport family independently of the TCP target and bind family. Unsupported transport or family restrictions are rejected before use. There is no payload fallback through Matrix and no automatic probing of unrelated hosts.
+
+## Configuration file example
+
+The example configuration in [examples/config.toml](../examples/config.toml) uses the v1 field names:
+
+```toml
+[ice]
+stun = ["stun:stun.cloudflare.com:3478"]
+turn = "off"
+
+[session]
+heartbeat_seconds = 20
+timeout_seconds = 120
+handshake_seconds = 30
+wait_seconds = 150
+```
+
+`_seconds` fields use integer seconds. An empty `stun` array disables STUN. Precedence is command line, then `MXCAT_` environment overrides, then the selected TOML profile, then built-in defaults. Apply settings per job, including jobs started through an already running daemon. Environment overrides include `MXCAT_CONFIG`, `MXCAT_PROFILE`, `MXCAT_STUN` (comma-separated replacement list), `MXCAT_TURN`, `MXCAT_HEARTBEAT`, `MXCAT_TIMEOUT`, `MXCAT_HANDSHAKE_TIMEOUT`, `MXCAT_WAIT`, `MXCAT_DISCOVERY_TIMEOUT`, `MXCAT_LOG_LEVEL`, and `MXCAT_NO_COLOR`. Malformed values are rejected; identity grants, secrets, device pins, and tokens are never accepted from the environment.
+
+## Diagnostics and failure examples
+
+```bash
+mxcat status
+mxcat doctor
+mxcat doctor --network
+mxcat -vv listen foo -p 4096 --log-file ~/.local/state/mxcat/diagnostics.log
+```
+
+- `status` reports the effective local bind, job state, peer IDs, direct or relayed path, stream counts, and byte totals.
+- `doctor` checks offline configuration, store, and permissions. `--network` explicitly probes configured infrastructure only; it does not scan unrelated hosts.
+- `--log-file` appends redacted diagnostics to a user-owned private file, rejecting symlinks and unsafe permissions. Logs exclude tokens, SDP, raw payloads, and persistent private addresses.
+
+| Failure | Meaning | Recovery |
+|---|---|---|
+| `INVALID_ENDPOINT` | Malformed host, port, scheme, or wrong-role option | Use canonical `HOST:PORT` or `IP:PORT`; remove conflicting `-p`, `--target`, `--bind`, or `--interface` |
+| `TARGET_RESOLUTION_FAILED` | Listener-side DNS lookup failed | Fix the target name or network namespace; restart the listener |
+| `TARGET_ADDRESS_DENIED` | Target or DNS answer is outside permitted loopback/private unicast ranges | Use an allowed private address; public or link-local targets are rejected |
+| `BIND_ADDRESS_REQUIRED` | `--interface` matched zero or several eligible addresses | Pass an explicit `--bind IP:PORT` |
+| `BIND_NOT_LOCAL` | Explicit bind address is not assigned to the daemon's namespace | Use a local address or choose the correct interface/host |
+| `SOURCE_POLICY_REQUIRED` | Non-loopback bind lacks `--allow-from` | Add one or more private CIDRs, or switch back to loopback |
+| `ADDRESS_IN_USE` | Requested local port is already bound | Choose another local port; mxcat never silently selects one |
+| `NO_ICE_PATH` | No direct or allowed relayed candidate pair succeeded | Permit UDP or configured relay, use `--turn matrix` on both peers, or test on a LAN with `--no-stun --turn off` |
+| `BUSY` | Exclusive listener already owns a client session | Wait with `--wait`, use `--multi`, or stop the existing job |
+
+If the target is down, the TCP stream fails with a generic stream error rather than exposing the listener-side address. The next stream after recovery can succeed in the same authorized session. Before authorization, no target socket opens.
+
+## NAT and connectivity limits
+
+- Carrier-grade NAT, symmetric NAT, firewall policies, or blocked UDP can prevent a direct path. STUN discovers mappings but does not create a relay. Without an authorized TURN relay, report failure clearly.
+- Some networks block all UDP; TURN over supported transports must be configured and verified on that network. Do not assume TCP fallback through Matrix exists.
+- ICE candidate and path behavior can differ between IPv4 and IPv6. Family filters apply only to ICE, not to the application TCP endpoints.
+- TURN credentials can expire; refresh happens before future allocations, and behavior under expiry must be tested.
+- `--relay-only` fails closed if relayed candidate property cannot be confirmed. A transient path downgrade must not silently switch to direct traffic.
+- Router and firewall configuration remains the network owner's responsibility. mxcat does not open ports, create NAT mappings, or edit firewall rules.
+
+## Browser caveats
+
+mxcat forwards TCP bytes unchanged. A browser connected to a local forwarded HTTP port sends the local `Host` and `Origin` headers. Absolute redirects, TLS certificate names, cookies, origin allowlists, and server-generated URLs may assume the original port or hostname. Prefer equal local and remote ports when the application allows it, and document supported application settings.
+
+Do not disable browser protections or globally relax CORS to make an application work. Avoid exposing unauthenticated OpenCode or other tools even on loopback; other processes and apps on the device may be able to reach the local socket. Use application login and application TLS with a matching hostname and verified certificate for sensitive services. A private bind does not authenticate a browser, and WebRTC does not protect the browser-to-connector or listener-to-service leg if either crosses a LAN or container network.
+
+See [Getting started](getting-started.md#troubleshooting) for the troubleshooting table and [Security](security.md) for the threat model and residual network risks.
