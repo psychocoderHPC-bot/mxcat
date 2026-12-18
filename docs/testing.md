@@ -7,7 +7,7 @@ This page records the final validation (recorded 2026-12-18) of the workspace at
 
 Historical chain: earlier reports recorded `6a3bf85` (T10c documentation merge), `0593a6cce6b4956758b7c18b22c9e1b0ac77e26f` (T11b documentation update), and `503e4757827fb7b628486c01ec326e217b920b5c` (`mxcat/t11-final`). Their counts and live-gap statements are historical and superseded by this report. Final main `5608c866a6558432a85d6f0bb6d3386edcbc1188` includes T12d/T12e verification and device-revocation work, T12f owner-cross-signed verification-target support, T13b remote ICE candidate handling, T13d raw-frame payload ceiling, T14 approval persistence and pre-connect `NO_ICE_PATH` mapping, and S1 synthetic fixture cleanup.
 
-Live device-code login, Element SAS verification, mutual trust, and TURN-relayed listen/connect forwarding are recorded below from the two-host live run; the remaining external gates are listed as `PARTIAL` or `PENDING-EXTERNAL` with the exact gate still required. No real Matrix ID, passphrase, or device ID is recorded here.
+Live device-code login, Element SAS verification, mutual trust, and TURN-relayed listen/connect forwarding are recorded below from the two-host live run; the remaining external gates are listed as `PARTIAL` or `PENDING-EXTERNAL` with the exact gate still required. No real Matrix ID, passphrase, or device ID is recorded here. CI-2/CI-3 Linux arm64 cross-build and protocol fuzz-harness validation on branch `mxcat/ci-arm64-fuzz` (base `2d62bb7`) is recorded in [Linux arm64 and protocol fuzzing CI validation](#linux-arm64-and-protocol-fuzzing-ci-validation) below; the summary counts above remain the historical `5608c86` baseline.
 
 ## Environments
 
@@ -229,6 +229,42 @@ Status meanings: `PASS` means automated local/loopback/mock evidence covers the 
 | E07 | PARTIAL | `crates/mxcat-tcp/tests/endpoint_policy.rs::e07_dns_resolution_pinning_and_generation_restart` uses `MockResolver` to reject mixed/forbidden answers, pin generations, and re-resolve on restart; real DNS answer and container address change pending. |
 | E08 | PASS | `crates/mxcat-tcp/tests/session_forward.rs::multiple_downstream_sockets_share_one_grant_e08`; core `multi_and_exclusive_capacity_behavior_stays_intact`, `t12_multi_clients_isolation_capacity_and_speakers`; runtime `multi_mode_two_connectors_no_cross_delivery_and_disconnect_isolation`. |
 
+## Linux arm64 and protocol fuzzing CI validation
+
+Recorded on branch `mxcat/ci-arm64-fuzz` based on main
+`2d62bb79b77b9588b47b18092150cfbfdbcfb285` in the local terok container
+(x86_64, Rust 1.100.1 stable plus nightly `1.102.0-nightly (781473635 2026-12-17)`,
+cargo-fuzz 0.13.2, reuse 6.3.0, cargo-deny 0.22.3). The earlier validation
+report above remains the historical `5608c86` baseline.
+
+- **Linux arm64 cross-build (CI-2):** installed `gcc-aarch64-linux-gnu` and
+  `g++-aarch64-linux-gnu` 13.3.0, added the `aarch64-unknown-linux-gnu` target
+  with `rustup target add`, exported `CC_aarch64_unknown_linux_gnu`,
+  `CXX_aarch64_unknown_linux_gnu`, `AR_aarch64_unknown_linux_gnu`, and
+  `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER`, and ran
+  `cargo check --workspace --all-features --locked --target aarch64-unknown-linux-gnu`
+  with a separate target directory (`CARGO_TARGET_DIR=.../CI23/target-arm64`,
+  `CARGO_BUILD_JOBS=16`). Result: exit 0 in 2m31s, with only the existing
+  non-fatal `mxcat-tcp` unused `tracing` manifest warning. Compile-only: no
+  arm64 link, execution, or hardware test was run. The GitHub Actions
+  `linux-arm64` job repeats this command with pinned actions.
+- **Protocol fuzzing (CI-3):** added the separate `fuzz/` workspace with
+  `frame_decode`, `message_decode`, and `enrollment_decode` cargo-fuzz targets,
+  committed seed corpus, and README. Local checks:
+  `cargo metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1`
+  passed (33 locked packages in `fuzz/Cargo.lock`, main `Cargo.lock` unchanged);
+  `cargo fmt --manifest-path fuzz/Cargo.toml -- --check` passed;
+  `cargo +nightly fuzz build` built all targets; 5-second local smoke runs
+  completed with no crash or artifact (`frame_decode` 1,890,168 runs,
+  `message_decode` 58,832 runs, `enrollment_decode` 5,282 runs). The 60-second
+  per-target CI smoke runs and the GitHub Actions job itself were not executed
+  in this local environment; extended fuzzing campaigns remain pending.
+- **Gates:** `cargo test -p mxcat-protocol --locked` passed (49 tests across
+  seven test binaries/units), `cargo deny check` passed at the root and from
+  `fuzz/`, `reuse lint` passed (245/245 files after adding the harness),
+  `bash scripts/check-docs.sh` passed (14 Markdown, 17 metadata files),
+  `git diff --check` was clean, and the workflow YAML parsed with `yq`.
+
 ## Pending tests and gates
 
 1. **Live delegated enrollment, refresh/revocation, and privacy checks (T03, T04, T05, T18, A02, A03, A04, A06, A07, A08).** Device-code login, Element SAS verification, mutual trust, and basic relay are recorded above. Still required with disposable accounts/devices: delegated enrollment request/approver/approve/deny delivery between real devices and SDK recipient-failure behavior; live OAuth refresh and terminal revocation propagation; live mismatched SAS/QR/revoked-device flows; captured filtered-sync request shape, server enforcement, device-directory refresh, and live room-marker/store inspection showing no room content. The four `live_matrix.rs` tests remain empty ignored stubs; fill them with assertions and record homeserver/Element versions before relying on them.
@@ -237,6 +273,6 @@ Status meanings: `PASS` means automated local/loopback/mock evidence covers the 
 4. **Podman, third-machine LAN, real NIC and DNS changes (E03, E04, E06, E07).** Run the listener daemon in a Podman container on a DNS-enabled network with a named TCP fixture (`mxcat listen` by container name) and check the connector needs no container DNS; also test the published host-loopback fallback. On a separate machine or network namespace, run the private LAN service and confirm byte/half-close behavior and target-host exclusion from offers. On hosts with real NICs, remove an address during forwarding, move a container to a new address, and restart the listener generation.
 5. **Suspend, queued client interrupt, and foreign local UID (T23, T24).** Suspend/resume a listener or client across lease expiry and confirm the expired session is discarded before I/O with no delayed connect. Run a second local UID attempt against the profile socket (mode 0600, `SO_PEERCRED`) and inspect logs and file modes; current coverage uses `FixedPeerUid` injection plus same-UID `SO_PEERCRED`.
 6. **Real browser fixture (T21).** Serve the local fixture through an authorized session and load it in a real browser, verifying static assets, progressive streaming updates, WebSocket echo, concurrent tabs, and independent socket teardown. The current loopback test uses a minimal RFC 6455 socket client and no browser.
-7. **Android and MSRV gates.** The Android arm64 compile probe command is `cargo check --workspace --all-features --locked --target aarch64-linux-android` with NDK r27c and the environment variables from `.github/workflows/ci.yml`; run it on a host with the Android target installed and record the result. Android runtime/JNI/APK tests remain outside this repository. For MSRV, run `cargo +1.96.0 check --workspace --locked`, `cargo +1.96.0 test --workspace --locked`, and `cargo +1.96.0 check --workspace --all-features --locked`; the CI `minimum-rust` job and earlier T2b/T2c records cover this, not final validation.
+7. **Android, Linux arm64, fuzzing, and MSRV gates.** The Android arm64 compile probe command is `cargo check --workspace --all-features --locked --target aarch64-linux-android` with NDK r27c and the environment variables from `.github/workflows/ci.yml`; run it on a host with the Android target installed and record the result. Android runtime/JNI/APK tests remain outside this repository. Linux arm64 cross-build and protocol fuzz smokes have local validation in the section above, but the GitHub Actions `linux-arm64`/`fuzz` jobs themselves and extended fuzzing campaigns have not run. For MSRV, run `cargo +1.96.0 check --workspace --locked`, `cargo +1.96.0 test --workspace --locked`, and `cargo +1.96.0 check --workspace --all-features --locked`; the CI `minimum-rust` job and earlier T2b/T2c records cover this, not final validation.
 8. **Second-host IPv6 failure and transient flake.** `fwk394` reports `/proc/sys/net/ipv6/conf/all/disable_ipv6=1`; its `--skip` variant gave 424 passed, 0 failed, 4 ignored, and the full rerun gave only the `e15` IPv6 failure. The initial full parallel run also hit one transient 5 s timing flake in `remote_ice_candidates_are_processed_while_waiting_for_connection`; targeted reruns passed 5/5. Either enable IPv6 loopback (or use a host such as `hal`) and run `cargo test -p mxcat-tcp --locked e15_local_bind_address_in_use_and_ipv6_only --exact`, and keep the remote-ice timing note visible, or keep documenting the skip result. Do not report the skip variant as IPv6 verification.
 9. **Release packaging.** No release tag, published source archive/checksum set, notice bundle, or published binary exists yet. The verified 266-file tree manifest used for two-host validation is not a published release artifact. Produce the tagged source archive, checksums, notices, and binary artifacts and verify commit attribution, license/notice contents, and source-availability statements before release.

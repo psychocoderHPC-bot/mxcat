@@ -508,18 +508,49 @@ runs validation from the workspace root:
   bundled SQLite needs no `libsqlite3-dev` package.
 - `protocol`: `cargo test -p mxcat-protocol --locked`, also covered by the
   workspace test command.
+- `fuzz`: nightly Rust toolchain, pinned cargo-fuzz 0.13.2, fuzz harness
+  formatting and locked-manifest checks, and bounded 60-second `cargo fuzz run`
+  smoke runs for `frame_decode`, `message_decode`, and `enrollment_decode` from
+  the separate `fuzz/` workspace.
 - `docs`: `bash scripts/check-docs.sh`, a pinned lychee 0.24.2 offline Markdown
   link check and a local HTTP example smoke check.
 - `secret-scan`: pinned gitleaks 8.30.1 directory scan of the checkout.
 - `android-arm64`: pinned `nttld/setup-ndk` v1.6.0 with NDK r27c and
   `cargo check --workspace --all-features --locked --target aarch64-linux-android`.
+- `linux-arm64`: stable Rust with the pinned `aarch64-unknown-linux-gnu` target,
+  `gcc-aarch64-linux-gnu` and `g++-aarch64-linux-gnu` cross tools, `CC`/`CXX`/
+  `AR`/linker environment variables, and
+  `cargo check --workspace --all-features --locked --target aarch64-unknown-linux-gnu`.
 - `reuse`: pinned REUSE 6.3.0 `reuse lint`.
-- `deny`: pinned cargo-deny 0.22.3 `cargo deny check`.
+- `deny`: pinned cargo-deny 0.22.3 `cargo deny check` for the main workspace and
+  the separate `fuzz/` workspace.
 
-Protocol fuzzing is not yet in CI: `mxcat-protocol` has deterministic
-malformed, oversized and corrupt fixture tests, but the workspace has no
-cargo-fuzz target or bounded fuzz-style harness. Add a reviewed harness and
-pinned fuzzing job when that work lands.
+### Linux arm64 cross-build and protocol fuzzing
+
+The `linux-arm64` CI job pins the Rust `aarch64-unknown-linux-gnu` target,
+installs `gcc-aarch64-linux-gnu` and `g++-aarch64-linux-gnu`, exports
+`CC_aarch64_unknown_linux_gnu`, `CXX_aarch64_unknown_linux_gnu`,
+`AR_aarch64_unknown_linux_gnu`, and
+`CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER`, then runs
+`cargo check --workspace --all-features --locked --target aarch64-unknown-linux-gnu`.
+The local validation run of this exact command with Rust 1.100.1 and Ubuntu
+`gcc-aarch64-linux-gnu` 13.3.0 exited 0 in 2m31s (compile-only; no arm64
+execution or link/run test).
+
+The `fuzz/` directory is a separate Cargo workspace (empty `[workspace]` root
+with its own `fuzz/Cargo.lock`) providing reviewed `cargo-fuzz` targets
+`frame_decode`, `message_decode`, and `enrollment_decode` over the safe public
+`mxcat-protocol` decoders plus round-trip invariants. It pins
+`libfuzzer-sys = 0.4.13` and uses the committed seed corpus under
+`fuzz/corpus/`. It does not add dependencies to or alter the main workspace
+lockfile; the root `cargo deny check` still checks the main graph, and the deny
+job also runs `cargo deny check` from `fuzz/` against the same `deny.toml`.
+The `fuzz` CI job pins cargo-fuzz 0.13.2 on nightly Rust and runs each target
+for a bounded 60-second smoke (`-max_total_time=60`). This is bounded smoke
+coverage, not an extended campaign or a guarantee of bug-free decoders.
+Local validation built all three targets with nightly and ran a 5-second smoke
+for each target with no crashes or artifacts; the 60-second GitHub Actions job
+itself has not run on a branch.
 
 ## Benchmark and backend-change policy
 

@@ -2,5 +2,8 @@
 # SPDX-License-Identifier: MPL-2.0
 
 /target/
+/fuzz/target/
+/fuzz/artifacts/
+/fuzz/coverage/
 **/*.rs.bk
 .DS_Store

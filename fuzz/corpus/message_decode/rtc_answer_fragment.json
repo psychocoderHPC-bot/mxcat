@@ -1,0 +1,24 @@
+{
+  "v": 1,
+  "kind": "rtc_answer",
+  "id": "0123456789abcdef0123456789abcdef",
+  "to": "HOME_ID",
+  "service": "foo",
+  "sent_ms": 1800000000000,
+  "ttl_ms": 30000,
+  "session": "dddddddddddddddddddddddddddddddd",
+  "attempt": "cccccccccccccccccccccccccccccccc",
+  "sdp_fragment": {
+    "transfer_id": "ffffffffffffffffffffffffffffffff",
+    "part_count": 1,
+    "part_index": 0,
+    "data": "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\na=fingerprint:sha-256 AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB\r\n",
+    "sha256": "e1d5abdfb75abbe4254f1e473e6e668a9c53a656c71d61f42818ff5d8433517a"
+  },
+  "dtls_fingerprints": [
+    {
+      "algorithm": "sha-256",
+      "value": "AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB"
+    }
+  ]
+}

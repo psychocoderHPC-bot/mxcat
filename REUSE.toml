@@ -4,7 +4,7 @@
 version = 1
 
 [[annotations]]
-path = ["Cargo.lock"]
+path = ["Cargo.lock", "fuzz/Cargo.lock", "fuzz/corpus/**"]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2026 mxcat contributors"
 SPDX-License-Identifier = "MPL-2.0"
