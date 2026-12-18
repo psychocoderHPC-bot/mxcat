@@ -350,6 +350,7 @@ struct Fixture {
     env: EngineEnv,
     paths: ProfilePaths,
     store: Arc<dyn StateStore>,
+    controlled: Arc<ControlledStore>,
     clock: Arc<TestClock>,
     timer: Arc<ManualTimer>,
     backend: Arc<RefreshBackend>,
@@ -369,8 +370,12 @@ impl Fixture {
     ) -> Self {
         let env = EngineEnv::new(label);
         let paths = env.paths("default");
-        let store = env.store(&paths);
-        store.save_credentials(&seed).expect("seed credentials");
+        let base_store = env.store(&paths);
+        base_store
+            .save_credentials(&seed)
+            .expect("seed credentials");
+        let controlled = ControlledStore::new(base_store);
+        let store: Arc<dyn StateStore> = controlled.clone();
         let clock = TestClock::new(now_ms);
         let timer = ManualTimer::new();
         let backend = RefreshBackend::new(OwnIdentity {
@@ -399,6 +404,7 @@ impl Fixture {
             env,
             paths,
             store,
+            controlled,
             clock,
             timer,
             backend,
@@ -440,6 +446,7 @@ impl Fixture {
             env,
             paths: _,
             store,
+            controlled,
             clock: _,
             timer,
             backend,
@@ -454,6 +461,7 @@ impl Fixture {
         let report = handle.await.expect("daemon join").expect("daemon exit");
         drop(engine);
         drop(store);
+        drop(controlled);
         drop(timer);
         drop(backend);
         drop(env);
@@ -1133,4 +1141,303 @@ async fn direct_refresh_persistence_failure_fails_closed() {
     let _ = (
         status, engine, store, controlled, timer, backend, clock, env,
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_fresh_login_survives_logout_credential_delete() {
+    let mut fixture = Fixture::start(
+        "auth-refresh-login-logout-race",
+        10_000,
+        short_policy(),
+        credentials("OLD-TOKEN", 10_000, Some(11_000)),
+    )
+    .await;
+    fixture
+        .wait_status(|status| matches!(status, AuthRefreshStatus::Scheduled { .. }))
+        .await;
+    fixture.controlled.arm_block_next_delete_credentials();
+    let paths = fixture.paths.clone();
+    let logout_task = tokio::spawn(async move {
+        let mut client = ready_client(&paths).await;
+        client.call(IpcRequest::Logout).await
+    });
+    assert!(
+        fixture
+            .controlled
+            .wait_for_blocked_delete_credentials(Duration::from_secs(3)),
+        "logout credential delete must pause"
+    );
+    let login_paths = fixture.paths.clone();
+    let login_task = tokio::spawn(async move {
+        let mut client = ready_client(&login_paths).await;
+        client
+            .call(IpcRequest::Login {
+                user: "@alice:example.org".into(),
+                homeserver: None,
+                passphrase: None,
+                strict_isolation: false,
+            })
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    fixture.controlled.release_blocked_delete_credentials();
+    let logout = logout_task.await.expect("logout join").expect("logout");
+    assert!(matches!(logout, IpcResult::LoggedOut { .. }));
+    let login = login_task.await.expect("login join").expect("fresh login");
+    assert!(matches!(login, IpcResult::LoginStarted { .. }));
+    let stored = fixture
+        .store
+        .load_credentials()
+        .expect("load credentials")
+        .expect("fresh credentials persisted");
+    assert_eq!(stored.access_token.expose(), "NEW-LOGIN-TOKEN");
+    assert_eq!(stored.device_id, "DEV2");
+    assert!(
+        fixture
+            .store
+            .credentials_revoked_reason()
+            .expect("marker read")
+            .is_none(),
+        "logout must not write a revocation marker beside fresh credentials"
+    );
+    let reopened =
+        ProfileStateStore::open(&fixture.paths, Arc::new(FastKeyProvider)).expect("reopen store");
+    assert_eq!(
+        reopened
+            .load_credentials()
+            .expect("reopened load")
+            .expect("reopened credentials")
+            .access_token
+            .expose(),
+        "NEW-LOGIN-TOKEN"
+    );
+    let report = fixture.shutdown().await;
+    assert_eq!(report.remaining_tasks, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_logout_delete_does_not_poison_fresh_login() {
+    let mut fixture = Fixture::start(
+        "auth-refresh-login-logout-delete-fail",
+        10_000,
+        short_policy(),
+        credentials("OLD-TOKEN", 10_000, Some(11_000)),
+    )
+    .await;
+    fixture
+        .wait_status(|status| matches!(status, AuthRefreshStatus::Scheduled { .. }))
+        .await;
+    fixture.controlled.set_fail_delete_credentials(true);
+    fixture.controlled.arm_block_next_delete_credentials();
+    let paths = fixture.paths.clone();
+    let logout_task = tokio::spawn(async move {
+        let mut client = ready_client(&paths).await;
+        client.call(IpcRequest::Logout).await
+    });
+    assert!(
+        fixture
+            .controlled
+            .wait_for_blocked_delete_credentials(Duration::from_secs(3)),
+        "logout credential delete must pause"
+    );
+    let login_paths = fixture.paths.clone();
+    let login_task = tokio::spawn(async move {
+        let mut client = ready_client(&login_paths).await;
+        client
+            .call(IpcRequest::Login {
+                user: "@alice:example.org".into(),
+                homeserver: None,
+                passphrase: None,
+                strict_isolation: false,
+            })
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    fixture.controlled.release_blocked_delete_credentials();
+    let logout_error = logout_task
+        .await
+        .expect("logout join")
+        .expect_err("failed delete must surface");
+    assert_eq!(logout_error.code, "STORAGE_FAILURE");
+    let login = login_task.await.expect("login join").expect("fresh login");
+    assert!(matches!(login, IpcResult::LoginStarted { .. }));
+    let stored = fixture
+        .store
+        .load_credentials()
+        .expect("load credentials")
+        .expect("fresh credentials persisted");
+    assert_eq!(stored.access_token.expose(), "NEW-LOGIN-TOKEN");
+    assert!(
+        fixture
+            .store
+            .credentials_revoked_reason()
+            .expect("marker read")
+            .is_none(),
+        "failed delete must not leave a revocation marker beside fresh credentials"
+    );
+    let reopened =
+        ProfileStateStore::open(&fixture.paths, Arc::new(FastKeyProvider)).expect("reopen store");
+    assert_eq!(
+        reopened
+            .load_credentials()
+            .expect("reopened load")
+            .expect("reopened credentials")
+            .access_token
+            .expose(),
+        "NEW-LOGIN-TOKEN"
+    );
+    let report = fixture.shutdown().await;
+    assert_eq!(report.remaining_tasks, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_fresh_login_survives_fail_closed_delete() {
+    let mut fixture = Fixture::start(
+        "auth-refresh-login-failclosed-race",
+        10_000,
+        short_policy(),
+        credentials("OLD-TOKEN", 10_000, Some(11_000)),
+    )
+    .await;
+    fixture
+        .wait_status(|status| matches!(status, AuthRefreshStatus::Scheduled { .. }))
+        .await;
+    fixture.controlled.arm_block_next_delete_credentials();
+    fixture.backend.push(RefreshOutcome::Terminal {
+        message: "oauth grant revoked".into(),
+    });
+    let engine = fixture.engine.clone();
+    let ctx = fixture.context();
+    let refresh_task = tokio::spawn(async move { engine.refresh_session(&ctx).await });
+    assert!(
+        fixture
+            .controlled
+            .wait_for_blocked_delete_credentials(Duration::from_secs(3)),
+        "fail-closed credential delete must pause"
+    );
+    let login_paths = fixture.paths.clone();
+    let login_task = tokio::spawn(async move {
+        let mut client = ready_client(&login_paths).await;
+        client
+            .call(IpcRequest::Login {
+                user: "@alice:example.org".into(),
+                homeserver: None,
+                passphrase: None,
+                strict_isolation: false,
+            })
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    fixture.controlled.release_blocked_delete_credentials();
+    let refresh_error = refresh_task
+        .await
+        .expect("refresh join")
+        .expect_err("terminal revocation fails closed");
+    assert!(matches!(refresh_error, EngineError::LoginRequired(_)));
+    let login = login_task.await.expect("login join").expect("fresh login");
+    assert!(matches!(login, IpcResult::LoginStarted { .. }));
+    let stored = fixture
+        .store
+        .load_credentials()
+        .expect("load credentials")
+        .expect("fresh credentials persisted");
+    assert_eq!(stored.access_token.expose(), "NEW-LOGIN-TOKEN");
+    assert!(
+        fixture
+            .store
+            .credentials_revoked_reason()
+            .expect("marker read")
+            .is_none(),
+        "failed-closed delete must not poison fresh credentials"
+    );
+    fixture
+        .wait_status(|status| matches!(status, AuthRefreshStatus::Scheduled { .. }))
+        .await;
+    let report = fixture.shutdown().await;
+    assert_eq!(report.remaining_tasks, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn terminal_refresh_status_resets_after_fresh_login_and_doctor_passes() {
+    let mut fixture = Fixture::start(
+        "auth-refresh-terminal-reset",
+        10_000,
+        short_policy(),
+        credentials("OLD-TOKEN", 10_000, Some(11_000)),
+    )
+    .await;
+    fixture
+        .wait_status(|status| matches!(status, AuthRefreshStatus::Scheduled { .. }))
+        .await;
+    fixture.backend.push(RefreshOutcome::Terminal {
+        message: "oauth grant revoked".into(),
+    });
+    let error = fixture
+        .engine
+        .refresh_session(&fixture.context())
+        .await
+        .expect_err("terminal revocation fails closed");
+    assert!(matches!(error, EngineError::LoginRequired(_)));
+    assert!(matches!(
+        fixture.engine.auth_refresh_status(),
+        AuthRefreshStatus::Revoked { .. }
+    ));
+    let before = fixture
+        .client
+        .call(IpcRequest::Doctor {
+            network: false,
+            config_path: None,
+        })
+        .await
+        .expect("doctor before login");
+    match before {
+        IpcResult::Doctor { checks, .. } => {
+            let refresh = checks
+                .iter()
+                .find(|check| check.name == "auth_refresh")
+                .expect("auth_refresh check");
+            assert!(!refresh.ok, "terminal status must fail doctor");
+            assert!(refresh.detail.contains("login required"));
+        }
+        other => panic!("expected doctor, got {other:?}"),
+    }
+    let login = fixture
+        .client
+        .call(IpcRequest::Login {
+            user: "@alice:example.org".into(),
+            homeserver: None,
+            passphrase: None,
+            strict_isolation: false,
+        })
+        .await
+        .expect("fresh login");
+    assert!(matches!(login, IpcResult::LoginStarted { .. }));
+    fixture
+        .wait_status(|status| matches!(status, AuthRefreshStatus::Scheduled { .. }))
+        .await;
+    assert!(!fixture.engine.auth_refresh_status().is_terminal());
+    let after = fixture
+        .client
+        .call(IpcRequest::Doctor {
+            network: false,
+            config_path: None,
+        })
+        .await
+        .expect("doctor after login");
+    match after {
+        IpcResult::Doctor { checks, .. } => {
+            let refresh = checks
+                .iter()
+                .find(|check| check.name == "auth_refresh")
+                .expect("auth_refresh check");
+            assert!(
+                refresh.ok,
+                "fresh login must reset refresh status: {refresh:?}"
+            );
+            assert!(!refresh.detail.contains("login required"));
+        }
+        other => panic!("expected doctor, got {other:?}"),
+    }
+    let report = fixture.shutdown().await;
+    assert_eq!(report.remaining_tasks, 0);
 }

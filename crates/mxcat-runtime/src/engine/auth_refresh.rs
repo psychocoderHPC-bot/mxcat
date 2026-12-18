@@ -23,7 +23,7 @@ use mxcat_matrix::refresh::{
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
-use super::backend::RefreshOutcome;
+use super::backend::{OwnIdentity, RefreshOutcome};
 use super::state::AuthState;
 use super::{EngineError, EngineInner};
 use crate::store::{StateStore, StoredCredentials};
@@ -149,12 +149,12 @@ impl AuthRefreshStatus {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct CredentialFingerprint {
+pub(crate) struct CredentialFingerprint {
     saved_at_ms: u64,
     token_digest: [u8; 32],
 }
 
-fn credential_fingerprint(credentials: &StoredCredentials) -> CredentialFingerprint {
+pub(crate) fn credential_fingerprint(credentials: &StoredCredentials) -> CredentialFingerprint {
     let mut hasher = Sha256::new();
     hasher.update(credentials.access_token.expose().as_bytes());
     let token_digest: [u8; 32] = hasher.finalize().into();
@@ -229,7 +229,10 @@ fn superseded_result(current: Option<StoredCredentials>) -> Result<StoredCredent
 }
 
 enum FailClosedOutcome {
-    Applied { deletion_error: Option<EngineError> },
+    Applied {
+        deletion_error: Option<EngineError>,
+        identity: Option<OwnIdentity>,
+    },
     Superseded(Option<StoredCredentials>),
 }
 
@@ -296,6 +299,27 @@ impl EngineInner {
 
     pub(crate) fn set_auth_refresh_status(&self, status: AuthRefreshStatus) {
         self.auth_refresh_status.send_replace(status);
+    }
+
+    /// Reset stale terminal/retry refresh status and wake the scheduler after
+    /// a fresh login, unlock or restore installs credentials.
+    pub(crate) fn reset_refresh_status_after_credentials_installed(&self) {
+        self.auth_refresh_status
+            .send_replace(AuthRefreshStatus::Idle);
+        self.refresh_wakeup.notify_one();
+    }
+
+    /// Tear down a failed or rejected backend session without disturbing a
+    /// newer live session that another operation may have installed.
+    pub(crate) async fn discard_backend_session(&self, identity: Option<&OwnIdentity>) {
+        match identity {
+            Some(identity) => {
+                let _ = self.backend.discard_session(identity).await;
+            }
+            None => {
+                let _ = self.backend.shutdown().await;
+            }
+        }
     }
 
     /// Fill a missing modeled access-token expiry from the configured lifetime.
@@ -397,12 +421,18 @@ impl EngineInner {
 
     /// Atomically clear auth credentials, delete stored credentials and revoke
     /// any refresh owner. When `expected` is supplied the transition applies
-    /// only if the observed credential generation is still current.
-    fn apply_fail_closed_locked(
+    /// only if the observed credential generation is still current. The
+    /// credential operation lock is held across the auth clear and the
+    /// deletion/marker write so a concurrent fresh login cannot interleave.
+    async fn apply_fail_closed_locked(
         &self,
         store: Option<&Arc<dyn StateStore>>,
         expected: Option<RefreshSnapshot>,
+        status: AuthRefreshStatus,
     ) -> FailClosedOutcome {
+        let _credential = self.credential_lock.lock().await;
+        let cleared_fingerprint;
+        let cleared_identity;
         {
             let mut auth = self.auth.lock().expect("auth mutex poisoned");
             if let Some(expected) = expected
@@ -411,14 +441,52 @@ impl EngineInner {
             {
                 return FailClosedOutcome::Superseded(current);
             }
+            if let Some(store) = store
+                && let Ok(Some(stored)) = store.load_credentials()
+            {
+                let stored_fingerprint = credential_fingerprint(&stored);
+                let auth_matches = auth
+                    .credentials
+                    .as_ref()
+                    .map(credential_fingerprint)
+                    .is_some_and(|fingerprint| fingerprint == stored_fingerprint);
+                if !auth_matches {
+                    return FailClosedOutcome::Superseded(Some(stored));
+                }
+            }
+            cleared_fingerprint = auth.credentials.as_ref().map(credential_fingerprint);
+            cleared_identity = auth.own_identity.clone().or_else(|| {
+                auth.credentials.as_ref().map(|credentials| OwnIdentity {
+                    user_id: credentials.user_id.clone(),
+                    device_id: credentials.device_id.clone(),
+                    device_key: None,
+                })
+            });
             auth.credentials = None;
             auth.own_identity = None;
             auth.bump_credentials_epoch();
             self.revoke_refresh_owner();
         }
-        let deletion_error =
-            store.and_then(|store| self.delete_credentials_fail_closed(store.as_ref()).err());
-        FailClosedOutcome::Applied { deletion_error }
+        let deletion_error = store.and_then(|store| {
+            self.delete_credentials_fail_closed(store.as_ref(), cleared_fingerprint)
+                .err()
+        });
+        let status = if deletion_error.is_some() {
+            AuthRefreshStatus::FailedClosed {
+                at_ms: self.now_ms(),
+                reason: "credential deletion failed".to_owned(),
+            }
+        } else {
+            status
+        };
+        // Publish the terminal status while still holding the credential
+        // operation lock so a fresh login that acquires the lock next cannot
+        // be overwritten with a stale failure state.
+        self.set_auth_refresh_status(status);
+        FailClosedOutcome::Applied {
+            deletion_error,
+            identity: cleared_identity,
+        }
     }
 
     async fn fail_refresh_closed(
@@ -429,20 +497,17 @@ impl EngineInner {
         log_event: &'static str,
         error: EngineError,
     ) -> Result<StoredCredentials, EngineError> {
-        match self.apply_fail_closed_locked(Some(store), Some(observed)) {
+        match self
+            .apply_fail_closed_locked(Some(store), Some(observed), status)
+            .await
+        {
             FailClosedOutcome::Superseded(current) => superseded_result(current),
-            FailClosedOutcome::Applied { deletion_error } => {
-                let status = if deletion_error.is_some() {
-                    AuthRefreshStatus::FailedClosed {
-                        at_ms: self.now_ms(),
-                        reason: "credential deletion failed".to_owned(),
-                    }
-                } else {
-                    status
-                };
-                self.set_auth_refresh_status(status);
+            FailClosedOutcome::Applied {
+                deletion_error,
+                identity,
+            } => {
                 tracing::warn!(event = log_event, "automatic OAuth refresh failed closed");
-                let _ = self.backend.shutdown().await;
+                self.discard_backend_session(identity.as_ref()).await;
                 Err(deletion_error.unwrap_or(error))
             }
         }
@@ -634,6 +699,7 @@ impl EngineInner {
                 }
                 let backend_identity = self.backend.own_identity();
                 let persist = {
+                    let _credential = self.credential_lock.lock().await;
                     let mut auth = self.auth.lock().expect("auth mutex poisoned");
                     if let SnapshotCheck::Superseded(current) =
                         check_refresh_snapshot_locked(&auth, observed)
@@ -705,22 +771,17 @@ async fn fail_closed(
     log_event: &'static str,
     expected: Option<RefreshSnapshot>,
 ) {
-    let FailClosedOutcome::Applied { deletion_error } =
-        inner.apply_fail_closed_locked(store, expected)
+    let FailClosedOutcome::Applied {
+        deletion_error: _,
+        identity,
+    } = inner
+        .apply_fail_closed_locked(store, expected, status)
+        .await
     else {
         return;
     };
-    let status = if deletion_error.is_some() {
-        AuthRefreshStatus::FailedClosed {
-            at_ms: inner.now_ms(),
-            reason: "credential deletion failed".to_owned(),
-        }
-    } else {
-        status
-    };
-    inner.set_auth_refresh_status(status);
     tracing::warn!(event = log_event, "automatic OAuth refresh failed closed");
-    let _ = inner.backend.shutdown().await;
+    inner.discard_backend_session(identity.as_ref()).await;
 }
 
 fn bounded_wait_ms(delay_ms: u64, policy: RefreshPolicy) -> u64 {
@@ -743,9 +804,12 @@ pub(crate) async fn run_auth_refresh_scheduler(
         if cancel.is_cancelled() {
             break;
         }
+        let wake = inner.refresh_wakeup.notified();
+        tokio::pin!(wake);
         tokio::select! {
             biased;
             () = cancel.cancelled() => break,
+            () = &mut wake => {}
             () = timer.wait(delay) => {}
         }
     }

@@ -335,14 +335,18 @@ async fn login(
                 device_key: None,
             })
         });
-        let mut auth = inner.auth.lock().expect("auth mutex poisoned");
-        ctx.store
-            .save_credentials(&credentials)
-            .map_err(EngineError::Storage)?;
-        auth.credentials = Some(credentials.clone());
-        auth.own_identity = own_identity;
-        auth.bump_credentials_epoch();
-        inner.revoke_refresh_owner();
+        {
+            let _credential = inner.credential_lock.lock().await;
+            let mut auth = inner.auth.lock().expect("auth mutex poisoned");
+            ctx.store
+                .save_credentials(&credentials)
+                .map_err(EngineError::Storage)?;
+            auth.credentials = Some(credentials.clone());
+            auth.own_identity = own_identity;
+            auth.bump_credentials_epoch();
+            inner.revoke_refresh_owner();
+        }
+        inner.reset_refresh_status_after_credentials_installed();
         return Ok(IpcResult::LoginStarted {
             scope_warning: Some(crate::ipc::SCOPE_WARNING.to_owned()),
             user: user.to_owned(),
@@ -621,6 +625,7 @@ async fn login_poll(
                 })
             });
             let save_error = {
+                let _credential = inner.credential_lock.lock().await;
                 let mut auth = inner.auth.lock().expect("auth mutex poisoned");
                 match ctx.store.save_credentials(&credentials) {
                     Ok(()) => {
@@ -639,6 +644,7 @@ async fn login_poll(
                 delete_local_session(ctx, inner).await?;
                 return Err(EngineError::Storage(error));
             }
+            inner.reset_refresh_status_after_credentials_installed();
             let _ = expected_state;
             Ok(IpcResult::LoginCompleted {
                 login_id: login_id.to_owned(),
@@ -680,18 +686,19 @@ async fn unlock(
     ctx: &EngineContext,
     passphrase: &SecretText,
 ) -> Result<IpcResult, EngineError> {
-    ctx.store
-        .unlock(passphrase.expose())
-        .map_err(EngineError::Storage)?;
-    let Some(credentials) = ctx.store.load_credentials().map_err(EngineError::Storage)? else {
-        return Ok(IpcResult::Unlocked {
-            user: None,
-            device: None,
-            homeserver: None,
-        });
-    };
-    credentials.validate().map_err(EngineError::Storage)?;
-    {
+    let (credentials, snapshot) = {
+        let _credential = inner.credential_lock.lock().await;
+        ctx.store
+            .unlock(passphrase.expose())
+            .map_err(EngineError::Storage)?;
+        let Some(credentials) = ctx.store.load_credentials().map_err(EngineError::Storage)? else {
+            return Ok(IpcResult::Unlocked {
+                user: None,
+                device: None,
+                homeserver: None,
+            });
+        };
+        credentials.validate().map_err(EngineError::Storage)?;
         let auth = inner.auth.lock().expect("auth mutex poisoned");
         if let Some(bound) = &auth.credentials
             && bound.user_id != credentials.user_id
@@ -700,7 +707,9 @@ async fn unlock(
                 "stored credentials belong to a different Matrix account".into(),
             ));
         }
-    }
+        let snapshot = super::credential_snapshot_locked(&auth, Some(&credentials));
+        (credentials, snapshot)
+    };
     let request = RestoreSessionRequest {
         credentials: credentials.clone(),
         state_dir: Some(ctx.paths.profile_state_dir.clone()),
@@ -710,18 +719,55 @@ async fn unlock(
     let identity = match inner.backend.restore_session(request).await {
         Ok(identity) => identity,
         Err(EngineError::LoginRequired(message)) | Err(EngineError::AccountMismatch(message)) => {
-            delete_local_session(ctx, inner).await?;
+            let cleared = inner
+                .clear_session_if_unchanged(ctx.store.as_ref(), &snapshot)
+                .await?;
+            if !cleared {
+                let has_credentials = inner
+                    .auth
+                    .lock()
+                    .map(|auth| auth.credentials.is_some())
+                    .unwrap_or(false);
+                return Err(if has_credentials {
+                    EngineError::Busy("session state changed during unlock; retry".into())
+                } else {
+                    EngineError::LoginRequired(
+                        "session state changed during unlock; login required".into(),
+                    )
+                });
+            }
             return Err(EngineError::LoginRequired(message));
         }
         Err(error) => return Err(error),
     };
-    {
+    let (accepted, has_credentials) = {
+        let _credential = inner.credential_lock.lock().await;
+        let _operation = inner.approval_gate.lock_raw().await;
         let mut auth = inner.auth.lock().expect("auth mutex poisoned");
-        auth.credentials = Some(credentials.clone());
-        auth.own_identity = identity;
-        auth.bump_credentials_epoch();
-        inner.revoke_refresh_owner();
+        if super::credential_snapshot_unchanged(&auth, Some(ctx.store.as_ref()), &snapshot) {
+            auth.credentials = Some(credentials.clone());
+            auth.own_identity = identity.clone();
+            auth.bump_credentials_epoch();
+            inner.revoke_refresh_owner();
+            (true, true)
+        } else {
+            if auth.credentials.is_none() {
+                inner.revoke_refresh_owner();
+            }
+            (false, auth.credentials.is_some())
+        }
+    };
+    if !accepted {
+        if let Some(identity) = &identity {
+            let _ = inner.backend.discard_session(identity).await;
+        }
+        return Err(if has_credentials {
+            EngineError::Busy("session state changed during unlock; retry".into())
+        } else {
+            EngineError::LoginRequired("session state changed during unlock; login required".into())
+        });
     }
+    inner.reset_refresh_status_after_credentials_installed();
     Ok(IpcResult::Unlocked {
         user: Some(credentials.user_id),
         device: Some(credentials.device_id),

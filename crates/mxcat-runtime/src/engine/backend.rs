@@ -528,6 +528,15 @@ pub trait MatrixBackend: Send + Sync {
     /// Attempt remote Matrix logout.
     fn logout<'a>(&'a self) -> BackendFuture<'a, ()>;
 
+    /// Discard a backend session that was restored speculatively for
+    /// `identity` after the engine rejected the restore because credentials
+    /// changed while the restore was awaiting. Implementations must not tear
+    /// down a different live session.
+    fn discard_session<'a>(&'a self, identity: &'a OwnIdentity) -> BackendFuture<'a, ()> {
+        let _ = identity;
+        self.shutdown()
+    }
+
     /// Send one authenticated protocol message to one explicit recipient.
     fn send_protocol<'a>(&'a self, recipient: &'a str, message: Message) -> BackendFuture<'a, ()>;
 
@@ -795,6 +804,18 @@ impl MatrixBackend for ProductionMatrixBackend {
                     "matrix-sdk feature is not enabled".into(),
                 ))
             })
+        }
+    }
+
+    fn discard_session<'a>(&'a self, identity: &'a OwnIdentity) -> BackendFuture<'a, ()> {
+        #[cfg(feature = "matrix-sdk")]
+        {
+            self.inner.discard_session(identity)
+        }
+        #[cfg(not(feature = "matrix-sdk"))]
+        {
+            let _ = identity;
+            Box::pin(async { Ok(()) })
         }
     }
 
@@ -2607,6 +2628,30 @@ mod production {
                     .await
                     .map_err(|err| EngineError::Backend(err.to_string()))?;
                 Ok("homeserver authentication reachable".to_owned())
+            })
+        }
+
+        pub fn discard_session<'a>(&'a self, identity: &'a OwnIdentity) -> BackendFuture<'a, ()> {
+            Box::pin(async move {
+                let matches = {
+                    let live = self.live.lock().expect("live mutex poisoned");
+                    live.as_ref().is_some_and(|live| {
+                        live.own_user.as_str() == identity.user_id.as_str()
+                            && live.own_device.as_str() == identity.device_id.as_str()
+                    })
+                };
+                if !matches {
+                    return Ok(());
+                }
+                self.stop_sync().await;
+                let mut live = self.live.lock().expect("live mutex poisoned");
+                if live.as_ref().is_some_and(|live| {
+                    live.own_user.as_str() == identity.user_id.as_str()
+                        && live.own_device.as_str() == identity.device_id.as_str()
+                }) {
+                    live.take();
+                }
+                Ok(())
             })
         }
 

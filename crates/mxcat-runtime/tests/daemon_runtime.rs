@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 mod common;
+mod engine_common;
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
@@ -696,4 +697,50 @@ async fn account_binding_and_logout_keep_policy_and_approvals() {
     assert_eq!(reopened.load_service_policies().unwrap().policies.len(), 1);
     cancel.cancel();
     assert_eq!(handle.await.unwrap().unwrap().remaining_tasks, 0);
+}
+
+#[tokio::test]
+async fn logout_does_not_delete_credentials_saved_after_engine_logout() {
+    let env = TestEnv::new();
+    let paths = env.paths("default");
+    {
+        let store = ProfileStateStore::open(&paths, Arc::new(FastKeyProvider)).unwrap();
+        store
+            .save_credentials(&sample_credentials("OLD-LOGOUT-TOKEN"))
+            .unwrap();
+    }
+    let base = env.store(&paths);
+    let controlled = engine_common::ControlledStore::new(base.clone());
+    controlled.set_fail_delete_credentials(true);
+    let engine = Arc::new(MockEngine::new());
+    engine.set_logout_replacement(sample_credentials("NEW-FRESH-TOKEN"));
+    let cancel = CancellationToken::new();
+    let handle = spawn_daemon(
+        DaemonConfig::new(paths.clone()).unwrap(),
+        engine.clone(),
+        controlled.clone(),
+        cancel.clone(),
+    )
+    .await;
+    let mut client = ready_client(&paths).await;
+    let logout = client
+        .call(IpcRequest::Logout)
+        .await
+        .expect("logout with fresh login replacement");
+    assert!(matches!(logout, IpcResult::LoggedOut { .. }));
+    let stored = base
+        .load_credentials()
+        .unwrap()
+        .expect("fresh credentials saved after engine logout must survive");
+    assert_eq!(stored.access_token.expose(), "NEW-FRESH-TOKEN");
+    assert!(
+        base.credentials_revoked_reason().unwrap().is_none(),
+        "daemon must not run a second delete or write a revocation marker"
+    );
+    assert!(base.approval_poison_reason().unwrap().is_none());
+    assert!(!paths.profile_state_dir.join("credentials.revoked").exists());
+    cancel.cancel();
+    let report = handle.await.unwrap().unwrap();
+    assert_eq!(report.remaining_tasks, 0);
+    let _ = (engine, controlled, env);
 }
