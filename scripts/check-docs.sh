@@ -1,0 +1,344 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 mxcat contributors
+# SPDX-License-Identifier: MPL-2.0
+#
+# Self-contained documentation checks for the mxcat repository:
+# - local Markdown link and heading-anchor validation
+# - SPDX metadata on documentation, examples, and scripts
+# - README quick-start command presence in the first 40 lines
+# - CLI verb checks against the v1 command contract in fenced code blocks
+# - optional cross-check of key README commands against the design document
+# - rejection of draft markers and unverified release-claim markers
+
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+python3 - "$repo_root" <<'PY'
+from __future__ import annotations
+
+import os
+import re
+import shlex
+import sys
+from pathlib import Path
+from urllib.parse import unquote
+
+root = Path(sys.argv[1]).resolve()
+errors: list[str] = []
+notes: list[str] = []
+
+
+def fail(message: str) -> None:
+    errors.append(message)
+
+
+def rel(path: Path) -> str:
+    try:
+        return str(path.relative_to(root))
+    except ValueError:
+        return str(path)
+
+
+required_files = [
+    "README.md",
+    "docs/getting-started.md",
+    "docs/authentication.md",
+    "docs/networking.md",
+    "docs/protocol-v1.md",
+    "docs/security.md",
+    "docs/android.md",
+    "CONTRIBUTING.md",
+    "SECURITY.md",
+    "CHANGELOG.md",
+    "examples/config.toml",
+    "scripts/check-docs.sh",
+]
+for name in required_files:
+    if not (root / name).is_file():
+        fail(f"missing required documentation file: {name}")
+
+markdown_files = sorted(
+    p
+    for p in root.rglob("*.md")
+    if ".git" not in p.parts and "target" not in p.parts
+)
+metadata_files = sorted(
+    set(markdown_files)
+    | {p for p in (root / "examples").rglob("*") if p.is_file()}
+    | {p for p in (root / "scripts").rglob("*") if p.is_file()}
+)
+
+copyright_tag = "SPDX-FileCopyright" + "Text:"
+license_tag = "SPDX-License-" + "Identifier: MPL-2.0"
+for path in metadata_files:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        continue
+    if copyright_tag not in text:
+        fail(f"{rel(path)}: missing copyright metadata")
+    if license_tag not in text:
+        fail(f"{rel(path)}: missing MPL-2.0 license metadata")
+
+for path in sorted(p for p in (root / "scripts").rglob("*.sh") if p.is_file()):
+    lines = path.read_text(encoding="utf-8").splitlines()
+    if not lines or not lines[0].startswith("#!"):
+        fail(f"{rel(path)}: shell script needs a shebang on line 1")
+    elif len(lines) < 2 or not lines[1].startswith("# " + copyright_tag):
+        fail(f"{rel(path)}: metadata header must follow the shebang")
+
+
+def strip_fenced_blocks(text: str) -> list[str]:
+    kept: list[str] = []
+    in_fence = False
+    fence = ""
+    for line in text.splitlines():
+        stripped = line.lstrip()
+        if not in_fence and (stripped.startswith("```") or stripped.startswith("~~~")):
+            in_fence = True
+            fence = stripped[:3]
+            kept.append("")
+            continue
+        if in_fence:
+            if stripped.startswith(fence) and stripped.strip(fence) == "":
+                in_fence = False
+            kept.append("")
+            continue
+        kept.append(line)
+    return kept
+
+
+def slugify(heading: str) -> str:
+    text = heading.strip().lower()
+    text = text.replace("`", "")
+    text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", text)
+    text = re.sub(r"[*_~]", "", text)
+    slug = "".join(ch for ch in text if ch.isalnum() or ch in " -_")
+    slug = slug.replace(" ", "-").strip("-")
+    return slug
+
+
+def anchors_for(path: Path) -> set[str]:
+    text = path.read_text(encoding="utf-8")
+    counts: dict[str, int] = {}
+    anchors: set[str] = set()
+    in_fence = False
+    fence = ""
+    for line in text.splitlines():
+        stripped = line.lstrip()
+        if not in_fence and (stripped.startswith("```") or stripped.startswith("~~~")):
+            in_fence = True
+            fence = stripped[:3]
+            continue
+        if in_fence:
+            if stripped.startswith(fence) and stripped.strip(fence) == "":
+                in_fence = False
+            continue
+        match = re.match(r"^\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$", line)
+        if not match:
+            continue
+        base = slugify(match.group(1))
+        count = counts.get(base, 0)
+        anchors.add(base if count == 0 else f"{base}-{count}")
+        counts[base] = count + 1
+    return anchors
+
+
+anchor_cache: dict[Path, set[str]] = {}
+
+
+def get_anchors(path: Path) -> set[str]:
+    if path not in anchor_cache:
+        anchor_cache[path] = anchors_for(path)
+    return anchor_cache[path]
+
+
+link_re = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+inline_code_re = re.compile(r"`[^`]*`")
+
+for path in markdown_files:
+    text = path.read_text(encoding="utf-8")
+    for line_no, line in enumerate(strip_fenced_blocks(text), start=1):
+        line = inline_code_re.sub("", line)
+        for match in link_re.finditer(line):
+            raw = match.group(1).strip()
+            if raw.startswith("<") and ">" in raw:
+                target = raw[1 : raw.index(">")]
+            else:
+                target = raw.split()[0] if raw else ""
+            if not target:
+                continue
+            if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", target) or target.startswith("//"):
+                continue
+            path_part, sep, fragment = target.partition("#")
+            path_part = unquote(path_part)
+            fragment = unquote(fragment)
+            if path_part:
+                dest = (path.parent / path_part).resolve()
+            else:
+                dest = path.resolve()
+            if not dest.exists():
+                fail(f"{rel(path)}:{line_no}: broken link target {target!r} ({rel(dest)})")
+                continue
+            if dest.is_dir():
+                fail(f"{rel(path)}:{line_no}: link target is a directory, not a file: {target!r}")
+                continue
+            if sep and fragment and dest.suffix.lower() == ".md":
+                if fragment not in get_anchors(dest):
+                    fail(
+                        f"{rel(path)}:{line_no}: missing anchor #{fragment} in {rel(dest)}"
+                    )
+
+# README quick-start requirements.
+readme_path = root / "README.md"
+if readme_path.is_file():
+    readme = readme_path.read_text(encoding="utf-8")
+    first_40 = "\n".join(readme.splitlines()[:40])
+    first_40_requirements = {
+        "clone command": "git clone",
+        "release build command": "cargo build --release --locked -p mxcat-cli --bin mxcat",
+        "listen command": "listen foo -p 4096",
+        "connect command": "connect foo -p 8080",
+    }
+    for label, snippet in first_40_requirements.items():
+        if snippet not in first_40:
+            fail(f"README.md: first 40 lines missing {label}: {snippet!r}")
+    readme_requirements = {
+        "login command": "login --user",
+        "devices command": "mxcat devices",
+        "trust command": "trust --device",
+        "local HTTP fixture": "examples/local-http-demo.sh",
+        "license identifier": "MPL-2.0",
+    }
+    for label, snippet in readme_requirements.items():
+        if snippet not in readme:
+            fail(f"README.md: missing {label}: {snippet!r}")
+
+# Optional cross-check against the design document.
+design_candidates = []
+if os.environ.get("MXCAT_DESIGN"):
+    design_candidates.append(Path(os.environ["MXCAT_DESIGN"]))
+design_candidates.append(Path("/workspace/mxcat-design.md"))
+design_path = next((p for p in design_candidates if p.is_file()), None)
+if design_path is not None:
+    design = design_path.read_text(encoding="utf-8")
+    design_snippets = [
+        "mxcat login --user",
+        "mxcat devices",
+        "mxcat trust --device HOME_ID",
+        "mxcat trust --device WORK_ID",
+        "mxcat listen foo -p 4096",
+        "mxcat connect foo -p 8080",
+        "cargo build --release --locked -p mxcat-cli --bin mxcat",
+    ]
+    for snippet in design_snippets:
+        if snippet not in design:
+            fail(f"docs/check: expected canonical snippet missing from design: {snippet!r}")
+    notes.append(f"cross-checked README canonical commands against {design_path}")
+else:
+    notes.append("design document not available; skipped canonical command cross-check")
+
+# CLI verb contract checks in fenced code blocks.
+allowed_verbs = {
+    "login",
+    "devices",
+    "trust",
+    "revoke",
+    "discover",
+    "listen",
+    "connect",
+    "status",
+    "stop",
+    "daemon",
+    "logout",
+    "doctor",
+    "completions",
+    "approver",
+    "request-access",
+    "approvals",
+    "approve",
+    "deny",
+}
+approver_subverbs = {"add", "list", "remove"}
+global_value_opts = {"-c", "--config", "--profile", "--log-level", "--log-file"}
+shell_fence_langs = {"bash", "sh", "shell", "console"}
+
+
+def extract_mxcat_invocations(line: str) -> list[tuple[str, list[str]]]:
+    try:
+        tokens = shlex.split(line, comments=True)
+    except ValueError:
+        return []
+    results = []
+    for idx, token in enumerate(tokens):
+        if token == "mxcat" or token.endswith("/mxcat"):
+            rest = tokens[idx + 1 :]
+            while rest and rest[0].startswith("-"):
+                opt = rest[0]
+                rest = rest[1:]
+                if opt in global_value_opts and rest:
+                    rest = rest[1:]
+            if rest:
+                results.append((rest[0], rest[1:]))
+    return results
+
+
+for path in markdown_files:
+    text = path.read_text(encoding="utf-8")
+    in_fence = False
+    fence = ""
+    fence_lang = ""
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        stripped = line.lstrip()
+        if not in_fence and (stripped.startswith("```") or stripped.startswith("~~~")):
+            in_fence = True
+            fence = stripped[:3]
+            info = stripped[3:].strip().split()
+            fence_lang = info[0].lower() if info else ""
+            continue
+        if in_fence:
+            if stripped.startswith(fence) and stripped.strip(fence) == "":
+                in_fence = False
+                fence_lang = ""
+                continue
+            if fence_lang not in shell_fence_langs:
+                continue
+            for verb, rest in extract_mxcat_invocations(line):
+                if verb not in allowed_verbs:
+                    fail(f"{rel(path)}:{line_no}: unknown mxcat command verb {verb!r}")
+                elif verb == "approver" and rest:
+                    sub = next((t for t in rest if not t.startswith("-")), None)
+                    if sub not in approver_subverbs:
+                        fail(
+                            f"{rel(path)}:{line_no}: unknown approver subcommand {sub!r}"
+                        )
+
+# Reject draft markers and unverified release-claim markers.
+draft_re = re.compile(r"\b(TODO|FIXME|TBD|XXX|PLACEHOLDER)\b", re.IGNORECASE)
+claim_re = re.compile(
+    r"(UNRELEASED[-_ ]CLAIM|CLAIM[-_]UNVERIFIED|production[- ]ready|battle[- ]tested|"
+    r"fully tested|all tests pass|verified on live|release binary is available)",
+    re.IGNORECASE,
+)
+for path in markdown_files:
+    text = path.read_text(encoding="utf-8")
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        if draft_re.search(line):
+            fail(f"{rel(path)}:{line_no}: draft marker found: {line.strip()!r}")
+        if claim_re.search(line):
+            fail(f"{rel(path)}:{line_no}: unreleased-claim marker found: {line.strip()!r}")
+
+for note in notes:
+    print(f"check-docs: note: {note}")
+
+if errors:
+    for error in errors:
+        print(f"check-docs: error: {error}", file=sys.stderr)
+    print(f"check-docs: FAILED ({len(errors)} error(s))", file=sys.stderr)
+    sys.exit(1)
+
+print(
+    f"check-docs: OK ({len(markdown_files)} Markdown files, "
+    f"{len(metadata_files)} metadata files checked)"
+)
+PY

@@ -1,0 +1,14 @@
+{
+  "v": 1,
+  "kind": "enrollment_approval",
+  "id": "0123456789abcdef0123456789abcdef",
+  "to": "WORK_ID",
+  "sent_ms": 1800000000000,
+  "ttl_ms": 120000,
+  "request_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "instance": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "challenge": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+  "requester_device": "HOME_ID",
+  "approver": "ADMIN_ID",
+  "single_use": true
+}
