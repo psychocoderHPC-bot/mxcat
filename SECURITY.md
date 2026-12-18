@@ -11,11 +11,11 @@ The repository snapshot now contains the Linux v1 CLI, daemon, protocol, TCP ses
 
 ## Reporting a vulnerability
 
-Use GitHub private vulnerability reporting for this repository:
+Report vulnerabilities privately through GitHub Private Vulnerability Reporting for this repository (repository **Security** tab, **Report a vulnerability**):
 
 <https://github.com/psychocoderHPC-bot/mxcat/security/advisories/new>
 
-Route status: this is the intended private channel, but it requires that repository administrators enable and monitor GitHub private vulnerability reporting. A dedicated monitored security contact address still needs to be chosen and documented before the first release; no address is invented here. If the private reporting form is unavailable, do not post exploit details in a public issue. Contact the repository maintainers through the least public channel available and wait for a private route to be confirmed.
+GitHub Private Vulnerability Reporting is enabled and is the monitored private reporting mechanism. No separate security email address is published. If the private reporting form is unavailable, do not post exploit details in a public issue. Contact the repository maintainers through the least public channel available and wait for a private route to be confirmed.
 
 Do not open a public issue, discussion, or pull request containing exploit details, credentials, tokens, real homeserver names, private addresses, or captured personal data.
 
@@ -40,7 +40,7 @@ Out of scope or requiring separate coordination: upstream Matrix SDK, WebRTC, cr
 
 ## Handling and disclosure
 
-Maintainers will acknowledge and triage reports on a best-effort basis through the monitored private route once it is configured. No response-time or disclosure deadline is promised here. Please allow time for investigation and a coordinated fix before public disclosure. Reporters are encouraged to keep details private until a fix or mitigation is available and a disclosure plan is agreed.
+Maintainers will acknowledge and triage reports on a best-effort basis through the monitored private vulnerability-reporting route. No response-time or disclosure deadline is promised here. Please allow time for investigation and a coordinated fix before public disclosure. Reporters are encouraged to keep details private until a fix or mitigation is available and a disclosure plan is agreed.
 
 ## Related documentation
 
