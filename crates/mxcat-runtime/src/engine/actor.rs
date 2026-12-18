@@ -389,6 +389,49 @@ fn session_config() -> SessionConfig {
     }
 }
 
+fn log_inbound_protocol_drop(message: &Message, peer_device: &str, reason: &str) {
+    tracing::debug!(
+        kind = message.kind.as_str(),
+        peer_device = %peer_device,
+        service = ?message.service.as_ref().map(|value| value.as_str()),
+        session = ?message.session.as_ref().map(|value| value.as_str()),
+        attempt = ?message.attempt.as_ref().map(|value| value.as_str()),
+        instance = ?message.instance.as_ref().map(|value| value.as_str()),
+        reason = %reason,
+        "dropped inbound protocol message"
+    );
+}
+
+fn log_inbound_protocol_outcome(message: &Message, peer_device: &str, outcome: &str) {
+    tracing::debug!(
+        kind = message.kind.as_str(),
+        peer_device = %peer_device,
+        service = ?message.service.as_ref().map(|value| value.as_str()),
+        session = ?message.session.as_ref().map(|value| value.as_str()),
+        attempt = ?message.attempt.as_ref().map(|value| value.as_str()),
+        instance = ?message.instance.as_ref().map(|value| value.as_str()),
+        outcome = %outcome,
+        "inbound protocol message"
+    );
+}
+
+struct DriverLifecycle {
+    session_id: CoreSessionId,
+    generation: CoreGeneration,
+    role: &'static str,
+}
+
+impl Drop for DriverLifecycle {
+    fn drop(&mut self) {
+        tracing::debug!(
+            session_id = %self.session_id,
+            generation = self.generation.get(),
+            role = self.role,
+            "session driver closed"
+        );
+    }
+}
+
 impl Actor {
     /// Create an actor from engine backend handles.
     #[allow(clippy::too_many_arguments)]
@@ -2310,38 +2353,63 @@ impl Actor {
 
     fn handle_inbound_protocol(&mut self, inbound: InboundProtocol) {
         let now = proto::now_ms();
-        if inbound
+        let kind = inbound.message.kind.as_str();
+        let peer_device = inbound.sender_device.as_str();
+        tracing::debug!(
+            kind,
+            peer_device = %peer_device,
+            service = ?inbound.message.service.as_ref().map(|value| value.as_str()),
+            session = ?inbound.message.session.as_ref().map(|value| value.as_str()),
+            attempt = ?inbound.message.attempt.as_ref().map(|value| value.as_str()),
+            instance = ?inbound.message.instance.as_ref().map(|value| value.as_str()),
+            "received inbound protocol message"
+        );
+        if let Err(error) = inbound
             .message
             .validate_freshness(TimestampMs::from_millis(now))
-            .is_err()
         {
-            tracing::debug!("rejected stale or invalid protocol message");
+            tracing::debug!(
+                kind,
+                peer_device = %peer_device,
+                service = ?inbound.message.service.as_ref().map(|value| value.as_str()),
+                session = ?inbound.message.session.as_ref().map(|value| value.as_str()),
+                attempt = ?inbound.message.attempt.as_ref().map(|value| value.as_str()),
+                instance = ?inbound.message.instance.as_ref().map(|value| value.as_str()),
+                %error,
+                reason = "invalid_or_stale",
+                "dropped inbound protocol message"
+            );
             return;
         }
-        match inbound.message.kind {
+        let expected_role = match inbound.message.kind {
             MessageKind::Offer
             | MessageKind::Busy
             | MessageKind::Reject
             | MessageKind::Grant
-            | MessageKind::RtcAnswer => {
-                if inbound
-                    .message
-                    .validate_for_role(PeerRole::Listener)
-                    .is_err()
-                {
-                    return;
-                }
-            }
+            | MessageKind::RtcAnswer => Some(PeerRole::Listener),
             MessageKind::Discover | MessageKind::Reserve | MessageKind::RtcOffer => {
-                if inbound
-                    .message
-                    .validate_for_role(PeerRole::Connector)
-                    .is_err()
-                {
-                    return;
-                }
+                Some(PeerRole::Connector)
             }
-            MessageKind::Ice | MessageKind::IceDone | MessageKind::Cancel | MessageKind::Close => {}
+            MessageKind::Ice | MessageKind::IceDone | MessageKind::Cancel | MessageKind::Close => {
+                None
+            }
+        };
+        if let Some(expected_role) = expected_role
+            && let Err(error) = inbound.message.validate_for_role(expected_role)
+        {
+            tracing::debug!(
+                kind,
+                peer_device = %peer_device,
+                service = ?inbound.message.service.as_ref().map(|value| value.as_str()),
+                session = ?inbound.message.session.as_ref().map(|value| value.as_str()),
+                attempt = ?inbound.message.attempt.as_ref().map(|value| value.as_str()),
+                instance = ?inbound.message.instance.as_ref().map(|value| value.as_str()),
+                expected_role = ?expected_role,
+                %error,
+                reason = "wrong_role",
+                "dropped inbound protocol message"
+            );
+            return;
         }
         let sender_device = inbound.sender_device.clone();
         let sender_key_fingerprint = if !inbound.sender_key_fingerprint.is_empty() {
@@ -2350,6 +2418,7 @@ impl Actor {
             inbound.sender_key.clone()
         };
         if sender_device.is_empty() || sender_key_fingerprint.is_empty() {
+            log_inbound_protocol_drop(&inbound.message, &sender_device, "missing_sender_identity");
             return;
         }
         let local_approved = {
@@ -2357,6 +2426,7 @@ impl Actor {
             auth.is_approved(&sender_device)
         };
         let Ok(device) = core::DeviceId::new(&sender_device) else {
+            log_inbound_protocol_drop(&inbound.message, &sender_device, "invalid_sender_device");
             return;
         };
         let verification = if inbound.verified {
@@ -2375,6 +2445,7 @@ impl Actor {
             verification,
             approval,
         ) else {
+            log_inbound_protocol_drop(&inbound.message, &sender_device, "invalid_peer_identity");
             return;
         };
         let message = inbound.message;
@@ -2387,24 +2458,31 @@ impl Actor {
             MessageKind::RtcOffer => self.inbound_rtc_offer(&message, &peer),
             MessageKind::RtcAnswer => self.inbound_rtc_answer(&message, &peer),
             MessageKind::Ice | MessageKind::IceDone => self.inbound_ice(&message, &peer),
-            MessageKind::Cancel => {}
+            MessageKind::Cancel => {
+                log_inbound_protocol_outcome(&message, peer.device_id().as_str(), "ignored_cancel");
+            }
             MessageKind::Close => self.inbound_close(&message, &peer),
         }
     }
 
     fn inbound_discover(&mut self, message: &Message, peer: &core::VerifiedPeer) {
+        let peer_device = peer.device_id().as_str();
         if !peer.is_verified() || !peer.is_approved() {
+            log_inbound_protocol_drop(message, peer_device, "unverified_or_unapproved_peer");
             return;
         }
         let Ok(request_id) = proto::core_request_id_from_message(&message.id) else {
+            log_inbound_protocol_drop(message, peer_device, "invalid_request_id");
             return;
         };
         match &message.service {
             Some(service_proto) => {
                 let Ok(service) = core::ServiceName::new(service_proto.as_str()) else {
+                    log_inbound_protocol_drop(message, peer_device, "invalid_service");
                     return;
                 };
                 let Some(listener) = self.listeners.get(&service) else {
+                    log_inbound_protocol_drop(message, peer_device, "unknown_listener");
                     return;
                 };
                 let generation = listener.generation;
@@ -2417,6 +2495,7 @@ impl Actor {
                     }),
                     None,
                 );
+                log_inbound_protocol_outcome(message, peer_device, "dispatched_offer");
             }
             None => {
                 self.apply_input(
@@ -2426,36 +2505,47 @@ impl Actor {
                     }),
                     None,
                 );
+                log_inbound_protocol_outcome(message, peer_device, "dispatched_list_services");
             }
         }
     }
 
     fn inbound_offer(&mut self, message: &Message, peer: &core::VerifiedPeer) {
+        let peer_device = peer.device_id().as_str();
         let Some(service_proto) = &message.service else {
+            log_inbound_protocol_drop(message, peer_device, "missing_service");
             return;
         };
         let Ok(service) = core::ServiceName::new(service_proto.as_str()) else {
+            log_inbound_protocol_drop(message, peer_device, "invalid_service");
             return;
         };
         let Some(request_id_proto) = &message.request_id else {
+            log_inbound_protocol_drop(message, peer_device, "missing_request_id");
             return;
         };
         let Ok(request_id) = proto::core_request_id(request_id_proto) else {
+            log_inbound_protocol_drop(message, peer_device, "invalid_request_id");
             return;
         };
         let Some(instance) = &message.instance else {
+            log_inbound_protocol_drop(message, peer_device, "missing_instance");
             return;
         };
         let Ok(generation) = proto::instance_generation(instance) else {
+            log_inbound_protocol_drop(message, peer_device, "invalid_instance");
             return;
         };
         let Some(port_proto) = message.port else {
+            log_inbound_protocol_drop(message, peer_device, "missing_port");
             return;
         };
         let Ok(port) = core::Port::new(port_proto.get()) else {
+            log_inbound_protocol_drop(message, peer_device, "invalid_port");
             return;
         };
         let Some(mode_proto) = message.mode else {
+            log_inbound_protocol_drop(message, peer_device, "missing_mode");
             return;
         };
         let mode = proto::core_mode(mode_proto);
@@ -2490,35 +2580,44 @@ impl Actor {
             available,
         );
         self.apply_input(Input::Event(CoreEvent::DiscoveryOffer { offer }), None);
+        log_inbound_protocol_outcome(message, peer_device, "dispatched_offer_reply");
     }
 
     fn inbound_reserve(&mut self, message: &Message, peer: &core::VerifiedPeer) {
+        let peer_device = peer.device_id().as_str();
         if !peer.is_verified() || !peer.is_approved() {
+            log_inbound_protocol_drop(message, peer_device, "unverified_or_unapproved_peer");
             return;
         }
         let Some(service_proto) = &message.service else {
+            log_inbound_protocol_drop(message, peer_device, "missing_service");
             return;
         };
         let Ok(service) = core::ServiceName::new(service_proto.as_str()) else {
+            log_inbound_protocol_drop(message, peer_device, "invalid_service");
             return;
         };
         let Some(request_id_proto) = &message.request_id else {
+            log_inbound_protocol_drop(message, peer_device, "missing_request_id");
             return;
         };
         let Ok(request_id) = proto::core_request_id(request_id_proto) else {
+            log_inbound_protocol_drop(message, peer_device, "invalid_request_id");
             return;
         };
         let Some(instance) = &message.instance else {
+            log_inbound_protocol_drop(message, peer_device, "missing_instance");
             return;
         };
         let Ok(generation) = proto::instance_generation(instance) else {
+            log_inbound_protocol_drop(message, peer_device, "invalid_instance");
             return;
         };
         let now = proto::now_ms();
         match self.listeners.get(&service) {
             None => {
                 if let Ok(reply) = proto::message_refusal(
-                    peer.device_id().as_str(),
+                    peer_device,
                     &service,
                     &request_id,
                     generation,
@@ -2526,13 +2625,20 @@ impl Actor {
                     None,
                     now,
                 ) {
-                    self.spawn_send_protocol(peer.device_id().as_str(), reply, None);
+                    self.spawn_send_protocol(peer_device, reply, None);
+                    log_inbound_protocol_outcome(
+                        message,
+                        peer_device,
+                        "sent_no_such_service_refusal",
+                    );
+                } else {
+                    log_inbound_protocol_drop(message, peer_device, "refusal_build_failed");
                 }
                 return;
             }
             Some(listener) if listener.generation != generation => {
                 if let Ok(reply) = proto::message_refusal(
-                    peer.device_id().as_str(),
+                    peer_device,
                     &service,
                     &request_id,
                     generation,
@@ -2540,7 +2646,14 @@ impl Actor {
                     None,
                     now,
                 ) {
-                    self.spawn_send_protocol(peer.device_id().as_str(), reply, None);
+                    self.spawn_send_protocol(peer_device, reply, None);
+                    log_inbound_protocol_outcome(
+                        message,
+                        peer_device,
+                        "sent_stale_instance_refusal",
+                    );
+                } else {
+                    log_inbound_protocol_drop(message, peer_device, "refusal_build_failed");
                 }
                 return;
             }
@@ -2555,28 +2668,37 @@ impl Actor {
             }),
             None,
         );
+        log_inbound_protocol_outcome(message, peer_device, "dispatched_reserve");
     }
 
     fn inbound_refusal(&mut self, message: &Message, peer: &core::VerifiedPeer) {
+        let peer_device = peer.device_id().as_str();
         let Some(service_proto) = &message.service else {
+            log_inbound_protocol_drop(message, peer_device, "missing_service");
             return;
         };
         let Ok(service) = core::ServiceName::new(service_proto.as_str()) else {
+            log_inbound_protocol_drop(message, peer_device, "invalid_service");
             return;
         };
         let Some(request_id_proto) = &message.request_id else {
+            log_inbound_protocol_drop(message, peer_device, "missing_request_id");
             return;
         };
         let Ok(request_id) = proto::core_request_id(request_id_proto) else {
+            log_inbound_protocol_drop(message, peer_device, "invalid_request_id");
             return;
         };
         let Some(instance) = &message.instance else {
+            log_inbound_protocol_drop(message, peer_device, "missing_instance");
             return;
         };
         let Ok(generation) = proto::instance_generation(instance) else {
+            log_inbound_protocol_drop(message, peer_device, "invalid_instance");
             return;
         };
         let Some(reason) = message.reason else {
+            log_inbound_protocol_drop(message, peer_device, "missing_reason");
             return;
         };
         let retry_after = message
@@ -2593,31 +2715,41 @@ impl Actor {
             }),
             None,
         );
+        log_inbound_protocol_outcome(message, peer_device, "dispatched_refusal");
     }
 
     fn inbound_grant(&mut self, message: &Message, peer: &core::VerifiedPeer) {
+        let peer_device = peer.device_id().as_str();
         let Some(service_proto) = &message.service else {
+            log_inbound_protocol_drop(message, peer_device, "missing_service");
             return;
         };
         let Ok(service) = core::ServiceName::new(service_proto.as_str()) else {
+            log_inbound_protocol_drop(message, peer_device, "invalid_service");
             return;
         };
         let Some(request_id_proto) = &message.request_id else {
+            log_inbound_protocol_drop(message, peer_device, "missing_request_id");
             return;
         };
         let Ok(request_id) = proto::core_request_id(request_id_proto) else {
+            log_inbound_protocol_drop(message, peer_device, "invalid_request_id");
             return;
         };
         let Some(instance) = &message.instance else {
+            log_inbound_protocol_drop(message, peer_device, "missing_instance");
             return;
         };
         let Ok(generation) = proto::instance_generation(instance) else {
+            log_inbound_protocol_drop(message, peer_device, "invalid_instance");
             return;
         };
         let Some(session_proto) = &message.session else {
+            log_inbound_protocol_drop(message, peer_device, "missing_session");
             return;
         };
         let Ok(session_id) = proto::core_session_id(session_proto) else {
+            log_inbound_protocol_drop(message, peer_device, "invalid_session");
             return;
         };
         let handshake = message
@@ -2650,6 +2782,7 @@ impl Actor {
             }),
             None,
         );
+        log_inbound_protocol_outcome(message, peer_device, "dispatched_grant");
     }
 
     fn extract_inbound_sdp(
@@ -2689,31 +2822,41 @@ impl Actor {
     }
 
     fn inbound_rtc_offer(&mut self, message: &Message, peer: &core::VerifiedPeer) {
+        let peer_device = peer.device_id().as_str();
         if !peer.is_verified() || !peer.is_approved() {
+            log_inbound_protocol_drop(message, peer_device, "unverified_or_unapproved_peer");
             return;
         }
         let Some(session_proto) = &message.session else {
+            log_inbound_protocol_drop(message, peer_device, "missing_session");
             return;
         };
         let Ok(session_id) = proto::core_session_id(session_proto) else {
+            log_inbound_protocol_drop(message, peer_device, "invalid_session");
             return;
         };
         let Some(attempt_proto) = &message.attempt else {
+            log_inbound_protocol_drop(message, peer_device, "missing_attempt");
             return;
         };
         let Ok(attempt_id) = core::AttemptId::new(attempt_proto.as_str()) else {
+            log_inbound_protocol_drop(message, peer_device, "invalid_attempt");
             return;
         };
         let Some(expected_fingerprint) = Self::first_fingerprint(message) else {
+            log_inbound_protocol_drop(message, peer_device, "missing_fingerprint");
             return;
         };
         let Some(entry) = self.sessions.get(&session_id) else {
+            log_inbound_protocol_drop(message, peer_device, "unknown_session");
             return;
         };
         if entry.role != SessionRoleKind::Listener || entry.peer != *peer.device_id() {
+            log_inbound_protocol_drop(message, peer_device, "session_role_or_peer_mismatch");
             return;
         }
         if entry.cmd_tx.is_some() {
+            log_inbound_protocol_drop(message, peer_device, "session_driver_already_active");
             return;
         }
         let generation = entry.generation;
@@ -2721,6 +2864,11 @@ impl Actor {
         let peer_text = entry.peer.to_string();
         let handshake_timeout = entry.handshake_timeout;
         let Some(offer_sdp) = self.extract_inbound_sdp(message, &session_id) else {
+            log_inbound_protocol_drop(
+                message,
+                peer_device,
+                "missing_or_incomplete_offer_description",
+            );
             return;
         };
         if let Some(entry) = self.sessions.get_mut(&session_id) {
@@ -2762,57 +2910,93 @@ impl Actor {
             init,
             cmd_rx,
         );
+        log_inbound_protocol_outcome(message, peer_device, "spawned_listener_driver");
     }
 
     fn inbound_rtc_answer(&mut self, message: &Message, peer: &core::VerifiedPeer) {
+        let peer_device = peer.device_id().as_str();
         if !peer.is_verified() || !peer.is_approved() {
+            log_inbound_protocol_drop(message, peer_device, "unverified_or_unapproved_peer");
             return;
         }
         let Some(session_proto) = &message.session else {
+            log_inbound_protocol_drop(message, peer_device, "missing_session");
             return;
         };
         let Ok(session_id) = proto::core_session_id(session_proto) else {
+            log_inbound_protocol_drop(message, peer_device, "invalid_session");
             return;
         };
         let Some(expected_fingerprint) = Self::first_fingerprint(message) else {
+            log_inbound_protocol_drop(message, peer_device, "missing_fingerprint");
             return;
         };
         let Some(entry) = self.sessions.get(&session_id) else {
+            log_inbound_protocol_drop(message, peer_device, "unknown_session");
             return;
         };
         if entry.role != SessionRoleKind::Connector || entry.peer != *peer.device_id() {
+            log_inbound_protocol_drop(message, peer_device, "session_role_or_peer_mismatch");
             return;
         }
         let Some(sdp) = self.extract_inbound_sdp(message, &session_id) else {
+            log_inbound_protocol_drop(
+                message,
+                peer_device,
+                "missing_or_incomplete_answer_description",
+            );
             return;
         };
-        if let Some(entry) = self.sessions.get(&session_id)
-            && let Some(tx) = &entry.cmd_tx
+        match self
+            .sessions
+            .get(&session_id)
+            .and_then(|entry| entry.cmd_tx.as_ref())
         {
-            let _ = tx.try_send(SessionCmd::RemoteAnswer {
+            Some(tx) => match tx.try_send(SessionCmd::RemoteAnswer {
                 sdp,
                 expected_fingerprint,
-            });
+            }) {
+                Ok(()) => {
+                    log_inbound_protocol_outcome(message, peer_device, "forwarded_remote_answer");
+                }
+                Err(_) => {
+                    log_inbound_protocol_drop(
+                        message,
+                        peer_device,
+                        "driver_channel_full_or_closed",
+                    );
+                }
+            },
+            None => {
+                log_inbound_protocol_drop(message, peer_device, "no_active_session_driver");
+            }
         }
     }
 
     fn inbound_ice(&mut self, message: &Message, peer: &core::VerifiedPeer) {
+        let peer_device = peer.device_id().as_str();
         if !peer.is_verified() || !peer.is_approved() {
+            log_inbound_protocol_drop(message, peer_device, "unverified_or_unapproved_peer");
             return;
         }
         let Some(session_proto) = &message.session else {
+            log_inbound_protocol_drop(message, peer_device, "missing_session");
             return;
         };
         let Ok(session_id) = proto::core_session_id(session_proto) else {
+            log_inbound_protocol_drop(message, peer_device, "invalid_session");
             return;
         };
         let Some(attempt_proto) = &message.attempt else {
+            log_inbound_protocol_drop(message, peer_device, "missing_attempt");
             return;
         };
         let Some(entry) = self.sessions.get(&session_id) else {
+            log_inbound_protocol_drop(message, peer_device, "unknown_session");
             return;
         };
         if entry.peer != *peer.device_id() {
+            log_inbound_protocol_drop(message, peer_device, "peer_mismatch");
             return;
         }
         if entry.ice_batch.is_none()
@@ -2830,15 +3014,19 @@ impl Actor {
             .map(|batch| batch.accept(message).is_ok())
             .unwrap_or(false);
         if !valid {
+            log_inbound_protocol_drop(message, peer_device, "invalid_ice_batch");
             return;
         }
         if message.kind != MessageKind::Ice {
+            log_inbound_protocol_outcome(message, peer_device, "accepted_ice_done");
             return;
         }
         let Some(candidates) = &message.candidates else {
+            log_inbound_protocol_drop(message, peer_device, "missing_ice_candidates");
             return;
         };
         let Some(entry) = self.sessions.get(&session_id) else {
+            log_inbound_protocol_drop(message, peer_device, "unknown_session");
             return;
         };
         let rtc_generation = mxcat_rtc::Generation::new(entry.generation.get());
@@ -2853,27 +3041,55 @@ impl Actor {
                 },
             })
             .collect();
-        if let Some(entry) = self.sessions.get(&session_id)
-            && let Some(tx) = &entry.cmd_tx
+        match self
+            .sessions
+            .get(&session_id)
+            .and_then(|entry| entry.cmd_tx.as_ref())
         {
-            let _ = tx.try_send(SessionCmd::RemoteCandidates { candidates: remote });
+            Some(tx) => {
+                if tx
+                    .try_send(SessionCmd::RemoteCandidates { candidates: remote })
+                    .is_ok()
+                {
+                    log_inbound_protocol_outcome(
+                        message,
+                        peer_device,
+                        "forwarded_remote_candidates",
+                    );
+                } else {
+                    log_inbound_protocol_drop(
+                        message,
+                        peer_device,
+                        "driver_channel_full_or_closed",
+                    );
+                }
+            }
+            None => {
+                log_inbound_protocol_drop(message, peer_device, "no_active_session_driver");
+            }
         }
     }
 
     fn inbound_close(&mut self, message: &Message, peer: &core::VerifiedPeer) {
+        let peer_device = peer.device_id().as_str();
         if !peer.is_verified() || !peer.is_approved() {
+            log_inbound_protocol_drop(message, peer_device, "unverified_or_unapproved_peer");
             return;
         }
         let Some(session_proto) = &message.session else {
+            log_inbound_protocol_drop(message, peer_device, "missing_session");
             return;
         };
         let Ok(session_id) = proto::core_session_id(session_proto) else {
+            log_inbound_protocol_drop(message, peer_device, "invalid_session");
             return;
         };
         let Some(entry) = self.sessions.get(&session_id) else {
+            log_inbound_protocol_drop(message, peer_device, "unknown_session");
             return;
         };
         if entry.peer != *peer.device_id() {
+            log_inbound_protocol_drop(message, peer_device, "peer_mismatch");
             return;
         }
         let generation = entry.generation;
@@ -2886,6 +3102,7 @@ impl Actor {
                     }),
                     None,
                 );
+                log_inbound_protocol_outcome(message, peer_device, "forwarded_explicit_close");
             }
             SessionRoleKind::Connector => {
                 if let Some(entry) = self.sessions.remove(&session_id) {
@@ -2897,6 +3114,9 @@ impl Actor {
                         Err(EngineError::Negotiation("session closed by peer".into())
                             .to_ipc_error()),
                     );
+                    log_inbound_protocol_outcome(message, peer_device, "closed_connector_session");
+                } else {
+                    log_inbound_protocol_drop(message, peer_device, "unknown_session");
                 }
             }
         }
@@ -3904,6 +4124,15 @@ fn spawn_candidate_pump(
     attempt_id: core::AttemptId,
 ) {
     tokio::spawn(async move {
+        let mut sent_candidates: u64 = 0;
+        tracing::debug!(
+            session_id = %session_id,
+            generation = generation.get(),
+            peer_device = %to,
+            service = %service,
+            attempt_id = %attempt_id,
+            "candidate pump started"
+        );
         loop {
             let event = tokio::select! {
                 biased;
@@ -3913,6 +4142,13 @@ fn spawn_candidate_pump(
             let event = match event {
                 Ok(event) => event,
                 Err(error) => {
+                    tracing::debug!(
+                        session_id = %session_id,
+                        generation = generation.get(),
+                        peer_device = %to,
+                        %error,
+                        "candidate pump signaling error"
+                    );
                     if !cancel.is_cancelled() {
                         let _ = tx
                             .send(SessionMsg::NegotiationFailed {
@@ -3943,6 +4179,14 @@ fn spawn_candidate_pump(
                     match message {
                         Ok(message) => {
                             if let Err(error) = backend.send_protocol(&to, message).await {
+                                tracing::debug!(
+                                    session_id = %session_id,
+                                    generation = generation.get(),
+                                    peer_device = %to,
+                                    candidate_count = sent_candidates,
+                                    %error,
+                                    "failed to send local ICE candidate"
+                                );
                                 let _ = tx
                                     .send(SessionMsg::NegotiationFailed {
                                         session_id: session_id.clone(),
@@ -3952,15 +4196,38 @@ fn spawn_candidate_pump(
                                     .await;
                                 break;
                             }
+                            sent_candidates = sent_candidates.saturating_add(1);
+                            tracing::debug!(
+                                session_id = %session_id,
+                                generation = generation.get(),
+                                peer_device = %to,
+                                candidate_count = sent_candidates,
+                                candidate_type = ?candidate.candidate_type,
+                                "sent local ICE candidate"
+                            );
                         }
                         Err(error) => {
-                            tracing::debug!(%error, "dropping invalid local ICE candidate");
+                            tracing::debug!(
+                                session_id = %session_id,
+                                generation = generation.get(),
+                                peer_device = %to,
+                                %error,
+                                "dropping invalid local ICE candidate"
+                            );
                         }
                     }
                 }
                 mxcat_rtc::SignalingEvent::IceGatheringComplete {
                     generation: rtc_generation,
                 } => {
+                    tracing::debug!(
+                        session_id = %session_id,
+                        generation = generation.get(),
+                        peer_device = %to,
+                        rtc_generation = rtc_generation.get(),
+                        candidate_count = sent_candidates,
+                        "ICE gathering complete"
+                    );
                     if let Ok(message) = proto::message_ice_done(
                         &to,
                         &service,
@@ -3968,12 +4235,26 @@ fn spawn_candidate_pump(
                         &attempt_id,
                         rtc_generation.get(),
                         now,
-                    ) {
-                        let _ = backend.send_protocol(&to, message).await;
+                    ) && let Err(error) = backend.send_protocol(&to, message).await
+                    {
+                        tracing::debug!(
+                            session_id = %session_id,
+                            generation = generation.get(),
+                            peer_device = %to,
+                            %error,
+                            "failed to send ICE gathering complete"
+                        );
                     }
                     break;
                 }
                 mxcat_rtc::SignalingEvent::IceCandidateError { error_text, .. } => {
+                    tracing::debug!(
+                        session_id = %session_id,
+                        generation = generation.get(),
+                        peer_device = %to,
+                        has_error_text = !error_text.is_empty(),
+                        "ICE candidate gathering error"
+                    );
                     let _ = tx
                         .send(SessionMsg::NegotiationFailed {
                             session_id: session_id.clone(),
@@ -3985,6 +4266,13 @@ fn spawn_candidate_pump(
                 }
             }
         }
+        tracing::debug!(
+            session_id = %session_id,
+            generation = generation.get(),
+            peer_device = %to,
+            candidate_count = sent_candidates,
+            "candidate pump stopped"
+        );
     });
 }
 
@@ -4015,6 +4303,20 @@ async fn run_connector_driver(
     let cancel = shutdown.child_token();
     let session_id = init.session_id.clone();
     let generation = init.generation;
+    let _lifecycle = DriverLifecycle {
+        session_id: session_id.clone(),
+        generation,
+        role: "connector",
+    };
+    tracing::debug!(
+        session_id = %session_id,
+        generation = generation.get(),
+        peer_device = %init.peer_device,
+        service = %init.service,
+        attempt_id = %init.attempt_id,
+        role = "connector",
+        "session driver started"
+    );
     let fail = |tx: &SessionSender, session_id: CoreSessionId, detail: String| {
         let tx = tx.clone();
         async move {
@@ -4040,6 +4342,13 @@ async fn run_connector_driver(
     {
         Ok(created) => created,
         Err(error) => {
+            tracing::debug!(
+                session_id = %session_id,
+                generation = generation.get(),
+                peer_device = %init.peer_device,
+                %error,
+                "connector RTC peer creation failed"
+            );
             fail(&tx, session_id.clone(), error.to_string()).await;
             return;
         }
@@ -4047,8 +4356,23 @@ async fn run_connector_driver(
     let peer = created.peer;
     let mut turn_state = created.turn;
     let offer = match peer.create_offer().await {
-        Ok(offer) => offer,
+        Ok(offer) => {
+            tracing::debug!(
+                session_id = %session_id,
+                generation = generation.get(),
+                peer_device = %init.peer_device,
+                "RTC offer created"
+            );
+            offer
+        }
         Err(error) => {
+            tracing::debug!(
+                session_id = %session_id,
+                generation = generation.get(),
+                peer_device = %init.peer_device,
+                %error,
+                "RTC offer creation failed"
+            );
             fail(&tx, session_id.clone(), error.to_string()).await;
             let _ = peer.close().await;
             return;
@@ -4066,18 +4390,40 @@ async fn run_connector_driver(
     ) {
         Ok(messages) => messages,
         Err(error) => {
+            tracing::debug!(
+                session_id = %session_id,
+                generation = generation.get(),
+                peer_device = %init.peer_device,
+                %error,
+                "RTC offer encoding failed"
+            );
             fail(&tx, session_id.clone(), error.to_string()).await;
             let _ = peer.close().await;
             return;
         }
     };
+    let offer_message_count = messages.len();
     for message in messages {
         if let Err(error) = backend.send_protocol(&init.peer_device, message).await {
+            tracing::debug!(
+                session_id = %session_id,
+                generation = generation.get(),
+                peer_device = %init.peer_device,
+                %error,
+                "RTC offer send failed"
+            );
             fail(&tx, session_id.clone(), error.to_string()).await;
             let _ = peer.close().await;
             return;
         }
     }
+    tracing::debug!(
+        session_id = %session_id,
+        generation = generation.get(),
+        peer_device = %init.peer_device,
+        message_count = offer_message_count,
+        "RTC offer sent"
+    );
     spawn_candidate_pump(
         peer.clone(),
         backend.clone(),
@@ -4090,24 +4436,53 @@ async fn run_connector_driver(
         init.attempt_id.clone(),
     );
     let deadline = tokio::time::Instant::now() + init.handshake_timeout;
+    tracing::debug!(
+        session_id = %session_id,
+        generation = generation.get(),
+        peer_device = %init.peer_device,
+        handshake_timeout = ?init.handshake_timeout,
+        "waiting for remote RTC answer"
+    );
     let answer = loop {
         tokio::select! {
             biased;
             () = cancel.cancelled() => {
+                tracing::debug!(
+                    session_id = %session_id,
+                    generation = generation.get(),
+                    "session cancelled while waiting for remote RTC answer"
+                );
                 let _ = peer.close().await;
                 return;
             }
             command = cmd_rx.recv() => match command {
                 Some(SessionCmd::RemoteAnswer { sdp, expected_fingerprint }) => {
+                    tracing::debug!(
+                        session_id = %session_id,
+                        generation = generation.get(),
+                        peer_device = %init.peer_device,
+                        "remote RTC answer received"
+                    );
                     break (sdp, expected_fingerprint);
                 }
                 Some(SessionCmd::Close) | None => {
+                    tracing::debug!(
+                        session_id = %session_id,
+                        generation = generation.get(),
+                        "session closed before remote RTC answer"
+                    );
                     let _ = peer.close().await;
                     return;
                 }
                 Some(_) => {}
             },
             () = tokio::time::sleep_until(deadline) => {
+                tracing::debug!(
+                    session_id = %session_id,
+                    generation = generation.get(),
+                    peer_device = %init.peer_device,
+                    "handshake deadline reached waiting for remote RTC answer"
+                );
                 fail(&tx, session_id.clone(), "timed out waiting for RTC answer".into()).await;
                 let _ = peer.close().await;
                 return;
@@ -4121,24 +4496,82 @@ async fn run_connector_driver(
         sdp: answer.0,
     };
     if let Err(error) = peer.accept_remote_description(&remote, &answer.1).await {
+        tracing::debug!(
+            session_id = %session_id,
+            generation = generation.get(),
+            peer_device = %init.peer_device,
+            %error,
+            "remote RTC answer rejected"
+        );
         fail(&tx, session_id.clone(), error.to_string()).await;
         let _ = peer.close().await;
         return;
     }
+    tracing::debug!(
+        session_id = %session_id,
+        generation = generation.get(),
+        peer_device = %init.peer_device,
+        "remote RTC answer accepted"
+    );
+    tracing::debug!(
+        session_id = %session_id,
+        generation = generation.get(),
+        peer_device = %init.peer_device,
+        "wait_connected started"
+    );
     let connected = tokio::select! {
         biased;
-        () = cancel.cancelled() => Err(EngineError::Negotiation("session cancelled".into())),
+        () = cancel.cancelled() => {
+            tracing::debug!(
+                session_id = %session_id,
+                generation = generation.get(),
+                "session cancelled while waiting for RTC transport connection"
+            );
+            Err(EngineError::Negotiation("session cancelled".into()))
+        }
         result = tokio::time::timeout_at(deadline, peer.wait_connected()) => match result {
             Ok(result) => result,
-            Err(_) => Err(EngineError::Negotiation("handshake timed out".into())),
+            Err(_) => {
+                tracing::debug!(
+                    session_id = %session_id,
+                    generation = generation.get(),
+                    peer_device = %init.peer_device,
+                    "handshake deadline reached waiting for RTC transport connection"
+                );
+                Err(EngineError::Negotiation("handshake timed out".into()))
+            }
         },
     };
+    match &connected {
+        Ok(()) => tracing::debug!(
+            session_id = %session_id,
+            generation = generation.get(),
+            peer_device = %init.peer_device,
+            connected = true,
+            "wait_connected finished"
+        ),
+        Err(error) => tracing::debug!(
+            session_id = %session_id,
+            generation = generation.get(),
+            peer_device = %init.peer_device,
+            connected = false,
+            %error,
+            "wait_connected finished"
+        ),
+    }
     if let Err(error) = connected {
         fail(&tx, session_id.clone(), error.to_string()).await;
         let _ = peer.close().await;
         return;
     }
     if !peer.fingerprint_verified() {
+        tracing::debug!(
+            session_id = %session_id,
+            generation = generation.get(),
+            peer_device = %init.peer_device,
+            verified = false,
+            "remote DTLS fingerprint not verified"
+        );
         fail(
             &tx,
             session_id.clone(),
@@ -4148,9 +4581,32 @@ async fn run_connector_driver(
         let _ = peer.close().await;
         return;
     }
+    tracing::debug!(
+        session_id = %session_id,
+        generation = generation.get(),
+        peer_device = %init.peer_device,
+        verified = true,
+        "remote DTLS fingerprint verified"
+    );
     let path = match peer.path_kind().await {
-        Ok(path) => path,
+        Ok(path) => {
+            tracing::debug!(
+                session_id = %session_id,
+                generation = generation.get(),
+                peer_device = %init.peer_device,
+                path_kind = %path,
+                "RTC path classified"
+            );
+            path
+        }
         Err(error) => {
+            tracing::debug!(
+                session_id = %session_id,
+                generation = generation.get(),
+                peer_device = %init.peer_device,
+                %error,
+                "RTC path classification failed"
+            );
             let _ = peer.close().await;
             match error {
                 EngineError::NoIcePath(detail) => {
@@ -4175,20 +4631,54 @@ async fn run_connector_driver(
             dtls_bound: true,
         })
         .await;
+    tracing::debug!(
+        session_id = %session_id,
+        generation = generation.get(),
+        peer_device = %init.peer_device,
+        "waiting for control channel"
+    );
     let control = tokio::select! {
         biased;
         () = cancel.cancelled() => {
+            tracing::debug!(
+                session_id = %session_id,
+                generation = generation.get(),
+                "session cancelled while waiting for control channel"
+            );
             let _ = peer.close().await;
             return;
         }
         result = tokio::time::timeout_at(deadline, peer.control_channel()) => match result {
             Ok(result) => result,
-            Err(_) => Err(EngineError::Negotiation("control channel timed out".into())),
+            Err(_) => {
+                tracing::debug!(
+                    session_id = %session_id,
+                    generation = generation.get(),
+                    peer_device = %init.peer_device,
+                    "handshake deadline reached waiting for control channel"
+                );
+                Err(EngineError::Negotiation("control channel timed out".into()))
+            }
         },
     };
     let control = match control {
-        Ok(control) => control,
+        Ok(control) => {
+            tracing::debug!(
+                session_id = %session_id,
+                generation = generation.get(),
+                peer_device = %init.peer_device,
+                "control channel opened"
+            );
+            control
+        }
         Err(error) => {
+            tracing::debug!(
+                session_id = %session_id,
+                generation = generation.get(),
+                peer_device = %init.peer_device,
+                %error,
+                "control channel open failed"
+            );
             fail(&tx, session_id.clone(), error.to_string()).await;
             let _ = peer.close().await;
             return;
@@ -4203,25 +4693,67 @@ async fn run_connector_driver(
     ) {
         Ok(hello) => hello,
         Err(error) => {
+            tracing::debug!(
+                session_id = %session_id,
+                generation = generation.get(),
+                peer_device = %init.peer_device,
+                %error,
+                "HELLO encoding failed"
+            );
             fail(&tx, session_id.clone(), error.to_string()).await;
             let _ = peer.close().await;
             return;
         }
     };
+    tracing::debug!(
+        session_id = %session_id,
+        generation = generation.get(),
+        peer_device = %init.peer_device,
+        "sending HELLO"
+    );
     if let Err(error) = send_control(&control, &hello).await {
+        tracing::debug!(
+            session_id = %session_id,
+            generation = generation.get(),
+            peer_device = %init.peer_device,
+            %error,
+            "HELLO send failed"
+        );
         fail(&tx, session_id.clone(), error.to_string()).await;
         let _ = peer.close().await;
         return;
     }
+    tracing::debug!(
+        session_id = %session_id,
+        generation = generation.get(),
+        peer_device = %init.peer_device,
+        "HELLO sent"
+    );
+    tracing::debug!(
+        session_id = %session_id,
+        generation = generation.get(),
+        peer_device = %init.peer_device,
+        "waiting for READY"
+    );
     let ready = loop {
         tokio::select! {
             biased;
             () = cancel.cancelled() => {
+                tracing::debug!(
+                    session_id = %session_id,
+                    generation = generation.get(),
+                    "session cancelled while waiting for READY"
+                );
                 let _ = peer.close().await;
                 return;
             }
             command = cmd_rx.recv() => match command {
                 Some(SessionCmd::Close) | None => {
+                    tracing::debug!(
+                        session_id = %session_id,
+                        generation = generation.get(),
+                        "session closed while waiting for READY"
+                    );
                     let _ = peer.close().await;
                     return;
                 }
@@ -4236,18 +4768,40 @@ async fn run_connector_driver(
                 Ok(Some(bytes)) => match ControlMessage::decode(&bytes) {
                     Ok(message) => {
                         if validate_binding(&message, &session_id, generation).is_err() {
+                            tracing::debug!(
+                                session_id = %session_id,
+                                generation = generation.get(),
+                                peer_device = %init.peer_device,
+                                reason = "control_message_binding_mismatch",
+                                "rejected control message before READY"
+                            );
                             fail(&tx, session_id.clone(), "control message binding mismatch".into()).await;
                             let _ = peer.close().await;
                             return;
                         }
                         match message {
-                            ControlMessage::Ready { .. } => break message,
+                            ControlMessage::Ready { .. } => {
+                                tracing::debug!(
+                                    session_id = %session_id,
+                                    generation = generation.get(),
+                                    peer_device = %init.peer_device,
+                                    "READY received"
+                                );
+                                break message;
+                            }
                             ControlMessage::Ping { nonce, .. } => {
                                 if let Ok(reply) = ControlMessage::heartbeat(true, &session_id, generation, &nonce) {
                                     let _ = send_control(&control, &reply).await;
                                 }
                             }
                             _ => {
+                                tracing::debug!(
+                                    session_id = %session_id,
+                                    generation = generation.get(),
+                                    peer_device = %init.peer_device,
+                                    reason = "unexpected_control_message",
+                                    "rejected control message before READY"
+                                );
                                 fail(&tx, session_id.clone(), "unexpected control message before READY".into()).await;
                                 let _ = peer.close().await;
                                 return;
@@ -4255,23 +4809,48 @@ async fn run_connector_driver(
                         }
                     }
                     Err(error) => {
+                        tracing::debug!(
+                            session_id = %session_id,
+                            generation = generation.get(),
+                            peer_device = %init.peer_device,
+                            %error,
+                            reason = "control_message_decode_failed",
+                            "rejected control message before READY"
+                        );
                         fail(&tx, session_id.clone(), error.to_string()).await;
                         let _ = peer.close().await;
                         return;
                     }
                 },
                 Ok(None) => {
+                    tracing::debug!(
+                        session_id = %session_id,
+                        generation = generation.get(),
+                        "control channel closed while waiting for READY"
+                    );
                     let _ = tx.send(SessionMsg::ControlClosed { session_id: session_id.clone(), generation, explicit: false }).await;
                     let _ = peer.close().await;
                     return;
                 }
                 Err(error) => {
+                    tracing::debug!(
+                        session_id = %session_id,
+                        generation = generation.get(),
+                        %error,
+                        "control receive failed while waiting for READY"
+                    );
                     fail(&tx, session_id.clone(), error.to_string()).await;
                     let _ = peer.close().await;
                     return;
                 }
             },
             () = tokio::time::sleep_until(deadline) => {
+                tracing::debug!(
+                    session_id = %session_id,
+                    generation = generation.get(),
+                    peer_device = %init.peer_device,
+                    "handshake deadline reached waiting for READY"
+                );
                 fail(&tx, session_id.clone(), "timed out waiting for READY".into()).await;
                 let _ = peer.close().await;
                 return;
@@ -4287,10 +4866,23 @@ async fn run_connector_driver(
         })
         .await;
     if let Err(error) = peer.admit_streams().await {
+        tracing::debug!(
+            session_id = %session_id,
+            generation = generation.get(),
+            peer_device = %init.peer_device,
+            %error,
+            "stream admission failed"
+        );
         fail(&tx, session_id.clone(), error.to_string()).await;
         let _ = peer.close().await;
         return;
     }
+    tracing::debug!(
+        session_id = %session_id,
+        generation = generation.get(),
+        peer_device = %init.peer_device,
+        "session ready"
+    );
     if let Some(turn) = &turn_state {
         let _ = tx
             .send(SessionMsg::TurnScheduled {
@@ -4349,6 +4941,12 @@ async fn run_connector_driver(
                             }));
                         }
                         Err(error) => {
+                            tracing::debug!(
+                                session_id = %session_id,
+                                generation = generation.get(),
+                                %error,
+                                "connector TCP session setup failed"
+                            );
                             fail(&tx, session_id.clone(), error.to_string()).await;
                             break;
                         }
@@ -4382,6 +4980,12 @@ async fn run_connector_driver(
                 Ok(Some(bytes)) => match ControlMessage::decode(&bytes) {
                     Ok(message) => {
                         if validate_binding(&message, &session_id, generation).is_err() {
+                            tracing::debug!(
+                                session_id = %session_id,
+                                generation = generation.get(),
+                                reason = "control_message_binding_mismatch",
+                                "rejected control message"
+                            );
                             fail(&tx, session_id.clone(), "control message binding mismatch".into()).await;
                             break;
                         }
@@ -4393,16 +4997,34 @@ async fn run_connector_driver(
                             }
                             ControlMessage::Pong { .. } => {}
                             ControlMessage::Close { .. } => {
+                                tracing::debug!(
+                                    session_id = %session_id,
+                                    generation = generation.get(),
+                                    "control close received"
+                                );
                                 let _ = tx.send(SessionMsg::ControlClosed { session_id: session_id.clone(), generation, explicit: true }).await;
                                 break;
                             }
                             _ => {
+                                tracing::debug!(
+                                    session_id = %session_id,
+                                    generation = generation.get(),
+                                    reason = "unexpected_control_message",
+                                    "rejected control message"
+                                );
                                 fail(&tx, session_id.clone(), "unexpected control message".into()).await;
                                 break;
                             }
                         }
                     }
                     Err(error) => {
+                        tracing::debug!(
+                            session_id = %session_id,
+                            generation = generation.get(),
+                            %error,
+                            reason = "control_message_decode_failed",
+                            "rejected control message"
+                        );
                         fail(&tx, session_id.clone(), error.to_string()).await;
                         break;
                     }
@@ -4463,6 +5085,12 @@ async fn run_connector_driver(
     let _ = control.close().await;
     let _ = peer.close().await;
     cancel.cancel();
+    tracing::debug!(
+        session_id = %session_id,
+        generation = generation.get(),
+        role = "connector",
+        "session closed"
+    );
 }
 
 fn spawn_listener_driver(
@@ -4492,6 +5120,20 @@ async fn run_listener_driver(
     let cancel = shutdown.child_token();
     let session_id = init.session_id.clone();
     let generation = init.generation;
+    let _lifecycle = DriverLifecycle {
+        session_id: session_id.clone(),
+        generation,
+        role: "listener",
+    };
+    tracing::debug!(
+        session_id = %session_id,
+        generation = generation.get(),
+        peer_device = %init.peer,
+        service = %init.service,
+        attempt_id = %init.attempt_id,
+        role = "listener",
+        "session driver started"
+    );
     let fail = |tx: &SessionSender, session_id: CoreSessionId, detail: String| {
         let tx = tx.clone();
         async move {
@@ -4517,6 +5159,13 @@ async fn run_listener_driver(
     {
         Ok(created) => created,
         Err(error) => {
+            tracing::debug!(
+                session_id = %session_id,
+                generation = generation.get(),
+                peer_device = %init.peer,
+                %error,
+                "listener RTC peer creation failed"
+            );
             fail(&tx, session_id.clone(), error.to_string()).await;
             return;
         }
@@ -4533,8 +5182,23 @@ async fn run_listener_driver(
         .accept_remote_description(&remote, &init.expected_fingerprint)
         .await
     {
-        Ok(Some(answer)) => answer,
+        Ok(Some(answer)) => {
+            tracing::debug!(
+                session_id = %session_id,
+                generation = generation.get(),
+                peer_device = %init.peer,
+                "RTC answer created"
+            );
+            answer
+        }
         Ok(None) => {
+            tracing::debug!(
+                session_id = %session_id,
+                generation = generation.get(),
+                peer_device = %init.peer,
+                reason = "no_answer_produced",
+                "RTC answer creation failed"
+            );
             fail(
                 &tx,
                 session_id.clone(),
@@ -4545,6 +5209,13 @@ async fn run_listener_driver(
             return;
         }
         Err(error) => {
+            tracing::debug!(
+                session_id = %session_id,
+                generation = generation.get(),
+                peer_device = %init.peer,
+                %error,
+                "RTC offer rejected"
+            );
             fail(&tx, session_id.clone(), error.to_string()).await;
             let _ = peer.close().await;
             return;
@@ -4562,18 +5233,40 @@ async fn run_listener_driver(
     ) {
         Ok(messages) => messages,
         Err(error) => {
+            tracing::debug!(
+                session_id = %session_id,
+                generation = generation.get(),
+                peer_device = %init.peer,
+                %error,
+                "RTC answer encoding failed"
+            );
             fail(&tx, session_id.clone(), error.to_string()).await;
             let _ = peer.close().await;
             return;
         }
     };
+    let answer_message_count = messages.len();
     for message in messages {
         if let Err(error) = backend.send_protocol(&init.peer, message).await {
+            tracing::debug!(
+                session_id = %session_id,
+                generation = generation.get(),
+                peer_device = %init.peer,
+                %error,
+                "RTC answer send failed"
+            );
             fail(&tx, session_id.clone(), error.to_string()).await;
             let _ = peer.close().await;
             return;
         }
     }
+    tracing::debug!(
+        session_id = %session_id,
+        generation = generation.get(),
+        peer_device = %init.peer,
+        message_count = answer_message_count,
+        "RTC answer sent"
+    );
     spawn_candidate_pump(
         peer.clone(),
         backend.clone(),
@@ -4586,20 +5279,66 @@ async fn run_listener_driver(
         init.attempt_id.clone(),
     );
     let deadline = tokio::time::Instant::now() + init.handshake_timeout;
+    tracing::debug!(
+        session_id = %session_id,
+        generation = generation.get(),
+        peer_device = %init.peer,
+        handshake_timeout = ?init.handshake_timeout,
+        "wait_connected started"
+    );
     let connected = tokio::select! {
         biased;
-        () = cancel.cancelled() => Err(EngineError::Negotiation("session cancelled".into())),
+        () = cancel.cancelled() => {
+            tracing::debug!(
+                session_id = %session_id,
+                generation = generation.get(),
+                "session cancelled while waiting for RTC transport connection"
+            );
+            Err(EngineError::Negotiation("session cancelled".into()))
+        }
         result = tokio::time::timeout_at(deadline, peer.wait_connected()) => match result {
             Ok(result) => result,
-            Err(_) => Err(EngineError::Negotiation("handshake timed out".into())),
+            Err(_) => {
+                tracing::debug!(
+                    session_id = %session_id,
+                    generation = generation.get(),
+                    peer_device = %init.peer,
+                    "handshake deadline reached waiting for RTC transport connection"
+                );
+                Err(EngineError::Negotiation("handshake timed out".into()))
+            }
         },
     };
+    match &connected {
+        Ok(()) => tracing::debug!(
+            session_id = %session_id,
+            generation = generation.get(),
+            peer_device = %init.peer,
+            connected = true,
+            "wait_connected finished"
+        ),
+        Err(error) => tracing::debug!(
+            session_id = %session_id,
+            generation = generation.get(),
+            peer_device = %init.peer,
+            connected = false,
+            %error,
+            "wait_connected finished"
+        ),
+    }
     if let Err(error) = connected {
         fail(&tx, session_id.clone(), error.to_string()).await;
         let _ = peer.close().await;
         return;
     }
     if !peer.fingerprint_verified() {
+        tracing::debug!(
+            session_id = %session_id,
+            generation = generation.get(),
+            peer_device = %init.peer,
+            verified = false,
+            "remote DTLS fingerprint not verified"
+        );
         fail(
             &tx,
             session_id.clone(),
@@ -4609,9 +5348,32 @@ async fn run_listener_driver(
         let _ = peer.close().await;
         return;
     }
+    tracing::debug!(
+        session_id = %session_id,
+        generation = generation.get(),
+        peer_device = %init.peer,
+        verified = true,
+        "remote DTLS fingerprint verified"
+    );
     let path = match peer.path_kind().await {
-        Ok(path) => path,
+        Ok(path) => {
+            tracing::debug!(
+                session_id = %session_id,
+                generation = generation.get(),
+                peer_device = %init.peer,
+                path_kind = %path,
+                "RTC path classified"
+            );
+            path
+        }
         Err(error) => {
+            tracing::debug!(
+                session_id = %session_id,
+                generation = generation.get(),
+                peer_device = %init.peer,
+                %error,
+                "RTC path classification failed"
+            );
             let _ = peer.close().await;
             match error {
                 EngineError::NoIcePath(detail) => {
@@ -4636,34 +5398,84 @@ async fn run_listener_driver(
             dtls_bound: true,
         })
         .await;
+    tracing::debug!(
+        session_id = %session_id,
+        generation = generation.get(),
+        peer_device = %init.peer,
+        "waiting for control channel"
+    );
     let control = tokio::select! {
         biased;
         () = cancel.cancelled() => {
+            tracing::debug!(
+                session_id = %session_id,
+                generation = generation.get(),
+                "session cancelled while waiting for control channel"
+            );
             let _ = peer.close().await;
             return;
         }
         result = tokio::time::timeout_at(deadline, peer.control_channel()) => match result {
             Ok(result) => result,
-            Err(_) => Err(EngineError::Negotiation("control channel timed out".into())),
+            Err(_) => {
+                tracing::debug!(
+                    session_id = %session_id,
+                    generation = generation.get(),
+                    peer_device = %init.peer,
+                    "handshake deadline reached waiting for control channel"
+                );
+                Err(EngineError::Negotiation("control channel timed out".into()))
+            }
         },
     };
     let control = match control {
-        Ok(control) => control,
+        Ok(control) => {
+            tracing::debug!(
+                session_id = %session_id,
+                generation = generation.get(),
+                peer_device = %init.peer,
+                "control channel opened"
+            );
+            control
+        }
         Err(error) => {
+            tracing::debug!(
+                session_id = %session_id,
+                generation = generation.get(),
+                peer_device = %init.peer,
+                %error,
+                "control channel open failed"
+            );
             fail(&tx, session_id.clone(), error.to_string()).await;
             let _ = peer.close().await;
             return;
         }
     };
+    tracing::debug!(
+        session_id = %session_id,
+        generation = generation.get(),
+        peer_device = %init.peer,
+        "waiting for HELLO"
+    );
     let hello = loop {
         tokio::select! {
             biased;
             () = cancel.cancelled() => {
+                tracing::debug!(
+                    session_id = %session_id,
+                    generation = generation.get(),
+                    "session cancelled while waiting for HELLO"
+                );
                 let _ = peer.close().await;
                 return;
             }
             command = cmd_rx.recv() => match command {
                 Some(SessionCmd::Close) | None => {
+                    tracing::debug!(
+                        session_id = %session_id,
+                        generation = generation.get(),
+                        "session closed while waiting for HELLO"
+                    );
                     let _ = peer.close().await;
                     return;
                 }
@@ -4673,20 +5485,48 @@ async fn run_listener_driver(
                 Ok(Some(bytes)) => match ControlMessage::decode(&bytes) {
                     Ok(message) => {
                         if validate_binding(&message, &session_id, generation).is_err() {
+                            tracing::debug!(
+                                session_id = %session_id,
+                                generation = generation.get(),
+                                peer_device = %init.peer,
+                                reason = "control_message_binding_mismatch",
+                                "rejected control message while waiting for HELLO"
+                            );
                             fail(&tx, session_id.clone(), "control message binding mismatch".into()).await;
                             let _ = peer.close().await;
                             return;
                         }
                         match message {
                             ControlMessage::Hello { method, max_streams, initial_receive_credit, .. } => {
+                                tracing::debug!(
+                                    session_id = %session_id,
+                                    generation = generation.get(),
+                                    peer_device = %init.peer,
+                                    method = %method,
+                                    "HELLO received"
+                                );
                                 break (method, max_streams, initial_receive_credit);
                             }
                             ControlMessage::Close { .. } => {
+                                tracing::debug!(
+                                    session_id = %session_id,
+                                    generation = generation.get(),
+                                    peer_device = %init.peer,
+                                    reason = "control_close_before_hello",
+                                    "rejected control message while waiting for HELLO"
+                                );
                                 let _ = tx.send(SessionMsg::ControlClosed { session_id: session_id.clone(), generation, explicit: true }).await;
                                 let _ = peer.close().await;
                                 return;
                             }
                             _ => {
+                                tracing::debug!(
+                                    session_id = %session_id,
+                                    generation = generation.get(),
+                                    peer_device = %init.peer,
+                                    reason = "expected_hello",
+                                    "rejected control message while waiting for HELLO"
+                                );
                                 fail(&tx, session_id.clone(), "expected HELLO on control channel".into()).await;
                                 let _ = peer.close().await;
                                 return;
@@ -4694,23 +5534,48 @@ async fn run_listener_driver(
                         }
                     }
                     Err(error) => {
+                        tracing::debug!(
+                            session_id = %session_id,
+                            generation = generation.get(),
+                            peer_device = %init.peer,
+                            %error,
+                            reason = "control_message_decode_failed",
+                            "rejected control message while waiting for HELLO"
+                        );
                         fail(&tx, session_id.clone(), error.to_string()).await;
                         let _ = peer.close().await;
                         return;
                     }
                 },
                 Ok(None) => {
+                    tracing::debug!(
+                        session_id = %session_id,
+                        generation = generation.get(),
+                        "control channel closed while waiting for HELLO"
+                    );
                     let _ = tx.send(SessionMsg::ControlClosed { session_id: session_id.clone(), generation, explicit: false }).await;
                     let _ = peer.close().await;
                     return;
                 }
                 Err(error) => {
+                    tracing::debug!(
+                        session_id = %session_id,
+                        generation = generation.get(),
+                        %error,
+                        "control receive failed while waiting for HELLO"
+                    );
                     fail(&tx, session_id.clone(), error.to_string()).await;
                     let _ = peer.close().await;
                     return;
                 }
             },
             () = tokio::time::sleep_until(deadline) => {
+                tracing::debug!(
+                    session_id = %session_id,
+                    generation = generation.get(),
+                    peer_device = %init.peer,
+                    "handshake deadline reached waiting for HELLO"
+                );
                 fail(&tx, session_id.clone(), "timed out waiting for HELLO".into()).await;
                 let _ = peer.close().await;
                 return;
@@ -4727,10 +5592,22 @@ async fn run_listener_driver(
             dtls_bound,
         })
         .await;
+    tracing::debug!(
+        session_id = %session_id,
+        generation = generation.get(),
+        peer_device = %init.peer,
+        dtls_bound,
+        "HELLO accepted"
+    );
     let listener_ready = loop {
         tokio::select! {
             biased;
             () = cancel.cancelled() => {
+                tracing::debug!(
+                    session_id = %session_id,
+                    generation = generation.get(),
+                    "session cancelled while waiting for listener authorization"
+                );
                 let _ = peer.close().await;
                 return;
             }
@@ -4743,8 +5620,21 @@ async fn run_listener_driver(
                     pin,
                     peer_ip,
                     config,
-                }) => break (max_streams, initial_receive_credit, auth, bind, pin, peer_ip, config),
+                }) => {
+                    tracing::debug!(
+                        session_id = %session_id,
+                        generation = generation.get(),
+                        peer_device = %init.peer,
+                        "listener authorization accepted"
+                    );
+                    break (max_streams, initial_receive_credit, auth, bind, pin, peer_ip, config);
+                }
                 Some(SessionCmd::Close) | None => {
+                    tracing::debug!(
+                        session_id = %session_id,
+                        generation = generation.get(),
+                        "session closed while waiting for listener authorization"
+                    );
                     let _ = peer.close().await;
                     return;
                 }
@@ -4764,17 +5654,38 @@ async fn run_listener_driver(
                 Ok(Some(bytes)) => match ControlMessage::decode(&bytes) {
                     Ok(message) => {
                         if validate_binding(&message, &session_id, generation).is_err() {
+                            tracing::debug!(
+                                session_id = %session_id,
+                                generation = generation.get(),
+                                peer_device = %init.peer,
+                                reason = "control_message_binding_mismatch",
+                                "rejected control message before READY"
+                            );
                             fail(&tx, session_id.clone(), "control message binding mismatch".into()).await;
                             let _ = peer.close().await;
                             return;
                         }
                         match message {
                             ControlMessage::Close { .. } => {
+                                tracing::debug!(
+                                    session_id = %session_id,
+                                    generation = generation.get(),
+                                    peer_device = %init.peer,
+                                    reason = "control_close_before_ready",
+                                    "rejected control message before READY"
+                                );
                                 let _ = tx.send(SessionMsg::ControlClosed { session_id: session_id.clone(), generation, explicit: true }).await;
                                 let _ = peer.close().await;
                                 return;
                             }
                             _ => {
+                                tracing::debug!(
+                                    session_id = %session_id,
+                                    generation = generation.get(),
+                                    peer_device = %init.peer,
+                                    reason = "unexpected_control_message",
+                                    "rejected control message before READY"
+                                );
                                 fail(&tx, session_id.clone(), "control message before authorization".into()).await;
                                 let _ = peer.close().await;
                                 return;
@@ -4782,17 +5693,36 @@ async fn run_listener_driver(
                         }
                     }
                     Err(error) => {
+                        tracing::debug!(
+                            session_id = %session_id,
+                            generation = generation.get(),
+                            peer_device = %init.peer,
+                            %error,
+                            reason = "control_message_decode_failed",
+                            "rejected control message before READY"
+                        );
                         fail(&tx, session_id.clone(), error.to_string()).await;
                         let _ = peer.close().await;
                         return;
                     }
                 },
                 Ok(None) => {
+                    tracing::debug!(
+                        session_id = %session_id,
+                        generation = generation.get(),
+                        "control channel closed before READY"
+                    );
                     let _ = tx.send(SessionMsg::ControlClosed { session_id: session_id.clone(), generation, explicit: false }).await;
                     let _ = peer.close().await;
                     return;
                 }
                 Err(error) => {
+                    tracing::debug!(
+                        session_id = %session_id,
+                        generation = generation.get(),
+                        %error,
+                        "control receive failed before READY"
+                    );
                     fail(&tx, session_id.clone(), error.to_string()).await;
                     let _ = peer.close().await;
                     return;
@@ -4805,21 +5735,60 @@ async fn run_listener_driver(
         match ControlMessage::ready(&session_id, generation, max_streams, initial_receive_credit) {
             Ok(ready) => ready,
             Err(error) => {
+                tracing::debug!(
+                    session_id = %session_id,
+                    generation = generation.get(),
+                    peer_device = %init.peer,
+                    %error,
+                    "READY encoding failed"
+                );
                 fail(&tx, session_id.clone(), error.to_string()).await;
                 let _ = peer.close().await;
                 return;
             }
         };
+    tracing::debug!(
+        session_id = %session_id,
+        generation = generation.get(),
+        peer_device = %init.peer,
+        "sending READY"
+    );
     if let Err(error) = send_control(&control, &ready).await {
+        tracing::debug!(
+            session_id = %session_id,
+            generation = generation.get(),
+            peer_device = %init.peer,
+            %error,
+            "READY send failed"
+        );
         fail(&tx, session_id.clone(), error.to_string()).await;
         let _ = peer.close().await;
         return;
     }
+    tracing::debug!(
+        session_id = %session_id,
+        generation = generation.get(),
+        peer_device = %init.peer,
+        "READY sent"
+    );
     if let Err(error) = peer.admit_streams().await {
+        tracing::debug!(
+            session_id = %session_id,
+            generation = generation.get(),
+            peer_device = %init.peer,
+            %error,
+            "stream admission failed"
+        );
         fail(&tx, session_id.clone(), error.to_string()).await;
         let _ = peer.close().await;
         return;
     }
+    tracing::debug!(
+        session_id = %session_id,
+        generation = generation.get(),
+        peer_device = %init.peer,
+        "session ready"
+    );
     if let Some(turn) = &turn_state {
         let _ = tx
             .send(SessionMsg::TurnScheduled {
@@ -4837,6 +5806,12 @@ async fn run_listener_driver(
         match ListenerSession::new(transport, auth, generation, bind, pin, peer_ip, config) {
             Ok(session) => Arc::new(session),
             Err(error) => {
+                tracing::debug!(
+                    session_id = %session_id,
+                    generation = generation.get(),
+                    %error,
+                    "listener TCP session setup failed"
+                );
                 fail(&tx, session_id.clone(), error.to_string()).await;
                 let _ = peer.close().await;
                 return;
@@ -4902,6 +5877,12 @@ async fn run_listener_driver(
                 Ok(Some(bytes)) => match ControlMessage::decode(&bytes) {
                     Ok(message) => {
                         if validate_binding(&message, &session_id, generation).is_err() {
+                            tracing::debug!(
+                                session_id = %session_id,
+                                generation = generation.get(),
+                                reason = "control_message_binding_mismatch",
+                                "rejected control message"
+                            );
                             fail(&tx, session_id.clone(), "control message binding mismatch".into()).await;
                             break;
                         }
@@ -4925,6 +5906,11 @@ async fn run_listener_driver(
                                     .await;
                             }
                             ControlMessage::Close { .. } => {
+                                tracing::debug!(
+                                    session_id = %session_id,
+                                    generation = generation.get(),
+                                    "control close received"
+                                );
                                 let _ = tx
                                     .send(SessionMsg::ControlClosed {
                                         session_id: session_id.clone(),
@@ -4935,12 +5921,25 @@ async fn run_listener_driver(
                                 break;
                             }
                             _ => {
+                                tracing::debug!(
+                                    session_id = %session_id,
+                                    generation = generation.get(),
+                                    reason = "unexpected_control_message",
+                                    "rejected control message"
+                                );
                                 fail(&tx, session_id.clone(), "unexpected control message after READY".into()).await;
                                 break;
                             }
                         }
                     }
                     Err(error) => {
+                        tracing::debug!(
+                            session_id = %session_id,
+                            generation = generation.get(),
+                            %error,
+                            reason = "control_message_decode_failed",
+                            "rejected control message"
+                        );
                         fail(&tx, session_id.clone(), error.to_string()).await;
                         break;
                     }
@@ -4987,4 +5986,10 @@ async fn run_listener_driver(
     let _ = control.close().await;
     let _ = peer.close().await;
     cancel.cancel();
+    tracing::debug!(
+        session_id = %session_id,
+        generation = generation.get(),
+        role = "listener",
+        "session closed"
+    );
 }

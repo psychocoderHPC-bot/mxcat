@@ -1945,32 +1945,69 @@ mod production {
             message: Message,
         ) -> BackendFuture<'a, ()> {
             Box::pin(async move {
-                let live = self.ensure_live()?;
-                let recipient_device = MatrixDeviceId::parse(recipient)
-                    .map_err(|_| EngineError::InvalidRequest("invalid recipient device".into()))?;
-                let bytes = message
-                    .to_json_bytes()
-                    .map_err(|err| EngineError::Protocol(err.to_string()))?;
-                let directory = live.directory_snapshot();
-                let request = {
-                    let signaling = live.signaling.lock().expect("signaling mutex poisoned");
-                    signaling
-                        .prepare_send(&directory, &recipient_device, EventFamily::Protocol, &bytes)
-                        .map_err(|err| EngineError::AuthDenied(err.to_string()))?
-                };
-                let failures = live
-                    .sdk
-                    .send_encrypted_custom(
-                        &request.event_type,
-                        &request.recipient_user,
-                        &request.recipient_device,
-                        &request.payload,
-                    )
-                    .await
-                    .map_err(|err| EngineError::Backend(err.to_string()))?;
-                SignalingService::interpret_send_result(failures)
-                    .map_err(|err| EngineError::Backend(err.to_string()))?;
-                Ok(())
+                let kind = message.kind.as_str();
+                let session = message.session.as_ref().map(|value| value.as_str());
+                let attempt = message.attempt.as_ref().map(|value| value.as_str());
+                tracing::debug!(
+                    kind,
+                    recipient_device = %recipient,
+                    session = ?session,
+                    attempt = ?attempt,
+                    "sending protocol message"
+                );
+                let result: Result<(), EngineError> = async {
+                    let live = self.ensure_live()?;
+                    let recipient_device = MatrixDeviceId::parse(recipient).map_err(|_| {
+                        EngineError::InvalidRequest("invalid recipient device".into())
+                    })?;
+                    let bytes = message
+                        .to_json_bytes()
+                        .map_err(|err| EngineError::Protocol(err.to_string()))?;
+                    let directory = live.directory_snapshot();
+                    let request = {
+                        let signaling = live.signaling.lock().expect("signaling mutex poisoned");
+                        signaling
+                            .prepare_send(
+                                &directory,
+                                &recipient_device,
+                                EventFamily::Protocol,
+                                &bytes,
+                            )
+                            .map_err(|err| EngineError::AuthDenied(err.to_string()))?
+                    };
+                    let failures = live
+                        .sdk
+                        .send_encrypted_custom(
+                            &request.event_type,
+                            &request.recipient_user,
+                            &request.recipient_device,
+                            &request.payload,
+                        )
+                        .await
+                        .map_err(|err| EngineError::Backend(err.to_string()))?;
+                    SignalingService::interpret_send_result(failures)
+                        .map_err(|err| EngineError::Backend(err.to_string()))?;
+                    Ok(())
+                }
+                .await;
+                match &result {
+                    Ok(()) => tracing::debug!(
+                        kind,
+                        recipient_device = %recipient,
+                        session = ?session,
+                        attempt = ?attempt,
+                        "protocol message sent"
+                    ),
+                    Err(error) => tracing::debug!(
+                        kind,
+                        recipient_device = %recipient,
+                        session = ?session,
+                        attempt = ?attempt,
+                        %error,
+                        "protocol message send failed"
+                    ),
+                }
+                result
             })
         }
 
@@ -2122,6 +2159,16 @@ mod production {
                             return Ok(Some(InboundEvent::Sync(control)));
                         }
                         SyncLoopEvent::Inbound(event) => {
+                            let event_type = event.event_type.clone();
+                            let sender_device = event
+                                .encryption
+                                .as_ref()
+                                .map(|metadata| metadata.sender_device_id.as_str().to_owned());
+                            tracing::debug!(
+                                event_type = %event_type,
+                                sender_device = ?sender_device,
+                                "received encrypted to-device event"
+                            );
                             let live = self.live_snapshot().ok_or_else(|| {
                                 EngineError::BackendUnavailable(
                                     "no live Matrix session is attached".into(),
@@ -2134,10 +2181,20 @@ mod production {
                                     let mut signaling =
                                         live.signaling.lock().expect("signaling mutex poisoned");
                                     match signaling.receive_enrollment(&directory, event, now) {
-                                        Ok(decoded) => decoded,
+                                        Ok(decoded) => {
+                                            tracing::debug!(
+                                                sender_device = %decoded.sender.device_id().as_str(),
+                                                kind = decoded.envelope.kind.as_str(),
+                                                approved = decoded.sender.approved(),
+                                                "received enrollment message"
+                                            );
+                                            decoded
+                                        }
                                         Err(reason) => {
                                             tracing::debug!(
                                                 %reason,
+                                                event_type = %event_type,
+                                                sender_device = ?sender_device,
                                                 "rejected inbound enrollment event"
                                             );
                                             continue;
@@ -2157,6 +2214,11 @@ mod production {
                                 })));
                             }
                             if event.event_type != EVENT_TYPE_SIGNAL {
+                                tracing::debug!(
+                                    event_type = %event_type,
+                                    sender_device = ?sender_device,
+                                    "ignoring inbound event outside signal and enrollment families"
+                                );
                                 continue;
                             }
                             let decoded = {
@@ -2165,13 +2227,36 @@ mod production {
                                 match signaling.receive_protocol(&directory, event, now) {
                                     Ok(decoded) => decoded,
                                     Err(reason) => {
-                                        tracing::debug!(%reason, "rejected inbound protocol event");
+                                        tracing::debug!(
+                                            %reason,
+                                            event_type = %event_type,
+                                            sender_device = ?sender_device,
+                                            "rejected inbound protocol event"
+                                        );
                                         continue;
                                     }
                                 }
                             };
-                            let message = envelope_to_message(decoded.envelope)?;
+                            let kind = decoded.envelope.kind;
+                            let message = match envelope_to_message(decoded.envelope) {
+                                Ok(message) => message,
+                                Err(error) => {
+                                    tracing::debug!(
+                                        sender_device = %decoded.sender.device_id().as_str(),
+                                        kind = kind_name(kind),
+                                        %error,
+                                        "rejected inbound protocol envelope"
+                                    );
+                                    return Err(error);
+                                }
+                            };
                             let sender = decoded.sender;
+                            tracing::debug!(
+                                sender_device = %sender.device_id().as_str(),
+                                kind = message.kind.as_str(),
+                                approved = sender.approved(),
+                                "received protocol message"
+                            );
                             let key = sender.key();
                             return Ok(Some(InboundEvent::Protocol(InboundProtocol {
                                 sender_device: sender.device_id().as_str().to_owned(),

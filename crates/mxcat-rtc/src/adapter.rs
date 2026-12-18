@@ -856,9 +856,19 @@ mod backend {
                         }
                     };
                     if actual == expected {
+                        tracing::debug!(
+                            role = ?self.role,
+                            generation = self.generation.get(),
+                            "remote DTLS fingerprint verified"
+                        );
                         self.fingerprint_tx.send_replace(FingerprintState::Verified);
                         return Ok(());
                     }
+                    tracing::debug!(
+                        role = ?self.role,
+                        generation = self.generation.get(),
+                        "remote DTLS fingerprint mismatch"
+                    );
                     let message = "negotiated remote DTLS fingerprint mismatch".to_owned();
                     self.fingerprint_tx
                         .send_replace(FingerprintState::Failed(message.clone()));
@@ -868,6 +878,11 @@ mod backend {
                     return Err(RtcError::FingerprintMismatch);
                 }
                 if Instant::now() >= deadline {
+                    tracing::debug!(
+                        role = ?self.role,
+                        generation = self.generation.get(),
+                        "remote DTLS fingerprint verification timed out"
+                    );
                     let message = "remote DTLS certificate fingerprint unavailable".to_owned();
                     self.fingerprint_tx
                         .send_replace(FingerprintState::Failed(message.clone()));
@@ -882,6 +897,12 @@ mod backend {
 
         fn handle_connection_state(self: &Arc<Self>, state: RTCPeerConnectionState) {
             let mapped = map_connection_state(state);
+            tracing::debug!(
+                role = ?self.role,
+                generation = self.generation.get(),
+                state = ?mapped,
+                "peer connection state changed"
+            );
             self.state_tx.send_replace(mapped);
             match mapped {
                 RtcConnectionState::Connected => self.start_verification(),
@@ -909,6 +930,13 @@ mod backend {
         }
 
         fn handle_gathering_state(self: &Arc<Self>, state: RTCIceGatheringState) {
+            tracing::debug!(
+                role = ?self.role,
+                generation = self.generation.get(),
+                state = ?state,
+                local_relay_candidates = self.local_relay_candidates.load(Ordering::Acquire),
+                "ICE gathering state changed"
+            );
             if state != RTCIceGatheringState::Complete {
                 return;
             }
@@ -941,9 +969,18 @@ mod backend {
                 tracing::debug!("dropping local ICE candidate rejected by local policy");
                 return;
             }
-            if is_relay {
-                self.local_relay_candidates.fetch_add(1, Ordering::AcqRel);
-            }
+            let relay_candidates = if is_relay {
+                self.local_relay_candidates.fetch_add(1, Ordering::AcqRel) + 1
+            } else {
+                self.local_relay_candidates.load(Ordering::Acquire)
+            };
+            tracing::debug!(
+                role = ?self.role,
+                generation = self.generation.get(),
+                candidate_type = ?kind,
+                relay_candidates,
+                "local ICE candidate gathered"
+            );
             let json = match candidate.to_json() {
                 Ok(json) => json,
                 Err(err) => {
@@ -1633,6 +1670,13 @@ mod backend {
                 });
             }
             if candidate.generation != self.inner.generation {
+                tracing::debug!(
+                    role = ?self.inner.role,
+                    generation = self.inner.generation.get(),
+                    candidate_generation = candidate.generation.get(),
+                    outcome = "dropped_stale_generation",
+                    "remote ICE candidate"
+                );
                 return Ok(CandidateOutcome::DroppedStaleGeneration);
             }
             if self.inner.closed.load(Ordering::Acquire) {
@@ -1643,6 +1687,12 @@ mod backend {
                 .policy
                 .allows_address_family(candidate_address(&candidate.candidate.candidate))
             {
+                tracing::debug!(
+                    role = ?self.inner.role,
+                    generation = self.inner.generation.get(),
+                    outcome = "dropped_policy",
+                    "remote ICE candidate"
+                );
                 return Ok(CandidateOutcome::DroppedPolicy);
             }
             if !self
@@ -1660,12 +1710,35 @@ mod backend {
                     return Err(RtcError::EarlyCandidateLimit { limit });
                 }
                 early.push(candidate.candidate.clone());
+                tracing::debug!(
+                    role = ?self.inner.role,
+                    generation = self.inner.generation.get(),
+                    early_candidates = early.len(),
+                    outcome = "queued_early",
+                    "remote ICE candidate"
+                );
                 return Ok(CandidateOutcome::Queued);
             }
             let pc = self.inner.pc()?;
-            pc.add_ice_candidate(to_webrtc_candidate(&candidate.candidate))
+            if let Err(err) = pc
+                .add_ice_candidate(to_webrtc_candidate(&candidate.candidate))
                 .await
-                .map_err(|err| RtcError::InvalidRemoteCandidate(err.to_string()))?;
+            {
+                tracing::debug!(
+                    role = ?self.inner.role,
+                    generation = self.inner.generation.get(),
+                    %err,
+                    outcome = "rejected_by_stack",
+                    "remote ICE candidate"
+                );
+                return Err(RtcError::InvalidRemoteCandidate(err.to_string()));
+            }
+            tracing::debug!(
+                role = ?self.inner.role,
+                generation = self.inner.generation.get(),
+                outcome = "applied",
+                "remote ICE candidate"
+            );
             Ok(CandidateOutcome::Applied)
         }
 
@@ -1877,6 +1950,16 @@ mod backend {
             let report = pc.get_stats(Instant::now(), StatsSelector::None).await;
             let selected = transport_selected_pair(&pc).await;
             let stats = path_stats_from_report_with_selected(&report, selected.as_ref());
+            tracing::debug!(
+                role = ?self.inner.role,
+                generation = self.inner.generation.get(),
+                path = ?stats.path,
+                verified = stats.verified,
+                local_candidate_type = ?stats.local_candidate_type,
+                remote_candidate_type = ?stats.remote_candidate_type,
+                relay_protocol = ?stats.relay_protocol,
+                "selected RTC path"
+            );
             if self.inner.policy.relay_only()
                 && let Err(violation) = stats.enforce_relay_only()
             {
