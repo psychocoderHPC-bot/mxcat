@@ -39,6 +39,8 @@ use mxcat_runtime::{SecretText, ServicePolicyRecord};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+pub mod http_ws;
+
 #[derive(Clone, Default)]
 pub struct FastKeyProvider;
 

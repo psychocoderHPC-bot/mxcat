@@ -592,6 +592,45 @@ async fn shutdown_cleanup_has_no_leaked_tasks_or_socket() {
 }
 
 #[tokio::test]
+async fn daemon_replaces_stale_socket_on_start() {
+    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::net::UnixListener as StdUnixListener;
+
+    let env = TestEnv::new();
+    let paths = env.paths("default");
+    paths.prepare_runtime().unwrap();
+    {
+        let stale = StdUnixListener::bind(&paths.socket_path).unwrap();
+        set_mode(&paths.socket_path, 0o666);
+        drop(stale);
+    }
+    assert!(
+        std::fs::symlink_metadata(&paths.socket_path)
+            .unwrap()
+            .file_type()
+            .is_socket()
+    );
+    let engine = Arc::new(MockEngine::new());
+    let cancel = CancellationToken::new();
+    let handle = spawn_daemon(
+        DaemonConfig::new(paths.clone()).unwrap(),
+        engine,
+        env.store(&paths),
+        cancel.clone(),
+    )
+    .await;
+    let mut client = ready_client(&paths).await;
+    let pong = client.call(IpcRequest::Ping).await.unwrap();
+    assert!(matches!(pong, IpcResult::Pong { .. }));
+    assert_eq!(file_mode(&paths.socket_path), 0o600);
+    cancel.cancel();
+    let report = handle.await.unwrap().unwrap();
+    assert_eq!(report.remaining_tasks, 0);
+    assert!(report.socket_removed);
+    assert!(!paths.socket_path.exists());
+}
+
+#[tokio::test]
 async fn account_binding_and_logout_keep_policy_and_approvals() {
     let env = TestEnv::new();
     let paths = env.paths("default");

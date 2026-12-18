@@ -1242,7 +1242,7 @@ impl PendingAttempt {
 }
 
 /// Deterministic reducer skeleton for services, sessions and connect attempts.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SessionMachine {
     services: BTreeMap<ServiceName, RegisteredService>,
     listener_generations: BTreeMap<ServiceName, Generation>,
@@ -1252,17 +1252,48 @@ pub struct SessionMachine {
     attempts: BTreeMap<AttemptId, PendingAttempt>,
     next_job_seq: u64,
     next_attempt_seq: u64,
-    next_request_seq: u64,
+    next_request_id_value: u128,
     next_session_seq: u64,
     next_nonce_seq: u64,
     control_plane: ControlPlaneGate,
     pending_effects: Vec<Effect>,
 }
 
+impl Default for SessionMachine {
+    fn default() -> Self {
+        Self {
+            services: BTreeMap::new(),
+            listener_generations: BTreeMap::new(),
+            sessions: BTreeMap::new(),
+            admissions: BTreeMap::new(),
+            closed_admissions: BTreeMap::new(),
+            attempts: BTreeMap::new(),
+            next_job_seq: 0,
+            next_attempt_seq: 0,
+            next_request_id_value: 1_u128 << 120,
+            next_session_seq: 0,
+            next_nonce_seq: 0,
+            control_plane: ControlPlaneGate::default(),
+            pending_effects: Vec::new(),
+        }
+    }
+}
+
 impl SessionMachine {
     /// Create an empty machine.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Create an empty machine whose locally generated request IDs start from
+    /// an independent 128-bit namespace. The listener deduplicates live
+    /// reservations by request ID, so concurrent connector processes must not
+    /// start from the same deterministic sequence.
+    pub fn with_request_namespace(namespace: [u8; 16]) -> Self {
+        Self {
+            next_request_id_value: u128::from_be_bytes(namespace),
+            ..Self::default()
+        }
     }
 
     /// Process one input at `now` and return the effects emitted by this step.
@@ -3657,11 +3688,11 @@ impl SessionMachine {
 
     fn next_request_id(&mut self) -> Result<RequestId, CoreError> {
         let next = self
-            .next_request_seq
+            .next_request_id_value
             .checked_add(1)
             .ok_or_else(|| CoreError::invalid_spec("request identifier sequence overflow"))?;
-        self.next_request_seq = next;
-        Ok(encoded_request_id(next))
+        self.next_request_id_value = next;
+        Ok(RequestId::from_bytes(next.to_be_bytes()))
     }
 }
 
@@ -3737,13 +3768,6 @@ fn encoded_attempt_id(sequence: u64) -> AttemptId {
     let mut bytes = [0_u8; 16];
     bytes[8..].copy_from_slice(&sequence.to_be_bytes());
     AttemptId::from_bytes(bytes)
-}
-
-fn encoded_request_id(sequence: u64) -> RequestId {
-    let mut bytes = [0_u8; 16];
-    bytes[0] = 1;
-    bytes[8..].copy_from_slice(&sequence.to_be_bytes());
-    RequestId::from_bytes(bytes)
 }
 
 fn connect_failed_effect(

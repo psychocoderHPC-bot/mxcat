@@ -4,8 +4,10 @@
 mod common;
 
 use std::fs;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{FileTypeExt, symlink};
+use std::os::unix::net::UnixListener as StdUnixListener;
 use std::sync::Arc;
+use std::time::Duration;
 
 use common::*;
 use mxcat_runtime::{
@@ -154,6 +156,65 @@ async fn socket_symlink_and_existing_file_are_refused() {
         .await
         .unwrap_err();
     assert!(matches!(error, IpcServerError::ExistingPath));
+}
+
+#[tokio::test]
+async fn stale_socket_is_replaced_privately_and_non_sockets_are_preserved() {
+    let env = TestEnv::new();
+    let paths = env.paths("default");
+    paths.prepare_runtime().unwrap();
+    let uid = mxcat_runtime::current_uid().unwrap();
+    let socket = &paths.socket_path;
+
+    // A symlink is refused and neither followed nor unlinked.
+    let target = env.base.join("target");
+    fs::write(&target, b"keep-target").unwrap();
+    symlink(&target, socket).unwrap();
+    let error = IpcServer::bind(socket, uid, Arc::new(FixedPeerUid(uid)))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, IpcServerError::Symlink));
+    assert!(
+        fs::symlink_metadata(socket)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(fs::read(&target).unwrap(), b"keep-target");
+    fs::remove_file(socket).unwrap();
+
+    // A regular file is refused and left untouched.
+    fs::write(socket, b"not-a-socket").unwrap();
+    let error = IpcServer::bind(socket, uid, Arc::new(FixedPeerUid(uid)))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, IpcServerError::ExistingPath));
+    assert_eq!(fs::read(socket).unwrap(), b"not-a-socket");
+    fs::remove_file(socket).unwrap();
+
+    // A socket left behind by a dropped listener is stale and safely replaced.
+    {
+        let stale = StdUnixListener::bind(socket).unwrap();
+        set_mode(socket, 0o666);
+        drop(stale);
+    }
+    let stale_meta = fs::symlink_metadata(socket).unwrap();
+    assert!(stale_meta.file_type().is_socket());
+    assert_eq!(file_mode(socket), 0o666);
+
+    let server = IpcServer::bind(socket, uid, Arc::new(FixedPeerUid(uid)))
+        .await
+        .unwrap();
+    assert_eq!(file_mode(socket), 0o600);
+    let meta = fs::symlink_metadata(socket).unwrap();
+    assert!(meta.file_type().is_socket());
+    let connect = tokio::net::UnixStream::connect(socket).await.unwrap();
+    let accepted = tokio::time::timeout(Duration::from_secs(2), server.accept_verified())
+        .await
+        .expect("accept timeout")
+        .expect("accept stale-replaced socket");
+    drop(accepted);
+    drop(connect);
 }
 
 #[test]
