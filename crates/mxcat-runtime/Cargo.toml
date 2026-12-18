@@ -10,12 +10,18 @@ license.workspace = true
 publish.workspace = true
 repository.workspace = true
 
+[features]
+default = ["matrix-sdk", "webrtc-backend"]
+matrix-sdk = ["mxcat-matrix/sdk"]
+webrtc-backend = ["mxcat-rtc/webrtc-backend"]
+
 [dependencies]
 mxcat-core = { path = "../mxcat-core" }
 mxcat-matrix = { path = "../mxcat-matrix" }
 mxcat-protocol = { path = "../mxcat-protocol" }
 mxcat-rtc = { path = "../mxcat-rtc" }
 mxcat-tcp = { path = "../mxcat-tcp" }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 hex.workspace = true
 nix = { version = "=0.31.4", features = ["fs", "net", "user"] }
 serde.workspace = true

@@ -1,0 +1,3793 @@
+// SPDX-FileCopyrightText: 2026 mxcat contributors
+// SPDX-License-Identifier: MPL-2.0
+
+//! Engine actor: owns the deterministic core `SessionMachine`, job bindings,
+//! session drivers and signaling event dispatch.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use mxcat_core::{
+    self as core, AuthorizedSession, BindSpec, CancelReason, Command as CoreMachineCommand,
+    Completion, CompletionPayload, ConnectSpec, Effect, Event as CoreEvent,
+    Generation as CoreGeneration, Input, JobId as CoreJobId, ListenSpec, Mode as CoreMode,
+    SessionId as CoreSessionId, SessionMachine, StopTarget, Tick, TimerTick,
+};
+use mxcat_protocol::sdp::SdpReassembler;
+use mxcat_protocol::{
+    EnrollmentKind, EnrollmentMessage, IceBatchState, Message, MessageKind, PeerRole, TimestampMs,
+};
+use mxcat_tcp::{
+    ConnectorListener, ConnectorOptions, ConnectorSession, EffectiveBind, ListenerSession,
+    ListenerTargetPin, OsInterfaceLookup, OsTargetResolver, PinnedTarget, SessionConfig,
+    bind_tcp_listener, prepare_bind,
+};
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+
+use super::backend::{InboundEnrollment, InboundEvent, InboundProtocol, SharedBackend};
+use super::control::{ControlMessage, validate_binding};
+use super::rtc::{
+    RtcPeer, RtcRole, RtcSessionRequest, RtcStreamTransport, SharedRtcBackend, StreamByteStats,
+};
+use super::state::{AuthState, PendingApproval};
+use super::{EngineError, ipc_error_from_core_code, proto};
+use crate::daemon::{EngineContext, JobContext, JobEventSender, JobRole, JobSpec};
+use crate::ipc::{DiscoveryOffer as IpcDiscoveryOffer, IpcError, IpcResult};
+use crate::store::StateStore;
+
+/// Core commands delivered from non-job engine commands.
+#[derive(Debug, Clone)]
+pub enum CoreCommand {
+    /// Tear down all sessions and attempts for a revoked peer device.
+    Revoke(core::DeviceId),
+}
+
+/// Messages delivered to the engine actor.
+pub enum ActorMsg {
+    StartJob {
+        ctx: EngineContext,
+        job: JobContext,
+        spec: JobSpec,
+        cancel: CancellationToken,
+        events: JobEventSender,
+        reply: oneshot::Sender<Result<(), IpcError>>,
+    },
+    JobCancelled {
+        daemon_job_id: String,
+    },
+    CoreCommand {
+        command: CoreCommand,
+        reply: oneshot::Sender<Result<(), EngineError>>,
+    },
+    Logout {
+        reply: oneshot::Sender<()>,
+    },
+    Discover {
+        service: Option<String>,
+        timeout_ms: u64,
+        reply: oneshot::Sender<Result<IpcResult, EngineError>>,
+    },
+    Inbound(InboundEvent),
+    InboundFailed(String),
+    Session(SessionMsg),
+    GrantSendFailed {
+        session_id: CoreSessionId,
+        generation: CoreGeneration,
+    },
+    ReserveSendFailed {
+        attempt_id: core::AttemptId,
+        detail: String,
+    },
+    Tick,
+    Shutdown {
+        reply: oneshot::Sender<()>,
+    },
+}
+
+/// Session driver events delivered back to the actor.
+pub enum SessionMsg {
+    NegotiationFailed {
+        session_id: CoreSessionId,
+        generation: CoreGeneration,
+        detail: String,
+    },
+    Connected {
+        session_id: CoreSessionId,
+        generation: CoreGeneration,
+        path: String,
+        dtls_bound: bool,
+    },
+    Hello {
+        session_id: CoreSessionId,
+        generation: CoreGeneration,
+        method: String,
+        dtls_bound: bool,
+    },
+    Ready {
+        session_id: CoreSessionId,
+        generation: CoreGeneration,
+        path: String,
+    },
+    Ping {
+        session_id: CoreSessionId,
+        generation: CoreGeneration,
+        nonce: String,
+    },
+    Pong {
+        session_id: CoreSessionId,
+        generation: CoreGeneration,
+        nonce: String,
+    },
+    ControlClosed {
+        session_id: CoreSessionId,
+        generation: CoreGeneration,
+        explicit: bool,
+    },
+    TcpStarted {
+        session_id: CoreSessionId,
+        generation: CoreGeneration,
+        local_addr: Option<std::net::SocketAddr>,
+    },
+    TcpStopped {
+        session_id: CoreSessionId,
+        generation: CoreGeneration,
+        reason: String,
+    },
+    Stats {
+        session_id: CoreSessionId,
+        generation: CoreGeneration,
+        streams: u32,
+        bytes_in: u64,
+        bytes_out: u64,
+    },
+}
+
+/// Commands delivered from the actor to one session driver.
+pub enum SessionCmd {
+    ListenerReady {
+        max_streams: u32,
+        initial_receive_credit: u32,
+        auth: AuthorizedSession,
+        bind: EffectiveBind,
+        pin: PinnedTarget,
+        peer_ip: IpAddr,
+        config: SessionConfig,
+    },
+    SendPing {
+        nonce: String,
+    },
+    SendPong {
+        nonce: String,
+    },
+    RemoteAnswer {
+        sdp: String,
+        expected_fingerprint: mxcat_rtc::DtlsFingerprint,
+    },
+    RemoteCandidates {
+        candidates: Vec<mxcat_rtc::RemoteCandidate>,
+    },
+    ConnectorReady {
+        auth: AuthorizedSession,
+        listener: ConnectorListener,
+        config: SessionConfig,
+    },
+    Close,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionRoleKind {
+    Listener,
+    Connector,
+}
+
+enum JobSpecParse {
+    Listen(ListenSpec),
+    Connect(ConnectSpec),
+}
+
+enum SendFailure {
+    Grant {
+        session_id: CoreSessionId,
+        generation: CoreGeneration,
+    },
+    Reserve(core::AttemptId),
+}
+
+struct JobEntry {
+    name: String,
+    role: JobRole,
+    events: JobEventSender,
+    cancel: CancellationToken,
+    store: Arc<dyn StateStore>,
+    completion: Option<oneshot::Sender<Result<(), IpcError>>>,
+    core_job_id: Option<CoreJobId>,
+    cancel_requested: bool,
+}
+
+struct ListenerService {
+    daemon_job_id: String,
+    generation: CoreGeneration,
+    spec: ListenSpec,
+    pin: ListenerTargetPin,
+    bind: EffectiveBind,
+}
+
+struct AttemptInfo {
+    request_id: core::RequestId,
+    daemon_job_id: String,
+    service: core::ServiceName,
+    selected_device: Option<core::DeviceId>,
+    spec: ConnectSpec,
+}
+
+struct GrantParams {
+    handshake_timeout: Duration,
+    heartbeat: Duration,
+}
+
+struct SessionEntry {
+    generation: CoreGeneration,
+    service: core::ServiceName,
+    peer: core::DeviceId,
+    peer_fingerprint: String,
+    daemon_job_id: String,
+    role: SessionRoleKind,
+    attempt_id: Option<core::AttemptId>,
+    cmd_tx: Option<mpsc::Sender<SessionCmd>>,
+    bind: Option<EffectiveBind>,
+    pin: Option<PinnedTarget>,
+    handshake_timeout: Duration,
+    connect_bind: Option<BindSpec>,
+    allowed_sources: Vec<core::SourcePrefix>,
+    offered_port: Option<u16>,
+    path: Option<String>,
+    tcp_started: bool,
+    stats: (u32, u64, u64),
+    reassembler: Option<SdpReassembler>,
+    ice_batch: Option<IceBatchState>,
+}
+
+struct PendingDiscovery {
+    offers: BTreeMap<(String, String), IpcDiscoveryOffer>,
+    reply: oneshot::Sender<Result<IpcResult, EngineError>>,
+    deadline: tokio::time::Instant,
+}
+
+struct ConnectorInit {
+    session_id: CoreSessionId,
+    generation: CoreGeneration,
+    service: core::ServiceName,
+    attempt_id: core::AttemptId,
+    ice: core::IcePolicy,
+    handshake_timeout: Duration,
+    heartbeat: Duration,
+    peer_device: String,
+}
+
+struct ListenerInit {
+    session_id: CoreSessionId,
+    generation: CoreGeneration,
+    service: core::ServiceName,
+    peer: String,
+    attempt_id: core::AttemptId,
+    offer_sdp: String,
+    expected_fingerprint: mxcat_rtc::DtlsFingerprint,
+    handshake_timeout: Duration,
+    ice: core::IcePolicy,
+}
+
+/// Engine actor owning mutable core/job/session state.
+pub struct Actor {
+    backend: SharedBackend,
+    rtc: SharedRtcBackend,
+    auth: Arc<Mutex<AuthState>>,
+    shutdown: CancellationToken,
+    tx: mpsc::Sender<ActorMsg>,
+    started_at: tokio::time::Instant,
+    last_tick_ms: u64,
+    machine: SessionMachine,
+    jobs: BTreeMap<String, JobEntry>,
+    job_by_name: BTreeMap<String, String>,
+    listeners: BTreeMap<core::ServiceName, ListenerService>,
+    attempts: BTreeMap<core::AttemptId, AttemptInfo>,
+    sessions: BTreeMap<CoreSessionId, SessionEntry>,
+    reserve_info: BTreeMap<String, (core::Port, CoreMode)>,
+    grant_params: BTreeMap<CoreSessionId, GrantParams>,
+    pending_discoveries: BTreeMap<String, PendingDiscovery>,
+}
+
+fn session_config() -> SessionConfig {
+    SessionConfig {
+        open_deadline: Duration::from_secs(5),
+        monitor_interval: Duration::from_millis(20),
+        ..SessionConfig::default()
+    }
+}
+
+impl Actor {
+    /// Create an actor from engine backend handles.
+    pub fn new(
+        backend: SharedBackend,
+        rtc: SharedRtcBackend,
+        auth: Arc<Mutex<AuthState>>,
+        shutdown: CancellationToken,
+        tx: mpsc::Sender<ActorMsg>,
+    ) -> Self {
+        Self {
+            backend,
+            rtc,
+            auth,
+            shutdown,
+            tx,
+            started_at: tokio::time::Instant::now(),
+            last_tick_ms: 0,
+            machine: SessionMachine::new(),
+            jobs: BTreeMap::new(),
+            job_by_name: BTreeMap::new(),
+            listeners: BTreeMap::new(),
+            attempts: BTreeMap::new(),
+            sessions: BTreeMap::new(),
+            reserve_info: BTreeMap::new(),
+            grant_params: BTreeMap::new(),
+            pending_discoveries: BTreeMap::new(),
+        }
+    }
+
+    fn now_tick(&mut self) -> Tick {
+        let millis = self
+            .started_at
+            .elapsed()
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64;
+        let monotonic = millis.max(self.last_tick_ms);
+        self.last_tick_ms = monotonic;
+        Tick::from_millis(monotonic)
+    }
+
+    /// Run until shutdown.
+    pub async fn run(mut self, mut rx: mpsc::Receiver<ActorMsg>) {
+        let driver =
+            spawn_inbound_driver(self.backend.clone(), self.shutdown.clone(), self.tx.clone());
+        let mut interval = tokio::time::interval(Duration::from_millis(20));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = self.shutdown.cancelled() => {
+                    self.cleanup_all();
+                    break;
+                }
+                _ = interval.tick() => {
+                    self.on_tick();
+                }
+                message = rx.recv() => {
+                    let Some(message) = message else { break; };
+                    if let ActorMsg::Shutdown { reply } = message {
+                        self.cleanup_all();
+                        let _ = reply.send(());
+                        self.shutdown.cancel();
+                        break;
+                    }
+                    self.handle_message(message);
+                }
+            }
+        }
+        self.shutdown.cancel();
+        if !driver.is_finished() {
+            let _ = tokio::time::timeout(Duration::from_secs(1), driver).await;
+        }
+    }
+
+    fn handle_message(&mut self, message: ActorMsg) {
+        match message {
+            ActorMsg::StartJob {
+                ctx,
+                job,
+                spec,
+                cancel,
+                events,
+                reply,
+            } => self.handle_start_job(ctx, job, spec, cancel, events, reply),
+            ActorMsg::JobCancelled { daemon_job_id } => self.handle_job_cancelled(&daemon_job_id),
+            ActorMsg::CoreCommand { command, reply } => {
+                let result = self.handle_core_command(command);
+                let _ = reply.send(result);
+            }
+            ActorMsg::Logout { reply } => {
+                self.cleanup_all();
+                let _ = reply.send(());
+            }
+            ActorMsg::Discover {
+                service,
+                timeout_ms,
+                reply,
+            } => self.handle_discover(service, timeout_ms, reply),
+            ActorMsg::Inbound(event) => match event {
+                InboundEvent::Protocol(event) => self.handle_inbound_protocol(event),
+                InboundEvent::Enrollment(event) => self.handle_inbound_enrollment(event),
+            },
+            ActorMsg::InboundFailed(detail) => {
+                tracing::debug!(%detail, "signaling transport failed");
+                self.apply_input(Input::Event(CoreEvent::SyncFailed), None);
+            }
+            ActorMsg::Session(message) => self.handle_session_message(message),
+            ActorMsg::GrantSendFailed {
+                session_id,
+                generation,
+            } => {
+                self.apply_input(
+                    Input::Event(CoreEvent::NegotiationFailed {
+                        session_id,
+                        generation,
+                    }),
+                    None,
+                );
+            }
+            ActorMsg::ReserveSendFailed { attempt_id, detail } => {
+                self.fail_attempt(attempt_id, EngineError::Network(detail));
+            }
+            ActorMsg::Tick => self.on_tick(),
+            ActorMsg::Shutdown { .. } => {}
+        }
+    }
+
+    fn cleanup_all(&mut self) {
+        let services: Vec<core::ServiceName> = self.listeners.keys().cloned().collect();
+        for service in services {
+            self.apply_input(
+                Input::Command(CoreMachineCommand::Stop(StopTarget::Name(service))),
+                None,
+            );
+        }
+        let attempt_ids: Vec<core::AttemptId> = self.attempts.keys().cloned().collect();
+        for attempt_id in attempt_ids {
+            self.apply_input(
+                Input::Command(CoreMachineCommand::CancelAttempt(attempt_id)),
+                None,
+            );
+        }
+        let sessions: Vec<CoreSessionId> = self.sessions.keys().cloned().collect();
+        for session_id in sessions {
+            if let Some(entry) = self.sessions.remove(&session_id)
+                && let Some(tx) = entry.cmd_tx
+            {
+                let _ = tx.try_send(SessionCmd::Close);
+            }
+        }
+        let job_ids: Vec<String> = self.jobs.keys().cloned().collect();
+        for job_id in job_ids {
+            if let Some(job) = self.jobs.get(&job_id) {
+                job.cancel.cancel();
+            }
+            self.finish_job(&job_id, Ok(()));
+        }
+        let discovery_ids: Vec<String> = self.pending_discoveries.keys().cloned().collect();
+        for request_id in discovery_ids {
+            if let Some(pending) = self.pending_discoveries.remove(&request_id) {
+                let _ = pending
+                    .reply
+                    .send(Err(EngineError::Daemon("engine is shutting down".into())));
+            }
+        }
+        self.listeners.clear();
+        self.attempts.clear();
+        self.reserve_info.clear();
+        self.grant_params.clear();
+    }
+
+    fn handle_start_job(
+        &mut self,
+        ctx: EngineContext,
+        job: JobContext,
+        spec: JobSpec,
+        cancel: CancellationToken,
+        events: JobEventSender,
+        reply: oneshot::Sender<Result<(), IpcError>>,
+    ) {
+        if let Err(error) = {
+            let auth = self.auth.lock().expect("auth mutex poisoned");
+            auth.credentials().map(|_| ())
+        } {
+            let _ = reply.send(Err(error.to_ipc_error()));
+            return;
+        }
+        let parsed = match &spec {
+            JobSpec::Listen(request) => {
+                proto::listen_request_to_spec(request).map(JobSpecParse::Listen)
+            }
+            JobSpec::Connect(request) => {
+                proto::connect_request_to_spec(request).map(JobSpecParse::Connect)
+            }
+        };
+        let parsed = match parsed {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                let _ = reply.send(Err(error.to_ipc_error()));
+                return;
+            }
+        };
+        let daemon_job_id = job.job_id.clone();
+        let name = job.name.clone();
+        let role = job.role;
+        self.job_by_name.insert(name.clone(), daemon_job_id.clone());
+        self.jobs.insert(
+            daemon_job_id.clone(),
+            JobEntry {
+                name,
+                role,
+                events: events.clone(),
+                cancel: cancel.clone(),
+                store: ctx.store.clone(),
+                completion: Some(reply),
+                core_job_id: None,
+                cancel_requested: false,
+            },
+        );
+        {
+            let tx = self.tx.clone();
+            let job_id = daemon_job_id.clone();
+            tokio::spawn(async move {
+                cancel.cancelled().await;
+                let _ = tx
+                    .send(ActorMsg::JobCancelled {
+                        daemon_job_id: job_id,
+                    })
+                    .await;
+            });
+        }
+        events.state(match role {
+            JobRole::Listener => "starting",
+            JobRole::Connect => "discovering",
+        });
+        let command = match parsed {
+            JobSpecParse::Listen(spec) => CoreMachineCommand::Listen(spec),
+            JobSpecParse::Connect(spec) => CoreMachineCommand::Connect(spec),
+        };
+        self.apply_input(Input::Command(command), Some(daemon_job_id));
+    }
+
+    fn handle_job_cancelled(&mut self, daemon_job_id: &str) {
+        let Some(job) = self.jobs.get_mut(daemon_job_id) else {
+            return;
+        };
+        if job.cancel_requested {
+            return;
+        }
+        job.cancel_requested = true;
+        let name = job.name.clone();
+        let role = job.role;
+        match role {
+            JobRole::Listener => {
+                let service = self
+                    .listeners
+                    .iter()
+                    .find(|(_, listener)| listener.daemon_job_id == daemon_job_id)
+                    .map(|(name, _)| name.clone())
+                    .or_else(|| core::ServiceName::new(&name).ok());
+                if let Some(service) = service {
+                    self.apply_input(
+                        Input::Command(CoreMachineCommand::Stop(StopTarget::Name(service))),
+                        Some(daemon_job_id.to_owned()),
+                    );
+                } else {
+                    self.finish_job(daemon_job_id, Ok(()));
+                }
+            }
+            JobRole::Connect => {
+                let attempt_id = self
+                    .attempts
+                    .iter()
+                    .find(|(_, attempt)| attempt.daemon_job_id == daemon_job_id)
+                    .map(|(id, _)| id.clone());
+                if let Some(attempt_id) = attempt_id {
+                    self.apply_input(
+                        Input::Command(CoreMachineCommand::CancelAttempt(attempt_id)),
+                        Some(daemon_job_id.to_owned()),
+                    );
+                } else {
+                    let sessions: Vec<CoreSessionId> = self
+                        .sessions
+                        .iter()
+                        .filter(|(_, entry)| entry.daemon_job_id == daemon_job_id)
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    for session_id in sessions {
+                        if let Some(entry) = self.sessions.remove(&session_id)
+                            && let Some(tx) = entry.cmd_tx
+                        {
+                            let _ = tx.try_send(SessionCmd::Close);
+                        }
+                    }
+                    self.finish_job(daemon_job_id, Ok(()));
+                }
+            }
+        }
+    }
+
+    fn handle_core_command(&mut self, command: CoreCommand) -> Result<(), EngineError> {
+        match command {
+            CoreCommand::Revoke(device) => {
+                self.apply_input(
+                    Input::Command(CoreMachineCommand::Revoke(device.clone())),
+                    None,
+                );
+                self.revoke_peer_sessions(&device);
+                Ok(())
+            }
+        }
+    }
+
+    fn revoke_peer_sessions(&mut self, device: &core::DeviceId) {
+        let affected: Vec<(CoreSessionId, SessionRoleKind, String)> = self
+            .sessions
+            .iter()
+            .filter(|(_, entry)| entry.peer == *device)
+            .map(|(id, entry)| (id.clone(), entry.role, entry.daemon_job_id.clone()))
+            .collect();
+        for (session_id, role, job_id) in affected {
+            if role == SessionRoleKind::Connector {
+                if let Some(entry) = self.sessions.remove(&session_id)
+                    && let Some(tx) = entry.cmd_tx
+                {
+                    let _ = tx.try_send(SessionCmd::Close);
+                }
+                self.finish_job(
+                    &job_id,
+                    Err(EngineError::AuthDenied("peer approval was revoked".into()).to_ipc_error()),
+                );
+            }
+        }
+        let attempts: Vec<core::AttemptId> = self
+            .attempts
+            .iter()
+            .filter(|(_, attempt)| attempt.selected_device.as_ref() == Some(device))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for attempt_id in attempts {
+            if let Some(attempt) = self.attempts.remove(&attempt_id) {
+                if let Some(selected) = attempt.selected_device {
+                    self.send_cancel_notice(&selected, &attempt.service, &attempt_id);
+                }
+                self.finish_job(
+                    &attempt.daemon_job_id,
+                    Err(EngineError::AuthDenied("peer approval was revoked".into()).to_ipc_error()),
+                );
+            }
+        }
+    }
+
+    fn apply_input(&mut self, input: Input, source_job: Option<String>) {
+        let mut queue: VecDeque<(Input, Option<String>)> = VecDeque::new();
+        queue.push_back((input, source_job));
+        while let Some((input, source)) = queue.pop_front() {
+            let now = self.now_tick();
+            let effects = self.machine.step(now, input);
+            for effect in effects {
+                self.handle_effect(effect, source.as_deref(), &mut queue);
+            }
+        }
+    }
+
+    fn handle_effect(
+        &mut self,
+        effect: Effect,
+        source_job: Option<&str>,
+        queue: &mut VecDeque<(Input, Option<String>)>,
+    ) {
+        match effect {
+            Effect::StartListener {
+                service,
+                job_id,
+                generation,
+                spec,
+            } => self.effect_start_listener(service, job_id, generation, spec, queue),
+            Effect::StopListener { service, .. } => self.effect_stop_listener(&service),
+            Effect::SendOffer {
+                service,
+                request_id,
+                generation,
+                peer,
+                port,
+                mode,
+                available,
+            } => {
+                let now = proto::now_ms();
+                match proto::message_offer(
+                    peer.as_str(),
+                    &service,
+                    &request_id,
+                    generation,
+                    port,
+                    mode,
+                    available,
+                    now,
+                ) {
+                    Ok(message) => self.spawn_send_protocol(peer.as_str(), message, None),
+                    Err(error) => tracing::warn!(%error, "failed to build offer"),
+                }
+            }
+            Effect::SendGrant {
+                service,
+                request_id,
+                generation,
+                session_id,
+                peer,
+                authorization_method,
+                handshake_limit,
+                heartbeat,
+                lease_timeout,
+            } => self.effect_send_grant(
+                service,
+                request_id,
+                generation,
+                session_id,
+                peer,
+                authorization_method,
+                handshake_limit,
+                heartbeat,
+                lease_timeout,
+            ),
+            Effect::SendBusy {
+                service,
+                request_id,
+                generation,
+                peer,
+                retry_after,
+            } => {
+                let now = proto::now_ms();
+                match proto::message_refusal(
+                    peer.as_str(),
+                    &service,
+                    &request_id,
+                    generation,
+                    core::ReserveRefusal::Busy,
+                    Some(retry_after),
+                    now,
+                ) {
+                    Ok(message) => self.spawn_send_protocol(peer.as_str(), message, None),
+                    Err(error) => tracing::warn!(%error, "failed to build busy reply"),
+                }
+            }
+            Effect::StartConnect {
+                attempt_id,
+                request_id,
+                job_id,
+                service,
+                selected_device,
+                spec,
+            } => self.effect_start_connect(
+                attempt_id,
+                request_id,
+                job_id,
+                service,
+                selected_device,
+                spec,
+            ),
+            Effect::CancelConnect {
+                attempt_id,
+                request_id,
+                job_id: _,
+                service,
+                selected_device,
+                reason,
+            } => {
+                let daemon_job_id = self
+                    .attempts
+                    .remove(&attempt_id)
+                    .map(|attempt| attempt.daemon_job_id)
+                    .or_else(|| self.job_by_name.get(service.as_str()).cloned());
+                self.reserve_info.remove(request_id.as_str());
+                if let Some(device) = selected_device {
+                    self.send_cancel_notice(&device, &service, &attempt_id);
+                }
+                let result = match reason {
+                    CancelReason::PeerRevoked => {
+                        Err(EngineError::AuthDenied("peer approval revoked".into()).to_ipc_error())
+                    }
+                    _ => Ok(()),
+                };
+                if let Some(job_id) = daemon_job_id {
+                    self.finish_job(&job_id, result);
+                }
+            }
+            Effect::SendDiscover {
+                attempt_id,
+                request_id,
+                job_id: _,
+                service,
+                selected_device,
+            } => {
+                if let Some(attempt) = self.attempts.get_mut(&attempt_id) {
+                    attempt.request_id = request_id.clone();
+                }
+                self.send_discover_round(&service, &request_id, selected_device.as_ref());
+            }
+            Effect::SendReserve {
+                attempt_id,
+                request_id,
+                job_id: _,
+                service,
+                peer,
+                generation,
+                port,
+                mode,
+                available: _,
+            } => {
+                self.reserve_info
+                    .insert(request_id.as_str().to_owned(), (port, mode));
+                let now = proto::now_ms();
+                match proto::message_reserve(peer.as_str(), &service, &request_id, generation, now)
+                {
+                    Ok(message) => self.spawn_send_protocol(
+                        peer.as_str(),
+                        message,
+                        Some(SendFailure::Reserve(attempt_id.clone())),
+                    ),
+                    Err(error) => self.fail_attempt(attempt_id.clone(), error),
+                }
+                self.set_job_state_by_attempt(&attempt_id, "reserving");
+            }
+            Effect::WaitBusy { attempt_id, .. } => {
+                self.set_job_state_by_attempt(&attempt_id, "waiting");
+            }
+            Effect::ConnectGranted {
+                attempt_id,
+                request_id,
+                job_id: _,
+                service,
+                session_id,
+                generation,
+                peer,
+            } => self.effect_connect_granted(
+                attempt_id, request_id, service, session_id, generation, peer,
+            ),
+            Effect::ConnectFailed {
+                attempt_id,
+                request_id,
+                job_id: _,
+                service,
+                code,
+                detail,
+                device_ids,
+            } => {
+                self.reserve_info.remove(request_id.as_str());
+                let daemon_job_id = self
+                    .attempts
+                    .remove(&attempt_id)
+                    .map(|attempt| attempt.daemon_job_id)
+                    .or_else(|| self.job_by_name.get(service.as_str()).cloned());
+                let ipc_error = ipc_error_from_core_code(code, &detail, &device_ids);
+                if let Some(job_id) = daemon_job_id {
+                    self.finish_job(&job_id, Err(ipc_error));
+                }
+            }
+            Effect::BeginAuthorization {
+                session_id,
+                generation,
+                service,
+                peer,
+                method,
+                dtls_bound,
+                decision_timeout: _,
+            } => self.effect_begin_authorization(
+                session_id, generation, service, peer, method, dtls_bound,
+            ),
+            Effect::CancelAuthorization { .. } => {}
+            Effect::SendReady {
+                session_id,
+                generation,
+                service,
+                peer,
+                max_streams,
+                initial_receive_credit,
+            } => self.effect_send_ready(
+                session_id,
+                generation,
+                service,
+                peer,
+                max_streams,
+                initial_receive_credit,
+            ),
+            Effect::SendPing {
+                session_id,
+                generation: _,
+                nonce,
+            } => {
+                if let Some(entry) = self.sessions.get(&session_id)
+                    && let Some(tx) = &entry.cmd_tx
+                {
+                    let _ = tx.try_send(SessionCmd::SendPing {
+                        nonce: nonce.to_string(),
+                    });
+                }
+            }
+            Effect::SendPong {
+                session_id,
+                generation: _,
+                nonce,
+            } => {
+                if let Some(entry) = self.sessions.get(&session_id)
+                    && let Some(tx) = &entry.cmd_tx
+                {
+                    let _ = tx.try_send(SessionCmd::SendPong {
+                        nonce: nonce.to_string(),
+                    });
+                }
+            }
+            Effect::EnableStreams { .. }
+            | Effect::AcceptStream { .. }
+            | Effect::StreamOpenOk { .. }
+            | Effect::CloseStream { .. }
+            | Effect::ReleaseSlot { .. } => {}
+            Effect::RejectStream {
+                session_id,
+                stream_id,
+                code,
+                ..
+            } => tracing::debug!(%session_id, stream_id, ?code, "core rejected stream"),
+            Effect::CloseSession {
+                session_id,
+                peer,
+                reason,
+                ..
+            } => tracing::debug!(%session_id, %peer, ?reason, "session closed"),
+            Effect::TeardownPeer {
+                session_id, peer, ..
+            } => {
+                if let Some(entry) = self.sessions.remove(&session_id)
+                    && let Some(tx) = entry.cmd_tx
+                {
+                    let _ = tx.try_send(SessionCmd::Close);
+                }
+                tracing::debug!(%session_id, %peer, "peer teardown");
+            }
+            Effect::DisposeTransport {
+                session_id,
+                service: _,
+                peer: _,
+                generation: _,
+            } => {
+                if let Some(entry) = self.sessions.remove(&session_id) {
+                    if let Some(tx) = entry.cmd_tx {
+                        let _ = tx.try_send(SessionCmd::Close);
+                    }
+                    if entry.role == SessionRoleKind::Listener {
+                        self.update_listener_stats_after_remove(&entry.daemon_job_id);
+                    }
+                }
+            }
+            Effect::Error { code, detail } => {
+                let ipc_error = ipc_error_from_core_code(code, &detail, &[]);
+                if let Some(job_id) = source_job {
+                    self.finish_job(job_id, Err(ipc_error));
+                } else {
+                    tracing::debug!(code = %code.as_str(), "core rejected input");
+                }
+            }
+        }
+    }
+
+    fn effect_start_listener(
+        &mut self,
+        service: core::ServiceName,
+        core_job_id: CoreJobId,
+        generation: CoreGeneration,
+        spec: ListenSpec,
+        queue: &mut VecDeque<(Input, Option<String>)>,
+    ) {
+        let Some(daemon_job_id) = self.job_by_name.get(service.as_str()).cloned() else {
+            tracing::warn!("listener start without a registered job");
+            return;
+        };
+        let Some(job) = self.jobs.get_mut(&daemon_job_id) else {
+            return;
+        };
+        job.core_job_id = Some(core_job_id.clone());
+        let store = job.store.clone();
+        let events = job.events.clone();
+        let pin = match ListenerTargetPin::establish(
+            spec.target.clone(),
+            &OsTargetResolver,
+            generation,
+            &mxcat_tcp::TargetPinConfig::new(),
+        ) {
+            Ok(pin) => pin,
+            Err(error) => {
+                let ipc = IpcError::from_tcp(&error);
+                self.finish_job(&daemon_job_id, Err(ipc));
+                queue.push_back((
+                    Input::Command(CoreMachineCommand::Stop(StopTarget::Name(service))),
+                    None,
+                ));
+                return;
+            }
+        };
+        let bind = match prepare_bind(
+            &BindSpec::loopback(None),
+            &[],
+            Some(spec.target.port()),
+            &OsInterfaceLookup,
+        ) {
+            Ok(bind) => bind,
+            Err(error) => {
+                let ipc = IpcError::from_tcp(&error);
+                self.finish_job(&daemon_job_id, Err(ipc));
+                queue.push_back((
+                    Input::Command(CoreMachineCommand::Stop(StopTarget::Name(service))),
+                    None,
+                ));
+                return;
+            }
+        };
+        {
+            let auth = self.auth.lock().expect("auth mutex poisoned");
+            if let Err(error) = auth.listener_policy(service.as_str()) {
+                let ipc = error.to_ipc_error();
+                drop(auth);
+                self.finish_job(&daemon_job_id, Err(ipc));
+                queue.push_back((
+                    Input::Command(CoreMachineCommand::Stop(StopTarget::Name(service))),
+                    None,
+                ));
+                return;
+            }
+        }
+        if let Err(error) =
+            super::commands::persist_listener_policy(store.as_ref(), service.as_str())
+        {
+            let ipc = error.to_ipc_error();
+            self.finish_job(&daemon_job_id, Err(ipc));
+            queue.push_back((
+                Input::Command(CoreMachineCommand::Stop(StopTarget::Name(service))),
+                None,
+            ));
+            return;
+        }
+        self.listeners.insert(
+            service.clone(),
+            ListenerService {
+                daemon_job_id,
+                generation,
+                spec,
+                pin,
+                bind,
+            },
+        );
+        events.ready(None, None, None);
+        events.state("listening");
+    }
+
+    fn effect_stop_listener(&mut self, service: &core::ServiceName) {
+        if let Some(listener) = self.listeners.remove(service) {
+            self.finish_job(&listener.daemon_job_id, Ok(()));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn effect_send_grant(
+        &mut self,
+        service: core::ServiceName,
+        request_id: core::RequestId,
+        generation: CoreGeneration,
+        session_id: CoreSessionId,
+        peer: core::DeviceId,
+        authorization_method: core::AuthorizationMethod,
+        handshake_limit: core::DurationMs,
+        heartbeat: core::DurationMs,
+        lease_timeout: core::DurationMs,
+    ) {
+        let now = proto::now_ms();
+        let message = match proto::message_grant(
+            peer.as_str(),
+            &service,
+            &request_id,
+            generation,
+            &session_id,
+            &authorization_method,
+            handshake_limit,
+            heartbeat,
+            lease_timeout,
+            now,
+        ) {
+            Ok(message) => message,
+            Err(error) => {
+                tracing::warn!(%error, "failed to build grant");
+                return;
+            }
+        };
+        let Some(listener) = self.listeners.get(&service) else {
+            tracing::warn!("grant for unknown listener service");
+            return;
+        };
+        let daemon_job_id = listener.daemon_job_id.clone();
+        let bind = listener.bind.clone();
+        let pin = listener.pin.pinned().clone();
+        let handshake_timeout = Duration::from_millis(handshake_limit.as_millis());
+        let peer_fingerprint = self.peer_fingerprint(&peer);
+        self.sessions.insert(
+            session_id.clone(),
+            SessionEntry {
+                generation,
+                service,
+                peer: peer.clone(),
+                peer_fingerprint,
+                daemon_job_id,
+                role: SessionRoleKind::Listener,
+                attempt_id: None,
+                cmd_tx: None,
+                bind: Some(bind),
+                pin: Some(pin),
+                handshake_timeout,
+                connect_bind: None,
+                allowed_sources: Vec::new(),
+                offered_port: None,
+                path: None,
+                tcp_started: false,
+                stats: (0, 0, 0),
+                reassembler: None,
+                ice_batch: None,
+            },
+        );
+        self.spawn_send_protocol(
+            peer.as_str(),
+            message,
+            Some(SendFailure::Grant {
+                session_id,
+                generation,
+            }),
+        );
+    }
+
+    fn effect_start_connect(
+        &mut self,
+        attempt_id: core::AttemptId,
+        request_id: core::RequestId,
+        core_job_id: CoreJobId,
+        service: core::ServiceName,
+        selected_device: Option<core::DeviceId>,
+        spec: ConnectSpec,
+    ) {
+        let Some(daemon_job_id) = self.job_by_name.get(service.as_str()).cloned() else {
+            tracing::warn!("connect start without a registered job");
+            return;
+        };
+        if let Some(job) = self.jobs.get_mut(&daemon_job_id) {
+            job.core_job_id = Some(core_job_id.clone());
+        }
+        self.attempts.insert(
+            attempt_id.clone(),
+            AttemptInfo {
+                request_id: request_id.clone(),
+                daemon_job_id: daemon_job_id.clone(),
+                service: service.clone(),
+                selected_device: selected_device.clone(),
+                spec,
+            },
+        );
+        self.set_job_state(&daemon_job_id, "discovering");
+        self.send_discover_round(&service, &request_id, selected_device.as_ref());
+    }
+
+    fn send_discover_round(
+        &mut self,
+        service: &core::ServiceName,
+        request_id: &core::RequestId,
+        selected_device: Option<&core::DeviceId>,
+    ) {
+        let recipients: Vec<String> = match selected_device {
+            Some(device) => vec![device.to_string()],
+            None => {
+                let auth = self.auth.lock().expect("auth mutex poisoned");
+                let own = auth.own_device_id();
+                auth.approved_peer_ids()
+                    .into_iter()
+                    .filter(|device| Some(device.as_str()) != own.as_deref())
+                    .map(|device| device.to_string())
+                    .collect()
+            }
+        };
+        let now = proto::now_ms();
+        for recipient in recipients {
+            match proto::message_discover(&recipient, Some(service), request_id, now) {
+                Ok(message) => self.spawn_send_protocol(&recipient, message, None),
+                Err(error) => tracing::warn!(%error, "failed to build discover"),
+            }
+        }
+    }
+
+    fn effect_connect_granted(
+        &mut self,
+        attempt_id: core::AttemptId,
+        request_id: core::RequestId,
+        service: core::ServiceName,
+        session_id: CoreSessionId,
+        generation: CoreGeneration,
+        peer: core::DeviceId,
+    ) {
+        let Some(attempt) = self.attempts.remove(&attempt_id) else {
+            tracing::warn!("grant for unknown attempt");
+            return;
+        };
+        let offered_port = self
+            .reserve_info
+            .remove(request_id.as_str())
+            .map(|(port, _mode)| port.get());
+        let params = self
+            .grant_params
+            .remove(&session_id)
+            .unwrap_or(GrantParams {
+                handshake_timeout: Duration::from_secs(30),
+                heartbeat: Duration::from_secs(20),
+            });
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        self.sessions.insert(
+            session_id.clone(),
+            SessionEntry {
+                generation,
+                service: service.clone(),
+                peer: peer.clone(),
+                peer_fingerprint: self.peer_fingerprint(&peer),
+                daemon_job_id: attempt.daemon_job_id.clone(),
+                role: SessionRoleKind::Connector,
+                attempt_id: Some(attempt_id.clone()),
+                cmd_tx: Some(cmd_tx),
+                bind: None,
+                pin: None,
+                handshake_timeout: params.handshake_timeout,
+                connect_bind: Some(attempt.spec.bind.clone()),
+                allowed_sources: attempt.spec.allowed_sources.clone(),
+                offered_port,
+                path: None,
+                tcp_started: false,
+                stats: (0, 0, 0),
+                reassembler: None,
+                ice_batch: None,
+            },
+        );
+        let init = ConnectorInit {
+            session_id,
+            generation,
+            service,
+            attempt_id,
+            ice: attempt.spec.ice.clone(),
+            handshake_timeout: params.handshake_timeout,
+            heartbeat: params.heartbeat,
+            peer_device: peer.to_string(),
+        };
+        spawn_connector_driver(
+            self.backend.clone(),
+            self.rtc.clone(),
+            self.tx.clone(),
+            self.shutdown.child_token(),
+            init,
+            cmd_rx,
+        );
+        self.set_job_state(&attempt.daemon_job_id, "negotiating");
+    }
+
+    fn effect_begin_authorization(
+        &mut self,
+        session_id: CoreSessionId,
+        generation: CoreGeneration,
+        service: core::ServiceName,
+        peer: core::VerifiedPeer,
+        method: core::AuthorizationMethod,
+        dtls_bound: bool,
+    ) {
+        let policy = {
+            let auth = self.auth.lock().expect("auth mutex poisoned");
+            auth.listener_policy(service.as_str())
+        };
+        let decision = match policy {
+            Ok(policy) => match core::DeviceV1Authorizer::new(policy) {
+                Ok(mut authorizer) => match core::VerifiedSessionContext::new(
+                    session_id.clone(),
+                    generation,
+                    peer,
+                    dtls_bound,
+                    method,
+                ) {
+                    Ok(context) => {
+                        let admission = core::SessionAuthorizer::begin(&mut authorizer, context);
+                        core::AuthorizerDecision::from_admission(admission)
+                    }
+                    Err(_) => core::AuthorizerDecision::Denied(core::DenialCode::InvalidContext),
+                },
+                Err(_) => core::AuthorizerDecision::Denied(core::DenialCode::UnsupportedMethod),
+            },
+            Err(_) => core::AuthorizerDecision::Denied(core::DenialCode::UnsupportedMethod),
+        };
+        self.apply_input(
+            Input::Completion(Completion::new(
+                session_id,
+                generation,
+                CompletionPayload::AuthorizationDecided {
+                    challenge_id: None,
+                    decision,
+                },
+            )),
+            None,
+        );
+    }
+
+    fn effect_send_ready(
+        &mut self,
+        session_id: CoreSessionId,
+        generation: CoreGeneration,
+        service: core::ServiceName,
+        peer: core::DeviceId,
+        max_streams: usize,
+        initial_receive_credit: u32,
+    ) {
+        let _ = (service, peer, generation);
+        let auth = match self
+            .machine
+            .admission(&session_id)
+            .and_then(|admission| admission.authorized_session().cloned())
+        {
+            Some(auth) => auth,
+            None => return,
+        };
+        let Some(entry) = self.sessions.get_mut(&session_id) else {
+            return;
+        };
+        let Some(cmd_tx) = &entry.cmd_tx else {
+            return;
+        };
+        let Some(bind) = entry.bind.clone() else {
+            return;
+        };
+        let Some(pin) = entry.pin.clone() else {
+            return;
+        };
+        let _ = cmd_tx.try_send(SessionCmd::ListenerReady {
+            max_streams: max_streams as u32,
+            initial_receive_credit,
+            auth,
+            bind,
+            pin,
+            peer_ip: "127.0.0.1".parse().expect("loopback ip"),
+            config: session_config(),
+        });
+    }
+
+    fn peer_fingerprint(&self, peer: &core::DeviceId) -> String {
+        let auth = self.auth.lock().expect("auth mutex poisoned");
+        auth.approvals
+            .approved_devices
+            .iter()
+            .find(|device| device.device_id == peer.as_str())
+            .map(|device| device.key_fingerprint.clone())
+            .unwrap_or_else(|| "verified-peer".to_owned())
+    }
+
+    fn spawn_send_protocol(&self, recipient: &str, message: Message, failure: Option<SendFailure>) {
+        let backend = self.backend.clone();
+        let tx = self.tx.clone();
+        let recipient = recipient.to_owned();
+        tokio::spawn(async move {
+            if let Err(error) = backend.send_protocol(&recipient, message).await {
+                tracing::debug!(%error, "protocol send failed");
+                if let Some(failure) = failure {
+                    match failure {
+                        SendFailure::Grant {
+                            session_id,
+                            generation,
+                        } => {
+                            let _ = tx
+                                .send(ActorMsg::GrantSendFailed {
+                                    session_id,
+                                    generation,
+                                })
+                                .await;
+                        }
+                        SendFailure::Reserve(attempt_id) => {
+                            let _ = tx
+                                .send(ActorMsg::ReserveSendFailed {
+                                    attempt_id,
+                                    detail: error.to_string(),
+                                })
+                                .await;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    fn send_cancel_notice(
+        &self,
+        device: &core::DeviceId,
+        service: &core::ServiceName,
+        attempt_id: &core::AttemptId,
+    ) {
+        let now = proto::now_ms();
+        if let Ok(message) = proto::message_cancel(device.as_str(), service, attempt_id, now) {
+            self.spawn_send_protocol(device.as_str(), message, None);
+        }
+    }
+
+    fn set_job_state(&self, daemon_job_id: &str, state: &str) {
+        if let Some(job) = self.jobs.get(daemon_job_id) {
+            job.events.state(state);
+        }
+    }
+
+    fn set_job_state_by_attempt(&self, attempt_id: &core::AttemptId, state: &str) {
+        if let Some(attempt) = self.attempts.get(attempt_id) {
+            self.set_job_state(&attempt.daemon_job_id, state);
+        }
+    }
+
+    fn finish_job(&mut self, daemon_job_id: &str, result: Result<(), IpcError>) {
+        if let Some(mut job) = self.jobs.remove(daemon_job_id) {
+            self.job_by_name.remove(&job.name);
+            if let Some(reply) = job.completion.take() {
+                let _ = reply.send(result);
+            }
+        }
+    }
+
+    fn fail_attempt(&mut self, attempt_id: core::AttemptId, error: EngineError) {
+        if let Some(attempt) = self.attempts.remove(&attempt_id) {
+            self.finish_job(&attempt.daemon_job_id, Err(error.to_ipc_error()));
+        }
+    }
+
+    fn update_listener_stats_after_remove(&self, daemon_job_id: &str) {
+        if let Some(job) = self.jobs.get(daemon_job_id) {
+            let mut streams = 0;
+            let mut bytes_in = 0;
+            let mut bytes_out = 0;
+            for entry in self
+                .sessions
+                .values()
+                .filter(|entry| entry.daemon_job_id == daemon_job_id)
+            {
+                streams += entry.stats.0;
+                bytes_in += entry.stats.1;
+                bytes_out += entry.stats.2;
+            }
+            job.events.stats(streams, bytes_in, bytes_out);
+        }
+    }
+
+    fn on_tick(&mut self) {
+        let now = tokio::time::Instant::now();
+        let expired: Vec<String> = self
+            .pending_discoveries
+            .iter()
+            .filter(|(_, pending)| now >= pending.deadline)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for request_id in expired {
+            if let Some(pending) = self.pending_discoveries.remove(&request_id) {
+                let services = pending.offers.into_values().collect();
+                let _ = pending.reply.send(Ok(IpcResult::Discovered { services }));
+            }
+        }
+        self.apply_input(Input::Timer(TimerTick::Tick), None);
+    }
+
+    fn handle_discover(
+        &mut self,
+        service: Option<String>,
+        timeout_ms: u64,
+        reply: oneshot::Sender<Result<IpcResult, EngineError>>,
+    ) {
+        let auth = self.auth.lock().expect("auth mutex poisoned");
+        if let Err(error) = auth.credentials() {
+            let _ = reply.send(Err(error));
+            return;
+        }
+        let request_hex = match proto::random_hex_16() {
+            Ok(hex) => hex,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        let request_id = match core::RequestId::new(&request_hex) {
+            Ok(id) => id,
+            Err(error) => {
+                let _ = reply.send(Err(EngineError::Core(error)));
+                return;
+            }
+        };
+        let service_core = match service.as_deref() {
+            Some(name) => match core::ServiceName::new(name) {
+                Ok(name) => Some(name),
+                Err(error) => {
+                    let _ = reply.send(Err(EngineError::Core(error)));
+                    return;
+                }
+            },
+            None => None,
+        };
+        let own = auth.own_device_id();
+        let recipients: Vec<String> = auth
+            .approved_peer_ids()
+            .into_iter()
+            .filter(|device| Some(device.as_str()) != own.as_deref())
+            .map(|device| device.to_string())
+            .collect();
+        drop(auth);
+        let now = proto::now_ms();
+        for recipient in recipients {
+            if let Ok(message) =
+                proto::message_discover(&recipient, service_core.as_ref(), &request_id, now)
+            {
+                self.spawn_send_protocol(&recipient, message, None);
+            }
+        }
+        self.pending_discoveries.insert(
+            request_id.as_str().to_owned(),
+            PendingDiscovery {
+                offers: BTreeMap::new(),
+                reply,
+                deadline: tokio::time::Instant::now() + Duration::from_millis(timeout_ms),
+            },
+        );
+    }
+
+    fn handle_session_message(&mut self, message: SessionMsg) {
+        match message {
+            SessionMsg::NegotiationFailed {
+                session_id,
+                generation,
+                detail,
+            } => {
+                let state = self.machine.admission_state(&session_id);
+                let event = if state == Some(core::AdmissionState::Active) {
+                    CoreEvent::TerminalFailure {
+                        session_id: session_id.clone(),
+                        generation,
+                    }
+                } else {
+                    CoreEvent::NegotiationFailed {
+                        session_id: session_id.clone(),
+                        generation,
+                    }
+                };
+                self.apply_input(Input::Event(event), None);
+                if let Some(entry) = self.sessions.remove(&session_id)
+                    && entry.role == SessionRoleKind::Connector
+                {
+                    self.finish_job(
+                        &entry.daemon_job_id,
+                        Err(EngineError::Negotiation(detail).to_ipc_error()),
+                    );
+                }
+            }
+            SessionMsg::Connected {
+                session_id,
+                generation: _,
+                path,
+                dtls_bound: _,
+            } => {
+                if let Some(entry) = self.sessions.get_mut(&session_id) {
+                    entry.path = Some(path);
+                }
+            }
+            SessionMsg::Hello {
+                session_id,
+                generation,
+                method,
+                dtls_bound,
+            } => {
+                let Some(entry) = self.sessions.get(&session_id) else {
+                    return;
+                };
+                let peer_device = entry.peer.clone();
+                let fingerprint = entry.peer_fingerprint.clone();
+                let peer = match self.verified_peer_for(&peer_device, &fingerprint) {
+                    Some(peer) => peer,
+                    None => return,
+                };
+                let method = core::AuthorizationMethod::from_identifier(&method);
+                self.apply_input(
+                    Input::Event(CoreEvent::ControlConfirmed {
+                        session_id,
+                        generation,
+                        peer,
+                        method,
+                        dtls_bound,
+                    }),
+                    None,
+                );
+            }
+            SessionMsg::Ready {
+                session_id,
+                generation,
+                path,
+            } => self.handle_connector_ready(session_id, generation, path),
+            SessionMsg::Ping {
+                session_id,
+                generation,
+                nonce,
+            } => {
+                if let Ok(nonce) = core::PingNonce::parse(&nonce) {
+                    self.apply_input(
+                        Input::Event(CoreEvent::Ping {
+                            session_id,
+                            generation,
+                            nonce,
+                        }),
+                        None,
+                    );
+                }
+            }
+            SessionMsg::Pong {
+                session_id,
+                generation,
+                nonce,
+            } => {
+                if let Ok(nonce) = core::PingNonce::parse(&nonce) {
+                    self.apply_input(
+                        Input::Event(CoreEvent::Pong {
+                            session_id,
+                            generation,
+                            nonce,
+                        }),
+                        None,
+                    );
+                }
+            }
+            SessionMsg::ControlClosed {
+                session_id,
+                generation,
+                explicit,
+            } => {
+                let state = self.machine.admission_state(&session_id);
+                let entry_info = self
+                    .sessions
+                    .get(&session_id)
+                    .map(|entry| (entry.role, entry.daemon_job_id.clone()));
+                match entry_info {
+                    Some((SessionRoleKind::Connector, job_id)) => {
+                        self.sessions.remove(&session_id);
+                        let detail = if explicit {
+                            "session closed by peer"
+                        } else {
+                            "session transport closed"
+                        };
+                        self.finish_job(
+                            &job_id,
+                            Err(EngineError::Negotiation(detail.into()).to_ipc_error()),
+                        );
+                    }
+                    Some((SessionRoleKind::Listener, _)) | None => {
+                        if explicit {
+                            self.apply_input(
+                                Input::Event(CoreEvent::ExplicitClose {
+                                    session_id: session_id.clone(),
+                                    generation,
+                                }),
+                                None,
+                            );
+                        } else if state.is_some() {
+                            let event = if state == Some(core::AdmissionState::Active) {
+                                CoreEvent::TerminalFailure {
+                                    session_id: session_id.clone(),
+                                    generation,
+                                }
+                            } else {
+                                CoreEvent::NegotiationFailed {
+                                    session_id: session_id.clone(),
+                                    generation,
+                                }
+                            };
+                            self.apply_input(Input::Event(event), None);
+                        } else {
+                            self.sessions.remove(&session_id);
+                        }
+                    }
+                }
+            }
+            SessionMsg::TcpStarted {
+                session_id,
+                generation: _,
+                local_addr,
+            } => self.handle_tcp_started(session_id, local_addr),
+            SessionMsg::TcpStopped {
+                session_id,
+                generation,
+                reason,
+            } => {
+                let role = self.sessions.get(&session_id).map(|entry| entry.role);
+                match role {
+                    Some(SessionRoleKind::Listener) => {
+                        if self.machine.admission(&session_id).is_some() {
+                            self.apply_input(
+                                Input::Event(CoreEvent::TerminalFailure {
+                                    session_id: session_id.clone(),
+                                    generation,
+                                }),
+                                None,
+                            );
+                        }
+                    }
+                    Some(SessionRoleKind::Connector) => {
+                        if let Some(entry) = self.sessions.remove(&session_id) {
+                            self.finish_job(
+                                &entry.daemon_job_id,
+                                Err(EngineError::Negotiation(reason).to_ipc_error()),
+                            );
+                        }
+                    }
+                    None => {}
+                }
+            }
+            SessionMsg::Stats {
+                session_id,
+                generation: _,
+                streams,
+                bytes_in,
+                bytes_out,
+            } => {
+                let mut daemon_job_id = None;
+                let mut role = None;
+                if let Some(entry) = self.sessions.get_mut(&session_id) {
+                    entry.stats = (streams, bytes_in, bytes_out);
+                    daemon_job_id = Some(entry.daemon_job_id.clone());
+                    role = Some(entry.role);
+                }
+                if let Some(job_id) = daemon_job_id {
+                    match role {
+                        Some(SessionRoleKind::Connector) => {
+                            if let Some(job) = self.jobs.get(&job_id) {
+                                job.events.stats(streams, bytes_in, bytes_out);
+                            }
+                        }
+                        _ => self.update_listener_stats_after_remove(&job_id),
+                    }
+                }
+            }
+        }
+    }
+
+    fn verified_peer_for(
+        &self,
+        device: &core::DeviceId,
+        fingerprint: &str,
+    ) -> Option<core::VerifiedPeer> {
+        let approved = {
+            let auth = self.auth.lock().expect("auth mutex poisoned");
+            auth.is_approved(device.as_str())
+        };
+        let approval = if approved {
+            core::model::PeerApproval::Approved
+        } else {
+            core::model::PeerApproval::Unapproved
+        };
+        core::VerifiedPeer::from_adapter(
+            device.clone(),
+            fingerprint,
+            core::model::PeerVerification::Verified,
+            approval,
+        )
+        .ok()
+    }
+
+    fn handle_connector_ready(
+        &mut self,
+        session_id: CoreSessionId,
+        generation: CoreGeneration,
+        path: String,
+    ) {
+        let Some(entry) = self.sessions.get(&session_id) else {
+            return;
+        };
+        let peer = entry.peer.clone();
+        let fingerprint = entry.peer_fingerprint.clone();
+        let service_name = entry.service.as_str().to_owned();
+        let daemon_job_id = entry.daemon_job_id.clone();
+        let connect_bind = entry
+            .connect_bind
+            .clone()
+            .unwrap_or_else(|| BindSpec::loopback(None));
+        let allowed_sources = entry.allowed_sources.clone();
+        let offered_port = entry.offered_port;
+        if let Some(entry) = self.sessions.get_mut(&session_id) {
+            entry.path = Some(path);
+        }
+        let Some(peer_verified) = self.verified_peer_for(&peer, &fingerprint) else {
+            if let Some(entry) = self.sessions.remove(&session_id)
+                && let Some(tx) = entry.cmd_tx
+            {
+                let _ = tx.try_send(SessionCmd::Close);
+            }
+            self.finish_job(
+                &daemon_job_id,
+                Err(EngineError::AuthDenied("peer is not approved".into()).to_ipc_error()),
+            );
+            return;
+        };
+        if !peer_verified.is_approved() {
+            if let Some(entry) = self.sessions.remove(&session_id)
+                && let Some(tx) = entry.cmd_tx
+            {
+                let _ = tx.try_send(SessionCmd::Close);
+            }
+            self.finish_job(
+                &daemon_job_id,
+                Err(EngineError::AuthDenied("peer is not approved".into()).to_ipc_error()),
+            );
+            return;
+        }
+        let stored_policy = {
+            let auth = self.auth.lock().expect("auth mutex poisoned");
+            auth.listener_policy(&service_name)
+        };
+        let policy = match stored_policy {
+            Ok(policy) => policy.with_approved_peers([peer.clone()]),
+            Err(error) => {
+                self.finish_job(&daemon_job_id, Err(error.to_ipc_error()));
+                return;
+            }
+        };
+        let auth_capability = match core::DeviceV1Authorizer::new(policy) {
+            Ok(mut authorizer) => match core::VerifiedSessionContext::new(
+                session_id.clone(),
+                generation,
+                peer_verified,
+                true,
+                core::AuthorizationMethod::DeviceV1,
+            ) {
+                Ok(context) => match core::SessionAuthorizer::begin(&mut authorizer, context) {
+                    core::Admission::Granted(capability) => capability,
+                    _ => {
+                        self.finish_job(
+                            &daemon_job_id,
+                            Err(EngineError::AuthDenied(
+                                "local connector policy denied session".into(),
+                            )
+                            .to_ipc_error()),
+                        );
+                        return;
+                    }
+                },
+                Err(_) => {
+                    self.finish_job(
+                        &daemon_job_id,
+                        Err(
+                            EngineError::AuthDenied("invalid connector session context".into())
+                                .to_ipc_error(),
+                        ),
+                    );
+                    return;
+                }
+            },
+            Err(error) => {
+                self.finish_job(&daemon_job_id, Err(EngineError::Core(error).to_ipc_error()));
+                return;
+            }
+        };
+        let offered = offered_port.and_then(|port| core::Port::new(port).ok());
+        let effective =
+            match prepare_bind(&connect_bind, &allowed_sources, offered, &OsInterfaceLookup) {
+                Ok(effective) => effective,
+                Err(error) => {
+                    if let Some(entry) = self.sessions.remove(&session_id)
+                        && let Some(tx) = entry.cmd_tx
+                    {
+                        let _ = tx.try_send(SessionCmd::Close);
+                    }
+                    self.finish_job(&daemon_job_id, Err(IpcError::from_tcp(&error)));
+                    return;
+                }
+            };
+        let bound = match bind_tcp_listener(&effective) {
+            Ok(bound) => bound,
+            Err(error) => {
+                if let Some(entry) = self.sessions.remove(&session_id)
+                    && let Some(tx) = entry.cmd_tx
+                {
+                    let _ = tx.try_send(SessionCmd::Close);
+                }
+                self.finish_job(&daemon_job_id, Err(IpcError::from_tcp(&error)));
+                return;
+            }
+        };
+        let listener = match ConnectorListener::from_bound(bound) {
+            Ok(listener) => listener,
+            Err(error) => {
+                if let Some(entry) = self.sessions.remove(&session_id)
+                    && let Some(tx) = entry.cmd_tx
+                {
+                    let _ = tx.try_send(SessionCmd::Close);
+                }
+                self.finish_job(&daemon_job_id, Err(IpcError::from_tcp(&error)));
+                return;
+            }
+        };
+        if let Some(entry) = self.sessions.get(&session_id)
+            && let Some(tx) = &entry.cmd_tx
+        {
+            let _ = tx.try_send(SessionCmd::ConnectorReady {
+                auth: auth_capability,
+                listener,
+                config: session_config(),
+            });
+        }
+    }
+
+    fn handle_tcp_started(
+        &mut self,
+        session_id: CoreSessionId,
+        local_addr: Option<std::net::SocketAddr>,
+    ) {
+        let Some(entry) = self.sessions.get_mut(&session_id) else {
+            return;
+        };
+        entry.tcp_started = true;
+        let role = entry.role;
+        let daemon_job_id = entry.daemon_job_id.clone();
+        let peer = entry.peer.to_string();
+        let path = entry.path.clone();
+        if let Some(job) = self.jobs.get(&daemon_job_id) {
+            match role {
+                SessionRoleKind::Listener => {
+                    job.events.ready(None, Some(peer), path);
+                    job.events.state("active");
+                }
+                SessionRoleKind::Connector => {
+                    let local = local_addr.map(|addr| addr.to_string());
+                    job.events.ready(local, Some(peer), path);
+                    job.events.state("active");
+                }
+            }
+        }
+    }
+
+    fn handle_inbound_protocol(&mut self, inbound: InboundProtocol) {
+        let now = proto::now_ms();
+        if inbound
+            .message
+            .validate_freshness(TimestampMs::from_millis(now))
+            .is_err()
+        {
+            tracing::debug!("rejected stale or invalid protocol message");
+            return;
+        }
+        match inbound.message.kind {
+            MessageKind::Offer
+            | MessageKind::Busy
+            | MessageKind::Reject
+            | MessageKind::Grant
+            | MessageKind::RtcAnswer => {
+                if inbound
+                    .message
+                    .validate_for_role(PeerRole::Listener)
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            MessageKind::Discover | MessageKind::Reserve | MessageKind::RtcOffer => {
+                if inbound
+                    .message
+                    .validate_for_role(PeerRole::Connector)
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            MessageKind::Ice | MessageKind::IceDone | MessageKind::Cancel | MessageKind::Close => {}
+        }
+        let sender_device = inbound.sender_device.clone();
+        let sender_key_fingerprint = if !inbound.sender_key_fingerprint.is_empty() {
+            inbound.sender_key_fingerprint.clone()
+        } else {
+            inbound.sender_key.clone()
+        };
+        if sender_device.is_empty() || sender_key_fingerprint.is_empty() {
+            return;
+        }
+        let local_approved = {
+            let auth = self.auth.lock().expect("auth mutex poisoned");
+            auth.is_approved(&sender_device)
+        };
+        let Ok(device) = core::DeviceId::new(&sender_device) else {
+            return;
+        };
+        let verification = if inbound.verified {
+            core::model::PeerVerification::Verified
+        } else {
+            core::model::PeerVerification::Unverified
+        };
+        let approval = if inbound.approved && local_approved {
+            core::model::PeerApproval::Approved
+        } else {
+            core::model::PeerApproval::Unapproved
+        };
+        let Ok(peer) = core::VerifiedPeer::from_adapter(
+            device,
+            sender_key_fingerprint,
+            verification,
+            approval,
+        ) else {
+            return;
+        };
+        let message = inbound.message;
+        match message.kind {
+            MessageKind::Discover => self.inbound_discover(&message, &peer),
+            MessageKind::Offer => self.inbound_offer(&message, &peer),
+            MessageKind::Reserve => self.inbound_reserve(&message, &peer),
+            MessageKind::Busy | MessageKind::Reject => self.inbound_refusal(&message, &peer),
+            MessageKind::Grant => self.inbound_grant(&message, &peer),
+            MessageKind::RtcOffer => self.inbound_rtc_offer(&message, &peer),
+            MessageKind::RtcAnswer => self.inbound_rtc_answer(&message, &peer),
+            MessageKind::Ice | MessageKind::IceDone => self.inbound_ice(&message, &peer),
+            MessageKind::Cancel => {}
+            MessageKind::Close => self.inbound_close(&message, &peer),
+        }
+    }
+
+    fn inbound_discover(&mut self, message: &Message, peer: &core::VerifiedPeer) {
+        if !peer.is_verified() || !peer.is_approved() {
+            return;
+        }
+        let Ok(request_id) = proto::core_request_id_from_message(&message.id) else {
+            return;
+        };
+        match &message.service {
+            Some(service_proto) => {
+                let Ok(service) = core::ServiceName::new(service_proto.as_str()) else {
+                    return;
+                };
+                let Some(listener) = self.listeners.get(&service) else {
+                    return;
+                };
+                let generation = listener.generation;
+                self.apply_input(
+                    Input::Event(CoreEvent::Offer {
+                        service,
+                        request_id,
+                        generation,
+                        peer: peer.clone(),
+                    }),
+                    None,
+                );
+            }
+            None => {
+                self.apply_input(
+                    Input::Event(CoreEvent::ListServices {
+                        request_id,
+                        peer: peer.clone(),
+                    }),
+                    None,
+                );
+            }
+        }
+    }
+
+    fn inbound_offer(&mut self, message: &Message, peer: &core::VerifiedPeer) {
+        let Some(service_proto) = &message.service else {
+            return;
+        };
+        let Ok(service) = core::ServiceName::new(service_proto.as_str()) else {
+            return;
+        };
+        let Some(request_id_proto) = &message.request_id else {
+            return;
+        };
+        let Ok(request_id) = proto::core_request_id(request_id_proto) else {
+            return;
+        };
+        let Some(instance) = &message.instance else {
+            return;
+        };
+        let Ok(generation) = proto::instance_generation(instance) else {
+            return;
+        };
+        let Some(port_proto) = message.port else {
+            return;
+        };
+        let Ok(port) = core::Port::new(port_proto.get()) else {
+            return;
+        };
+        let Some(mode_proto) = message.mode else {
+            return;
+        };
+        let mode = proto::core_mode(mode_proto);
+        let available = matches!(
+            message.availability,
+            Some(mxcat_protocol::Availability::Available)
+        );
+        if let Some(pending) = self.pending_discoveries.get_mut(request_id.as_str()) {
+            let mode_text = match mode {
+                CoreMode::Exclusive => "exclusive",
+                CoreMode::Multi { .. } => "multi",
+            };
+            let availability = if available { "available" } else { "busy" };
+            pending.offers.insert(
+                (service.as_str().to_owned(), peer.device_id().to_string()),
+                IpcDiscoveryOffer {
+                    service: service.as_str().to_owned(),
+                    device: peer.device_id().to_string(),
+                    port: port.get(),
+                    mode: mode_text.to_owned(),
+                    availability: availability.to_owned(),
+                },
+            );
+        }
+        let offer = core::DiscoveryOffer::new(
+            service,
+            request_id,
+            generation,
+            peer.clone(),
+            port,
+            mode,
+            available,
+        );
+        self.apply_input(Input::Event(CoreEvent::DiscoveryOffer { offer }), None);
+    }
+
+    fn inbound_reserve(&mut self, message: &Message, peer: &core::VerifiedPeer) {
+        if !peer.is_verified() || !peer.is_approved() {
+            return;
+        }
+        let Some(service_proto) = &message.service else {
+            return;
+        };
+        let Ok(service) = core::ServiceName::new(service_proto.as_str()) else {
+            return;
+        };
+        let Some(request_id_proto) = &message.request_id else {
+            return;
+        };
+        let Ok(request_id) = proto::core_request_id(request_id_proto) else {
+            return;
+        };
+        let Some(instance) = &message.instance else {
+            return;
+        };
+        let Ok(generation) = proto::instance_generation(instance) else {
+            return;
+        };
+        let now = proto::now_ms();
+        match self.listeners.get(&service) {
+            None => {
+                if let Ok(reply) = proto::message_refusal(
+                    peer.device_id().as_str(),
+                    &service,
+                    &request_id,
+                    generation,
+                    core::ReserveRefusal::NoSuchService,
+                    None,
+                    now,
+                ) {
+                    self.spawn_send_protocol(peer.device_id().as_str(), reply, None);
+                }
+                return;
+            }
+            Some(listener) if listener.generation != generation => {
+                if let Ok(reply) = proto::message_refusal(
+                    peer.device_id().as_str(),
+                    &service,
+                    &request_id,
+                    generation,
+                    core::ReserveRefusal::StaleInstance,
+                    None,
+                    now,
+                ) {
+                    self.spawn_send_protocol(peer.device_id().as_str(), reply, None);
+                }
+                return;
+            }
+            Some(_) => {}
+        }
+        self.apply_input(
+            Input::Event(CoreEvent::Reserve {
+                service,
+                request_id,
+                generation,
+                peer: peer.clone(),
+            }),
+            None,
+        );
+    }
+
+    fn inbound_refusal(&mut self, message: &Message, peer: &core::VerifiedPeer) {
+        let Some(service_proto) = &message.service else {
+            return;
+        };
+        let Ok(service) = core::ServiceName::new(service_proto.as_str()) else {
+            return;
+        };
+        let Some(request_id_proto) = &message.request_id else {
+            return;
+        };
+        let Ok(request_id) = proto::core_request_id(request_id_proto) else {
+            return;
+        };
+        let Some(instance) = &message.instance else {
+            return;
+        };
+        let Ok(generation) = proto::instance_generation(instance) else {
+            return;
+        };
+        let Some(reason) = message.reason else {
+            return;
+        };
+        let retry_after = message
+            .retry_after_ms
+            .map(|value| core::DurationMs::from_millis(value.as_millis()));
+        self.apply_input(
+            Input::Event(CoreEvent::ReserveRefused {
+                service,
+                request_id,
+                generation,
+                peer: peer.clone(),
+                reason: proto::core_refusal(reason),
+                retry_after,
+            }),
+            None,
+        );
+    }
+
+    fn inbound_grant(&mut self, message: &Message, peer: &core::VerifiedPeer) {
+        let Some(service_proto) = &message.service else {
+            return;
+        };
+        let Ok(service) = core::ServiceName::new(service_proto.as_str()) else {
+            return;
+        };
+        let Some(request_id_proto) = &message.request_id else {
+            return;
+        };
+        let Ok(request_id) = proto::core_request_id(request_id_proto) else {
+            return;
+        };
+        let Some(instance) = &message.instance else {
+            return;
+        };
+        let Ok(generation) = proto::instance_generation(instance) else {
+            return;
+        };
+        let Some(session_proto) = &message.session else {
+            return;
+        };
+        let Ok(session_id) = proto::core_session_id(session_proto) else {
+            return;
+        };
+        let handshake = message
+            .handshake_limit_ms
+            .map(|value| Duration::from_millis(value.as_millis()))
+            .unwrap_or(Duration::from_secs(30));
+        let heartbeat = message
+            .heartbeat_ms
+            .map(|value| Duration::from_millis(value.as_millis()))
+            .unwrap_or(Duration::from_secs(20));
+        let lease = message
+            .lease_timeout_ms
+            .map(|value| Duration::from_millis(value.as_millis()))
+            .unwrap_or(Duration::from_secs(120));
+        let _ = lease;
+        self.grant_params.insert(
+            session_id.clone(),
+            GrantParams {
+                handshake_timeout: handshake,
+                heartbeat,
+            },
+        );
+        self.apply_input(
+            Input::Event(CoreEvent::ReserveGranted {
+                service,
+                request_id,
+                generation,
+                session_id,
+                peer: peer.clone(),
+            }),
+            None,
+        );
+    }
+
+    fn extract_inbound_sdp(
+        &mut self,
+        message: &Message,
+        session_id: &CoreSessionId,
+    ) -> Option<String> {
+        if let Some(sdp) = &message.sdp {
+            return Some(sdp.as_str().to_owned());
+        }
+        let fragment = message.sdp_fragment.as_ref()?;
+        let now = proto::now_ms();
+        let entry = self.sessions.get_mut(session_id)?;
+        if entry.reassembler.is_none() {
+            let proto_session = proto::proto_session_id(session_id).ok()?;
+            let deadline = now.saturating_add(entry.handshake_timeout.as_millis() as u64);
+            entry.reassembler = Some(SdpReassembler::new(
+                proto_session,
+                TimestampMs::from_millis(deadline),
+            ));
+        }
+        let reassembler = entry.reassembler.as_mut()?;
+        match reassembler.accept_fragment(TimestampMs::from_millis(now), fragment) {
+            Ok(Some(sdp)) => Some(sdp.as_str().to_owned()),
+            Ok(None) => None,
+            Err(error) => {
+                tracing::debug!(%error, "rejected SDP fragment");
+                None
+            }
+        }
+    }
+
+    fn first_fingerprint(message: &Message) -> Option<mxcat_rtc::DtlsFingerprint> {
+        let fingerprints = message.dtls_fingerprints.as_ref()?;
+        let first = fingerprints.first()?;
+        proto::rtc_fingerprint(first).ok()
+    }
+
+    fn inbound_rtc_offer(&mut self, message: &Message, peer: &core::VerifiedPeer) {
+        if !peer.is_verified() || !peer.is_approved() {
+            return;
+        }
+        let Some(session_proto) = &message.session else {
+            return;
+        };
+        let Ok(session_id) = proto::core_session_id(session_proto) else {
+            return;
+        };
+        let Some(attempt_proto) = &message.attempt else {
+            return;
+        };
+        let Ok(attempt_id) = core::AttemptId::new(attempt_proto.as_str()) else {
+            return;
+        };
+        let Some(expected_fingerprint) = Self::first_fingerprint(message) else {
+            return;
+        };
+        let Some(entry) = self.sessions.get(&session_id) else {
+            return;
+        };
+        if entry.role != SessionRoleKind::Listener || entry.peer != *peer.device_id() {
+            return;
+        }
+        if entry.cmd_tx.is_some() {
+            return;
+        }
+        let generation = entry.generation;
+        let service = entry.service.clone();
+        let peer_text = entry.peer.to_string();
+        let handshake_timeout = entry.handshake_timeout;
+        let Some(offer_sdp) = self.extract_inbound_sdp(message, &session_id) else {
+            return;
+        };
+        if let Some(entry) = self.sessions.get_mut(&session_id) {
+            entry.attempt_id = Some(attempt_id.clone());
+        }
+        self.apply_input(
+            Input::Event(CoreEvent::NegotiationStarted {
+                session_id: session_id.clone(),
+                generation,
+            }),
+            None,
+        );
+        let ice = self
+            .listeners
+            .get(&service)
+            .map(|listener| listener.spec.ice.clone())
+            .unwrap_or_default();
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        if let Some(entry) = self.sessions.get_mut(&session_id) {
+            entry.cmd_tx = Some(cmd_tx);
+        }
+        let init = ListenerInit {
+            session_id,
+            generation,
+            service,
+            peer: peer_text,
+            attempt_id,
+            offer_sdp,
+            expected_fingerprint,
+            handshake_timeout,
+            ice,
+        };
+        spawn_listener_driver(
+            self.backend.clone(),
+            self.rtc.clone(),
+            self.tx.clone(),
+            self.shutdown.child_token(),
+            init,
+            cmd_rx,
+        );
+    }
+
+    fn inbound_rtc_answer(&mut self, message: &Message, peer: &core::VerifiedPeer) {
+        if !peer.is_verified() || !peer.is_approved() {
+            return;
+        }
+        let Some(session_proto) = &message.session else {
+            return;
+        };
+        let Ok(session_id) = proto::core_session_id(session_proto) else {
+            return;
+        };
+        let Some(expected_fingerprint) = Self::first_fingerprint(message) else {
+            return;
+        };
+        let Some(entry) = self.sessions.get(&session_id) else {
+            return;
+        };
+        if entry.role != SessionRoleKind::Connector || entry.peer != *peer.device_id() {
+            return;
+        }
+        let Some(sdp) = self.extract_inbound_sdp(message, &session_id) else {
+            return;
+        };
+        if let Some(entry) = self.sessions.get(&session_id)
+            && let Some(tx) = &entry.cmd_tx
+        {
+            let _ = tx.try_send(SessionCmd::RemoteAnswer {
+                sdp,
+                expected_fingerprint,
+            });
+        }
+    }
+
+    fn inbound_ice(&mut self, message: &Message, peer: &core::VerifiedPeer) {
+        if !peer.is_verified() || !peer.is_approved() {
+            return;
+        }
+        let Some(session_proto) = &message.session else {
+            return;
+        };
+        let Ok(session_id) = proto::core_session_id(session_proto) else {
+            return;
+        };
+        let Some(attempt_proto) = &message.attempt else {
+            return;
+        };
+        let Some(entry) = self.sessions.get(&session_id) else {
+            return;
+        };
+        if entry.peer != *peer.device_id() {
+            return;
+        }
+        if entry.ice_batch.is_none()
+            && let Some(entry) = self.sessions.get_mut(&session_id)
+        {
+            entry.ice_batch = Some(IceBatchState::new(
+                session_proto.clone(),
+                attempt_proto.clone(),
+            ));
+        }
+        let valid = self
+            .sessions
+            .get_mut(&session_id)
+            .and_then(|entry| entry.ice_batch.as_mut())
+            .map(|batch| batch.accept(message).is_ok())
+            .unwrap_or(false);
+        if !valid {
+            return;
+        }
+        if message.kind != MessageKind::Ice {
+            return;
+        }
+        let Some(candidates) = &message.candidates else {
+            return;
+        };
+        let Some(entry) = self.sessions.get(&session_id) else {
+            return;
+        };
+        let rtc_generation = mxcat_rtc::Generation::new(entry.generation.get());
+        let remote: Vec<mxcat_rtc::RemoteCandidate> = candidates
+            .iter()
+            .map(|candidate| mxcat_rtc::RemoteCandidate {
+                version: mxcat_rtc::SIGNAL_VERSION,
+                generation: rtc_generation,
+                candidate: mxcat_rtc::CandidateInit {
+                    candidate: candidate.as_str().to_owned(),
+                    ..mxcat_rtc::CandidateInit::default()
+                },
+            })
+            .collect();
+        if let Some(entry) = self.sessions.get(&session_id)
+            && let Some(tx) = &entry.cmd_tx
+        {
+            let _ = tx.try_send(SessionCmd::RemoteCandidates { candidates: remote });
+        }
+    }
+
+    fn inbound_close(&mut self, message: &Message, peer: &core::VerifiedPeer) {
+        if !peer.is_verified() || !peer.is_approved() {
+            return;
+        }
+        let Some(session_proto) = &message.session else {
+            return;
+        };
+        let Ok(session_id) = proto::core_session_id(session_proto) else {
+            return;
+        };
+        let Some(entry) = self.sessions.get(&session_id) else {
+            return;
+        };
+        if entry.peer != *peer.device_id() {
+            return;
+        }
+        let generation = entry.generation;
+        match entry.role {
+            SessionRoleKind::Listener => {
+                self.apply_input(
+                    Input::Event(CoreEvent::ExplicitClose {
+                        session_id,
+                        generation,
+                    }),
+                    None,
+                );
+            }
+            SessionRoleKind::Connector => {
+                if let Some(entry) = self.sessions.remove(&session_id) {
+                    if let Some(tx) = entry.cmd_tx {
+                        let _ = tx.try_send(SessionCmd::Close);
+                    }
+                    self.finish_job(
+                        &entry.daemon_job_id,
+                        Err(EngineError::Negotiation("session closed by peer".into())
+                            .to_ipc_error()),
+                    );
+                }
+            }
+        }
+    }
+
+    fn handle_inbound_enrollment(&mut self, inbound: InboundEnrollment) {
+        if !inbound.verified {
+            return;
+        }
+        let now = proto::now_ms();
+        if inbound
+            .message
+            .validate_freshness(TimestampMs::from_millis(now))
+            .is_err()
+        {
+            return;
+        }
+        if inbound.message.kind != EnrollmentKind::EnrollmentRequest {
+            return;
+        }
+        let Some(requester_device) = inbound.message.requester_device.as_ref() else {
+            return;
+        };
+        let Some(requester_key) = inbound.message.requester_key.as_ref() else {
+            return;
+        };
+        let Some(approver) = inbound.message.approver.as_ref() else {
+            return;
+        };
+        if inbound.message.single_use != Some(true) {
+            return;
+        }
+        if requester_device.as_str() != inbound.sender_device {
+            return;
+        }
+        if let Ok(key) = mxcat_matrix::identity::DeviceKey::parse(requester_key.as_str())
+            && !inbound.sender_key_fingerprint.is_empty()
+            && key.short_fingerprint() != inbound.sender_key_fingerprint
+        {
+            return;
+        }
+        let requester_keyfingerprint =
+            mxcat_matrix::identity::DeviceKey::parse(requester_key.as_str())
+                .map(|key| key.short_fingerprint())
+                .unwrap_or_else(|_| inbound.sender_key_fingerprint.clone());
+        let (request_id, challenge, confirmation_phrase, boot_generation, requester_key_text) = {
+            let mut auth = self.auth.lock().expect("auth mutex poisoned");
+            if auth.credentials().is_err() {
+                return;
+            }
+            let own = auth.own_device_id();
+            let approver_allowed =
+                own.as_deref() == Some(approver.as_str()) || auth.is_approver(approver.as_str());
+            if !approver_allowed {
+                return;
+            }
+            if auth
+                .admit_enrollment_request(requester_device.as_str(), now)
+                .is_err()
+            {
+                return;
+            }
+            let pending = PendingApproval {
+                request_id: String::new(),
+                requester_device: requester_device.as_str().to_owned(),
+                requester_key: requester_key.as_str().to_owned(),
+                requester_key_fingerprint: requester_keyfingerprint,
+                approver_device: approver.as_str().to_owned(),
+                challenge: String::new(),
+                confirmation_phrase: String::new(),
+                created_at_ms: now,
+                expires_at_ms: now,
+            };
+            let request_id = match auth.insert_pending_request(pending, now) {
+                Ok(id) => id,
+                Err(_) => return,
+            };
+            let Some(stored) = auth.pending_requests.get(&request_id) else {
+                return;
+            };
+            (
+                request_id,
+                stored.challenge.clone(),
+                stored.confirmation_phrase.clone(),
+                auth.boot_generation,
+                stored.requester_key.clone(),
+            )
+        };
+        let Ok(request_id_proto) = mxcat_protocol::RequestId::new(&request_id) else {
+            return;
+        };
+        let Ok(challenge_proto) = mxcat_protocol::ChallengeId::new(&challenge) else {
+            return;
+        };
+        let Ok(key_proto) = mxcat_protocol::PeerKey::new(&requester_key_text) else {
+            return;
+        };
+        let Ok(phrase_proto) = mxcat_protocol::ConfirmationPhrase::new(&confirmation_phrase) else {
+            return;
+        };
+        let Ok(requester_proto) = proto::proto_device(requester_device.as_str()) else {
+            return;
+        };
+        let Ok(approver_proto) = proto::proto_device(approver.as_str()) else {
+            return;
+        };
+        let Ok(id) = proto::new_message_id() else {
+            return;
+        };
+        let challenge_message = EnrollmentMessage {
+            v: mxcat_protocol::PROTOCOL_VERSION,
+            kind: EnrollmentKind::EnrollmentChallenge,
+            id,
+            to: requester_proto.clone(),
+            sent_ms: TimestampMs::from_millis(now),
+            ttl_ms: mxcat_protocol::DurationMs::from_millis(proto::DEFAULT_ENROLLMENT_TTL_MS),
+            request_id: Some(request_id_proto),
+            instance: Some(instance_from_boot_generation(boot_generation)),
+            challenge: Some(challenge_proto),
+            requester_device: Some(requester_proto),
+            requester_key: Some(key_proto),
+            approver: Some(approver_proto.clone()),
+            confirmation_phrase: Some(phrase_proto),
+            single_use: Some(true),
+        };
+        if challenge_message.validate().is_ok() {
+            self.spawn_send_enrollment(requester_device.as_str(), challenge_message.clone());
+            if approver.as_str() != requester_device.as_str() {
+                let own = {
+                    let auth = self.auth.lock().expect("auth mutex poisoned");
+                    auth.own_device_id()
+                };
+                if own.as_deref() != Some(approver.as_str()) {
+                    let mut approver_message = challenge_message;
+                    approver_message.to = approver_proto;
+                    if approver_message.validate().is_ok() {
+                        self.spawn_send_enrollment(approver.as_str(), approver_message);
+                    }
+                }
+            }
+        }
+    }
+
+    fn spawn_send_enrollment(&self, recipient: &str, message: EnrollmentMessage) {
+        let backend = self.backend.clone();
+        let recipient = recipient.to_owned();
+        tokio::spawn(async move {
+            if let Err(error) = backend.send_enrollment(&recipient, message).await {
+                tracing::debug!(%error, "enrollment send failed");
+            }
+        });
+    }
+}
+
+fn instance_from_boot_generation(value: u64) -> mxcat_protocol::InstanceId {
+    let mut bytes = [0u8; 16];
+    bytes[8..].copy_from_slice(&value.to_be_bytes());
+    mxcat_protocol::InstanceId::new(&hex::encode(bytes)).expect("encoded instance id")
+}
+
+fn spawn_inbound_driver(
+    backend: SharedBackend,
+    shutdown: CancellationToken,
+    tx: mpsc::Sender<ActorMsg>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut previous_error = false;
+        loop {
+            let result = tokio::select! {
+                biased;
+                () = shutdown.cancelled() => break,
+                result = backend.next_inbound() => result,
+            };
+            match result {
+                Ok(Some(event)) => {
+                    previous_error = false;
+                    if tx.send(ActorMsg::Inbound(event)).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => {
+                    tokio::select! {
+                        () = shutdown.cancelled() => break,
+                        () = tokio::time::sleep(Duration::from_millis(50)) => {}
+                    }
+                }
+                Err(error) => {
+                    let unavailable = matches!(error, EngineError::BackendUnavailable(_));
+                    if !unavailable && !previous_error {
+                        let _ = tx.send(ActorMsg::InboundFailed(error.to_string())).await;
+                    }
+                    previous_error = true;
+                    let delay = if unavailable { 250 } else { 50 };
+                    tokio::select! {
+                        () = shutdown.cancelled() => break,
+                        () = tokio::time::sleep(Duration::from_millis(delay)) => {}
+                    }
+                }
+            }
+        }
+    })
+}
+
+async fn create_rtc_peer(
+    backend: &SharedBackend,
+    rtc: &SharedRtcBackend,
+    role: RtcRole,
+    session_id: &CoreSessionId,
+    generation: CoreGeneration,
+    ice: &core::IcePolicy,
+) -> Result<Arc<dyn RtcPeer>, EngineError> {
+    let network_policy = proto::rtc_network_policy(ice)?;
+    let turn_credentials = if ice.turn() == core::TurnMode::Matrix {
+        match backend.turn_credentials().await {
+            Ok(credentials) => Some(credentials),
+            Err(error) => {
+                if ice.is_relay_only() {
+                    return Err(error);
+                }
+                tracing::warn!(%error, "Matrix TURN unavailable; continuing without relay");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let request = RtcSessionRequest {
+        role,
+        session_id: session_id.to_string(),
+        generation,
+        network_policy,
+        limits: mxcat_rtc::SessionLimits::default(),
+        turn_credentials,
+    };
+    rtc.create_session(request).await
+}
+
+async fn send_control(
+    channel: &Arc<dyn super::rtc::RtcChannel>,
+    message: &ControlMessage,
+) -> Result<(), EngineError> {
+    let bytes = message
+        .encode()
+        .map_err(|err| EngineError::Protocol(err.to_string()))?;
+    channel.send(bytes).await
+}
+
+#[derive(Clone)]
+struct SessionSender(mpsc::Sender<ActorMsg>);
+
+impl SessionSender {
+    async fn send(&self, msg: SessionMsg) -> Result<(), ()> {
+        self.0.send(ActorMsg::Session(msg)).await.map_err(|_| ())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_candidate_pump(
+    peer: Arc<dyn RtcPeer>,
+    backend: SharedBackend,
+    tx: SessionSender,
+    cancel: CancellationToken,
+    to: String,
+    service: core::ServiceName,
+    session_id: CoreSessionId,
+    generation: CoreGeneration,
+    attempt_id: core::AttemptId,
+) {
+    tokio::spawn(async move {
+        loop {
+            let event = tokio::select! {
+                biased;
+                () = cancel.cancelled() => break,
+                event = peer.next_signaling_event() => event,
+            };
+            let event = match event {
+                Ok(event) => event,
+                Err(error) => {
+                    if !cancel.is_cancelled() {
+                        let _ = tx
+                            .send(SessionMsg::NegotiationFailed {
+                                session_id: session_id.clone(),
+                                generation,
+                                detail: error.to_string(),
+                            })
+                            .await;
+                    }
+                    break;
+                }
+            };
+            let now = proto::now_ms();
+            match event {
+                mxcat_rtc::SignalingEvent::LocalCandidate(candidate) => {
+                    if candidate.candidate.candidate.is_empty() {
+                        continue;
+                    }
+                    let message = proto::message_ice(
+                        &to,
+                        &service,
+                        &session_id,
+                        &attempt_id,
+                        candidate.generation.get(),
+                        &candidate.candidate.candidate,
+                        now,
+                    );
+                    match message {
+                        Ok(message) => {
+                            if let Err(error) = backend.send_protocol(&to, message).await {
+                                let _ = tx
+                                    .send(SessionMsg::NegotiationFailed {
+                                        session_id: session_id.clone(),
+                                        generation,
+                                        detail: error.to_string(),
+                                    })
+                                    .await;
+                                break;
+                            }
+                        }
+                        Err(error) => {
+                            tracing::debug!(%error, "dropping invalid local ICE candidate");
+                        }
+                    }
+                }
+                mxcat_rtc::SignalingEvent::IceGatheringComplete {
+                    generation: rtc_generation,
+                } => {
+                    if let Ok(message) = proto::message_ice_done(
+                        &to,
+                        &service,
+                        &session_id,
+                        &attempt_id,
+                        rtc_generation.get(),
+                        now,
+                    ) {
+                        let _ = backend.send_protocol(&to, message).await;
+                    }
+                    break;
+                }
+                mxcat_rtc::SignalingEvent::IceCandidateError { error_text, .. } => {
+                    let _ = tx
+                        .send(SessionMsg::NegotiationFailed {
+                            session_id: session_id.clone(),
+                            generation,
+                            detail: format!("ICE candidate error: {error_text}"),
+                        })
+                        .await;
+                    break;
+                }
+            }
+        }
+    });
+}
+
+fn spawn_connector_driver(
+    backend: SharedBackend,
+    rtc: SharedRtcBackend,
+    tx: mpsc::Sender<ActorMsg>,
+    shutdown: CancellationToken,
+    init: ConnectorInit,
+    cmd_rx: mpsc::Receiver<SessionCmd>,
+) {
+    tokio::spawn(async move {
+        run_connector_driver(backend, rtc, tx, shutdown, init, cmd_rx).await;
+    });
+}
+
+async fn run_connector_driver(
+    backend: SharedBackend,
+    rtc: SharedRtcBackend,
+    tx: mpsc::Sender<ActorMsg>,
+    shutdown: CancellationToken,
+    init: ConnectorInit,
+    mut cmd_rx: mpsc::Receiver<SessionCmd>,
+) {
+    let tx = SessionSender(tx);
+    let cancel = shutdown.child_token();
+    let session_id = init.session_id.clone();
+    let generation = init.generation;
+    let fail = |tx: &SessionSender, session_id: CoreSessionId, detail: String| {
+        let tx = tx.clone();
+        async move {
+            let _ = tx
+                .send(SessionMsg::NegotiationFailed {
+                    session_id,
+                    generation,
+                    detail,
+                })
+                .await;
+        }
+    };
+    let peer = match create_rtc_peer(
+        &backend,
+        &rtc,
+        RtcRole::Connector,
+        &session_id,
+        generation,
+        &init.ice,
+    )
+    .await
+    {
+        Ok(peer) => peer,
+        Err(error) => {
+            fail(&tx, session_id.clone(), error.to_string()).await;
+            return;
+        }
+    };
+    let offer = match peer.create_offer().await {
+        Ok(offer) => offer,
+        Err(error) => {
+            fail(&tx, session_id.clone(), error.to_string()).await;
+            let _ = peer.close().await;
+            return;
+        }
+    };
+    let now = proto::now_ms();
+    let messages = match proto::messages_rtc_description(
+        &init.peer_device,
+        MessageKind::RtcOffer,
+        &init.service,
+        &init.session_id,
+        &init.attempt_id,
+        &offer,
+        now,
+    ) {
+        Ok(messages) => messages,
+        Err(error) => {
+            fail(&tx, session_id.clone(), error.to_string()).await;
+            let _ = peer.close().await;
+            return;
+        }
+    };
+    for message in messages {
+        if let Err(error) = backend.send_protocol(&init.peer_device, message).await {
+            fail(&tx, session_id.clone(), error.to_string()).await;
+            let _ = peer.close().await;
+            return;
+        }
+    }
+    spawn_candidate_pump(
+        peer.clone(),
+        backend.clone(),
+        tx.clone(),
+        cancel.clone(),
+        init.peer_device.clone(),
+        init.service.clone(),
+        init.session_id.clone(),
+        generation,
+        init.attempt_id.clone(),
+    );
+    let deadline = tokio::time::Instant::now() + init.handshake_timeout;
+    let answer = loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                let _ = peer.close().await;
+                return;
+            }
+            command = cmd_rx.recv() => match command {
+                Some(SessionCmd::RemoteAnswer { sdp, expected_fingerprint }) => {
+                    break (sdp, expected_fingerprint);
+                }
+                Some(SessionCmd::Close) | None => {
+                    let _ = peer.close().await;
+                    return;
+                }
+                Some(_) => {}
+            },
+            () = tokio::time::sleep_until(deadline) => {
+                fail(&tx, session_id.clone(), "timed out waiting for RTC answer".into()).await;
+                let _ = peer.close().await;
+                return;
+            }
+        }
+    };
+    let remote = mxcat_rtc::RemoteDescription {
+        version: mxcat_rtc::SIGNAL_VERSION,
+        generation: mxcat_rtc::Generation::new(generation.get()),
+        sdp_type: mxcat_rtc::SdpType::Answer,
+        sdp: answer.0,
+    };
+    if let Err(error) = peer.accept_remote_description(&remote, &answer.1).await {
+        fail(&tx, session_id.clone(), error.to_string()).await;
+        let _ = peer.close().await;
+        return;
+    }
+    let connected = tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(EngineError::Negotiation("session cancelled".into())),
+        result = tokio::time::timeout_at(deadline, peer.wait_connected()) => match result {
+            Ok(result) => result,
+            Err(_) => Err(EngineError::Negotiation("handshake timed out".into())),
+        },
+    };
+    if let Err(error) = connected {
+        fail(&tx, session_id.clone(), error.to_string()).await;
+        let _ = peer.close().await;
+        return;
+    }
+    if !peer.fingerprint_verified() {
+        fail(
+            &tx,
+            session_id.clone(),
+            "remote DTLS fingerprint is not verified".into(),
+        )
+        .await;
+        let _ = peer.close().await;
+        return;
+    }
+    let path = peer
+        .path_kind()
+        .await
+        .unwrap_or_else(|_| "unknown".to_owned());
+    let _ = tx
+        .send(SessionMsg::Connected {
+            session_id: session_id.clone(),
+            generation,
+            path: path.clone(),
+            dtls_bound: true,
+        })
+        .await;
+    let control = tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            let _ = peer.close().await;
+            return;
+        }
+        result = tokio::time::timeout_at(deadline, peer.control_channel()) => match result {
+            Ok(result) => result,
+            Err(_) => Err(EngineError::Negotiation("control channel timed out".into())),
+        },
+    };
+    let control = match control {
+        Ok(control) => control,
+        Err(error) => {
+            fail(&tx, session_id.clone(), error.to_string()).await;
+            let _ = peer.close().await;
+            return;
+        }
+    };
+    let hello = match ControlMessage::hello(
+        &init.session_id,
+        generation,
+        core::AuthorizationMethod::DEVICE_V1_ID,
+        mxcat_core::MAX_STREAMS_PER_SESSION as u32,
+        mxcat_core::INITIAL_RECEIVE_CREDIT_BYTES,
+    ) {
+        Ok(hello) => hello,
+        Err(error) => {
+            fail(&tx, session_id.clone(), error.to_string()).await;
+            let _ = peer.close().await;
+            return;
+        }
+    };
+    if let Err(error) = send_control(&control, &hello).await {
+        fail(&tx, session_id.clone(), error.to_string()).await;
+        let _ = peer.close().await;
+        return;
+    }
+    let ready = loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                let _ = peer.close().await;
+                return;
+            }
+            command = cmd_rx.recv() => match command {
+                Some(SessionCmd::Close) | None => {
+                    let _ = peer.close().await;
+                    return;
+                }
+                Some(SessionCmd::SendPong { nonce }) => {
+                    if let Ok(message) = ControlMessage::heartbeat(true, &session_id, generation, &nonce) {
+                        let _ = send_control(&control, &message).await;
+                    }
+                }
+                Some(_) => {}
+            },
+            received = control.recv() => match received {
+                Ok(Some(bytes)) => match ControlMessage::decode(&bytes) {
+                    Ok(message) => {
+                        if validate_binding(&message, &session_id, generation).is_err() {
+                            fail(&tx, session_id.clone(), "control message binding mismatch".into()).await;
+                            let _ = peer.close().await;
+                            return;
+                        }
+                        match message {
+                            ControlMessage::Ready { .. } => break message,
+                            ControlMessage::Ping { nonce, .. } => {
+                                if let Ok(reply) = ControlMessage::heartbeat(true, &session_id, generation, &nonce) {
+                                    let _ = send_control(&control, &reply).await;
+                                }
+                            }
+                            _ => {
+                                fail(&tx, session_id.clone(), "unexpected control message before READY".into()).await;
+                                let _ = peer.close().await;
+                                return;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        fail(&tx, session_id.clone(), error.to_string()).await;
+                        let _ = peer.close().await;
+                        return;
+                    }
+                },
+                Ok(None) => {
+                    let _ = tx.send(SessionMsg::ControlClosed { session_id: session_id.clone(), generation, explicit: false }).await;
+                    let _ = peer.close().await;
+                    return;
+                }
+                Err(error) => {
+                    fail(&tx, session_id.clone(), error.to_string()).await;
+                    let _ = peer.close().await;
+                    return;
+                }
+            },
+            () = tokio::time::sleep_until(deadline) => {
+                fail(&tx, session_id.clone(), "timed out waiting for READY".into()).await;
+                let _ = peer.close().await;
+                return;
+            }
+        }
+    };
+    let _ = ready;
+    let _ = tx
+        .send(SessionMsg::Ready {
+            session_id: session_id.clone(),
+            generation,
+            path: path.clone(),
+        })
+        .await;
+    if let Err(error) = peer.admit_streams().await {
+        fail(&tx, session_id.clone(), error.to_string()).await;
+        let _ = peer.close().await;
+        return;
+    }
+    let stats = Arc::new(StreamByteStats::default());
+    let mut tcp_session: Option<Arc<ConnectorSession>> = None;
+    let mut session_watcher: Option<tokio::task::JoinHandle<()>> = None;
+    let heartbeat_every = init.heartbeat.max(Duration::from_millis(10));
+    let mut heartbeat_interval = tokio::time::interval(heartbeat_every);
+    let _ = heartbeat_interval.tick().await;
+    let mut stats_interval = tokio::time::interval(Duration::from_millis(40));
+    stats_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => break,
+            command = cmd_rx.recv() => match command {
+                Some(SessionCmd::ConnectorReady { auth, listener, config }) => {
+                    let transport: Arc<dyn mxcat_tcp::StreamTransport> =
+                        Arc::new(RtcStreamTransport::new(peer.clone(), stats.clone()));
+                    match ConnectorSession::new(
+                        transport,
+                        listener,
+                        auth,
+                        generation,
+                        ConnectorOptions::new(config),
+                    ) {
+                        Ok(session) => {
+                            let local_addr = session.local_addr();
+                            let session = Arc::new(session);
+                            tcp_session = Some(session.clone());
+                            let _ = tx
+                                .send(SessionMsg::TcpStarted {
+                                    session_id: session_id.clone(),
+                                    generation,
+                                    local_addr: Some(local_addr),
+                                })
+                                .await;
+                            let watcher_tx = tx.clone();
+                            let watcher_session_id = session_id.clone();
+                            session_watcher = Some(tokio::spawn(async move {
+                                let reason = session.wait_stopped().await;
+                                let _ = watcher_tx
+                                    .send(SessionMsg::TcpStopped {
+                                        session_id: watcher_session_id,
+                                        generation,
+                                        reason: format!("{reason:?}"),
+                                    })
+                                    .await;
+                            }));
+                        }
+                        Err(error) => {
+                            fail(&tx, session_id.clone(), error.to_string()).await;
+                            break;
+                        }
+                    }
+                }
+                Some(SessionCmd::Close) | None => break,
+                Some(SessionCmd::SendPong { nonce }) => {
+                    if let Ok(message) = ControlMessage::heartbeat(true, &session_id, generation, &nonce) {
+                        let _ = send_control(&control, &message).await;
+                    }
+                }
+                Some(_) => {}
+            },
+            received = control.recv() => match received {
+                Ok(Some(bytes)) => match ControlMessage::decode(&bytes) {
+                    Ok(message) => {
+                        if validate_binding(&message, &session_id, generation).is_err() {
+                            fail(&tx, session_id.clone(), "control message binding mismatch".into()).await;
+                            break;
+                        }
+                        match message {
+                            ControlMessage::Ping { nonce, .. } => {
+                                if let Ok(reply) = ControlMessage::heartbeat(true, &session_id, generation, &nonce) {
+                                    let _ = send_control(&control, &reply).await;
+                                }
+                            }
+                            ControlMessage::Pong { .. } => {}
+                            ControlMessage::Close { .. } => {
+                                let _ = tx.send(SessionMsg::ControlClosed { session_id: session_id.clone(), generation, explicit: true }).await;
+                                break;
+                            }
+                            _ => {
+                                fail(&tx, session_id.clone(), "unexpected control message".into()).await;
+                                break;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        fail(&tx, session_id.clone(), error.to_string()).await;
+                        break;
+                    }
+                },
+                Ok(None) => {
+                    let _ = tx.send(SessionMsg::ControlClosed { session_id: session_id.clone(), generation, explicit: false }).await;
+                    break;
+                }
+                Err(error) => {
+                    fail(&tx, session_id.clone(), error.to_string()).await;
+                    break;
+                }
+            },
+            _ = heartbeat_interval.tick() => {
+                if tcp_session.is_some() {
+                    let nonce = match proto::random_hex_16() {
+                        Ok(nonce) => nonce,
+                        Err(_) => continue,
+                    };
+                    if let Ok(message) = ControlMessage::heartbeat(false, &session_id, generation, &nonce)
+                        && let Err(error) = send_control(&control, &message).await
+                    {
+                        tracing::debug!(%error, "connector heartbeat send failed");
+                        break;
+                    }
+                }
+            }
+            _ = stats_interval.tick() => {
+                if let Some(session) = &tcp_session {
+                    let _ = tx
+                        .send(SessionMsg::Stats {
+                            session_id: session_id.clone(),
+                            generation,
+                            streams: session.active_streams() as u32,
+                            bytes_in: stats.bytes_in(),
+                            bytes_out: stats.bytes_out(),
+                        })
+                        .await;
+                }
+            }
+        }
+    }
+    if let Some(session) = tcp_session {
+        session.shutdown().await;
+    }
+    if let Some(watcher) = session_watcher {
+        watcher.abort();
+    }
+    let _ = send_control(
+        &control,
+        &ControlMessage::close(&session_id, generation).unwrap_or(ControlMessage::Close {
+            v: 1,
+            session: session_id.to_string(),
+            instance: proto::generation_instance(generation).to_string(),
+        }),
+    )
+    .await;
+    let _ = control.close().await;
+    let _ = peer.close().await;
+    cancel.cancel();
+}
+
+fn spawn_listener_driver(
+    backend: SharedBackend,
+    rtc: SharedRtcBackend,
+    tx: mpsc::Sender<ActorMsg>,
+    shutdown: CancellationToken,
+    init: ListenerInit,
+    cmd_rx: mpsc::Receiver<SessionCmd>,
+) {
+    tokio::spawn(async move {
+        run_listener_driver(backend, rtc, tx, shutdown, init, cmd_rx).await;
+    });
+}
+
+async fn run_listener_driver(
+    backend: SharedBackend,
+    rtc: SharedRtcBackend,
+    tx: mpsc::Sender<ActorMsg>,
+    shutdown: CancellationToken,
+    init: ListenerInit,
+    mut cmd_rx: mpsc::Receiver<SessionCmd>,
+) {
+    let tx = SessionSender(tx);
+    let cancel = shutdown.child_token();
+    let session_id = init.session_id.clone();
+    let generation = init.generation;
+    let fail = |tx: &SessionSender, session_id: CoreSessionId, detail: String| {
+        let tx = tx.clone();
+        async move {
+            let _ = tx
+                .send(SessionMsg::NegotiationFailed {
+                    session_id,
+                    generation,
+                    detail,
+                })
+                .await;
+        }
+    };
+    let peer = match create_rtc_peer(
+        &backend,
+        &rtc,
+        RtcRole::Listener,
+        &session_id,
+        generation,
+        &init.ice,
+    )
+    .await
+    {
+        Ok(peer) => peer,
+        Err(error) => {
+            fail(&tx, session_id.clone(), error.to_string()).await;
+            return;
+        }
+    };
+    let remote = mxcat_rtc::RemoteDescription {
+        version: mxcat_rtc::SIGNAL_VERSION,
+        generation: mxcat_rtc::Generation::new(generation.get()),
+        sdp_type: mxcat_rtc::SdpType::Offer,
+        sdp: init.offer_sdp.clone(),
+    };
+    let answer = match peer
+        .accept_remote_description(&remote, &init.expected_fingerprint)
+        .await
+    {
+        Ok(Some(answer)) => answer,
+        Ok(None) => {
+            fail(
+                &tx,
+                session_id.clone(),
+                "listener RTC produced no answer".into(),
+            )
+            .await;
+            let _ = peer.close().await;
+            return;
+        }
+        Err(error) => {
+            fail(&tx, session_id.clone(), error.to_string()).await;
+            let _ = peer.close().await;
+            return;
+        }
+    };
+    let now = proto::now_ms();
+    let messages = match proto::messages_rtc_description(
+        &init.peer,
+        MessageKind::RtcAnswer,
+        &init.service,
+        &init.session_id,
+        &init.attempt_id,
+        &answer,
+        now,
+    ) {
+        Ok(messages) => messages,
+        Err(error) => {
+            fail(&tx, session_id.clone(), error.to_string()).await;
+            let _ = peer.close().await;
+            return;
+        }
+    };
+    for message in messages {
+        if let Err(error) = backend.send_protocol(&init.peer, message).await {
+            fail(&tx, session_id.clone(), error.to_string()).await;
+            let _ = peer.close().await;
+            return;
+        }
+    }
+    spawn_candidate_pump(
+        peer.clone(),
+        backend.clone(),
+        tx.clone(),
+        cancel.clone(),
+        init.peer.clone(),
+        init.service.clone(),
+        init.session_id.clone(),
+        generation,
+        init.attempt_id.clone(),
+    );
+    let deadline = tokio::time::Instant::now() + init.handshake_timeout;
+    let connected = tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(EngineError::Negotiation("session cancelled".into())),
+        result = tokio::time::timeout_at(deadline, peer.wait_connected()) => match result {
+            Ok(result) => result,
+            Err(_) => Err(EngineError::Negotiation("handshake timed out".into())),
+        },
+    };
+    if let Err(error) = connected {
+        fail(&tx, session_id.clone(), error.to_string()).await;
+        let _ = peer.close().await;
+        return;
+    }
+    if !peer.fingerprint_verified() {
+        fail(
+            &tx,
+            session_id.clone(),
+            "remote DTLS fingerprint is not verified".into(),
+        )
+        .await;
+        let _ = peer.close().await;
+        return;
+    }
+    let path = peer
+        .path_kind()
+        .await
+        .unwrap_or_else(|_| "unknown".to_owned());
+    let _ = tx
+        .send(SessionMsg::Connected {
+            session_id: session_id.clone(),
+            generation,
+            path,
+            dtls_bound: true,
+        })
+        .await;
+    let control = tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            let _ = peer.close().await;
+            return;
+        }
+        result = tokio::time::timeout_at(deadline, peer.control_channel()) => match result {
+            Ok(result) => result,
+            Err(_) => Err(EngineError::Negotiation("control channel timed out".into())),
+        },
+    };
+    let control = match control {
+        Ok(control) => control,
+        Err(error) => {
+            fail(&tx, session_id.clone(), error.to_string()).await;
+            let _ = peer.close().await;
+            return;
+        }
+    };
+    let hello = loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                let _ = peer.close().await;
+                return;
+            }
+            command = cmd_rx.recv() => match command {
+                Some(SessionCmd::Close) | None => {
+                    let _ = peer.close().await;
+                    return;
+                }
+                Some(_) => {}
+            },
+            received = control.recv() => match received {
+                Ok(Some(bytes)) => match ControlMessage::decode(&bytes) {
+                    Ok(message) => {
+                        if validate_binding(&message, &session_id, generation).is_err() {
+                            fail(&tx, session_id.clone(), "control message binding mismatch".into()).await;
+                            let _ = peer.close().await;
+                            return;
+                        }
+                        match message {
+                            ControlMessage::Hello { method, max_streams, initial_receive_credit, .. } => {
+                                break (method, max_streams, initial_receive_credit);
+                            }
+                            ControlMessage::Close { .. } => {
+                                let _ = tx.send(SessionMsg::ControlClosed { session_id: session_id.clone(), generation, explicit: true }).await;
+                                let _ = peer.close().await;
+                                return;
+                            }
+                            _ => {
+                                fail(&tx, session_id.clone(), "expected HELLO on control channel".into()).await;
+                                let _ = peer.close().await;
+                                return;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        fail(&tx, session_id.clone(), error.to_string()).await;
+                        let _ = peer.close().await;
+                        return;
+                    }
+                },
+                Ok(None) => {
+                    let _ = tx.send(SessionMsg::ControlClosed { session_id: session_id.clone(), generation, explicit: false }).await;
+                    let _ = peer.close().await;
+                    return;
+                }
+                Err(error) => {
+                    fail(&tx, session_id.clone(), error.to_string()).await;
+                    let _ = peer.close().await;
+                    return;
+                }
+            },
+            () = tokio::time::sleep_until(deadline) => {
+                fail(&tx, session_id.clone(), "timed out waiting for HELLO".into()).await;
+                let _ = peer.close().await;
+                return;
+            }
+        }
+    };
+    let _ = (hello.1, hello.2);
+    let dtls_bound = peer.fingerprint_verified();
+    let _ = tx
+        .send(SessionMsg::Hello {
+            session_id: session_id.clone(),
+            generation,
+            method: hello.0,
+            dtls_bound,
+        })
+        .await;
+    let listener_ready = loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                let _ = peer.close().await;
+                return;
+            }
+            command = cmd_rx.recv() => match command {
+                Some(SessionCmd::ListenerReady {
+                    max_streams,
+                    initial_receive_credit,
+                    auth,
+                    bind,
+                    pin,
+                    peer_ip,
+                    config,
+                }) => break (max_streams, initial_receive_credit, auth, bind, pin, peer_ip, config),
+                Some(SessionCmd::Close) | None => {
+                    let _ = peer.close().await;
+                    return;
+                }
+                Some(SessionCmd::SendPing { nonce }) => {
+                    if let Ok(message) = ControlMessage::heartbeat(false, &session_id, generation, &nonce) {
+                        let _ = send_control(&control, &message).await;
+                    }
+                }
+                Some(SessionCmd::SendPong { nonce }) => {
+                    if let Ok(message) = ControlMessage::heartbeat(true, &session_id, generation, &nonce) {
+                        let _ = send_control(&control, &message).await;
+                    }
+                }
+                Some(_) => {}
+            },
+            received = control.recv() => match received {
+                Ok(Some(bytes)) => match ControlMessage::decode(&bytes) {
+                    Ok(message) => {
+                        if validate_binding(&message, &session_id, generation).is_err() {
+                            fail(&tx, session_id.clone(), "control message binding mismatch".into()).await;
+                            let _ = peer.close().await;
+                            return;
+                        }
+                        match message {
+                            ControlMessage::Close { .. } => {
+                                let _ = tx.send(SessionMsg::ControlClosed { session_id: session_id.clone(), generation, explicit: true }).await;
+                                let _ = peer.close().await;
+                                return;
+                            }
+                            _ => {
+                                fail(&tx, session_id.clone(), "control message before authorization".into()).await;
+                                let _ = peer.close().await;
+                                return;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        fail(&tx, session_id.clone(), error.to_string()).await;
+                        let _ = peer.close().await;
+                        return;
+                    }
+                },
+                Ok(None) => {
+                    let _ = tx.send(SessionMsg::ControlClosed { session_id: session_id.clone(), generation, explicit: false }).await;
+                    let _ = peer.close().await;
+                    return;
+                }
+                Err(error) => {
+                    fail(&tx, session_id.clone(), error.to_string()).await;
+                    let _ = peer.close().await;
+                    return;
+                }
+            },
+        }
+    };
+    let (max_streams, initial_receive_credit, auth, bind, pin, peer_ip, config) = listener_ready;
+    let ready =
+        match ControlMessage::ready(&session_id, generation, max_streams, initial_receive_credit) {
+            Ok(ready) => ready,
+            Err(error) => {
+                fail(&tx, session_id.clone(), error.to_string()).await;
+                let _ = peer.close().await;
+                return;
+            }
+        };
+    if let Err(error) = send_control(&control, &ready).await {
+        fail(&tx, session_id.clone(), error.to_string()).await;
+        let _ = peer.close().await;
+        return;
+    }
+    if let Err(error) = peer.admit_streams().await {
+        fail(&tx, session_id.clone(), error.to_string()).await;
+        let _ = peer.close().await;
+        return;
+    }
+    let stats = Arc::new(StreamByteStats::default());
+    let transport: Arc<dyn mxcat_tcp::StreamTransport> =
+        Arc::new(RtcStreamTransport::new(peer.clone(), stats.clone()));
+    let session =
+        match ListenerSession::new(transport, auth, generation, bind, pin, peer_ip, config) {
+            Ok(session) => Arc::new(session),
+            Err(error) => {
+                fail(&tx, session_id.clone(), error.to_string()).await;
+                let _ = peer.close().await;
+                return;
+            }
+        };
+    let _ = tx
+        .send(SessionMsg::TcpStarted {
+            session_id: session_id.clone(),
+            generation,
+            local_addr: None,
+        })
+        .await;
+    let watcher_tx = tx.clone();
+    let watcher_session_id = session_id.clone();
+    let watcher_session = session.clone();
+    let session_watcher = tokio::spawn(async move {
+        let reason = watcher_session.wait_stopped().await;
+        let _ = watcher_tx
+            .send(SessionMsg::TcpStopped {
+                session_id: watcher_session_id,
+                generation,
+                reason: format!("{reason:?}"),
+            })
+            .await;
+    });
+    let mut stats_interval = tokio::time::interval(Duration::from_millis(40));
+    stats_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => break,
+            command = cmd_rx.recv() => match command {
+                Some(SessionCmd::SendPing { nonce }) => {
+                    if let Ok(message) = ControlMessage::heartbeat(false, &session_id, generation, &nonce) {
+                        let _ = send_control(&control, &message).await;
+                    }
+                }
+                Some(SessionCmd::SendPong { nonce }) => {
+                    if let Ok(message) = ControlMessage::heartbeat(true, &session_id, generation, &nonce) {
+                        let _ = send_control(&control, &message).await;
+                    }
+                }
+                Some(SessionCmd::Close) | None => break,
+                Some(_) => {}
+            },
+            received = control.recv() => match received {
+                Ok(Some(bytes)) => match ControlMessage::decode(&bytes) {
+                    Ok(message) => {
+                        if validate_binding(&message, &session_id, generation).is_err() {
+                            fail(&tx, session_id.clone(), "control message binding mismatch".into()).await;
+                            break;
+                        }
+                        match message {
+                            ControlMessage::Ping { nonce, .. } => {
+                                let _ = tx
+                                    .send(SessionMsg::Ping {
+                                        session_id: session_id.clone(),
+                                        generation,
+                                        nonce,
+                                    })
+                                    .await;
+                            }
+                            ControlMessage::Pong { nonce, .. } => {
+                                let _ = tx
+                                    .send(SessionMsg::Pong {
+                                        session_id: session_id.clone(),
+                                        generation,
+                                        nonce,
+                                    })
+                                    .await;
+                            }
+                            ControlMessage::Close { .. } => {
+                                let _ = tx
+                                    .send(SessionMsg::ControlClosed {
+                                        session_id: session_id.clone(),
+                                        generation,
+                                        explicit: true,
+                                    })
+                                    .await;
+                                break;
+                            }
+                            _ => {
+                                fail(&tx, session_id.clone(), "unexpected control message after READY".into()).await;
+                                break;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        fail(&tx, session_id.clone(), error.to_string()).await;
+                        break;
+                    }
+                },
+                Ok(None) => {
+                    let _ = tx
+                        .send(SessionMsg::ControlClosed {
+                            session_id: session_id.clone(),
+                            generation,
+                            explicit: false,
+                        })
+                        .await;
+                    break;
+                }
+                Err(error) => {
+                    fail(&tx, session_id.clone(), error.to_string()).await;
+                    break;
+                }
+            },
+            _ = stats_interval.tick() => {
+                let _ = tx
+                    .send(SessionMsg::Stats {
+                        session_id: session_id.clone(),
+                        generation,
+                        streams: session.active_streams() as u32,
+                        bytes_in: stats.bytes_in(),
+                        bytes_out: stats.bytes_out(),
+                    })
+                    .await;
+            }
+        }
+    }
+    session.shutdown().await;
+    session_watcher.abort();
+    let _ = send_control(
+        &control,
+        &ControlMessage::close(&session_id, generation).unwrap_or(ControlMessage::Close {
+            v: 1,
+            session: session_id.to_string(),
+            instance: proto::generation_instance(generation).to_string(),
+        }),
+    )
+    .await;
+    let _ = control.close().await;
+    let _ = peer.close().await;
+    cancel.cancel();
+}

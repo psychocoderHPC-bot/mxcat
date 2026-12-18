@@ -2615,6 +2615,7 @@ dependencies = [
 name = "mxcat-runtime"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
  "hex",
  "mxcat-core",
  "mxcat-matrix",

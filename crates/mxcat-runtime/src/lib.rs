@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 pub mod daemon;
+pub mod engine;
 pub mod ipc;
 pub mod shutdown;
 pub mod store;
@@ -21,6 +22,12 @@ pub use daemon::{
     JobRegistry, JobRole, JobSpec, SYSTEMD_USER_UNIT_HINT, StopResolution, connect_or_start,
     default_store_for, exit_code_for_daemon_error, resolve_stop_selector, try_connect,
     wait_for_ready,
+};
+pub use engine::{
+    ControlError, ControlMessage, DirectoryDevice, EngineError, InboundEnrollment, InboundEvent,
+    InboundProtocol, LoginStart, MatrixBackend, OwnIdentity, ProductionMatrixBackend, RtcBackend,
+    RtcChannel, RtcPeer, RtcRole, RtcSessionRequest, RtcStreamTransport, RuntimeEngine,
+    SharedBackend, SharedRtcBackend, StreamByteStats, UnavailableRtcBackend, WebrtcBackend,
 };
 pub use ipc::{
     ApprovalRequestInfo, CONNECTION_EVENT_BUFFER, ConnectRequest, ConnectionContext,

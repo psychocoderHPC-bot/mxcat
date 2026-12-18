@@ -1,0 +1,1064 @@
+// SPDX-FileCopyrightText: 2026 mxcat contributors
+// SPDX-License-Identifier: MPL-2.0
+
+//! Test-only in-memory loopback Matrix signaling and RTC transport backends.
+//!
+//! This module lives only in integration tests and is never compiled into the
+//! runtime library or a release binary. It implements the same authenticated
+//! sender metadata, message validation and DTLS-fingerprint binding semantics
+//! as the production boundaries.
+
+#![allow(dead_code)]
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fs;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use mxcat_matrix::identity::{DeviceKey, UserId};
+use mxcat_protocol::{EnrollmentMessage, Message};
+use mxcat_rtc::{
+    CandidateOutcome, DtlsFingerprint, Generation as RtcGeneration, LocalDescriptionSignal,
+    RemoteCandidate, RemoteDescription, SIGNAL_VERSION, SdpType, SignalingEvent,
+};
+use mxcat_runtime::engine::backend::BackendFuture;
+use mxcat_runtime::engine::rtc::RtcFuture;
+use mxcat_runtime::store::{ApprovalState, ApprovedDevice, StoredCredentials};
+use mxcat_runtime::{
+    DirectoryDevice, EngineError, InboundEnrollment, InboundEvent, InboundProtocol, LoginStart,
+    MatrixBackend, OwnIdentity, PathEnv, ProfilePaths, ProfileStateStore, RtcBackend, RtcChannel,
+    RtcPeer, RtcRole, RtcSessionRequest, SecretKeyProvider, StateStore, StoreError,
+};
+use mxcat_runtime::{SecretText, ServicePolicyRecord};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Clone, Default)]
+pub struct FastKeyProvider;
+
+impl SecretKeyProvider for FastKeyProvider {
+    fn derive_keys(&self, salt: &[u8; 16], out: &mut [u8; 64]) -> Result<(), StoreError> {
+        use sha2::{Digest, Sha256};
+        let mut first = Sha256::new();
+        first.update(b"mxcat-engine-test-key");
+        first.update(salt);
+        let a = first.finalize();
+        let mut second = Sha256::new();
+        second.update(a);
+        second.update(b"second-block");
+        let b = second.finalize();
+        out[..32].copy_from_slice(&a);
+        out[32..].copy_from_slice(&b);
+        Ok(())
+    }
+}
+
+pub struct EngineEnv {
+    pub base: PathBuf,
+    pub env: PathEnv,
+}
+
+impl EngineEnv {
+    pub fn new(label: &str) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let base =
+            std::env::temp_dir().join(format!("mxcat-engine-{label}-{}-{id}", std::process::id()));
+        fs::create_dir_all(&base).expect("create base");
+        set_mode(&base, 0o700);
+        for name in ["home", "config", "state", "runtime"] {
+            let path = base.join(name);
+            fs::create_dir_all(&path).expect("create env dir");
+            set_mode(&path, 0o700);
+        }
+        let env = PathEnv {
+            home: Some(base.join("home")),
+            xdg_config_home: Some(base.join("config")),
+            xdg_state_home: Some(base.join("state")),
+            xdg_runtime_dir: Some(base.join("runtime")),
+        };
+        Self { base, env }
+    }
+
+    pub fn paths(&self, profile: &str) -> ProfilePaths {
+        self.env.resolve(profile).expect("resolve paths")
+    }
+
+    pub fn store(&self, paths: &ProfilePaths) -> Arc<dyn StateStore> {
+        Arc::new(ProfileStateStore::open(paths, Arc::new(FastKeyProvider)).expect("open store"))
+    }
+}
+
+impl Drop for EngineEnv {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.base);
+    }
+}
+
+pub fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("set permissions");
+}
+
+pub fn credentials_for(user: &str, device: &str) -> StoredCredentials {
+    StoredCredentials {
+        schema_version: 1,
+        user_id: user.to_owned(),
+        device_id: device.to_owned(),
+        homeserver: "https://matrix.example.org".to_owned(),
+        access_token: SecretText::new(format!("access-{device}")),
+        refresh_token: Some(SecretText::new(format!("refresh-{device}"))),
+        saved_at_ms: 1,
+    }
+}
+
+pub fn approvals_for(peers: &[(&str, &str)]) -> ApprovalState {
+    ApprovalState {
+        schema_version: 1,
+        approved_devices: peers
+            .iter()
+            .map(|(device, fingerprint)| ApprovedDevice {
+                device_id: (*device).to_owned(),
+                key_fingerprint: (*fingerprint).to_owned(),
+                delegated_by: None,
+                approved_at_ms: 10,
+            })
+            .collect(),
+        approvers: Vec::new(),
+    }
+}
+
+pub fn device_v1_policy(service: &str) -> ServicePolicyRecord {
+    ServicePolicyRecord {
+        schema_version: 1,
+        service: service.to_owned(),
+        required_method: "device-v1".to_owned(),
+        require_verified_device: true,
+    }
+}
+
+pub fn key_fingerprint(device_key: &str) -> String {
+    DeviceKey::parse(device_key)
+        .expect("valid device key")
+        .short_fingerprint()
+}
+
+pub struct LoopbackDevice {
+    pub user_id: String,
+    pub label: Option<String>,
+    pub key: String,
+    pub verified: bool,
+}
+
+struct PendingRtc {
+    conn_to_list_rx: mpsc::Receiver<Vec<u8>>,
+    list_to_conn_tx: mpsc::Sender<Vec<u8>>,
+    incoming_rx: mpsc::Receiver<LoopbackStreamEndpoint>,
+    link: CancellationToken,
+}
+
+pub struct LoopbackHub {
+    inner: Mutex<HubState>,
+}
+
+struct HubState {
+    inboxes: BTreeMap<String, mpsc::UnboundedSender<InboundEvent>>,
+    devices: BTreeMap<String, LoopbackDevice>,
+    frozen_control: BTreeSet<String>,
+    tamper_hello_method: Option<String>,
+    rtc_pending: BTreeMap<String, PendingRtc>,
+}
+
+impl LoopbackHub {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(HubState {
+                inboxes: BTreeMap::new(),
+                devices: BTreeMap::new(),
+                frozen_control: BTreeSet::new(),
+                tamper_hello_method: None,
+                rtc_pending: BTreeMap::new(),
+            }),
+        })
+    }
+
+    pub fn add_device(
+        &self,
+        user_id: &str,
+        device_id: &str,
+        key: &str,
+        label: Option<&str>,
+        verified: bool,
+    ) {
+        self.inner.lock().unwrap().devices.insert(
+            device_id.to_owned(),
+            LoopbackDevice {
+                user_id: user_id.to_owned(),
+                label: label.map(str::to_owned),
+                key: key.to_owned(),
+                verified,
+            },
+        );
+    }
+
+    pub fn set_verified(&self, device_id: &str, verified: bool) {
+        if let Some(device) = self.inner.lock().unwrap().devices.get_mut(device_id) {
+            device.verified = verified;
+        }
+    }
+
+    pub fn freeze_control(&self, device_id: &str, frozen: bool) {
+        let mut guard = self.inner.lock().unwrap();
+        if frozen {
+            guard.frozen_control.insert(device_id.to_owned());
+        } else {
+            guard.frozen_control.remove(device_id);
+        }
+    }
+
+    pub fn set_tamper_hello_method(&self, method: Option<&str>) {
+        self.inner.lock().unwrap().tamper_hello_method = method.map(str::to_owned);
+    }
+
+    fn is_frozen(&self, device_id: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .frozen_control
+            .contains(device_id)
+    }
+
+    fn tamper_hello_method(&self) -> Option<String> {
+        self.inner.lock().unwrap().tamper_hello_method.clone()
+    }
+
+    fn register_inbox(&self, device_id: &str) -> mpsc::UnboundedReceiver<InboundEvent> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.inner
+            .lock()
+            .unwrap()
+            .inboxes
+            .insert(device_id.to_owned(), tx);
+        rx
+    }
+
+    fn deliver_protocol(
+        &self,
+        sender_device: &str,
+        recipient: &str,
+        message: Message,
+    ) -> Result<(), EngineError> {
+        let guard = self.inner.lock().unwrap();
+        if guard.frozen_control.contains(sender_device) {
+            return Ok(());
+        }
+        let sender = guard
+            .devices
+            .get(sender_device)
+            .ok_or_else(|| EngineError::Backend("unknown loopback sender".into()))?;
+        let inbox = guard
+            .inboxes
+            .get(recipient)
+            .ok_or_else(|| EngineError::Backend("unknown loopback recipient".into()))?;
+        let key = DeviceKey::parse(&sender.key)
+            .map_err(|_| EngineError::Backend("invalid loopback key".into()))?;
+        inbox
+            .send(InboundEvent::Protocol(InboundProtocol {
+                sender_device: sender_device.to_owned(),
+                sender_key: sender.key.clone(),
+                sender_key_fingerprint: key.short_fingerprint(),
+                verified: sender.verified,
+                approved: true,
+                message,
+            }))
+            .map_err(|_| EngineError::BackendUnavailable("loopback inbox closed".into()))
+    }
+
+    fn deliver_enrollment(
+        &self,
+        sender_device: &str,
+        recipient: &str,
+        message: EnrollmentMessage,
+    ) -> Result<(), EngineError> {
+        let guard = self.inner.lock().unwrap();
+        if guard.frozen_control.contains(sender_device) {
+            return Ok(());
+        }
+        let sender = guard
+            .devices
+            .get(sender_device)
+            .ok_or_else(|| EngineError::Backend("unknown loopback sender".into()))?;
+        let inbox = guard
+            .inboxes
+            .get(recipient)
+            .ok_or_else(|| EngineError::Backend("unknown loopback recipient".into()))?;
+        let key = DeviceKey::parse(&sender.key)
+            .map_err(|_| EngineError::Backend("invalid loopback key".into()))?;
+        inbox
+            .send(InboundEvent::Enrollment(InboundEnrollment {
+                sender_device: sender_device.to_owned(),
+                sender_key: sender.key.clone(),
+                sender_key_fingerprint: key.short_fingerprint(),
+                verified: sender.verified,
+                message,
+            }))
+            .map_err(|_| EngineError::BackendUnavailable("loopback inbox closed".into()))
+    }
+
+    fn list_devices(&self) -> Vec<DirectoryDevice> {
+        self.inner
+            .lock()
+            .unwrap()
+            .devices
+            .iter()
+            .map(|(device_id, device)| DirectoryDevice {
+                device_id: device_id.clone(),
+                label: device.label.clone(),
+                key: Some(device.key.clone()),
+                verified: device.verified,
+            })
+            .collect()
+    }
+
+    fn insert_rtc(&self, session_id: String, pending: PendingRtc) {
+        self.inner
+            .lock()
+            .unwrap()
+            .rtc_pending
+            .insert(session_id, pending);
+    }
+
+    fn take_rtc(&self, session_id: &str) -> Option<PendingRtc> {
+        self.inner.lock().unwrap().rtc_pending.remove(session_id)
+    }
+}
+
+pub struct LoopbackBackend {
+    hub: Arc<LoopbackHub>,
+    identity: OwnIdentity,
+    inbox: tokio::sync::Mutex<mpsc::UnboundedReceiver<InboundEvent>>,
+}
+
+impl LoopbackBackend {
+    pub fn new(hub: Arc<LoopbackHub>, identity: OwnIdentity) -> Arc<Self> {
+        let inbox = hub.register_inbox(&identity.device_id);
+        Arc::new(Self {
+            hub,
+            identity,
+            inbox: tokio::sync::Mutex::new(inbox),
+        })
+    }
+}
+
+impl MatrixBackend for LoopbackBackend {
+    fn start_login<'a>(
+        &'a self,
+        user: &'a str,
+        _homeserver: Option<&'a str>,
+    ) -> BackendFuture<'a, LoginStart> {
+        Box::pin(async move {
+            UserId::parse(user).map_err(|err| EngineError::InvalidRequest(err.to_string()))?;
+            Ok(LoginStart {
+                state: "loopback_login_started".to_owned(),
+                credentials: None,
+                verification_uri: Some("https://example.invalid/verify".to_owned()),
+                user_code: Some("LOOP-BACK".to_owned()),
+            })
+        })
+    }
+
+    fn list_devices<'a>(&'a self) -> BackendFuture<'a, Vec<DirectoryDevice>> {
+        Box::pin(async move { Ok(self.hub.list_devices()) })
+    }
+
+    fn logout<'a>(&'a self) -> BackendFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn send_protocol<'a>(&'a self, recipient: &'a str, message: Message) -> BackendFuture<'a, ()> {
+        Box::pin(async move {
+            message
+                .validate()
+                .map_err(|err| EngineError::Protocol(err.to_string()))?;
+            self.hub
+                .deliver_protocol(&self.identity.device_id, recipient, message)
+        })
+    }
+
+    fn send_enrollment<'a>(
+        &'a self,
+        recipient: &'a str,
+        message: EnrollmentMessage,
+    ) -> BackendFuture<'a, ()> {
+        Box::pin(async move {
+            message
+                .validate()
+                .map_err(|err| EngineError::Protocol(err.to_string()))?;
+            self.hub
+                .deliver_enrollment(&self.identity.device_id, recipient, message)
+        })
+    }
+
+    fn next_inbound<'a>(&'a self) -> BackendFuture<'a, Option<InboundEvent>> {
+        Box::pin(async move {
+            let mut guard = self.inbox.lock().await;
+            Ok(guard.recv().await)
+        })
+    }
+
+    fn turn_credentials<'a>(&'a self) -> BackendFuture<'a, mxcat_rtc::TurnCredentials> {
+        Box::pin(async {
+            Err(EngineError::BackendUnavailable(
+                "loopback backend has no TURN credentials".into(),
+            ))
+        })
+    }
+
+    fn own_identity(&self) -> Option<OwnIdentity> {
+        Some(self.identity.clone())
+    }
+
+    fn probe_network<'a>(&'a self) -> BackendFuture<'a, String> {
+        Box::pin(async { Ok("loopback signaling reachable".to_owned()) })
+    }
+}
+
+fn loopback_fingerprint(session_id: &str, role: RtcRole) -> String {
+    use sha2::{Digest, Sha256};
+    let label = match role {
+        RtcRole::Connector => "connector",
+        RtcRole::Listener => "listener",
+    };
+    let digest = Sha256::digest(format!("mxcat-loopback-{label}-{session_id}").as_bytes());
+    digest
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+fn loopback_sdp(session_id: &str, role: RtcRole, fingerprint: &str) -> String {
+    format!(
+        "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=mxcat-loopback\r\nt=0 0\r\na=ice-ufrag:loopback\r\na=ice-pwd:loopback-password\r\na=fingerprint:sha-256 {fingerprint}\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 127.0.0.1\r\na=mid:0\r\na=setup:actpass\r\na=mxcat-role:{}\r\na=mxcat-token:{session_id}\r\n",
+        match role {
+            RtcRole::Connector => "connector",
+            RtcRole::Listener => "listener",
+        }
+    )
+}
+
+fn loopback_dtls(fingerprint: &str) -> DtlsFingerprint {
+    DtlsFingerprint::new("sha-256", fingerprint).expect("valid loopback fingerprint")
+}
+
+struct LoopbackStreamEndpoint {
+    channel: LoopbackChannel,
+}
+
+struct LoopbackChannel {
+    label: String,
+    send_tx: mpsc::Sender<Vec<u8>>,
+    recv_rx: tokio::sync::Mutex<mpsc::Receiver<Vec<u8>>>,
+    self_closed: CancellationToken,
+    session_closed: CancellationToken,
+    hub: Arc<LoopbackHub>,
+    local_device: String,
+    is_control: bool,
+    tamper_hello: bool,
+}
+
+impl LoopbackChannel {
+    fn closed_error() -> EngineError {
+        EngineError::Backend("loopback channel closed".into())
+    }
+}
+
+impl RtcChannel for LoopbackChannel {
+    fn label(&self) -> &str {
+        &self.label
+    }
+
+    fn send<'a>(&'a self, mut data: Vec<u8>) -> RtcFuture<'a, ()> {
+        Box::pin(async move {
+            if self.self_closed.is_cancelled() || self.session_closed.is_cancelled() {
+                return Err(Self::closed_error());
+            }
+            if self.is_control && self.hub.is_frozen(&self.local_device) {
+                return Ok(());
+            }
+            if self.is_control
+                && self.tamper_hello
+                && let Some(method) = self.hub.tamper_hello_method()
+                && let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&data)
+                && value.get("type").and_then(serde_json::Value::as_str) == Some("HELLO")
+            {
+                value["method"] = serde_json::Value::String(method);
+                if let Ok(bytes) = serde_json::to_vec(&value) {
+                    data = bytes;
+                }
+            }
+            tokio::select! {
+                biased;
+                () = self.self_closed.cancelled() => Err(Self::closed_error()),
+                () = self.session_closed.cancelled() => Err(Self::closed_error()),
+                result = self.send_tx.send(data) => result.map_err(|_| Self::closed_error()),
+            }
+        })
+    }
+
+    fn recv<'a>(&'a self) -> RtcFuture<'a, Option<Vec<u8>>> {
+        Box::pin(async move {
+            let mut guard = self.recv_rx.lock().await;
+            tokio::select! {
+                biased;
+                () = self.self_closed.cancelled() => Ok(None),
+                () = self.session_closed.cancelled() => Ok(None),
+                message = guard.recv() => Ok(message),
+            }
+        })
+    }
+
+    fn close<'a>(&'a self) -> RtcFuture<'a, ()> {
+        Box::pin(async move {
+            self.self_closed.cancel();
+            Ok(())
+        })
+    }
+}
+
+pub struct LoopbackRtcBackend {
+    hub: Arc<LoopbackHub>,
+    local_device: String,
+}
+
+impl LoopbackRtcBackend {
+    pub fn new(hub: Arc<LoopbackHub>, local_device: impl Into<String>) -> Arc<Self> {
+        Arc::new(Self {
+            hub,
+            local_device: local_device.into(),
+        })
+    }
+}
+
+struct LoopbackRtcPeer {
+    hub: Arc<LoopbackHub>,
+    local_device: String,
+    role: RtcRole,
+    session_id: String,
+    generation: RtcGeneration,
+    control_send: tokio::sync::Mutex<Option<mpsc::Sender<Vec<u8>>>>,
+    control_recv: tokio::sync::Mutex<Option<mpsc::Receiver<Vec<u8>>>>,
+    incoming_tx: tokio::sync::Mutex<Option<mpsc::Sender<LoopbackStreamEndpoint>>>,
+    incoming_rx: tokio::sync::Mutex<Option<mpsc::Receiver<LoopbackStreamEndpoint>>>,
+    link: Mutex<Option<CancellationToken>>,
+    offered: AtomicBool,
+    accepted: AtomicBool,
+    connected: AtomicBool,
+    fingerprint_ok: AtomicBool,
+    admitted: AtomicBool,
+    used_stream_ids: Mutex<HashSet<u64>>,
+}
+
+impl LoopbackRtcPeer {
+    fn link_token(&self) -> Result<CancellationToken, EngineError> {
+        self.link
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| EngineError::Negotiation("loopback session link unavailable".into()))
+    }
+}
+
+impl RtcBackend for LoopbackRtcBackend {
+    fn create_session<'a>(&'a self, request: RtcSessionRequest) -> RtcFuture<'a, Arc<dyn RtcPeer>> {
+        Box::pin(async move {
+            Ok(Arc::new(LoopbackRtcPeer {
+                hub: self.hub.clone(),
+                local_device: self.local_device.clone(),
+                role: request.role,
+                session_id: request.session_id,
+                generation: RtcGeneration::new(request.generation.get()),
+                control_send: tokio::sync::Mutex::new(None),
+                control_recv: tokio::sync::Mutex::new(None),
+                incoming_tx: tokio::sync::Mutex::new(None),
+                incoming_rx: tokio::sync::Mutex::new(None),
+                link: Mutex::new(None),
+                offered: AtomicBool::new(false),
+                accepted: AtomicBool::new(false),
+                connected: AtomicBool::new(false),
+                fingerprint_ok: AtomicBool::new(false),
+                admitted: AtomicBool::new(false),
+                used_stream_ids: Mutex::new(HashSet::new()),
+            }) as Arc<dyn RtcPeer>)
+        })
+    }
+}
+
+impl RtcPeer for LoopbackRtcPeer {
+    fn create_offer<'a>(&'a self) -> RtcFuture<'a, LocalDescriptionSignal> {
+        Box::pin(async move {
+            if self.role != RtcRole::Connector {
+                return Err(EngineError::Negotiation(
+                    "listener cannot create an RTC offer".into(),
+                ));
+            }
+            if self.offered.swap(true, Ordering::AcqRel) {
+                return Err(EngineError::Negotiation(
+                    "loopback offer already created".into(),
+                ));
+            }
+            let (conn_to_list_tx, conn_to_list_rx) = mpsc::channel(64);
+            let (list_to_conn_tx, list_to_conn_rx) = mpsc::channel(64);
+            let (incoming_tx, incoming_rx) = mpsc::channel(16);
+            let link = CancellationToken::new();
+            *self.control_send.lock().await = Some(conn_to_list_tx);
+            *self.control_recv.lock().await = Some(list_to_conn_rx);
+            *self.incoming_tx.lock().await = Some(incoming_tx);
+            *self.link.lock().unwrap() = Some(link.clone());
+            self.hub.insert_rtc(
+                self.session_id.clone(),
+                PendingRtc {
+                    conn_to_list_rx,
+                    list_to_conn_tx,
+                    incoming_rx,
+                    link,
+                },
+            );
+            let fingerprint = loopback_fingerprint(&self.session_id, RtcRole::Connector);
+            let sdp = loopback_sdp(&self.session_id, RtcRole::Connector, &fingerprint);
+            Ok(LocalDescriptionSignal {
+                version: SIGNAL_VERSION,
+                generation: self.generation,
+                sdp_type: SdpType::Offer,
+                sdp,
+                fingerprint: loopback_dtls(&fingerprint),
+            })
+        })
+    }
+
+    fn accept_remote_description<'a>(
+        &'a self,
+        remote: &'a RemoteDescription,
+        expected_fingerprint: &'a DtlsFingerprint,
+    ) -> RtcFuture<'a, Option<LocalDescriptionSignal>> {
+        Box::pin(async move {
+            if remote.version != SIGNAL_VERSION {
+                return Err(EngineError::Negotiation(
+                    "unsupported loopback signaling version".into(),
+                ));
+            }
+            if remote.generation != self.generation {
+                return Err(EngineError::Negotiation(
+                    "stale loopback signaling generation".into(),
+                ));
+            }
+            let parsed = DtlsFingerprint::parse_sdp(&remote.sdp)
+                .map_err(|err| EngineError::Negotiation(err.to_string()))?;
+            if parsed != *expected_fingerprint {
+                return Err(EngineError::Negotiation(
+                    "DTLS fingerprint from signaling does not match SDP".into(),
+                ));
+            }
+            if self.accepted.swap(true, Ordering::AcqRel) {
+                return Err(EngineError::Negotiation(
+                    "unsolicited loopback reoffer".into(),
+                ));
+            }
+            match self.role {
+                RtcRole::Connector => {
+                    if remote.sdp_type != SdpType::Answer {
+                        return Err(EngineError::Negotiation(
+                            "connector expected an SDP answer".into(),
+                        ));
+                    }
+                    self.connected.store(true, Ordering::Release);
+                    self.fingerprint_ok.store(true, Ordering::Release);
+                    Ok(None)
+                }
+                RtcRole::Listener => {
+                    if remote.sdp_type != SdpType::Offer {
+                        return Err(EngineError::Negotiation(
+                            "listener expected an SDP offer".into(),
+                        ));
+                    }
+                    if self.link.lock().unwrap().is_none() {
+                        let pending = self.hub.take_rtc(&self.session_id).ok_or_else(|| {
+                            EngineError::Negotiation(
+                                "loopback offer is not available for this session".into(),
+                            )
+                        })?;
+                        *self.control_send.lock().await = Some(pending.list_to_conn_tx);
+                        *self.control_recv.lock().await = Some(pending.conn_to_list_rx);
+                        *self.incoming_rx.lock().await = Some(pending.incoming_rx);
+                        *self.link.lock().unwrap() = Some(pending.link);
+                    }
+                    self.connected.store(true, Ordering::Release);
+                    self.fingerprint_ok.store(true, Ordering::Release);
+                    let fingerprint = loopback_fingerprint(&self.session_id, RtcRole::Listener);
+                    let sdp = loopback_sdp(&self.session_id, RtcRole::Listener, &fingerprint);
+                    Ok(Some(LocalDescriptionSignal {
+                        version: SIGNAL_VERSION,
+                        generation: self.generation,
+                        sdp_type: SdpType::Answer,
+                        sdp,
+                        fingerprint: loopback_dtls(&fingerprint),
+                    }))
+                }
+            }
+        })
+    }
+
+    fn add_remote_candidate<'a>(
+        &'a self,
+        _candidate: &'a RemoteCandidate,
+    ) -> RtcFuture<'a, CandidateOutcome> {
+        Box::pin(async move { Ok(CandidateOutcome::Applied) })
+    }
+
+    fn next_signaling_event<'a>(&'a self) -> RtcFuture<'a, SignalingEvent> {
+        Box::pin(async move {
+            Ok(SignalingEvent::IceGatheringComplete {
+                generation: self.generation,
+            })
+        })
+    }
+
+    fn control_channel<'a>(&'a self) -> RtcFuture<'a, Arc<dyn RtcChannel>> {
+        Box::pin(async move {
+            let link = self.link_token()?;
+            let send_tx = self.control_send.lock().await.take().ok_or_else(|| {
+                EngineError::Negotiation("loopback control sender unavailable".into())
+            })?;
+            let recv_rx = self.control_recv.lock().await.take().ok_or_else(|| {
+                EngineError::Negotiation("loopback control receiver unavailable".into())
+            })?;
+            Ok(Arc::new(LoopbackChannel {
+                label: "mxcat.v1.control".to_owned(),
+                send_tx,
+                recv_rx: tokio::sync::Mutex::new(recv_rx),
+                self_closed: CancellationToken::new(),
+                session_closed: link,
+                hub: self.hub.clone(),
+                local_device: self.local_device.clone(),
+                is_control: true,
+                tamper_hello: self.role == RtcRole::Connector,
+            }) as Arc<dyn RtcChannel>)
+        })
+    }
+
+    fn wait_connected<'a>(&'a self) -> RtcFuture<'a, ()> {
+        Box::pin(async move {
+            if self.connected.load(Ordering::Acquire) {
+                Ok(())
+            } else {
+                Err(EngineError::Negotiation(
+                    "loopback RTC session is not connected".into(),
+                ))
+            }
+        })
+    }
+
+    fn fingerprint_verified(&self) -> bool {
+        self.fingerprint_ok.load(Ordering::Acquire)
+    }
+
+    fn admit_streams<'a>(&'a self) -> RtcFuture<'a, ()> {
+        Box::pin(async move {
+            self.admitted.store(true, Ordering::Release);
+            Ok(())
+        })
+    }
+
+    fn create_stream_channel<'a>(&'a self, id: u64) -> RtcFuture<'a, Arc<dyn RtcChannel>> {
+        Box::pin(async move {
+            if self.role != RtcRole::Connector {
+                return Err(EngineError::Negotiation(
+                    "only the connector opens stream channels".into(),
+                ));
+            }
+            if !self.admitted.load(Ordering::Acquire) {
+                return Err(EngineError::Negotiation(
+                    "stream channels are not admitted yet".into(),
+                ));
+            }
+            if id == 0 {
+                return Err(EngineError::Negotiation("invalid stream id".into()));
+            }
+            {
+                let mut used = self.used_stream_ids.lock().unwrap();
+                if !used.insert(id) {
+                    return Err(EngineError::Negotiation(
+                        "duplicate loopback stream id".into(),
+                    ));
+                }
+            }
+            let link = self.link_token()?;
+            let (conn_to_list_tx, conn_to_list_rx) = mpsc::channel(64);
+            let (list_to_conn_tx, list_to_conn_rx) = mpsc::channel(64);
+            let label = format!("mxcat.v1.tcp.{id}");
+            let connector_channel = LoopbackChannel {
+                label: label.clone(),
+                send_tx: conn_to_list_tx,
+                recv_rx: tokio::sync::Mutex::new(list_to_conn_rx),
+                self_closed: CancellationToken::new(),
+                session_closed: link.clone(),
+                hub: self.hub.clone(),
+                local_device: self.local_device.clone(),
+                is_control: false,
+                tamper_hello: false,
+            };
+            let listener_channel = LoopbackChannel {
+                label,
+                send_tx: list_to_conn_tx,
+                recv_rx: tokio::sync::Mutex::new(conn_to_list_rx),
+                self_closed: CancellationToken::new(),
+                session_closed: link,
+                hub: self.hub.clone(),
+                local_device: self.local_device.clone(),
+                is_control: false,
+                tamper_hello: false,
+            };
+            let incoming_tx =
+                self.incoming_tx.lock().await.clone().ok_or_else(|| {
+                    EngineError::Negotiation("listener stream queue closed".into())
+                })?;
+            incoming_tx
+                .send(LoopbackStreamEndpoint {
+                    channel: listener_channel,
+                })
+                .await
+                .map_err(|_| EngineError::Negotiation("listener stream queue closed".into()))?;
+            Ok(Arc::new(connector_channel) as Arc<dyn RtcChannel>)
+        })
+    }
+
+    fn next_stream_channel<'a>(&'a self) -> RtcFuture<'a, Option<Arc<dyn RtcChannel>>> {
+        Box::pin(async move {
+            if self.role != RtcRole::Listener {
+                return Err(EngineError::Negotiation(
+                    "only the listener accepts stream channels".into(),
+                ));
+            }
+            if !self.admitted.load(Ordering::Acquire) {
+                return Err(EngineError::Negotiation(
+                    "stream channels are not admitted yet".into(),
+                ));
+            }
+            let link = self.link_token()?;
+            let mut guard = self.incoming_rx.lock().await;
+            let Some(rx) = guard.as_mut() else {
+                return Ok(None);
+            };
+            tokio::select! {
+                biased;
+                () = link.cancelled() => Ok(None),
+                endpoint = rx.recv() => Ok(endpoint.map(|endpoint| Arc::new(endpoint.channel) as Arc<dyn RtcChannel>)),
+            }
+        })
+    }
+
+    fn path_kind<'a>(&'a self) -> RtcFuture<'a, String> {
+        Box::pin(async move {
+            if self.connected.load(Ordering::Acquire) {
+                Ok("direct".to_owned())
+            } else {
+                Ok("unknown".to_owned())
+            }
+        })
+    }
+
+    fn close<'a>(&'a self) -> RtcFuture<'a, ()> {
+        Box::pin(async move {
+            self.connected.store(false, Ordering::Release);
+            if let Some(link) = self.link.lock().unwrap().take() {
+                link.cancel();
+            }
+            Ok(())
+        })
+    }
+}
+
+pub fn loopback_identity(user: &str, device: &str, key: &str) -> OwnIdentity {
+    OwnIdentity {
+        user_id: user.to_owned(),
+        device_id: device.to_owned(),
+        device_key: Some(key.to_owned()),
+    }
+}
+
+pub type EngineFutureAlias<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+pub async fn spawn_engine_daemon(
+    config: mxcat_runtime::DaemonConfig,
+    engine: Arc<mxcat_runtime::RuntimeEngine>,
+    store: Arc<dyn StateStore>,
+    cancel: CancellationToken,
+) -> tokio::task::JoinHandle<Result<mxcat_runtime::DaemonExitReport, mxcat_runtime::DaemonError>> {
+    let engine_trait: Arc<dyn mxcat_runtime::EngineHandler> = engine;
+    let daemon = mxcat_runtime::Daemon::new(config, engine_trait, store);
+    tokio::spawn(async move { daemon.run_until(cancel).await })
+}
+
+pub async fn ready_client(paths: &ProfilePaths) -> mxcat_runtime::IpcClient {
+    mxcat_runtime::wait_for_ready(paths, Duration::from_secs(3))
+        .await
+        .expect("daemon ready")
+}
+
+pub async fn free_loopback_port() -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind free port");
+    listener.local_addr().expect("addr").port()
+}
+
+pub async fn wait_for_job_state(client: &mut mxcat_runtime::IpcClient, job_state: &str) -> String {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for job state {job_state}"
+        );
+        let request = mxcat_runtime::IpcRequest::Status { job: None };
+        if let Ok(mxcat_runtime::IpcResult::Status { jobs }) = client.call(request).await
+            && let Some(job) = jobs.iter().find(|job| job.state == job_state)
+        {
+            return job.job.clone();
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+pub async fn wait_for_ready_event(
+    client: &mut mxcat_runtime::IpcClient,
+    role: &str,
+) -> (String, Option<String>, Option<String>, Option<String>) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for ready event role {role}"
+        );
+        match tokio::time::timeout(remaining, client.next_event()).await {
+            Ok(Ok(mxcat_runtime::IpcEvent::Ready {
+                job,
+                local,
+                peer,
+                path,
+                role: event_role,
+                ..
+            })) if event_role == role => return (job, local, peer, path),
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => panic!("event error: {error}"),
+            Err(_) => panic!("timed out waiting for ready event role {role}"),
+        }
+    }
+}
+
+pub async fn status_jobs(client: &mut mxcat_runtime::IpcClient) -> Vec<mxcat_runtime::JobInfo> {
+    match client
+        .call(mxcat_runtime::IpcRequest::Status { job: None })
+        .await
+        .expect("status")
+    {
+        mxcat_runtime::IpcResult::Status { jobs } => jobs,
+        other => panic!("expected status, got {other:?}"),
+    }
+}
+
+pub fn listen_request(
+    name: &str,
+    target: &str,
+    heartbeat_ms: u64,
+    timeout_ms: u64,
+    handshake_timeout_ms: u64,
+) -> mxcat_runtime::ListenRequest {
+    mxcat_runtime::ListenRequest {
+        name: name.to_owned(),
+        target: target.to_owned(),
+        mode: mxcat_runtime::ListenerModeWire::Exclusive,
+        max_clients: None,
+        heartbeat_ms,
+        timeout_ms,
+        handshake_timeout_ms,
+        ice: mxcat_runtime::IcePolicyWire {
+            stun: Vec::new(),
+            no_stun: true,
+            turn: mxcat_runtime::TurnModeWire::Off,
+            relay_only: false,
+            ip_family: mxcat_runtime::IpFamilyWire::Auto,
+        },
+    }
+}
+
+pub fn connect_request(
+    name: &str,
+    bind: &str,
+    wait_ms: u64,
+    discovery_timeout_ms: u64,
+) -> mxcat_runtime::ConnectRequest {
+    mxcat_runtime::ConnectRequest {
+        name: name.to_owned(),
+        bind: Some(bind.to_owned()),
+        interface: None,
+        port: None,
+        allow_from: Vec::new(),
+        device: None,
+        wait_ms,
+        discovery_timeout_ms,
+        ice: mxcat_runtime::IcePolicyWire {
+            stun: Vec::new(),
+            no_stun: true,
+            turn: mxcat_runtime::TurnModeWire::Off,
+            relay_only: false,
+            ip_family: mxcat_runtime::IpFamilyWire::Auto,
+        },
+    }
+}
+
+pub async fn wait_for_job_ended(
+    client: &mut mxcat_runtime::IpcClient,
+    job_id: &str,
+    timeout: Duration,
+) -> Option<mxcat_runtime::IpcError> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for job {job_id} to end"
+        );
+        match tokio::time::timeout(remaining, client.next_event()).await {
+            Ok(Ok(mxcat_runtime::IpcEvent::JobEnded { job, error, .. })) if job == job_id => {
+                return error;
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => panic!("event error: {error}"),
+            Err(_) => panic!("timed out waiting for job {job_id} to end"),
+        }
+    }
+}
+
+pub async fn wait_until<F, Fut>(timeout: Duration, mut check: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if check().await {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "condition did not become true"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}

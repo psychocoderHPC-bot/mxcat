@@ -1,0 +1,502 @@
+// SPDX-FileCopyrightText: 2026 mxcat contributors
+// SPDX-License-Identifier: MPL-2.0
+
+//! Concrete runtime engine composing the deterministic core machine, TCP
+//! sessions, Matrix signaling boundary and RTC transport boundary.
+//!
+//! Production construction uses the pinned `mxcat-matrix` SDK and `mxcat-rtc`
+//! WebRTC features by default. Tests inject in-memory loopback backends through
+//! [`RuntimeEngine::with_backends`]; no loopback or fake backend is selectable
+//! from the CLI or a release build.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use mxcat_core::{CoreError, ExitStatus};
+use mxcat_tcp::TcpError;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+use crate::daemon::{
+    EngineCommand, EngineContext, EngineFuture, EngineHandler, JobContext, JobEventSender, JobSpec,
+};
+use crate::ipc::{IpcError, IpcResult};
+use crate::store::{RestoredState, StoreError};
+
+pub mod actor;
+pub mod backend;
+pub mod commands;
+pub mod control;
+pub mod proto;
+pub mod rtc;
+pub mod state;
+
+pub use backend::{
+    BackendFuture, DirectoryDevice, InboundEnrollment, InboundEvent, InboundProtocol, LoginStart,
+    MatrixBackend, OwnIdentity, ProductionMatrixBackend, SharedBackend,
+};
+pub use control::{ControlError, ControlMessage};
+pub use rtc::{
+    RtcBackend, RtcChannel, RtcFuture, RtcPeer, RtcRole, RtcSessionRequest, RtcStreamTransport,
+    SharedRtcBackend, StreamByteStats, UnavailableRtcBackend, WebrtcBackend,
+};
+
+use state::AuthState;
+
+/// Engine failure carrying a stable IPC code and exit status mapping.
+#[derive(Debug, thiserror::Error)]
+pub enum EngineError {
+    /// Core reducer/model error.
+    #[error(transparent)]
+    Core(#[from] CoreError),
+    /// TCP endpoint, bind or dial error.
+    #[error(transparent)]
+    Tcp(#[from] TcpError),
+    /// Profile storage error.
+    #[error(transparent)]
+    Storage(#[from] StoreError),
+    /// Protocol encoding/validation error.
+    #[error("protocol error: {0}")]
+    Protocol(String),
+    /// Matrix login is required.
+    #[error("login required: {0}")]
+    LoginRequired(String),
+    /// Explicit peer trust is required.
+    #[error("trust required: {0}")]
+    TrustRequired(String),
+    /// Invalid request value or unsupported combination.
+    #[error("invalid request: {0}")]
+    InvalidRequest(String),
+    /// Profile is already bound to a different Matrix account.
+    #[error("account mismatch: {0}")]
+    AccountMismatch(String),
+    /// Requested object was not found.
+    #[error("not found: {0}")]
+    NotFound(String),
+    /// Ambiguous selection.
+    #[error("ambiguous selection: {0}")]
+    Ambiguous(String),
+    /// Busy or bounded deadline elapsed.
+    #[error("busy: {0}")]
+    Busy(String),
+    /// No live response arrived.
+    #[error("no response: {0}")]
+    NoResponse(String),
+    /// WebRTC/control negotiation failure.
+    #[error("negotiation failed: {0}")]
+    Negotiation(String),
+    /// Matrix/network failure.
+    #[error("network failure: {0}")]
+    Network(String),
+    /// No usable ICE path or relay-only property lost.
+    #[error("no permitted ICE path: {0}")]
+    NoIcePath(String),
+    /// Local socket failure.
+    #[error("local socket failure: {0}")]
+    LocalSocket(String),
+    /// Authorization denied.
+    #[error("authorization denied: {0}")]
+    AuthDenied(String),
+    /// Authorization method unsupported in v1 (including reserved TOTP).
+    #[error("authorization unsupported: {0}")]
+    AuthUnsupported(String),
+    /// Live Matrix backend is not attached or configured.
+    #[error("Matrix backend unavailable: {0}")]
+    BackendUnavailable(String),
+    /// Live Matrix backend operation failed.
+    #[error("Matrix backend failure: {0}")]
+    Backend(String),
+    /// Internal daemon/engine failure.
+    #[error("daemon failure: {0}")]
+    Daemon(String),
+}
+
+impl EngineError {
+    /// Convert into a stable IPC error preserving code and exit status.
+    pub fn to_ipc_error(&self) -> IpcError {
+        match self {
+            Self::Core(error) => IpcError::from_core(error),
+            Self::Tcp(error) => IpcError::from_tcp(error),
+            Self::Storage(error) => IpcError::from_store(error),
+            Self::Protocol(message) => ipc(
+                "PROTOCOL_ERROR",
+                message,
+                ExitStatus::InvalidInput,
+                false,
+                "Inspect the peer event and retry.",
+            ),
+            Self::LoginRequired(message) => ipc(
+                "LOGIN_REQUIRED",
+                message,
+                ExitStatus::LoginOrTrustRequired,
+                false,
+                "Run `mxcat login` and complete device verification.",
+            ),
+            Self::TrustRequired(message) => ipc(
+                "TRUST_REQUIRED",
+                message,
+                ExitStatus::LoginOrTrustRequired,
+                false,
+                "Verify and approve the peer with `mxcat trust --device ID`.",
+            ),
+            Self::InvalidRequest(message) => ipc(
+                "INVALID_REQUEST",
+                message,
+                ExitStatus::InvalidInput,
+                false,
+                "Correct the request and retry.",
+            ),
+            Self::AccountMismatch(message) => ipc(
+                "ACCOUNT_MISMATCH",
+                message,
+                ExitStatus::InvalidInput,
+                false,
+                "Use the account already bound to this profile or select a different profile.",
+            ),
+            Self::NotFound(message) => ipc(
+                "NOT_FOUND",
+                message,
+                ExitStatus::InvalidInput,
+                false,
+                "Check the selected identifier and retry.",
+            ),
+            Self::Ambiguous(message) => ipc(
+                "AMBIGUOUS",
+                message,
+                ExitStatus::Ambiguous,
+                false,
+                "Select exactly one owner or request id and retry.",
+            ),
+            Self::Busy(message) => ipc(
+                "BUSY",
+                message,
+                ExitStatus::Busy,
+                true,
+                "Wait for the current session or request slot to release.",
+            ),
+            Self::NoResponse(message) => ipc(
+                "NO_RESPONSE",
+                message,
+                ExitStatus::NoResponse,
+                true,
+                "Check that the peer is online, trusted and reachable.",
+            ),
+            Self::Negotiation(message) => ipc(
+                "NEGOTIATION_FAILED",
+                message,
+                ExitStatus::NegotiationOrNetwork,
+                true,
+                "Retry the connection and inspect network diagnostics.",
+            ),
+            Self::Network(message) => ipc(
+                "NETWORK_FAILURE",
+                message,
+                ExitStatus::NegotiationOrNetwork,
+                true,
+                "Check network connectivity and retry.",
+            ),
+            Self::NoIcePath(message) => ipc(
+                "NO_ICE_PATH",
+                message,
+                ExitStatus::NegotiationOrNetwork,
+                true,
+                "Configure a reachable STUN or Matrix TURN path and retry.",
+            ),
+            Self::LocalSocket(message) => ipc(
+                "LOCAL_SOCKET_FAILURE",
+                message,
+                ExitStatus::LocalSocket,
+                false,
+                "Choose an available local address and port, then retry.",
+            ),
+            Self::AuthDenied(message) => ipc(
+                "AUTH_DENIED",
+                message,
+                ExitStatus::AuthorizationDenied,
+                false,
+                "Review peer approval and listener policy; do not retry.",
+            ),
+            Self::AuthUnsupported(message) => ipc(
+                "AUTH_UNSUPPORTED",
+                message,
+                ExitStatus::AuthorizationDenied,
+                false,
+                "Use the supported `device-v1` method; TOTP is not available in v1.",
+            ),
+            Self::BackendUnavailable(message) => ipc(
+                "MATRIX_BACKEND_UNAVAILABLE",
+                message,
+                ExitStatus::NegotiationOrNetwork,
+                false,
+                "Attach a live Matrix session or run login before this operation.",
+            ),
+            Self::Backend(message) => ipc(
+                "MATRIX_BACKEND_FAILURE",
+                message,
+                ExitStatus::NegotiationOrNetwork,
+                true,
+                "Check homeserver connectivity and retry.",
+            ),
+            Self::Daemon(message) => ipc(
+                "DAEMON_FAILURE",
+                message,
+                ExitStatus::DaemonOrStorage,
+                true,
+                "Restart the mxcat daemon and retry.",
+            ),
+        }
+    }
+}
+
+fn ipc(code: &str, message: &str, status: ExitStatus, retryable: bool, recovery: &str) -> IpcError {
+    let mut error = IpcError::new(code, message, status, retryable);
+    error.recovery = Some(recovery.to_owned());
+    error
+}
+
+/// Convert a core `ErrorCode` effect into a stable IPC error.
+pub fn ipc_error_from_core_code(
+    code: mxcat_core::ErrorCode,
+    detail: &str,
+    devices: &[mxcat_core::DeviceId],
+) -> IpcError {
+    let message = if devices.is_empty() {
+        detail.to_owned()
+    } else {
+        format!(
+            "{detail} ({})",
+            devices
+                .iter()
+                .map(|device| device.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    let status = code.exit_status();
+    let recovery = code.default_recovery();
+    let mut error = IpcError::new(code.as_str(), message, status, recovery.retryable);
+    error.recovery = Some(recovery.action.to_owned());
+    error
+}
+
+/// Shared engine internals used by commands and the actor.
+pub struct EngineInner {
+    pub(crate) backend: SharedBackend,
+    pub(crate) rtc: SharedRtcBackend,
+    pub(crate) auth: Arc<Mutex<AuthState>>,
+    pub(crate) shutdown_token: CancellationToken,
+    actor_tx: Mutex<Option<mpsc::Sender<actor::ActorMsg>>>,
+    actor_task: Mutex<Option<JoinHandle<()>>>,
+    start_lock: tokio::sync::Mutex<()>,
+}
+
+impl EngineInner {
+    async fn ensure_started(
+        self: &Arc<Self>,
+    ) -> Result<mpsc::Sender<actor::ActorMsg>, EngineError> {
+        let _guard = self.start_lock.lock().await;
+        if let Some(tx) = self.actor_tx.lock().expect("actor tx mutex").clone() {
+            return Ok(tx);
+        }
+        let (tx, rx) = mpsc::channel(256);
+        let actor = actor::Actor::new(
+            self.backend.clone(),
+            self.rtc.clone(),
+            self.auth.clone(),
+            self.shutdown_token.clone(),
+            tx.clone(),
+        );
+        let handle = tokio::spawn(async move {
+            actor.run(rx).await;
+        });
+        *self.actor_tx.lock().expect("actor tx mutex") = Some(tx.clone());
+        *self.actor_task.lock().expect("actor task mutex") = Some(handle);
+        Ok(tx)
+    }
+
+    fn abort_actor(&self) {
+        if let Some(handle) = self.actor_task.lock().expect("actor task mutex").take() {
+            handle.abort();
+        }
+    }
+}
+
+/// Concrete runtime `EngineHandler` implementation.
+pub struct RuntimeEngine {
+    inner: Arc<EngineInner>,
+}
+
+impl std::fmt::Debug for RuntimeEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RuntimeEngine").finish_non_exhaustive()
+    }
+}
+
+impl Default for RuntimeEngine {
+    fn default() -> Self {
+        Self::production()
+    }
+}
+
+impl RuntimeEngine {
+    /// Production engine with Matrix SDK and WebRTC backends.
+    pub fn production() -> Self {
+        Self::with_backends(
+            Arc::new(ProductionMatrixBackend::new()),
+            Arc::new(WebrtcBackend::new()),
+        )
+    }
+
+    /// Production constructor alias.
+    pub fn new() -> Self {
+        Self::production()
+    }
+
+    /// Compose an engine with explicit backend implementations.
+    ///
+    /// This is intended for embedding and for test-only loopback backends.
+    /// Release CLI paths construct [`Self::production`] only.
+    pub fn with_backends(backend: SharedBackend, rtc: SharedRtcBackend) -> Self {
+        Self {
+            inner: Arc::new(EngineInner {
+                backend,
+                rtc,
+                auth: Arc::new(Mutex::new(AuthState::new())),
+                shutdown_token: CancellationToken::new(),
+                actor_tx: Mutex::new(None),
+                actor_task: Mutex::new(None),
+                start_lock: tokio::sync::Mutex::new(()),
+            }),
+        }
+    }
+
+    /// Compose an engine with explicit backends and keep a shared handle for
+    /// embedding control.
+    pub fn from_inner(inner: Arc<EngineInner>) -> Self {
+        Self { inner }
+    }
+
+    /// Access the shared inner handle for embedding/T9b wiring.
+    pub fn inner(&self) -> Arc<EngineInner> {
+        self.inner.clone()
+    }
+
+    /// Wait for engine shutdown cancellation up to `timeout`.
+    pub async fn wait_idle_timeout(&self, timeout: Duration) -> bool {
+        tokio::time::timeout(timeout, self.inner.shutdown_token.cancelled())
+            .await
+            .is_ok()
+    }
+}
+
+impl Drop for RuntimeEngine {
+    fn drop(&mut self) {
+        self.inner.shutdown_token.cancel();
+        self.inner.abort_actor();
+    }
+}
+
+impl EngineHandler for RuntimeEngine {
+    fn restore<'a>(&'a self, state: RestoredState) -> EngineFuture<'a, Result<(), IpcError>> {
+        Box::pin(async move {
+            let approvals = {
+                let mut auth = self.inner.auth.lock().expect("auth mutex poisoned");
+                auth.restore(state).map_err(|err| err.to_ipc_error())?;
+                auth.approvals.clone()
+            };
+            self.inner
+                .backend
+                .sync_approvals(&approvals)
+                .await
+                .map_err(|err| err.to_ipc_error())?;
+            self.inner
+                .ensure_started()
+                .await
+                .map_err(|err| err.to_ipc_error())?;
+            Ok(())
+        })
+    }
+
+    fn handle_command<'a>(
+        &'a self,
+        ctx: &'a EngineContext,
+        command: EngineCommand,
+    ) -> EngineFuture<'a, Result<IpcResult, IpcError>> {
+        Box::pin(async move {
+            let tx = self
+                .inner
+                .ensure_started()
+                .await
+                .map_err(|err| err.to_ipc_error())?;
+            commands::handle_command(&self.inner, &tx, ctx, command)
+                .await
+                .map_err(|err| err.to_ipc_error())
+        })
+    }
+
+    fn start_job<'a>(
+        &'a self,
+        ctx: &'a EngineContext,
+        job: JobContext,
+        spec: JobSpec,
+        cancel: CancellationToken,
+        events: JobEventSender,
+    ) -> EngineFuture<'a, Result<(), IpcError>> {
+        Box::pin(async move {
+            let tx = self
+                .inner
+                .ensure_started()
+                .await
+                .map_err(|err| err.to_ipc_error())?;
+            let (reply_tx, reply_rx) = oneshot::channel();
+            tx.send(actor::ActorMsg::StartJob {
+                ctx: ctx.clone(),
+                job,
+                spec,
+                cancel,
+                events,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| IpcError::daemon_failure("engine actor stopped"))?;
+            match reply_rx.await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(error)) => Err(error),
+                Err(_) => Ok(()),
+            }
+        })
+    }
+
+    fn shutdown<'a>(&'a self) -> EngineFuture<'a, ()> {
+        Box::pin(async move {
+            let tx = self.inner.actor_tx.lock().expect("actor tx mutex").clone();
+            if let Some(tx) = tx {
+                let (reply_tx, reply_rx) = oneshot::channel();
+                if tx
+                    .send(actor::ActorMsg::Shutdown { reply: reply_tx })
+                    .await
+                    .is_ok()
+                {
+                    let _ = reply_rx.await;
+                }
+            }
+            self.inner.shutdown_token.cancel();
+            let handle = self
+                .inner
+                .actor_task
+                .lock()
+                .expect("actor task mutex")
+                .take();
+            if let Some(handle) = handle {
+                let _ = handle.await;
+            }
+        })
+    }
+}
+
+// Keep pin import used by aliases in generated documentation.
+#[allow(dead_code)]
+type _EngineBoxedFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
