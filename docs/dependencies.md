@@ -13,26 +13,33 @@ an application binary.
 
 The lockfile was generated with Rust 1.100.1 (`cargo generate-lockfile`) in
 T2a and updated in T2b for the bundled SQLite feature and the feasibility
-crate. `Cargo.lock` uses format version 4 and contains 510 package entries: the
-8 workspace crates plus 502 external crates. The T2b lockfile update adds only
-the `cc` build dependency to `libsqlite3-sys` and the `mxcat-feasibility`
-workspace package; no external version changed. Every external package comes
-from the crates.io registry. There are no git, path-external, vendored or
-local-registry dependencies.
+crate. The current `Cargo.lock` uses format version 4 and contains 513 package
+entries: the 8 workspace crates plus 505 external crates. T2b's update added
+only the `cc` build dependency to `libsqlite3-sys` and the
+`mxcat-feasibility` workspace package; later milestones added the CLI
+completion/man-page crates `clap_complete` 4.6.12, `clap_mangen` 0.3.4 and
+`roff` 1.1.1, plus a workspace path edge from `mxcat-matrix` to
+`mxcat-protocol`. No pinned external backend version changed. Every external
+package comes from the crates.io registry. There are no git, path-external,
+vendored or local-registry dependencies.
 
 Package counts differ by view because Cargo metadata includes target-specific
-and optional lock entries, while `cargo tree` shows the selected host graph:
+and optional lock entries, while `cargo tree` shows the selected host graph.
+The T2b metadata/tree counts below were measured on the earlier 510-entry
+lockfile (8 workspace crates + 502 external) while the workspace still held
+scaffold crates; they remain the recorded feasibility baseline, while the
+current lockfile has 513 entries:
 
 | View | Packages | Notes |
 |---|---:|---|
-| `Cargo.lock` | 510 | 8 workspace crates + 502 crates.io packages |
-| `cargo metadata --locked` | 84 | default features, all target platforms |
-| `cargo metadata --locked --all-features` | 510 | workspace optional backends and feasibility probe enabled |
-| `cargo metadata --locked --all-features --filter-platform aarch64-linux-android` | 465 | resolution only; Android compile probe result below |
-| `cargo tree --locked` (host) | 73 | default features, 65 external crates |
-| `cargo tree --locked --features mxcat-matrix/sdk` (host) | 316 | Matrix SDK backend only |
-| `cargo tree --locked --features mxcat-rtc/webrtc-backend` (host) | 222 | WebRTC backend only |
-| `cargo tree --locked --all-features` (host) | 391 | both optional backends and feasibility probe |
+| `Cargo.lock` | 513 | current: 8 workspace crates + 505 crates.io packages (T2b measured 510) |
+| `cargo metadata --locked` | 84 | T2b snapshot: default features, all target platforms |
+| `cargo metadata --locked --all-features` | 510 | T2b snapshot: optional backends and feasibility probe enabled |
+| `cargo metadata --locked --all-features --filter-platform aarch64-linux-android` | 465 | T2b resolution only; Android compile probe result below |
+| `cargo tree --locked` (host) | 73 | T2b snapshot: default features, 65 external crates |
+| `cargo tree --locked --features mxcat-matrix/sdk` (host) | 316 | T2b snapshot: Matrix SDK backend only |
+| `cargo tree --locked --features mxcat-rtc/webrtc-backend` (host) | 222 | T2b snapshot: WebRTC backend only |
+| `cargo tree --locked --all-features` (host) | 391 | T2b snapshot: both optional backends and feasibility probe |
 
 ## Reviewed sources and pinned versions
 
@@ -73,9 +80,13 @@ Cargo.lock is authoritative.
 | `bytes` | 1.12.2 | MIT | byte buffers |
 
 The workspace manifest declares `rand`, `getrandom`, `sha2` and `hex` in
-`[workspace.dependencies]` even though the scaffold crates do not use them yet.
-Cargo reports these as unused workspace dependencies. The removed Go
+`[workspace.dependencies]`. The implemented crates now use `getrandom`,
+`sha2` and `hex`; `rand` remains declared in the workspace manifest without a
+current crate dependency and Cargo may report it as unused. The removed Go
 implementations and the excluded Rust candidates do not appear in `Cargo.lock`.
+Later milestones did not change the pinned `matrix-sdk` or `webrtc` versions;
+they rely on the existing `nix` 0.31.4, `clap_complete` 4.6.12,
+`clap_mangen` 0.3.4 and `roff` 1.1.1 lock entries.
 
 `tools/feasibility` is an original MPL-2.0 workspace crate (`mxcat-feasibility`)
 with no default dependencies. Its non-default `backends` feature pulls the
@@ -188,15 +199,22 @@ bundled SQLite and `ring`. No system SQLite development package is required for
 `sdk` builds with `bundled-sqlite`. The built release feasibility binary links
 both crypto libraries and bundled SQLite statically; its only dynamic
 dependencies are `libgcc_s`, `libm` and `libc` (see build and link evidence
-below). Android cross-compilation and arm64 linkage remain pending the Android
-milestone; the T2b probe below is blocked by the missing Android NDK toolchain.
+below). Android cross-compilation and arm64 linkage remain part of the Android
+milestone; the workspace `cargo check --workspace --all-features --locked
+--target aarch64-linux-android` compile probe passed locally with NDK r27c and
+the CI job repeats it, while Android app, JNI, APK linkage and runtime tests
+remain pending.
 
 ## Build and link feasibility (T2b)
 
 T2b proved full compile and link of the pinned Matrix and WebRTC feature
 graphs and of a workspace release build with all features. This is build and
 link feasibility only; it does not run a Matrix homeserver, TURN service, live
-sync, device verification or network transfer tests.
+sync, device verification or network transfer tests. The measurements in this
+section and the Android probe below are historical T2b/T2c records on the
+earlier 510-entry lockfile and scaffold workspace; the workspace has since
+replaced the scaffold with the implemented crates, and later validation is
+recorded in [CHANGELOG.md](../CHANGELOG.md) and [README.md](../README.md).
 
 `tools/feasibility` is the workspace crate `mxcat-feasibility`. Its default
 feature set is empty, so ordinary default workspace builds stay light. The
@@ -257,9 +275,10 @@ Additional local gates all passed: `cargo fmt --all -- --check` (0.13 s),
 
 Both release binaries were inspected on both hosts:
 
-- The default `mxcat` binary is 428 KiB and dynamically links only
-  `libgcc_s.so.1` and `libc.so.6`. It contains facade code and does not
-  reference the backend libraries yet.
+- The T2b default `mxcat` binary is 428 KiB and dynamically links only
+  `libgcc_s.so.1` and `libc.so.6`. At T2b it contained facade code and did not
+  reference the backend libraries yet; later milestones replaced that facade
+  with the production CLI/runtime composition.
 - The all-features feasibility binary is 61 MiB and dynamically links only
   `libgcc_s.so.1`, `libm.so.6` and `libc.so.6`. It has no `libsqlite3`,
   `libssl` or `libcrypto` dynamic dependency. Counts of `nm -C` symbol matches
@@ -267,14 +286,17 @@ Both release binaries were inspected on both hosts:
   that the bundled SQLite and both crypto providers are linked into the final
   binary.
 - `cargo test --workspace --all-features --locked` ran 18 test binaries and
-  doc-test harnesses with 4 passing unit tests (the three scaffold tests plus
-  `probe::tests::links_and_initializes_pinned_backends`) and no failures. The
-  feasibility test took 0.37 s on fwk394 and 1.00 s on the local host.
+  doc-test harnesses with 4 passing unit tests (the T2b scaffold's three tests
+  plus `probe::tests::links_and_initializes_pinned_backends`) and no failures.
+  The feasibility test took 0.37 s on fwk394 and 1.00 s on the local host.
+  This 4-test count is historical T2b scaffold evidence, not the current test
+  count.
 
-Warnings in the compile, test and release logs are Cargo manifest warnings for
-the unused scaffold dependencies and the four unused workspace dependencies
-listed above. The feasibility crate, all-features release binary and clippy runs
-produced no compiler or clippy warnings. The resolved feature graphs were
+Warnings in those historical T2b compile, test and release logs are Cargo
+manifest warnings for unused scaffold dependencies and the four unused
+workspace dependencies recorded at that time. The feasibility crate,
+all-features release binary and clippy runs produced no compiler or clippy
+warnings. The resolved feature graphs were
 rechecked with `cargo tree --locked --all-features -e features -i matrix-sdk`,
 `-i webrtc`, `-i libsqlite3-sys`, `-i rusqlite`, `-i rustls`, `-i aws-lc-rs`,
 `-i ring` and `cargo tree --locked --all-features -d`: `matrix-sdk` resolves
@@ -318,10 +340,10 @@ cargo check --workspace --all-features --locked --target aarch64-linux-android
 
 The workspace all-features compile check exited 0 in 1m04s on the partially
 warm target directory, after the individual `mxcat-rtc` and `mxcat-matrix`
-Android checks passed. The CI `android-arm64` job repeats this compile probe
-with `nttld/setup-ndk` pinned to v1.6.0 and NDK r27c. This is a compile-only
-probe; Android runtime, JNI and APK linkage tests remain for the Android
-milestone.
+Android all-features workspace checks passed locally with NDK r27c. The CI
+`android-arm64` job repeats this compile probe with `nttld/setup-ndk` pinned to
+v1.6.0 and NDK r27c. This is a compile-only probe; Android runtime, JNI, APK
+linkage and device tests remain for the Android milestone.
 
 ## Licenses and notices
 
@@ -444,14 +466,18 @@ explicit `rust-version` among the resolved packages is **1.96**:
 - `libsqlite3-sys` 0.40.0 declares 1.88; `tokio` 1.54.2 declares 1.85.
 
 The minimum **1.96** recorded by T1 is consistent with these declarations, and
-the lockfile contains no package declaring a higher minimum. T2b installed
+the lockfile contains no package declaring a higher minimum. The current
+workspace declares `rust-version = "1.96"` and the CI `minimum-rust` job pins
+Rust 1.96.0; the measured evidence below is from T2b/T2c, and final T11
+revalidation of the combined snapshot is still pending. T2b installed
 rustup toolchain 1.96.0 (`rustc 1.96.0 (ac68faa20 2026-05-25)`) and ran on the
 local host with target directory `target-local-196`:
 
 - `cargo +1.96.0 check --workspace --all-features --locked`: pass in 2:12.24,
   peak RSS 1,217,256 KiB, zero warnings.
 - `cargo +1.96.0 test --workspace --locked`: pass in 0:24.56, peak RSS
-  487,188 KiB, zero warnings; the three scaffold unit tests passed.
+  487,188 KiB, zero warnings; the T2b scaffold's three unit tests passed
+  (historical T2b count, not the current suite).
 
 T2c added `rust-version = "1.96"` to `[workspace.package]` and
 `rust-version.workspace = true` to all eight member manifests, then repeated
@@ -581,13 +607,20 @@ cargo-deny and diff checking passed. T2b updated the lockfile minimally for
 feature graph, and passed all-features check, test, workspace release build and
 feasibility link/run on both fwk394 and the local host. `cargo fmt`, clippy with
 `-D warnings` (default and all-features), `cargo deny check` and `reuse lint`
-passed locally in T2b. Rust 1.96.0 all-features check and default tests passed.
-The only warnings were Cargo manifest warnings for unused scaffold dependencies
-and the four unused workspace dependencies (5 warning lines in the default
-release build, 31 in all-features build/test/clippy logs), plus the 20
-duplicate-version and four unmatched-allowance warnings from cargo-deny noted
-above. T2c set the workspace MSRV to 1.96, extended CI with all-features,
+passed locally in T2b. Rust 1.96.0 all-features check and default tests passed
+(the measured MSRV evidence). Later milestones changed the workspace and
+lockfile as recorded above; targeted tests for the implemented features are in
+[CHANGELOG.md](../CHANGELOG.md), while final combined-snapshot validation remains
+T11 work.
+The only T2b warnings were Cargo manifest warnings for unused scaffold
+dependencies and the four unused workspace dependencies (5 warning lines in
+the default release build, 31 in all-features build/test/clippy logs), plus the
+20 duplicate-version and four unmatched-allowance warnings from cargo-deny
+noted above. T2c set the workspace MSRV to 1.96, extended CI with all-features,
 minimum-Rust, documentation, secret-scan and Android arm64 compile jobs, and
 verified the Android arm64 all-features compile probe locally with NDK r27c.
-Live Matrix homeserver, sync, device-verification, TURN/network and Android
-runtime tests remain for later milestones.
+The current workspace has implemented crates, filtered sync, TURN refresh,
+enrollment transport and other features covered by targeted mocked/loopback
+tests recorded in [CHANGELOG.md](../CHANGELOG.md); live Matrix homeserver,
+sync/enrollment, TURN/network and Android runtime/JNI/APK tests remain
+pending.

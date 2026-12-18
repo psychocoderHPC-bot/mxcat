@@ -3,7 +3,7 @@
 
 # Contributing to mxcat
 
-mxcat is an MPL-2.0 Rust project for Linux v1 with a future Android milestone. Contributions should keep the design contract, licensing metadata, privacy behavior, and security boundaries intact. No production Matrix account, real work system, or private credential is needed to contribute code or documentation. Live Matrix account/TURN and Android paths are pending, and final two-host/release validation and the test matrix report are still being completed; do not claim those results in a change.
+mxcat is an MPL-2.0 Rust project for Linux v1 with a future Android milestone. Contributions should keep the design contract, licensing metadata, privacy behavior, and security boundaries intact. No production Matrix account, real work system, or private credential is needed to contribute code or documentation. The Linux workspace now includes the filtered sync loop, auth-metadata login selection with browser PKCE fallback, explicit homeserver override, pre-expiry TURN refresh scheduling, and encrypted enrollment transport with remote approver flow and bounded audit log, all covered by mocked/loopback tests. Live Matrix account/sync/enrollment/TURN and Android runtime paths are pending (the Android arm64 workspace compile probe passed locally with NDK r27c and the CI job repeats it), and final two-host/release validation and the test matrix report are still being completed; do not claim those results in a change.
 
 ## Development setup
 
@@ -42,9 +42,9 @@ bash scripts/check-docs.sh
 git diff --check
 ```
 
-For production backend feature changes, also run the feature-specific checks and dependency graph commands recorded in [docs/dependencies.md](docs/dependencies.md), including Matrix SDK feature trees and WebRTC backend builds, and the all-features workspace commands used by CI. CI runs the repository as submitted and does not auto-repair metadata. The Android CI job is a workspace compile probe (`cargo check --workspace --all-features --locked --target aarch64-linux-android` with NDK r27c); it is not an Android app/runtime test.
+For production backend feature changes, also run the feature-specific checks and dependency graph commands recorded in [docs/dependencies.md](docs/dependencies.md), including Matrix SDK feature trees and WebRTC backend builds, and the all-features workspace commands used by CI. CI runs the repository as submitted and does not auto-repair metadata. The Android CI job is a workspace compile probe (`cargo check --workspace --all-features --locked --target aarch64-linux-android` with NDK r27c); the same probe passed locally with NDK r27c, but it is not an Android app/runtime/JNI/APK test.
 
-Use disposable fixtures for integration tests. Never use production Matrix credentials, real work services, or public STUN/TURN in CI. Public connectivity checks and live Matrix tests are opt-in developer tests only, currently gated/ignored until credentials and disposable devices are supplied. Reports should state the commit, OS, toolchain, SDK versions, selected path, and actual observations; mark unavailable hardware or provider checks as pending rather than claiming success. Worker logs at `96d21e1` record targeted `mxcat-cli` 41-test and `mxcat-runtime` 51-test runs passing; full workspace/two-host/release verification and the final test matrix remain separate validation tasks.
+Use disposable fixtures for integration tests. Never use production Matrix credentials, real work services, or public STUN/TURN in CI. Public connectivity checks and live Matrix tests are opt-in developer tests only, currently gated/ignored until credentials and disposable devices are supplied. Reports should state the commit, OS, toolchain, SDK versions, selected path, and actual observations; mark unavailable hardware or provider checks as pending rather than claiming success. Worker logs on the sync/TURN/enrollment branches (`T8b2b1`, `T8b2b2a`, `T8b2b2b`; latest local commit `d2bcb6f`) record `mxcat-protocol` 49, `mxcat-matrix` 43 passed plus 4 live-gated ignored, `mxcat-runtime` 81, and `mxcat-cli` 43 targeted tests passing; earlier logs at `96d21e1` record `mxcat-cli` 41 and `mxcat-runtime` 51 tests, and `cbe5c24` recorded 319 passed plus 4 ignored in a full-workspace run. Full workspace/two-host/release verification and the final test matrix remain separate validation tasks (T11).
 
 ## Commit and review guidance
 
@@ -94,7 +94,7 @@ For non-commentable files, use adjacent `.license` sidecars or a narrow annotati
 
 Documentation should:
 
-- Describe current status honestly, including implemented mechanisms, pending live Matrix/STUN/TURN verification, live enrollment transport gaps, passphrase-store/no-keyring behavior, and Android deferral.
+- Describe current status honestly, including implemented mechanisms (filtered sync loop, login method selection, homeserver override, TURN refresh scheduling, encrypted enrollment transport and bounded audit log), pending live Matrix/sync/enrollment/STUN/TURN verification, the post-sync privacy guard and unmet persistence-before-callback check, passphrase-store/no-keyring behavior, unrendered broad-scope warning and doctor privacy-mode gap, and Android app deferral with the passed arm64 workspace compile probe.
 - Use the exact CLI commands, options, defaults, exit codes, and field names from the implementation and [docs/cli.md](docs/cli.md). Do not present an unimplemented flag or live path as working.
 - Avoid real homeserver names, credentials, tokens, private addresses, actual QR codes, or captured personal data in examples.
 - Keep Markdown links relative and valid. Add new pages to the README documentation list when appropriate.
@@ -113,4 +113,4 @@ Do not include secrets, tokens, private homeserver names, or personal data in co
 
 ## Release and packaging expectations
 
-A release must provide a matching source archive, notices, build instructions, checksums, and license metadata as required by the MPL-2.0 and third-party licenses. Binary distributions must include the covered source and applicable upstream notices. Do not publish a release artifact or tag without completing repository checks, live-path disclosures, final two-host validation, and the packaging audit. No release exists yet; see [CHANGELOG.md](CHANGELOG.md).
+A release must provide a matching source archive, notices, build instructions, checksums, and license metadata as required by the MPL-2.0 and third-party licenses. Binary distributions must include the covered source and applicable upstream notices. Do not publish a release artifact or tag without completing repository checks, live-path disclosures, final two-host validation (T11), and the packaging audit. No release exists yet; see [CHANGELOG.md](CHANGELOG.md).

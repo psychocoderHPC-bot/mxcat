@@ -7,14 +7,14 @@ This document specifies the mxcat v1 control and TCP framing contract and record
 
 ## Implementation status
 
-The `mxcat-protocol` crate now implements validated service message types, the separate enrollment message family, SDP inline/fragment validation and reassembly, DTLS fingerprint validation, the binary WebRTC DataChannel frame codec, credit accounting, bounded limits, and JSON/frame fixtures. `mxcat-core`, `mxcat-tcp`, `mxcat-rtc`, `mxcat-runtime`, and `mxcat-matrix` implement the deterministic state machine, stream/session forwarding with half-close and credit, the WebRTC adapter with loopback and negative-DTLS tests, runtime loopback E2E forwarding, and authenticated Matrix signaling envelopes. Worker logs at commit `96d21e1` record `mxcat-cli` 41 tests and `mxcat-runtime` 51 tests passing (default and all-features), including loopback engine E2E and protocol/TCP behavior transitively; an earlier full-workspace log at `cbe5c24` recorded 319 passed and 4 live-gated ignored tests. Final full-workspace/two-host release validation remains pending.
+The `mxcat-protocol` crate implements validated service message types, the separate enrollment message family, SDP inline/fragment validation and reassembly, DTLS fingerprint validation, the binary WebRTC DataChannel frame codec, credit accounting, bounded limits, and JSON/frame fixtures. `mxcat-core`, `mxcat-tcp`, `mxcat-rtc`, `mxcat-runtime`, and `mxcat-matrix` implement the deterministic state machine, stream/session forwarding with half-close and credit, the WebRTC adapter with loopback and negative-DTLS tests, runtime loopback E2E forwarding, the single filtered sync loop with fail-closed privacy guard and control-plane sync events, explicit homeserver override, pre-expiry TURN refresh scheduling, unified encrypted enrollment transport with remote approver flow and `audit.json`, and authenticated Matrix signaling envelopes. Worker-recorded targeted logs on the sync/TURN/enrollment branches (`T8b2b1`, `T8b2b2a`, `T8b2b2b`; latest local commit `d2bcb6f`) record `mxcat-protocol` 49, `mxcat-matrix` 43 passed plus 4 live-gated ignored, `mxcat-runtime` 81, and `mxcat-cli` 43 tests passing; an earlier full-workspace log at `cbe5c24` recorded 319 passed and 4 live-gated ignored, and logs at `96d21e1` recorded `mxcat-cli` 41 and `mxcat-runtime` 51. These are targeted per-crate runs; final full-workspace/two-host release validation remains pending.
 
-Live Matrix signaling, real-account device verification, public STUN, Matrix TURN relay, relay-only, and Android behavior are not verified in this environment. Known live gaps:
+Live Matrix login/verification/signaling/enrollment, real-account filtered sync request shape and server enforcement, public STUN, Matrix TURN relay, relay-only, and Android app behavior are not verified in this environment. Known live gaps:
 
-- The production backend's `send_enrollment` currently returns `MATRIX_BACKEND_UNAVAILABLE` because the protocol `EnrollmentMessage` schema and the Matrix `EnrollmentEnvelope` schema are not aligned/wired, and inbound live enrollment events are quarantined. Delegated enrollment works in loopback/mock tests only.
-- Matrix TURN credentials are fetched once per session from `GET /_matrix/client/v3/voip/turnServer`; the RTC adapter exposes `refresh_turn_credentials`, but the runtime does not yet schedule refresh before TTL expiry.
-- The explicit `--homeserver` URL is validated and normalized, but the SDK adapter resolves `/.well-known/matrix/client` and rejects a differing explicit base URL instead of overriding it.
-- The CLI login path implements OAuth device authorization only; browser PKCE/SSO fallback is not wired.
+- Enrollment transport is wired over single-recipient encrypted to-device messages with authenticated sender user/key/verification, recipient, deduplication, and schema checks, plus engine-level approval authority/challenge/single-use checks and loopback tests; delivery between real homeserver devices and SDK recipient-failure behavior remain unverified, live-gated tests are ignored/pending, and the production backend fails closed without an attached live session.
+- Matrix TURN credentials are fetched through the SDK from `GET /_matrix/client/v3/voip/turnServer` and refreshed by the runtime before TTL expiry using the injected clock; expired leases are rejected before allocation, matrix mode warns and keeps direct candidates on refresh failure, and relay-only fails closed. Live TURN relay is unverified.
+- The explicit `--homeserver` override validates HTTPS syntax and host binding (server-name host or subdomain), skips well-known, disables SDK well-known lookup, and checks the effective client homeserver; live use is unverified.
+- Login selects method from `auth_metadata`: OAuth device authorization preferred, browser PKCE with a loopback callback fallback, legacy SSO rejected with a diagnostic; live login method behavior is unverified.
 
 Use an application-owned reverse-DNS prefix before release. The development prefix in this snapshot is `org.example.mxcat.v1` for `org.example.mxcat.v1.signal` and `org.example.mxcat.v1.enrollment`; the production prefix replaces it before the first release.
 
@@ -26,7 +26,7 @@ Use an application-owned reverse-DNS prefix before release. The development pref
 - A service name selects a forwarding rule and carries no authority. Construct the explicit recipient map after checking local pins. An outer success with failed recipients does not prove delivery; track failed recipients individually and require authenticated protocol replies. Never broaden delivery on retry.
 - Control payloads are limited to 16 KiB before encryption. SDP is limited to 64 KiB total. A larger-than-single-message SDP uses at most eight numbered fragments of at most 12 KiB raw each with a common transfer ID, part count, and SHA-256 digest. Verify limits before allocation, assemble once per session within the handshake deadline, and reject conflicting duplicates.
 - Cap candidate count at 64 per peer per generation and enforce a separate maximum on the final encrypted request. Report provider size errors. Never send TCP data through Matrix.
-- The privacy layer requests a filtered classic sync excluding rooms, presence, and account data and guards sync responses fail-closed. This is data minimization, not a server permission boundary; live homeserver behavior remains unverified.
+- The runtime owns one filtered classic sync loop per live profile, installs protocol/enrollment and device-list subscriptions before the first sync, revalidates the canonical room/presence/account-data exclusion on every request (including restart and reconnect), backs off transient failures, refreshes trust on restore/device changes, and emits control-plane events that stop new admissions and bound the sync-failure grace period. The privacy guard poisons the session on room, presence, or account-data content; it inspects after the sync response, so SDK storage may process a hostile response before rejection and no persistence-before-callback test exists. This is data minimization, not a server permission boundary; live homeserver behavior remains unverified.
 
 ## Common event fields
 
@@ -133,16 +133,16 @@ The following examples are illustrative; field names follow the implemented prot
 
 Delegated enrollment uses a separate encrypted event family (`org.example.mxcat.v1.enrollment`), not the service messages above. The protocol crate defines `EnrollmentMessage` with no `service` field, a 120-second TTL ceiling, bounded 16 KiB control payload, 128-bit challenge, requester device/key bindings, approver device, confirmation phrase, `single_use: true` validation, and kinds `enrollment_request`, `enrollment_challenge`, `enrollment_approval`, `enrollment_denial`, `enrollment_confirmed`, `approver_add`, and `approver_remove`.
 
-Implemented local behavior and tests:
+Implemented behavior and tests:
 
+- The protocol `EnrollmentMessage` and Matrix enrollment envelope are unified; the production backend encodes and sends enrollment events through the authenticated single-recipient encrypted to-device path and decodes inbound events only after authenticated sender user/key/verification, recipient, deduplication, and schema checks. A verified same-account device may send a rate-limited enrollment request without prior approval; the engine enforces approver authority, challenge binding, expiry, single-use semantics, and decisions. Rejected events are dropped without logging content, and the backend fails closed without an attached live session.
 - A rate-limited enrollment request from an already Matrix-verified, same-account device is the sole exception to ordinary preapproval. It never permits discovery, service names, candidate data, or forwarding.
-- The listener creates a random 128-bit challenge bound to its boot generation, the requesting Matrix device and key, and the named authorized approver.
+- The listener creates a random 128-bit challenge bound to its boot generation, the requesting Matrix device and key, and the named authorized approver, and sends separate encrypted challenge events to requester and approver with the same bindings and phrase.
 - A short confirmation phrase is derived for requester and approver displays; the user compares both displays. Requests expire after 120 seconds, are capped at 16 pending, allow 5 requests per 60 seconds per requester, and are consumed exactly once.
-- On approval, the listener rechecks fresh device listing/verification and the requester key fingerprint before persisting a non-delegable peer grant, then constructs a confirmation message.
+- On approval, the listener rechecks fresh device listing/verification and the requester key fingerprint before persisting a non-delegable peer grant, then constructs and sends a confirmation message.
 - Approval requires explicit human acceptance and never triggers from an ordinary chat message or room activity. Approver privileges are not transitive.
-- Grant provenance is recorded without secrets, and removing an approver invalidates outstanding requests and revokes derived access by default.
-
-**Live transport gap:** the production backend does not yet send or receive this enrollment family: `send_enrollment` fails with `MATRIX_BACKEND_UNAVAILABLE` due to the protocol/envelope schema mismatch, and live inbound enrollment events are quarantined. The loopback tests exercise the engine's enrollment state machine and approve/deny path; live delegated approval requires the transport wiring work before it can be claimed.
+- Grant provenance is recorded without secrets in bounded `audit.json` (schema-versioned, atomically written, at most 512 records, timestamps/decisions/device and request identifiers only), and removing an approver invalidates outstanding requests and revokes derived access by default.
+- Loopback/mock tests cover the encrypted remote approver challenge/approval flow, approve/deny, expiry/rate limits, revocation, wildcard-recipient rejection, and audit persistence; live homeserver delivery and SDK recipient-failure behavior remain pending verification.
 
 ## Discovery and conflict handling
 
@@ -276,6 +276,7 @@ On channel open, the connector sends OPEN on that channel. The listener checks t
 | Lease timeout | 120 seconds default; suspect at half; at least three heartbeats; grant accepts up to 1 hour |
 | Busy wait | 150 seconds default; retry every 5 seconds with bounded jitter |
 | Enrollment request | 120 seconds expiry; 16 pending cap; 5 per 60 seconds per requester; single use |
+| Enrollment audit log | Private `audit.json`, schema-versioned, atomic, at most 512 records, identifiers/decisions/timestamps only |
 | Matrix sync grace | 120 seconds before closing a healthy session if trust cannot refresh |
 | Idle daemon | Exit after 60 seconds without jobs |
 
