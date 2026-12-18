@@ -572,9 +572,11 @@ silently update either backend.
   network measurements. Compare setup p50/p95, first-byte time, sustained
   throughput, measured peak memory or high-water mark, CPU use, open file
   descriptors, cancellation and teardown behavior, and provider compatibility
-  against identical workloads. Publish only measured results. A second backend
-  does not ship in production; rustrtc is reconsidered only if webrtc-rs fails
-  a required test.
+  against identical workloads. Publish only measured results. The current
+  local loopback baseline for the Linux implementation is recorded in
+  [performance](performance.md); one-hour soak and two-host measurements
+  remain pending. A second backend does not ship in production; rustrtc is
+  reconsidered only if webrtc-rs fails a required test.
 - Any dependency update must keep the pinned backend versions exact, preserve
   MPL-2.0 and upstream notices, pass advisories, bans, licenses and sources
   checks, and update this document with the actual resolved versions and

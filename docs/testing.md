@@ -3,13 +3,85 @@
 
 # Testing and verification
 
-This page records the final validation (recorded 2026-12-18) of the workspace at code commit `2d62bb79b77b9588b47b18092150cfbfdbcfb285` (tree `b4c9c005aca852127325ebbab550f61fa5795aa0`) on two compute hosts (`hal` and `fwk394`) plus documentation and metadata checks in the local terok container. The branch `mxcat/t11d-final` updates documentation only relative to this commit; no Rust source, tests, scripts, or metadata change, and the builds, tests, gates, and release binary below ran at the same final source tree.
+This page records the validation history of the workspace. The detailed baseline report below was recorded 2026-12-18 at code commit `2d62bb79b77b9588b47b18092150cfbfdbcfb285` (tree `b4c9c005aca852127325ebbab550f61fa5795aa0`) on `hal`, `fwk394`, and the local terok container; it is retained as historical detail. Current final main validation at commit `1d0be6849bf02ae2c3c160581e488fdab4b7b863` and the T27 documentation, performance, and systemd checks are summarized under [Final main 1d0be68 validation and T27 recheck](#final-main-1d0be68-validation-and-t27-recheck) below.
 
 Historical chain: earlier reports recorded `6a3bf85` (T10c documentation merge), `0593a6cce6b4956758b7c18b22c9e1b0ac77e26f` (T11b documentation update), `503e4757827fb7b628486c01ec326e217b920b5c` (`mxcat/t11-final`), and `5608c866a6558432a85d6f0bb6d3386edcbc1188` (I19 T14 validation). Their counts and live-gap statements are historical and superseded by this report. Final main `2d62bb79b77b9588b47b18092150cfbfdbcfb285` includes T12d/T12e verification and device-revocation work, T12f owner-cross-signed verification-target support, T13b remote ICE candidate handling, T13d raw-frame payload ceiling, T14 approval persistence and pre-connect `NO_ICE_PATH` mapping, T15 trust-epoch revalidation, durable approval poison, and handshake/candidate regression tests, S1 synthetic fixture cleanup, and the merged T11c documentation update.
 
 Live device-code login, Element SAS verification, mutual trust, and TURN-relayed listen/connect forwarding are recorded below from the two-host live run; the remaining external gates are listed as `PARTIAL` or `PENDING-EXTERNAL` with the exact gate still required. No real Matrix ID, passphrase, or device ID is recorded here. CI-2/CI-3 Linux arm64 cross-build and protocol fuzz-harness validation on branch `mxcat/ci-arm64-fuzz` (base `2d62bb7`) is recorded in [Linux arm64 and protocol fuzzing CI validation](#linux-arm64-and-protocol-fuzzing-ci-validation) below; the summary counts above remain the historical `5608c86` baseline.
 
 > **NET-1 addendum:** Branch `mxcat/network-disclosure` on base `7bcf3102a323e9669450c3ddff524e1c5e17f437` wires the pre-gathering STUN/TURN disclosure gate and status observed-candidate reporting; its `hal` validation is recorded under [NET-1 pre-gathering disclosure validation](#net-1-pre-gathering-disclosure-validation). Follow-up review fixes on top of `acb22839e0af89a443f9734eb98a217418a4c4dd` order external-policy disclosure before locked-store unlock and Matrix restore/sync and restrict observed candidate network details to the owning IPC connection. The two-host live run above predates this gate and did not exercise the interactive disclosure prompt. Deterministic tests use mock/injected backends and make no public STUN/TURN network calls; live interactive confirmation and a controlled STUN/TURN lab remain pending.
+
+## Final main `1d0be68` validation and T27 recheck
+
+Final main `1d0be6849bf02ae2c3c160581e488fdab4b7b863` (tree
+`c02f1d6fd3723356ae8dfd42cacf63f43b1d75da`) integrates T11/T12–T15 with
+privacy/approval surface, suspend-aware clock, OAuth refresh scheduling,
+pre-gathering network disclosure, credential-marker recovery, and release
+packaging. Integration validation (I21b) on `hal` and `fwk394`, Rust 1.100.1,
+separate `/home/agent/mxcat-i21b` work dirs and targets, detached `setsid -w`
+runs, recorded:
+
+- `hal`: default workspace 514 passed, 0 failed, 4 live-gated ignored; all-features
+  workspace 515 passed, 0 failed, 4 ignored; runtime all-features 192 passed;
+  matrix `--features sdk` 59 passed + 4 ignored; rtc `--features
+  webrtc-backend` 44 passed; cli 54 passed; tcp 64 passed; core 52 passed;
+  protocol 49 passed; Rust 1.96.0 exact CI checks/tests passed; clippy
+  default/all-features, fmt, doc `-D warnings`, release build, cargo deny,
+  check-docs, and gitleaks 8.30.1 exact CI command (1.19 s, 0 leaks) passed;
+  `reuse lint` passed 254/254 files.
+- `fwk394`: workspace `--skip e15_local_bind_address_in_use_and_ipv6_only` 513
+  passed, 0 failed, 4 ignored; all-features `--skip e15` 514 passed, 0 failed,
+  4 ignored; full workspace has only the known IPv6-disabled `e15` failure;
+  runtime/matrix/rtc/cli/core and clippy/fmt/doc/release/reuse/deny/check-docs
+  passed; release smoke passed.
+- Both hosts built the identical release binary SHA-256
+  `9b3a3901fcb9c1e996971331fdb03f8a8aa66f6d7383fa7afed4af66d552ea54` (96,938,408
+  bytes); smoke covered version/help, `login --strict-isolation`, `doctor
+  --network` help, doctor/status JSON, completions, and retired two-positional
+  exit 2 with no leftover daemon or socket.
+
+Branch `mxcat/final-docs-perf-systemd` adds documentation, an ignored loopback
+benchmark harness/script, and systemd example units only; production source
+remains identical to `1d0be68`. T27 checks recorded on that branch:
+
+- **Performance (DOC-2):** added `crates/mxcat-runtime/tests/performance_loopback.rs`
+  and `scripts/bench-loopback.sh`; full fixed-workload runs (100 setup/teardown
+  cycles plus 5 x 64 MiB transfers, release test build, separate
+  `/home/agent/mxcat-t27` dir/target) passed on `hal` and `fwk394`.
+  Measurement methodology, fixed workload, hardware/build/commit, percentiles,
+  throughput, process RSS/CPU/FD high-water, noise notes, and pending
+  one-hour/two-host work are in [Performance](performance.md). Raw logs and
+  `SHA256SUMS` stayed outside git under the T27 orchestration artifacts.
+  Design-required one-hour soak and two-host measurements are still pending and
+  are not claimed.
+- **CLI documentation (DOC-3):** rechecked the final release binary (same
+  SHA-256 above) across top-level and every subcommand help, bash/zsh/fish
+  completions (39,522/34,490/39,094 bytes), `mxcat-man` man-page generation,
+  and offline JSON/human samples (retired syntax/invalid timeout exit 2,
+  fresh-profile doctor/status JSON, `login --strict-isolation` warning and
+  exit 10, no leftover process/socket). Updated `docs/cli.md` away from the
+  stale baseline and removed the old T11 recheck note; external
+  Matrix/TURN/live behavior remains tracked below.
+- **systemd (SYS-1):** added `examples/systemd/mxcat-daemon@.service`,
+  `examples/systemd/mxcat-listen-example.service`, and
+  [systemd user units](systemd.md). Units document `Restart=on-failure`,
+  `ExecStop` listener cleanup, user-level hardening, manual (non-automatic)
+  installation, headless passphrase/network-disclosure limitations, and use
+  host-only `--no-stun --turn off` for the example listener.
+  `systemd-analyze verify` (systemd 255) on `hal` and `fwk394` exits 0 with no
+  diagnostics after substituting `/bin/true` for the uninstalled
+  `/usr/bin/mxcat` path; verifying the literal units reports only that missing
+  executable path. No live systemd user-manager boot was performed.
+- **Branch checks:** `cargo fmt --all -- --check`, `bash -n
+  scripts/bench-loopback.sh`, script `--help`/`--dry-run`, actual release
+  benchmark runs on both hosts, targeted CLI binary checks,
+  `scripts/check-docs.sh` (17 Markdown, 24 metadata files), `reuse lint`
+  (260/260 files, MPL-2.0), and `git diff --check` passed. Targeted release
+  clippy for the new test (`cargo clippy --release -p mxcat-runtime --test
+  performance_loopback --all-features --locked -- -D warnings` on `hal`)
+  exited 0, and `RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps
+  --locked` on `fwk394` (own target, `CARGO_PROFILE_DEV_DEBUG=0`) exited 0 in
+  65 s.
 
 ## Environments
 
@@ -226,7 +298,8 @@ Validation on `hal` with `CARGO_TARGET_DIR=/home/agent/mxcat-hal-priv1-target` a
 
 ### Performance and memory observations
 
-- The live run verified byte-exact 64 MiB and concurrent 8 MiB downloads over a TURN-relayed two-host session, but no release throughput, setup p50/p95, first-byte time, memory high-water mark, CPU, file-descriptor, 100 connect/disconnect, or one-hour idle measurements were recorded in this environment. Design section 6 asks for those measurements on selected paths; publish only measurements taken in that lab.
+- Local loopback baseline measurements on final main `1d0be68` are recorded in [Performance](performance.md): fixed-workload 100-cycle setup/teardown and 5 x 64 MiB transfers on `hal` and `fwk394` with setup/discovery and first-byte p50/p95, throughput, process RSS/CPU/FD high-water, noise notes, and raw artifact hashes outside git. The harness uses the test-only in-memory Matrix-signaling/RTC backends in one process; it does not include STUN, TURN, real WebRTC/DTLS/SCTP, Matrix HTTP/Olm signaling, WAN latency, or browser traffic.
+- The live two-host run verified byte-exact 64 MiB and concurrent 8 MiB downloads over a TURN-relayed session, but one-hour soak, two-host percentile/throughput/resource measurements, and OpenCode/browser measurements remain pending external work. Design section 6/8 asks for those measurements on selected paths; publish only measurements actually taken.
 - The earlier T11 64 MiB loopback relay measurement (`t13_relay_64mib_byte_exact_with_half_close`) reported about 4 s wall time and 3.5-4.6 MiB max RSS on both hosts. That figure is historical debug-test-binary evidence and does not include STUN, TURN, Matrix signaling, WAN latency, or browser traffic.
 
 ## Release-binary and smoke verification summary
@@ -264,7 +337,7 @@ Status meanings: `PASS` means automated local/loopback/mock evidence covers the 
 | T19 | PASS | `crates/mxcat-protocol/tests/messages.rs`, `codec.rs`, `fixtures.rs`, `limits.rs`, `sdp.rs` `t19_*` tests; `crates/mxcat-core/tests/machine_admission.rs::t19_stream_limits_credit_validation_and_stale_events`; `crates/mxcat-tcp/tests/forward_tcp.rs::malformed_and_credit_violating_frames_are_rejected_without_panic`; live signaling capture pending under T05. |
 | T20 | PASS | `crates/mxcat-matrix/tests/device_identity.rs::reinstall_same_display_name_needs_new_approval_and_key_change_resets_approval`; `crates/mxcat-matrix/src/identity.rs::trust_requires_verified_key_and_key_change_resets_approval`. |
 | T21 | PARTIAL | Runtime `http_fixture_loads_assets_and_streams_over_loopback_session`, `websocket_echo_tabs_remain_independent_over_loopback_session` in `crates/mxcat-runtime/tests/engine_loopback.rs` with `tests/engine_common/http_ws.rs`; exercises assets, gated chunked streaming, RFC 6455 WebSocket echo and socket independence with a socket client, not a real browser. |
-| T22 | PENDING-EXTERNAL | Offline CLI/README workflow, live two-host relay basics, and loopback engine tests exist; OpenCode is not installed and no own test machine or disposable project is available here. Run the design section 6 manual smoke with OpenCode on two approved machines and record versions and port behavior. |
+| T22 | PENDING-EXTERNAL | Offline CLI/README workflow, live two-host relay basics, loopback engine tests, and the local loopback performance baseline in [Performance](performance.md) exist; OpenCode is not installed and no own test machine or disposable project is available here. Run the design section 6 manual smoke with OpenCode on two approved machines and record versions, port behavior, two-host and one-hour performance. |
 | T23 | PARTIAL | `crates/mxcat-core/tests/machine_lease.rs::t23_overdue_lease_closes_before_io_and_never_auto_reconnects`, `has_overdue_timers_reports_lease_and_attempt_deadlines_after_jump`; `crates/mxcat-runtime/src/clock.rs` unit tests (`manual_clock_deadline_expires_after_suspend_jump`, `deadline_conversion_rounds_nonzero_submillisecond_durations`, `system_clock_is_non_decreasing_and_matches_boottime_on_linux`, `sleep_until_monotonic_observes_external_clock_jump`, `system_clock_source_is_latched_and_never_switches_origin`); `crates/mxcat-tcp/tests/session_forward.rs::connector_expiry_guard_blocks_stale_accept_before_invalidation`, `expiry_guards_block_existing_stream_forwarding`; `crates/mxcat-runtime/tests/engine_loopback.rs::suspend_clock_jump_expires_lease_before_new_admission_and_blocks_stale_io`; `crates/mxcat-runtime/tests/daemon_runtime.rs::shutdown_cleanup_has_no_leaked_tasks_or_socket`; `crates/mxcat-cli/tests/cli_binary.rs::foreground_daemon_ping_status_doctor_and_graceful_shutdown`, `mock_foreground_listen_connect_sigint_and_status_stop`; real OS suspend/resume and queued-client interrupt pending. |
 | T24 | PARTIAL | `crates/mxcat-runtime/tests/ipc_contract.rs::peer_uid_accept_and_reject_via_injected_credentials` (real `SO_PEERCRED` same-UID accept and injected foreign-UID drop), `crates/mxcat-runtime/tests/logging_redaction.rs` redaction tests, `crates/mxcat-runtime/tests/store_safety.rs` permissions tests, final smoke socket mode 0600; an actual separate local UID process was not run. |
 | T25/T26 | PASS | Runtime `store_safety.rs::credential_revocation_marker_fails_closed_and_clears_on_delete_or_login`, `stale_credential_revocation_marker_recovers_only_when_credentials_file_is_absent`, and `login_session.rs::credential_delete_failure_is_fail_closed_for_refresh_logout_and_restart`, `stale_revocation_marker_without_credentials_allows_fresh_login_and_clears_marker`, `revocation_marker_with_existing_credentials_still_fails_closed_on_restart`, `transient_delete_failure_retry_logout_clears_marker`, `credential_marker_persistence_failure_still_poisons_fail_closed`; hal validation at `45e217a` recorded under credential revocation marker recovery. |
@@ -337,7 +410,7 @@ report above remains the historical `5608c86` baseline.
 
 1. **Live delegated enrollment, refresh/revocation, and privacy checks (T03, T04, T05, T18, A02, A03, A04, A06, A07, A08).** Device-code login, Element SAS verification, mutual trust, and basic relay are recorded above. Still required with disposable accounts/devices: delegated enrollment request/approver/approve/deny delivery between real devices and SDK recipient-failure behavior; live OAuth refresh and terminal revocation propagation; live mismatched SAS/QR/revoked-device flows; captured filtered-sync request shape, server enforcement, device-directory refresh, and live room-marker/store inspection showing no room content. The four `live_matrix.rs` tests remain empty ignored stubs; fill them with assertions and record homeserver/Element versions before relying on them.
 2. **Controlled TURN/STUN lab and relay failure modes (T16, T17, R03, R06).** Basic TURN relay through matrix.org worked while direct UDP between container public endpoints was blocked. Still required in a controlled lab: live interactive STUN/TURN disclosure confirmation on a controlling terminal with configured-host/packet-capture verification, TURN credential expiry and pre-expiry refresh live, refresh-failure warning fallback, live `--relay-only` fail-closed behavior, negative DTLS over relay, no-relay `NO_ICE_PATH`, packet capture of resolver calls and UDP destinations, direct-path NAT traversal, and confirmation that no Matrix payload fallback or outside-policy endpoint is used.
-3. **OpenCode two-machine smoke (T22).** OpenCode is not installed here. On an owned test machine and a second approved device with a disposable project, run the design section 6 manual smoke: login, `mxcat listen`, `mxcat connect`, open the exact local URL, check session list, a harmless streamed prompt, concurrent tabs, browser socket independence, and graceful stop. Record OS, Matrix SDK versions, OpenCode version, port behavior, path, setup p50/p95, first-byte time, sustained throughput, memory high-water mark, CPU, file descriptors, 100 connect/disconnect cycles, and a one-hour idle run.
+3. **OpenCode two-machine smoke and external performance (T22 / DOC-2).** OpenCode is not installed here. On an owned test machine and a second approved device with a disposable project, run the design section 6 manual smoke: login, `mxcat listen`, `mxcat connect`, open the exact local URL, check session list, a harmless streamed prompt, concurrent tabs, browser socket independence, and graceful stop. Record OS, Matrix SDK versions, OpenCode version, port behavior, path, setup p50/p95, first-byte time, sustained throughput, memory high-water mark, CPU, file descriptors, 100 connect/disconnect cycles, and a one-hour idle run. The local loopback baseline is already recorded in [Performance](performance.md); the two-host path, real STUN/TURN/WebRTC, and one-hour soak remain pending.
 4. **Podman, third-machine LAN, real NIC and DNS changes (E03, E04, E06, E07).** Run the listener daemon in a Podman container on a DNS-enabled network with a named TCP fixture (`mxcat listen` by container name) and check the connector needs no container DNS; also test the published host-loopback fallback. On a separate machine or network namespace, run the private LAN service and confirm byte/half-close behavior and target-host exclusion from offers. On hosts with real NICs, remove an address during forwarding, move a container to a new address, and restart the listener generation.
 5. **Suspend, queued client interrupt, and foreign local UID (T23, T24).** Deterministic simulated suspend coverage passes with the `CLOCK_BOOTTIME` suspend-aware clock, overdue-before-dispatch check, and TCP accept/forward expiry guards that reject stale I/O before the next actor tick (T23 row). Still required: suspend/resume a real Linux listener or client across lease expiry and confirm the expired session is discarded before I/O with no delayed connect. Run a second local UID attempt against the profile socket (mode 0600, `SO_PEERCRED`) and inspect logs and file modes; current coverage uses `FixedPeerUid` injection plus same-UID `SO_PEERCRED`.
 6. **Real browser fixture (T21).** Serve the local fixture through an authorized session and load it in a real browser, verifying static assets, progressive streaming updates, WebSocket echo, concurrent tabs, and independent socket teardown. The current loopback test uses a minimal RFC 6455 socket client and no browser.

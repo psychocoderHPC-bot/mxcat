@@ -3,7 +3,7 @@
 
 # Getting started
 
-This guide covers first use of the Linux v1 workflow: signing in with a Matrix account, verifying each new device, approving peers, forwarding a TCP service, switching machines, and recovering from common failures. The CLI, daemon, protocol, TCP session layer, filtered sync loop, auth-metadata login selection, encrypted enrollment transport, TURN refresh scheduler, and loopback engine are implemented and covered by targeted tests; final two-host validation at `2d62bb7` is recorded in [Testing and verification](testing.md). Live device-code login, Element SAS verification, mutual trust, and TURN-relayed `listen`/`connect` transfers (small HTTP, 64 MiB, and two concurrent 8 MiB downloads) were verified on `hal` and `fwk394` on the T12f/T13d live-test stack, while T14/T15 changes are covered by final automated validation rather than a separate live rerun; live delegated enrollment, browser PKCE, TURN expiry/refresh and relay-only, live privacy room-marker checks, OpenCode/browser, Podman/DNS, real OS suspend/resume (suspend-aware `CLOCK_BOOTTIME` runtime timers and deterministic simulated suspend tests are implemented), foreign UID, and the Android runtime remain pending. See the [CLI reference](cli.md) for every option, default, exit code, and JSON event.
+This guide covers first use of the Linux v1 workflow: signing in with a Matrix account, verifying each new device, approving peers, forwarding a TCP service, switching machines, and recovering from common failures. The CLI, daemon, protocol, TCP session layer, filtered sync loop, auth-metadata login selection, encrypted enrollment transport, TURN refresh scheduler, strict-isolation and network-disclosure gates, OAuth refresh scheduler, and loopback engine are implemented and covered by targeted tests; final validation at main commit `1d0be68` is recorded in [Testing and verification](testing.md). Live device-code login, Element SAS verification, mutual trust, and TURN-relayed `listen`/`connect` transfers (small HTTP, 64 MiB, and two concurrent 8 MiB downloads) were verified on `hal` and `fwk394` on the earlier T12f/T13d live-test stack, while later merged changes are covered by final automated validation rather than a separate live rerun; live delegated enrollment, browser PKCE, live OAuth refresh/revocation, TURN expiry/refresh and relay-only, live interactive disclosure, live privacy room-marker checks, OpenCode/browser, Podman/DNS, real OS suspend/resume (suspend-aware `CLOCK_BOOTTIME` runtime timers and deterministic simulated suspend tests are implemented), foreign UID, and the Android runtime remain pending. See the [CLI reference](cli.md) for every option, default, exit code, and JSON event.
 
 ## Prerequisites
 
@@ -200,6 +200,10 @@ The power-loss timeline, assuming default timers: last valid reply at 21:00:00, 
 
 Use `mxcat status` to see jobs before stopping. Do not kill the daemon to stop one service: use `mxcat stop` so other jobs and registrations stay intact. `mxcat logout` cancels profile jobs, tries server logout, and erases local Matrix credentials; it reports incomplete remote invalidation and does not erase independent service secrets, policies, or the SDK crypto store.
 
+### Keep a listener running with systemd (optional)
+
+Example user units are in `examples/systemd/` and documented in [systemd user units](systemd.md). mxcat never installs unit files; copy and enable them manually (`systemctl --user`). The listener example keeps an explicitly configured `listen` liveness attachment with `Restart=on-failure` and `ExecStop` cleanup, and the daemon template uses per-profile `%i`. A headless unit cannot answer the store passphrase prompt or the external STUN/TURN disclosure prompt: the listener example uses `--no-stun --turn off`, and after a daemon restart run an interactive command such as `mxcat devices` to unlock the store before the unit retry succeeds.
+
 ## Switching and reusing machines
 
 - Reinstalling mxcat creates a new Matrix device ID and keys. Verify the new device in Element, approve it on the peer with `mxcat trust` or delegated approval over the wired encrypted transport (live delivery pending), then revoke the obsolete device with `mxcat revoke --device OLD_ID`.
@@ -242,6 +246,7 @@ Use `mxcat status` to see jobs before stopping. Do not kill the daemon to stop o
 ## Next steps
 
 - [CLI reference](cli.md) for every option, ordering rule, precedence, exit status, JSON schema, login/unlock flow, and config example.
+- [systemd user units](systemd.md) for optional manually installed listener and daemon user units, restart behavior, hardening, and headless limitations.
 - [Authentication and approval](authentication.md) for device authorization, verification, delegated approval status, revocation, and privacy limits.
 - [Networking](networking.md) for Podman, Home Assistant, LAN sharing, STUN, and TURN details and live gaps.
 - [Security](security.md) for the threat model and residual risks.
