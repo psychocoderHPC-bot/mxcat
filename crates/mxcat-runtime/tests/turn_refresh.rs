@@ -553,3 +553,71 @@ async fn relay_only_turn_refresh_failure_fails_closed() {
     let pair = pair;
     pair.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relay_only_turn_fetch_failure_at_allocation_maps_to_no_ice_path() {
+    let t0 = 5_000_000u64;
+    let pair = start_pair("turn-alloc-fetch", t0).await;
+    pair.hub
+        .push_turn_error(CONNECTOR, "turn endpoint unavailable");
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let mut listener_client = pair.listener_client().await;
+    let mut connector_client = pair.connector_client().await;
+    start_listen(&mut listener_client, target_addr.port()).await;
+    let _ = wait_for_job_state(&mut listener_client, "listening").await;
+    let bind_port = free_loopback_port().await;
+    let connect_job =
+        start_connect(&mut connector_client, bind_port, matrix_relay_only_ice()).await;
+    let error = wait_for_job_ended(&mut connector_client, &connect_job, Duration::from_secs(3))
+        .await
+        .expect("allocation-time relay-only TURN failure must end the connector job");
+    assert_eq!(error.code, "NO_ICE_PATH");
+    assert!(
+        error.message.contains("relay-only") && error.message.contains("turn endpoint unavailable"),
+        "allocation-time TURN failure detail must propagate: {}",
+        error.message
+    );
+    let _ = listener_client
+        .call(IpcRequest::Stop {
+            selector: mxcat_runtime::StopSelectorWire::Name { name: "foo".into() },
+        })
+        .await
+        .unwrap();
+    drop(target_listener);
+    pair.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relay_only_expired_turn_lease_at_allocation_maps_to_no_ice_path() {
+    let t0 = 6_000_000u64;
+    let pair = start_pair("turn-alloc-expired", t0).await;
+    pair.hub
+        .push_turn_lease(CONNECTOR, turn_lease(t0, t0, t0, "turn-user-expired"));
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let mut listener_client = pair.listener_client().await;
+    let mut connector_client = pair.connector_client().await;
+    start_listen(&mut listener_client, target_addr.port()).await;
+    let _ = wait_for_job_state(&mut listener_client, "listening").await;
+    let bind_port = free_loopback_port().await;
+    let connect_job =
+        start_connect(&mut connector_client, bind_port, matrix_relay_only_ice()).await;
+    let error = wait_for_job_ended(&mut connector_client, &connect_job, Duration::from_secs(3))
+        .await
+        .expect("expired relay-only lease at allocation must end the connector job");
+    assert_eq!(error.code, "NO_ICE_PATH");
+    assert!(
+        error.message.contains("expired"),
+        "expired allocation detail must propagate: {}",
+        error.message
+    );
+    let _ = listener_client
+        .call(IpcRequest::Stop {
+            selector: mxcat_runtime::StopSelectorWire::Name { name: "foo".into() },
+        })
+        .await
+        .unwrap();
+    drop(target_listener);
+    pair.shutdown().await;
+}

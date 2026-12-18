@@ -2593,3 +2593,521 @@ async fn key_changed_device_revokes_approval_and_persists_across_restart() {
     assert_eq!(report2.remaining_tasks, 0);
     let _ = env;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_trust_command_cannot_restore_revoked_approval() {
+    let env = EngineEnv::new("trust-race");
+    let hub = LoopbackHub::new();
+    let user = "@alice:example.org";
+    let listener_key = "curve-key-LISTENER1";
+    let connector_key = "curve-key-CONNECTOR1";
+    hub.add_device(user, "LISTENER1", listener_key, Some("work"), true);
+    hub.add_device(user, "CONNECTOR1", connector_key, Some("home"), true);
+    let paths = env.paths("listener");
+    {
+        let store = env.store(&paths);
+        store
+            .save_credentials(&credentials_for(user, "LISTENER1"))
+            .unwrap();
+    }
+    let controlled = ControlledStore::new(env.store(&paths));
+    let engine = Arc::new(RuntimeEngine::with_backends(
+        LoopbackBackend::new(
+            hub.clone(),
+            loopback_identity(user, "LISTENER1", listener_key),
+        ),
+        LoopbackRtcBackend::new(hub.clone(), "LISTENER1"),
+    ));
+    let cancel = CancellationToken::new();
+    let handle = spawn_engine_daemon(
+        DaemonConfig::new(paths.clone()).unwrap(),
+        engine,
+        controlled.clone(),
+        cancel.clone(),
+    )
+    .await;
+    let client = ready_client(&paths).await;
+    controlled.arm_block_next_approval_save();
+    let trust_paths = paths.clone();
+    let trust_task = tokio::spawn(async move {
+        let mut client = ready_client(&trust_paths).await;
+        client
+            .call(IpcRequest::Trust {
+                device: "CONNECTOR1".into(),
+            })
+            .await
+    });
+    assert!(
+        controlled.wait_for_blocked_approval_save(Duration::from_secs(3)),
+        "trust command must reach approval persistence"
+    );
+    hub.deliver_sync_control(
+        "LISTENER1",
+        mxcat_runtime::SyncControl::TrustChanged {
+            revoked_devices: vec!["CONNECTOR1".into()],
+            changed_devices: Vec::new(),
+        },
+    );
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    controlled.release_blocked_approval_save();
+    let trust_result = trust_task.await.unwrap();
+    assert!(
+        trust_result.is_ok(),
+        "trust command should finish cleanly: {trust_result:?}"
+    );
+    wait_until(Duration::from_secs(3), || async {
+        let disk_revoked = env.store(&paths).load_approvals().is_ok_and(|approvals| {
+            approvals
+                .approved_devices
+                .iter()
+                .all(|device| device.device_id != "CONNECTOR1")
+        });
+        let backend_revoked = hub
+            .approvals_synced_to("LISTENER1")
+            .is_some_and(|approvals| {
+                approvals
+                    .approved_devices
+                    .iter()
+                    .all(|device| device.device_id != "CONNECTOR1")
+            });
+        disk_revoked && backend_revoked
+    })
+    .await;
+    let persisted = env.store(&paths).load_approvals().unwrap();
+    assert!(
+        persisted
+            .approved_devices
+            .iter()
+            .all(|device| device.device_id != "CONNECTOR1"),
+        "stale trust snapshot must not be restored on disk"
+    );
+    drop(client);
+    cancel.cancel();
+    let report = handle.await.unwrap().unwrap();
+    assert_eq!(report.remaining_tasks, 0);
+    wait_for_socket_removal(&paths).await;
+
+    let restarted_engine = Arc::new(RuntimeEngine::with_backends(
+        LoopbackBackend::new(
+            hub.clone(),
+            loopback_identity(user, "LISTENER1", listener_key),
+        ),
+        LoopbackRtcBackend::new(hub.clone(), "LISTENER1"),
+    ));
+    let cancel2 = CancellationToken::new();
+    let handle2 = spawn_engine_daemon(
+        DaemonConfig::new(paths.clone()).unwrap(),
+        restarted_engine,
+        env.store(&paths),
+        cancel2.clone(),
+    )
+    .await;
+    let mut client2 = ready_client(&paths).await;
+    match client2.call(IpcRequest::Devices).await.unwrap() {
+        IpcResult::Devices { devices } => {
+            let peer = devices
+                .iter()
+                .find(|device| device.device_id == "CONNECTOR1")
+                .expect("peer listed after restart");
+            assert!(
+                !peer.approved,
+                "revoked approval must not be restored after restart"
+            );
+        }
+        other => panic!("expected devices, got {other:?}"),
+    }
+    let synced = hub
+        .approvals_synced_to("LISTENER1")
+        .expect("backend approvals synced after restart");
+    assert!(
+        synced
+            .approved_devices
+            .iter()
+            .all(|device| device.device_id != "CONNECTOR1"),
+        "backend must not restore the revoked approval after restart"
+    );
+    drop(client2);
+    cancel2.cancel();
+    let report2 = handle2.await.unwrap().unwrap();
+    assert_eq!(report2.remaining_tasks, 0);
+    let _ = env;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trust_change_persistence_failure_poisons_and_stops_admissions() {
+    let env = EngineEnv::new("trust-save-failure");
+    let hub = LoopbackHub::new();
+    let user = "@alice:example.org";
+    let listener_key = "curve-key-LISTENER1";
+    let connector_key = "curve-key-CONNECTOR1";
+    hub.add_device(user, "LISTENER1", listener_key, Some("work"), true);
+    hub.add_device(user, "CONNECTOR1", connector_key, Some("home"), true);
+    let connector_fp = key_fingerprint(connector_key);
+    let paths = env.paths("listener");
+    let inner_store = env.store(&paths);
+    inner_store
+        .save_credentials(&credentials_for(user, "LISTENER1"))
+        .unwrap();
+    inner_store
+        .save_approvals(&approvals_for(&[("CONNECTOR1", &connector_fp)]))
+        .unwrap();
+    let controlled = ControlledStore::new(inner_store.clone());
+    let engine = Arc::new(RuntimeEngine::with_backends(
+        LoopbackBackend::new(
+            hub.clone(),
+            loopback_identity(user, "LISTENER1", listener_key),
+        ),
+        LoopbackRtcBackend::new(hub.clone(), "LISTENER1"),
+    ));
+    let cancel = CancellationToken::new();
+    let handle = spawn_engine_daemon(
+        DaemonConfig::new(paths.clone()).unwrap(),
+        engine,
+        controlled.clone(),
+        cancel.clone(),
+    )
+    .await;
+    let mut client = ready_client(&paths).await;
+    let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    start_listen(&mut client, target_addr.port(), 100, 500).await;
+    let _ = wait_for_job_state(&mut client, "listening").await;
+
+    controlled.set_fail_approval_save(true);
+    hub.deliver_sync_control(
+        "LISTENER1",
+        mxcat_runtime::SyncControl::TrustChanged {
+            revoked_devices: vec!["CONNECTOR1".into()],
+            changed_devices: Vec::new(),
+        },
+    );
+    wait_until(Duration::from_secs(3), || async {
+        inner_store
+            .approval_poison_reason()
+            .is_ok_and(|reason| reason.is_some())
+    })
+    .await;
+    assert!(
+        matches!(
+            inner_store.load_approvals(),
+            Err(mxcat_runtime::StoreError::ApprovalStatePoisoned(_))
+        ),
+        "failed revocation persistence must leave a durable fail-closed marker"
+    );
+    let devices_error = client.call(IpcRequest::Devices).await.unwrap_err();
+    assert_eq!(devices_error.code, "STORAGE_FAILURE");
+    assert_eq!(devices_error.exit_code(), 9);
+    assert!(!devices_error.retryable);
+    let trust_error = client
+        .call(IpcRequest::Trust {
+            device: "CONNECTOR1".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(trust_error.code, "STORAGE_FAILURE");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let bind_port = free_loopback_port().await;
+    let request = ConnectRequest {
+        name: "poisoned-probe".into(),
+        bind: Some(format!("127.0.0.1:{bind_port}")),
+        interface: None,
+        port: None,
+        allow_from: Vec::new(),
+        device: None,
+        wait_ms: 0,
+        discovery_timeout_ms: 300,
+        ice: mxcat_runtime::IcePolicyWire {
+            stun: Vec::new(),
+            no_stun: true,
+            turn: mxcat_runtime::TurnModeWire::Off,
+            relay_only: false,
+            ip_family: mxcat_runtime::IpFamilyWire::Auto,
+        },
+    };
+    let failed_job = match client
+        .call(IpcRequest::Connect { job: request })
+        .await
+        .unwrap()
+    {
+        IpcResult::JobAccepted { job, .. } => job,
+        other => panic!("expected JobAccepted, got {other:?}"),
+    };
+    let connect_error = wait_for_job_ended(&mut client, &failed_job, Duration::from_secs(3))
+        .await
+        .expect("connect during poisoned approval state must end");
+    assert_eq!(connect_error.code, "STORAGE_FAILURE");
+    assert!(!connect_error.retryable);
+    drop(client);
+    cancel.cancel();
+    let report = handle.await.unwrap().unwrap();
+    assert_eq!(report.remaining_tasks, 0);
+    wait_for_socket_removal(&paths).await;
+
+    let restarted_engine = Arc::new(RuntimeEngine::with_backends(
+        LoopbackBackend::new(
+            hub.clone(),
+            loopback_identity(user, "LISTENER1", listener_key),
+        ),
+        LoopbackRtcBackend::new(hub.clone(), "LISTENER1"),
+    ));
+    let cancel2 = CancellationToken::new();
+    let handle2 = spawn_engine_daemon(
+        DaemonConfig::new(paths.clone()).unwrap(),
+        restarted_engine,
+        env.store(&paths),
+        cancel2.clone(),
+    )
+    .await;
+    let startup = handle2.await.unwrap();
+    assert!(
+        matches!(
+            startup,
+            Err(mxcat_runtime::DaemonError::Store(
+                mxcat_runtime::StoreError::ApprovalStatePoisoned(_)
+            ))
+        ),
+        "restart must fail closed instead of reapplying stale approvals"
+    );
+    drop(target_listener);
+    let _ = env;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pre_connected_ice_failure_maps_to_no_ice_path() {
+    let setup = PairSetup::new(true).await;
+    let mut listener_client = setup.listener_client().await;
+    let mut connector_client = setup.connector_client().await;
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    start_listen(&mut listener_client, target_addr.port(), 100, 500).await;
+    let _ = wait_for_job_state(&mut listener_client, "listening").await;
+    setup.hub.set_wait_connected_no_ice_path(
+        "CONNECTOR1",
+        Some("ICE connection failed before a verified path was selected"),
+    );
+    let bind_port = free_loopback_port().await;
+    let connect_job = start_connect(&mut connector_client, bind_port).await;
+    let error = wait_for_job_ended(&mut connector_client, &connect_job, Duration::from_secs(3))
+        .await
+        .expect("pre-connected ICE failure must end the connector job");
+    assert_eq!(error.code, "NO_ICE_PATH");
+    assert!(
+        error
+            .message
+            .contains("ICE connection failed before a verified path was selected"),
+        "ICE failure detail must propagate: {}",
+        error.message
+    );
+    let _ = listener_client
+        .call(IpcRequest::Stop {
+            selector: mxcat_runtime::StopSelectorWire::Name { name: "foo".into() },
+        })
+        .await
+        .unwrap();
+    drop(target_listener);
+    setup.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pre_connected_rtc_create_failure_maps_to_no_ice_path() {
+    let setup = PairSetup::new(true).await;
+    let mut listener_client = setup.listener_client().await;
+    let mut connector_client = setup.connector_client().await;
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    start_listen(&mut listener_client, target_addr.port(), 100, 500).await;
+    let _ = wait_for_job_state(&mut listener_client, "listening").await;
+    setup.hub.set_create_session_no_ice_path(
+        "CONNECTOR1",
+        Some("relay-only requires an effective TURN relay"),
+    );
+    let bind_port = free_loopback_port().await;
+    let connect_job = start_connect(&mut connector_client, bind_port).await;
+    let error = wait_for_job_ended(&mut connector_client, &connect_job, Duration::from_secs(3))
+        .await
+        .expect("pre-connected RTC create failure must end the connector job");
+    assert_eq!(error.code, "NO_ICE_PATH");
+    assert!(
+        error
+            .message
+            .contains("relay-only requires an effective TURN relay"),
+        "RTC create failure detail must propagate: {}",
+        error.message
+    );
+    let _ = listener_client
+        .call(IpcRequest::Stop {
+            selector: mxcat_runtime::StopSelectorWire::Name { name: "foo".into() },
+        })
+        .await
+        .unwrap();
+    drop(target_listener);
+    setup.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn command_approval_persistence_failure_returns_storage_error() {
+    let env = EngineEnv::new("command-save-failure");
+    let hub = LoopbackHub::new();
+    let user = "@alice:example.org";
+    let listener_key = "curve-key-LISTENER1";
+    let connector_key = "curve-key-CONNECTOR1";
+    hub.add_device(user, "LISTENER1", listener_key, Some("work"), true);
+    hub.add_device(user, "CONNECTOR1", connector_key, Some("home"), true);
+    let paths = env.paths("listener");
+    let inner_store = env.store(&paths);
+    inner_store
+        .save_credentials(&credentials_for(user, "LISTENER1"))
+        .unwrap();
+    let controlled = ControlledStore::new(inner_store.clone());
+    controlled.set_fail_approval_save(true);
+    let engine = Arc::new(RuntimeEngine::with_backends(
+        LoopbackBackend::new(
+            hub.clone(),
+            loopback_identity(user, "LISTENER1", listener_key),
+        ),
+        LoopbackRtcBackend::new(hub.clone(), "LISTENER1"),
+    ));
+    let cancel = CancellationToken::new();
+    let handle = spawn_engine_daemon(
+        DaemonConfig::new(paths.clone()).unwrap(),
+        engine,
+        controlled.clone(),
+        cancel.clone(),
+    )
+    .await;
+    let mut client = ready_client(&paths).await;
+    let trust_error = client
+        .call(IpcRequest::Trust {
+            device: "CONNECTOR1".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(trust_error.code, "STORAGE_FAILURE");
+    assert_eq!(trust_error.exit_code(), 9);
+    assert!(!trust_error.retryable);
+    assert!(
+        inner_store
+            .approval_poison_reason()
+            .is_ok_and(|reason| reason.is_some()),
+        "command persistence failure must leave a poison marker"
+    );
+    let devices_error = client.call(IpcRequest::Devices).await.unwrap_err();
+    assert_eq!(devices_error.code, "STORAGE_FAILURE");
+    drop(client);
+    cancel.cancel();
+    let report = handle.await.unwrap().unwrap();
+    assert_eq!(report.remaining_tasks, 0);
+    wait_for_socket_removal(&paths).await;
+
+    let restarted_engine = Arc::new(RuntimeEngine::with_backends(
+        LoopbackBackend::new(
+            hub.clone(),
+            loopback_identity(user, "LISTENER1", listener_key),
+        ),
+        LoopbackRtcBackend::new(hub.clone(), "LISTENER1"),
+    ));
+    let cancel2 = CancellationToken::new();
+    let handle2 = spawn_engine_daemon(
+        DaemonConfig::new(paths.clone()).unwrap(),
+        restarted_engine,
+        env.store(&paths),
+        cancel2.clone(),
+    )
+    .await;
+    let startup = handle2.await.unwrap();
+    assert!(
+        matches!(
+            startup,
+            Err(mxcat_runtime::DaemonError::Store(
+                mxcat_runtime::StoreError::ApprovalStatePoisoned(_)
+            ))
+        ),
+        "restart must fail closed after command persistence failure"
+    );
+    let _ = env;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trust_change_audit_persistence_failure_poisons_state() {
+    let env = EngineEnv::new("trust-audit-failure");
+    let hub = LoopbackHub::new();
+    let user = "@alice:example.org";
+    let listener_key = "curve-key-LISTENER1";
+    let connector_key = "curve-key-CONNECTOR1";
+    hub.add_device(user, "LISTENER1", listener_key, Some("work"), true);
+    hub.add_device(user, "CONNECTOR1", connector_key, Some("home"), true);
+    let connector_fp = key_fingerprint(connector_key);
+    let paths = env.paths("listener");
+    let inner_store = env.store(&paths);
+    inner_store
+        .save_credentials(&credentials_for(user, "LISTENER1"))
+        .unwrap();
+    inner_store
+        .save_approvals(&approvals_for(&[("CONNECTOR1", &connector_fp)]))
+        .unwrap();
+    let controlled = ControlledStore::new(inner_store.clone());
+    controlled.set_fail_audit_save(true);
+    let engine = Arc::new(RuntimeEngine::with_backends(
+        LoopbackBackend::new(
+            hub.clone(),
+            loopback_identity(user, "LISTENER1", listener_key),
+        ),
+        LoopbackRtcBackend::new(hub.clone(), "LISTENER1"),
+    ));
+    let cancel = CancellationToken::new();
+    let handle = spawn_engine_daemon(
+        DaemonConfig::new(paths.clone()).unwrap(),
+        engine,
+        controlled.clone(),
+        cancel.clone(),
+    )
+    .await;
+    let mut client = ready_client(&paths).await;
+    hub.deliver_sync_control(
+        "LISTENER1",
+        mxcat_runtime::SyncControl::TrustChanged {
+            revoked_devices: vec!["CONNECTOR1".into()],
+            changed_devices: Vec::new(),
+        },
+    );
+    wait_until(Duration::from_secs(3), || async {
+        inner_store
+            .approval_poison_reason()
+            .is_ok_and(|reason| reason.is_some())
+    })
+    .await;
+    let devices_error = client.call(IpcRequest::Devices).await.unwrap_err();
+    assert_eq!(devices_error.code, "STORAGE_FAILURE");
+    drop(client);
+    cancel.cancel();
+    let report = handle.await.unwrap().unwrap();
+    assert_eq!(report.remaining_tasks, 0);
+    wait_for_socket_removal(&paths).await;
+
+    let restarted_engine = Arc::new(RuntimeEngine::with_backends(
+        LoopbackBackend::new(
+            hub.clone(),
+            loopback_identity(user, "LISTENER1", listener_key),
+        ),
+        LoopbackRtcBackend::new(hub.clone(), "LISTENER1"),
+    ));
+    let cancel2 = CancellationToken::new();
+    let handle2 = spawn_engine_daemon(
+        DaemonConfig::new(paths.clone()).unwrap(),
+        restarted_engine,
+        env.store(&paths),
+        cancel2.clone(),
+    )
+    .await;
+    let startup = handle2.await.unwrap();
+    assert!(
+        matches!(
+            startup,
+            Err(mxcat_runtime::DaemonError::Store(
+                mxcat_runtime::StoreError::ApprovalStatePoisoned(_)
+            ))
+        ),
+        "restart must fail closed after audit persistence failure"
+    );
+    let _ = env;
+}

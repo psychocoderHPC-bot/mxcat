@@ -54,9 +54,9 @@ pub use shutdown::{
     spawn_signal_handler,
 };
 pub use store::{
-    APPROVALS_FILE, ApprovalState, ApprovedDevice, ApproverRecord, CREDENTIALS_ENTRY,
-    CREDENTIALS_SCHEMA_VERSION, DEFAULT_PROFILE, MemoryStateStore, POLICIES_FILE,
-    PassphraseKeyProvider, PathEnv, ProfilePaths, ProfileStateStore, RestoredState,
+    APPROVALS_FILE, APPROVALS_POISON_FILE, ApprovalState, ApprovedDevice, ApproverRecord,
+    CREDENTIALS_ENTRY, CREDENTIALS_SCHEMA_VERSION, DEFAULT_PROFILE, MemoryStateStore,
+    POLICIES_FILE, PassphraseKeyProvider, PathEnv, ProfilePaths, ProfileStateStore, RestoredState,
     SecretKeyProvider, SecretText, ServicePolicyRecord, ServicePolicyState, StateStore, StoreError,
     StoredCredentials, UnlockablePassphraseKeyProvider, atomic_write_private, current_uid,
     ensure_private_dir, open_private_log_file, resolve_paths, validate_private_file,

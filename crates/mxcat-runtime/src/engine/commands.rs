@@ -18,6 +18,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use super::actor::{ActorMsg, CoreCommand};
+use super::approval;
 use super::backend::{
     LoginConfirmation, LoginPollOutcome, LoginStartRequest, OwnIdentity, RestoreSessionRequest,
     VerificationOutcome, VerificationSnapshot, VerificationStatus, validate_homeserver_override,
@@ -93,6 +94,38 @@ pub async fn handle_command(
 
 fn validate_device(value: &str) -> Result<CoreDeviceId, EngineError> {
     CoreDeviceId::new(value).map_err(EngineError::Core)
+}
+
+fn report_approval_failure(inner: &Arc<EngineInner>, error: EngineError) -> EngineError {
+    inner.stop_admissions_for_approval_failure(error.to_string());
+    error
+}
+
+fn save_approvals(
+    inner: &Arc<EngineInner>,
+    ctx: &EngineContext,
+    approvals: &ApprovalState,
+) -> Result<(), EngineError> {
+    approval::persist_approvals(&inner.approval_gate, Some(ctx.store.as_ref()), approvals)
+        .map_err(|error| report_approval_failure(inner, error))
+}
+
+fn save_audit(
+    inner: &Arc<EngineInner>,
+    ctx: &EngineContext,
+    audit: &crate::store::AuditLog,
+) -> Result<(), EngineError> {
+    approval::persist_audit(&inner.approval_gate, Some(ctx.store.as_ref()), audit)
+        .map_err(|error| report_approval_failure(inner, error))
+}
+
+async fn sync_approvals(
+    inner: &Arc<EngineInner>,
+    approvals: &ApprovalState,
+) -> Result<(), EngineError> {
+    approval::sync_approvals(&inner.approval_gate, &inner.backend, approvals)
+        .await
+        .map_err(|error| report_approval_failure(inner, error))
 }
 
 fn backend_own_key_fp(inner: &Arc<EngineInner>) -> Option<String> {
@@ -884,6 +917,7 @@ async fn refresh_devices(
     }
     let devices = inner.backend.list_devices().await?;
     let now = proto::now_ms();
+    let _operation = inner.approval_gate.lock().await?;
     let changed;
     let approvals;
     {
@@ -893,11 +927,10 @@ async fn refresh_devices(
         approvals = auth.approvals.clone();
     }
     if changed {
-        ctx.store
-            .save_approvals(&approvals)
-            .map_err(EngineError::Storage)?;
+        save_approvals(inner, ctx, &approvals)?;
     }
-    let _ = inner.backend.sync_approvals(&approvals).await;
+    sync_approvals(inner, &approvals).await?;
+    drop(_operation);
     Ok((devices, approvals))
 }
 
@@ -957,6 +990,7 @@ async fn trust(
     let fingerprint = key.short_fingerprint();
     let now = proto::now_ms();
     let backend_fp = backend_own_key_fp(inner);
+    let _operation = inner.approval_gate.lock().await?;
     let (approvals, audit);
     {
         let mut auth = inner.auth.lock().expect("auth mutex poisoned");
@@ -1000,13 +1034,10 @@ async fn trust(
             Some(boot_generation),
         ));
     }
-    ctx.store
-        .save_approvals(&approvals)
-        .map_err(EngineError::Storage)?;
-    ctx.store
-        .save_audit_log(&audit)
-        .map_err(EngineError::Storage)?;
-    let _ = inner.backend.sync_approvals(&approvals).await;
+    save_approvals(inner, ctx, &approvals)?;
+    save_audit(inner, ctx, &audit)?;
+    sync_approvals(inner, &approvals).await?;
+    drop(_operation);
     let _ = device_id;
     Ok(IpcResult::Trusted {
         device: device.to_owned(),
@@ -1021,6 +1052,7 @@ async fn revoke(
 ) -> Result<IpcResult, EngineError> {
     let core_device = validate_device(device)?;
     let now = proto::now_ms();
+    let _operation = inner.approval_gate.lock().await?;
     let (approvals, audit);
     {
         let mut auth = inner.auth.lock().expect("auth mutex poisoned");
@@ -1045,24 +1077,31 @@ async fn revoke(
             Some(boot_generation),
         ));
     }
-    ctx.store
-        .save_approvals(&approvals)
-        .map_err(EngineError::Storage)?;
-    ctx.store
-        .save_audit_log(&audit)
-        .map_err(EngineError::Storage)?;
-    let _ = inner.backend.sync_approvals(&approvals).await;
-    let (reply_tx, reply_rx) = oneshot::channel();
-    actor_tx
-        .send(ActorMsg::CoreCommand {
-            command: CoreCommand::Revoke(core_device),
-            reply: reply_tx,
-        })
-        .await
-        .map_err(|_| EngineError::Daemon("engine actor stopped".into()))?;
-    reply_rx
-        .await
-        .map_err(|_| EngineError::Daemon("engine actor stopped".into()))??;
+    let persist_result = async {
+        save_approvals(inner, ctx, &approvals)?;
+        save_audit(inner, ctx, &audit)?;
+        sync_approvals(inner, &approvals).await?;
+        Ok::<(), EngineError>(())
+    }
+    .await;
+    drop(_operation);
+    let revoke_result = async {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        actor_tx
+            .send(ActorMsg::CoreCommand {
+                command: CoreCommand::Revoke(core_device),
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| EngineError::Daemon("engine actor stopped".into()))?;
+        reply_rx
+            .await
+            .map_err(|_| EngineError::Daemon("engine actor stopped".into()))??;
+        Ok::<(), EngineError>(())
+    }
+    .await;
+    persist_result?;
+    revoke_result?;
     Ok(IpcResult::Revoked {
         device: device.to_owned(),
     })
@@ -1316,6 +1355,7 @@ async fn approver_add(
     }
     let now = proto::now_ms();
     let record = approver_record_for(&directory_device, now)?;
+    let _operation = inner.approval_gate.lock().await?;
     let (approvals, audit);
     {
         let mut auth = inner.auth.lock().expect("auth mutex poisoned");
@@ -1349,13 +1389,10 @@ async fn approver_add(
             Some(boot_generation),
         ));
     }
-    ctx.store
-        .save_approvals(&approvals)
-        .map_err(EngineError::Storage)?;
-    ctx.store
-        .save_audit_log(&audit)
-        .map_err(EngineError::Storage)?;
-    let _ = inner.backend.sync_approvals(&approvals).await;
+    save_approvals(inner, ctx, &approvals)?;
+    save_audit(inner, ctx, &audit)?;
+    sync_approvals(inner, &approvals).await?;
+    drop(_operation);
     Ok(IpcResult::ApproverAdded {
         device: device.to_owned(),
     })
@@ -1381,6 +1418,7 @@ async fn approver_remove(
 ) -> Result<IpcResult, EngineError> {
     validate_device(device)?;
     let now = proto::now_ms();
+    let _operation = inner.approval_gate.lock().await?;
     let (revoked_devices, approvals, audit);
     {
         let mut auth = inner.auth.lock().expect("auth mutex poisoned");
@@ -1421,13 +1459,14 @@ async fn approver_remove(
         revoked_devices = revoked;
         approvals = auth.approvals.clone();
     }
-    ctx.store
-        .save_approvals(&approvals)
-        .map_err(EngineError::Storage)?;
-    ctx.store
-        .save_audit_log(&audit)
-        .map_err(EngineError::Storage)?;
-    let _ = inner.backend.sync_approvals(&approvals).await;
+    let persist_result = async {
+        save_approvals(inner, ctx, &approvals)?;
+        save_audit(inner, ctx, &audit)?;
+        sync_approvals(inner, &approvals).await?;
+        Ok::<(), EngineError>(())
+    }
+    .await;
+    drop(_operation);
     for revoked in &revoked_devices {
         if let Ok(core_device) = CoreDeviceId::new(revoked) {
             let (reply_tx, reply_rx) = oneshot::channel();
@@ -1443,6 +1482,7 @@ async fn approver_remove(
             }
         }
     }
+    persist_result?;
     Ok(IpcResult::ApproverRemoved {
         device: device.to_owned(),
     })
@@ -1594,24 +1634,25 @@ async fn approve(
     };
     let _ = own_fp;
     if local {
-        let (pending, approvals, audit) = {
-            let mut auth = inner.auth.lock().expect("auth mutex poisoned");
-            let (request_value, _) = auth.approve_pending(request, now)?;
-            let approvals = auth.approvals.clone();
-            let audit = auth.record_audit(request_value.audit_record(
-                now,
-                &own_device,
-                AuditDecision::Approved,
-            ));
-            (request_value, approvals, audit)
+        let pending = {
+            let _operation = inner.approval_gate.lock().await?;
+            let (pending, approvals, audit) = {
+                let mut auth = inner.auth.lock().expect("auth mutex poisoned");
+                let (request_value, _) = auth.approve_pending(request, now)?;
+                let approvals = auth.approvals.clone();
+                let audit = auth.record_audit(request_value.audit_record(
+                    now,
+                    &own_device,
+                    AuditDecision::Approved,
+                ));
+                (request_value, approvals, audit)
+            };
+            save_approvals(inner, ctx, &approvals)?;
+            save_audit(inner, ctx, &audit)?;
+            sync_approvals(inner, &approvals).await?;
+            drop(_operation);
+            pending
         };
-        ctx.store
-            .save_approvals(&approvals)
-            .map_err(EngineError::Storage)?;
-        ctx.store
-            .save_audit_log(&audit)
-            .map_err(EngineError::Storage)?;
-        let _ = inner.backend.sync_approvals(&approvals).await;
         if let Ok(message) = proto::enrollment_confirmed(
             &pending.requester_device,
             &pending.request_id,
@@ -1631,6 +1672,7 @@ async fn approve(
         });
     }
     let claimed = {
+        let _operation = inner.approval_gate.lock().await?;
         let mut auth = inner.auth.lock().expect("auth mutex poisoned");
         auth.claim_pending_decision(request, "approved", now)?
     };
@@ -1650,17 +1692,20 @@ async fn approve(
         .send_enrollment(&claimed.listener_device, message)
         .await
     {
-        let mut auth = inner.auth.lock().expect("auth mutex poisoned");
-        auth.reopen_pending_decision(claimed);
+        if let Ok(_operation) = inner.approval_gate.lock().await {
+            let mut auth = inner.auth.lock().expect("auth mutex poisoned");
+            auth.reopen_pending_decision(claimed);
+        }
         return Err(error);
     }
-    let audit = {
-        let mut auth = inner.auth.lock().expect("auth mutex poisoned");
-        auth.record_audit(claimed.audit_record(now, &own_device, AuditDecision::Approved))
-    };
-    ctx.store
-        .save_audit_log(&audit)
-        .map_err(EngineError::Storage)?;
+    {
+        let _operation = inner.approval_gate.lock().await?;
+        let audit = {
+            let mut auth = inner.auth.lock().expect("auth mutex poisoned");
+            auth.record_audit(claimed.audit_record(now, &own_device, AuditDecision::Approved))
+        };
+        save_audit(inner, ctx, &audit)?;
+    }
     Ok(IpcResult::Approved {
         request: request.to_owned(),
     })
@@ -1704,16 +1749,22 @@ async fn deny(
     };
     let _ = own_fp;
     if local {
-        let (pending, audit) = {
-            let mut auth = inner.auth.lock().expect("auth mutex poisoned");
-            let pending = auth.claim_pending_decision(request, "denied", now)?;
-            let audit =
-                auth.record_audit(pending.audit_record(now, &own_device, AuditDecision::Denied));
-            (pending, audit)
+        let pending = {
+            let _operation = inner.approval_gate.lock().await?;
+            let (pending, audit) = {
+                let mut auth = inner.auth.lock().expect("auth mutex poisoned");
+                let pending = auth.claim_pending_decision(request, "denied", now)?;
+                let audit = auth.record_audit(pending.audit_record(
+                    now,
+                    &own_device,
+                    AuditDecision::Denied,
+                ));
+                (pending, audit)
+            };
+            save_audit(inner, ctx, &audit)?;
+            drop(_operation);
+            pending
         };
-        ctx.store
-            .save_audit_log(&audit)
-            .map_err(EngineError::Storage)?;
         if let Ok(message) = proto::enrollment_decision(
             EnrollmentKind::EnrollmentDenial,
             &pending.requester_device,
@@ -1736,6 +1787,7 @@ async fn deny(
         });
     }
     let claimed = {
+        let _operation = inner.approval_gate.lock().await?;
         let mut auth = inner.auth.lock().expect("auth mutex poisoned");
         auth.claim_pending_decision(request, "denied", now)?
     };
@@ -1755,17 +1807,20 @@ async fn deny(
         .send_enrollment(&claimed.listener_device, message)
         .await
     {
-        let mut auth = inner.auth.lock().expect("auth mutex poisoned");
-        auth.reopen_pending_decision(claimed);
+        if let Ok(_operation) = inner.approval_gate.lock().await {
+            let mut auth = inner.auth.lock().expect("auth mutex poisoned");
+            auth.reopen_pending_decision(claimed);
+        }
         return Err(error);
     }
-    let audit = {
-        let mut auth = inner.auth.lock().expect("auth mutex poisoned");
-        auth.record_audit(claimed.audit_record(now, &own_device, AuditDecision::Denied))
-    };
-    ctx.store
-        .save_audit_log(&audit)
-        .map_err(EngineError::Storage)?;
+    {
+        let _operation = inner.approval_gate.lock().await?;
+        let audit = {
+            let mut auth = inner.auth.lock().expect("auth mutex poisoned");
+            auth.record_audit(claimed.audit_record(now, &own_device, AuditDecision::Denied))
+        };
+        save_audit(inner, ctx, &audit)?;
+    }
     Ok(IpcResult::Denied {
         request: request.to_owned(),
     })

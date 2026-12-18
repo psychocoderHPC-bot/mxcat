@@ -27,6 +27,7 @@ use mxcat_tcp::{
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
+use super::approval::{self, ApprovalGate};
 use super::backend::{
     DirectoryDevice, InboundEnrollment, InboundEvent, InboundProtocol, SharedBackend,
     TurnCredentialsLease,
@@ -78,6 +79,9 @@ pub enum ActorMsg {
     },
     Inbound(InboundEvent),
     InboundFailed(String),
+    ApprovalPersistenceFailed {
+        detail: String,
+    },
     EnrollmentDecision {
         inbound: InboundEnrollment,
         devices: Result<Vec<DirectoryDevice>, String>,
@@ -364,6 +368,7 @@ pub struct Actor {
     backend: SharedBackend,
     rtc: SharedRtcBackend,
     auth: Arc<Mutex<AuthState>>,
+    approval_gate: Arc<ApprovalGate>,
     shutdown: CancellationToken,
     tx: mpsc::Sender<ActorMsg>,
     clock: Arc<dyn mxcat_matrix::Clock>,
@@ -439,10 +444,11 @@ impl Drop for DriverLifecycle {
 impl Actor {
     /// Create an actor from engine backend handles.
     #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    pub(crate) fn new(
         backend: SharedBackend,
         rtc: SharedRtcBackend,
         auth: Arc<Mutex<AuthState>>,
+        approval_gate: Arc<ApprovalGate>,
         shutdown: CancellationToken,
         tx: mpsc::Sender<ActorMsg>,
         clock: Arc<dyn mxcat_matrix::Clock>,
@@ -453,6 +459,7 @@ impl Actor {
             backend,
             rtc,
             auth,
+            approval_gate,
             shutdown,
             tx,
             clock,
@@ -506,7 +513,7 @@ impl Actor {
                         self.shutdown.cancel();
                         break;
                     }
-                    self.handle_message(message);
+                    self.handle_message(message).await;
                 }
             }
         }
@@ -516,7 +523,7 @@ impl Actor {
         }
     }
 
-    fn handle_message(&mut self, message: ActorMsg) {
+    async fn handle_message(&mut self, message: ActorMsg) {
         match message {
             ActorMsg::StartJob {
                 ctx,
@@ -542,15 +549,20 @@ impl Actor {
             } => self.handle_discover(service, timeout_ms, reply),
             ActorMsg::Inbound(event) => match event {
                 InboundEvent::Protocol(event) => self.handle_inbound_protocol(event),
-                InboundEvent::Enrollment(event) => self.handle_inbound_enrollment(event),
-                InboundEvent::Sync(control) => self.handle_sync_control(control),
+                InboundEvent::Enrollment(event) => self.handle_inbound_enrollment(event).await,
+                InboundEvent::Sync(control) => self.handle_sync_control(control).await,
             },
             ActorMsg::InboundFailed(detail) => {
                 tracing::debug!(%detail, "signaling transport failed");
                 self.apply_input(Input::Event(CoreEvent::SyncFailed), None);
             }
+            ActorMsg::ApprovalPersistenceFailed { detail } => {
+                tracing::error!(%detail, "approval persistence failed; stopping admissions");
+                self.apply_input(Input::Event(CoreEvent::SyncFailed), None);
+            }
             ActorMsg::EnrollmentDecision { inbound, devices } => {
-                self.handle_inbound_enrollment_decision(inbound, devices);
+                self.handle_inbound_enrollment_decision(inbound, devices)
+                    .await;
             }
             ActorMsg::Session(message) => self.handle_session_message(message),
             ActorMsg::GrantSendFailed {
@@ -799,6 +811,10 @@ impl Actor {
         events: JobEventSender,
         reply: oneshot::Sender<Result<(), IpcError>>,
     ) {
+        if let Err(error) = self.approval_gate.ensure_available() {
+            let _ = reply.send(Err(error.to_ipc_error()));
+            return;
+        }
         if ctx.store.is_locked() {
             let _ = reply.send(Err(EngineError::StoreLocked(
                 "profile store is locked; passphrase required".into(),
@@ -3163,17 +3179,27 @@ impl Actor {
         }
     }
 
-    fn handle_sync_control(&mut self, control: super::sync::SyncControl) {
+    async fn handle_sync_control(&mut self, control: super::sync::SyncControl) {
         match control {
             super::sync::SyncControl::Failed { reason } => {
                 tracing::debug!(%reason, "Matrix sync failed; stopping new admissions");
                 self.apply_input(Input::Event(CoreEvent::SyncFailed), None);
             }
             super::sync::SyncControl::Restored => {
+                if let Err(error) = self.approval_gate.ensure_available() {
+                    tracing::error!(%error, "approval state poisoned; refusing to reopen admissions");
+                    self.apply_input(Input::Event(CoreEvent::SyncFailed), None);
+                    return;
+                }
                 tracing::debug!("Matrix sync restored; trust refresh required");
                 self.apply_input(Input::Event(CoreEvent::SyncRestored), None);
             }
             super::sync::SyncControl::TrustRefreshed => {
+                if let Err(error) = self.approval_gate.ensure_available() {
+                    tracing::error!(%error, "approval state poisoned; refusing to reopen admissions");
+                    self.apply_input(Input::Event(CoreEvent::SyncFailed), None);
+                    return;
+                }
                 tracing::debug!("Matrix trust refresh completed; admissions may reopen");
                 self.apply_input(Input::Event(CoreEvent::TrustRefreshed), None);
             }
@@ -3185,6 +3211,12 @@ impl Actor {
                 affected.extend(revoked_devices);
                 affected.extend(changed_devices);
                 if affected.is_empty() {
+                    return;
+                }
+                let operation = self.approval_gate.lock_raw().await;
+                if let Err(error) = self.approval_gate.ensure_available() {
+                    drop(operation);
+                    self.stop_admissions_for_approval_failure(&error);
                     return;
                 }
                 let now = proto::now_ms();
@@ -3199,10 +3231,30 @@ impl Actor {
                     revoked = outcome.revoked_devices.len(),
                     "applied Matrix trust change"
                 );
-                self.persist_approvals(&approvals);
-                self.spawn_sync_approvals(approvals);
-                if outcome.audit_changed {
-                    self.persist_audit(&audit);
+                let store = self.store_handle();
+                let mut failure = None;
+                if let Err(error) =
+                    approval::persist_approvals(&self.approval_gate, store.as_deref(), &approvals)
+                {
+                    failure = Some(error);
+                }
+                if failure.is_none()
+                    && outcome.audit_changed
+                    && let Err(error) =
+                        approval::persist_audit(&self.approval_gate, store.as_deref(), &audit)
+                {
+                    failure = Some(error);
+                }
+                if failure.is_none()
+                    && let Err(error) =
+                        approval::sync_approvals(&self.approval_gate, &self.backend, &approvals)
+                            .await
+                {
+                    failure = Some(error);
+                }
+                drop(operation);
+                if let Some(error) = failure {
+                    self.stop_admissions_for_approval_failure(&error);
                 }
                 for device in outcome.revoked_devices {
                     if let Ok(core_device) = core::DeviceId::new(&device) {
@@ -3242,32 +3294,12 @@ impl Actor {
         self.store.lock().ok().and_then(|guard| guard.clone())
     }
 
-    fn persist_approvals(&self, approvals: &ApprovalState) {
-        if let Some(store) = self.store_handle()
-            && let Err(error) = store.save_approvals(approvals)
-        {
-            tracing::warn!(%error, "failed to persist enrollment approval state");
-        }
+    fn stop_admissions_for_approval_failure(&mut self, error: &EngineError) {
+        tracing::error!(%error, "approval persistence failed; stopping admissions");
+        self.apply_input(Input::Event(CoreEvent::SyncFailed), None);
     }
 
-    fn persist_audit(&self, audit: &AuditLog) {
-        if let Some(store) = self.store_handle()
-            && let Err(error) = store.save_audit_log(audit)
-        {
-            tracing::warn!(%error, "failed to persist enrollment audit log");
-        }
-    }
-
-    fn spawn_sync_approvals(&self, approvals: ApprovalState) {
-        let backend = self.backend.clone();
-        tokio::spawn(async move {
-            if let Err(error) = backend.sync_approvals(&approvals).await {
-                tracing::warn!(%error, "failed to sync enrollment approvals to backend");
-            }
-        });
-    }
-
-    fn handle_inbound_enrollment(&mut self, inbound: InboundEnrollment) {
+    async fn handle_inbound_enrollment(&mut self, inbound: InboundEnrollment) {
         if !inbound.verified {
             return;
         }
@@ -3307,7 +3339,8 @@ impl Actor {
         }
         match inbound.message.kind {
             EnrollmentKind::EnrollmentRequest => {
-                self.handle_enrollment_request(inbound, &own_device, now);
+                self.handle_enrollment_request(inbound, &own_device, now)
+                    .await;
             }
             EnrollmentKind::EnrollmentChallenge => {
                 self.handle_enrollment_challenge(inbound, &own_device, now);
@@ -3323,7 +3356,8 @@ impl Actor {
                 });
             }
             EnrollmentKind::EnrollmentConfirmed => {
-                self.handle_enrollment_confirmed(inbound, &own_device, now);
+                self.handle_enrollment_confirmed(inbound, &own_device, now)
+                    .await;
             }
             EnrollmentKind::ApproverAdd | EnrollmentKind::ApproverRemove => {
                 tracing::debug!(
@@ -3333,7 +3367,7 @@ impl Actor {
         }
     }
 
-    fn handle_enrollment_request(
+    async fn handle_enrollment_request(
         &mut self,
         inbound: InboundEnrollment,
         own_device: &str,
@@ -3373,6 +3407,12 @@ impl Actor {
             return;
         }
         let own_key_fp = self.local_key_fingerprint();
+        let operation = self.approval_gate.lock_raw().await;
+        if let Err(error) = self.approval_gate.ensure_available() {
+            drop(operation);
+            self.stop_admissions_for_approval_failure(&error);
+            return;
+        }
         let (request_id, pending, audit) = {
             let mut auth = self.auth.lock().expect("auth mutex poisoned");
             if auth.credentials().is_err() {
@@ -3475,7 +3515,13 @@ impl Actor {
             auth.mark_closed(&request_id, "cancelled");
             return;
         };
-        self.persist_audit(&audit);
+        let persist_result =
+            approval::persist_audit(&self.approval_gate, self.store_handle().as_deref(), &audit);
+        drop(operation);
+        if let Err(error) = persist_result {
+            self.stop_admissions_for_approval_failure(&error);
+            return;
+        }
         self.spawn_send_enrollment(&pending.requester_device, requester_challenge);
         if let Some(approver_challenge) = approver_challenge {
             self.spawn_send_enrollment(&pending.approver_device, approver_challenge);
@@ -3594,7 +3640,7 @@ impl Actor {
         }
     }
 
-    fn handle_enrollment_confirmed(
+    async fn handle_enrollment_confirmed(
         &mut self,
         inbound: InboundEnrollment,
         own_device: &str,
@@ -3619,6 +3665,12 @@ impl Actor {
         let Ok(boot_generation) = proto::boot_generation_from_instance(instance) else {
             return;
         };
+        let operation = self.approval_gate.lock_raw().await;
+        if let Err(error) = self.approval_gate.ensure_available() {
+            drop(operation);
+            self.stop_admissions_for_approval_failure(&error);
+            return;
+        }
         let audit = {
             let mut auth = self.auth.lock().expect("auth mutex poisoned");
             if !auth.is_approved_with_fingerprint(
@@ -3648,10 +3700,15 @@ impl Actor {
                 AuditDecision::Confirmed,
             ))
         };
-        self.persist_audit(&audit);
+        let persist_result =
+            approval::persist_audit(&self.approval_gate, self.store_handle().as_deref(), &audit);
+        drop(operation);
+        if let Err(error) = persist_result {
+            self.stop_admissions_for_approval_failure(&error);
+        }
     }
 
-    fn handle_inbound_enrollment_decision(
+    async fn handle_inbound_enrollment_decision(
         &mut self,
         inbound: InboundEnrollment,
         devices: Result<Vec<DirectoryDevice>, String>,
@@ -3681,6 +3738,12 @@ impl Actor {
         let Some(own_device) = own_device else {
             return;
         };
+        let operation = self.approval_gate.lock_raw().await;
+        if let Err(error) = self.approval_gate.ensure_available() {
+            drop(operation);
+            self.stop_admissions_for_approval_failure(&error);
+            return;
+        }
         let requester_pending = {
             let auth = self.auth.lock().expect("auth mutex poisoned");
             !auth.pending_requests.contains_key(&request_id)
@@ -3720,7 +3783,15 @@ impl Actor {
                     AuditDecision::Denied,
                 ))
             };
-            self.persist_audit(&audit);
+            let persist_result = approval::persist_audit(
+                &self.approval_gate,
+                self.store_handle().as_deref(),
+                &audit,
+            );
+            drop(operation);
+            if let Err(error) = persist_result {
+                self.stop_admissions_for_approval_failure(&error);
+            }
             return;
         }
         let pending = {
@@ -3771,51 +3842,38 @@ impl Actor {
                     AuditDecision::Expired,
                 ))
             };
-            self.persist_audit(&audit);
+            let persist_result = approval::persist_audit(
+                &self.approval_gate,
+                self.store_handle().as_deref(),
+                &audit,
+            );
+            drop(operation);
+            if let Err(error) = persist_result {
+                self.stop_admissions_for_approval_failure(&error);
+            }
             return;
         }
-        let mut auth = self.auth.lock().expect("auth mutex poisoned");
-        if let Err(error) = auth.sync_devices(&devices, now) {
-            tracing::debug!(%error, "failed to sync device snapshot for enrollment decision");
-            return;
+        enum DecisionPersist {
+            Approval {
+                approved: PendingApproval,
+                approvals: ApprovalState,
+                audit: AuditLog,
+            },
+            Denial {
+                pending: PendingApproval,
+                audit: AuditLog,
+            },
+            None,
         }
-        let requester_ok = auth
-            .devices
-            .get(&pending.requester_device)
-            .is_some_and(|device| {
-                device.verified
-                    && device
-                        .key
-                        .as_deref()
-                        .and_then(|key| mxcat_matrix::identity::DeviceKey::parse(key).ok())
-                        .is_some_and(|key| {
-                            key.short_fingerprint() == pending.requester_key_fingerprint
-                        })
-            });
-        if !requester_ok {
-            auth.pending_requests.remove(&request_id);
-            auth.mark_closed(&request_id, "cancelled");
-            let audit = auth.record_audit(pending.audit_record(
-                now,
-                &pending.approver_device,
-                AuditDecision::Cancelled,
-            ));
-            drop(auth);
-            self.persist_audit(&audit);
-            return;
-        }
-        let approver_pinned = auth
-            .approver_key_fingerprint(&pending.approver_device)
-            .map(str::to_owned);
-        let approver_ok = approver_pinned.as_deref()
-            == Some(pending.approver_key_fingerprint.as_str())
-            && auth.is_approved_with_fingerprint(
-                &pending.approver_device,
-                &pending.approver_key_fingerprint,
-            )
-            && auth
+        let decision = {
+            let mut auth = self.auth.lock().expect("auth mutex poisoned");
+            if let Err(error) = auth.sync_devices(&devices, now) {
+                tracing::debug!(%error, "failed to sync device snapshot for enrollment decision");
+                return;
+            }
+            let requester_ok = auth
                 .devices
-                .get(&pending.approver_device)
+                .get(&pending.requester_device)
                 .is_some_and(|device| {
                     device.verified
                         && device
@@ -3823,36 +3881,121 @@ impl Actor {
                             .as_deref()
                             .and_then(|key| mxcat_matrix::identity::DeviceKey::parse(key).ok())
                             .is_some_and(|key| {
-                                key.short_fingerprint() == pending.approver_key_fingerprint
+                                key.short_fingerprint() == pending.requester_key_fingerprint
                             })
                 });
-        if !approver_ok {
-            auth.pending_requests.remove(&request_id);
-            auth.mark_closed(&request_id, "cancelled");
-            let audit = auth.record_audit(pending.audit_record(
-                now,
-                &pending.approver_device,
-                AuditDecision::Cancelled,
-            ));
-            drop(auth);
-            self.persist_audit(&audit);
-            return;
-        }
-        match message.kind {
-            EnrollmentKind::EnrollmentApproval => {
-                let Ok((approved, _)) = auth.approve_pending(&request_id, now) else {
-                    return;
-                };
-                let approvals = auth.approvals.clone();
-                let audit = auth.record_audit(approved.audit_record(
+            if !requester_ok {
+                auth.pending_requests.remove(&request_id);
+                auth.mark_closed(&request_id, "cancelled");
+                let audit = auth.record_audit(pending.audit_record(
                     now,
-                    &approved.approver_device,
-                    AuditDecision::Approved,
+                    &pending.approver_device,
+                    AuditDecision::Cancelled,
                 ));
                 drop(auth);
-                self.persist_approvals(&approvals);
-                self.persist_audit(&audit);
-                self.spawn_sync_approvals(approvals);
+                let persist_result = approval::persist_audit(
+                    &self.approval_gate,
+                    self.store_handle().as_deref(),
+                    &audit,
+                );
+                drop(operation);
+                if let Err(error) = persist_result {
+                    self.stop_admissions_for_approval_failure(&error);
+                }
+                return;
+            }
+            let approver_pinned = auth
+                .approver_key_fingerprint(&pending.approver_device)
+                .map(str::to_owned);
+            let approver_ok = approver_pinned.as_deref()
+                == Some(pending.approver_key_fingerprint.as_str())
+                && auth.is_approved_with_fingerprint(
+                    &pending.approver_device,
+                    &pending.approver_key_fingerprint,
+                )
+                && auth
+                    .devices
+                    .get(&pending.approver_device)
+                    .is_some_and(|device| {
+                        device.verified
+                            && device
+                                .key
+                                .as_deref()
+                                .and_then(|key| mxcat_matrix::identity::DeviceKey::parse(key).ok())
+                                .is_some_and(|key| {
+                                    key.short_fingerprint() == pending.approver_key_fingerprint
+                                })
+                    });
+            if !approver_ok {
+                auth.pending_requests.remove(&request_id);
+                auth.mark_closed(&request_id, "cancelled");
+                let audit = auth.record_audit(pending.audit_record(
+                    now,
+                    &pending.approver_device,
+                    AuditDecision::Cancelled,
+                ));
+                drop(auth);
+                let persist_result = approval::persist_audit(
+                    &self.approval_gate,
+                    self.store_handle().as_deref(),
+                    &audit,
+                );
+                drop(operation);
+                if let Err(error) = persist_result {
+                    self.stop_admissions_for_approval_failure(&error);
+                }
+                return;
+            }
+            match message.kind {
+                EnrollmentKind::EnrollmentApproval => {
+                    let Ok((approved, _)) = auth.approve_pending(&request_id, now) else {
+                        return;
+                    };
+                    let approvals = auth.approvals.clone();
+                    let audit = auth.record_audit(approved.audit_record(
+                        now,
+                        &approved.approver_device,
+                        AuditDecision::Approved,
+                    ));
+                    DecisionPersist::Approval {
+                        approved,
+                        approvals,
+                        audit,
+                    }
+                }
+                EnrollmentKind::EnrollmentDenial => {
+                    auth.pending_requests.remove(&request_id);
+                    auth.mark_closed(&request_id, "denied");
+                    let audit = auth.record_audit(pending.audit_record(
+                        now,
+                        &pending.approver_device,
+                        AuditDecision::Denied,
+                    ));
+                    DecisionPersist::Denial { pending, audit }
+                }
+                _ => DecisionPersist::None,
+            }
+        };
+        match decision {
+            DecisionPersist::Approval {
+                approved,
+                approvals,
+                audit,
+            } => {
+                let store = self.store_handle();
+                let persist_result = async {
+                    approval::persist_approvals(&self.approval_gate, store.as_deref(), &approvals)?;
+                    approval::persist_audit(&self.approval_gate, store.as_deref(), &audit)?;
+                    approval::sync_approvals(&self.approval_gate, &self.backend, &approvals)
+                        .await?;
+                    Ok::<(), EngineError>(())
+                }
+                .await;
+                drop(operation);
+                if let Err(error) = persist_result {
+                    self.stop_admissions_for_approval_failure(&error);
+                    return;
+                }
                 if let Ok(confirmation) = proto::enrollment_confirmed(
                     &approved.requester_device,
                     &approved.request_id,
@@ -3864,16 +4007,17 @@ impl Actor {
                     self.spawn_send_enrollment(&approved.requester_device, confirmation);
                 }
             }
-            EnrollmentKind::EnrollmentDenial => {
-                auth.pending_requests.remove(&request_id);
-                auth.mark_closed(&request_id, "denied");
-                let audit = auth.record_audit(pending.audit_record(
-                    now,
-                    &pending.approver_device,
-                    AuditDecision::Denied,
-                ));
-                drop(auth);
-                self.persist_audit(&audit);
+            DecisionPersist::Denial { pending, audit } => {
+                let persist_result = approval::persist_audit(
+                    &self.approval_gate,
+                    self.store_handle().as_deref(),
+                    &audit,
+                );
+                drop(operation);
+                if let Err(error) = persist_result {
+                    self.stop_admissions_for_approval_failure(&error);
+                    return;
+                }
                 if let Ok(denial) = proto::enrollment_decision(
                     EnrollmentKind::EnrollmentDenial,
                     &pending.requester_device,
@@ -3888,7 +4032,7 @@ impl Actor {
                     self.spawn_send_enrollment(&pending.requester_device, denial);
                 }
             }
-            _ => {}
+            DecisionPersist::None => {}
         }
     }
 
@@ -3999,7 +4143,9 @@ async fn create_rtc_peer(
             }
             Err(error) => {
                 if relay_only {
-                    return Err(error);
+                    return Err(EngineError::NoIcePath(format!(
+                        "relay-only Matrix TURN unavailable before allocation: {error}"
+                    )));
                 }
                 tracing::warn!(%error, "Matrix TURN unavailable; continuing without relay");
             }
@@ -4152,6 +4298,34 @@ impl SessionSender {
     }
 }
 
+async fn send_session_failure(
+    tx: &SessionSender,
+    session_id: CoreSessionId,
+    generation: CoreGeneration,
+    error: EngineError,
+) {
+    match error {
+        EngineError::NoIcePath(detail) => {
+            let _ = tx
+                .send(SessionMsg::NoIcePath {
+                    session_id,
+                    generation,
+                    detail,
+                })
+                .await;
+        }
+        other => {
+            let _ = tx
+                .send(SessionMsg::NegotiationFailed {
+                    session_id,
+                    generation,
+                    detail: other.to_string(),
+                })
+                .await;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_candidate_pump(
     peer: Arc<dyn RtcPeer>,
@@ -4191,13 +4365,7 @@ fn spawn_candidate_pump(
                         "candidate pump signaling error"
                     );
                     if !cancel.is_cancelled() {
-                        let _ = tx
-                            .send(SessionMsg::NegotiationFailed {
-                                session_id: session_id.clone(),
-                                generation,
-                                detail: error.to_string(),
-                            })
-                            .await;
+                        send_session_failure(&tx, session_id.clone(), generation, error).await;
                     }
                     break;
                 }
@@ -4228,12 +4396,7 @@ fn spawn_candidate_pump(
                                     %error,
                                     "failed to send local ICE candidate"
                                 );
-                                let _ = tx
-                                    .send(SessionMsg::NegotiationFailed {
-                                        session_id: session_id.clone(),
-                                        generation,
-                                        detail: error.to_string(),
-                                    })
+                                send_session_failure(&tx, session_id.clone(), generation, error)
                                     .await;
                                 break;
                             }
@@ -4454,7 +4617,7 @@ async fn run_connector_driver(
                 %error,
                 "connector RTC peer creation failed"
             );
-            fail(&tx, session_id.clone(), error.to_string()).await;
+            send_session_failure(&tx, session_id.clone(), generation, error).await;
             return;
         }
     };
@@ -4478,7 +4641,7 @@ async fn run_connector_driver(
                 %error,
                 "RTC offer creation failed"
             );
-            fail(&tx, session_id.clone(), error.to_string()).await;
+            send_session_failure(&tx, session_id.clone(), generation, error).await;
             let _ = peer.close().await;
             return;
         }
@@ -4502,7 +4665,7 @@ async fn run_connector_driver(
                 %error,
                 "RTC offer encoding failed"
             );
-            fail(&tx, session_id.clone(), error.to_string()).await;
+            send_session_failure(&tx, session_id.clone(), generation, error).await;
             let _ = peer.close().await;
             return;
         }
@@ -4517,7 +4680,7 @@ async fn run_connector_driver(
                 %error,
                 "RTC offer send failed"
             );
-            fail(&tx, session_id.clone(), error.to_string()).await;
+            send_session_failure(&tx, session_id.clone(), generation, error).await;
             let _ = peer.close().await;
             return;
         }
@@ -4589,7 +4752,7 @@ async fn run_connector_driver(
                     )
                     .await
                     {
-                        fail(&tx, session_id.clone(), error.to_string()).await;
+                        send_session_failure(&tx, session_id.clone(), generation, error).await;
                         let _ = peer.close().await;
                         return;
                     }
@@ -4627,7 +4790,7 @@ async fn run_connector_driver(
             %error,
             "remote RTC answer rejected"
         );
-        fail(&tx, session_id.clone(), error.to_string()).await;
+        send_session_failure(&tx, session_id.clone(), generation, error).await;
         let _ = peer.close().await;
         return;
     }
@@ -4716,7 +4879,7 @@ async fn run_connector_driver(
         ),
     }
     if let Err(error) = connected {
-        fail(&tx, session_id.clone(), error.to_string()).await;
+        send_session_failure(&tx, session_id.clone(), generation, error).await;
         let _ = peer.close().await;
         return;
     }
@@ -4774,7 +4937,7 @@ async fn run_connector_driver(
                         })
                         .await;
                 }
-                other => fail(&tx, session_id.clone(), other.to_string()).await,
+                other => send_session_failure(&tx, session_id.clone(), generation, other).await,
             }
             return;
         }
@@ -4867,7 +5030,7 @@ async fn run_connector_driver(
                 %error,
                 "control channel open failed"
             );
-            fail(&tx, session_id.clone(), error.to_string()).await;
+            send_session_failure(&tx, session_id.clone(), generation, error).await;
             let _ = peer.close().await;
             return;
         }
@@ -4907,7 +5070,7 @@ async fn run_connector_driver(
             %error,
             "HELLO send failed"
         );
-        fail(&tx, session_id.clone(), error.to_string()).await;
+        send_session_failure(&tx, session_id.clone(), generation, error).await;
         let _ = peer.close().await;
         return;
     }
@@ -4960,7 +5123,7 @@ async fn run_connector_driver(
                     )
                     .await
                     {
-                        fail(&tx, session_id.clone(), error.to_string()).await;
+                        send_session_failure(&tx, session_id.clone(), generation, error).await;
                         let _ = peer.close().await;
                         return;
                     }
@@ -5046,7 +5209,7 @@ async fn run_connector_driver(
                         %error,
                         "control receive failed while waiting for READY"
                     );
-                    fail(&tx, session_id.clone(), error.to_string()).await;
+                    send_session_failure(&tx, session_id.clone(), generation, error).await;
                     let _ = peer.close().await;
                     return;
                 }
@@ -5080,7 +5243,7 @@ async fn run_connector_driver(
             %error,
             "stream admission failed"
         );
-        fail(&tx, session_id.clone(), error.to_string()).await;
+        send_session_failure(&tx, session_id.clone(), generation, error).await;
         let _ = peer.close().await;
         return;
     }
@@ -5191,7 +5354,7 @@ async fn run_connector_driver(
                     )
                     .await
                     {
-                        fail(&tx, session_id.clone(), error.to_string()).await;
+                        send_session_failure(&tx, session_id.clone(), generation, error).await;
                         break;
                     }
                 }
@@ -5257,7 +5420,7 @@ async fn run_connector_driver(
                     break;
                 }
                 Err(error) => {
-                    fail(&tx, session_id.clone(), error.to_string()).await;
+                    send_session_failure(&tx, session_id.clone(), generation, error).await;
                     break;
                 }
             },
@@ -5389,7 +5552,7 @@ async fn run_listener_driver(
                 %error,
                 "listener RTC peer creation failed"
             );
-            fail(&tx, session_id.clone(), error.to_string()).await;
+            send_session_failure(&tx, session_id.clone(), generation, error).await;
             return;
         }
     };
@@ -5439,7 +5602,7 @@ async fn run_listener_driver(
                 %error,
                 "RTC offer rejected"
             );
-            fail(&tx, session_id.clone(), error.to_string()).await;
+            send_session_failure(&tx, session_id.clone(), generation, error).await;
             let _ = peer.close().await;
             return;
         }
@@ -5463,7 +5626,7 @@ async fn run_listener_driver(
                 %error,
                 "RTC answer encoding failed"
             );
-            fail(&tx, session_id.clone(), error.to_string()).await;
+            send_session_failure(&tx, session_id.clone(), generation, error).await;
             let _ = peer.close().await;
             return;
         }
@@ -5478,7 +5641,7 @@ async fn run_listener_driver(
                 %error,
                 "RTC answer send failed"
             );
-            fail(&tx, session_id.clone(), error.to_string()).await;
+            send_session_failure(&tx, session_id.clone(), generation, error).await;
             let _ = peer.close().await;
             return;
         }
@@ -5582,7 +5745,7 @@ async fn run_listener_driver(
         ),
     }
     if let Err(error) = connected {
-        fail(&tx, session_id.clone(), error.to_string()).await;
+        send_session_failure(&tx, session_id.clone(), generation, error).await;
         let _ = peer.close().await;
         return;
     }
@@ -5640,7 +5803,7 @@ async fn run_listener_driver(
                         })
                         .await;
                 }
-                other => fail(&tx, session_id.clone(), other.to_string()).await,
+                other => send_session_failure(&tx, session_id.clone(), generation, other).await,
             }
             return;
         }
@@ -5733,7 +5896,7 @@ async fn run_listener_driver(
                 %error,
                 "control channel open failed"
             );
-            fail(&tx, session_id.clone(), error.to_string()).await;
+            send_session_failure(&tx, session_id.clone(), generation, error).await;
             let _ = peer.close().await;
             return;
         }
@@ -5776,7 +5939,7 @@ async fn run_listener_driver(
                     )
                     .await
                     {
-                        fail(&tx, session_id.clone(), error.to_string()).await;
+                        send_session_failure(&tx, session_id.clone(), generation, error).await;
                         let _ = peer.close().await;
                         return;
                     }
@@ -5871,7 +6034,7 @@ async fn run_listener_driver(
                         %error,
                         "control receive failed while waiting for HELLO"
                     );
-                    fail(&tx, session_id.clone(), error.to_string()).await;
+                    send_session_failure(&tx, session_id.clone(), generation, error).await;
                     let _ = peer.close().await;
                     return;
                 }
@@ -5965,7 +6128,7 @@ async fn run_listener_driver(
                     )
                     .await
                     {
-                        fail(&tx, session_id.clone(), error.to_string()).await;
+                        send_session_failure(&tx, session_id.clone(), generation, error).await;
                         let _ = peer.close().await;
                         return;
                     }
@@ -6047,7 +6210,7 @@ async fn run_listener_driver(
                         %error,
                         "control receive failed before READY"
                     );
-                    fail(&tx, session_id.clone(), error.to_string()).await;
+                    send_session_failure(&tx, session_id.clone(), generation, error).await;
                     let _ = peer.close().await;
                     return;
                 }
@@ -6085,7 +6248,7 @@ async fn run_listener_driver(
             %error,
             "READY send failed"
         );
-        fail(&tx, session_id.clone(), error.to_string()).await;
+        send_session_failure(&tx, session_id.clone(), generation, error).await;
         let _ = peer.close().await;
         return;
     }
@@ -6103,7 +6266,7 @@ async fn run_listener_driver(
             %error,
             "stream admission failed"
         );
-        fail(&tx, session_id.clone(), error.to_string()).await;
+        send_session_failure(&tx, session_id.clone(), generation, error).await;
         let _ = peer.close().await;
         return;
     }
@@ -6205,7 +6368,7 @@ async fn run_listener_driver(
                     )
                     .await
                     {
-                        fail(&tx, session_id.clone(), error.to_string()).await;
+                        send_session_failure(&tx, session_id.clone(), generation, error).await;
                         break;
                     }
                 }
@@ -6295,7 +6458,7 @@ async fn run_listener_driver(
                     break;
                 }
                 Err(error) => {
-                    fail(&tx, session_id.clone(), error.to_string()).await;
+                    send_session_failure(&tx, session_id.clone(), generation, error).await;
                     break;
                 }
             },

@@ -16,7 +16,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use mxcat_matrix::identity::{DeviceKey, UserId};
@@ -28,13 +28,13 @@ use mxcat_rtc::{
 };
 use mxcat_runtime::engine::backend::BackendFuture;
 use mxcat_runtime::engine::rtc::RtcFuture;
-use mxcat_runtime::store::{ApprovalState, ApprovedDevice, StoredCredentials};
+use mxcat_runtime::store::{ApprovalState, ApprovedDevice, AuditLog, StoredCredentials};
 use mxcat_runtime::{
     DirectoryDevice, EngineError, InboundEnrollment, InboundEvent, InboundProtocol, LoginStart,
     LoginStartRequest, MatrixBackend, OwnIdentity, PathEnv, ProfilePaths, ProfileStateStore,
-    RtcBackend, RtcChannel, RtcPeer, RtcRole, RtcSessionRequest, SasEmojiPrompt, SasPrompt,
-    SecretKeyProvider, StateStore, StoreError, TurnCredentialsLease, VerificationCancelKind,
-    VerificationSnapshot, VerificationStatus,
+    RestoredState, RtcBackend, RtcChannel, RtcPeer, RtcRole, RtcSessionRequest, SasEmojiPrompt,
+    SasPrompt, SecretKeyProvider, StateStore, StoreError, TurnCredentialsLease,
+    VerificationCancelKind, VerificationSnapshot, VerificationStatus,
 };
 use mxcat_runtime::{SecretText, ServicePolicyRecord};
 use tokio::sync::mpsc;
@@ -101,6 +101,158 @@ impl EngineEnv {
 impl Drop for EngineEnv {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.base);
+    }
+}
+
+#[derive(Default)]
+struct ControlledStoreBlock {
+    armed: bool,
+    entered: bool,
+    released: bool,
+}
+
+pub struct ControlledStore {
+    inner: Arc<dyn StateStore>,
+    fail_approval_save: AtomicBool,
+    fail_audit_save: AtomicBool,
+    block: Arc<(Mutex<ControlledStoreBlock>, Condvar)>,
+}
+
+impl ControlledStore {
+    pub fn new(inner: Arc<dyn StateStore>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            fail_approval_save: AtomicBool::new(false),
+            fail_audit_save: AtomicBool::new(false),
+            block: Arc::new((Mutex::new(ControlledStoreBlock::default()), Condvar::new())),
+        })
+    }
+
+    pub fn set_fail_approval_save(&self, fail: bool) {
+        self.fail_approval_save.store(fail, Ordering::SeqCst);
+    }
+
+    pub fn set_fail_audit_save(&self, fail: bool) {
+        self.fail_audit_save.store(fail, Ordering::SeqCst);
+    }
+
+    pub fn arm_block_next_approval_save(&self) {
+        let mut state = self.block.0.lock().unwrap();
+        state.armed = true;
+        state.entered = false;
+        state.released = false;
+    }
+
+    pub fn wait_for_blocked_approval_save(&self, timeout: Duration) -> bool {
+        let (lock, condvar) = &*self.block;
+        let mut state = lock.lock().unwrap();
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if state.entered {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next, result) = condvar.wait_timeout(state, remaining).unwrap();
+            state = next;
+            if result.timed_out() && !state.entered {
+                return false;
+            }
+        }
+    }
+
+    pub fn release_blocked_approval_save(&self) {
+        let mut state = self.block.0.lock().unwrap();
+        state.released = true;
+        self.block.1.notify_all();
+    }
+
+    fn block_approval_save_if_armed(&self) {
+        let (lock, condvar) = &*self.block;
+        let mut state = lock.lock().unwrap();
+        if !state.armed {
+            return;
+        }
+        state.armed = false;
+        state.entered = true;
+        condvar.notify_all();
+        while !state.released {
+            state = condvar.wait(state).unwrap();
+        }
+    }
+}
+
+impl StateStore for ControlledStore {
+    fn load_credentials(&self) -> Result<Option<StoredCredentials>, StoreError> {
+        self.inner.load_credentials()
+    }
+
+    fn save_credentials(&self, credentials: &StoredCredentials) -> Result<(), StoreError> {
+        self.inner.save_credentials(credentials)
+    }
+
+    fn delete_credentials(&self) -> Result<(), StoreError> {
+        self.inner.delete_credentials()
+    }
+
+    fn load_approvals(&self) -> Result<ApprovalState, StoreError> {
+        self.inner.load_approvals()
+    }
+
+    fn save_approvals(&self, approvals: &ApprovalState) -> Result<(), StoreError> {
+        if self.fail_approval_save.load(Ordering::SeqCst) {
+            return Err(StoreError::Io("injected approval save failure".into()));
+        }
+        self.block_approval_save_if_armed();
+        self.inner.save_approvals(approvals)
+    }
+
+    fn load_service_policies(&self) -> Result<mxcat_runtime::ServicePolicyState, StoreError> {
+        self.inner.load_service_policies()
+    }
+
+    fn save_service_policy(
+        &self,
+        record: &mxcat_runtime::ServicePolicyRecord,
+    ) -> Result<(), StoreError> {
+        self.inner.save_service_policy(record)
+    }
+
+    fn load_audit_log(&self) -> Result<AuditLog, StoreError> {
+        self.inner.load_audit_log()
+    }
+
+    fn save_audit_log(&self, audit: &AuditLog) -> Result<(), StoreError> {
+        if self.fail_audit_save.load(Ordering::SeqCst) {
+            return Err(StoreError::Io("injected audit save failure".into()));
+        }
+        self.inner.save_audit_log(audit)
+    }
+
+    fn unlock(&self, passphrase: &str) -> Result<(), StoreError> {
+        self.inner.unlock(passphrase)
+    }
+
+    fn lock(&self) {
+        self.inner.lock();
+    }
+
+    fn is_locked(&self) -> bool {
+        self.inner.is_locked()
+    }
+
+    fn load_restored(&self) -> Result<RestoredState, StoreError> {
+        self.inner.load_restored()
+    }
+
+    fn approval_poison_reason(&self) -> Result<Option<String>, StoreError> {
+        self.inner.approval_poison_reason()
+    }
+
+    fn mark_approvals_poisoned(&self, reason: &str) -> Result<(), StoreError> {
+        self.inner.mark_approvals_poisoned(reason)
     }
 }
 
@@ -215,6 +367,8 @@ struct HubState {
     enrollment_sent: Vec<(String, String, EnrollmentMessage)>,
     synced_approvals: Vec<(String, ApprovalState)>,
     path_kind_errors: BTreeMap<String, String>,
+    wait_connected_no_ice_path: BTreeMap<String, String>,
+    create_session_no_ice_path: BTreeMap<String, String>,
     candidate_gated_devices: BTreeSet<String>,
     local_candidate_devices: BTreeSet<String>,
     applied_remote_candidates: BTreeMap<String, usize>,
@@ -245,6 +399,8 @@ impl LoopbackHub {
                 enrollment_sent: Vec::new(),
                 synced_approvals: Vec::new(),
                 path_kind_errors: BTreeMap::new(),
+                wait_connected_no_ice_path: BTreeMap::new(),
+                create_session_no_ice_path: BTreeMap::new(),
                 candidate_gated_devices: BTreeSet::new(),
                 local_candidate_devices: BTreeSet::new(),
                 applied_remote_candidates: BTreeMap::new(),
@@ -330,6 +486,50 @@ impl LoopbackHub {
                 guard.path_kind_errors.remove(device_id);
             }
         }
+    }
+
+    pub fn set_wait_connected_no_ice_path(&self, device_id: &str, message: Option<&str>) {
+        let mut guard = self.inner.lock().unwrap();
+        match message {
+            Some(message) => {
+                guard
+                    .wait_connected_no_ice_path
+                    .insert(device_id.to_owned(), message.to_owned());
+            }
+            None => {
+                guard.wait_connected_no_ice_path.remove(device_id);
+            }
+        }
+    }
+
+    pub fn set_create_session_no_ice_path(&self, device_id: &str, message: Option<&str>) {
+        let mut guard = self.inner.lock().unwrap();
+        match message {
+            Some(message) => {
+                guard
+                    .create_session_no_ice_path
+                    .insert(device_id.to_owned(), message.to_owned());
+            }
+            None => {
+                guard.create_session_no_ice_path.remove(device_id);
+            }
+        }
+    }
+
+    fn take_wait_connected_no_ice_path(&self, device_id: &str) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap()
+            .wait_connected_no_ice_path
+            .remove(device_id)
+    }
+
+    fn take_create_session_no_ice_path(&self, device_id: &str) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap()
+            .create_session_no_ice_path
+            .remove(device_id)
     }
 
     pub fn require_remote_candidate_before_connected(&self, device_id: &str) {
@@ -1127,6 +1327,9 @@ impl LoopbackRtcPeer {
 impl RtcBackend for LoopbackRtcBackend {
     fn create_session<'a>(&'a self, request: RtcSessionRequest) -> RtcFuture<'a, Arc<dyn RtcPeer>> {
         Box::pin(async move {
+            if let Some(message) = self.hub.take_create_session_no_ice_path(&self.local_device) {
+                return Err(EngineError::NoIcePath(message));
+            }
             let stun: Vec<String> = request
                 .network_policy
                 .stun_uris()
@@ -1349,6 +1552,9 @@ impl RtcPeer for LoopbackRtcPeer {
 
     fn wait_connected<'a>(&'a self) -> RtcFuture<'a, ()> {
         Box::pin(async move {
+            if let Some(message) = self.hub.take_wait_connected_no_ice_path(&self.local_device) {
+                return Err(EngineError::NoIcePath(message));
+            }
             if !self.connected.load(Ordering::Acquire) {
                 return Err(EngineError::Negotiation(
                     "loopback RTC session is not connected".into(),

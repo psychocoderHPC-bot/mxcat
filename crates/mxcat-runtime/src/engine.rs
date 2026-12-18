@@ -27,6 +27,7 @@ use crate::ipc::{IpcError, IpcResult};
 use crate::store::{RestoredState, StoreError, StoredCredentials};
 
 pub mod actor;
+mod approval;
 pub mod backend;
 pub mod commands;
 pub mod control;
@@ -418,6 +419,7 @@ pub struct EngineInner {
     pub(crate) backend: SharedBackend,
     pub(crate) rtc: SharedRtcBackend,
     pub(crate) auth: Arc<Mutex<AuthState>>,
+    pub(crate) approval_gate: Arc<approval::ApprovalGate>,
     pub(crate) login: tokio::sync::Mutex<Option<login::PendingLogin>>,
     pub(crate) shutdown_token: CancellationToken,
     actor_tx: Mutex<Option<mpsc::Sender<actor::ActorMsg>>>,
@@ -437,6 +439,14 @@ impl EngineInner {
     pub(crate) fn install_store(&self, store: Arc<dyn crate::store::StateStore>) {
         *self.store.lock().expect("store slot mutex poisoned") = Some(store);
     }
+
+    pub(crate) fn stop_admissions_for_approval_failure(&self, detail: String) {
+        if let Ok(guard) = self.actor_tx.lock()
+            && let Some(tx) = guard.as_ref()
+        {
+            let _ = tx.try_send(actor::ActorMsg::ApprovalPersistenceFailed { detail });
+        }
+    }
 }
 
 impl EngineInner {
@@ -453,6 +463,7 @@ impl EngineInner {
             self.backend.clone(),
             self.rtc.clone(),
             self.auth.clone(),
+            self.approval_gate.clone(),
             self.shutdown_token.clone(),
             tx.clone(),
             self.clock.clone(),
@@ -554,6 +565,7 @@ impl RuntimeEngine {
                 backend,
                 rtc,
                 auth: Arc::new(Mutex::new(AuthState::new())),
+                approval_gate: Arc::new(approval::ApprovalGate::new()),
                 login: tokio::sync::Mutex::new(None),
                 shutdown_token: CancellationToken::new(),
                 actor_tx: Mutex::new(None),
@@ -692,15 +704,38 @@ impl EngineHandler for RuntimeEngine {
     fn restore<'a>(&'a self, state: RestoredState) -> EngineFuture<'a, Result<(), IpcError>> {
         Box::pin(async move {
             let (approvals, credentials) = {
+                let _operation = self
+                    .inner
+                    .approval_gate
+                    .lock()
+                    .await
+                    .map_err(|err| err.to_ipc_error())?;
                 let mut auth = self.inner.auth.lock().expect("auth mutex poisoned");
                 auth.restore(state).map_err(|err| err.to_ipc_error())?;
                 (auth.approvals.clone(), auth.credentials.clone())
             };
-            self.inner
-                .backend
-                .sync_approvals(&approvals)
+            let store = self
+                .inner
+                .store
+                .lock()
+                .expect("store slot mutex poisoned")
+                .clone();
+            let _operation = self
+                .inner
+                .approval_gate
+                .lock()
                 .await
                 .map_err(|err| err.to_ipc_error())?;
+            if let Err(error) =
+                approval::sync_approvals(&self.inner.approval_gate, &self.inner.backend, &approvals)
+                    .await
+            {
+                if let Some(store) = store {
+                    let _ = store.mark_approvals_poisoned(&error.to_string());
+                }
+                return Err(error.to_ipc_error());
+            }
+            drop(_operation);
             if let Some(credentials) = credentials {
                 let request = RestoreSessionRequest {
                     credentials,

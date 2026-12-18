@@ -45,6 +45,8 @@ pub const APPROVALS_FILE: &str = "approvals.json";
 pub const POLICIES_FILE: &str = "policies.json";
 /// Bounded enrollment audit log file name.
 pub const AUDIT_FILE: &str = "audit.json";
+/// Durable fail-closed poison marker written after approval persistence fails.
+pub const APPROVALS_POISON_FILE: &str = "approvals.poison";
 /// Maximum retained audit records in the bounded in-profile audit log.
 pub const MAX_AUDIT_RECORDS: usize = 512;
 /// Diagnostics log file name used by helper text.
@@ -101,6 +103,9 @@ pub enum StoreError {
     /// The supplied passphrase could not unlock the encrypted profile store.
     #[error("profile store passphrase was rejected")]
     UnlockFailed,
+    /// Approval state could not be persisted and was marked unusable.
+    #[error("approval state is poisoned after a persistence failure: {0}")]
+    ApprovalStatePoisoned(String),
     /// Platform lacks the required safe primitives.
     #[error("this platform is unsupported")]
     UnsupportedPlatform,
@@ -1266,6 +1271,14 @@ pub trait StateStore: Send + Sync {
     fn save_audit_log(&self, _audit: &AuditLog) -> Result<(), StoreError> {
         Ok(())
     }
+    /// Durable poison reason when approval persistence previously failed.
+    fn approval_poison_reason(&self) -> Result<Option<String>, StoreError> {
+        Ok(None)
+    }
+    /// Persist a durable fail-closed approval poison marker.
+    fn mark_approvals_poisoned(&self, _reason: &str) -> Result<(), StoreError> {
+        Ok(())
+    }
     /// Unlock a deferred key provider with a passphrase and verify that any
     /// existing encrypted credentials decrypt. Wrong passphrases fail closed.
     fn unlock(&self, _passphrase: &str) -> Result<(), StoreError> {
@@ -1281,6 +1294,9 @@ pub trait StateStore: Send + Sync {
     }
     /// Consolidate restored state at daemon startup.
     fn load_restored(&self) -> Result<RestoredState, StoreError> {
+        if let Some(reason) = self.approval_poison_reason()? {
+            return Err(StoreError::ApprovalStatePoisoned(reason));
+        }
         Ok(RestoredState {
             credentials: self.load_credentials()?,
             approvals: self.load_approvals()?,
@@ -1378,6 +1394,10 @@ impl ProfileStateStore {
         let bytes = serde_json::to_vec(value).map_err(|_| StoreError::Corrupt)?;
         atomic_write_private(path, &bytes)
     }
+
+    fn approval_poison_path(&self) -> PathBuf {
+        self.root.join(APPROVALS_POISON_FILE)
+    }
 }
 
 impl StateStore for ProfileStateStore {
@@ -1425,6 +1445,9 @@ impl StateStore for ProfileStateStore {
     }
 
     fn load_approvals(&self) -> Result<ApprovalState, StoreError> {
+        if let Some(reason) = self.approval_poison_reason()? {
+            return Err(StoreError::ApprovalStatePoisoned(reason));
+        }
         let Some(state) = self.read_json::<ApprovalState>(&self.approvals_path())? else {
             return Ok(ApprovalState::empty());
         };
@@ -1433,6 +1456,9 @@ impl StateStore for ProfileStateStore {
     }
 
     fn save_approvals(&self, approvals: &ApprovalState) -> Result<(), StoreError> {
+        if let Some(reason) = self.approval_poison_reason()? {
+            return Err(StoreError::ApprovalStatePoisoned(reason));
+        }
         approvals.validate()?;
         self.write_json(&self.approvals_path(), approvals)
     }
@@ -1465,8 +1491,32 @@ impl StateStore for ProfileStateStore {
     }
 
     fn save_audit_log(&self, audit: &AuditLog) -> Result<(), StoreError> {
+        if let Some(reason) = self.approval_poison_reason()? {
+            return Err(StoreError::ApprovalStatePoisoned(reason));
+        }
         audit.validate()?;
         self.write_json(&self.audit_path(), audit)
+    }
+
+    fn approval_poison_reason(&self) -> Result<Option<String>, StoreError> {
+        let Some(bytes) = read_private_bytes(&self.approval_poison_path())? else {
+            return Ok(None);
+        };
+        let reason = String::from_utf8_lossy(&bytes).trim().to_owned();
+        Ok(Some(if reason.is_empty() {
+            "approval persistence previously failed".to_owned()
+        } else {
+            reason
+        }))
+    }
+
+    fn mark_approvals_poisoned(&self, reason: &str) -> Result<(), StoreError> {
+        let byte_limit = reason.len().min(512);
+        let mut end = byte_limit;
+        while end > 0 && !reason.is_char_boundary(end) {
+            end -= 1;
+        }
+        atomic_write_private(&self.approval_poison_path(), &reason.as_bytes()[..end])
     }
 }
 
@@ -1483,6 +1533,7 @@ struct MemoryState {
     approvals: ApprovalState,
     policies: ServicePolicyState,
     audit_log: AuditLog,
+    approval_poison: Option<String>,
 }
 
 impl MemoryStateStore {
@@ -1509,12 +1560,20 @@ impl StateStore for MemoryStateStore {
     }
 
     fn load_approvals(&self) -> Result<ApprovalState, StoreError> {
-        Ok(self.inner.lock().unwrap().approvals.clone())
+        let guard = self.inner.lock().unwrap();
+        if let Some(reason) = guard.approval_poison.clone() {
+            return Err(StoreError::ApprovalStatePoisoned(reason));
+        }
+        Ok(guard.approvals.clone())
     }
 
     fn save_approvals(&self, approvals: &ApprovalState) -> Result<(), StoreError> {
+        let mut guard = self.inner.lock().unwrap();
+        if let Some(reason) = guard.approval_poison.clone() {
+            return Err(StoreError::ApprovalStatePoisoned(reason));
+        }
         approvals.validate()?;
-        self.inner.lock().unwrap().approvals = approvals.clone();
+        guard.approvals = approvals.clone();
         Ok(())
     }
 
@@ -1539,8 +1598,24 @@ impl StateStore for MemoryStateStore {
     }
 
     fn save_audit_log(&self, audit: &AuditLog) -> Result<(), StoreError> {
+        let mut guard = self.inner.lock().unwrap();
+        if let Some(reason) = guard.approval_poison.clone() {
+            return Err(StoreError::ApprovalStatePoisoned(reason));
+        }
         audit.validate()?;
-        self.inner.lock().unwrap().audit_log = audit.clone();
+        guard.audit_log = audit.clone();
+        Ok(())
+    }
+
+    fn approval_poison_reason(&self) -> Result<Option<String>, StoreError> {
+        Ok(self.inner.lock().unwrap().approval_poison.clone())
+    }
+
+    fn mark_approvals_poisoned(&self, reason: &str) -> Result<(), StoreError> {
+        let mut guard = self.inner.lock().unwrap();
+        if guard.approval_poison.is_none() {
+            guard.approval_poison = Some(reason.to_owned());
+        }
         Ok(())
     }
 }

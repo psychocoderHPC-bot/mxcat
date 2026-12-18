@@ -685,6 +685,29 @@ mod webrtc_impl {
             Box::pin(async move { self.session.close().await.map_err(map_rtc_error) })
         }
     }
+
+    #[cfg(test)]
+    mod error_mapping_tests {
+        use super::*;
+
+        #[test]
+        fn relay_only_allocation_errors_map_to_no_ice_path() {
+            for error in [
+                RtcError::NoIcePath("no candidate pair".into()),
+                RtcError::RelayRequired("relay-only requires TURN".into()),
+                RtcError::RelayPropertyLost,
+            ] {
+                assert!(
+                    matches!(map_rtc_error(error), EngineError::NoIcePath(_)),
+                    "relay-only failure must map to NoIcePath"
+                );
+            }
+            assert!(matches!(
+                map_rtc_error(RtcError::Closed),
+                EngineError::Negotiation(_)
+            ));
+        }
+    }
 }
 
 #[cfg(test)]

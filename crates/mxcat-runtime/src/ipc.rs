@@ -921,6 +921,19 @@ impl IpcError {
                 err.recovery = Some("Enter the correct profile store passphrase and retry.".into());
                 err
             }
+            StoreError::ApprovalStatePoisoned(_) => {
+                let mut err = Self::new(
+                    "STORAGE_FAILURE",
+                    error.to_string(),
+                    ExitStatus::DaemonOrStorage,
+                    false,
+                );
+                err.recovery = Some(
+                    "Discard the profile state and log in with a fresh store; do not reuse the poisoned approval state."
+                        .into(),
+                );
+                err
+            }
             _ => Self::new(
                 "STORAGE_FAILURE",
                 error.to_string(),
