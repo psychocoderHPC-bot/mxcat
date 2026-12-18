@@ -16,10 +16,13 @@
 //!   boundary. SDK sync processing stores/processes a response before the
 //!   adapter's post-sync fail-closed check; event cache, share-history,
 //!   automatic backup and room enumeration APIs are disabled by configuration.
-//!   Use a dedicated Matrix account without personal rooms for strict
-//!   isolation. A hostile server ignoring the filter can still have content
-//!   processed by the SDK; the adapter poisons its [`PrivacyGuard`] and
-//!   refuses further sync, and the caller must discard the store.
+//!   A deterministic local SDK harness test verifies that matrix-sdk 0.21
+//!   completes state-store writes before to-device callbacks, so the post-sync
+//!   guard cannot prevent automatic persistence of a hostile response. Use a
+//!   dedicated Matrix account without personal rooms for strict isolation. A
+//!   hostile server ignoring the filter can still have content stored by the
+//!   SDK; the adapter poisons its [`PrivacyGuard`] and refuses further sync,
+//!   and the caller must discard the store.
 //! - Linux Secret Service is not available without an approved dependency;
 //!   the SDK sqlite key is random and stored in a passphrase-backed encrypted
 //!   file store. Unattended startup requires securely provisioning the
@@ -1743,9 +1746,14 @@ fn map_encryption_info(info: &EncryptionInfo) -> Result<EncryptionMetadata, Reje
 mod tests {
     use super::*;
     use crate::event_namespace::EVENT_TYPE_SIGNAL;
+    use matrix_sdk::authentication::matrix::MatrixSession;
+    use matrix_sdk::event_handler::EventHandlerHandle;
     use matrix_sdk::ruma::OwnedUserId;
     use matrix_sdk::ruma::api::client::filter::FilterDefinition;
     use matrix_sdk::ruma::events::AnyToDeviceEvent;
+    use matrix_sdk::store::{StateStoreDataKey, StateStoreDataValue};
+    use matrix_sdk::stream::StreamExt;
+    use matrix_sdk::{SessionMeta, SessionTokens};
 
     #[test]
     fn device_trust_keeps_owner_cross_signing_separate_from_verified() {
@@ -2170,6 +2178,390 @@ mod tests {
             let _ = fs::set_permissions(&readonly, fs::Permissions::from_mode(0o700));
         }
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[derive(Clone, Debug)]
+    struct ObservedSdkState {
+        persisted_sync_token: Option<String>,
+        stored_room_ids: Vec<String>,
+        stored_room_name_json: Option<String>,
+    }
+
+    struct MockHomeserver {
+        addr: std::net::SocketAddr,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl MockHomeserver {
+        fn start(sync_body: Value) -> Self {
+            let listener =
+                std::net::TcpListener::bind("127.0.0.1:0").expect("bind local mock homeserver");
+            listener
+                .set_nonblocking(true)
+                .expect("make mock listener nonblocking");
+            let addr = listener.local_addr().expect("local mock address");
+            let body = sync_body.to_string();
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread_stop = Arc::clone(&stop);
+            let handle = std::thread::spawn(move || {
+                while !thread_stop.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _)) => serve_mock_request(stream, &body),
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                addr,
+                stop,
+                handle: Some(handle),
+            }
+        }
+    }
+
+    impl Drop for MockHomeserver {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn serve_mock_request(mut stream: std::net::TcpStream, sync_body: &str) {
+        use std::io::Read;
+
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 4096];
+        let header_end = loop {
+            match stream.read(&mut buffer) {
+                Ok(0) => return,
+                Ok(read) => {
+                    request.extend_from_slice(&buffer[..read]);
+                    if let Some(position) =
+                        request.windows(4).position(|window| window == b"\r\n\r\n")
+                    {
+                        break position + 4;
+                    }
+                    if request.len() > 64 * 1024 {
+                        return;
+                    }
+                }
+                Err(_) => return,
+            }
+        };
+        let headers = String::from_utf8_lossy(&request[..header_end]).into_owned();
+        let path = headers
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .unwrap_or("/");
+        let path = path.split('?').next().unwrap_or("/");
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while request.len() < header_end + content_length {
+            match stream.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => request.extend_from_slice(&buffer[..read]),
+            }
+        }
+        let body = if path.ends_with("/sync") {
+            sync_body.to_owned()
+        } else if path.ends_with("/versions") {
+            r#"{"versions":["v1.11"],"unstable_features":{}}"#.to_owned()
+        } else if path.ends_with("/keys/upload") {
+            r#"{"one_time_key_counts":{}}"#.to_owned()
+        } else if path.ends_with("/keys/query") {
+            r#"{"device_keys":{},"failures":{}}"#.to_owned()
+        } else if path.ends_with("/keys/claim") {
+            r#"{"one_time_keys":{},"failures":{}}"#.to_owned()
+        } else if path.ends_with("/whoami") {
+            r#"{"user_id":"@alice:example.org","device_id":"LOCAL","is_guest":false}"#.to_owned()
+        } else {
+            "{}".to_owned()
+        };
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+    }
+
+    struct SdkTestDir(PathBuf);
+
+    impl Drop for SdkTestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct LocalSdkHarness {
+        sdk: SdkMatrix,
+        _server: MockHomeserver,
+        temp: SdkTestDir,
+    }
+
+    fn sync_response_with_event(next_batch: &str, hostile_room: bool) -> Value {
+        let rooms = if hostile_room {
+            serde_json::json!({
+                "join": {
+                    "!room:example.org": {
+                        "summary": {},
+                        "state": {
+                            "events": [{
+                                "type": "m.room.name",
+                                "state_key": "",
+                                "sender": "@alice:example.org",
+                                "event_id": "$name:example.org",
+                                "origin_server_ts": 1,
+                                "content": {"name": "LEAK"}
+                            }]
+                        },
+                        "timeline": {"events": [], "limited": false, "prev_batch": "prev"},
+                        "ephemeral": {"events": []},
+                        "account_data": {"events": []},
+                        "unread_notifications": {"highlight_count": 0, "notification_count": 0}
+                    }
+                },
+                "invite": {},
+                "leave": {},
+                "knock": {}
+            })
+        } else {
+            serde_json::json!({"join": {}, "invite": {}, "leave": {}, "knock": {}})
+        };
+        serde_json::json!({
+            "next_batch": next_batch,
+            "rooms": rooms,
+            "presence": {"events": []},
+            "account_data": {"events": []},
+            "to_device": {
+                "events": [{
+                    "type": EVENT_TYPE_SIGNAL,
+                    "sender": "@alice:example.org",
+                    "content": {"v": 1, "kind": "discover"}
+                }]
+            },
+            "device_lists": {"changed": [], "left": []},
+            "device_one_time_keys_count": {},
+            "device_unused_fallback_key_types": []
+        })
+    }
+
+    async fn local_sdk_harness(sync_response: Value) -> LocalSdkHarness {
+        let server = MockHomeserver::start(sync_response);
+        let state_dir = std::env::temp_dir().join(format!(
+            "mxcat-sdk-order-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        ensure_private_directory(&state_dir).expect("create test state dir");
+        let store_path = state_dir.join("matrix-sdk-store");
+        ensure_private_directory(&store_path).expect("create test sqlite store dir");
+        let client = Client::builder()
+            .homeserver_url(format!("http://{}", server.addr))
+            .sqlite_store(&store_path, Some("test-fixture-store-key"))
+            .with_encryption_settings(EncryptionSettings {
+                auto_enable_cross_signing: false,
+                backup_download_strategy: BackupDownloadStrategy::Manual,
+                auto_enable_backups: false,
+            })
+            .with_enable_share_history_on_invite(false)
+            .with_event_cache(false)
+            .with_enable_automatic_back_pagination(false)
+            .disable_well_known_lookup(true)
+            .build()
+            .await
+            .expect("build local test client");
+        let session = MatrixSession {
+            meta: SessionMeta {
+                user_id: "@alice:example.org".parse().expect("test user id"),
+                device_id: OwnedDeviceId::from("LOCAL"),
+            },
+            tokens: SessionTokens {
+                access_token: "test-fixture-token".to_owned(),
+                refresh_token: None,
+            },
+        };
+        client
+            .restore_session(session)
+            .await
+            .expect("restore local test session");
+        let homeserver = identity::resolve_explicit_homeserver(
+            &ServerName::parse("example.org").expect("test server name"),
+            "https://matrix.example.org",
+        )
+        .expect("resolve test homeserver");
+        let sdk = SdkMatrix {
+            client,
+            homeserver,
+            state_dir: state_dir.clone(),
+            device_update_tally: Arc::new(Mutex::new(DeviceUpdateTally::default())),
+            privacy_poisoned: AtomicBool::new(false),
+        };
+        LocalSdkHarness {
+            sdk,
+            _server: server,
+            temp: SdkTestDir(state_dir),
+        }
+    }
+
+    fn observe_to_device_callbacks(
+        client: &Client,
+    ) -> (Arc<Mutex<Option<ObservedSdkState>>>, EventHandlerHandle) {
+        let observed = Arc::new(Mutex::new(None));
+        let callback_client = client.clone();
+        let callback_observed = Arc::clone(&observed);
+        let handle = client.add_event_handler(move |raw: Raw<AnyToDeviceEvent>| {
+            let client = callback_client.clone();
+            let observed = Arc::clone(&callback_observed);
+            async move {
+                let Ok(Some(event_type)) = raw.get_field::<ToDeviceEventType>("type") else {
+                    return;
+                };
+                if event_type != ToDeviceEventType::from(EVENT_TYPE_SIGNAL) {
+                    return;
+                }
+                let persisted_sync_token = client
+                    .state_store()
+                    .get_kv_data(StateStoreDataKey::SyncToken)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(StateStoreDataValue::into_sync_token);
+                let stored_room_ids = client
+                    .state_store()
+                    .get_room_infos(&RoomLoadSettings::All)
+                    .await
+                    .map(|infos| {
+                        infos
+                            .iter()
+                            .map(|info| info.room_id().to_string())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let stored_room_name_json = client
+                    .state_store()
+                    .get_state_event(
+                        matrix_sdk::ruma::room_id!("!room:example.org"),
+                        matrix_sdk::ruma::events::StateEventType::RoomName,
+                        "",
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|raw| serde_json::to_string(&raw).unwrap_or_default());
+                *observed
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(ObservedSdkState {
+                    persisted_sync_token,
+                    stored_room_ids,
+                    stored_room_name_json,
+                });
+            }
+        });
+        (observed, handle)
+    }
+
+    #[tokio::test]
+    async fn sdk_store_persistence_completes_before_callbacks() {
+        let harness = local_sdk_harness(sync_response_with_event("batch-clean", false)).await;
+        let (observed, _observer) = observe_to_device_callbacks(&harness.sdk.client);
+        let mut events = harness.sdk.subscribe_signaling();
+        let summary = harness
+            .sdk
+            .sync_once_with_plan(&SyncSettingsPlan::filtered())
+            .await
+            .expect("clean filtered sync succeeds");
+        assert!(summary.next_batch_present);
+        assert_eq!(summary.to_device_event_count, 1);
+        let observed = observed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .cloned()
+            .expect("to-device callback ran");
+        assert_eq!(
+            observed.persisted_sync_token.as_deref(),
+            Some("batch-clean"),
+            "the state store must persist the sync token before callbacks"
+        );
+        assert!(observed.stored_room_ids.is_empty());
+        assert!(observed.stored_room_name_json.is_none());
+        let message = events.next().await.expect("subscribed signal delivered");
+        let mapped =
+            map_to_device_message(message, &DeviceId::parse("LOCAL").expect("test device id"))
+                .expect("mapped signal message");
+        assert_eq!(mapped.event_type, EVENT_TYPE_SIGNAL);
+        assert!(!harness.sdk.is_store_poisoned());
+    }
+
+    #[tokio::test]
+    async fn sdk_persists_hostile_room_before_callbacks_and_guard_poisons_after() {
+        let harness = local_sdk_harness(sync_response_with_event("batch-hostile", true)).await;
+        let (observed, _observer) = observe_to_device_callbacks(&harness.sdk.client);
+        let mut events = harness.sdk.subscribe_signaling();
+        let error = harness
+            .sdk
+            .sync_once_with_plan(&SyncSettingsPlan::filtered())
+            .await
+            .expect_err("room content must be rejected");
+        assert!(matches!(
+            error,
+            SdkError::Privacy(PrivacyViolation::RoomContent)
+        ));
+        let observed = observed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .cloned()
+            .expect("to-device callback ran before the post-sync guard");
+        assert_eq!(
+            observed.persisted_sync_token.as_deref(),
+            Some("batch-hostile"),
+            "the state store must persist the sync token before callbacks"
+        );
+        assert!(
+            observed
+                .stored_room_ids
+                .iter()
+                .any(|id| id == "!room:example.org"),
+            "SDK state storage persisted room metadata before the callback"
+        );
+        let room_name = observed
+            .stored_room_name_json
+            .expect("SDK state storage persisted the room name state event");
+        assert!(
+            room_name.contains("LEAK"),
+            "expected persisted room state event to contain the room name: {room_name}"
+        );
+        assert!(harness.sdk.is_store_poisoned());
+        assert!(store_is_poisoned(&harness.temp.0));
+        let message = events
+            .next()
+            .await
+            .expect("to-device event was delivered before the post-sync guard");
+        let mapped =
+            map_to_device_message(message, &DeviceId::parse("LOCAL").expect("test device id"))
+                .expect("mapped signal message");
+        assert_eq!(mapped.event_type, EVENT_TYPE_SIGNAL);
     }
 
     #[test]
