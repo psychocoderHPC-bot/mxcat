@@ -5,15 +5,16 @@
 //! listener-side DNS pinning, canonical local socket construction and
 //! authorization-gated target dialing.
 //!
-//! Frame forwarding, half-close and credit flow control belong to the TCP
-//! stream stage. This crate exposes the validated endpoint, pin, local bind
-//! and pinned-dial types that stage consumes.
+//! The stream stage adds bidirectional TCP-to-frame forwarding with credit
+//! flow control, half-close handling and cancellation-aware teardown.
 
 #![forbid(unsafe_code)]
 
 pub mod dial;
 pub mod endpoint;
+pub mod forward;
 pub mod policy;
+pub mod stream_state;
 
 pub use dial::{
     DialContext, DialError, OPEN_ERR_LIMIT, OPEN_ERR_LOCAL_IO, OPEN_ERR_PROTOCOL, OPEN_ERR_REFUSED,
@@ -24,10 +25,19 @@ pub use endpoint::{
     parse_bind_endpoint, parse_port_value, parse_target_endpoint, resolve_connect_bind,
     resolve_listen_target,
 };
+pub use forward::{ForwardError, forward_tcp_stream};
 pub use policy::{
     BoundAddressStatus, BoundTcpListener, DEFAULT_TARGET_CONNECT_BUDGET, EffectiveBind,
     InterfaceLookup, LAN_SHARING_WARNING, ListenerTargetPin, LocalTargetDetail, OsInterfaceLookup,
     OsTargetResolver, PinnedConnectPlan, PinnedTarget, SourceDecision, SourcePolicy,
     TargetPinConfig, TargetResolver, bind_tcp_listener, canonical_socket_addr, prepare_bind,
     resolve_interface_v4,
+};
+pub use stream_state::{
+    CONTROL_RESERVE_BYTES, DAEMON_QUEUE_LIMIT, EndpointRole, FlowWindow, HIGH_WATER_DENOMINATOR,
+    HIGH_WATER_NUMERATOR, HalfCloseState, INITIAL_RECEIVE_WINDOW, LOW_WATER_DENOMINATOR,
+    LOW_WATER_NUMERATOR, MAX_DATA_PAYLOAD, MAX_STREAMS_PER_SESSION, QueueBudget, QueueBudgets,
+    QueueLimitError, QueueScope, SESSION_QUEUE_LIMIT, STREAM_QUEUE_LIMIT, StreamConfig,
+    StreamEvent, StreamStateError, StreamTermination, chunk_data, high_water, low_water,
+    max_chunk_len,
 };

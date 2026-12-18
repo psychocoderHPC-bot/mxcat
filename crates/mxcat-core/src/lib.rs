@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 pub mod auth;
+pub mod discovery;
 pub mod error;
 pub mod lease;
 pub mod machine;
@@ -19,6 +20,11 @@ pub mod model;
 pub use auth::{
     Admission, AuthorizationMethod, AuthorizedSession, DenialCode, DeviceV1Authorizer,
     ListenerPolicy, SessionAuthorizer, StreamPermit,
+};
+pub use discovery::{
+    BUSY_RETRY_JITTER_MAX, ConnectPhase, DiscoveryOffer, DiscoveryOffers, DiscoveryQuery,
+    DiscoveryResolution, MAX_DISCOVERY_OFFERS, MAX_STALE_REDISCOVERIES, ReserveRefusal,
+    busy_retry_jitter,
 };
 pub use error::{CoreError, CoreResult, ErrorCode, ExitStatus, RecoveryAction};
 pub use lease::{
