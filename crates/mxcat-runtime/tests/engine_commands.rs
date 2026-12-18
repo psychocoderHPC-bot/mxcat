@@ -593,6 +593,152 @@ async fn restart_restores_approvals_not_sessions_and_profile_isolated() {
     assert_eq!(handle_b.await.unwrap().unwrap().remaining_tasks, 0);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restore_removes_reset_approver_derived_grant_on_disk_memory_and_backend() {
+    use mxcat_runtime::store::{
+        ApprovedDevice, ApproverRecord, DeviceTrustRecord, DeviceTrustState,
+    };
+
+    let env = EngineEnv::new("restore-derived");
+    let hub = LoopbackHub::new();
+    let user = "@alice:example.org";
+    let listener_key = "curve-key-LISTENER1";
+    let admin_key = "curve-key-ADMIN1";
+    let derived_key = "curve-key-DERIVED1";
+    let keep_key = "curve-key-KEEP1";
+    let approver_key = "curve-key-APPROVER2";
+    hub.add_device(user, "LISTENER1", listener_key, Some("listener"), true);
+    hub.add_device(user, "ADMIN1", admin_key, Some("admin"), true);
+    hub.add_device(user, "DERIVED1", derived_key, Some("derived"), true);
+    hub.add_device(user, "KEEP1", keep_key, Some("keep"), true);
+    hub.add_device(user, "APPROVER2", approver_key, Some("approver"), true);
+    let paths = env.paths("listener");
+    {
+        let store = env.store(&paths);
+        store
+            .save_credentials(&credentials_for(user, "LISTENER1"))
+            .unwrap();
+        store
+            .save_device_trust(&DeviceTrustState {
+                schema_version: 1,
+                devices: vec![DeviceTrustRecord {
+                    device_id: "ADMIN1".into(),
+                    key: Some(admin_key.into()),
+                    verified: false,
+                    verification_reset: true,
+                }],
+            })
+            .unwrap();
+        store
+            .save_approvals(&ApprovalState {
+                schema_version: 1,
+                approved_devices: vec![
+                    ApprovedDevice {
+                        device_id: "DERIVED1".into(),
+                        key_fingerprint: key_fingerprint(derived_key),
+                        delegated_by: Some("ADMIN1".into()),
+                        approved_at_ms: 10,
+                    },
+                    ApprovedDevice {
+                        device_id: "KEEP1".into(),
+                        key_fingerprint: key_fingerprint(keep_key),
+                        delegated_by: None,
+                        approved_at_ms: 10,
+                    },
+                ],
+                approvers: vec![
+                    ApproverRecord {
+                        device_id: "ADMIN1".into(),
+                        key_fingerprint: key_fingerprint(admin_key),
+                        granted_at_ms: 10,
+                    },
+                    ApproverRecord {
+                        device_id: "APPROVER2".into(),
+                        key_fingerprint: key_fingerprint(approver_key),
+                        granted_at_ms: 10,
+                    },
+                ],
+            })
+            .unwrap();
+    }
+    let cancel = CancellationToken::new();
+    let engine = Arc::new(RuntimeEngine::with_backends(
+        LoopbackBackend::new(
+            hub.clone(),
+            loopback_identity(user, "LISTENER1", listener_key),
+        ),
+        LoopbackRtcBackend::new(hub.clone(), "LISTENER1"),
+    ));
+    let handle = spawn_engine_daemon(
+        DaemonConfig::new(paths.clone()).unwrap(),
+        engine,
+        env.store(&paths),
+        cancel.clone(),
+    )
+    .await;
+    let mut client = ready_client(&paths).await;
+
+    let disk = env.store(&paths).load_approvals().unwrap();
+    assert_eq!(
+        disk.approved_devices
+            .iter()
+            .map(|device| device.device_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["KEEP1"]
+    );
+    assert_eq!(
+        disk.approvers
+            .iter()
+            .map(|approver| approver.device_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["APPROVER2"]
+    );
+    let synced = hub
+        .approvals_synced_to("LISTENER1")
+        .expect("restore synchronizes sanitized approvals");
+    assert_eq!(
+        synced
+            .approved_devices
+            .iter()
+            .map(|device| device.device_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["KEEP1"]
+    );
+    assert_eq!(
+        synced
+            .approvers
+            .iter()
+            .map(|approver| approver.device_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["APPROVER2"]
+    );
+    assert!(
+        env.store(&paths)
+            .load_device_trust()
+            .unwrap()
+            .is_reset("ADMIN1")
+    );
+    match client.call(IpcRequest::Devices).await.unwrap() {
+        IpcResult::Devices { devices } => {
+            let derived = devices
+                .iter()
+                .find(|device| device.device_id == "DERIVED1")
+                .expect("derived device listed");
+            assert!(!derived.approved, "derived grant must be gone in memory");
+            let keep = devices
+                .iter()
+                .find(|device| device.device_id == "KEEP1")
+                .expect("keep device listed");
+            assert!(keep.approved);
+        }
+        other => panic!("expected devices, got {other:?}"),
+    }
+    cancel.cancel();
+    let report = handle.await.unwrap().unwrap();
+    assert_eq!(report.remaining_tasks, 0);
+    let _ = env;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn totp_policy_and_reserved_control_fail_closed() {
     let env = EngineEnv::new("policy");

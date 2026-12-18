@@ -597,6 +597,69 @@ fn device_trust_state_is_versioned_validated_and_restored() {
 }
 
 #[test]
+fn device_trust_file_rejects_corrupt_unknown_and_symlink() {
+    use mxcat_runtime::store::{
+        DEVICE_TRUST_FILE, DeviceTrustRecord, DeviceTrustState, STATE_SCHEMA_VERSION,
+    };
+
+    let env = TestEnv::new();
+    let paths = env.paths("trust-file");
+    let store = ProfileStateStore::open(&paths, Arc::new(FastKeyProvider)).unwrap();
+    let valid = DeviceTrustState {
+        schema_version: STATE_SCHEMA_VERSION,
+        devices: vec![DeviceTrustRecord {
+            device_id: "PEER".into(),
+            key: Some("curve-key-peer".into()),
+            verified: true,
+            verification_reset: false,
+        }],
+    };
+    store.save_device_trust(&valid).unwrap();
+    let path = paths.profile_state_dir.join(DEVICE_TRUST_FILE);
+
+    atomic_write_private(&path, b"{not-json").unwrap();
+    assert_eq!(store.load_device_trust(), Err(StoreError::Corrupt));
+    let unknown_field = serde_json::json!({
+        "schema_version": STATE_SCHEMA_VERSION,
+        "devices": [],
+        "extra": true
+    });
+    atomic_write_private(&path, &serde_json::to_vec(&unknown_field).unwrap()).unwrap();
+    assert_eq!(store.load_device_trust(), Err(StoreError::Corrupt));
+    let missing_field = serde_json::json!({
+        "schema_version": STATE_SCHEMA_VERSION
+    });
+    atomic_write_private(&path, &serde_json::to_vec(&missing_field).unwrap()).unwrap();
+    assert_eq!(store.load_device_trust(), Err(StoreError::Corrupt));
+    let bad_key = serde_json::json!({
+        "schema_version": STATE_SCHEMA_VERSION,
+        "devices": [{
+            "device_id": "PEER",
+            "key": "bad key",
+            "verified": true,
+            "verification_reset": false
+        }]
+    });
+    atomic_write_private(&path, &serde_json::to_vec(&bad_key).unwrap()).unwrap();
+    assert!(matches!(
+        store.load_device_trust(),
+        Err(StoreError::InvalidMetadata(_))
+    ));
+
+    fs::remove_file(&path).unwrap();
+    let outside = env.base.join("outside-device-trust.json");
+    fs::write(&outside, serde_json::to_vec(&valid).unwrap()).unwrap();
+    set_mode(&outside, 0o600);
+    symlink(&outside, &path).unwrap();
+    assert_eq!(store.load_device_trust(), Err(StoreError::Symlink));
+    assert_eq!(store.load_restored(), Err(StoreError::Symlink));
+    assert_eq!(
+        fs::read(&outside).unwrap(),
+        serde_json::to_vec(&valid).unwrap()
+    );
+}
+
+#[test]
 fn audit_log_is_versioned_bounded_atomic_and_excludes_secrets() {
     use mxcat_runtime::store::{
         AUDIT_FILE, AuditDecision, AuditLog, AuditRecord, MAX_AUDIT_RECORDS,

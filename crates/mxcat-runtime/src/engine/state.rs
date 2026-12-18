@@ -220,9 +220,13 @@ impl AuthState {
             .filter(|record| record.verification_reset)
             .map(|record| record.device_id.clone())
             .collect();
-        self.approvals
-            .approved_devices
-            .retain(|device| !reset_ids.contains(&device.device_id));
+        self.approvals.approved_devices.retain(|device| {
+            !reset_ids.contains(&device.device_id)
+                && !device
+                    .delegated_by
+                    .as_ref()
+                    .is_some_and(|approver| reset_ids.contains(approver))
+        });
         self.approvals
             .approvers
             .retain(|approver| !reset_ids.contains(&approver.device_id));
@@ -277,6 +281,20 @@ impl AuthState {
                 .and_then(|record| record.key.clone())
         });
         let _ = self.set_device_trust(device_id, key, false, true);
+    }
+
+    /// Clear all session-bound state and advance the trust epoch.
+    ///
+    /// Callers hold the approval gate. Device trust continuity/reset markers
+    /// and approvals are intentionally retained: they outlive one session.
+    pub fn clear_session(&mut self) -> bool {
+        let had_credentials = self.credentials.take().is_some();
+        self.own_identity = None;
+        self.devices.clear();
+        self.adapter = None;
+        self.clear_transient_enrollment_state();
+        self.bump_trust_epoch();
+        had_credentials
     }
 
     /// Clear session-bound pending enrollment requests, prompts and replay
@@ -699,8 +717,27 @@ impl AuthState {
                     .ok()
                     .map(|key| key.short_fingerprint())
             }) == Some(approval.key_fingerprint.clone());
+            let delegated_ok = match &approval.delegated_by {
+                None => true,
+                Some(approver) => {
+                    !self.device_trust.is_reset(approver)
+                        && self.approvals.approvers.iter().any(|record| {
+                            record.device_id == *approver
+                                && map.get(approver.as_str()).is_some_and(|approver_device| {
+                                    approver_device.verified
+                                        && approver_device
+                                            .key
+                                            .as_deref()
+                                            .and_then(|key| DeviceKey::parse(key).ok())
+                                            .map(|key| key.short_fingerprint())
+                                            == Some(record.key_fingerprint.clone())
+                                })
+                        })
+                }
+            };
             if device.verified
                 && fingerprint_matches
+                && delegated_ok
                 && !self.device_trust.is_reset(&approval.device_id)
             {
                 retained.push(approval.clone());
@@ -1921,5 +1958,142 @@ mod tests {
         }
         assert!(state.admit_enrollment_request("R", 1_000).is_err());
         assert!(state.admit_enrollment_request("R", 61_000).is_ok());
+    }
+
+    #[test]
+    fn restore_removes_grants_derived_from_reset_approver() {
+        let mut state = AuthState::new();
+        let trust = DeviceTrustState {
+            schema_version: 1,
+            devices: vec![DeviceTrustRecord {
+                device_id: "ADMIN".into(),
+                key: Some("curve-key-ADMIN".into()),
+                verified: false,
+                verification_reset: true,
+            }],
+        };
+        let approvals = ApprovalState {
+            schema_version: 1,
+            approved_devices: vec![
+                ApprovedDevice {
+                    device_id: "DERIVED".into(),
+                    key_fingerprint: "derived-fp".into(),
+                    delegated_by: Some("ADMIN".into()),
+                    approved_at_ms: 1,
+                },
+                ApprovedDevice {
+                    device_id: "KEEP".into(),
+                    key_fingerprint: "keep-fp".into(),
+                    delegated_by: None,
+                    approved_at_ms: 1,
+                },
+            ],
+            approvers: vec![
+                ApproverRecord {
+                    device_id: "ADMIN".into(),
+                    key_fingerprint: "admin-fp".into(),
+                    granted_at_ms: 1,
+                },
+                ApproverRecord {
+                    device_id: "KEEP_APPROVER".into(),
+                    key_fingerprint: "keep-approver-fp".into(),
+                    granted_at_ms: 1,
+                },
+            ],
+        };
+        state
+            .restore(RestoredState {
+                credentials: None,
+                approvals,
+                policies: ServicePolicyState::empty(),
+                audit_log: AuditLog::empty(),
+                device_trust: trust,
+            })
+            .unwrap();
+        let approved: Vec<&str> = state
+            .approvals
+            .approved_devices
+            .iter()
+            .map(|device| device.device_id.as_str())
+            .collect();
+        assert_eq!(approved, vec!["KEEP"]);
+        let approvers: Vec<&str> = state
+            .approvals
+            .approvers
+            .iter()
+            .map(|approver| approver.device_id.as_str())
+            .collect();
+        assert_eq!(approvers, vec!["KEEP_APPROVER"]);
+        assert!(state.device_trust.is_reset("ADMIN"));
+    }
+
+    #[test]
+    fn reconcile_approvals_drops_grants_derived_from_reset_approver() {
+        let mut state = state_with_own_identity();
+        let approver_key = DeviceKey::parse("curve-key-ADMIN").unwrap();
+        let derived_key = DeviceKey::parse("curve-key-DERIVED").unwrap();
+        state.device_trust.upsert(DeviceTrustRecord {
+            device_id: "ADMIN".into(),
+            key: Some(approver_key.as_str().to_owned()),
+            verified: false,
+            verification_reset: true,
+        });
+        state.approvals = ApprovalState {
+            schema_version: 1,
+            approved_devices: vec![ApprovedDevice {
+                device_id: "DERIVED".into(),
+                key_fingerprint: derived_key.short_fingerprint(),
+                delegated_by: Some("ADMIN".into()),
+                approved_at_ms: 1,
+            }],
+            approvers: vec![ApproverRecord {
+                device_id: "ADMIN".into(),
+                key_fingerprint: approver_key.short_fingerprint(),
+                granted_at_ms: 1,
+            }],
+        };
+        let devices = [
+            directory_device("ADMIN", &approver_key, true),
+            directory_device("DERIVED", &derived_key, true),
+        ];
+        assert!(state.reconcile_approvals(&devices));
+        assert!(state.approvals.approved_devices.is_empty());
+    }
+
+    #[test]
+    fn clear_session_clears_session_state_and_advances_trust_epoch() {
+        use crate::store::SecretText;
+        let mut state = state_with_own_identity();
+        state.credentials = Some(StoredCredentials {
+            schema_version: 1,
+            user_id: "@alice:example.org".into(),
+            device_id: "WORK".into(),
+            homeserver: "https://matrix.example.org".into(),
+            access_token: SecretText::new("token"),
+            refresh_token: None,
+            oauth_session_json: None,
+            saved_at_ms: 1,
+        });
+        let key = DeviceKey::parse("curve-key-peer").unwrap();
+        state
+            .sync_devices(&[directory_device("PEER", &key, true)], 10)
+            .unwrap();
+        state.pending_requests.insert("req".into(), pending("PEER"));
+        state
+            .requester_prompts
+            .insert("req".into(), pending("WORK"));
+        state.outgoing_requests.insert("out".into(), "PEER".into());
+        let epoch = state.trust_epoch;
+        assert!(state.clear_session());
+        assert!(state.credentials.is_none());
+        assert!(state.own_identity.is_none());
+        assert!(state.devices.is_empty());
+        assert!(state.adapter.is_none());
+        assert!(state.pending_requests.is_empty());
+        assert!(state.requester_prompts.is_empty());
+        assert!(state.outgoing_requests.is_empty());
+        assert!(state.trust_epoch > epoch);
+        assert!(!state.clear_session());
+        assert!(state.trust_epoch > epoch + 1);
     }
 }

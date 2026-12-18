@@ -11,6 +11,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -24,7 +25,7 @@ use crate::daemon::{
     EngineCommand, EngineContext, EngineFuture, EngineHandler, JobContext, JobEventSender, JobSpec,
 };
 use crate::ipc::{IpcError, IpcResult};
-use crate::store::{RestoredState, StoreError, StoredCredentials};
+use crate::store::{RestoredState, StateStore, StoreError, StoredCredentials};
 
 pub mod actor;
 mod approval;
@@ -429,6 +430,8 @@ pub struct EngineInner {
     clock: Arc<dyn mxcat_matrix::Clock>,
     pub(crate) store: Arc<Mutex<Option<Arc<dyn crate::store::StateStore>>>>,
     pub(crate) verification_timeout_ms: u64,
+    enrollment_decision_fetches: Arc<AtomicU64>,
+    enrollment_decision_processed: Arc<AtomicU64>,
 }
 
 impl EngineInner {
@@ -446,6 +449,49 @@ impl EngineInner {
         {
             let _ = tx.try_send(actor::ActorMsg::ApprovalPersistenceFailed { detail });
         }
+    }
+
+    async fn clear_session_matching(
+        &self,
+        store: &dyn StateStore,
+        expected: Option<&StoredCredentials>,
+    ) -> bool {
+        let _operation = self.approval_gate.lock_raw().await;
+        let cleared = {
+            let mut auth = self.auth.lock().expect("auth mutex poisoned");
+            if let Some(expected) = expected {
+                let matches = auth.credentials.as_ref().is_some_and(|live| {
+                    live.saved_at_ms == expected.saved_at_ms
+                        && live.access_token.expose() == expected.access_token.expose()
+                });
+                if !matches {
+                    return false;
+                }
+            }
+            auth.clear_session();
+            true
+        };
+        if let Err(error) = store.delete_credentials() {
+            tracing::debug!(%error, "failed to delete stored credentials during session clear");
+        }
+        cleared
+    }
+
+    /// Clear the local session, credentials and session-bound enrollment state
+    /// under the approval gate, advancing the trust epoch. Works even after
+    /// approval-state poisoning so cleanup remains fail-closed.
+    pub(crate) async fn clear_session(&self, store: &dyn StateStore) -> bool {
+        self.clear_session_matching(store, None).await
+    }
+
+    /// Clear the local session only if it still matches `expected`, so a
+    /// stale refresh outcome cannot clear a newer login.
+    pub(crate) async fn clear_session_if_current(
+        &self,
+        store: &dyn StateStore,
+        expected: &StoredCredentials,
+    ) -> bool {
+        self.clear_session_matching(store, Some(expected)).await
     }
 }
 
@@ -469,6 +515,8 @@ impl EngineInner {
             self.clock.clone(),
             self.store.clone(),
             mxcat_core::SessionMachine::with_request_namespace(namespace),
+            self.enrollment_decision_fetches.clone(),
+            self.enrollment_decision_processed.clone(),
         );
         let handle = tokio::spawn(async move {
             actor.run(rx).await;
@@ -577,6 +625,8 @@ impl RuntimeEngine {
                 verification_timeout_ms: u64::try_from(verification_timeout.as_millis())
                     .unwrap_or(u64::MAX)
                     .max(1),
+                enrollment_decision_fetches: Arc::new(AtomicU64::new(0)),
+                enrollment_decision_processed: Arc::new(AtomicU64::new(0)),
             }),
         }
     }
@@ -612,6 +662,22 @@ impl RuntimeEngine {
     #[doc(hidden)]
     pub async fn wait_for_approval_gate_waiter(&self, timeout: Duration) -> bool {
         self.inner.approval_gate.wait_until_waiting(timeout).await
+    }
+
+    /// Test hook: number of scheduled enrollment decision fetches.
+    #[doc(hidden)]
+    pub fn enrollment_decision_fetches(&self) -> u64 {
+        self.inner
+            .enrollment_decision_fetches
+            .load(Ordering::SeqCst)
+    }
+
+    /// Test hook: number of processed enrollment decision fetches.
+    #[doc(hidden)]
+    pub fn enrollment_decisions_processed(&self) -> u64 {
+        self.inner
+            .enrollment_decision_processed
+            .load(Ordering::SeqCst)
     }
 
     /// Access the shared inner handle for embedding/T9b wiring.
@@ -666,15 +732,38 @@ impl RuntimeEngine {
                     && credentials.user_id == current.user_id
                     && credentials.device_id == current.device_id;
                 if !matches {
-                    let _ = ctx.store.delete_credentials();
-                    let mut auth = self.inner.auth.lock().expect("auth mutex poisoned");
-                    auth.credentials = None;
-                    auth.own_identity = None;
+                    let _ = self
+                        .inner
+                        .clear_session_if_current(ctx.store.as_ref(), &current)
+                        .await;
                     return Err(EngineError::LoginAccountMismatch(
                         "session refresh changed account or device; login required".into(),
                     ));
                 }
                 credentials.validate().map_err(EngineError::Storage)?;
+                // Revalidate under the approval gate so a concurrent logout or
+                // local session clear always wins over this captured refresh.
+                let _operation = self.inner.approval_gate.lock().await?;
+                let live = {
+                    let auth = self.inner.auth.lock().expect("auth mutex poisoned");
+                    match auth.credentials.as_ref() {
+                        None => {
+                            return Err(EngineError::LoginRequired(
+                                "session was cleared during refresh; login required".into(),
+                            ));
+                        }
+                        Some(live)
+                            if live.saved_at_ms == current.saved_at_ms
+                                && live.access_token.expose() == current.access_token.expose() =>
+                        {
+                            None
+                        }
+                        Some(live) => Some(live.clone()),
+                    }
+                };
+                if let Some(live) = live {
+                    return Ok(live);
+                }
                 ctx.store
                     .save_credentials(&credentials)
                     .map_err(EngineError::Storage)?;
@@ -685,13 +774,14 @@ impl RuntimeEngine {
                     .backend
                     .own_identity()
                     .or(auth.own_identity.clone());
+                drop(_operation);
                 Ok(credentials)
             }
             RefreshOutcome::Terminal { message } => {
-                let _ = ctx.store.delete_credentials();
-                let mut auth = self.inner.auth.lock().expect("auth mutex poisoned");
-                auth.credentials = None;
-                auth.own_identity = None;
+                let _ = self
+                    .inner
+                    .clear_session_if_current(ctx.store.as_ref(), &current)
+                    .await;
                 Err(EngineError::LoginRequired(format!(
                     "terminal session revocation: {message}; run mxcat login"
                 )))

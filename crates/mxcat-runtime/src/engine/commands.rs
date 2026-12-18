@@ -186,11 +186,8 @@ fn matrix_server_name(user: &str) -> Result<ServerName, EngineError> {
     ServerName::parse(server).map_err(|err| EngineError::InvalidRequest(err.to_string()))
 }
 
-fn delete_local_session(ctx: &EngineContext, inner: &Arc<EngineInner>) {
-    let _ = ctx.store.delete_credentials();
-    let mut auth = inner.auth.lock().expect("auth mutex poisoned");
-    auth.credentials = None;
-    auth.own_identity = None;
+async fn delete_local_session(ctx: &EngineContext, inner: &Arc<EngineInner>) {
+    let _ = inner.clear_session(ctx.store.as_ref()).await;
 }
 
 fn validate_login_success(
@@ -514,7 +511,7 @@ async fn login_poll(
             let denied = matches!(result, Err(EngineError::LoginDenied(_)));
             let _ = inner.backend.cancel_login().await;
             if denied {
-                delete_local_session(ctx, inner);
+                delete_local_session(ctx, inner).await;
             }
         }
         return result;
@@ -549,7 +546,7 @@ async fn login_poll(
             *guard = None;
             drop(guard);
             let _ = inner.backend.cancel_login().await;
-            delete_local_session(ctx, inner);
+            delete_local_session(ctx, inner).await;
             Err(EngineError::LoginDenied("authorization was denied".into()))
         }
         LoginPollOutcome::ExpiredToken => {
@@ -565,7 +562,7 @@ async fn login_poll(
             *guard = None;
             drop(guard);
             let _ = inner.backend.cancel_login().await;
-            delete_local_session(ctx, inner);
+            delete_local_session(ctx, inner).await;
             Err(EngineError::LoginAccountMismatch(
                 "authorization returned a different account or device; session cancelled".into(),
             ))
@@ -584,7 +581,7 @@ async fn login_poll(
                 *guard = None;
                 drop(guard);
                 let _ = inner.backend.cancel_login().await;
-                delete_local_session(ctx, inner);
+                delete_local_session(ctx, inner).await;
                 return Err(error);
             }
             let user = pending.user.clone();
@@ -598,7 +595,7 @@ async fn login_poll(
             if let Err(error) = ctx.store.save_credentials(&credentials) {
                 let _ = inner.backend.logout().await;
                 let _ = inner.backend.cancel_login().await;
-                delete_local_session(ctx, inner);
+                delete_local_session(ctx, inner).await;
                 return Err(EngineError::Storage(error));
             }
             let own_identity = inner.backend.own_identity().or_else(|| {
@@ -684,7 +681,7 @@ async fn unlock(
     let identity = match inner.backend.restore_session(request).await {
         Ok(identity) => identity,
         Err(EngineError::LoginRequired(message)) | Err(EngineError::AccountMismatch(message)) => {
-            delete_local_session(ctx, inner);
+            delete_local_session(ctx, inner).await;
             return Err(EngineError::LoginRequired(message));
         }
         Err(error) => return Err(error),
@@ -972,6 +969,7 @@ async fn refresh_devices(
     let epoch;
     {
         let mut auth = inner.auth.lock().expect("auth mutex poisoned");
+        auth.credentials()?;
         if auth.trust_epoch != epoch_before {
             return Err(EngineError::TrustRequired(
                 "device trust state changed during refresh; retry".into(),
@@ -1058,6 +1056,7 @@ async fn trust(
     let (approvals, audit);
     {
         let mut auth = inner.auth.lock().expect("auth mutex poisoned");
+        auth.credentials()?;
         if auth.trust_epoch != snapshot_epoch {
             return Err(EngineError::TrustRequired(
                 "device trust state changed while approving; retry".into(),
@@ -1230,17 +1229,7 @@ async fn logout(
     // approval gate before actor cleanup or remote network I/O. An in-flight
     // decision fetch can then only observe a stale epoch or missing
     // credentials and must drop its result.
-    let had_credentials = {
-        let _operation = inner.approval_gate.lock_raw().await;
-        let mut auth = inner.auth.lock().expect("auth mutex poisoned");
-        let had = auth.credentials.take().is_some();
-        auth.own_identity = None;
-        auth.devices.clear();
-        auth.adapter = None;
-        auth.clear_transient_enrollment_state();
-        auth.bump_trust_epoch();
-        had
-    };
+    let had_credentials = inner.clear_session(ctx.store.as_ref()).await;
     let (reply_tx, reply_rx) = oneshot::channel();
     actor_tx
         .send(ActorMsg::Logout { reply: reply_tx })
@@ -1256,7 +1245,6 @@ async fn logout(
             }
         }
     }
-    let _ = ctx.store.delete_credentials();
     Ok(IpcResult::LoggedOut {
         remote_invalidation_incomplete,
     })
@@ -1456,6 +1444,7 @@ async fn approver_add(
     let (approvals, audit);
     {
         let mut auth = inner.auth.lock().expect("auth mutex poisoned");
+        auth.credentials()?;
         if auth.trust_epoch != snapshot_epoch {
             return Err(EngineError::TrustRequired(
                 "device trust state changed while adding approver; retry".into(),

@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -379,6 +380,8 @@ pub struct Actor {
     tx: mpsc::Sender<ActorMsg>,
     clock: Arc<dyn mxcat_matrix::Clock>,
     store: Arc<Mutex<Option<Arc<dyn StateStore>>>>,
+    enrollment_decision_fetches: Arc<AtomicU64>,
+    enrollment_decision_processed: Arc<AtomicU64>,
     started_at: tokio::time::Instant,
     last_tick_ms: u64,
     machine: SessionMachine,
@@ -460,6 +463,8 @@ impl Actor {
         clock: Arc<dyn mxcat_matrix::Clock>,
         store: Arc<Mutex<Option<Arc<dyn StateStore>>>>,
         machine: SessionMachine,
+        enrollment_decision_fetches: Arc<AtomicU64>,
+        enrollment_decision_processed: Arc<AtomicU64>,
     ) -> Self {
         Self {
             backend,
@@ -470,6 +475,8 @@ impl Actor {
             tx,
             clock,
             store,
+            enrollment_decision_fetches,
+            enrollment_decision_processed,
             started_at: tokio::time::Instant::now(),
             last_tick_ms: 0,
             machine,
@@ -574,6 +581,8 @@ impl Actor {
             } => {
                 self.handle_inbound_enrollment_decision(inbound, devices, trust_epoch, attempts)
                     .await;
+                self.enrollment_decision_processed
+                    .fetch_add(1, Ordering::SeqCst);
             }
             ActorMsg::Session(message) => self.handle_session_message(message),
             ActorMsg::GrantSendFailed {
@@ -4123,6 +4132,8 @@ impl Actor {
     }
 
     fn spawn_enrollment_decision_fetch(&self, inbound: InboundEnrollment, attempts: u8) {
+        self.enrollment_decision_fetches
+            .fetch_add(1, Ordering::SeqCst);
         let backend = self.backend.clone();
         let tx = self.tx.clone();
         let trust_epoch = {

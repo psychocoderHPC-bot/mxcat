@@ -33,6 +33,7 @@ struct DeviceRuntime {
     handle: JoinHandle<Result<DaemonExitReport, DaemonError>>,
     client: IpcClient,
     store: Arc<dyn StateStore>,
+    engine: Arc<RuntimeEngine>,
 }
 
 struct Trio {
@@ -68,6 +69,7 @@ async fn spawn_device(
         LoopbackRtcBackend::new(hub.clone(), device),
     ));
     let cancel = CancellationToken::new();
+    let runtime_engine = engine.clone();
     let handle = spawn_engine_daemon(
         DaemonConfig::new(paths.clone()).unwrap(),
         engine,
@@ -82,6 +84,7 @@ async fn spawn_device(
         handle,
         client,
         store,
+        engine: runtime_engine,
     }
 }
 
@@ -582,10 +585,11 @@ async fn enrollment_decision_stale_retry_exhaustion_drops_without_grant() {
     let request_id = admin_prompt.request.clone();
     wait_for_approval(&mut trio.work.client, "NEW", Some(&request_id)).await;
     let calls_before = trio.hub.list_devices_calls_for("WORK");
+    let fetches_before = trio.work.engine.enrollment_decision_fetches();
+    let processed_before = trio.work.engine.enrollment_decisions_processed();
     let blocks: Vec<_> = (0..3)
         .map(|_| trio.hub.block_next_list_devices("WORK"))
         .collect();
-    let extra_block = trio.hub.block_next_list_devices("WORK");
     let admin_paths = trio.admin.paths.clone();
     let request_for_approve = request_id.clone();
     let approve_task = tokio::spawn(async move {
@@ -616,12 +620,17 @@ async fn enrollment_decision_stale_retry_exhaustion_drops_without_grant() {
         .await;
         block.release();
     }
-    assert!(
-        !extra_block.wait_entered(Duration::from_millis(250)).await,
-        "stale enrollment decision must not schedule a fourth fetch attempt"
-    );
     let approved = approve_task.await.unwrap().unwrap();
     assert!(matches!(approved, IpcResult::Approved { .. }));
+    wait_until(Duration::from_secs(3), || async {
+        trio.work.engine.enrollment_decisions_processed() >= processed_before + 3
+    })
+    .await;
+    assert_eq!(
+        trio.work.engine.enrollment_decision_fetches(),
+        fetches_before + 3,
+        "stale enrollment decision must not schedule a fourth fetch attempt"
+    );
     let approvals = trio.work.store.load_approvals().unwrap();
     assert!(
         !approvals
@@ -663,6 +672,8 @@ async fn logout_during_held_decision_fetch_never_grants_or_audits() {
     let request_id = admin_prompt.request.clone();
     wait_for_approval(&mut trio.new.client, "WORK", Some(&request_id)).await;
     wait_for_approval(&mut trio.work.client, "NEW", Some(&request_id)).await;
+    let unchanged_fetches = trio.work.engine.enrollment_decision_fetches();
+    let processed_before = trio.work.engine.enrollment_decisions_processed();
     let block = trio.hub.block_next_list_devices("WORK");
     let admin_paths = trio.admin.paths.clone();
     let request_for_approve = request_id.clone();
@@ -692,7 +703,15 @@ async fn logout_during_held_decision_fetch_never_grants_or_audits() {
     block.release();
     let approved = approve_task.await.unwrap().unwrap();
     assert!(matches!(approved, IpcResult::Approved { .. }));
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    wait_until(Duration::from_secs(3), || async {
+        trio.work.engine.enrollment_decisions_processed() > processed_before
+    })
+    .await;
+    assert_eq!(
+        trio.work.engine.enrollment_decision_fetches(),
+        unchanged_fetches + 1,
+        "logout must drop the in-flight decision without scheduling retries"
+    );
 
     let approvals = trio.work.store.load_approvals().unwrap();
     assert!(
@@ -758,7 +777,7 @@ async fn remote_denial_clears_requester_prompt_and_audits_denied() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let contested = trio.work.store.load_audit_log().unwrap();
+    let contested = wait_until_terminal_audit(&trio.work.store, &request_id).await;
     assert!(contested.records.iter().any(|record| {
         record.request_id.as_deref() == Some(request_id.as_str())
             && record.decision == AuditDecision::Denied
@@ -770,7 +789,7 @@ async fn remote_denial_clears_requester_prompt_and_audits_denied() {
         }),
         "denial must not audit an approval"
     );
-    let requester_audit = trio.new.store.load_audit_log().unwrap();
+    let requester_audit = wait_until_terminal_audit(&trio.new.store, &request_id).await;
     let denied = requester_audit
         .records
         .iter()
@@ -843,10 +862,14 @@ async fn swapped_requester_key_invalidates_pending_request() {
         confirmation_phrase: None,
         single_use: Some(true),
     };
+    let processed_before = trio.work.engine.enrollment_decisions_processed();
     trio.hub
         .deliver_enrollment_message("ADMIN", "WORK", stale_decision)
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    wait_until(Duration::from_secs(3), || async {
+        trio.work.engine.enrollment_decisions_processed() > processed_before
+    })
+    .await;
     assert!(
         !trio
             .work

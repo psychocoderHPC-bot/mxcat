@@ -11,14 +11,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use engine_common::{EngineEnv, ready_client, spawn_engine_daemon};
+use engine_common::{EngineEnv, key_fingerprint, ready_client, spawn_engine_daemon};
 use mxcat_protocol::{EnrollmentMessage, Message};
 use mxcat_runtime::engine::backend::BackendFuture;
 use mxcat_runtime::{
-    CREDENTIALS_SCHEMA_VERSION, ConnectRequest, DaemonConfig, DirectoryDevice, EngineContext,
-    EngineError, IcePolicyWire, IpFamilyWire, IpcClient, IpcRequest, IpcResult, ListenRequest,
-    ListenerModeWire, LoginConfirmation, LoginPollOutcome, LoginStart, LoginStartRequest,
-    MatrixBackend, OwnIdentity, ProfilePaths, ProfileStateStore, RefreshOutcome,
+    ApprovalState, CREDENTIALS_SCHEMA_VERSION, ConnectRequest, DaemonConfig, DirectoryDevice,
+    EngineContext, EngineError, IcePolicyWire, IpFamilyWire, IpcClient, IpcRequest, IpcResult,
+    ListenRequest, ListenerModeWire, LoginConfirmation, LoginPollOutcome, LoginStart,
+    LoginStartRequest, MatrixBackend, OwnIdentity, ProfilePaths, ProfileStateStore, RefreshOutcome,
     RestoreSessionRequest, RuntimeEngine, SecretText, SharedBackend, StateStore, StoreError,
     StoredCredentials, TurnModeWire, UnavailableRtcBackend, UnlockablePassphraseKeyProvider,
     read_frame_bytes, write_frame_body,
@@ -74,12 +74,47 @@ enum MockStartMode {
     Unsupported(String),
 }
 
+#[derive(Clone)]
+struct LoginBlock {
+    entered: Arc<tokio::sync::Semaphore>,
+    release: Arc<tokio::sync::Semaphore>,
+}
+
+impl LoginBlock {
+    fn new() -> Self {
+        Self {
+            entered: Arc::new(tokio::sync::Semaphore::new(0)),
+            release: Arc::new(tokio::sync::Semaphore::new(0)),
+        }
+    }
+
+    async fn wait_entered(&self, timeout: Duration) -> bool {
+        tokio::time::timeout(timeout, self.entered.acquire())
+            .await
+            .is_ok_and(|permit| permit.is_ok())
+    }
+
+    fn release(&self) {
+        self.release.add_permits(1);
+    }
+
+    async fn block(&self) {
+        self.entered.add_permits(1);
+        let _permit = self.release.acquire().await;
+    }
+}
+
 struct MockState {
     start_mode: MockStartMode,
     outcomes: VecDeque<LoginPollOutcome>,
     refresh_outcomes: VecDeque<RefreshOutcome>,
     start_requests: Vec<RecordedStart>,
     restore_requests: Vec<RecordedRestore>,
+    restore_failures: VecDeque<String>,
+    directory_devices: Vec<DirectoryDevice>,
+    synced_approvals: Vec<ApprovalState>,
+    list_devices_gates: VecDeque<LoginBlock>,
+    refresh_gates: VecDeque<LoginBlock>,
     poll_calls: usize,
     cancel_calls: usize,
     refresh_calls: usize,
@@ -102,6 +137,11 @@ impl MockLoginBackend {
                 refresh_outcomes: VecDeque::new(),
                 start_requests: Vec::new(),
                 restore_requests: Vec::new(),
+                restore_failures: VecDeque::new(),
+                directory_devices: Vec::new(),
+                synced_approvals: Vec::new(),
+                list_devices_gates: VecDeque::new(),
+                refresh_gates: VecDeque::new(),
                 poll_calls: 0,
                 cancel_calls: 0,
                 refresh_calls: 0,
@@ -139,6 +179,42 @@ impl MockLoginBackend {
 
     fn set_start_unsupported(&self, diagnostic: &str) {
         self.state.lock().unwrap().start_mode = MockStartMode::Unsupported(diagnostic.to_owned());
+    }
+
+    fn set_directory_devices(&self, devices: Vec<DirectoryDevice>) {
+        self.state.lock().unwrap().directory_devices = devices;
+    }
+
+    fn fail_next_restore_login_required(&self, message: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .restore_failures
+            .push_back(message.to_owned());
+    }
+
+    fn block_next_list_devices(&self) -> LoginBlock {
+        let block = LoginBlock::new();
+        self.state
+            .lock()
+            .unwrap()
+            .list_devices_gates
+            .push_back(block.clone());
+        block
+    }
+
+    fn block_next_refresh_session(&self) -> LoginBlock {
+        let block = LoginBlock::new();
+        self.state
+            .lock()
+            .unwrap()
+            .refresh_gates
+            .push_back(block.clone());
+        block
+    }
+
+    fn approvals_synced(&self) -> Vec<ApprovalState> {
+        self.state.lock().unwrap().synced_approvals.clone()
     }
 }
 
@@ -240,6 +316,9 @@ impl MatrixBackend for MockLoginBackend {
     ) -> BackendFuture<'a, Option<OwnIdentity>> {
         Box::pin(async move {
             let mut guard = self.state.lock().unwrap();
+            if let Some(message) = guard.restore_failures.pop_front() {
+                return Err(EngineError::LoginRequired(message));
+            }
             guard.restore_requests.push(RecordedRestore {
                 user: request.credentials.user_id.clone(),
                 device: request.credentials.device_id.clone(),
@@ -260,7 +339,7 @@ impl MatrixBackend for MockLoginBackend {
 
     fn refresh_session<'a>(&'a self, _now_ms: u64) -> BackendFuture<'a, RefreshOutcome> {
         Box::pin(async move {
-            let (outcome, delay_ms) = {
+            let (outcome, delay_ms, gate) = {
                 let mut guard = self.state.lock().unwrap();
                 guard.refresh_calls += 1;
                 let outcome =
@@ -270,10 +349,17 @@ impl MatrixBackend for MockLoginBackend {
                         .unwrap_or(RefreshOutcome::Transient {
                             message: "no scripted refresh".into(),
                         });
-                (outcome, guard.refresh_delay_ms)
+                (
+                    outcome,
+                    guard.refresh_delay_ms,
+                    guard.refresh_gates.pop_front(),
+                )
             };
             if delay_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+            if let Some(gate) = gate {
+                gate.block().await;
             }
             let mut guard = self.state.lock().unwrap();
             match &outcome {
@@ -295,19 +381,38 @@ impl MatrixBackend for MockLoginBackend {
 
     fn list_devices<'a>(&'a self) -> BackendFuture<'a, Vec<DirectoryDevice>> {
         Box::pin(async move {
-            let guard = self.state.lock().unwrap();
-            let Some(identity) = guard.live_identity.clone() else {
-                return Err(EngineError::BackendUnavailable(
-                    "no live Matrix session is attached".into(),
-                ));
+            let (snapshot, gate) = {
+                let mut guard = self.state.lock().unwrap();
+                let Some(identity) = guard.live_identity.clone() else {
+                    return Err(EngineError::BackendUnavailable(
+                        "no live Matrix session is attached".into(),
+                    ));
+                };
+                let mut devices = vec![DirectoryDevice {
+                    device_id: identity.device_id,
+                    label: Some("mxcat".into()),
+                    key: identity.device_key,
+                    verified: true,
+                    cross_signed_by_owner: true,
+                }];
+                devices.extend(guard.directory_devices.clone());
+                (devices, guard.list_devices_gates.pop_front())
             };
-            Ok(vec![DirectoryDevice {
-                device_id: identity.device_id,
-                label: Some("mxcat".into()),
-                key: identity.device_key,
-                verified: true,
-                cross_signed_by_owner: true,
-            }])
+            if let Some(gate) = gate {
+                gate.block().await;
+            }
+            Ok(snapshot)
+        })
+    }
+
+    fn sync_approvals<'a>(&'a self, approvals: &'a ApprovalState) -> BackendFuture<'a, ()> {
+        Box::pin(async move {
+            self.state
+                .lock()
+                .unwrap()
+                .synced_approvals
+                .push(approvals.clone());
+            Ok(())
         })
     }
 
@@ -1702,4 +1807,328 @@ async fn browser_pkce_mismatch_expiry_and_unsupported_fail_closed() {
     );
     assert!(fixture.store.load_credentials().unwrap().is_none());
     stop_fixture(fixture).await;
+}
+
+struct SeededFixture {
+    env: EngineEnv,
+    paths: ProfilePaths,
+    backend: Arc<MockLoginBackend>,
+    store: Arc<dyn StateStore>,
+    engine: Arc<RuntimeEngine>,
+    cancel: CancellationToken,
+    handle: tokio::task::JoinHandle<
+        Result<mxcat_runtime::DaemonExitReport, mxcat_runtime::DaemonError>,
+    >,
+    client: IpcClient,
+}
+
+impl SeededFixture {
+    fn context(&self) -> EngineContext {
+        EngineContext {
+            profile: "default".into(),
+            paths: self.paths.clone(),
+            store: self.store.clone(),
+            connection_id: 1,
+            peer_uid: 1000,
+        }
+    }
+
+    async fn shutdown(self) {
+        self.cancel.cancel();
+        let report = tokio::time::timeout(Duration::from_secs(3), self.handle)
+            .await
+            .expect("daemon shutdown timeout")
+            .expect("daemon join")
+            .expect("daemon result");
+        assert_eq!(report.remaining_tasks, 0);
+        assert!(wait_socket_gone(&self.paths).await);
+        let _ = self.env;
+    }
+}
+
+async fn start_seeded_fixture(
+    label: &str,
+    approvals: ApprovalState,
+    devices: Vec<DirectoryDevice>,
+) -> SeededFixture {
+    let env = EngineEnv::new(label);
+    let paths = env.paths("default");
+    let provider = Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1));
+    let store_impl = ProfileStateStore::open(&paths, provider).expect("open store");
+    store_impl.unlock("passphrase").expect("unlock store");
+    store_impl
+        .save_credentials(&refreshed_credentials("OLD-TOKEN", 10))
+        .expect("seed credentials");
+    store_impl
+        .save_approvals(&approvals)
+        .expect("seed approvals");
+    let store: Arc<dyn StateStore> = Arc::new(store_impl);
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let backend = Arc::new(MockLoginBackend::new());
+    backend.set_directory_devices(devices);
+    let backend_trait: SharedBackend = backend.clone();
+    let engine = Arc::new(RuntimeEngine::with_backends_and_clock(
+        backend_trait,
+        Arc::new(UnavailableRtcBackend),
+        clock,
+    ));
+    let cancel = CancellationToken::new();
+    let handle = spawn_engine_daemon(
+        DaemonConfig::new(paths.clone()).expect("daemon config"),
+        engine.clone(),
+        store.clone(),
+        cancel.clone(),
+    )
+    .await;
+    let client = ready_client(&paths).await;
+    SeededFixture {
+        env,
+        paths,
+        backend,
+        store,
+        engine,
+        cancel,
+        handle,
+        client,
+    }
+}
+
+fn peer_device(device: &str, key: &str) -> DirectoryDevice {
+    DirectoryDevice {
+        device_id: device.to_owned(),
+        label: Some(device.to_owned()),
+        key: Some(key.to_owned()),
+        verified: true,
+        cross_signed_by_owner: false,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trust_rejects_concurrent_local_session_delete() {
+    let mut fx = start_seeded_fixture(
+        "concurrent-trust-delete",
+        ApprovalState::empty(),
+        vec![peer_device("PEER1", "curve-key-PEER1")],
+    )
+    .await;
+    match fx.client.call(IpcRequest::Devices).await.unwrap() {
+        IpcResult::Devices { devices } => assert!(
+            devices
+                .iter()
+                .any(|device| device.device_id == "PEER1" && !device.approved)
+        ),
+        other => panic!("expected devices, got {other:?}"),
+    }
+    let block = fx.backend.block_next_list_devices();
+    let trust_paths = fx.paths.clone();
+    let trust_task = tokio::spawn(async move {
+        let mut client = ready_client(&trust_paths).await;
+        client
+            .call(IpcRequest::Trust {
+                device: "PEER1".into(),
+            })
+            .await
+    });
+    assert!(
+        block.wait_entered(Duration::from_secs(3)).await,
+        "trust refresh must pause in list_devices"
+    );
+    fx.backend
+        .fail_next_restore_login_required("local session deleted");
+    let unlock_error = fx
+        .client
+        .call(IpcRequest::Unlock {
+            passphrase: SecretText::new("passphrase"),
+        })
+        .await
+        .expect_err("local restore failure must clear the session");
+    assert_eq!(unlock_error.code, "LOGIN_REQUIRED");
+    assert!(fx.store.load_credentials().unwrap().is_none());
+    block.release();
+    let trust_error = trust_task
+        .await
+        .unwrap()
+        .expect_err("trust must not commit after concurrent local clear");
+    assert_eq!(trust_error.code, "LOGIN_REQUIRED");
+    assert!(
+        fx.store
+            .load_approvals()
+            .unwrap()
+            .approved_devices
+            .is_empty(),
+        "cleared session must not persist an approval"
+    );
+    assert!(
+        fx.backend
+            .approvals_synced()
+            .iter()
+            .all(|approvals| approvals.approved_devices.is_empty()),
+        "cleared session must not synchronize an approval"
+    );
+    let devices_error = fx
+        .client
+        .call(IpcRequest::Devices)
+        .await
+        .expect_err("session remains cleared");
+    assert_eq!(devices_error.code, "LOGIN_REQUIRED");
+    fx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn approver_add_rejects_concurrent_terminal_refresh_clear() {
+    let approvals = ApprovalState {
+        schema_version: 1,
+        approved_devices: vec![mxcat_runtime::store::ApprovedDevice {
+            device_id: "PEER1".into(),
+            key_fingerprint: key_fingerprint("curve-key-PEER1"),
+            delegated_by: None,
+            approved_at_ms: 10,
+        }],
+        approvers: Vec::new(),
+    };
+    let mut fx = start_seeded_fixture(
+        "concurrent-approver-terminal",
+        approvals,
+        vec![peer_device("PEER1", "curve-key-PEER1")],
+    )
+    .await;
+    match fx.client.call(IpcRequest::Devices).await.unwrap() {
+        IpcResult::Devices { devices } => assert!(
+            devices
+                .iter()
+                .any(|device| device.device_id == "PEER1" && device.approved)
+        ),
+        other => panic!("expected devices, got {other:?}"),
+    }
+    fx.backend.push_refresh(RefreshOutcome::Terminal {
+        message: "oauth grant revoked".into(),
+    });
+    let block = fx.backend.block_next_list_devices();
+    let approver_paths = fx.paths.clone();
+    let approver_task = tokio::spawn(async move {
+        let mut client = ready_client(&approver_paths).await;
+        client
+            .call(IpcRequest::ApproverAdd {
+                device: "PEER1".into(),
+            })
+            .await
+    });
+    assert!(
+        block.wait_entered(Duration::from_secs(3)).await,
+        "approver refresh must pause in list_devices"
+    );
+    let ctx = fx.context();
+    let refresh_error = fx
+        .engine
+        .refresh_session(&ctx)
+        .await
+        .expect_err("terminal revocation clears the session");
+    assert!(matches!(refresh_error, EngineError::LoginRequired(_)));
+    assert!(fx.store.load_credentials().unwrap().is_none());
+    block.release();
+    let approver_error = approver_task
+        .await
+        .unwrap()
+        .expect_err("approver add must not commit after concurrent clear");
+    assert_eq!(approver_error.code, "LOGIN_REQUIRED");
+    let persisted = fx.store.load_approvals().unwrap();
+    assert!(persisted.approvers.is_empty());
+    assert!(
+        persisted
+            .approved_devices
+            .iter()
+            .any(|device| device.device_id == "PEER1"),
+        "session clear preserves persisted approvals"
+    );
+    assert!(
+        fx.backend
+            .approvals_synced()
+            .iter()
+            .all(|approvals| approvals.approvers.is_empty()),
+        "cleared session must not synchronize an approver"
+    );
+    fx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refresh_discards_stale_result_after_concurrent_local_session_delete() {
+    let mut fx = start_seeded_fixture(
+        "concurrent-refresh-clear",
+        ApprovalState::empty(),
+        Vec::new(),
+    )
+    .await;
+    fx.backend.push_refresh(RefreshOutcome::Refreshed {
+        confirmation: LoginConfirmation {
+            user_id: "@alice:example.org".into(),
+            device_id: "DEV1".into(),
+            is_guest: false,
+        },
+        credentials: refreshed_credentials("NEW-TOKEN", 20),
+    });
+    let block = fx.backend.block_next_refresh_session();
+    let ctx = fx.context();
+    let engine = fx.engine.clone();
+    let refresh_task = tokio::spawn(async move { engine.refresh_session(&ctx).await });
+    assert!(
+        block.wait_entered(Duration::from_secs(3)).await,
+        "refresh must pause after capturing the session snapshot"
+    );
+    fx.backend
+        .fail_next_restore_login_required("local session deleted during refresh");
+    let unlock_error = fx
+        .client
+        .call(IpcRequest::Unlock {
+            passphrase: SecretText::new("passphrase"),
+        })
+        .await
+        .expect_err("local clear during refresh");
+    assert_eq!(unlock_error.code, "LOGIN_REQUIRED");
+    assert!(fx.store.load_credentials().unwrap().is_none());
+    block.release();
+    let refresh_error = refresh_task
+        .await
+        .unwrap()
+        .expect_err("stale refresh result must be discarded");
+    assert!(matches!(refresh_error, EngineError::LoginRequired(_)));
+    assert!(
+        fx.store.load_credentials().unwrap().is_none(),
+        "stale refresh must not persist credentials after clear"
+    );
+    let devices_error = fx
+        .client
+        .call(IpcRequest::Devices)
+        .await
+        .expect_err("session remains cleared");
+    assert_eq!(devices_error.code, "LOGIN_REQUIRED");
+    fx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refresh_account_mismatch_clears_session_state_and_credentials() {
+    let mut fx = start_seeded_fixture("refresh-mismatch", ApprovalState::empty(), Vec::new()).await;
+    fx.client.call(IpcRequest::Devices).await.unwrap();
+    fx.backend.push_refresh(RefreshOutcome::Refreshed {
+        confirmation: LoginConfirmation {
+            user_id: "@mallory:example.org".into(),
+            device_id: "OTHER".into(),
+            is_guest: false,
+        },
+        credentials: refreshed_credentials("MISMATCH-TOKEN", 20),
+    });
+    let ctx = fx.context();
+    let error = fx
+        .engine
+        .refresh_session(&ctx)
+        .await
+        .expect_err("mismatched refresh");
+    assert!(matches!(error, EngineError::LoginAccountMismatch(_)));
+    assert!(fx.store.load_credentials().unwrap().is_none());
+    let devices_error = fx
+        .client
+        .call(IpcRequest::Devices)
+        .await
+        .expect_err("mismatch clears the session");
+    assert_eq!(devices_error.code, "LOGIN_REQUIRED");
+    fx.shutdown().await;
 }
