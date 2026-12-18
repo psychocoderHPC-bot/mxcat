@@ -186,6 +186,7 @@ impl EngineHandler for MockEngine {
                     user,
                     homeserver,
                     passphrase: _,
+                    strict_isolation: _,
                 } => {
                     if user == "@fail:example.org" {
                         return Err(ipc_error(
@@ -196,6 +197,7 @@ impl EngineHandler for MockEngine {
                         ));
                     }
                     Ok(IpcResult::LoginStarted {
+                        scope_warning: Some(mxcat_runtime::SCOPE_WARNING.to_owned()),
                         user,
                         homeserver,
                         state: "device_code_pending".into(),
@@ -320,6 +322,26 @@ impl EngineHandler for MockEngine {
                             detail: "private state directory present".into(),
                         },
                         mxcat_runtime::DoctorCheck {
+                            name: "account".into(),
+                            ok: true,
+                            detail: "@you:example.org device DEV-NEW at https://matrix.example.org".into(),
+                        },
+                        mxcat_runtime::DoctorCheck {
+                            name: "privacy_mode".into(),
+                            ok: true,
+                            detail: "filtered_sync_only; plaintext_room_fallback_disabled=true; server_enforced_isolation=false; dedicated_account_recommended=true".into(),
+                        },
+                        mxcat_runtime::DoctorCheck {
+                            name: "isolation_mode".into(),
+                            ok: true,
+                            detail: "standard; strict_isolation=unsupported_refused; dedicated_account_recommended=true".into(),
+                        },
+                        mxcat_runtime::DoctorCheck {
+                            name: "token_mode".into(),
+                            ok: true,
+                            detail: "broad_oauth_client_scope (urn:matrix:client:api:*); narrowed_server_grant=false; scope_warning=disclosed_before_login_and_trust".into(),
+                        },
+                        mxcat_runtime::DoctorCheck {
                             name: "network".into(),
                             ok: true,
                             detail: if network {
@@ -329,6 +351,10 @@ impl EngineHandler for MockEngine {
                             },
                         },
                     ],
+                    effective_account: Some("@you:example.org".into()),
+                    privacy_mode: Some("filtered_sync_only".into()),
+                    isolation_mode: Some("standard".into()),
+                    token_mode: Some("broad_oauth_client_scope".into()),
                 }),
                 EngineCommand::ApproverAdd { device } => {
                     if device == "UNTRUSTED" {
@@ -354,7 +380,10 @@ impl EngineHandler for MockEngine {
                 EngineCommand::Approvals => Ok(IpcResult::Approvals {
                     requests: vec![mxcat_runtime::ApprovalRequestInfo {
                         request: "req-123".into(),
+                        account: Some("@you:example.org".into()),
+                        device_label: Some("mxcat@home".into()),
                         device: "NEW_ID".into(),
+                        fingerprint: Some("EFGH 5678".into()),
                         expires_in_ms: Some(60_000),
                         confirmation_phrase: None,
                     }],

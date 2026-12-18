@@ -46,6 +46,7 @@ pub async fn handle_command(
             user,
             homeserver,
             passphrase,
+            strict_isolation,
         } => {
             login(
                 inner,
@@ -53,6 +54,7 @@ pub async fn handle_command(
                 &user,
                 homeserver.as_deref(),
                 passphrase.as_ref(),
+                strict_isolation,
             )
             .await
         }
@@ -242,6 +244,7 @@ async fn login(
     user: &str,
     homeserver: Option<&str>,
     passphrase: Option<&SecretText>,
+    strict_isolation: bool,
 ) -> Result<IpcResult, EngineError> {
     UserId::parse(user).map_err(|err| EngineError::InvalidRequest(err.to_string()))?;
     let server_name = matrix_server_name(user)?;
@@ -253,6 +256,11 @@ async fn login(
         ),
         None => None,
     };
+    if strict_isolation || ctx.strict_isolation {
+        return Err(EngineError::StrictIsolationRefused(
+            super::STRICT_ISOLATION_REFUSED_MESSAGE.to_owned(),
+        ));
+    }
     if let Some(passphrase) = passphrase {
         ctx.store
             .unlock(passphrase.expose())
@@ -331,6 +339,7 @@ async fn login(
             })
         });
         return Ok(IpcResult::LoginStarted {
+            scope_warning: Some(crate::ipc::SCOPE_WARNING.to_owned()),
             user: user.to_owned(),
             homeserver: reported_homeserver,
             state: started.state,
@@ -370,6 +379,7 @@ async fn login(
             let user_code = pending.user_code().unwrap_or_default().to_owned();
             *inner.login.lock().await = Some(pending);
             Ok(IpcResult::LoginStarted {
+                scope_warning: Some(crate::ipc::SCOPE_WARNING.to_owned()),
                 user: user.to_owned(),
                 homeserver: reported_homeserver,
                 state: started.state,
@@ -399,6 +409,7 @@ async fn login(
             let expires_at_ms = pending.expires_at_ms();
             *inner.login.lock().await = Some(pending);
             Ok(IpcResult::LoginStarted {
+                scope_warning: Some(crate::ipc::SCOPE_WARNING.to_owned()),
                 user: user.to_owned(),
                 homeserver: reported_homeserver,
                 state: started.state,
@@ -412,6 +423,7 @@ async fn login(
             })
         }
         (None, None, _) => Ok(IpcResult::LoginStarted {
+            scope_warning: Some(crate::ipc::SCOPE_WARNING.to_owned()),
             user: user.to_owned(),
             homeserver: reported_homeserver,
             state: started.state,
@@ -1314,6 +1326,8 @@ async fn doctor(
         approvals_detail,
         policy_ok,
         policy_detail,
+        effective_account,
+        account_detail,
     ) = {
         let auth = inner.auth.lock().expect("auth mutex poisoned");
         let (credentials_ok, credentials_detail) = if ctx.store.is_locked() {
@@ -1347,6 +1361,24 @@ async fn doctor(
             }
             Err(_) => (false, "stored service policies are invalid".to_owned()),
         };
+        let (effective_account, account_detail) = if ctx.store.is_locked() {
+            (
+                None,
+                "locked (passphrase required to read effective account)".to_owned(),
+            )
+        } else if let Some(user) = auth.own_user_id() {
+            let device = auth.own_device_id().unwrap_or_else(|| "-".to_owned());
+            let homeserver = auth
+                .credentials
+                .as_ref()
+                .map_or("-", |credentials| credentials.homeserver.as_str());
+            (
+                Some(user.clone()),
+                format!("{user} device {device} at {homeserver}"),
+            )
+        } else {
+            (None, "none (not logged in)".to_owned())
+        };
         (
             credentials_ok,
             credentials_detail,
@@ -1354,6 +1386,8 @@ async fn doctor(
             approvals_detail,
             policy_ok,
             policy_detail,
+            effective_account,
+            account_detail,
         )
     };
     checks.push(DoctorCheck {
@@ -1370,6 +1404,44 @@ async fn doctor(
         name: "authorization_policy".into(),
         ok: policy_ok,
         detail: policy_detail,
+    });
+    checks.push(DoctorCheck {
+        name: "account".into(),
+        ok: true,
+        detail: account_detail,
+    });
+    let report = mxcat_matrix::privacy::PrivacyReport::default_report();
+    let privacy_mode = "filtered_sync_only".to_owned();
+    let isolation_mode = if ctx.strict_isolation {
+        "strict_isolation_refused".to_owned()
+    } else {
+        "standard".to_owned()
+    };
+    let token_mode = "broad_oauth_client_scope".to_owned();
+    checks.push(DoctorCheck {
+        name: "privacy_mode".into(),
+        ok: true,
+        detail: format!(
+            "{privacy_mode}; plaintext_room_fallback_disabled={}; server_enforced_isolation={}; dedicated_account_recommended={}",
+            report.plaintext_room_fallback_disabled,
+            report.server_enforced_isolation,
+            report.dedicated_account_recommended,
+        ),
+    });
+    checks.push(DoctorCheck {
+        name: "isolation_mode".into(),
+        ok: true,
+        detail: format!(
+            "{isolation_mode}; strict_isolation=unsupported_refused; dedicated_account_recommended={}",
+            report.dedicated_account_recommended,
+        ),
+    });
+    checks.push(DoctorCheck {
+        name: "token_mode".into(),
+        ok: true,
+        detail: format!(
+            "{token_mode} (urn:matrix:client:api:*); narrowed_server_grant=false; scope_warning=disclosed_before_login_and_trust"
+        ),
     });
     if let Some(path) = config_path {
         match fs::symlink_metadata(path) {
@@ -1428,7 +1500,13 @@ async fn doctor(
             detail: "skipped (offline doctor)".into(),
         });
     }
-    Ok(IpcResult::Doctor { checks })
+    Ok(IpcResult::Doctor {
+        checks,
+        effective_account,
+        privacy_mode: Some(privacy_mode),
+        isolation_mode: Some(isolation_mode),
+        token_mode: Some(token_mode),
+    })
 }
 
 async fn approver_add(

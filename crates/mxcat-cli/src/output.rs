@@ -109,6 +109,7 @@ pub fn exit_status_for_error_code(code: &str) -> i32 {
         | "TOTP_UNSUPPORTED"
         | "VERIFICATION_DENIED"
         | "VERIFICATION_UNSUPPORTED"
+        | "STRICT_ISOLATION_REFUSED"
         | "VERIFICATION_MISMATCH"
         | "VERIFICATION_CANCELLED"
         | "VERIFICATION_INTERACTIVE_REQUIRED" => EXIT_AUTHORIZATION_DENIED,
@@ -193,6 +194,9 @@ pub fn recovery_for_error_code(code: &str) -> &'static str {
         }
         "VERIFICATION_INTERACTIVE_REQUIRED" => {
             "Run `mxcat verify --device DEVICE_ID` with a controlling terminal so the SAS symbols can be compared and confirmed; mxcat never auto-confirms or prints SAS symbols in JSON events."
+        }
+        "STRICT_ISOLATION_REFUSED" => {
+            "Use a dedicated Matrix account without personal rooms for account-level isolation; mxcat only obtains broad Client-Server login tokens and refuses them when strict server-enforced isolation is requested."
         }
         "TARGET_RESOLUTION_FAILED" => {
             "Fix the listener target name or network namespace and restart the listener."

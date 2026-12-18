@@ -59,6 +59,14 @@ pub use sync::{
 
 use state::AuthState;
 
+/// Canonical strict-isolation refusal message shared by the daemon and engine.
+pub(crate) const STRICT_ISOLATION_REFUSED_MESSAGE: &str = "strict server-enforced isolation was requested, but mxcat can only obtain broad Matrix Client-Server login tokens (for example urn:matrix:client:api:*) and cannot verify server-side to-device-only enforcement; use a dedicated Matrix account without personal rooms for account-level isolation";
+
+/// Build the exact fail-closed strict-isolation refusal IPC error.
+pub(crate) fn strict_isolation_refusal() -> IpcError {
+    EngineError::StrictIsolationRefused(STRICT_ISOLATION_REFUSED_MESSAGE.to_owned()).to_ipc_error()
+}
+
 /// Engine failure carrying a stable IPC code and exit status mapping.
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
@@ -83,6 +91,9 @@ pub enum EngineError {
     /// No supported headless Matrix login method is available.
     #[error("login method unsupported: {0}")]
     LoginUnsupported(String),
+    /// Strict server-enforced isolation was requested; broad-scope login tokens are refused.
+    #[error("strict isolation refused: {0}")]
+    StrictIsolationRefused(String),
     /// Device-code authorization was denied.
     #[error("login denied: {0}")]
     LoginDenied(String),
@@ -197,6 +208,13 @@ impl EngineError {
                 ExitStatus::LoginOrTrustRequired,
                 false,
                 "Use a homeserver that supports OAuth device-code or browser PKCE login; mxcat never scrapes passwords or copies another client's token.",
+            ),
+            Self::StrictIsolationRefused(message) => ipc(
+                "STRICT_ISOLATION_REFUSED",
+                message,
+                ExitStatus::AuthorizationDenied,
+                false,
+                "Use a dedicated Matrix account without personal rooms for account-level isolation; mxcat only obtains broad Client-Server login tokens and cannot claim server-enforced to-device-only isolation.",
             ),
             Self::LoginDenied(message) => ipc(
                 "LOGIN_DENIED",

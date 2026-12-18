@@ -14,7 +14,9 @@ use std::process::{Command, Output as ProcessOutput, Stdio};
 use std::time::Duration;
 
 use common::*;
-use mxcat_runtime::{IpcClient, IpcResult};
+use mxcat_runtime::{
+    IpcClient, IpcResponse, IpcResult, ResponseFrame, read_frame_bytes, write_frame_body,
+};
 use serde_json::Value;
 
 fn build_rt() -> tokio::runtime::Runtime {
@@ -71,6 +73,43 @@ fn assert_error_json(output: &ProcessOutput, code: &str, exit: i32) -> Value {
     );
     let (stdout, stderr) = output_text(output);
     assert!(stdout.is_empty(), "unexpected stdout on error: {stdout}");
+    let events = json_lines(&stderr);
+    assert_eq!(events.len(), 1, "stderr: {stderr}");
+    let event = events[0].clone();
+    assert_eq!(event["schema"].as_u64(), Some(1));
+    assert_eq!(event["event"].as_str(), Some("error"));
+    assert_eq!(event["code"].as_str(), Some(code));
+    assert_eq!(event["exit_status"].as_i64(), Some(i64::from(exit)));
+    assert!(
+        event["message"]
+            .as_str()
+            .is_some_and(|message| !message.is_empty())
+    );
+    assert!(
+        event["recovery"]
+            .as_str()
+            .is_some_and(|recovery| !recovery.is_empty())
+    );
+    event
+}
+
+fn assert_error_json_with_warning(output: &ProcessOutput, code: &str, exit: i32) -> Value {
+    assert_eq!(
+        output.status.code(),
+        Some(exit),
+        "unexpected exit: {}",
+        output_text(output).1
+    );
+    let (stdout, stderr) = output_text(output);
+    let stdout_events = json_lines(&stdout);
+    assert_eq!(stdout_events.len(), 1, "expected warning stdout: {stdout}");
+    assert_eq!(stdout_events[0]["event"].as_str(), Some("result"));
+    assert_eq!(stdout_events[0]["action"].as_str(), Some("warning"));
+    assert!(
+        stdout_events[0]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("Matrix login grants broad"))
+    );
     let events = json_lines(&stderr);
     assert_eq!(events.len(), 1, "stderr: {stderr}");
     let event = events[0].clone();
@@ -338,6 +377,154 @@ fn foreground_daemon_ping_status_doctor_and_graceful_shutdown() {
 }
 
 #[test]
+fn daemon_privacy_config_strict_isolation_is_authoritative_for_legacy_ipc_and_doctor() {
+    let env = TestEnv::new();
+    let rt = build_rt();
+    let paths = env.paths("default");
+    let config_dir = env.config_home.join("mxcat");
+    fs::create_dir_all(&config_dir).expect("create config dir");
+    set_mode(&config_dir, 0o700);
+    let config_path = config_dir.join("config.toml");
+    fs::write(&config_path, "[privacy]\nstrict_isolation = true\n").expect("write config");
+    set_mode(&config_path, 0o600);
+
+    let mut command = Command::new(mxcat_bin());
+    env.configure_command(&mut command);
+    let mut child = command
+        .args(["--profile", "default", "daemon"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn foreground daemon");
+    let mut guard = PidGuard::new(child.id());
+    assert!(
+        wait_for_socket(&paths, Duration::from_secs(5)),
+        "daemon socket not ready"
+    );
+
+    let raw_paths = paths.clone();
+    let error = rt.block_on(async move {
+        let legacy = serde_json::json!({
+            "protocol": 1,
+            "id": "legacy-config-strict-login",
+            "required_features": ["login.device-code.v1"],
+            "request": {"op": "login", "user": "@you:example.org"},
+        });
+        let body = serde_json::to_vec(&legacy).expect("encode legacy frame");
+        let mut stream = tokio::net::UnixStream::connect(&raw_paths.socket_path)
+            .await
+            .expect("connect raw IPC");
+        write_frame_body(&mut stream, &body)
+            .await
+            .expect("write legacy frame");
+        let response_body = read_frame_bytes(&mut stream)
+            .await
+            .expect("read legacy response");
+        let response: ResponseFrame =
+            serde_json::from_slice(&response_body).expect("decode response frame");
+        match response {
+            ResponseFrame {
+                response: IpcResponse::Error { error },
+                ..
+            } => error,
+            other => panic!("expected error response, got {other:?}"),
+        }
+    });
+    assert_eq!(error.code, "STRICT_ISOLATION_REFUSED");
+    assert_eq!(error.exit_code(), 10);
+    assert!(
+        error.message.contains("dedicated Matrix account"),
+        "message: {}",
+        error.message
+    );
+    assert!(
+        error
+            .recovery
+            .as_deref()
+            .is_some_and(|recovery| recovery.contains("dedicated Matrix account"))
+    );
+
+    let doctor = env.run(&["--profile", "default", "--json", "doctor"]);
+    let event = assert_result_json(&doctor, "doctor");
+    let message = event["message"].as_str().unwrap();
+    assert!(
+        message.contains("isolation_mode: strict_isolation_refused"),
+        "message: {message}"
+    );
+    assert!(message.contains("strict_isolation=unsupported_refused"));
+
+    send_signal(child.id(), "TERM");
+    let status = wait_child(&mut child, Duration::from_secs(5)).expect("daemon did not exit");
+    assert!(status.success(), "daemon exit status: {status:?}");
+    guard.disarm();
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut stdout)
+        .unwrap();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(stdout.is_empty(), "daemon stdout: {stdout}");
+    assert!(stderr.is_empty(), "daemon stderr: {stderr}");
+    assert!(wait_until(Duration::from_secs(2), || !paths
+        .socket_path
+        .exists()));
+}
+
+#[test]
+fn daemon_login_explicit_strict_isolation_refuses_without_config_policy() {
+    let env = TestEnv::new();
+    let rt = build_rt();
+    let paths = env.paths("default");
+    let output = env.run(&[
+        "--json",
+        "login",
+        "--user",
+        "@you:example.org",
+        "--strict-isolation",
+    ]);
+    assert_eq!(
+        output.status.code(),
+        Some(10),
+        "stderr: {}",
+        output_text(&output).1
+    );
+    let (stdout, stderr) = output_text(&output);
+    let events = json_lines(&stdout);
+    assert_eq!(events.len(), 1, "stdout: {stdout}");
+    assert_eq!(events[0]["action"].as_str(), Some("warning"));
+    let errors = json_lines(&stderr);
+    assert_eq!(errors.len(), 1, "stderr: {stderr}");
+    assert_eq!(errors[0]["code"].as_str(), Some("STRICT_ISOLATION_REFUSED"));
+    assert_eq!(errors[0]["exit_status"].as_i64(), Some(10));
+    assert!(
+        errors[0]["recovery"]
+            .as_str()
+            .is_some_and(|recovery| recovery.contains("dedicated Matrix account"))
+    );
+    assert!(
+        wait_for_socket(&paths, Duration::from_secs(2)),
+        "auto-started daemon socket missing"
+    );
+    let pid = daemon_pid(&rt, &paths);
+    let mut guard = PidGuard::new(pid);
+    send_signal(pid, "TERM");
+    assert!(wait_until(Duration::from_secs(5), || !paths
+        .socket_path
+        .exists()));
+    assert!(wait_until(Duration::from_secs(3), || !pid_running(pid)));
+    guard.disarm();
+}
+
+#[test]
 fn auto_start_creates_one_daemon_per_profile_and_cleans_up() {
     let env = TestEnv::new();
     let rt = build_rt();
@@ -421,8 +608,20 @@ fn mock_daemon_commands_json_human_and_exit_mapping() {
     assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
 
     let login = env.run(&["--json", "login", "--user", "@you:example.org"]);
-    let event = assert_result_json(&login, "login");
-    let message = event["message"].as_str().unwrap();
+    assert_eq!(login.status.code(), Some(0));
+    let (login_stdout, login_stderr) = output_text(&login);
+    assert!(login_stderr.is_empty(), "stderr: {login_stderr}");
+    let login_events = json_lines(&login_stdout);
+    assert_eq!(login_events.len(), 2, "stdout: {login_stdout}");
+    assert_eq!(login_events[0]["action"].as_str(), Some("warning"));
+    assert!(
+        login_events[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("broad Client-Server API access")
+    );
+    assert_eq!(login_events[1]["action"].as_str(), Some("login"));
+    let message = login_events[1]["message"].as_str().unwrap();
     assert!(message.contains("@you:example.org"));
     assert!(message.contains("not exposed"));
     assert!(!message.contains("token"));
@@ -432,12 +631,14 @@ fn mock_daemon_commands_json_human_and_exit_mapping() {
     assert_eq!(login_human.status.code(), Some(0));
     let (stdout, stderr) = output_text(&login_human);
     assert!(stderr.is_empty());
+    assert!(stdout.contains("warning:"));
+    assert!(stdout.contains("broad Client-Server API access"));
     assert!(stdout.contains("login:"));
     assert!(stdout.contains("@you:example.org"));
     assert!(stdout.contains("verification URL"));
 
     let login_fail = env.run(&["--json", "login", "--user", "@fail:example.org"]);
-    assert_error_json(&login_fail, "MATRIX_BACKEND_UNAVAILABLE", 7);
+    assert_error_json_with_warning(&login_fail, "MATRIX_BACKEND_UNAVAILABLE", 7);
 
     let devices = env.run(&["--json", "devices"]);
     let event = assert_result_json(&devices, "devices");
@@ -453,14 +654,25 @@ fn mock_daemon_commands_json_human_and_exit_mapping() {
     assert!(stdout.contains("WORK_ID"));
 
     let trust = env.run(&["--json", "trust", "--device", "WORK_ID"]);
-    let event = assert_result_json(&trust, "trust");
-    assert!(event["message"].as_str().unwrap().contains("WORK_ID"));
+    assert_eq!(trust.status.code(), Some(0));
+    let (trust_stdout, trust_stderr) = output_text(&trust);
+    assert!(trust_stderr.is_empty(), "stderr: {trust_stderr}");
+    let trust_events = json_lines(&trust_stdout);
+    assert_eq!(trust_events.len(), 2, "stdout: {trust_stdout}");
+    assert_eq!(trust_events[0]["action"].as_str(), Some("warning"));
+    assert_eq!(trust_events[1]["action"].as_str(), Some("trust"));
+    assert!(
+        trust_events[1]["message"]
+            .as_str()
+            .unwrap()
+            .contains("WORK_ID")
+    );
     let trust_fail = env.run(&["--json", "trust", "--device", "UNVERIFIED"]);
-    assert_error_json(&trust_fail, "TRUST_REQUIRED", 3);
+    assert_error_json_with_warning(&trust_fail, "TRUST_REQUIRED", 3);
     let trust_human = env.run(&["trust", "--device", "UNVERIFIED"]);
     assert_eq!(trust_human.status.code(), Some(3));
     let (stdout, stderr) = output_text(&trust_human);
-    assert!(stdout.is_empty());
+    assert!(stdout.contains("warning:"));
     assert!(stderr.contains("error [TRUST_REQUIRED]"));
     assert!(stderr.contains("recovery:"));
 
@@ -503,6 +715,10 @@ fn mock_daemon_commands_json_human_and_exit_mapping() {
     let message = event["message"].as_str().unwrap();
     assert!(message.contains("ok profile"));
     assert!(message.contains("network: skipped"));
+    assert!(message.contains("account: @you:example.org"));
+    assert!(message.contains("privacy_mode: filtered_sync_only"));
+    assert!(message.contains("isolation_mode: standard"));
+    assert!(message.contains("token_mode: broad_oauth_client_scope"));
     let doctor_network = env.run(&["--json", "doctor", "--network"]);
     let event = assert_result_json(&doctor_network, "doctor");
     assert!(
@@ -516,6 +732,8 @@ fn mock_daemon_commands_json_human_and_exit_mapping() {
     let (stdout, stderr) = output_text(&doctor_human);
     assert!(stderr.is_empty());
     assert!(stdout.contains("doctor:") && stdout.contains("ok profile"));
+    assert!(stdout.contains("account: @you:example.org"));
+    assert!(stdout.contains("privacy_mode: filtered_sync_only"));
 
     let approver_add = env.run(&["--json", "approver", "add", "--device", "ADMIN1"]);
     let event = assert_result_json(&approver_add, "approver-add");
@@ -542,6 +760,30 @@ fn mock_daemon_commands_json_human_and_exit_mapping() {
     let event = assert_result_json(&approvals, "approvals");
     let message = event["message"].as_str().unwrap();
     assert!(message.contains("req-123") && message.contains("NEW_ID"));
+    assert!(message.contains("account=@you:example.org"));
+    assert!(message.contains("device_label=mxcat@home"));
+    assert!(message.contains("fingerprint=EFGH 5678"));
+    assert!(message.contains("expires_in_ms=60000"));
+    let approvals_human = env.run(&["approvals"]);
+    assert_eq!(approvals_human.status.code(), Some(0));
+    let (stdout, stderr) = output_text(&approvals_human);
+    assert!(stderr.is_empty());
+    assert!(stdout.contains("account=@you:example.org"));
+    assert!(stdout.contains("device_label=mxcat@home"));
+    assert!(stdout.contains("fingerprint=EFGH 5678"));
+    let approval_log = env.base.join("approvals.log");
+    let approvals_logged = env.run(&[
+        "--log-level",
+        "debug",
+        "--log-file",
+        approval_log.to_str().unwrap(),
+        "--json",
+        "approvals",
+    ]);
+    assert_eq!(approvals_logged.status.code(), Some(0));
+    let log_contents = fs::read_to_string(&approval_log).unwrap_or_default();
+    assert!(!log_contents.contains("@you:example.org"));
+    assert!(!log_contents.contains("mxcat@home"));
     let approve = env.run(&["--json", "approve", "--request", "req-123"]);
     let event = assert_result_json(&approve, "approve");
     assert!(event["message"].as_str().unwrap().contains("req-123"));
@@ -750,7 +992,7 @@ fn production_live_matrix_errors_are_clean() {
     let paths = env.paths("default");
 
     let login = env.run(&["--json", "login", "--user", "@you:example.org"]);
-    let event = assert_error_json(&login, "MATRIX_BACKEND_UNAVAILABLE", 7);
+    let event = assert_error_json_with_warning(&login, "MATRIX_BACKEND_UNAVAILABLE", 7);
     assert_no_secret(event["message"].as_str().unwrap());
     assert_no_secret(event["recovery"].as_str().unwrap());
     let (_, stderr) = output_text(&login);
@@ -765,6 +1007,8 @@ fn production_live_matrix_errors_are_clean() {
     let message = event["message"].as_str().unwrap();
     assert!(message.contains("ok profile"));
     assert!(message.contains("network: skipped"));
+    assert!(message.contains("account: none (not logged in)"));
+    assert!(message.contains("privacy_mode: filtered_sync_only"));
 
     let devices = env.run(&["--json", "devices"]);
     assert_error_json(&devices, "LOGIN_REQUIRED", 3);

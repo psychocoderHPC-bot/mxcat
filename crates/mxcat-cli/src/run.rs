@@ -19,8 +19,8 @@ use clap::Parser;
 use mxcat_runtime::{
     ConnectRequest, Daemon, DaemonConfig, EngineHandler, IcePolicyWire, IpFamilyWire, IpcClient,
     IpcEvent, IpcRequest, IpcResult, ListenerModeWire, LogError, LogLevel as RuntimeLogLevel,
-    LogOptions, ProfileStateStore, RuntimeEngine, StateStore, StopSelectorWire, TurnModeWire,
-    UnlockablePassphraseKeyProvider, WirePath, init_logging,
+    LogOptions, ProfileStateStore, RuntimeEngine, SCOPE_WARNING, StateStore, StopSelectorWire,
+    TurnModeWire, UnlockablePassphraseKeyProvider, WirePath, init_logging,
 };
 
 use crate::args::Cli;
@@ -217,7 +217,7 @@ async fn run_daemon(settings: ResolvedSettings, output: Output) -> i32 {
             }
         };
     let config = match DaemonConfig::foreground(paths) {
-        Ok(config) => config,
+        Ok(config) => config.with_strict_isolation(settings.privacy.strict_isolation),
         Err(error) => {
             let ipc = client::daemon_error_to_ipc(error);
             let event = render::error_event_from_ipc(&ipc);
@@ -271,9 +271,19 @@ async fn run_client_action(action: Action, settings: ResolvedSettings, output: O
     };
 
     match action {
-        Action::Login(spec) => run_login(&mut client, spec.user, spec.homeserver, &output).await,
+        Action::Login(spec) => {
+            run_login(
+                &mut client,
+                spec.user,
+                spec.homeserver,
+                spec.strict_isolation,
+                &output,
+            )
+            .await
+        }
         Action::Devices => send_single(&mut client, IpcRequest::Devices, &output).await,
         Action::Trust { device } => {
+            emit_privacy_warning(&output);
             send_single(&mut client, IpcRequest::Trust { device }, &output).await
         }
         Action::Revoke { device } => {
@@ -418,12 +428,20 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn emit_privacy_warning(output: &Output) {
+    let event = ResultEvent::new("warning", SCOPE_WARNING);
+    let text = output.result_text(&event);
+    let _ = emit_stdout(output, &text);
+}
+
 async fn run_login(
     client: &mut IpcClient,
     user: String,
     homeserver: Option<String>,
+    strict_isolation: bool,
     output: &Output,
 ) -> i32 {
+    emit_privacy_warning(output);
     let passphrase = client::prompt_passphrase("Matrix profile store passphrase: ")
         .ok()
         .flatten();
@@ -431,6 +449,7 @@ async fn run_login(
         user,
         homeserver,
         passphrase,
+        strict_isolation,
     };
     let result = match client.call(request).await {
         Ok(result) => result,
@@ -925,14 +944,22 @@ async fn run_foreground(
             }
             Ok(IpcEvent::ApprovalPending {
                 request,
+                account,
+                device_label,
                 device,
+                fingerprint,
                 expires_in_ms,
             }) => {
                 if !quiet {
                     let expires = expires_in_ms.map_or_else(|| "-".to_owned(), |ms| ms.to_string());
                     let event = ResultEvent::new(
                         "approval_pending",
-                        format!("request {request} device {device} expires_in_ms {expires}"),
+                        format!(
+                            "request {request} account={} device_label={} device={device} fingerprint={} expires_in_ms={expires}",
+                            account.as_deref().unwrap_or("-"),
+                            device_label.as_deref().unwrap_or("-"),
+                            fingerprint.as_deref().unwrap_or("-"),
+                        ),
                     );
                     let text = output.result_text(&event);
                     if let Err(error) = emit_stdout(output, &text) {

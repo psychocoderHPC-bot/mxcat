@@ -1008,30 +1008,86 @@ impl AuthState {
         expired_requests.len() + expired_prompts.len()
     }
 
+    /// Directory display label for a local device ID when known.
+    fn display_label(&self, device_id: &str) -> Option<String> {
+        if let Some(device) = self.devices.get(device_id)
+            && device.label.is_some()
+        {
+            return device.label.clone();
+        }
+        let matrix_id = MatrixDeviceId::parse(device_id).ok()?;
+        self.adapter
+            .as_ref()?
+            .directory
+            .get(&matrix_id)
+            .and_then(|record| record.label.clone())
+    }
+
+    /// Short fingerprint for a local device ID from pinned approvals or the
+    /// authenticated directory snapshot.
+    fn display_fingerprint(&self, device_id: &str) -> Option<String> {
+        if let Some(fingerprint) = self.approved_key_fingerprint(device_id) {
+            return Some(fingerprint.to_owned());
+        }
+        if let Some(key) = self
+            .devices
+            .get(device_id)
+            .and_then(|device| device.key.as_deref())
+            .and_then(|key| DeviceKey::parse(key).ok())
+        {
+            return Some(key.short_fingerprint());
+        }
+        let matrix_id = MatrixDeviceId::parse(device_id).ok()?;
+        self.adapter
+            .as_ref()?
+            .directory
+            .get(&matrix_id)
+            .and_then(|record| record.short_fingerprint())
+    }
+
     /// Pending approval list for IPC output, including received confirmation
-    /// prompts so both requester and approver can compare phrases.
+    /// prompts so both requester and approver can compare phrases. Each entry
+    /// carries the effective account, local device label, device ID,
+    /// fingerprint and expiry for the required human-facing approval display.
     pub fn pending_infos(&mut self, now: u64) -> Vec<ApprovalRequestInfo> {
         self.sweep_pending(now);
-        let mut infos: Vec<ApprovalRequestInfo> = self
+        let account = self.own_user_id();
+        let pending: Vec<ApprovalRequestInfo> = self
             .pending_requests
             .values()
             .map(|request| ApprovalRequestInfo {
                 request: request.request_id.clone(),
+                account: account.clone(),
+                device_label: self.display_label(&request.requester_device),
                 device: request.requester_device.clone(),
+                fingerprint: Some(request.requester_key_fingerprint.clone()),
                 expires_in_ms: Some(request.expires_at_ms.saturating_sub(now)),
                 confirmation_phrase: Some(request.confirmation_phrase.clone()),
             })
             .collect();
-        infos.extend(
-            self.requester_prompts
-                .values()
-                .map(|prompt| ApprovalRequestInfo {
+        let prompts: Vec<ApprovalRequestInfo> = self
+            .requester_prompts
+            .values()
+            .map(|prompt| {
+                let fingerprint = self
+                    .display_fingerprint(&prompt.listener_device)
+                    .or_else(|| {
+                        (!prompt.approver_key_fingerprint.is_empty())
+                            .then(|| prompt.approver_key_fingerprint.clone())
+                    });
+                ApprovalRequestInfo {
                     request: prompt.request_id.clone(),
+                    account: account.clone(),
+                    device_label: self.display_label(&prompt.listener_device),
                     device: prompt.listener_device.clone(),
+                    fingerprint,
                     expires_in_ms: Some(prompt.expires_at_ms.saturating_sub(now)),
                     confirmation_phrase: Some(prompt.confirmation_phrase.clone()),
-                }),
-        );
+                }
+            })
+            .collect();
+        let mut infos = pending;
+        infos.extend(prompts);
         infos.sort_by(|a, b| a.request.cmp(&b.request));
         infos
     }

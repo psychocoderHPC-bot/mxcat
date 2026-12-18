@@ -218,6 +218,7 @@ impl EngineHandler for MockEngine {
                 EngineCommand::Login {
                     user, homeserver, ..
                 } => Ok(IpcResult::LoginStarted {
+                    scope_warning: Some(mxcat_runtime::SCOPE_WARNING.to_owned()),
                     user,
                     homeserver,
                     state: "pending".into(),
@@ -291,6 +292,10 @@ impl EngineHandler for MockEngine {
                         ok: true,
                         detail: "ok".into(),
                     }],
+                    effective_account: None,
+                    privacy_mode: Some("filtered_sync_only".into()),
+                    isolation_mode: Some("standard".into()),
+                    token_mode: Some("broad_oauth_client_scope".into()),
                 }),
                 EngineCommand::ApproverAdd { device } => {
                     let mut approvals = ctx

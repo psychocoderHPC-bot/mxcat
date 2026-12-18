@@ -88,6 +88,7 @@ async fn command_dispatch_identity_devices_trust_approver_doctor_logout() {
             user: "@alice:example.org".into(),
             homeserver: Some("http://insecure.example.org".into()),
             passphrase: None,
+            strict_isolation: false,
         })
         .await
         .unwrap_err();
@@ -98,6 +99,7 @@ async fn command_dispatch_identity_devices_trust_approver_doctor_logout() {
             user: "@alice:example.org".into(),
             homeserver: None,
             passphrase: None,
+            strict_isolation: false,
         })
         .await
         .unwrap();
@@ -107,6 +109,7 @@ async fn command_dispatch_identity_devices_trust_approver_doctor_logout() {
             user: "@other:example.org".into(),
             homeserver: None,
             passphrase: None,
+            strict_isolation: false,
         })
         .await
         .unwrap_err();
@@ -205,10 +208,48 @@ async fn command_dispatch_identity_devices_trust_approver_doctor_logout() {
         .await
         .unwrap()
     {
-        IpcResult::Doctor { checks } => {
+        IpcResult::Doctor {
+            checks,
+            effective_account,
+            privacy_mode,
+            isolation_mode,
+            token_mode,
+        } => {
             assert!(checks.iter().all(|check| check.ok), "{checks:?}");
             assert!(checks.iter().any(|check| check.name == "credentials"));
             assert!(checks.iter().any(|check| check.name == "network"));
+            let account = checks
+                .iter()
+                .find(|check| check.name == "account")
+                .expect("account check");
+            assert!(account.detail.contains("@alice:example.org"));
+            assert!(account.detail.contains("device ADMIN1"));
+            let privacy = checks
+                .iter()
+                .find(|check| check.name == "privacy_mode")
+                .expect("privacy check");
+            assert!(privacy.detail.contains("filtered_sync_only"));
+            assert!(privacy.detail.contains("server_enforced_isolation=false"));
+            let isolation = checks
+                .iter()
+                .find(|check| check.name == "isolation_mode")
+                .expect("isolation check");
+            assert!(isolation.detail.contains("standard"));
+            assert!(
+                isolation
+                    .detail
+                    .contains("strict_isolation=unsupported_refused")
+            );
+            let token = checks
+                .iter()
+                .find(|check| check.name == "token_mode")
+                .expect("token check");
+            assert!(token.detail.contains("broad_oauth_client_scope"));
+            assert!(token.detail.contains("urn:matrix:client:api:*"));
+            assert_eq!(effective_account.as_deref(), Some("@alice:example.org"));
+            assert_eq!(privacy_mode.as_deref(), Some("filtered_sync_only"));
+            assert_eq!(isolation_mode.as_deref(), Some("standard"));
+            assert_eq!(token_mode.as_deref(), Some("broad_oauth_client_scope"));
         }
         other => panic!("expected doctor, got {other:?}"),
     }
@@ -220,7 +261,7 @@ async fn command_dispatch_identity_devices_trust_approver_doctor_logout() {
         .await
         .unwrap()
     {
-        IpcResult::Doctor { checks } => {
+        IpcResult::Doctor { checks, .. } => {
             let network = checks
                 .iter()
                 .find(|check| check.name == "network")
@@ -279,12 +320,19 @@ async fn command_dispatch_identity_devices_trust_approver_doctor_logout() {
         .await
         .unwrap()
     {
-        IpcResult::Doctor { checks } => {
+        IpcResult::Doctor {
+            checks,
+            effective_account,
+            ..
+        } => {
             let credentials = checks
                 .iter()
                 .find(|check| check.name == "credentials")
                 .unwrap();
             assert!(credentials.detail.contains("not logged in"));
+            let account = checks.iter().find(|check| check.name == "account").unwrap();
+            assert!(account.detail.contains("none (not logged in)"));
+            assert!(effective_account.is_none());
         }
         other => panic!("expected doctor, got {other:?}"),
     }
@@ -831,7 +879,7 @@ async fn production_engine_without_live_session_fails_live_calls_cleanly() {
         .await
         .unwrap()
     {
-        IpcResult::Doctor { checks } => {
+        IpcResult::Doctor { checks, .. } => {
             let network = checks
                 .iter()
                 .find(|check| check.name == "network")

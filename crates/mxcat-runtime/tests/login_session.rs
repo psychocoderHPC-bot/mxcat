@@ -538,11 +538,41 @@ struct Fixture {
 }
 
 async fn start_fixture(label: &str) -> Fixture {
+    start_policy_fixture(label, false, false).await
+}
+
+async fn start_policy_fixture(
+    label: &str,
+    strict_isolation: bool,
+    seed_locked_credentials: bool,
+) -> Fixture {
     let env = EngineEnv::new(label);
     let paths = env.paths("default");
-    let provider = Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1));
-    let store_impl = ProfileStateStore::open(&paths, provider).expect("open store");
-    let store: Arc<dyn StateStore> = Arc::new(store_impl);
+    let store: Arc<dyn StateStore> = if seed_locked_credentials {
+        {
+            let provider = Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1));
+            let seed = ProfileStateStore::open(&paths, provider).expect("open seed store");
+            seed.unlock("STORE-PASSPHRASE-SECRET-E")
+                .expect("unlock seed store");
+            seed.save_credentials(&StoredCredentials {
+                schema_version: CREDENTIALS_SCHEMA_VERSION,
+                user_id: "@alice:example.org".into(),
+                device_id: "DEV1".into(),
+                homeserver: "https://matrix.example.org".into(),
+                access_token: SecretText::new("SEED-ACCESS-TOKEN"),
+                refresh_token: None,
+                oauth_session_json: None,
+                saved_at_ms: 1,
+            })
+            .expect("seed credentials");
+        }
+        let provider = Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1));
+        Arc::new(ProfileStateStore::open(&paths, provider).expect("reopen locked store"))
+    } else {
+        let provider = Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1));
+        let store_impl = ProfileStateStore::open(&paths, provider).expect("open store");
+        Arc::new(store_impl)
+    };
     let clock = Arc::new(TestClock::new(1_000_000));
     let backend = Arc::new(MockLoginBackend::new());
     let backend_trait: SharedBackend = backend.clone();
@@ -552,7 +582,9 @@ async fn start_fixture(label: &str) -> Fixture {
         clock.clone(),
     ));
     let cancel = CancellationToken::new();
-    let config = DaemonConfig::new(paths.clone()).expect("daemon config");
+    let config = DaemonConfig::new(paths.clone())
+        .expect("daemon config")
+        .with_strict_isolation(strict_isolation);
     let handle = spawn_engine_daemon(config, engine.clone(), store.clone(), cancel.clone()).await;
     let client = ready_client(&paths).await;
     Fixture {
@@ -565,6 +597,30 @@ async fn start_fixture(label: &str) -> Fixture {
         handle,
         client,
     }
+}
+
+async fn send_legacy_login_frame(
+    paths: &ProfilePaths,
+    id: &str,
+    user: &str,
+) -> mxcat_runtime::ResponseFrame {
+    let legacy = serde_json::json!({
+        "protocol": 1,
+        "id": id,
+        "required_features": ["login.device-code.v1"],
+        "request": {"op": "login", "user": user},
+    });
+    let body = serde_json::to_vec(&legacy).expect("encode legacy login frame");
+    let mut stream = tokio::net::UnixStream::connect(&paths.socket_path)
+        .await
+        .expect("connect raw legacy IPC");
+    write_frame_body(&mut stream, &body)
+        .await
+        .expect("write legacy login frame");
+    let response_body = read_frame_bytes(&mut stream)
+        .await
+        .expect("read legacy login response");
+    serde_json::from_slice(&response_body).expect("decode response frame")
 }
 
 async fn stop_fixture(fixture: Fixture) {
@@ -608,11 +664,13 @@ async fn device_code_login_persists_encrypted_session_and_unlock_restores() {
             user: user.to_owned(),
             homeserver: Some("https://matrix.example.org:8448/base/".to_owned()),
             passphrase: Some(passphrase.clone()),
+            strict_isolation: false,
         })
         .await
         .expect("login start");
     let login_id = match &started {
         IpcResult::LoginStarted {
+            scope_warning,
             login_id: Some(login_id),
             homeserver,
             verification_uri,
@@ -622,6 +680,7 @@ async fn device_code_login_persists_encrypted_session_and_unlock_restores() {
             expires_at_ms,
             ..
         } => {
+            assert_eq!(scope_warning.as_deref(), Some(mxcat_runtime::SCOPE_WARNING));
             assert_eq!(
                 homeserver.as_deref(),
                 Some("https://matrix.example.org:8448/base")
@@ -1028,6 +1087,7 @@ async fn device_code_denial_expiry_cancel_and_mismatch_leave_no_session() {
             user: user.to_owned(),
             homeserver: None,
             passphrase: passphrase.clone(),
+            strict_isolation: false,
         })
         .await
         .expect("start denied login");
@@ -1059,6 +1119,7 @@ async fn device_code_denial_expiry_cancel_and_mismatch_leave_no_session() {
             user: user.to_owned(),
             homeserver: None,
             passphrase: passphrase.clone(),
+            strict_isolation: false,
         })
         .await
         .expect("start expired login");
@@ -1088,6 +1149,7 @@ async fn device_code_denial_expiry_cancel_and_mismatch_leave_no_session() {
             user: user.to_owned(),
             homeserver: None,
             passphrase: passphrase.clone(),
+            strict_isolation: false,
         })
         .await
         .expect("start expiring login");
@@ -1116,6 +1178,7 @@ async fn device_code_denial_expiry_cancel_and_mismatch_leave_no_session() {
             user: user.to_owned(),
             homeserver: None,
             passphrase: passphrase.clone(),
+            strict_isolation: false,
         })
         .await
         .expect("start cancellable login");
@@ -1148,6 +1211,7 @@ async fn device_code_denial_expiry_cancel_and_mismatch_leave_no_session() {
             user: user.to_owned(),
             homeserver: None,
             passphrase: passphrase.clone(),
+            strict_isolation: false,
         })
         .await
         .expect("start mismatch login");
@@ -1182,6 +1246,7 @@ async fn device_code_denial_expiry_cancel_and_mismatch_leave_no_session() {
             user: user.to_owned(),
             homeserver: None,
             passphrase: passphrase.clone(),
+            strict_isolation: false,
         })
         .await
         .expect("start device mismatch login");
@@ -1226,6 +1291,7 @@ async fn device_code_denial_expiry_cancel_and_mismatch_leave_no_session() {
             user: user.to_owned(),
             homeserver: None,
             passphrase: passphrase.clone(),
+            strict_isolation: false,
         })
         .await
         .expect("start guest login");
@@ -1270,6 +1336,7 @@ async fn explicit_homeserver_validation_and_default_well_known() {
                 user: user.to_owned(),
                 homeserver: Some(invalid.to_owned()),
                 passphrase: Some(SecretText::new("pass")),
+                strict_isolation: false,
             })
             .await
             .expect_err("invalid homeserver");
@@ -1292,6 +1359,7 @@ async fn explicit_homeserver_validation_and_default_well_known() {
             user: user.to_owned(),
             homeserver: Some("https://matrix.example.org:8448/base/".to_owned()),
             passphrase: Some(SecretText::new("pass")),
+            strict_isolation: false,
         })
         .await
         .expect("valid explicit homeserver");
@@ -1334,6 +1402,7 @@ async fn explicit_homeserver_validation_and_default_well_known() {
             user: user.to_owned(),
             homeserver: None,
             passphrase: Some(SecretText::new("pass")),
+            strict_isolation: false,
         })
         .await
         .expect("default well-known login");
@@ -1377,6 +1446,7 @@ async fn login_ipc_requires_protocol_version_and_capability_feature() {
             user: "@alice:example.org".into(),
             homeserver: None,
             passphrase: None,
+            strict_isolation: false,
         },
     };
     write_frame_body(&mut stream, &serde_json::to_vec(&frame).unwrap())
@@ -1403,6 +1473,7 @@ async fn login_ipc_requires_protocol_version_and_capability_feature() {
             user: "@alice:example.org".into(),
             homeserver: None,
             passphrase: None,
+            strict_isolation: false,
         },
     };
     write_frame_body(&mut stream, &serde_json::to_vec(&frame).unwrap())
@@ -1490,6 +1561,7 @@ async fn refresh_single_owner_and_terminal_revocation() {
         store: store.clone(),
         connection_id: 1,
         peer_uid: 1000,
+        strict_isolation: false,
     };
 
     // Transient failure keeps stored credentials.
@@ -2126,6 +2198,7 @@ async fn browser_pkce_login_shows_url_without_tokens_and_completes() {
             user: user.to_owned(),
             homeserver: None,
             passphrase,
+            strict_isolation: false,
         })
         .await
         .expect("browser pkce start");
@@ -2213,6 +2286,7 @@ async fn browser_pkce_mismatch_expiry_and_unsupported_fail_closed() {
             user: user.to_owned(),
             homeserver: None,
             passphrase: passphrase.clone(),
+            strict_isolation: false,
         })
         .await
         .expect("browser pkce mismatch start");
@@ -2243,6 +2317,7 @@ async fn browser_pkce_mismatch_expiry_and_unsupported_fail_closed() {
             user: user.to_owned(),
             homeserver: None,
             passphrase: passphrase.clone(),
+            strict_isolation: false,
         })
         .await
         .expect("browser pkce expiry start");
@@ -2272,6 +2347,7 @@ async fn browser_pkce_mismatch_expiry_and_unsupported_fail_closed() {
             user: user.to_owned(),
             homeserver: None,
             passphrase,
+            strict_isolation: false,
         })
         .await
         .expect_err("unsupported login must fail with diagnostic");
@@ -2607,5 +2683,208 @@ async fn refresh_account_mismatch_clears_session_state_and_credentials() {
         .await
         .expect_err("mismatch clears the session");
     assert_eq!(devices_error.code, "LOGIN_REQUIRED");
-    fx.shutdown().await;
+    fx.shutdown().await;}
+
+fn legacy_strict_isolation_error(
+    response: mxcat_runtime::ResponseFrame,
+) -> mxcat_runtime::IpcError {
+    match response {
+        mxcat_runtime::ResponseFrame {
+            response: mxcat_runtime::IpcResponse::Error { error },
+            ..
+        } => error,
+        other => panic!("expected error response, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_strict_isolation_policy_refuses_legacy_login_before_unlock_and_authorization() {
+    let mut fixture = start_policy_fixture("strict-policy-legacy", true, true).await;
+    assert!(
+        fixture.store.is_locked(),
+        "fixture must start with locked stored credentials"
+    );
+    let response =
+        send_legacy_login_frame(&fixture.paths, "legacy-strict-login", "@alice:example.org").await;
+    let error = legacy_strict_isolation_error(response);
+    assert_eq!(error.code, "STRICT_ISOLATION_REFUSED");
+    assert_eq!(error.exit_code(), 10);
+    assert!(
+        error.message.contains("dedicated Matrix account"),
+        "message: {}",
+        error.message
+    );
+    assert!(
+        error
+            .recovery
+            .as_deref()
+            .is_some_and(|recovery| recovery.contains("dedicated Matrix account"))
+    );
+    assert!(
+        fixture.store.is_locked(),
+        "configured strict isolation must refuse before store unlock"
+    );
+    {
+        let guard = fixture.backend.state.lock().unwrap();
+        assert!(
+            guard.start_requests.is_empty(),
+            "authorization must not start for legacy Login frame under configured policy"
+        );
+        assert_eq!(guard.poll_calls, 0);
+    }
+    match fixture
+        .client
+        .call(IpcRequest::Doctor {
+            network: false,
+            config_path: None,
+        })
+        .await
+        .expect("doctor")
+    {
+        IpcResult::Doctor {
+            checks,
+            isolation_mode,
+            ..
+        } => {
+            assert_eq!(isolation_mode.as_deref(), Some("strict_isolation_refused"));
+            let isolation = checks
+                .iter()
+                .find(|check| check.name == "isolation_mode")
+                .expect("isolation check");
+            assert!(isolation.detail.contains("strict_isolation_refused"));
+            assert!(
+                isolation
+                    .detail
+                    .contains("strict_isolation=unsupported_refused")
+            );
+        }
+        other => panic!("expected doctor, got {other:?}"),
+    }
+    stop_fixture(fixture).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_config_false_explicit_strict_isolation_request_still_refuses() {
+    let mut fixture = start_policy_fixture("explicit-strict-config-false", false, true).await;
+    assert!(fixture.store.is_locked());
+    let error = fixture
+        .client
+        .call(IpcRequest::Login {
+            user: "@alice:example.org".into(),
+            homeserver: None,
+            passphrase: Some(SecretText::new("STORE-PASSPHRASE-SECRET-E")),
+            strict_isolation: true,
+        })
+        .await
+        .expect_err("explicit strict isolation must still refuse with config false");
+    assert_eq!(error.code, "STRICT_ISOLATION_REFUSED");
+    assert_eq!(error.exit_code(), 10);
+    assert!(error.message.contains("dedicated Matrix account"));
+    assert!(
+        error
+            .recovery
+            .as_deref()
+            .is_some_and(|recovery| recovery.contains("dedicated Matrix account"))
+    );
+    assert!(
+        fixture.store.is_locked(),
+        "explicit strict isolation must refuse before store unlock"
+    );
+    {
+        let guard = fixture.backend.state.lock().unwrap();
+        assert!(guard.start_requests.is_empty());
+        assert_eq!(guard.poll_calls, 0);
+    }
+    stop_fixture(fixture).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_config_false_allows_normal_login_and_reports_standard_doctor() {
+    let mut fixture = start_fixture("normal-config-false").await;
+    match fixture
+        .client
+        .call(IpcRequest::Doctor {
+            network: false,
+            config_path: None,
+        })
+        .await
+        .expect("doctor")
+    {
+        IpcResult::Doctor {
+            checks,
+            isolation_mode,
+            ..
+        } => {
+            assert_eq!(isolation_mode.as_deref(), Some("standard"));
+            let isolation = checks
+                .iter()
+                .find(|check| check.name == "isolation_mode")
+                .expect("isolation check");
+            assert!(isolation.detail.contains("standard"));
+            assert!(
+                isolation
+                    .detail
+                    .contains("strict_isolation=unsupported_refused")
+            );
+        }
+        other => panic!("expected doctor, got {other:?}"),
+    }
+    let result = fixture
+        .client
+        .call(IpcRequest::Login {
+            user: "@alice:example.org".into(),
+            homeserver: None,
+            passphrase: Some(SecretText::new("STORE-PASSPHRASE-SECRET-E")),
+            strict_isolation: false,
+        })
+        .await
+        .expect("normal login must start when config is false");
+    assert!(matches!(
+        result,
+        IpcResult::LoginStarted { ref user, .. } if user == "@alice:example.org"
+    ));
+    {
+        let guard = fixture.backend.state.lock().unwrap();
+        assert_eq!(guard.start_requests.len(), 1);
+        assert_eq!(guard.start_requests[0].user, "@alice:example.org");
+    }
+    stop_fixture(fixture).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn strict_isolation_login_refuses_broad_token_before_authorization() {
+    let mut fixture = start_fixture("strict-isolation").await;
+    let error = fixture
+        .client
+        .call(IpcRequest::Login {
+            user: "@alice:example.org".into(),
+            homeserver: None,
+            passphrase: Some(SecretText::new("STORE-PASSPHRASE-SECRET-E")),
+            strict_isolation: true,
+        })
+        .await
+        .expect_err("strict isolation must refuse broad-scope login");
+    assert_eq!(error.code, "STRICT_ISOLATION_REFUSED");
+    assert_eq!(error.exit_code(), 10);
+    assert!(
+        error.message.contains("dedicated Matrix account"),
+        "message: {}",
+        error.message
+    );
+    assert!(
+        error
+            .recovery
+            .as_deref()
+            .is_some_and(|recovery| recovery.contains("dedicated Matrix account"))
+    );
+    {
+        let guard = fixture.backend.state.lock().unwrap();
+        assert!(
+            guard.start_requests.is_empty(),
+            "authorization must not start when strict isolation is refused"
+        );
+        assert_eq!(guard.poll_calls, 0);
+    }
+    assert!(fixture.store.load_credentials().unwrap().is_none());
+    stop_fixture(fixture).await;
 }
