@@ -17,6 +17,7 @@
 //! reverse response is never cut off.
 
 use std::io;
+use std::sync::Arc;
 
 use mxcat_protocol::ProtocolError;
 use mxcat_protocol::codec::{CloseCode, Frame, FrameOpcode, NegotiatedLimits};
@@ -24,6 +25,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Mutex, Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
+use crate::session::SessionExpiry;
 use crate::stream_state::{
     EndpointRole, FlowWindow, HalfCloseState, QueueBudgets, QueueLimitError, StreamConfig,
     StreamEvent, StreamStateError, chunk_data, max_chunk_len,
@@ -65,6 +67,9 @@ pub enum ForwardError {
     /// The supplied cancellation token was cancelled.
     #[error("stream forwarding cancelled")]
     Cancelled,
+    /// The session authorization deadline elapsed while forwarding.
+    #[error("session authorization expired")]
+    SessionExpired,
 }
 
 struct SharedState {
@@ -79,12 +84,28 @@ struct Shared {
     window_updated: Notify,
     stop: CancellationToken,
     external: CancellationToken,
+    expiry: Option<Arc<dyn SessionExpiry>>,
 }
 
 impl Shared {
     fn stop_result(&self) -> Result<(), ForwardError> {
         if self.external.is_cancelled() {
             Err(ForwardError::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn expired(&self) -> bool {
+        self.expiry
+            .as_ref()
+            .is_some_and(|expiry| expiry.is_expired())
+    }
+
+    fn check_expiry(&self) -> Result<(), ForwardError> {
+        if self.expired() {
+            self.stop.cancel();
+            Err(ForwardError::SessionExpired)
         } else {
             Ok(())
         }
@@ -134,6 +155,35 @@ where
 /// variant applies the peer-granted initial send credit while keeping the
 /// local advertised receive credit unchanged.
 pub async fn forward_tcp_stream_with_send_window<R, W>(
+    tcp_read: R,
+    tcp_write: W,
+    transport_in: mpsc::Receiver<Frame>,
+    transport_out: mpsc::Sender<Frame>,
+    config: StreamConfig,
+    peer_send_window: u32,
+    cancel: CancellationToken,
+) -> Result<(), ForwardError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    forward_tcp_stream_with_send_window_and_expiry(
+        tcp_read,
+        tcp_write,
+        transport_in,
+        transport_out,
+        config,
+        peer_send_window,
+        cancel,
+        None,
+    )
+    .await
+}
+
+/// Forward bytes with a separately negotiated peer send window and an optional
+/// suspend-aware session expiry guard checked before forwarding I/O.
+#[allow(clippy::too_many_arguments)]
+pub async fn forward_tcp_stream_with_send_window_and_expiry<R, W>(
     mut tcp_read: R,
     mut tcp_write: W,
     mut transport_in: mpsc::Receiver<Frame>,
@@ -141,6 +191,7 @@ pub async fn forward_tcp_stream_with_send_window<R, W>(
     config: StreamConfig,
     peer_send_window: u32,
     cancel: CancellationToken,
+    expiry: Option<Arc<dyn SessionExpiry>>,
 ) -> Result<(), ForwardError>
 where
     R: AsyncRead + Unpin,
@@ -184,7 +235,9 @@ where
         window_updated: Notify::new(),
         stop: cancel.child_token(),
         external: cancel,
+        expiry,
     };
+    shared.check_expiry()?;
 
     let uplink = async {
         let result =
@@ -294,6 +347,7 @@ async fn tcp_to_transport<R: AsyncRead + Unpin>(
 ) -> Result<(), ForwardError> {
     let mut buf = vec![0u8; max_chunk];
     loop {
+        shared.check_expiry()?;
         if shared.stop.is_cancelled() {
             return shared.stop_result();
         }
@@ -325,6 +379,7 @@ async fn tcp_to_transport<R: AsyncRead + Unpin>(
             }
             result = tcp_read.read(&mut buf[..read_limit]) => result,
         };
+        shared.check_expiry()?;
         let read_len = match read_result {
             Ok(0) => {
                 let events = {
@@ -360,6 +415,7 @@ async fn tcp_to_transport<R: AsyncRead + Unpin>(
 
         let chunks = chunk_data(&buf[..read_len], config.max_data_payload)?;
         for chunk in chunks {
+            shared.check_expiry()?;
             let len = chunk.len();
             {
                 let mut state = shared.state.lock().await;
@@ -432,6 +488,7 @@ async fn transport_to_tcp<W: AsyncWrite + Unpin>(
     limits: &NegotiatedLimits,
 ) -> Result<(), ForwardError> {
     loop {
+        shared.check_expiry()?;
         let frame = tokio::select! {
             biased;
             () = shared.stop.cancelled() => return shared.stop_result(),
@@ -441,6 +498,7 @@ async fn transport_to_tcp<W: AsyncWrite + Unpin>(
                 return Err(ForwardError::TransportClosed);
             }
         };
+        shared.check_expiry()?;
         let Some(frame) = frame else {
             {
                 let mut state = shared.state.lock().await;
@@ -476,6 +534,7 @@ async fn transport_to_tcp<W: AsyncWrite + Unpin>(
                     return fail_stream(shared, transport_out, CloseCode::Protocol, error);
                 }
 
+                shared.check_expiry()?;
                 let write_result = tokio::select! {
                     biased;
                     () = shared.stop.cancelled() => return shared.stop_result(),

@@ -45,6 +45,20 @@ pub const DEFAULT_OPEN_DEADLINE: Duration = Duration::from_secs(5);
 /// Default interval for session-liveness and bound-address checks.
 pub const DEFAULT_MONITOR_INTERVAL: Duration = Duration::from_millis(250);
 
+/// Suspend-aware authorization deadline guard for TCP session I/O paths.
+///
+/// The runtime supplies an implementation that compares the session's lease
+/// deadline against a suspend-aware monotonic clock. Accept, stream-open and
+/// forwarding loops query it before admitting or forwarding I/O, so a session
+/// that became overdue across a suspend/resume jump fails closed before an
+/// actor tick or control message is processed. Implementations must be cheap,
+/// lock-free and safe to call from async tasks without holding locks across
+/// await points.
+pub trait SessionExpiry: Send + Sync {
+    /// Whether the session authorization deadline has elapsed.
+    fn is_expired(&self) -> bool;
+}
+
 /// Session-level TCP configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionConfig {
@@ -460,11 +474,19 @@ pub(crate) fn validate_live_session(
         .map_err(|_| SessionError::Unauthorized)
 }
 
+pub(crate) fn expiry_expired(expiry: Option<&dyn SessionExpiry>) -> bool {
+    expiry.is_some_and(SessionExpiry::is_expired)
+}
+
 pub(crate) fn authorized_now(
     session: &AuthorizedSession,
     permit: &StreamPermit,
     generation: Generation,
+    expiry: Option<&dyn SessionExpiry>,
 ) -> bool {
+    if expiry_expired(expiry) {
+        return false;
+    }
     if session.generation() != generation || permit.generation() != generation {
         return false;
     }

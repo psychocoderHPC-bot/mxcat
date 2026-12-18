@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -231,6 +232,7 @@ pub enum SessionCmd {
         pin: PinnedTarget,
         peer_ip: IpAddr,
         config: SessionConfig,
+        expiry: Option<Arc<dyn mxcat_tcp::SessionExpiry>>,
     },
     SendPing {
         nonce: String,
@@ -306,6 +308,7 @@ struct AttemptInfo {
 struct GrantParams {
     handshake_timeout: Duration,
     heartbeat: Duration,
+    lease_timeout: Duration,
 }
 
 struct SessionEntry {
@@ -332,6 +335,7 @@ struct SessionEntry {
     turn_refresh_at_ms: Option<u64>,
     turn_expires_at_ms: Option<u64>,
     turn_refresh_pending: bool,
+    lease_expiry: Option<Arc<LeaseDeadlineGuard>>,
 }
 
 struct PendingDiscovery {
@@ -348,6 +352,7 @@ struct ConnectorInit {
     ice: core::IcePolicy,
     handshake_timeout: Duration,
     heartbeat: Duration,
+    lease_timeout: Duration,
     peer_device: String,
 }
 
@@ -361,6 +366,35 @@ struct ListenerInit {
     expected_fingerprint: mxcat_rtc::DtlsFingerprint,
     handshake_timeout: Duration,
     ice: core::IcePolicy,
+}
+
+/// Lock-free suspend-aware deadline guard shared with TCP session tasks.
+struct LeaseDeadlineGuard {
+    clock: Arc<dyn SuspendAwareClock>,
+    deadline_ms: AtomicU64,
+}
+
+impl LeaseDeadlineGuard {
+    fn new(clock: Arc<dyn SuspendAwareClock>, deadline_ms: u64) -> Self {
+        Self {
+            clock,
+            deadline_ms: AtomicU64::new(deadline_ms),
+        }
+    }
+
+    fn refresh(&self, deadline_ms: u64) {
+        self.deadline_ms.fetch_max(deadline_ms, Ordering::AcqRel);
+    }
+}
+
+impl mxcat_tcp::SessionExpiry for LeaseDeadlineGuard {
+    fn is_expired(&self) -> bool {
+        self.clock.now_millis() >= self.deadline_ms.load(Ordering::Acquire)
+    }
+}
+
+fn duration_millis_saturating(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Engine actor owning mutable core/job/session state.
@@ -1023,6 +1057,24 @@ impl Actor {
                 self.handle_effect(effect, source.as_deref(), &mut queue);
             }
         }
+        self.sync_session_deadlines();
+    }
+
+    /// Keep TCP expiry guards aligned with core lease release deadlines.
+    fn sync_session_deadlines(&self) {
+        let origin_ms = self.monotonic_origin_ms;
+        for (session_id, entry) in &self.sessions {
+            let Some(guard) = entry.lease_expiry.as_ref() else {
+                continue;
+            };
+            if let Some(deadline) = self
+                .machine
+                .admission(session_id)
+                .and_then(|admission| admission.lease_release_deadline())
+            {
+                guard.refresh(origin_ms.saturating_add(deadline.as_millis()));
+            }
+        }
     }
 
     fn handle_effect(
@@ -1487,6 +1539,7 @@ impl Actor {
                 turn_refresh_at_ms: None,
                 turn_expires_at_ms: None,
                 turn_refresh_pending: false,
+                lease_expiry: None,
             },
         );
         self.spawn_send_protocol(
@@ -1579,6 +1632,7 @@ impl Actor {
             .unwrap_or(GrantParams {
                 handshake_timeout: Duration::from_secs(30),
                 heartbeat: Duration::from_secs(20),
+                lease_timeout: Duration::from_secs(120),
             });
         let (cmd_tx, cmd_rx) = mpsc::channel(16);
         self.sessions.insert(
@@ -1607,6 +1661,7 @@ impl Actor {
                 turn_refresh_at_ms: None,
                 turn_expires_at_ms: None,
                 turn_refresh_pending: false,
+                lease_expiry: None,
             },
         );
         let init = ConnectorInit {
@@ -1617,6 +1672,7 @@ impl Actor {
             ice: attempt.spec.ice.clone(),
             handshake_timeout: params.handshake_timeout,
             heartbeat: params.heartbeat,
+            lease_timeout: params.lease_timeout,
             peer_device: peer.to_string(),
         };
         spawn_connector_driver(
@@ -1695,6 +1751,18 @@ impl Actor {
             Some(auth) => auth,
             None => return,
         };
+        let Some(release_deadline) = self
+            .machine
+            .admission(&session_id)
+            .and_then(|admission| admission.lease_release_deadline())
+        else {
+            return;
+        };
+        let expiry = Arc::new(LeaseDeadlineGuard::new(
+            self.monotonic_clock.clone(),
+            self.monotonic_origin_ms
+                .saturating_add(release_deadline.as_millis()),
+        ));
         let Some(entry) = self.sessions.get_mut(&session_id) else {
             return;
         };
@@ -1707,6 +1775,7 @@ impl Actor {
         let Some(pin) = entry.pin.clone() else {
             return;
         };
+        entry.lease_expiry = Some(Arc::clone(&expiry));
         let _ = cmd_tx.try_send(SessionCmd::ListenerReady {
             max_streams: max_streams as u32,
             initial_receive_credit,
@@ -1715,6 +1784,7 @@ impl Actor {
             pin,
             peer_ip: "127.0.0.1".parse().expect("loopback ip"),
             config: session_config(),
+            expiry: Some(expiry),
         });
     }
 
@@ -2828,16 +2898,16 @@ impl Actor {
             .heartbeat_ms
             .map(|value| Duration::from_millis(value.as_millis()))
             .unwrap_or(Duration::from_secs(20));
-        let lease = message
+        let lease_timeout = message
             .lease_timeout_ms
             .map(|value| Duration::from_millis(value.as_millis()))
             .unwrap_or(Duration::from_secs(120));
-        let _ = lease;
         self.grant_params.insert(
             session_id.clone(),
             GrantParams {
                 handshake_timeout: handshake,
                 heartbeat,
+                lease_timeout,
             },
         );
         self.apply_input(
@@ -5325,6 +5395,13 @@ async fn run_connector_driver(
         }
     };
     let _ = ready;
+    let lease_timeout_ms = duration_millis_saturating(init.lease_timeout);
+    let expiry = Arc::new(LeaseDeadlineGuard::new(
+        monotonic_clock.clone(),
+        monotonic_clock
+            .now_millis()
+            .saturating_add(lease_timeout_ms),
+    ));
     let _ = tx
         .send(SessionMsg::Ready {
             session_id: session_id.clone(),
@@ -5376,12 +5453,15 @@ async fn run_connector_driver(
                 Some(SessionCmd::ConnectorReady { auth, listener, config }) => {
                     let transport: Arc<dyn mxcat_tcp::StreamTransport> =
                         Arc::new(RtcStreamTransport::new(peer.clone(), stats.clone()));
+                    let options = ConnectorOptions::new(config).with_expiry_guard(
+                        Arc::clone(&expiry) as Arc<dyn mxcat_tcp::SessionExpiry>,
+                    );
                     match ConnectorSession::new(
                         transport,
                         listener,
                         auth,
                         generation,
-                        ConnectorOptions::new(config),
+                        options,
                     ) {
                         Ok(session) => {
                             let local_addr = session.local_addr();
@@ -5474,11 +5554,22 @@ async fn run_connector_driver(
                         }
                         match message {
                             ControlMessage::Ping { nonce, .. } => {
+                                expiry.refresh(
+                                    monotonic_clock
+                                        .now_millis()
+                                        .saturating_add(lease_timeout_ms),
+                                );
                                 if let Ok(reply) = ControlMessage::heartbeat(true, &session_id, generation, &nonce) {
                                     let _ = send_control(&control, &reply).await;
                                 }
                             }
-                            ControlMessage::Pong { .. } => {}
+                            ControlMessage::Pong { .. } => {
+                                expiry.refresh(
+                                    monotonic_clock
+                                        .now_millis()
+                                        .saturating_add(lease_timeout_ms),
+                                );
+                            }
                             ControlMessage::Close { .. } => {
                                 tracing::debug!(
                                     session_id = %session_id,
@@ -6197,6 +6288,7 @@ async fn run_listener_driver(
                     pin,
                     peer_ip,
                     config,
+                    expiry,
                 }) => {
                     tracing::debug!(
                         session_id = %session_id,
@@ -6204,7 +6296,16 @@ async fn run_listener_driver(
                         peer_device = %init.peer,
                         "listener authorization accepted"
                     );
-                    break (max_streams, initial_receive_credit, auth, bind, pin, peer_ip, config);
+                    break (
+                        max_streams,
+                        initial_receive_credit,
+                        auth,
+                        bind,
+                        pin,
+                        peer_ip,
+                        config,
+                        expiry,
+                    );
                 }
                 Some(SessionCmd::Close) | None => {
                     tracing::debug!(
@@ -6324,7 +6425,8 @@ async fn run_listener_driver(
             },
         }
     };
-    let (max_streams, initial_receive_credit, auth, bind, pin, peer_ip, config) = listener_ready;
+    let (max_streams, initial_receive_credit, auth, bind, pin, peer_ip, config, expiry) =
+        listener_ready;
     let ready =
         match ControlMessage::ready(&session_id, generation, max_streams, initial_receive_credit) {
             Ok(ready) => ready,
@@ -6396,21 +6498,22 @@ async fn run_listener_driver(
     let stats = Arc::new(StreamByteStats::default());
     let transport: Arc<dyn mxcat_tcp::StreamTransport> =
         Arc::new(RtcStreamTransport::new(peer.clone(), stats.clone()));
-    let session =
-        match ListenerSession::new(transport, auth, generation, bind, pin, peer_ip, config) {
-            Ok(session) => Arc::new(session),
-            Err(error) => {
-                tracing::debug!(
-                    session_id = %session_id,
-                    generation = generation.get(),
-                    %error,
-                    "listener TCP session setup failed"
-                );
-                fail(&tx, session_id.clone(), error.to_string()).await;
-                let _ = peer.close().await;
-                return;
-            }
-        };
+    let session = match ListenerSession::new_with_expiry(
+        transport, auth, generation, bind, pin, peer_ip, config, expiry,
+    ) {
+        Ok(session) => Arc::new(session),
+        Err(error) => {
+            tracing::debug!(
+                session_id = %session_id,
+                generation = generation.get(),
+                %error,
+                "listener TCP session setup failed"
+            );
+            fail(&tx, session_id.clone(), error.to_string()).await;
+            let _ = peer.close().await;
+            return;
+        }
+    };
     let _ = tx
         .send(SessionMsg::TcpStarted {
             session_id: session_id.clone(),

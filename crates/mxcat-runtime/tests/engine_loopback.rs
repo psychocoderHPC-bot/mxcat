@@ -734,24 +734,28 @@ impl mxcat_runtime::SuspendAwareClock for ManualSuspendClock {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn suspend_clock_jump_expires_lease_before_new_admission_and_blocks_stale_io() {
-    fn start_advancer(
-        clock: Arc<ManualSuspendClock>,
-    ) -> (Arc<AtomicBool>, tokio::task::JoinHandle<()>) {
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_loop = stop.clone();
-        let handle = tokio::spawn(async move {
-            while !stop_loop.load(Ordering::SeqCst) {
-                clock.advance_ms(350);
-                tokio::time::sleep(Duration::from_millis(20)).await;
+    async fn advance_until_discovery_done(
+        clock: &ManualSuspendClock,
+        client: &mut mxcat_runtime::IpcClient,
+        job: &str,
+    ) {
+        loop {
+            let state = status_jobs(client)
+                .await
+                .into_iter()
+                .find(|job_info| job_info.job == job)
+                .map(|job_info| job_info.state);
+            match state.as_deref() {
+                Some("registered") | Some("starting") => {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                Some("discovering") => {
+                    clock.advance_ms(100);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                _ => return,
             }
-        });
-        (stop, handle)
-    }
-
-    async fn stop_advancer(stop: Arc<AtomicBool>, handle: tokio::task::JoinHandle<()>) {
-        stop.store(true, Ordering::SeqCst);
-        handle.abort();
-        let _ = handle.await;
+        }
     }
 
     let clock = ManualSuspendClock::new(10_000_000);
@@ -778,6 +782,8 @@ async fn suspend_clock_jump_expires_lease_before_new_admission_and_blocks_stale_
             });
         }
     });
+    // Clock stepping stops as soon as discovery resolves, so the control
+    // handshake runs with a frozen clock and cannot expire on slow CI.
     start_listen_with_handshake(
         &mut listener_client,
         target_addr.port(),
@@ -792,11 +798,10 @@ async fn suspend_clock_jump_expires_lease_before_new_admission_and_blocks_stale_
 
     let mut connector1 = setup.connector_client(0).await;
     let mut connector2 = setup.connector_client(1).await;
-    let (stop, handle) = start_advancer(clock.clone());
     let bind_port1 = free_loopback_port().await;
-    let job1 = start_connect(&mut connector1, bind_port1).await;
+    let job1 = start_connect_with_wait(&mut connector1, bind_port1, 60_000).await;
+    advance_until_discovery_done(&clock, &mut connector1, &job1).await;
     let (ready1, local1, peer1, path1) = wait_for_ready_event(&mut connector1, "connect").await;
-    stop_advancer(stop, handle).await;
     assert_eq!(ready1, job1);
     assert_eq!(peer1.as_deref(), Some("LISTENER1"));
     assert_eq!(path1.as_deref(), Some("direct"));
@@ -804,17 +809,63 @@ async fn suspend_clock_jump_expires_lease_before_new_admission_and_blocks_stale_
     let before = b"before-suspend".to_vec();
     assert_eq!(tcp_roundtrip(old_addr, before.clone()).await, before);
 
+    // Open an idle stream that must not forward bytes after the jump.
+    let mut stale_stream = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::net::TcpStream::connect(old_addr),
+    )
+    .await
+    .expect("stale stream connect timeout")
+    .expect("stale stream connect");
+    let before_stream = b"before-stale-stream";
+    stale_stream.write_all(before_stream).await.unwrap();
+    let mut echoed = [0u8; 19];
+    tokio::time::timeout(Duration::from_secs(3), stale_stream.read_exact(&mut echoed))
+        .await
+        .expect("stale stream echo timeout")
+        .expect("stale stream echo read");
+    assert_eq!(&echoed, before_stream);
+
     // Simulate an OS suspend: boottime advances past the heartbeat (10 s),
     // suspect (15 s), and release (30 s) deadlines while tokio timers and wall
     // time do not advance. The next admission must observe the expired
     // exclusive lease before granting work, not return BUSY.
     clock.advance_ms(40_000);
 
-    let (stop, handle) = start_advancer(clock.clone());
+    // Before any new actor message or IPC call, stale stream I/O and a stale
+    // local connect must fail closed on the suspend-aware lease deadline.
+    let _ = stale_stream.write_all(b"after-jump").await;
+    let mut stale_reply = [0u8; 10];
+    match tokio::time::timeout(Duration::from_secs(2), stale_stream.read(&mut stale_reply)).await {
+        Ok(Ok(0)) | Ok(Err(_)) => {}
+        Ok(Ok(count)) => panic!("stale stream forwarded {count} bytes after suspend jump"),
+        Err(_) => panic!("stale stream read hung after suspend jump"),
+    }
+    match tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::net::TcpStream::connect(old_addr),
+    )
+    .await
+    {
+        Ok(Ok(mut stream)) => {
+            let _ = stream.write_all(b"stale-connect").await;
+            let mut reply = [0u8; 13];
+            match tokio::time::timeout(Duration::from_secs(2), stream.read(&mut reply)).await {
+                Ok(Ok(0)) | Ok(Err(_)) => {}
+                Ok(Ok(count)) => {
+                    panic!("stale connect forwarded {count} bytes after suspend jump")
+                }
+                Err(_) => panic!("stale connect read hung after suspend jump"),
+            }
+        }
+        Ok(Err(_)) => {}
+        Err(_) => panic!("stale connect attempt hung after suspend jump"),
+    }
+
     let bind_port2 = free_loopback_port().await;
-    let job2 = start_connect(&mut connector2, bind_port2).await;
+    let job2 = start_connect_with_wait(&mut connector2, bind_port2, 60_000).await;
+    advance_until_discovery_done(&clock, &mut connector2, &job2).await;
     let (ready2, local2, peer2, path2) = wait_for_ready_event(&mut connector2, "connect").await;
-    stop_advancer(stop, handle).await;
     assert_eq!(ready2, job2);
     assert_eq!(peer2.as_deref(), Some("LISTENER1"));
     assert_eq!(path2.as_deref(), Some("direct"));

@@ -9,6 +9,7 @@
 //! async waits still use tokio timers in bounded slices and re-read the clock
 //! so a suspend gap cannot postpone a deadline by its monotonic-only remainder.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -28,20 +29,58 @@ pub trait SuspendAwareClock: Send + Sync {
 /// System suspend-aware monotonic clock.
 ///
 /// On Linux and Android this reads `CLOCK_BOOTTIME`. On other targets, or when
-/// the system call fails, it falls back to `std::time::Instant` elapsed from a
-/// process-local origin.
+/// the initial system call fails, it falls back to `std::time::Instant`
+/// elapsed from a process-local origin. The source is latched on the first
+/// sample and never switches origins later: a transient `CLOCK_BOOTTIME`
+/// failure after successful reads returns the last observed boottime value
+/// instead of jumping to a process-local origin.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemSuspendClock;
 
 impl SuspendAwareClock for SystemSuspendClock {
     fn now_millis(&self) -> u64 {
-        boottime_millis().unwrap_or_else(portable_monotonic_millis)
+        static SOURCE: OnceLock<SystemClockSource> = OnceLock::new();
+        sample_system_clock(&SOURCE, boottime_millis)
     }
 }
 
 /// Current system suspend-aware monotonic time in milliseconds.
 pub fn system_now_millis() -> u64 {
     SystemSuspendClock.now_millis()
+}
+
+#[derive(Debug)]
+enum SystemClockSource {
+    Boottime { last: AtomicU64 },
+    Portable { origin: std::time::Instant },
+}
+
+fn sample_system_clock(
+    source: &OnceLock<SystemClockSource>,
+    probe_boottime: impl Fn() -> Option<u64>,
+) -> u64 {
+    let selected = source.get_or_init(|| match probe_boottime() {
+        Some(value) => SystemClockSource::Boottime {
+            last: AtomicU64::new(value),
+        },
+        None => SystemClockSource::Portable {
+            origin: std::time::Instant::now(),
+        },
+    });
+    match selected {
+        SystemClockSource::Boottime { last } => match probe_boottime() {
+            Some(value) => {
+                let previous = last.fetch_max(value, Ordering::Relaxed);
+                previous.max(value)
+            }
+            None => last.load(Ordering::Relaxed),
+        },
+        SystemClockSource::Portable { origin } => elapsed_millis(*origin),
+    }
+}
+
+fn elapsed_millis(origin: std::time::Instant) -> u64 {
+    u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -55,12 +94,6 @@ fn boottime_millis() -> Option<u64> {
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn boottime_millis() -> Option<u64> {
     None
-}
-
-fn portable_monotonic_millis() -> u64 {
-    static ORIGIN: OnceLock<std::time::Instant> = OnceLock::new();
-    let origin = ORIGIN.get_or_init(std::time::Instant::now);
-    u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Absolute deadline on a [`SuspendAwareClock`] timeline.
@@ -232,6 +265,46 @@ mod tests {
         }
         let second = clock.now_millis();
         assert!(second >= first, "suspend clock moved backward");
+    }
+
+    #[test]
+    fn system_clock_source_is_latched_and_never_switches_origin() {
+        use std::cell::Cell;
+
+        let source = OnceLock::new();
+        let available = Cell::new(true);
+        let probe = || available.get().then_some(5_000);
+        assert_eq!(sample_system_clock(&source, probe), 5_000);
+        assert!(matches!(
+            source.get(),
+            Some(SystemClockSource::Boottime { .. })
+        ));
+
+        // A transient failure after selecting boottime keeps the boottime
+        // origin and its last observed value instead of switching to Instant.
+        available.set(false);
+        assert_eq!(sample_system_clock(&source, probe), 5_000);
+        assert!(matches!(
+            source.get(),
+            Some(SystemClockSource::Boottime { .. })
+        ));
+
+        // A later backward system reading cannot move the latched clock back.
+        available.set(true);
+        assert_eq!(sample_system_clock(&source, probe), 5_000);
+
+        let portable = OnceLock::new();
+        let first = sample_system_clock(&portable, || None);
+        assert!(matches!(
+            portable.get(),
+            Some(SystemClockSource::Portable { .. })
+        ));
+        let second = sample_system_clock(&portable, || Some(10_000_000));
+        assert!(second >= first && second < 10_000_000);
+        assert!(matches!(
+            portable.get(),
+            Some(SystemClockSource::Portable { .. })
+        ));
     }
 
     #[tokio::test]
