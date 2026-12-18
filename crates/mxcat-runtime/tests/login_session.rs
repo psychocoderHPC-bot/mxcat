@@ -1030,6 +1030,10 @@ async fn explicit_homeserver_validation_and_default_well_known() {
         "https://",
         "not-a-url",
         "https://matrix.example.org/with space",
+        "https://evil.example.com",
+        "https://notexample.org",
+        "https://example.org.evil.com",
+        "https://matrix.example.org:0",
     ] {
         let error = fixture
             .client
@@ -1062,6 +1066,9 @@ async fn explicit_homeserver_validation_and_default_well_known() {
         })
         .await
         .expect("valid explicit homeserver");
+    let started_json = serde_json::to_string(&started).expect("json");
+    assert!(!started_json.contains("pass"));
+    assert!(!format!("{started:?}").contains("pass"));
     match &started {
         IpcResult::LoginStarted {
             login_id: Some(id),

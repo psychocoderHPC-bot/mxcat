@@ -10,7 +10,7 @@
 
 #![allow(dead_code)]
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -23,7 +23,8 @@ use mxcat_matrix::identity::{DeviceKey, UserId};
 use mxcat_protocol::{EnrollmentMessage, Message};
 use mxcat_rtc::{
     CandidateOutcome, DtlsFingerprint, Generation as RtcGeneration, LocalDescriptionSignal,
-    RemoteCandidate, RemoteDescription, SIGNAL_VERSION, SdpType, SignalingEvent,
+    NetworkPolicy, RemoteCandidate, RemoteDescription, SIGNAL_VERSION, SdpType, SignalingEvent,
+    TurnCredentialProvider,
 };
 use mxcat_runtime::engine::backend::BackendFuture;
 use mxcat_runtime::engine::rtc::RtcFuture;
@@ -32,7 +33,7 @@ use mxcat_runtime::{
     DirectoryDevice, EngineError, InboundEnrollment, InboundEvent, InboundProtocol, LoginStart,
     LoginStartRequest, MatrixBackend, OwnIdentity, PathEnv, ProfilePaths, ProfileStateStore,
     RtcBackend, RtcChannel, RtcPeer, RtcRole, RtcSessionRequest, SecretKeyProvider, StateStore,
-    StoreError,
+    StoreError, TurnCredentialsLease,
 };
 use mxcat_runtime::{SecretText, ServicePolicyRecord};
 use tokio::sync::mpsc;
@@ -173,6 +174,11 @@ struct HubState {
     frozen_control: BTreeSet<String>,
     tamper_hello_method: Option<String>,
     rtc_pending: BTreeMap<String, PendingRtc>,
+    turn_scripts: BTreeMap<String, VecDeque<Result<TurnCredentialsLease, String>>>,
+    turn_lease_calls: BTreeMap<String, usize>,
+    turn_refresh_calls: BTreeMap<String, usize>,
+    turn_provider_results: BTreeMap<String, String>,
+    turn_policies: BTreeMap<String, Vec<String>>,
 }
 
 impl LoopbackHub {
@@ -184,6 +190,11 @@ impl LoopbackHub {
                 frozen_control: BTreeSet::new(),
                 tamper_hello_method: None,
                 rtc_pending: BTreeMap::new(),
+                turn_scripts: BTreeMap::new(),
+                turn_lease_calls: BTreeMap::new(),
+                turn_refresh_calls: BTreeMap::new(),
+                turn_provider_results: BTreeMap::new(),
+                turn_policies: BTreeMap::new(),
             }),
         })
     }
@@ -224,6 +235,65 @@ impl LoopbackHub {
 
     pub fn set_tamper_hello_method(&self, method: Option<&str>) {
         self.inner.lock().unwrap().tamper_hello_method = method.map(str::to_owned);
+    }
+
+    pub fn push_turn_lease(&self, device_id: &str, lease: TurnCredentialsLease) {
+        self.inner
+            .lock()
+            .unwrap()
+            .turn_scripts
+            .entry(device_id.to_owned())
+            .or_default()
+            .push_back(Ok(lease));
+    }
+
+    pub fn push_turn_error(&self, device_id: &str, message: &str) {
+        self.inner
+            .lock()
+            .unwrap()
+            .turn_scripts
+            .entry(device_id.to_owned())
+            .or_default()
+            .push_back(Err(message.to_owned()));
+    }
+
+    pub fn turn_lease_calls(&self, device_id: &str) -> usize {
+        *self
+            .inner
+            .lock()
+            .unwrap()
+            .turn_lease_calls
+            .get(device_id)
+            .unwrap_or(&0)
+    }
+
+    pub fn turn_refresh_calls(&self, device_id: &str) -> usize {
+        *self
+            .inner
+            .lock()
+            .unwrap()
+            .turn_refresh_calls
+            .get(device_id)
+            .unwrap_or(&0)
+    }
+
+    pub fn turn_provider_result(&self, device_id: &str) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap()
+            .turn_provider_results
+            .get(device_id)
+            .cloned()
+    }
+
+    pub fn turn_request_stun(&self, device_id: &str) -> Vec<String> {
+        self.inner
+            .lock()
+            .unwrap()
+            .turn_policies
+            .get(device_id)
+            .cloned()
+            .unwrap_or_default()
     }
 
     fn is_frozen(&self, device_id: &str) -> bool {
@@ -422,6 +492,25 @@ impl MatrixBackend for LoopbackBackend {
         })
     }
 
+    fn turn_lease<'a>(&'a self, _now_ms: u64) -> BackendFuture<'a, TurnCredentialsLease> {
+        Box::pin(async move {
+            let device_id = self.identity.device_id.clone();
+            let mut guard = self.hub.inner.lock().unwrap();
+            *guard.turn_lease_calls.entry(device_id.clone()).or_default() += 1;
+            let next = guard
+                .turn_scripts
+                .get_mut(&device_id)
+                .and_then(VecDeque::pop_front);
+            match next {
+                Some(Ok(lease)) => Ok(lease),
+                Some(Err(message)) => Err(EngineError::Backend(message)),
+                None => Err(EngineError::BackendUnavailable(
+                    "loopback backend has no TURN lease".into(),
+                )),
+            }
+        })
+    }
+
     fn own_identity(&self) -> Option<OwnIdentity> {
         Some(self.identity.clone())
     }
@@ -565,6 +654,8 @@ struct LoopbackRtcPeer {
     fingerprint_ok: AtomicBool,
     admitted: AtomicBool,
     used_stream_ids: Mutex<HashSet<u64>>,
+    network_policy: NetworkPolicy,
+    turn_provider: Option<Arc<dyn TurnCredentialProvider>>,
 }
 
 impl LoopbackRtcPeer {
@@ -580,6 +671,18 @@ impl LoopbackRtcPeer {
 impl RtcBackend for LoopbackRtcBackend {
     fn create_session<'a>(&'a self, request: RtcSessionRequest) -> RtcFuture<'a, Arc<dyn RtcPeer>> {
         Box::pin(async move {
+            let stun: Vec<String> = request
+                .network_policy
+                .stun_uris()
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            self.hub
+                .inner
+                .lock()
+                .unwrap()
+                .turn_policies
+                .insert(self.local_device.clone(), stun);
             Ok(Arc::new(LoopbackRtcPeer {
                 hub: self.hub.clone(),
                 local_device: self.local_device.clone(),
@@ -597,6 +700,8 @@ impl RtcBackend for LoopbackRtcBackend {
                 fingerprint_ok: AtomicBool::new(false),
                 admitted: AtomicBool::new(false),
                 used_stream_ids: Mutex::new(HashSet::new()),
+                network_policy: request.network_policy,
+                turn_provider: request.turn_provider,
             }) as Arc<dyn RtcPeer>)
         })
     }
@@ -871,6 +976,44 @@ impl RtcPeer for LoopbackRtcPeer {
                 Ok("direct".to_owned())
             } else {
                 Ok("unknown".to_owned())
+            }
+        })
+    }
+
+    fn refresh_turn_credentials<'a>(&'a self) -> RtcFuture<'a, ()> {
+        Box::pin(async move {
+            let result = match &self.turn_provider {
+                Some(provider) => provider
+                    .credentials()
+                    .map(|_| ())
+                    .map_err(|err| err.to_string()),
+                None => Err("no Matrix TURN credential provider configured".to_owned()),
+            };
+            {
+                let mut guard = self.hub.inner.lock().unwrap();
+                *guard
+                    .turn_refresh_calls
+                    .entry(self.local_device.clone())
+                    .or_default() += 1;
+                let text = match &result {
+                    Ok(()) => "ok".to_owned(),
+                    Err(reason) => reason.clone(),
+                };
+                guard
+                    .turn_provider_results
+                    .insert(self.local_device.clone(), text);
+            }
+            match result {
+                Ok(()) => Ok(()),
+                Err(reason) => {
+                    if self.network_policy.relay_only() {
+                        Err(EngineError::NoIcePath(format!(
+                            "relay-only requires an effective TURN relay: {reason}"
+                        )))
+                    } else {
+                        Ok(())
+                    }
+                }
             }
         })
     }

@@ -39,11 +39,12 @@ pub use backend::{
     BackendFuture, DirectoryDevice, InboundEnrollment, InboundEvent, InboundProtocol,
     LoginConfirmation, LoginPollOutcome, LoginStart, LoginStartRequest, MatrixBackend, OwnIdentity,
     ProductionMatrixBackend, RefreshOutcome, RestoreSessionRequest, SharedBackend,
+    TurnCredentialsLease,
 };
 pub use control::{ControlError, ControlMessage};
 pub use rtc::{
-    RtcBackend, RtcChannel, RtcFuture, RtcPeer, RtcRole, RtcSessionRequest, RtcStreamTransport,
-    SharedRtcBackend, StreamByteStats, UnavailableRtcBackend, WebrtcBackend,
+    ManagedTurnProvider, RtcBackend, RtcChannel, RtcFuture, RtcPeer, RtcRole, RtcSessionRequest,
+    RtcStreamTransport, SharedRtcBackend, StreamByteStats, UnavailableRtcBackend, WebrtcBackend,
 };
 
 use state::AuthState;
@@ -369,6 +370,7 @@ impl EngineInner {
             self.auth.clone(),
             self.shutdown_token.clone(),
             tx.clone(),
+            self.clock.clone(),
         );
         let handle = tokio::spawn(async move {
             actor.run(rx).await;

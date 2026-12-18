@@ -27,10 +27,13 @@ use mxcat_tcp::{
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use super::backend::{InboundEnrollment, InboundEvent, InboundProtocol, SharedBackend};
+use super::backend::{
+    InboundEnrollment, InboundEvent, InboundProtocol, SharedBackend, TurnCredentialsLease,
+};
 use super::control::{ControlMessage, validate_binding};
 use super::rtc::{
-    RtcPeer, RtcRole, RtcSessionRequest, RtcStreamTransport, SharedRtcBackend, StreamByteStats,
+    ManagedTurnProvider, RtcPeer, RtcRole, RtcSessionRequest, RtcStreamTransport, SharedRtcBackend,
+    StreamByteStats,
 };
 use super::state::{AuthState, PendingApproval};
 use super::{EngineError, ipc_error_from_core_code, proto};
@@ -143,6 +146,20 @@ pub enum SessionMsg {
         bytes_in: u64,
         bytes_out: u64,
     },
+    /// Initial Matrix TURN lease deadlines for refresh scheduling.
+    TurnScheduled {
+        session_id: CoreSessionId,
+        generation: CoreGeneration,
+        refresh_at_ms: u64,
+        expires_at_ms: u64,
+    },
+    /// Result of a TURN refresh; `None` deadlines stop further scheduling.
+    TurnRefreshed {
+        session_id: CoreSessionId,
+        generation: CoreGeneration,
+        refresh_at_ms: Option<u64>,
+        expires_at_ms: Option<u64>,
+    },
 }
 
 /// Commands delivered from the actor to one session driver.
@@ -173,6 +190,10 @@ pub enum SessionCmd {
         auth: AuthorizedSession,
         listener: ConnectorListener,
         config: SessionConfig,
+    },
+    /// Refresh Matrix TURN credentials before future allocations.
+    RefreshTurn {
+        now_ms: u64,
     },
     Close,
 }
@@ -248,6 +269,9 @@ struct SessionEntry {
     stats: (u32, u64, u64),
     reassembler: Option<SdpReassembler>,
     ice_batch: Option<IceBatchState>,
+    turn_refresh_at_ms: Option<u64>,
+    turn_expires_at_ms: Option<u64>,
+    turn_refresh_pending: bool,
 }
 
 struct PendingDiscovery {
@@ -286,6 +310,7 @@ pub struct Actor {
     auth: Arc<Mutex<AuthState>>,
     shutdown: CancellationToken,
     tx: mpsc::Sender<ActorMsg>,
+    clock: Arc<dyn mxcat_matrix::Clock>,
     started_at: tokio::time::Instant,
     last_tick_ms: u64,
     machine: SessionMachine,
@@ -315,6 +340,7 @@ impl Actor {
         auth: Arc<Mutex<AuthState>>,
         shutdown: CancellationToken,
         tx: mpsc::Sender<ActorMsg>,
+        clock: Arc<dyn mxcat_matrix::Clock>,
     ) -> Self {
         Self {
             backend,
@@ -322,6 +348,7 @@ impl Actor {
             auth,
             shutdown,
             tx,
+            clock,
             started_at: tokio::time::Instant::now(),
             last_tick_ms: 0,
             machine: SessionMachine::new(),
@@ -1128,6 +1155,9 @@ impl Actor {
                 stats: (0, 0, 0),
                 reassembler: None,
                 ice_batch: None,
+                turn_refresh_at_ms: None,
+                turn_expires_at_ms: None,
+                turn_refresh_pending: false,
             },
         );
         self.spawn_send_protocol(
@@ -1244,6 +1274,9 @@ impl Actor {
                 stats: (0, 0, 0),
                 reassembler: None,
                 ice_batch: None,
+                turn_refresh_at_ms: None,
+                turn_expires_at_ms: None,
+                turn_refresh_pending: false,
             },
         );
         let init = ConnectorInit {
@@ -1261,6 +1294,7 @@ impl Actor {
             self.rtc.clone(),
             self.tx.clone(),
             self.shutdown.child_token(),
+            self.clock.clone(),
             init,
             cmd_rx,
         );
@@ -1468,7 +1502,36 @@ impl Actor {
                 let _ = pending.reply.send(Ok(IpcResult::Discovered { services }));
             }
         }
+        self.schedule_turn_refreshes();
         self.apply_input(Input::Timer(TimerTick::Tick), None);
+    }
+
+    fn schedule_turn_refreshes(&mut self) {
+        let now_ms = self.clock.now_ms();
+        let due: Vec<CoreSessionId> = self
+            .sessions
+            .iter()
+            .filter(|(_, entry)| {
+                !entry.turn_refresh_pending
+                    && match (entry.turn_refresh_at_ms, entry.turn_expires_at_ms) {
+                        (Some(refresh_at_ms), _) => now_ms >= refresh_at_ms,
+                        (None, Some(expires_at_ms)) => now_ms >= expires_at_ms,
+                        (None, None) => false,
+                    }
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for session_id in due {
+            let Some(entry) = self.sessions.get_mut(&session_id) else {
+                continue;
+            };
+            let Some(tx) = &entry.cmd_tx else {
+                continue;
+            };
+            if tx.try_send(SessionCmd::RefreshTurn { now_ms }).is_ok() {
+                entry.turn_refresh_pending = true;
+            }
+        }
     }
 
     fn handle_discover(
@@ -1743,6 +1806,30 @@ impl Actor {
                         }
                         _ => self.update_listener_stats_after_remove(&job_id),
                     }
+                }
+            }
+            SessionMsg::TurnScheduled {
+                session_id,
+                generation: _,
+                refresh_at_ms,
+                expires_at_ms,
+            } => {
+                if let Some(entry) = self.sessions.get_mut(&session_id) {
+                    entry.turn_refresh_at_ms = Some(refresh_at_ms);
+                    entry.turn_expires_at_ms = Some(expires_at_ms);
+                    entry.turn_refresh_pending = false;
+                }
+            }
+            SessionMsg::TurnRefreshed {
+                session_id,
+                generation: _,
+                refresh_at_ms,
+                expires_at_ms,
+            } => {
+                if let Some(entry) = self.sessions.get_mut(&session_id) {
+                    entry.turn_refresh_at_ms = refresh_at_ms;
+                    entry.turn_expires_at_ms = expires_at_ms;
+                    entry.turn_refresh_pending = false;
                 }
             }
         }
@@ -2392,6 +2479,7 @@ impl Actor {
             self.rtc.clone(),
             self.tx.clone(),
             self.shutdown.child_token(),
+            self.clock.clone(),
             init,
             cmd_rx,
         );
@@ -2733,6 +2821,26 @@ fn spawn_inbound_driver(
     })
 }
 
+/// Retry cadence for ordinary Matrix TURN refresh after a transient failure.
+const TURN_REFRESH_RETRY_MS: u64 = 30_000;
+
+struct TurnSessionState {
+    provider: Arc<ManagedTurnProvider>,
+    lease: TurnCredentialsLease,
+    relay_only: bool,
+}
+
+struct CreatedRtcPeer {
+    peer: Arc<dyn RtcPeer>,
+    turn: Option<TurnSessionState>,
+}
+
+enum TurnRefreshOutcome {
+    Refreshed(TurnCredentialsLease),
+    Warning { retry_at_ms: u64 },
+    FailedClosed(String),
+}
+
 async fn create_rtc_peer(
     backend: &SharedBackend,
     rtc: &SharedRtcBackend,
@@ -2740,31 +2848,163 @@ async fn create_rtc_peer(
     session_id: &CoreSessionId,
     generation: CoreGeneration,
     ice: &core::IcePolicy,
-) -> Result<Arc<dyn RtcPeer>, EngineError> {
+    clock: &Arc<dyn mxcat_matrix::Clock>,
+) -> Result<CreatedRtcPeer, EngineError> {
     let network_policy = proto::rtc_network_policy(ice)?;
-    let turn_credentials = if ice.turn() == core::TurnMode::Matrix {
-        match backend.turn_credentials().await {
-            Ok(credentials) => Some(credentials),
+    let relay_only = ice.is_relay_only();
+    let mut turn = None;
+    if ice.turn() == core::TurnMode::Matrix {
+        let now_ms = clock.now_ms();
+        match backend.turn_lease(now_ms).await {
+            Ok(lease) if lease.is_expired(now_ms) => {
+                let detail = "Matrix TURN credentials expired before allocation";
+                if relay_only {
+                    return Err(EngineError::NoIcePath(detail.into()));
+                }
+                tracing::warn!("{detail}; continuing with configured local candidates");
+            }
+            Ok(lease) => {
+                let provider = Arc::new(ManagedTurnProvider::new(clock.clone(), lease.clone()));
+                turn = Some(TurnSessionState {
+                    provider,
+                    lease,
+                    relay_only,
+                });
+            }
             Err(error) => {
-                if ice.is_relay_only() {
+                if relay_only {
                     return Err(error);
                 }
                 tracing::warn!(%error, "Matrix TURN unavailable; continuing without relay");
-                None
             }
         }
-    } else {
-        None
-    };
+    }
     let request = RtcSessionRequest {
         role,
         session_id: session_id.to_string(),
         generation,
         network_policy,
         limits: mxcat_rtc::SessionLimits::default(),
-        turn_credentials,
+        turn_credentials: turn.as_ref().map(|turn| turn.lease.credentials.clone()),
+        turn_provider: turn
+            .as_ref()
+            .map(|turn| turn.provider.clone() as Arc<dyn mxcat_rtc::TurnCredentialProvider>),
     };
-    rtc.create_session(request).await
+    let peer = rtc.create_session(request).await?;
+    Ok(CreatedRtcPeer { peer, turn })
+}
+
+async fn refresh_turn_session(
+    backend: &SharedBackend,
+    peer: &Arc<dyn RtcPeer>,
+    turn: &TurnSessionState,
+    now_ms: u64,
+) -> TurnRefreshOutcome {
+    let lease = match backend.turn_lease(now_ms).await {
+        Ok(lease) if !lease.is_expired(now_ms) => lease,
+        Ok(_) => {
+            let reason = "Matrix TURN credentials expired".to_owned();
+            turn.provider.invalidate(reason.clone());
+            return handle_turn_refresh_failure(peer, turn, reason, now_ms).await;
+        }
+        Err(error) => {
+            let reason = format!("Matrix TURN refresh failed: {error}");
+            turn.provider.invalidate(reason.clone());
+            return handle_turn_refresh_failure(peer, turn, reason, now_ms).await;
+        }
+    };
+    turn.provider.update(lease.clone());
+    match peer.refresh_turn_credentials().await {
+        Ok(()) => TurnRefreshOutcome::Refreshed(lease),
+        Err(error) => {
+            let reason = format!("TURN refresh failed: {error}");
+            turn.provider.invalidate(reason.clone());
+            if turn.relay_only {
+                let _ = peer.close().await;
+                TurnRefreshOutcome::FailedClosed(format!("relay-only {reason}"))
+            } else {
+                tracing::warn!(
+                    %error,
+                    "Matrix TURN refresh failed; continuing with configured local candidates"
+                );
+                TurnRefreshOutcome::Warning {
+                    retry_at_ms: now_ms.saturating_add(TURN_REFRESH_RETRY_MS),
+                }
+            }
+        }
+    }
+}
+
+async fn handle_turn_refresh_failure(
+    peer: &Arc<dyn RtcPeer>,
+    turn: &TurnSessionState,
+    reason: String,
+    now_ms: u64,
+) -> TurnRefreshOutcome {
+    let rtc_result = peer.refresh_turn_credentials().await;
+    if turn.relay_only {
+        let _ = peer.close().await;
+        let detail = match rtc_result {
+            Ok(()) => reason,
+            Err(error) => format!("{reason} ({error})"),
+        };
+        return TurnRefreshOutcome::FailedClosed(format!("relay-only {detail}"));
+    }
+    if let Err(error) = rtc_result {
+        tracing::warn!(%error, "Matrix TURN refresh fallback warning");
+    }
+    tracing::warn!("{reason}; continuing with configured local candidates");
+    TurnRefreshOutcome::Warning {
+        retry_at_ms: now_ms.saturating_add(TURN_REFRESH_RETRY_MS),
+    }
+}
+
+async fn handle_refresh_turn_command(
+    backend: &SharedBackend,
+    peer: &Arc<dyn RtcPeer>,
+    turn_state: &mut Option<TurnSessionState>,
+    session_id: &CoreSessionId,
+    generation: CoreGeneration,
+    now_ms: u64,
+    tx: &SessionSender,
+) -> Option<String> {
+    let Some(turn) = turn_state.as_mut() else {
+        let _ = tx
+            .send(SessionMsg::TurnRefreshed {
+                session_id: session_id.clone(),
+                generation,
+                refresh_at_ms: None,
+                expires_at_ms: None,
+            })
+            .await;
+        return None;
+    };
+    match refresh_turn_session(backend, peer, turn, now_ms).await {
+        TurnRefreshOutcome::Refreshed(lease) => {
+            turn.lease = lease.clone();
+            let _ = tx
+                .send(SessionMsg::TurnRefreshed {
+                    session_id: session_id.clone(),
+                    generation,
+                    refresh_at_ms: Some(lease.refresh_at_ms),
+                    expires_at_ms: Some(lease.expires_at_ms),
+                })
+                .await;
+            None
+        }
+        TurnRefreshOutcome::Warning { retry_at_ms } => {
+            let _ = tx
+                .send(SessionMsg::TurnRefreshed {
+                    session_id: session_id.clone(),
+                    generation,
+                    refresh_at_ms: Some(retry_at_ms),
+                    expires_at_ms: Some(turn.lease.expires_at_ms),
+                })
+                .await;
+            None
+        }
+        TurnRefreshOutcome::FailedClosed(detail) => Some(detail),
+    }
 }
 
 async fn send_control(
@@ -2888,11 +3128,12 @@ fn spawn_connector_driver(
     rtc: SharedRtcBackend,
     tx: mpsc::Sender<ActorMsg>,
     shutdown: CancellationToken,
+    clock: Arc<dyn mxcat_matrix::Clock>,
     init: ConnectorInit,
     cmd_rx: mpsc::Receiver<SessionCmd>,
 ) {
     tokio::spawn(async move {
-        run_connector_driver(backend, rtc, tx, shutdown, init, cmd_rx).await;
+        run_connector_driver(backend, rtc, tx, shutdown, clock, init, cmd_rx).await;
     });
 }
 
@@ -2901,6 +3142,7 @@ async fn run_connector_driver(
     rtc: SharedRtcBackend,
     tx: mpsc::Sender<ActorMsg>,
     shutdown: CancellationToken,
+    clock: Arc<dyn mxcat_matrix::Clock>,
     init: ConnectorInit,
     mut cmd_rx: mpsc::Receiver<SessionCmd>,
 ) {
@@ -2920,22 +3162,25 @@ async fn run_connector_driver(
                 .await;
         }
     };
-    let peer = match create_rtc_peer(
+    let created = match create_rtc_peer(
         &backend,
         &rtc,
         RtcRole::Connector,
         &session_id,
         generation,
         &init.ice,
+        &clock,
     )
     .await
     {
-        Ok(peer) => peer,
+        Ok(created) => created,
         Err(error) => {
             fail(&tx, session_id.clone(), error.to_string()).await;
             return;
         }
     };
+    let peer = created.peer;
+    let mut turn_state = created.turn;
     let offer = match peer.create_offer().await {
         Ok(offer) => offer,
         Err(error) => {
@@ -3166,6 +3411,16 @@ async fn run_connector_driver(
         let _ = peer.close().await;
         return;
     }
+    if let Some(turn) = &turn_state {
+        let _ = tx
+            .send(SessionMsg::TurnScheduled {
+                session_id: session_id.clone(),
+                generation,
+                refresh_at_ms: turn.lease.refresh_at_ms,
+                expires_at_ms: turn.lease.expires_at_ms,
+            })
+            .await;
+    }
     let stats = Arc::new(StreamByteStats::default());
     let mut tcp_session: Option<Arc<ConnectorSession>> = None;
     let mut session_watcher: Option<tokio::task::JoinHandle<()>> = None;
@@ -3223,6 +3478,22 @@ async fn run_connector_driver(
                 Some(SessionCmd::SendPong { nonce }) => {
                     if let Ok(message) = ControlMessage::heartbeat(true, &session_id, generation, &nonce) {
                         let _ = send_control(&control, &message).await;
+                    }
+                }
+                Some(SessionCmd::RefreshTurn { now_ms }) => {
+                    if let Some(detail) = handle_refresh_turn_command(
+                        &backend,
+                        &peer,
+                        &mut turn_state,
+                        &session_id,
+                        generation,
+                        now_ms,
+                        &tx,
+                    )
+                    .await
+                    {
+                        fail(&tx, session_id.clone(), detail).await;
+                        break;
                     }
                 }
                 Some(_) => {}
@@ -3319,11 +3590,12 @@ fn spawn_listener_driver(
     rtc: SharedRtcBackend,
     tx: mpsc::Sender<ActorMsg>,
     shutdown: CancellationToken,
+    clock: Arc<dyn mxcat_matrix::Clock>,
     init: ListenerInit,
     cmd_rx: mpsc::Receiver<SessionCmd>,
 ) {
     tokio::spawn(async move {
-        run_listener_driver(backend, rtc, tx, shutdown, init, cmd_rx).await;
+        run_listener_driver(backend, rtc, tx, shutdown, clock, init, cmd_rx).await;
     });
 }
 
@@ -3332,6 +3604,7 @@ async fn run_listener_driver(
     rtc: SharedRtcBackend,
     tx: mpsc::Sender<ActorMsg>,
     shutdown: CancellationToken,
+    clock: Arc<dyn mxcat_matrix::Clock>,
     init: ListenerInit,
     mut cmd_rx: mpsc::Receiver<SessionCmd>,
 ) {
@@ -3351,22 +3624,25 @@ async fn run_listener_driver(
                 .await;
         }
     };
-    let peer = match create_rtc_peer(
+    let created = match create_rtc_peer(
         &backend,
         &rtc,
         RtcRole::Listener,
         &session_id,
         generation,
         &init.ice,
+        &clock,
     )
     .await
     {
-        Ok(peer) => peer,
+        Ok(created) => created,
         Err(error) => {
             fail(&tx, session_id.clone(), error.to_string()).await;
             return;
         }
     };
+    let peer = created.peer;
+    let mut turn_state = created.turn;
     let remote = mxcat_rtc::RemoteDescription {
         version: mxcat_rtc::SIGNAL_VERSION,
         generation: mxcat_rtc::Generation::new(generation.get()),
@@ -3649,6 +3925,16 @@ async fn run_listener_driver(
         let _ = peer.close().await;
         return;
     }
+    if let Some(turn) = &turn_state {
+        let _ = tx
+            .send(SessionMsg::TurnScheduled {
+                session_id: session_id.clone(),
+                generation,
+                refresh_at_ms: turn.lease.refresh_at_ms,
+                expires_at_ms: turn.lease.expires_at_ms,
+            })
+            .await;
+    }
     let stats = Arc::new(StreamByteStats::default());
     let transport: Arc<dyn mxcat_tcp::StreamTransport> =
         Arc::new(RtcStreamTransport::new(peer.clone(), stats.clone()));
@@ -3699,6 +3985,22 @@ async fn run_listener_driver(
                     }
                 }
                 Some(SessionCmd::Close) | None => break,
+                Some(SessionCmd::RefreshTurn { now_ms }) => {
+                    if let Some(detail) = handle_refresh_turn_command(
+                        &backend,
+                        &peer,
+                        &mut turn_state,
+                        &session_id,
+                        generation,
+                        now_ms,
+                        &tx,
+                    )
+                    .await
+                    {
+                        fail(&tx, session_id.clone(), detail).await;
+                        break;
+                    }
+                }
                 Some(_) => {}
             },
             received = control.recv() => match received {

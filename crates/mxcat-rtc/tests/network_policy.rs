@@ -392,6 +392,43 @@ fn relay_only_suppresses_stun_and_fails_closed() {
 }
 
 #[test]
+fn local_stun_policy_is_preserved_when_matrix_turn_refresh_fails() {
+    let policy = NetworkPolicy::from_stun_uris(
+        ["stun:stun.internal.example:3478"],
+        TurnMode::Matrix,
+        false,
+        IpFamily::Any,
+    )
+    .unwrap();
+    let failing = Arc::new(CountingProvider {
+        calls: AtomicUsize::new(0),
+        result: Err(TurnProviderError::new("expired credentials")),
+    });
+    let resolved = policy.resolve_ice_servers(Some(failing.as_ref())).unwrap();
+    assert_eq!(resolved.servers.len(), 1);
+    assert_eq!(
+        resolved.servers[0].urls,
+        vec!["stun:stun.internal.example:3478".to_owned()]
+    );
+    assert!(!resolved.uses_relay());
+    assert_eq!(resolved.warnings.len(), 1);
+
+    let working = Arc::new(CountingProvider {
+        calls: AtomicUsize::new(0),
+        result: Ok(turn_credentials(&[
+            "turns:turn.example.org:5349?transport=tcp",
+        ])),
+    });
+    let resolved = policy.resolve_ice_servers(Some(working.as_ref())).unwrap();
+    assert_eq!(resolved.servers.len(), 2);
+    assert_eq!(
+        resolved.servers[0].urls,
+        vec!["stun:stun.internal.example:3478".to_owned()]
+    );
+    assert!(resolved.uses_relay());
+}
+
+#[test]
 fn credentials_debug_is_redacted() {
     let creds = turn_credentials(&["turn:turn.example.org:3478?transport=udp"]);
     let text = format!("{creds:?}");

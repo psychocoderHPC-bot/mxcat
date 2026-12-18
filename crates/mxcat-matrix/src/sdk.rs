@@ -162,6 +162,7 @@ pub struct SdkConfig {
     pub server_name: ServerName,
     pub state_dir: PathBuf,
     passphrase: SecretString,
+    homeserver_override: Option<ResolvedHomeserver>,
 }
 
 impl std::fmt::Debug for SdkConfig {
@@ -170,6 +171,13 @@ impl std::fmt::Debug for SdkConfig {
             .field("server_name", &self.server_name)
             .field("state_dir", &self.state_dir)
             .field("passphrase", &self.passphrase)
+            .field(
+                "homeserver_override",
+                &self
+                    .homeserver_override
+                    .as_ref()
+                    .map(ResolvedHomeserver::base_url),
+            )
             .finish()
     }
 }
@@ -188,8 +196,43 @@ impl SdkConfig {
             server_name,
             state_dir: state_dir.into(),
             passphrase: SecretString::new(passphrase.to_owned()),
+            homeserver_override: None,
         })
     }
+
+    /// Sets a validated explicit HTTPS homeserver base-URL override.
+    ///
+    /// The override skips the well-known lookup, must use HTTPS without
+    /// credentials/query/fragment, and must stay within the Matrix server-name
+    /// domain. All credentials are then sent only to this approved base URL.
+    pub fn with_homeserver_override(mut self, base_url: &str) -> Result<Self, SdkError> {
+        let resolved = identity::resolve_explicit_homeserver(&self.server_name, base_url)
+            .map_err(SdkError::Identity)?;
+        self.homeserver_override = Some(resolved);
+        Ok(self)
+    }
+
+    /// The validated explicit homeserver override, when configured.
+    #[must_use]
+    pub fn homeserver_override(&self) -> Option<&ResolvedHomeserver> {
+        self.homeserver_override.as_ref()
+    }
+}
+
+/// Selects the effective homeserver for a configuration.
+///
+/// An explicit validated override is returned without any network or well-known
+/// request. Otherwise the default well-known resolution is used.
+pub async fn resolve_config_homeserver(config: &SdkConfig) -> Result<ResolvedHomeserver, SdkError> {
+    if let Some(override_url) = &config.homeserver_override {
+        if override_url.server_name() != &config.server_name {
+            return Err(SdkError::Identity(IdentityError::HomeserverServerMismatch));
+        }
+        // Revalidate because `ResolvedHomeserver` supports deserialization.
+        return identity::resolve_explicit_homeserver(&config.server_name, override_url.base_url())
+            .map_err(SdkError::Identity);
+    }
+    resolve_homeserver(&config.server_name).await
 }
 
 /// Builds the exact classic sync filter for the privacy policy.
@@ -284,7 +327,7 @@ impl SdkMatrix {
     /// Builds a client with the encrypted sqlite store and minimal privacy
     /// settings. This does not start sync.
     pub async fn connect(config: &SdkConfig) -> Result<Self, SdkError> {
-        let homeserver = resolve_homeserver(&config.server_name).await?;
+        let homeserver = resolve_config_homeserver(config).await?;
         ensure_private_directory(&config.state_dir)?;
         let secure_store = open_secure_store(config)?;
         let store_key = match secure_store.load("sdk-store-key")? {
@@ -320,6 +363,12 @@ impl SdkMatrix {
             .build()
             .await
             .map_err(|err| SdkError::Build(err.to_string().chars().take(120).collect()))?;
+        let effective = client.homeserver();
+        if effective.as_str().trim_end_matches('/') != homeserver.base_url() {
+            return Err(SdkError::Build(
+                "SDK client homeserver does not match the approved base URL".into(),
+            ));
+        }
         harden_private_tree(&store_path)?;
         Ok(Self { client, homeserver })
     }
@@ -358,6 +407,7 @@ impl SdkMatrix {
             inner,
             client: self.client.clone(),
             expected_user,
+            homeserver: self.homeserver.base_url().to_owned(),
         })
     }
 
@@ -386,6 +436,7 @@ impl SdkMatrix {
             url: data.url.to_string(),
             state: data.state,
             expected_user,
+            homeserver: self.homeserver.base_url().to_owned(),
         })
     }
 
@@ -801,6 +852,7 @@ pub struct SdkDeviceCodeLogin {
     inner: DeviceCodeLogin,
     client: Client,
     expected_user: Option<UserId>,
+    homeserver: String,
 }
 
 impl SdkDeviceCodeLogin {
@@ -881,12 +933,7 @@ impl SdkDeviceCodeLogin {
         let credentials = Credentials {
             user_id: whoami.user_id.clone(),
             device_id: whoami.device_id.clone().ok_or(SdkError::AccountMismatch)?,
-            homeserver: self
-                .client
-                .homeserver()
-                .as_str()
-                .trim_end_matches('/')
-                .to_owned(),
+            homeserver: self.homeserver.clone(),
             access_token: session.user.tokens.access_token.clone(),
             refresh_token: session.user.tokens.refresh_token.clone(),
             oauth_session_json: Some(session_json),
@@ -906,6 +953,7 @@ pub struct SdkBrowserPkceLogin {
     url: String,
     state: matrix_sdk::authentication::oauth::CsrfToken,
     expected_user: Option<UserId>,
+    homeserver: String,
 }
 
 impl std::fmt::Debug for SdkBrowserPkceLogin {
@@ -976,12 +1024,7 @@ impl SdkBrowserPkceLogin {
         let credentials = Credentials {
             user_id: whoami.user_id.clone(),
             device_id: whoami.device_id.clone().ok_or(SdkError::AccountMismatch)?,
-            homeserver: self
-                .client
-                .homeserver()
-                .as_str()
-                .trim_end_matches('/')
-                .to_owned(),
+            homeserver: self.homeserver.clone(),
             access_token: session.user.tokens.access_token.clone(),
             refresh_token: session.user.tokens.refresh_token.clone(),
             oauth_session_json: Some(session_json),
@@ -1153,6 +1196,56 @@ mod tests {
             service.receive_protocol(&directory, cleartext, 1_000),
             Err(RejectReason::Cleartext)
         );
+    }
+
+    #[tokio::test]
+    async fn sdk_config_explicit_homeserver_override_validates_and_skips_well_known() {
+        let server = ServerName::parse("example.org").unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "mxcat-sdk-config-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let config = SdkConfig::new(server.clone(), &dir, "integration-passphrase").unwrap();
+        assert!(config.homeserver_override().is_none());
+        let config = config
+            .with_homeserver_override("https://matrix.example.org:8448/base/")
+            .unwrap();
+        assert_eq!(
+            config.homeserver_override().unwrap().base_url(),
+            "https://matrix.example.org:8448/base"
+        );
+        assert_eq!(
+            config.homeserver_override().unwrap().authority(),
+            "matrix.example.org:8448"
+        );
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("integration-passphrase"));
+        assert!(debug.contains("https://matrix.example.org:8448/base"));
+        // No well-known or network request is performed for an explicit override.
+        let resolved = resolve_config_homeserver(&config).await.unwrap();
+        assert_eq!(resolved.base_url(), "https://matrix.example.org:8448/base");
+        assert_eq!(resolved.authority(), "matrix.example.org:8448");
+
+        // Cleartext, malformed and wrong-host overrides are rejected.
+        let base = SdkConfig::new(server.clone(), &dir, "integration-passphrase").unwrap();
+        for bad in [
+            "http://matrix.example.org",
+            "https://user:pass@matrix.example.org",
+            "https://matrix.example.org/?x=1",
+            "https://matrix.example.org/#frag",
+            "https://evil.example.com",
+            "https://notexample.org",
+            "https://example.org.evil.com",
+        ] {
+            assert!(
+                base.clone().with_homeserver_override(bad).is_err(),
+                "{bad} must be rejected"
+            );
+        }
     }
 
     #[test]

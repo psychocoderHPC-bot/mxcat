@@ -11,10 +11,11 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use mxcat_protocol::codec::{Frame, NegotiatedLimits};
+use mxcat_rtc::TurnCredentialProvider;
 use mxcat_tcp::{
     BoxFuture, DEFAULT_FRAME_QUEUE_CAPACITY, StreamChannel, StreamTransport, TransportError,
     parse_stream_label, stream_label,
@@ -24,6 +25,81 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use super::EngineError;
+use super::backend::TurnCredentialsLease;
+
+/// Time-bounded TURN credential provider shared with the RTC adapter.
+///
+/// The injected clock is checked on every provider lookup so expired or
+/// invalidated credentials are rejected before future ICE allocations. The
+/// session scheduler updates the lease before expiry and invalidates on a
+/// failed refresh.
+pub struct ManagedTurnProvider {
+    clock: Arc<dyn mxcat_matrix::Clock>,
+    state: Mutex<ManagedTurnState>,
+}
+
+struct ManagedTurnState {
+    lease: TurnCredentialsLease,
+    rejection: Option<String>,
+}
+
+impl ManagedTurnProvider {
+    /// Creates a provider from an accepted, unexpired lease.
+    #[must_use]
+    pub fn new(clock: Arc<dyn mxcat_matrix::Clock>, lease: TurnCredentialsLease) -> Self {
+        Self {
+            clock,
+            state: Mutex::new(ManagedTurnState {
+                lease,
+                rejection: None,
+            }),
+        }
+    }
+
+    /// Installs refreshed credentials.
+    pub fn update(&self, lease: TurnCredentialsLease) {
+        let mut state = self.state.lock().expect("turn provider mutex");
+        state.lease = lease;
+        state.rejection = None;
+    }
+
+    /// Rejects the current credentials after a failed or expired refresh.
+    pub fn invalidate(&self, reason: impl Into<String>) {
+        self.state.lock().expect("turn provider mutex").rejection = Some(reason.into());
+    }
+
+    /// Current lease snapshot for diagnostics/tests.
+    #[must_use]
+    pub fn current_lease(&self) -> TurnCredentialsLease {
+        self.state
+            .lock()
+            .expect("turn provider mutex")
+            .lease
+            .clone()
+    }
+
+    /// Whether credentials are currently rejected or expired at clock time.
+    #[must_use]
+    pub fn is_usable(&self) -> bool {
+        self.credentials().is_ok()
+    }
+}
+
+impl mxcat_rtc::TurnCredentialProvider for ManagedTurnProvider {
+    fn credentials(&self) -> Result<mxcat_rtc::TurnCredentials, mxcat_rtc::TurnProviderError> {
+        let now_ms = self.clock.now_ms();
+        let state = self.state.lock().expect("turn provider mutex");
+        if let Some(reason) = &state.rejection {
+            return Err(mxcat_rtc::TurnProviderError::new(reason.clone()));
+        }
+        if state.lease.is_expired(now_ms) {
+            return Err(mxcat_rtc::TurnProviderError::new(
+                "Matrix TURN credentials expired",
+            ));
+        }
+        Ok(state.lease.credentials.clone())
+    }
+}
 
 /// Boxed RTC future.
 pub type RtcFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, EngineError>> + Send + 'a>>;
@@ -52,6 +128,8 @@ pub struct RtcSessionRequest {
     pub limits: mxcat_rtc::SessionLimits,
     /// Optional Matrix TURN credentials fetched before allocation.
     pub turn_credentials: Option<mxcat_rtc::TurnCredentials>,
+    /// Optional refresh-aware Matrix TURN provider shared with the RTC adapter.
+    pub turn_provider: Option<Arc<dyn mxcat_rtc::TurnCredentialProvider>>,
 }
 
 /// Ordered reliable data channel boundary.
@@ -110,6 +188,13 @@ pub trait RtcPeer: Send + Sync {
 
     /// Selected path classification (`direct`, `relay` or `unknown`).
     fn path_kind<'a>(&'a self) -> RtcFuture<'a, String>;
+
+    /// Refresh TURN credentials before future ICE allocations.
+    ///
+    /// The default keeps loopback/fake peers that do not use TURN unchanged.
+    fn refresh_turn_credentials<'a>(&'a self) -> RtcFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
 
     /// Close the peer connection and release reservations.
     fn close<'a>(&'a self) -> RtcFuture<'a, ()>;
@@ -394,7 +479,9 @@ mod webrtc_impl {
         let rtc_generation = mxcat_rtc::Generation::new(request.generation.get());
         let mut config =
             AdapterConfig::new(rtc_generation, request.network_policy).with_limits(request.limits);
-        if let Some(credentials) = request.turn_credentials {
+        if let Some(provider) = request.turn_provider {
+            config = config.with_turn_provider(provider);
+        } else if let Some(credentials) = request.turn_credentials {
             config = config.with_turn_provider(Arc::new(StaticTurnProvider { credentials }));
         }
         let session = match request.role {
@@ -572,8 +659,85 @@ mod webrtc_impl {
             })
         }
 
+        fn refresh_turn_credentials<'a>(&'a self) -> RtcFuture<'a, ()> {
+            Box::pin(async move {
+                self.session
+                    .refresh_turn_credentials()
+                    .await
+                    .map_err(map_rtc_error)
+            })
+        }
+
         fn close<'a>(&'a self) -> RtcFuture<'a, ()> {
             Box::pin(async move { self.session.close().await.map_err(map_rtc_error) })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+    use std::time::Duration;
+
+    struct TestClock {
+        now_ms: AtomicU64,
+    }
+
+    impl TestClock {
+        fn new(now_ms: u64) -> Arc<Self> {
+            Arc::new(Self {
+                now_ms: AtomicU64::new(now_ms),
+            })
+        }
+
+        fn set(&self, now_ms: u64) {
+            self.now_ms.store(now_ms, Ordering::SeqCst);
+        }
+    }
+
+    impl mxcat_matrix::Clock for TestClock {
+        fn now_ms(&self) -> u64 {
+            self.now_ms.load(Ordering::SeqCst)
+        }
+    }
+
+    fn lease(now_ms: u64, ttl_ms: u64, username: &str) -> TurnCredentialsLease {
+        let credentials = mxcat_rtc::TurnCredentials::new(
+            ["turn:127.0.0.1:3478?transport=udp"],
+            username,
+            "secret",
+            Duration::from_millis(ttl_ms),
+        );
+        TurnCredentialsLease::new(credentials, now_ms)
+    }
+
+    #[test]
+    fn managed_turn_provider_refreshes_before_expiry_and_rejects_expired_or_invalidated() {
+        let clock = TestClock::new(1_000);
+        let first = lease(1_000, 120_000, "turn-user-1");
+        assert_eq!(first.refresh_at_ms, 91_000);
+        assert_eq!(first.expires_at_ms, 121_000);
+        let provider = ManagedTurnProvider::new(clock.clone(), first);
+        assert!(provider.credentials().is_ok());
+        assert!(provider.is_usable());
+
+        clock.set(90_999);
+        assert!(provider.credentials().is_ok());
+
+        provider.update(lease(120_999, 10_000, "turn-user-2"));
+        clock.set(130_998);
+        assert!(provider.credentials().is_ok());
+        clock.set(130_999);
+        let error = provider.credentials().unwrap_err();
+        assert!(error.message.contains("expired"), "{error}");
+        assert!(!provider.is_usable());
+
+        provider.update(lease(130_999, 60_000, "turn-user-3"));
+        assert!(provider.credentials().is_ok());
+        provider.invalidate("Matrix TURN refresh failed: down");
+        let error = provider.credentials().unwrap_err();
+        assert!(error.message.contains("refresh failed"), "{error}");
+        assert!(!provider.is_usable());
     }
 }

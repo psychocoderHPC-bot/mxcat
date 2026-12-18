@@ -334,6 +334,11 @@ pub struct TurnLease {
 }
 
 impl TurnLease {
+    /// Validates a wire response and creates a lease starting at `now_ms`.
+    pub fn from_wire(wire: TurnServerWire, now_ms: u64) -> Result<Self, TurnError> {
+        Ok(Self::new(TurnCredentials::from_wire(wire)?, now_ms))
+    }
+
     /// Creates a lease starting at `now_ms`.
     #[must_use]
     pub fn new(credentials: TurnCredentials, now_ms: u64) -> Self {

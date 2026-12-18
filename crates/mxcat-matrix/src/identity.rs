@@ -192,6 +192,8 @@ pub enum IdentityError {
     InvalidDeviceKey,
     #[error("homeserver URL must use HTTPS without credentials, query or fragment")]
     InvalidHomeserverUrl,
+    #[error("explicit homeserver URL authority does not match the Matrix server name")]
+    HomeserverServerMismatch,
     #[error("well-known response does not contain m.homeserver.base_url")]
     MissingHomeserverBaseUrl,
     #[error("well-known or metadata response is malformed")]
@@ -223,6 +225,7 @@ pub enum IdentityError {
 struct ParsedHttpsUrl {
     authority: String,
     normalized: String,
+    host: String,
 }
 
 fn parse_https_url(input: &str) -> Result<ParsedHttpsUrl, IdentityError> {
@@ -259,7 +262,8 @@ fn parse_https_url(input: &str) -> Result<ParsedHttpsUrl, IdentityError> {
     }
     let trimmed_path = path.trim_end_matches('/');
     normalized.push_str(trimmed_path);
-    let mut display_authority = host.to_ascii_lowercase();
+    let host = host.to_ascii_lowercase();
+    let mut display_authority = host.clone();
     if let Some(port) = port {
         display_authority.push(':');
         display_authority.push_str(&port.to_string());
@@ -267,6 +271,7 @@ fn parse_https_url(input: &str) -> Result<ParsedHttpsUrl, IdentityError> {
     Ok(ParsedHttpsUrl {
         authority: display_authority,
         normalized,
+        host,
     })
 }
 
@@ -352,6 +357,65 @@ impl ResolvedHomeserver {
     pub fn authority(&self) -> &str {
         &self.authority
     }
+}
+
+/// Extracts the host authority from a Matrix server name.
+///
+/// Matrix server names may include an explicit port, for example
+/// `example.org:8448` or `[2001:db8::1]:8448`.
+fn server_name_host(server: &ServerName) -> String {
+    let text = server.as_str();
+    if let Some(stripped) = text.strip_prefix('[')
+        && let Some(end) = stripped.find(']')
+    {
+        return text[..end + 2].to_ascii_lowercase();
+    }
+    if let Some((host, port)) = text.rsplit_once(':')
+        && !host.contains(':')
+        && !port.is_empty()
+        && port.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return host.to_ascii_lowercase();
+    }
+    text.to_ascii_lowercase()
+}
+
+/// Whether an explicit HTTPS base-URL host belongs to the Matrix server name.
+///
+/// The host must equal the server-name host or be a subdomain beneath it.
+/// Ports, paths, scheme and TLS validation are handled by [`parse_https_url`].
+fn host_matches_server(host: &str, server: &ServerName) -> bool {
+    let host = host.to_ascii_lowercase();
+    let server_host = server_name_host(server);
+    if host == server_host {
+        return true;
+    }
+    if server_host.starts_with('[') || server_host.is_empty() {
+        return false;
+    }
+    host.len() > server_host.len()
+        && host.ends_with(&format!(".{server_host}"))
+        && !host.starts_with('.')
+}
+
+/// Validates an explicit HTTPS homeserver base-URL override for `server`.
+///
+/// No network or well-known request is performed. Cleartext URLs, credentials,
+/// query or fragment components, invalid authorities and hosts outside the
+/// Matrix server-name domain are rejected.
+pub fn resolve_explicit_homeserver(
+    server: &ServerName,
+    base_url: &str,
+) -> Result<ResolvedHomeserver, IdentityError> {
+    let parsed = parse_https_url(base_url)?;
+    if !host_matches_server(&parsed.host, server) {
+        return Err(IdentityError::HomeserverServerMismatch);
+    }
+    Ok(ResolvedHomeserver {
+        server_name: server.clone(),
+        base_url: parsed.normalized,
+        authority: parsed.authority,
+    })
 }
 
 /// Builds the well-known URL for a server name.
@@ -1587,6 +1651,60 @@ mod tests {
                 r#"{"m.homeserver":{"base_url":"https://user:pass@example.org"}}"#
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn explicit_homeserver_override_requires_https_and_matching_authority() {
+        let server = ServerName::parse("example.org").unwrap();
+        let resolved =
+            resolve_explicit_homeserver(&server, "https://matrix.example.org:8448/base/").unwrap();
+        assert_eq!(resolved.server_name(), &server);
+        assert_eq!(resolved.base_url(), "https://matrix.example.org:8448/base");
+        assert_eq!(resolved.authority(), "matrix.example.org:8448");
+        assert_eq!(
+            resolve_explicit_homeserver(&server, "https://EXAMPLE.ORG/")
+                .unwrap()
+                .authority(),
+            "example.org"
+        );
+        let port_server = ServerName::parse("example.org:8448").unwrap();
+        assert_eq!(
+            resolve_explicit_homeserver(&port_server, "https://matrix.example.org:9443")
+                .unwrap()
+                .authority(),
+            "matrix.example.org:9443"
+        );
+        let v6_server = ServerName::parse("[2001:db8::1]:8448").unwrap();
+        assert_eq!(
+            resolve_explicit_homeserver(&v6_server, "https://[2001:db8::1]:8448")
+                .unwrap()
+                .authority(),
+            "[2001:db8::1]:8448"
+        );
+        for (server, url) in [
+            ("example.org", "http://matrix.example.org"),
+            ("example.org", "https://user:pass@matrix.example.org"),
+            ("example.org", "https://matrix.example.org/?query=1"),
+            ("example.org", "https://matrix.example.org/#fragment"),
+            ("example.org", "https://matrix.example.org:0"),
+            ("example.org", "https://matrix.example.org:99999"),
+            ("example.org", "not-a-url"),
+            ("example.org", "https://evil.example.com"),
+            ("example.org", "https://notexample.org"),
+            ("example.org", "https://example.org.evil.com"),
+            ("example.org", "https://.example.org"),
+            ("[2001:db8::1]", "https://[2001:db8::2]"),
+        ] {
+            let server = ServerName::parse(server).unwrap();
+            assert!(
+                resolve_explicit_homeserver(&server, url).is_err(),
+                "{url} must be rejected for {server}"
+            );
+        }
+        assert_eq!(
+            resolve_explicit_homeserver(&server, "https://evil.example.com"),
+            Err(IdentityError::HomeserverServerMismatch)
         );
     }
 

@@ -178,18 +178,82 @@ pub enum RefreshOutcome {
     },
 }
 
-/// Validates an explicit homeserver base URL through the Matrix identity
-/// well-known parser without any network access. Only HTTPS URLs without
-/// credentials, query or fragment are accepted.
+/// Time-bounded Matrix TURN credentials used by the runtime RTC scheduler.
+///
+/// Deadlines mirror `mxcat-matrix::turn::TurnLease` so refresh happens before
+/// expiry and expired credentials are rejected before any future allocation.
+#[derive(Clone, Debug)]
+pub struct TurnCredentialsLease {
+    /// In-memory credentials passed to the RTC adapter.
+    pub credentials: mxcat_rtc::TurnCredentials,
+    /// Issue timestamp in milliseconds from the injected runtime clock.
+    pub issued_at_ms: u64,
+    /// Expiry timestamp in milliseconds.
+    pub expires_at_ms: u64,
+    /// Timestamp when a refresh should be attempted before expiry.
+    pub refresh_at_ms: u64,
+}
+
+impl TurnCredentialsLease {
+    /// Builds a lease from credentials using the Matrix refresh margin.
+    #[must_use]
+    pub fn new(credentials: mxcat_rtc::TurnCredentials, now_ms: u64) -> Self {
+        let ttl_ms = u64::try_from(credentials.ttl.as_millis()).unwrap_or(u64::MAX);
+        let expires_at_ms = now_ms.saturating_add(ttl_ms);
+        let margin = (ttl_ms / 4).min(mxcat_matrix::turn::TURN_REFRESH_MARGIN_MS);
+        let refresh_at_ms = expires_at_ms.saturating_sub(margin);
+        Self {
+            credentials,
+            issued_at_ms: now_ms,
+            expires_at_ms,
+            refresh_at_ms,
+        }
+    }
+
+    /// Builds a lease from explicit deadlines (for scripted/test backends).
+    #[must_use]
+    pub fn from_deadlines(
+        credentials: mxcat_rtc::TurnCredentials,
+        issued_at_ms: u64,
+        expires_at_ms: u64,
+        refresh_at_ms: u64,
+    ) -> Self {
+        Self {
+            credentials,
+            issued_at_ms,
+            expires_at_ms,
+            refresh_at_ms,
+        }
+    }
+
+    /// Whether the credentials are expired at `now_ms`.
+    #[must_use]
+    pub fn is_expired(&self, now_ms: u64) -> bool {
+        now_ms >= self.expires_at_ms
+    }
+
+    /// Whether a future allocation must refresh first at `now_ms`.
+    #[must_use]
+    pub fn needs_refresh(&self, now_ms: u64) -> bool {
+        now_ms >= self.refresh_at_ms
+    }
+
+    /// Remaining validity at `now_ms`.
+    #[must_use]
+    pub fn remaining_ms(&self, now_ms: u64) -> u64 {
+        self.expires_at_ms.saturating_sub(now_ms)
+    }
+}
+
+/// Validates an explicit homeserver base URL without any network access.
+///
+/// Only HTTPS URLs without credentials, query or fragment are accepted, and
+/// the URL authority must belong to the Matrix server-name domain.
 pub fn validate_homeserver_override(
     server: &ServerName,
     raw: &str,
 ) -> Result<ResolvedHomeserver, EngineError> {
-    let body = serde_json::json!({
-        "m.homeserver": {"base_url": raw}
-    })
-    .to_string();
-    mxcat_matrix::identity::parse_well_known(server, &body)
+    mxcat_matrix::identity::resolve_explicit_homeserver(server, raw)
         .map_err(|err| EngineError::InvalidRequest(format!("invalid homeserver URL: {err}")))
 }
 
@@ -298,6 +362,17 @@ pub trait MatrixBackend: Send + Sync {
 
     /// Fetch in-memory Matrix TURN credentials for the current session.
     fn turn_credentials<'a>(&'a self) -> BackendFuture<'a, mxcat_rtc::TurnCredentials>;
+
+    /// Fetch Matrix TURN credentials with lease/refresh deadlines.
+    ///
+    /// Test backends that only implement [`Self::turn_credentials`] inherit a
+    /// lease derived from the credentials TTL and `now_ms`.
+    fn turn_lease<'a>(&'a self, now_ms: u64) -> BackendFuture<'a, TurnCredentialsLease> {
+        Box::pin(async move {
+            let credentials = self.turn_credentials().await?;
+            Ok(TurnCredentialsLease::new(credentials, now_ms))
+        })
+    }
 
     /// Synthesize local approval state into the backend's pinned directory.
     fn sync_approvals<'a>(&'a self, _approvals: &'a ApprovalState) -> BackendFuture<'a, ()> {
@@ -538,6 +613,22 @@ impl MatrixBackend for ProductionMatrixBackend {
         }
     }
 
+    fn turn_lease<'a>(&'a self, now_ms: u64) -> BackendFuture<'a, TurnCredentialsLease> {
+        #[cfg(feature = "matrix-sdk")]
+        {
+            self.inner.turn_lease(now_ms)
+        }
+        #[cfg(not(feature = "matrix-sdk"))]
+        {
+            let _ = now_ms;
+            Box::pin(async {
+                Err(EngineError::BackendUnavailable(
+                    "matrix-sdk feature is not enabled".into(),
+                ))
+            })
+        }
+    }
+
     fn sync_approvals<'a>(&'a self, approvals: &'a ApprovalState) -> BackendFuture<'a, ()> {
         #[cfg(feature = "matrix-sdk")]
         {
@@ -609,7 +700,7 @@ mod production {
     use super::{
         BackendFuture, DirectoryDevice, InboundEnrollment, InboundEvent, InboundProtocol,
         LoginConfirmation, LoginPollOutcome, LoginStart, LoginStartRequest, OwnIdentity,
-        RefreshOutcome, RestoreSessionRequest,
+        RefreshOutcome, RestoreSessionRequest, TurnCredentialsLease,
     };
     use crate::engine::EngineError;
     use crate::store::{ApprovalState, CREDENTIALS_SCHEMA_VERSION, SecretText, StoredCredentials};
@@ -775,18 +866,29 @@ mod production {
                         }
                     }
                 };
-                let config = SdkConfig::new(server_name, state_dir, &passphrase)
+                let mut config = SdkConfig::new(server_name, state_dir, &passphrase)
                     .map_err(|err| EngineError::Backend(err.to_string()))?;
+                if let Some(raw) = &request.homeserver {
+                    config = config.with_homeserver_override(raw).map_err(|err| {
+                        EngineError::InvalidRequest(format!("invalid homeserver URL: {err}"))
+                    })?;
+                }
                 let sdk = SdkMatrix::connect(&config)
                     .await
                     .map_err(|err| EngineError::Backend(err.to_string()))?;
                 if let Some(expected) = &explicit
-                    && sdk.homeserver().base_url() != expected.base_url()
+                    && (sdk.homeserver().base_url() != expected.base_url()
+                        || sdk.homeserver().authority() != expected.authority())
                 {
                     return Err(EngineError::BackendUnavailable(
-                        "explicit homeserver URL differs from the well-known resolution; the linked SDK adapter cannot override the resolved base URL".into(),
+                        "effective homeserver differs from the validated explicit override".into(),
                     ));
                 }
+                tracing::debug!(
+                    homeserver = sdk.homeserver().base_url(),
+                    authority = sdk.homeserver().authority(),
+                    "resolved Matrix homeserver for login"
+                );
                 let pending = sdk
                     .start_device_code_login(Some(user_id.clone()))
                     .await
@@ -804,6 +906,10 @@ mod production {
                 });
                 let sdk = Arc::new(sdk);
                 let homeserver = sdk.homeserver().base_url().to_owned();
+                // matrix-sdk 0.21.0 `DeviceCodeLogin` exposes `expires_in()` but
+                // no public poll-interval accessor; the SDK's `finish()` task owns
+                // the RFC 8628 polling loop and slow_down handling. This outer
+                // interval is only the daemon/IPC poll cadence.
                 let interval_ms = 5_000;
                 if let Some(old) = self.pending_login.lock().await.take() {
                     old.task.abort();
@@ -933,11 +1039,22 @@ mod production {
                     .ok_or_else(|| EngineError::InvalidRequest("invalid Matrix user id".into()))?;
                 let server_name = mxcat_matrix::identity::ServerName::parse(server)
                     .map_err(|err| EngineError::InvalidRequest(err.to_string()))?;
-                let config = SdkConfig::new(server_name, state_dir, passphrase.expose())
+                let mut config = SdkConfig::new(server_name, state_dir, passphrase.expose())
                     .map_err(|err| EngineError::Backend(err.to_string()))?;
+                if let Ok(with_stored_override) =
+                    config.clone().with_homeserver_override(&stored.homeserver)
+                {
+                    config = with_stored_override;
+                }
                 let sdk = SdkMatrix::connect(&config)
                     .await
                     .map_err(|err| EngineError::Backend(err.to_string()))?;
+                if sdk.homeserver().base_url() != stored.homeserver.trim_end_matches('/') {
+                    return Err(EngineError::LoginRequired(
+                        "stored Matrix homeserver does not match the resolved homeserver; run mxcat login"
+                            .into(),
+                    ));
+                }
                 sdk.restore_oauth_session(&matrix_credentials)
                     .await
                     .map_err(|err| match err {
@@ -1198,6 +1315,42 @@ mod production {
                     credentials.username(),
                     credentials.password(),
                     Duration::from_millis(credentials.ttl_ms()),
+                ))
+            })
+        }
+
+        pub fn turn_lease<'a>(&'a self, now_ms: u64) -> BackendFuture<'a, TurnCredentialsLease> {
+            Box::pin(async move {
+                let guard = self.state.lock().await;
+                let Some(live) = guard.as_ref() else {
+                    return Err(EngineError::BackendUnavailable(
+                        "no live Matrix session is attached".into(),
+                    ));
+                };
+                let wire = live
+                    .sdk
+                    .fetch_turn_server()
+                    .await
+                    .map_err(|err| EngineError::Backend(err.to_string()))?;
+                let lease = mxcat_matrix::turn::TurnLease::from_wire(wire, now_ms)
+                    .map_err(|err| EngineError::Backend(err.to_string()))?;
+                let credentials = lease.credentials();
+                let uris: Vec<String> = credentials
+                    .uris()
+                    .iter()
+                    .map(|uri| uri.as_str().to_owned())
+                    .collect();
+                let rtc_credentials = mxcat_rtc::TurnCredentials::new(
+                    uris,
+                    credentials.username(),
+                    credentials.password(),
+                    Duration::from_millis(credentials.ttl_ms()),
+                );
+                Ok(TurnCredentialsLease::from_deadlines(
+                    rtc_credentials,
+                    lease.issued_at_ms(),
+                    lease.expires_at_ms(),
+                    lease.refresh_at_ms(),
                 ))
             })
         }

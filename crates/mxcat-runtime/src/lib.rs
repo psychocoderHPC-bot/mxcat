@@ -26,10 +26,10 @@ pub use daemon::{
 pub use engine::{
     ControlError, ControlMessage, DirectoryDevice, EngineError, InboundEnrollment, InboundEvent,
     InboundProtocol, LoginConfirmation, LoginPollOutcome, LoginStart, LoginStartRequest,
-    MatrixBackend, OwnIdentity, ProductionMatrixBackend, RefreshOutcome, RestoreSessionRequest,
-    RtcBackend, RtcChannel, RtcPeer, RtcRole, RtcSessionRequest, RtcStreamTransport, RuntimeEngine,
-    SharedBackend, SharedRtcBackend, StreamByteStats, SystemClock, UnavailableRtcBackend,
-    WebrtcBackend,
+    ManagedTurnProvider, MatrixBackend, OwnIdentity, ProductionMatrixBackend, RefreshOutcome,
+    RestoreSessionRequest, RtcBackend, RtcChannel, RtcPeer, RtcRole, RtcSessionRequest,
+    RtcStreamTransport, RuntimeEngine, SharedBackend, SharedRtcBackend, StreamByteStats,
+    SystemClock, TurnCredentialsLease, UnavailableRtcBackend, WebrtcBackend,
 };
 pub use ipc::{
     ApprovalRequestInfo, CONNECTION_EVENT_BUFFER, ConnectRequest, ConnectionContext,
