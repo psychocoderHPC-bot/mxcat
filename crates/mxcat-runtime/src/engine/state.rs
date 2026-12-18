@@ -132,6 +132,11 @@ pub struct AuthState {
     pub outgoing_requests: BTreeMap<String, String>,
     /// Last restored or refreshed device error, for diagnostics only.
     pub restore_complete: bool,
+    /// Monotonic generation bumped on any trust-relevant directory,
+    /// verification or approval mutation. Commands capture this with a
+    /// directory snapshot and re-check it under the approval gate before
+    /// applying a stale snapshot.
+    pub trust_epoch: u64,
 }
 
 impl Default for AuthState {
@@ -159,7 +164,13 @@ impl AuthState {
             enrollment_seen: BTreeMap::new(),
             outgoing_requests: BTreeMap::new(),
             restore_complete: false,
+            trust_epoch: 0,
         }
+    }
+
+    /// Advance the trust-state generation after a trust-relevant mutation.
+    pub fn bump_trust_epoch(&mut self) {
+        self.trust_epoch = self.trust_epoch.wrapping_add(1);
     }
 
     /// Validate and install state restored from the profile store.
@@ -407,6 +418,7 @@ impl AuthState {
             .iter()
             .map(|device| (device.device_id.clone(), device.clone()))
             .collect();
+        self.bump_trust_epoch();
         if self.own_user_id().is_none() {
             return Ok(());
         }
@@ -521,6 +533,7 @@ impl AuthState {
                     }
                 }
             }
+            self.bump_trust_epoch();
         }
         changed
     }
@@ -537,6 +550,13 @@ impl AuthState {
     ) -> TrustChangeOutcome {
         if affected.is_empty() {
             return TrustChangeOutcome::default();
+        }
+        self.bump_trust_epoch();
+        for device in affected {
+            if let Some(entry) = self.devices.get_mut(device) {
+                entry.verified = false;
+                entry.cross_signed_by_owner = false;
+            }
         }
         let own_device = self.own_device_id().unwrap_or_else(|| "local".to_owned());
         let boot_generation = self.boot_generation;
@@ -573,6 +593,11 @@ impl AuthState {
             revoked.insert(device.device_id.clone());
         }
         if let Some(adapter) = self.adapter.as_mut() {
+            for device in affected {
+                if let Ok(device_id) = MatrixDeviceId::parse(device) {
+                    let _ = adapter.directory.reset_verification(&device_id);
+                }
+            }
             for device in &revoked {
                 if let Ok(device_id) = MatrixDeviceId::parse(device) {
                     let _ = adapter.revoke_trust(&device_id);
@@ -899,6 +924,7 @@ impl AuthState {
             }
         }
         let _ = adapter_updated;
+        self.bump_trust_epoch();
         Ok((request, true))
     }
 
@@ -938,6 +964,7 @@ impl AuthState {
                 .remove_approver(&mut adapter.directory, &approver);
         }
         let _ = now;
+        self.bump_trust_epoch();
         Ok((record, before))
     }
 }

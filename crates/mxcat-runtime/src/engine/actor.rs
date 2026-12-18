@@ -3246,9 +3246,13 @@ impl Actor {
                     failure = Some(error);
                 }
                 if failure.is_none()
-                    && let Err(error) =
-                        approval::sync_approvals(&self.approval_gate, &self.backend, &approvals)
-                            .await
+                    && let Err(error) = approval::sync_approvals(
+                        &self.approval_gate,
+                        &self.backend,
+                        store.as_deref(),
+                        &approvals,
+                    )
+                    .await
                 {
                     failure = Some(error);
                 }
@@ -3986,8 +3990,13 @@ impl Actor {
                 let persist_result = async {
                     approval::persist_approvals(&self.approval_gate, store.as_deref(), &approvals)?;
                     approval::persist_audit(&self.approval_gate, store.as_deref(), &audit)?;
-                    approval::sync_approvals(&self.approval_gate, &self.backend, &approvals)
-                        .await?;
+                    approval::sync_approvals(
+                        &self.approval_gate,
+                        &self.backend,
+                        store.as_deref(),
+                        &approvals,
+                    )
+                    .await?;
                     Ok::<(), EngineError>(())
                 }
                 .await;

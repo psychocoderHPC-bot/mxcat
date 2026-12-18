@@ -726,13 +726,14 @@ impl EngineHandler for RuntimeEngine {
                 .lock()
                 .await
                 .map_err(|err| err.to_ipc_error())?;
-            if let Err(error) =
-                approval::sync_approvals(&self.inner.approval_gate, &self.inner.backend, &approvals)
-                    .await
+            if let Err(error) = approval::sync_approvals(
+                &self.inner.approval_gate,
+                &self.inner.backend,
+                store.as_deref(),
+                &approvals,
+            )
+            .await
             {
-                if let Some(store) = store {
-                    let _ = store.mark_approvals_poisoned(&error.to_string());
-                }
                 return Err(error.to_ipc_error());
             }
             drop(_operation);

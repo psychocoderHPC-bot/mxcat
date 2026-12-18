@@ -161,6 +161,27 @@ async fn start_listen_mode(
     mode: mxcat_runtime::ListenerModeWire,
     max_clients: Option<u16>,
 ) -> String {
+    start_listen_with_handshake(
+        client,
+        target_port,
+        heartbeat_ms,
+        timeout_ms,
+        2_000,
+        mode,
+        max_clients,
+    )
+    .await
+}
+
+async fn start_listen_with_handshake(
+    client: &mut mxcat_runtime::IpcClient,
+    target_port: u16,
+    heartbeat_ms: u64,
+    timeout_ms: u64,
+    handshake_timeout_ms: u64,
+    mode: mxcat_runtime::ListenerModeWire,
+    max_clients: Option<u16>,
+) -> String {
     let request = ListenRequest {
         name: "foo".into(),
         target: format!("127.0.0.1:{target_port}"),
@@ -168,7 +189,7 @@ async fn start_listen_mode(
         max_clients,
         heartbeat_ms,
         timeout_ms,
-        handshake_timeout_ms: 2_000,
+        handshake_timeout_ms,
         ice: mxcat_runtime::IcePolicyWire {
             stun: Vec::new(),
             no_stun: true,
@@ -2641,6 +2662,7 @@ async fn concurrent_trust_command_cannot_restore_revoked_approval() {
         controlled.wait_for_blocked_approval_save(Duration::from_secs(3)),
         "trust command must reach approval persistence"
     );
+    hub.set_device_key("CONNECTOR1", "curve-key-CONNECTOR1-rotated", false);
     hub.deliver_sync_control(
         "LISTENER1",
         mxcat_runtime::SyncControl::TrustChanged {
@@ -3110,4 +3132,298 @@ async fn trust_change_audit_persistence_failure_poisons_state() {
         "restart must fail closed after audit persistence failure"
     );
     let _ = env;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trust_changed_first_cannot_be_undone_by_stale_trust_command() {
+    let env = EngineEnv::new("trust-race-changed-first");
+    let hub = LoopbackHub::new();
+    let user = "@alice:example.org";
+    let listener_key = "curve-key-LISTENER1";
+    let connector_key = "curve-key-CONNECTOR1";
+    let rotated_key = "curve-key-CONNECTOR1-rotated";
+    hub.add_device(user, "LISTENER1", listener_key, Some("work"), true);
+    hub.add_device(user, "CONNECTOR1", connector_key, Some("home"), true);
+    let missing_fp = key_fingerprint("curve-key-MISSING1");
+    let rotated_fp = key_fingerprint(rotated_key);
+    let paths = env.paths("listener");
+    let inner_store = env.store(&paths);
+    inner_store
+        .save_credentials(&credentials_for(user, "LISTENER1"))
+        .unwrap();
+    inner_store
+        .save_approvals(&approvals_for(&[("MISSING1", &missing_fp)]))
+        .unwrap();
+    let controlled = ControlledStore::new(inner_store.clone());
+    let engine = Arc::new(RuntimeEngine::with_backends(
+        LoopbackBackend::new(
+            hub.clone(),
+            loopback_identity(user, "LISTENER1", listener_key),
+        ),
+        LoopbackRtcBackend::new(hub.clone(), "LISTENER1"),
+    ));
+    let cancel = CancellationToken::new();
+    let handle = spawn_engine_daemon(
+        DaemonConfig::new(paths.clone()).unwrap(),
+        engine,
+        controlled.clone(),
+        cancel.clone(),
+    )
+    .await;
+    let mut client = ready_client(&paths).await;
+
+    // Block the trust command while refresh_devices holds the approval gate so
+    // its captured directory snapshot is stale when TrustChanged commits first.
+    controlled.arm_block_next_approval_save();
+    let trust_paths = paths.clone();
+    let trust_task = tokio::spawn(async move {
+        let mut client = ready_client(&trust_paths).await;
+        client
+            .call(IpcRequest::Trust {
+                device: "CONNECTOR1".into(),
+            })
+            .await
+    });
+    assert!(
+        controlled.wait_for_blocked_approval_save(Duration::from_secs(3)),
+        "trust command must reach refresh approval persistence"
+    );
+    hub.set_device_key("CONNECTOR1", rotated_key, false);
+    hub.deliver_sync_control(
+        "LISTENER1",
+        mxcat_runtime::SyncControl::TrustChanged {
+            revoked_devices: vec!["CONNECTOR1".into()],
+            changed_devices: vec!["CONNECTOR1".into()],
+        },
+    );
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    controlled.release_blocked_approval_save();
+    let trust_result = trust_task.await.unwrap();
+    let trust_error = trust_result.expect_err("stale trust snapshot must fail closed");
+    assert_eq!(trust_error.code, "TRUST_REQUIRED");
+
+    wait_until(Duration::from_secs(3), || async {
+        let disk_revoked = inner_store.load_approvals().is_ok_and(|approvals| {
+            approvals
+                .approved_devices
+                .iter()
+                .all(|device| device.device_id != "CONNECTOR1")
+        });
+        let backend_revoked = hub
+            .approvals_synced_to("LISTENER1")
+            .is_some_and(|approvals| {
+                approvals
+                    .approved_devices
+                    .iter()
+                    .all(|device| device.device_id != "CONNECTOR1")
+            });
+        disk_revoked && backend_revoked
+    })
+    .await;
+    match client.call(IpcRequest::Devices).await.unwrap() {
+        IpcResult::Devices { devices } => {
+            let peer = devices
+                .iter()
+                .find(|device| device.device_id == "CONNECTOR1")
+                .expect("peer listed after refresh");
+            assert!(
+                !peer.approved,
+                "stale trust command must not restore approval"
+            );
+            assert!(
+                !peer.verified,
+                "stale trust command must not re-mark an unverified/key-changed device verified"
+            );
+            assert_eq!(peer.fingerprint.as_deref(), Some(rotated_fp.as_str()));
+        }
+        other => panic!("expected Devices, got {other:?}"),
+    }
+    let synced = hub
+        .approvals_synced_to("LISTENER1")
+        .expect("backend approvals synced");
+    assert!(
+        synced
+            .approved_devices
+            .iter()
+            .all(|device| device.device_id != "CONNECTOR1"),
+        "backend must not regain revoked approval"
+    );
+    drop(client);
+    cancel.cancel();
+    let report = handle.await.unwrap().unwrap();
+    assert_eq!(report.remaining_tasks, 0);
+    let _ = env;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn backend_approval_sync_failure_writes_durable_poison_marker() {
+    let env = EngineEnv::new("approval-sync-poison");
+    let hub = LoopbackHub::new();
+    let user = "@alice:example.org";
+    let listener_key = "curve-key-LISTENER1";
+    let connector_key = "curve-key-CONNECTOR1";
+    hub.add_device(user, "LISTENER1", listener_key, Some("work"), true);
+    hub.add_device(user, "CONNECTOR1", connector_key, Some("home"), true);
+    let paths = env.paths("listener");
+    let inner_store = env.store(&paths);
+    inner_store
+        .save_credentials(&credentials_for(user, "LISTENER1"))
+        .unwrap();
+    let controlled = ControlledStore::new(inner_store.clone());
+    let engine = Arc::new(RuntimeEngine::with_backends(
+        LoopbackBackend::new(
+            hub.clone(),
+            loopback_identity(user, "LISTENER1", listener_key),
+        ),
+        LoopbackRtcBackend::new(hub.clone(), "LISTENER1"),
+    ));
+    let cancel = CancellationToken::new();
+    let handle = spawn_engine_daemon(
+        DaemonConfig::new(paths.clone()).unwrap(),
+        engine,
+        controlled,
+        cancel.clone(),
+    )
+    .await;
+    let mut client = ready_client(&paths).await;
+    hub.set_fail_approval_sync("LISTENER1", true);
+    let trust_error = client
+        .call(IpcRequest::Trust {
+            device: "CONNECTOR1".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(trust_error.code, "STORAGE_FAILURE");
+    assert_eq!(trust_error.exit_code(), 9);
+    assert!(!trust_error.retryable);
+    assert!(
+        inner_store
+            .approval_poison_reason()
+            .is_ok_and(|reason| reason.is_some()),
+        "backend sync failure must persist a durable poison marker"
+    );
+    assert!(
+        matches!(
+            inner_store.load_approvals(),
+            Err(mxcat_runtime::StoreError::ApprovalStatePoisoned(_))
+        ),
+        "durable poison marker must block approval reads"
+    );
+    let devices_error = client.call(IpcRequest::Devices).await.unwrap_err();
+    assert_eq!(devices_error.code, "STORAGE_FAILURE");
+    drop(client);
+    cancel.cancel();
+    let report = handle.await.unwrap().unwrap();
+    assert_eq!(report.remaining_tasks, 0);
+    wait_for_socket_removal(&paths).await;
+
+    let restarted_engine = Arc::new(RuntimeEngine::with_backends(
+        LoopbackBackend::new(
+            hub.clone(),
+            loopback_identity(user, "LISTENER1", listener_key),
+        ),
+        LoopbackRtcBackend::new(hub.clone(), "LISTENER1"),
+    ));
+    let cancel2 = CancellationToken::new();
+    let handle2 = spawn_engine_daemon(
+        DaemonConfig::new(paths.clone()).unwrap(),
+        restarted_engine,
+        env.store(&paths),
+        cancel2.clone(),
+    )
+    .await;
+    let startup = handle2.await.unwrap();
+    assert!(
+        matches!(
+            startup,
+            Err(mxcat_runtime::DaemonError::Store(
+                mxcat_runtime::StoreError::ApprovalStatePoisoned(_)
+            ))
+        ),
+        "restart must fail closed after backend sync poison marker"
+    );
+    let _ = env;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn genuine_handshake_timeout_maps_to_negotiation_failed() {
+    let setup = PairSetup::new(true).await;
+    let mut listener_client = setup.listener_client().await;
+    let mut connector_client = setup.connector_client().await;
+    let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    start_listen_with_handshake(
+        &mut listener_client,
+        target_addr.port(),
+        100,
+        500,
+        300,
+        mxcat_runtime::ListenerModeWire::Exclusive,
+        None,
+    )
+    .await;
+    let _ = wait_for_job_state(&mut listener_client, "listening").await;
+    setup.hub.stall_wait_connected("CONNECTOR1");
+    let bind_port = free_loopback_port().await;
+    let connect_job = start_connect(&mut connector_client, bind_port).await;
+    let error = wait_for_job_ended(&mut connector_client, &connect_job, Duration::from_secs(3))
+        .await
+        .expect("genuine handshake timeout must end the connector job");
+    assert_eq!(
+        error.code, "NEGOTIATION_FAILED",
+        "handshake timeout must not be misclassified as NO_ICE_PATH: {error:?}"
+    );
+    assert!(
+        error.message.contains("handshake timed out"),
+        "timeout detail must propagate: {}",
+        error.message
+    );
+    let _ = listener_client
+        .call(IpcRequest::Stop {
+            selector: mxcat_runtime::StopSelectorWire::Name { name: "foo".into() },
+        })
+        .await;
+    drop(target_listener);
+    setup.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn listener_buffers_early_candidates_and_preserves_order() {
+    let setup = PairSetup::new(true).await;
+    setup
+        .hub
+        .require_remote_candidate_before_connected("LISTENER1");
+    setup
+        .hub
+        .require_remote_candidate_before_connected("CONNECTOR1");
+    setup.hub.emit_local_candidate_events("LISTENER1");
+    setup.hub.emit_local_candidate_events("CONNECTOR1");
+    setup.hub.emit_multiple_local_candidates("CONNECTOR1");
+    setup.hub.defer_rtc_offer_until_ice_done("CONNECTOR1");
+    let mut listener_client = setup.listener_client().await;
+    let mut connector_client = setup.connector_client().await;
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    start_listen(&mut listener_client, target_addr.port(), 100, 500).await;
+    let _ = wait_for_job_state(&mut listener_client, "listening").await;
+    let bind_port = free_loopback_port().await;
+    let connect_job = start_connect(&mut connector_client, bind_port).await;
+    let (ready_job, _local, peer, _path) =
+        wait_for_ready_event(&mut connector_client, "connect").await;
+    assert_eq!(ready_job, connect_job);
+    assert_eq!(peer.as_deref(), Some("LISTENER1"));
+    let seen = setup.hub.remote_candidates_seen("LISTENER1");
+    assert_eq!(
+        seen,
+        vec![
+            "candidate:1 1 udp 2122260223 127.0.0.1 40000 typ host".to_owned(),
+            "candidate:1 1 udp 2122260223 127.0.0.1 40001 typ host".to_owned(),
+        ],
+        "listener must apply early buffered candidates in signaling order"
+    );
+    assert!(setup.hub.remote_candidates_applied("CONNECTOR1") > 0);
+    stop_named_job(&mut connector_client).await;
+    stop_named_job(&mut listener_client).await;
+    drop(target_listener);
+    setup.shutdown().await;
 }
