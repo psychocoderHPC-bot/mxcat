@@ -1262,6 +1262,17 @@ impl MatrixBackend for LoopbackBackend {
         Box::pin(async { Ok(()) })
     }
 
+    fn logout_session<'a>(
+        &'a self,
+        expected: &'a mxcat_runtime::InstalledSession,
+    ) -> BackendFuture<'a, bool> {
+        Box::pin(async move {
+            Ok(expected.generation == 0
+                && expected.identity.user_id == self.identity.user_id
+                && expected.identity.device_id == self.identity.device_id)
+        })
+    }
+
     fn send_protocol<'a>(&'a self, recipient: &'a str, message: Message) -> BackendFuture<'a, ()> {
         Box::pin(async move {
             message

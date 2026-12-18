@@ -288,6 +288,13 @@ impl EngineHandler for MockEngine {
                 EngineCommand::Discover { .. } => Ok(IpcResult::Discovered {
                     services: Vec::new(),
                 }),
+                // Test-only custom EngineHandler: the daemon only cancels jobs
+                // and delegates Logout. This mock intentionally uses a simple
+                // replacement credential or plain delete without the
+                // RuntimeEngine's credential lock, backend session guard or
+                // durable revocation-marker contract; daemon tests exercise
+                // delegation and "no second delete", not engine fail-closed
+                // semantics.
                 EngineCommand::Logout => {
                     let replacement = self.inner.data.lock().unwrap().logout_replacement.clone();
                     match replacement {

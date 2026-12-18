@@ -21,10 +21,10 @@ use mxcat_runtime::engine::backend::BackendFuture;
 use mxcat_runtime::{
     AuthRefreshPolicy, AuthRefreshStatus, AuthRefreshTimer, CREDENTIALS_SCHEMA_VERSION,
     DaemonConfig, DaemonError, DaemonExitReport, DirectoryDevice, EngineContext, EngineError,
-    InboundEvent, IpcClient, IpcRequest, IpcResult, LoginConfirmation, LoginPollOutcome,
-    LoginStart, LoginStartRequest, MatrixBackend, OwnIdentity, ProfilePaths, ProfileStateStore,
-    RefreshOutcome, RestoreSessionRequest, RuntimeEngine, SecretText, StateStore,
-    StoredCredentials, UnavailableRtcBackend,
+    InboundEvent, InstalledSession, IpcClient, IpcRequest, IpcResult, LoginConfirmation,
+    LoginPollOutcome, LoginStart, LoginStartRequest, MatrixBackend, OwnIdentity, ProfilePaths,
+    ProfileStateStore, RefreshOutcome, RestoreSessionRequest, RuntimeEngine, SecretText,
+    StateStore, StoredCredentials, UnavailableRtcBackend,
 };
 use tokio::sync::{Barrier, Notify, Semaphore, watch};
 use tokio_util::sync::CancellationToken;
@@ -86,7 +86,11 @@ struct BackendState {
     max_active: usize,
     gate: Option<Arc<Semaphore>>,
     shutdown_calls: usize,
+    logout_calls: usize,
+    discard_calls: usize,
     identity: Option<OwnIdentity>,
+    generation: u64,
+    next_generation: u64,
 }
 
 struct RefreshBackend {
@@ -104,7 +108,11 @@ impl RefreshBackend {
                 max_active: 0,
                 gate: None,
                 shutdown_calls: 0,
+                logout_calls: 0,
+                discard_calls: 0,
                 identity: Some(identity),
+                generation: 0,
+                next_generation: 0,
             }),
             started: Notify::new(),
         })
@@ -128,8 +136,21 @@ impl RefreshBackend {
         self.state.lock().unwrap().max_active
     }
 
-    fn shutdown_calls(&self) -> usize {
-        self.state.lock().unwrap().shutdown_calls
+    fn teardown_calls(&self) -> usize {
+        let state = self.state.lock().unwrap();
+        state.shutdown_calls + state.discard_calls
+    }
+
+    fn discard_calls(&self) -> usize {
+        self.state.lock().unwrap().discard_calls
+    }
+
+    fn logout_calls(&self) -> usize {
+        self.state.lock().unwrap().logout_calls
+    }
+
+    fn generation(&self) -> u64 {
+        self.state.lock().unwrap().generation
     }
 }
 
@@ -150,6 +171,8 @@ impl MatrixBackend for RefreshBackend {
             };
             {
                 let mut state = self.state.lock().unwrap();
+                state.next_generation += 1;
+                state.generation = state.next_generation;
                 state.identity = Some(OwnIdentity {
                     user_id: request.user.clone(),
                     device_id: "DEV2".to_owned(),
@@ -178,8 +201,19 @@ impl MatrixBackend for RefreshBackend {
     fn restore_session<'a>(
         &'a self,
         _request: RestoreSessionRequest,
-    ) -> BackendFuture<'a, Option<OwnIdentity>> {
-        Box::pin(async move { Ok(self.state.lock().unwrap().identity.clone()) })
+    ) -> BackendFuture<'a, Option<InstalledSession>> {
+        Box::pin(async move {
+            let mut state = self.state.lock().unwrap();
+            let Some(identity) = state.identity.clone() else {
+                return Ok(None);
+            };
+            state.next_generation += 1;
+            state.generation = state.next_generation;
+            Ok(Some(InstalledSession {
+                identity,
+                generation: state.generation,
+            }))
+        })
     }
 
     fn refresh_session<'a>(&'a self, _now_ms: u64) -> BackendFuture<'a, RefreshOutcome> {
@@ -204,11 +238,16 @@ impl MatrixBackend for RefreshBackend {
                 });
             match &outcome {
                 RefreshOutcome::Refreshed { confirmation, .. } => {
-                    state.identity = Some(OwnIdentity {
-                        user_id: confirmation.user_id.clone(),
-                        device_id: confirmation.device_id.clone(),
-                        device_key: Some("curve-key-refreshed".into()),
-                    });
+                    if state.identity.as_ref().is_some_and(|identity| {
+                        identity.user_id == confirmation.user_id
+                            && identity.device_id == confirmation.device_id
+                    }) {
+                        state.identity = Some(OwnIdentity {
+                            user_id: confirmation.user_id.clone(),
+                            device_id: confirmation.device_id.clone(),
+                            device_key: Some("curve-key-refreshed".into()),
+                        });
+                    }
                 }
                 RefreshOutcome::Terminal { .. } => state.identity = None,
                 RefreshOutcome::Transient { .. } => {}
@@ -238,8 +277,37 @@ impl MatrixBackend for RefreshBackend {
 
     fn logout<'a>(&'a self) -> BackendFuture<'a, ()> {
         Box::pin(async move {
-            self.state.lock().unwrap().identity = None;
+            let mut state = self.state.lock().unwrap();
+            state.logout_calls += 1;
+            state.identity = None;
             Ok(())
+        })
+    }
+
+    fn logout_session<'a>(&'a self, expected: &'a InstalledSession) -> BackendFuture<'a, bool> {
+        Box::pin(async move {
+            let mut state = self.state.lock().unwrap();
+            let matches = state.identity.as_ref().is_some_and(|identity| {
+                InstalledSession {
+                    identity: identity.clone(),
+                    generation: state.generation,
+                }
+                .matches(expected)
+            });
+            if !matches {
+                return Ok(false);
+            }
+            state.logout_calls += 1;
+            state.identity = None;
+            Ok(true)
+        })
+    }
+
+    fn live_session(&self) -> Option<InstalledSession> {
+        let state = self.state.lock().unwrap();
+        state.identity.clone().map(|identity| InstalledSession {
+            identity,
+            generation: state.generation,
         })
     }
 
@@ -283,9 +351,29 @@ impl MatrixBackend for RefreshBackend {
         self.state.lock().unwrap().identity.clone()
     }
 
+    fn discard_session<'a>(&'a self, session: &'a InstalledSession) -> BackendFuture<'a, ()> {
+        Box::pin(async move {
+            let mut state = self.state.lock().unwrap();
+            let matches = state.identity.as_ref().is_some_and(|identity| {
+                InstalledSession {
+                    identity: identity.clone(),
+                    generation: state.generation,
+                }
+                .matches(session)
+            });
+            if matches {
+                state.identity = None;
+                state.discard_calls += 1;
+            }
+            Ok(())
+        })
+    }
+
     fn shutdown<'a>(&'a self) -> BackendFuture<'a, ()> {
         Box::pin(async move {
-            self.state.lock().unwrap().shutdown_calls += 1;
+            let mut state = self.state.lock().unwrap();
+            state.shutdown_calls += 1;
+            state.identity = None;
             Ok(())
         })
     }
@@ -657,7 +745,7 @@ async fn transient_refresh_failure_retries_then_expiry_fails_closed() {
         .await;
     assert_eq!(fixture.backend.calls(), 1);
     assert!(fixture.store.load_credentials().unwrap().is_none());
-    assert!(fixture.backend.shutdown_calls() >= 1);
+    assert!(fixture.backend.teardown_calls() >= 1);
     let error = fixture
         .engine
         .refresh_session(&fixture.context())
@@ -710,7 +798,10 @@ async fn terminal_revocation_fails_closed_and_requires_login() {
         .await;
     assert_eq!(fixture.backend.calls(), 1);
     assert!(fixture.store.load_credentials().unwrap().is_none());
-    assert!(fixture.backend.shutdown_calls() >= 1);
+    assert!(
+        fixture.backend.own_identity().is_none(),
+        "terminal revocation removes the backend live session"
+    );
     let error = fixture
         .engine
         .refresh_session(&fixture.context())
@@ -906,7 +997,7 @@ async fn refresh_then_expiry_fail_closed_discards_inflight_result() {
     let result = task.await.expect("refresh join");
     assert!(matches!(result, Err(EngineError::LoginRequired(_))));
     assert_eq!(fixture.backend.calls(), 1);
-    assert!(fixture.backend.shutdown_calls() >= 1);
+    assert!(fixture.backend.teardown_calls() >= 1);
     assert!(fixture.store.load_credentials().unwrap().is_none());
     let reopened =
         ProfileStateStore::open(&fixture.paths, Arc::new(FastKeyProvider)).expect("reopen store");
@@ -1033,7 +1124,7 @@ async fn direct_refresh_identity_mismatch_fails_closed() {
         .expect_err("identity mismatch must fail closed");
     assert!(matches!(error, EngineError::LoginAccountMismatch(_)));
     assert_eq!(fixture.backend.calls(), 1);
-    assert!(fixture.backend.shutdown_calls() >= 1);
+    assert!(fixture.backend.teardown_calls() >= 1);
     assert!(fixture.store.load_credentials().unwrap().is_none());
     let status = fixture
         .wait_status(|status| {
@@ -1112,7 +1203,7 @@ async fn direct_refresh_persistence_failure_fails_closed() {
         .expect_err("persistence failure must fail closed");
     assert!(matches!(error, EngineError::Storage(_)));
     assert_eq!(backend.calls(), 1);
-    assert!(backend.shutdown_calls() >= 1);
+    assert!(backend.teardown_calls() >= 1);
     assert!(store.load_credentials().unwrap().is_none());
     let closed = tokio::time::timeout(
         Duration::from_secs(3),
@@ -1167,6 +1258,7 @@ async fn concurrent_fresh_login_survives_logout_credential_delete() {
             .wait_for_blocked_delete_credentials(Duration::from_secs(3)),
         "logout credential delete must pause"
     );
+    let generation_before = fixture.backend.generation();
     let login_paths = fixture.paths.clone();
     let login_task = tokio::spawn(async move {
         let mut client = ready_client(&login_paths).await;
@@ -1179,12 +1271,33 @@ async fn concurrent_fresh_login_survives_logout_credential_delete() {
             })
             .await
     });
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        fixture
+            .engine
+            .wait_for_credential_lock_waiter(Duration::from_secs(3))
+            .await,
+        "fresh login must reach credential_lock before logout delete is released"
+    );
     fixture.controlled.release_blocked_delete_credentials();
     let logout = logout_task.await.expect("logout join").expect("logout");
     assert!(matches!(logout, IpcResult::LoggedOut { .. }));
     let login = login_task.await.expect("login join").expect("fresh login");
     assert!(matches!(login, IpcResult::LoginStarted { .. }));
+    fixture
+        .wait_status(|status| matches!(status, AuthRefreshStatus::Scheduled { .. }))
+        .await;
+    assert_eq!(
+        fixture.backend.logout_calls(),
+        0,
+        "old logout must not call remote logout on the fresh session"
+    );
+    let live = fixture
+        .backend
+        .own_identity()
+        .expect("fresh backend session must survive logout");
+    assert_eq!(live.user_id, "@alice:example.org");
+    assert_eq!(live.device_id, "DEV2");
+    assert!(fixture.backend.generation() > generation_before);
     let stored = fixture
         .store
         .load_credentials()
@@ -1240,6 +1353,7 @@ async fn failed_logout_delete_does_not_poison_fresh_login() {
             .wait_for_blocked_delete_credentials(Duration::from_secs(3)),
         "logout credential delete must pause"
     );
+    let generation_before = fixture.backend.generation();
     let login_paths = fixture.paths.clone();
     let login_task = tokio::spawn(async move {
         let mut client = ready_client(&login_paths).await;
@@ -1252,7 +1366,13 @@ async fn failed_logout_delete_does_not_poison_fresh_login() {
             })
             .await
     });
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        fixture
+            .engine
+            .wait_for_credential_lock_waiter(Duration::from_secs(3))
+            .await,
+        "fresh login must reach credential_lock before failed logout delete is released"
+    );
     fixture.controlled.release_blocked_delete_credentials();
     let logout_error = logout_task
         .await
@@ -1261,6 +1381,20 @@ async fn failed_logout_delete_does_not_poison_fresh_login() {
     assert_eq!(logout_error.code, "STORAGE_FAILURE");
     let login = login_task.await.expect("login join").expect("fresh login");
     assert!(matches!(login, IpcResult::LoginStarted { .. }));
+    fixture
+        .wait_status(|status| matches!(status, AuthRefreshStatus::Scheduled { .. }))
+        .await;
+    assert_eq!(
+        fixture.backend.logout_calls(),
+        0,
+        "failed logout must not call remote logout on the fresh session"
+    );
+    let live = fixture
+        .backend
+        .own_identity()
+        .expect("fresh backend session must survive failed logout");
+    assert_eq!(live.device_id, "DEV2");
+    assert!(fixture.backend.generation() > generation_before);
     let stored = fixture
         .store
         .load_credentials()
@@ -1315,6 +1449,7 @@ async fn concurrent_fresh_login_survives_fail_closed_delete() {
             .wait_for_blocked_delete_credentials(Duration::from_secs(3)),
         "fail-closed credential delete must pause"
     );
+    let generation_before = fixture.backend.generation();
     let login_paths = fixture.paths.clone();
     let login_task = tokio::spawn(async move {
         let mut client = ready_client(&login_paths).await;
@@ -1327,7 +1462,13 @@ async fn concurrent_fresh_login_survives_fail_closed_delete() {
             })
             .await
     });
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        fixture
+            .engine
+            .wait_for_credential_lock_waiter(Duration::from_secs(3))
+            .await,
+        "fresh login must reach credential_lock before fail-closed delete is released"
+    );
     fixture.controlled.release_blocked_delete_credentials();
     let refresh_error = refresh_task
         .await
@@ -1336,6 +1477,25 @@ async fn concurrent_fresh_login_survives_fail_closed_delete() {
     assert!(matches!(refresh_error, EngineError::LoginRequired(_)));
     let login = login_task.await.expect("login join").expect("fresh login");
     assert!(matches!(login, IpcResult::LoginStarted { .. }));
+    fixture
+        .wait_status(|status| matches!(status, AuthRefreshStatus::Scheduled { .. }))
+        .await;
+    assert_eq!(
+        fixture.backend.logout_calls(),
+        0,
+        "fail-closed cleanup must not log out the fresh session"
+    );
+    assert_eq!(
+        fixture.backend.discard_calls(),
+        0,
+        "fail-closed cleanup must not discard the fresh session"
+    );
+    let live = fixture
+        .backend
+        .own_identity()
+        .expect("fresh backend session must survive fail-closed cleanup");
+    assert_eq!(live.device_id, "DEV2");
+    assert!(fixture.backend.generation() > generation_before);
     let stored = fixture
         .store
         .load_credentials()
@@ -1353,6 +1513,22 @@ async fn concurrent_fresh_login_survives_fail_closed_delete() {
     fixture
         .wait_status(|status| matches!(status, AuthRefreshStatus::Scheduled { .. }))
         .await;
+    // A later terminal fail-closed for the fresh session must remain terminal:
+    // the earlier login status reset cannot run later and overwrite it.
+    fixture.backend.push(RefreshOutcome::Terminal {
+        message: "newer revocation".into(),
+    });
+    let error = fixture
+        .engine
+        .refresh_session(&fixture.context())
+        .await
+        .expect_err("newer terminal revocation fails closed");
+    assert!(matches!(error, EngineError::LoginRequired(_)));
+    assert!(matches!(
+        fixture.engine.auth_refresh_status(),
+        AuthRefreshStatus::Revoked { .. }
+    ));
+    assert!(fixture.store.load_credentials().unwrap().is_none());
     let report = fixture.shutdown().await;
     assert_eq!(report.remaining_tasks, 0);
 }

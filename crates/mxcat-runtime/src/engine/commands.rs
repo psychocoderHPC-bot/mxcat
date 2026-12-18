@@ -328,25 +328,32 @@ async fn login(
                 "authorization returned a different homeserver".into(),
             ));
         }
-        let own_identity = inner.backend.own_identity().or_else(|| {
-            Some(OwnIdentity {
-                user_id: credentials.user_id.clone(),
-                device_id: credentials.device_id.clone(),
-                device_key: None,
-            })
-        });
         {
             let _credential = inner.credential_lock.lock().await;
+            let live = inner.backend.live_session();
+            let own_identity = live
+                .as_ref()
+                .map(|session| session.identity.clone())
+                .or_else(|| inner.backend.own_identity())
+                .or_else(|| {
+                    Some(OwnIdentity {
+                        user_id: credentials.user_id.clone(),
+                        device_id: credentials.device_id.clone(),
+                        device_key: None,
+                    })
+                });
+            let own_session_generation = live.as_ref().map(|session| session.generation);
             let mut auth = inner.auth.lock().expect("auth mutex poisoned");
             ctx.store
                 .save_credentials(&credentials)
                 .map_err(EngineError::Storage)?;
             auth.credentials = Some(credentials.clone());
             auth.own_identity = own_identity;
+            auth.own_session_generation = own_session_generation;
             auth.bump_credentials_epoch();
             inner.revoke_refresh_owner();
+            inner.reset_refresh_status_after_credentials_installed();
         }
-        inner.reset_refresh_status_after_credentials_installed();
         return Ok(IpcResult::LoginStarted {
             scope_warning: Some(crate::ipc::SCOPE_WARNING.to_owned()),
             user: user.to_owned(),
@@ -600,11 +607,25 @@ async fn login_poll(
         LoginPollOutcome::Success {
             confirmation,
             mut credentials,
+            session,
         } => {
             inner.stamp_credentials_expiry(&mut credentials, now);
-            if let Err(error) = validate_login_success(pending, &confirmation, &credentials) {
+            let validation =
+                validate_login_success(pending, &confirmation, &credentials).and_then(|()| {
+                    if session.identity.user_id == confirmation.user_id
+                        && session.identity.device_id == confirmation.device_id
+                    {
+                        Ok(())
+                    } else {
+                        Err(EngineError::LoginAccountMismatch(
+                            "authorization returned inconsistent backend session metadata".into(),
+                        ))
+                    }
+                });
+            if let Err(error) = validation {
                 *guard = None;
                 drop(guard);
+                let _ = inner.backend.discard_session(&session).await;
                 let _ = inner.backend.cancel_login().await;
                 delete_local_session(ctx, inner).await?;
                 return Err(error);
@@ -617,34 +638,42 @@ async fn login_poll(
             let flow_state = pending.status_label().to_owned();
             *guard = None;
             drop(guard);
-            let own_identity = inner.backend.own_identity().or_else(|| {
-                Some(OwnIdentity {
-                    user_id: credentials.user_id.clone(),
-                    device_id: credentials.device_id.clone(),
-                    device_key: None,
-                })
-            });
-            let save_error = {
+            let (save_error, superseded) = {
                 let _credential = inner.credential_lock.lock().await;
-                let mut auth = inner.auth.lock().expect("auth mutex poisoned");
-                match ctx.store.save_credentials(&credentials) {
-                    Ok(()) => {
-                        auth.credentials = Some(credentials.clone());
-                        auth.own_identity = own_identity;
-                        auth.bump_credentials_epoch();
-                        inner.revoke_refresh_owner();
-                        None
+                let live_matches = inner
+                    .backend
+                    .live_session()
+                    .is_some_and(|live| live.matches(&session));
+                if !live_matches {
+                    (None, true)
+                } else {
+                    let mut auth = inner.auth.lock().expect("auth mutex poisoned");
+                    match ctx.store.save_credentials(&credentials) {
+                        Ok(()) => {
+                            auth.credentials = Some(credentials.clone());
+                            auth.own_identity = Some(session.identity.clone());
+                            auth.own_session_generation = Some(session.generation);
+                            auth.bump_credentials_epoch();
+                            inner.revoke_refresh_owner();
+                            inner.reset_refresh_status_after_credentials_installed();
+                            (None, false)
+                        }
+                        Err(error) => (Some(error), false),
                     }
-                    Err(error) => Some(error),
                 }
             };
+            if superseded {
+                let _ = inner.backend.discard_session(&session).await;
+                return Err(EngineError::Busy(
+                    "session state changed during login; retry".into(),
+                ));
+            }
             if let Some(error) = save_error {
-                let _ = inner.backend.logout().await;
+                let _ = inner.backend.logout_session(&session).await;
                 let _ = inner.backend.cancel_login().await;
                 delete_local_session(ctx, inner).await?;
                 return Err(EngineError::Storage(error));
             }
-            inner.reset_refresh_status_after_credentials_installed();
             let _ = expected_state;
             Ok(IpcResult::LoginCompleted {
                 login_id: login_id.to_owned(),
@@ -710,14 +739,33 @@ async fn unlock(
         let snapshot = super::credential_snapshot_locked(&auth, Some(&credentials));
         (credentials, snapshot)
     };
+    let _restore = inner.session_restore_lock.lock().await;
+    {
+        let _credential = inner.credential_lock.lock().await;
+        let _operation = inner.approval_gate.lock_raw().await;
+        let auth = inner.auth.lock().expect("auth mutex poisoned");
+        if !super::credential_snapshot_unchanged(&auth, Some(ctx.store.as_ref()), &snapshot) {
+            let has_credentials = auth.credentials.is_some();
+            drop(auth);
+            drop(_operation);
+            drop(_credential);
+            return Err(if has_credentials {
+                EngineError::Busy("session state changed during unlock; retry".into())
+            } else {
+                EngineError::LoginRequired(
+                    "session state changed during unlock; login required".into(),
+                )
+            });
+        }
+    }
     let request = RestoreSessionRequest {
         credentials: credentials.clone(),
         state_dir: Some(ctx.paths.profile_state_dir.clone()),
         passphrase: Some(passphrase.clone()),
         now_ms: inner.now_ms(),
     };
-    let identity = match inner.backend.restore_session(request).await {
-        Ok(identity) => identity,
+    let restored = match inner.backend.restore_session(request).await {
+        Ok(restored) => restored,
         Err(EngineError::LoginRequired(message)) | Err(EngineError::AccountMismatch(message)) => {
             let cleared = inner
                 .clear_session_if_unchanged(ctx.store.as_ref(), &snapshot)
@@ -738,17 +786,52 @@ async fn unlock(
             }
             return Err(EngineError::LoginRequired(message));
         }
+        Err(error) if matches!(error, EngineError::Busy(_)) => {
+            let (unchanged, has_credentials) = {
+                let _credential = inner.credential_lock.lock().await;
+                let _operation = inner.approval_gate.lock_raw().await;
+                let auth = inner.auth.lock().expect("auth mutex poisoned");
+                (
+                    super::credential_snapshot_unchanged(
+                        &auth,
+                        Some(ctx.store.as_ref()),
+                        &snapshot,
+                    ),
+                    auth.credentials.is_some(),
+                )
+            };
+            if !unchanged {
+                return Err(if has_credentials {
+                    EngineError::Busy("session state changed during unlock; retry".into())
+                } else {
+                    EngineError::LoginRequired(
+                        "session state changed during unlock; login required".into(),
+                    )
+                });
+            }
+            return Err(error);
+        }
         Err(error) => return Err(error),
     };
     let (accepted, has_credentials) = {
         let _credential = inner.credential_lock.lock().await;
         let _operation = inner.approval_gate.lock_raw().await;
         let mut auth = inner.auth.lock().expect("auth mutex poisoned");
-        if super::credential_snapshot_unchanged(&auth, Some(ctx.store.as_ref()), &snapshot) {
+        let live_matches = restored.as_ref().is_none_or(|session| {
+            inner
+                .backend
+                .live_session()
+                .is_some_and(|live| live.matches(session))
+        });
+        if super::credential_snapshot_unchanged(&auth, Some(ctx.store.as_ref()), &snapshot)
+            && live_matches
+        {
             auth.credentials = Some(credentials.clone());
-            auth.own_identity = identity.clone();
+            auth.own_identity = restored.as_ref().map(|session| session.identity.clone());
+            auth.own_session_generation = restored.as_ref().map(|session| session.generation);
             auth.bump_credentials_epoch();
             inner.revoke_refresh_owner();
+            inner.reset_refresh_status_after_credentials_installed();
             (true, true)
         } else {
             if auth.credentials.is_none() {
@@ -758,8 +841,8 @@ async fn unlock(
         }
     };
     if !accepted {
-        if let Some(identity) = &identity {
-            let _ = inner.backend.discard_session(identity).await;
+        if let Some(session) = &restored {
+            let _ = inner.backend.discard_session(session).await;
         }
         return Err(if has_credentials {
             EngineError::Busy("session state changed during unlock; retry".into())
@@ -767,7 +850,6 @@ async fn unlock(
             EngineError::LoginRequired("session state changed during unlock; login required".into())
         });
     }
-    inner.reset_refresh_status_after_credentials_installed();
     Ok(IpcResult::Unlocked {
         user: Some(credentials.user_id),
         device: Some(credentials.device_id),
@@ -1303,33 +1385,55 @@ async fn logout(
     ctx: &EngineContext,
 ) -> Result<IpcResult, EngineError> {
     // Invalidate session-bound trust and pending enrollment state under the
-    // approval gate before actor cleanup or remote network I/O. An in-flight
-    // decision fetch can then only observe a stale epoch or missing
-    // credentials and must drop its result.
-    let clear_result = inner.clear_session(ctx.store.as_ref()).await;
+    // approval gate before actor cleanup or remote network I/O. Capture the
+    // exact cleared backend session binding and credential epoch so a fresh
+    // login that installs a new session during logout is never logged out.
+    let outcome = inner.clear_session_for_logout(ctx.store.as_ref()).await;
     let (reply_tx, reply_rx) = oneshot::channel();
     actor_tx
         .send(ActorMsg::Logout { reply: reply_tx })
         .await
         .map_err(|_| EngineError::Daemon("engine actor stopped".into()))?;
     let _ = reply_rx.await;
-    inner.set_auth_refresh_status(super::auth_refresh::AuthRefreshStatus::Idle);
     let mut remote_invalidation_incomplete = true;
-    // On a cleanup error the in-memory session was still cleared; attempt the
-    // remote logout fail-closed before propagating the storage failure.
-    let had_credentials = match &clear_result {
-        Ok(had_credentials) => *had_credentials,
-        Err(_) => true,
-    };
-    if had_credentials {
-        match inner.backend.logout().await {
-            Ok(()) => remote_invalidation_incomplete = false,
-            Err(error) => {
-                tracing::debug!(%error, "remote Matrix logout did not complete");
+    if outcome.had_state {
+        let still_cleared = {
+            let _credential = inner.credential_lock.lock().await;
+            let auth = inner.auth.lock().expect("auth mutex poisoned");
+            let store_clear = match ctx.store.load_credentials() {
+                Ok(None) => true,
+                Ok(Some(_)) => outcome.result.is_err(),
+                Err(_) => outcome.result.is_err(),
+            };
+            auth.credentials.is_none()
+                && auth.credentials_epoch == outcome.credentials_epoch
+                && store_clear
+        };
+        if still_cleared {
+            if let Some(session) = &outcome.session {
+                match inner.backend.logout_session(session).await {
+                    Ok(true) => remote_invalidation_incomplete = false,
+                    Ok(false) => {
+                        tracing::debug!(
+                            "remote Matrix logout skipped: live session changed or detached"
+                        );
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, "remote Matrix logout did not complete");
+                    }
+                }
+            } else {
+                tracing::debug!(
+                    "remote Matrix logout skipped: cleared session had no backend binding"
+                );
             }
+        } else {
+            tracing::debug!("remote Matrix logout skipped: newer credentials or session installed");
         }
     }
-    clear_result?;
+    // On a cleanup error the in-memory session was still cleared; the guarded
+    // remote logout was attempted fail-closed before propagating the failure.
+    outcome.result?;
     Ok(IpcResult::LoggedOut {
         remote_invalidation_incomplete,
     })

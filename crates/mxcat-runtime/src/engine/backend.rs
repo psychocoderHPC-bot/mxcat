@@ -51,6 +51,39 @@ pub struct OwnIdentity {
     pub device_key: Option<String>,
 }
 
+impl OwnIdentity {
+    /// Whether two identities name the same Matrix account and device.
+    #[must_use]
+    pub fn same_account_device(&self, other: &Self) -> bool {
+        self.user_id == other.user_id && self.device_id == other.device_id
+    }
+}
+
+/// Monotonic generation assigned to one backend live-session installation.
+///
+/// Engine cleanup uses the generation together with the account/device identity
+/// so a stale logout or rejected speculative restore never tears down a newer
+/// session, including a same-device re-login or refresh.
+pub type SessionGeneration = u64;
+
+/// One exact backend live-session installation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledSession {
+    /// Account and device identity of the installed session.
+    pub identity: OwnIdentity,
+    /// Unique per-install generation; bumped on every live-session install.
+    pub generation: SessionGeneration,
+}
+
+impl InstalledSession {
+    /// Whether this binding names the same account, device and install
+    /// generation as `other`.
+    #[must_use]
+    pub fn matches(&self, other: &Self) -> bool {
+        self.generation == other.generation && self.identity.same_account_device(&other.identity)
+    }
+}
+
 /// Input for starting one explicit Matrix login flow.
 #[derive(Clone)]
 pub struct LoginStartRequest {
@@ -132,6 +165,8 @@ pub enum LoginPollOutcome {
         confirmation: LoginConfirmation,
         /// Credentials to persist atomically after validation.
         credentials: StoredCredentials,
+        /// Exact backend live session installed for this login.
+        session: InstalledSession,
     },
     /// Returned account, device or guest state did not match the request.
     AccountMismatch,
@@ -503,12 +538,15 @@ pub trait MatrixBackend: Send + Sync {
     fn restore_session<'a>(
         &'a self,
         request: RestoreSessionRequest,
-    ) -> BackendFuture<'a, Option<OwnIdentity>> {
+    ) -> BackendFuture<'a, Option<InstalledSession>> {
         Box::pin(async move {
-            Ok(Some(OwnIdentity {
-                user_id: request.credentials.user_id,
-                device_id: request.credentials.device_id,
-                device_key: None,
+            Ok(Some(InstalledSession {
+                identity: OwnIdentity {
+                    user_id: request.credentials.user_id,
+                    device_id: request.credentials.device_id,
+                    device_key: None,
+                },
+                generation: 0,
             }))
         })
     }
@@ -525,16 +563,33 @@ pub trait MatrixBackend: Send + Sync {
     /// List own same-account devices with verification and key state.
     fn list_devices<'a>(&'a self) -> BackendFuture<'a, Vec<DirectoryDevice>>;
 
-    /// Attempt remote Matrix logout.
+    /// Attempt remote Matrix logout of the current live session.
     fn logout<'a>(&'a self) -> BackendFuture<'a, ()>;
 
-    /// Discard a backend session that was restored speculatively for
-    /// `identity` after the engine rejected the restore because credentials
-    /// changed while the restore was awaiting. Implementations must not tear
-    /// down a different live session.
-    fn discard_session<'a>(&'a self, identity: &'a OwnIdentity) -> BackendFuture<'a, ()> {
-        let _ = identity;
-        self.shutdown()
+    /// Attempt remote Matrix logout only when the currently attached live
+    /// session matches `expected` exactly (account/device and install
+    /// generation). Returns `true` only when that exact session was logged out;
+    /// returns `false` without touching a newer or different live session.
+    fn logout_session<'a>(&'a self, _expected: &'a InstalledSession) -> BackendFuture<'a, bool> {
+        Box::pin(async { Ok(false) })
+    }
+
+    /// Current live-session identity and install generation, when attached.
+    fn live_session(&self) -> Option<InstalledSession> {
+        self.own_identity().map(|identity| InstalledSession {
+            identity,
+            generation: 0,
+        })
+    }
+
+    /// Discard the exact speculative backend session `session` after the
+    /// engine rejected its restore because credentials changed while the
+    /// restore was awaiting. Implementations must bind the match to the
+    /// install generation and must never tear down a different or newer live
+    /// session. The default is a safe no-op for backends without session
+    /// generations.
+    fn discard_session<'a>(&'a self, _session: &'a InstalledSession) -> BackendFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
     }
 
     /// Send one authenticated protocol message to one explicit recipient.
@@ -745,7 +800,7 @@ impl MatrixBackend for ProductionMatrixBackend {
     fn restore_session<'a>(
         &'a self,
         request: RestoreSessionRequest,
-    ) -> BackendFuture<'a, Option<OwnIdentity>> {
+    ) -> BackendFuture<'a, Option<InstalledSession>> {
         #[cfg(feature = "matrix-sdk")]
         {
             self.inner.restore_session(request)
@@ -807,14 +862,37 @@ impl MatrixBackend for ProductionMatrixBackend {
         }
     }
 
-    fn discard_session<'a>(&'a self, identity: &'a OwnIdentity) -> BackendFuture<'a, ()> {
+    fn logout_session<'a>(&'a self, expected: &'a InstalledSession) -> BackendFuture<'a, bool> {
         #[cfg(feature = "matrix-sdk")]
         {
-            self.inner.discard_session(identity)
+            self.inner.logout_session(expected)
         }
         #[cfg(not(feature = "matrix-sdk"))]
         {
-            let _ = identity;
+            let _ = expected;
+            Box::pin(async { Ok(false) })
+        }
+    }
+
+    fn live_session(&self) -> Option<InstalledSession> {
+        #[cfg(feature = "matrix-sdk")]
+        {
+            self.inner.live_session()
+        }
+        #[cfg(not(feature = "matrix-sdk"))]
+        {
+            None
+        }
+    }
+
+    fn discard_session<'a>(&'a self, session: &'a InstalledSession) -> BackendFuture<'a, ()> {
+        #[cfg(feature = "matrix-sdk")]
+        {
+            self.inner.discard_session(session)
+        }
+        #[cfg(not(feature = "matrix-sdk"))]
+        {
+            let _ = session;
             Box::pin(async { Ok(()) })
         }
     }
@@ -1055,7 +1133,7 @@ pub type SharedBackend = Arc<dyn MatrixBackend>;
 mod production {
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex as StdMutex};
     use std::time::Duration;
 
@@ -1104,17 +1182,24 @@ mod production {
         sdk: Arc<SdkMatrix>,
         own_user: UserId,
         own_device: MatrixDeviceId,
+        generation: super::SessionGeneration,
         own_key: StdMutex<Option<DeviceKey>>,
         signaling: StdMutex<SignalingService>,
         directory: StdMutex<DeviceDirectory>,
     }
 
     impl LiveShared {
-        fn new(sdk: Arc<SdkMatrix>, own_user: UserId, own_device: MatrixDeviceId) -> Self {
+        fn new(
+            sdk: Arc<SdkMatrix>,
+            own_user: UserId,
+            own_device: MatrixDeviceId,
+            generation: super::SessionGeneration,
+        ) -> Self {
             Self {
                 sdk,
                 own_user: own_user.clone(),
                 own_device: own_device.clone(),
+                generation,
                 own_key: StdMutex::new(None),
                 signaling: StdMutex::new(SignalingService::new(own_user, own_device)),
                 directory: StdMutex::new(DeviceDirectory::new()),
@@ -1439,6 +1524,7 @@ mod production {
         sync_task: Mutex<Option<SyncLoopHandle>>,
         privacy_poisoned: AtomicBool,
         install_lock: Mutex<()>,
+        next_session_generation: AtomicU64,
         verifications: StdMutex<BTreeMap<String, ActiveProductionVerification>>,
     }
 
@@ -1453,6 +1539,7 @@ mod production {
                 sync_task: Mutex::new(None),
                 privacy_poisoned: AtomicBool::new(false),
                 install_lock: Mutex::new(()),
+                next_session_generation: AtomicU64::new(0),
                 verifications: StdMutex::new(BTreeMap::new()),
             }
         }
@@ -1520,8 +1607,45 @@ mod production {
             sdk: Arc<SdkMatrix>,
             own_user: UserId,
             own_device: MatrixDeviceId,
-        ) -> Result<OwnIdentity, EngineError> {
+        ) -> Result<super::InstalledSession, EngineError> {
+            self.install_live_guarded(sdk, own_user, own_device, None)
+                .await
+        }
+
+        async fn install_live_if_previous(
+            &self,
+            sdk: Arc<SdkMatrix>,
+            own_user: UserId,
+            own_device: MatrixDeviceId,
+            expected_previous: Option<super::SessionGeneration>,
+        ) -> Result<super::InstalledSession, EngineError> {
+            self.install_live_guarded(sdk, own_user, own_device, Some(expected_previous))
+                .await
+        }
+
+        async fn install_live_guarded(
+            &self,
+            sdk: Arc<SdkMatrix>,
+            own_user: UserId,
+            own_device: MatrixDeviceId,
+            expected_previous: Option<Option<super::SessionGeneration>>,
+        ) -> Result<super::InstalledSession, EngineError> {
             let _guard = self.install_lock.lock().await;
+            if let Some(expected) = expected_previous {
+                let current = self
+                    .live
+                    .lock()
+                    .expect("live mutex poisoned")
+                    .as_ref()
+                    .map(|live| live.generation);
+                if let Some(current) = current
+                    && expected != Some(current)
+                {
+                    return Err(EngineError::Busy(
+                        "Matrix session changed during restore; retry".into(),
+                    ));
+                }
+            }
             if sdk.is_store_poisoned() {
                 return Err(EngineError::BackendUnavailable(
                     "privacy policy violation poisoned the SDK store; discard the profile state and log in with a fresh store"
@@ -1530,7 +1654,17 @@ mod production {
             }
             self.stop_sync().await;
             self.privacy_poisoned.store(false, Ordering::SeqCst);
-            let live = Arc::new(LiveShared::new(sdk, own_user.clone(), own_device.clone()));
+            let generation = self
+                .next_session_generation
+                .fetch_add(1, Ordering::SeqCst)
+                .wrapping_add(1)
+                .max(1);
+            let live = Arc::new(LiveShared::new(
+                sdk,
+                own_user.clone(),
+                own_device.clone(),
+                generation,
+            ));
             let (_, _missing) = live
                 .refresh_directory()
                 .await
@@ -1559,7 +1693,10 @@ mod production {
             let handle =
                 spawn_filtered_sync(source, tx, CancellationToken::new(), SyncTiming::default());
             *self.sync_task.lock().await = Some(handle);
-            Ok(identity)
+            Ok(super::InstalledSession {
+                identity,
+                generation,
+            })
         }
 
         pub async fn connect_sdk(
@@ -1851,11 +1988,13 @@ mod production {
                             device_id: own_device.as_str().to_owned(),
                             is_guest: info.whoami.is_guest,
                         };
-                        self.install_live(pending.sdk.clone(), own_user, own_device)
+                        let session = self
+                            .install_live(pending.sdk.clone(), own_user, own_device)
                             .await?;
                         Ok(LoginPollOutcome::Success {
                             confirmation,
                             credentials,
+                            session,
                         })
                     }
                     Ok(Err(err)) => {
@@ -1901,8 +2040,14 @@ mod production {
         pub fn restore_session<'a>(
             &'a self,
             request: RestoreSessionRequest,
-        ) -> BackendFuture<'a, Option<OwnIdentity>> {
+        ) -> BackendFuture<'a, Option<super::InstalledSession>> {
             Box::pin(async move {
+                let previous_generation = self
+                    .live
+                    .lock()
+                    .expect("live mutex poisoned")
+                    .as_ref()
+                    .map(|live| live.generation);
                 let Some(state_dir) = request.state_dir.clone() else {
                     return Ok(None);
                 };
@@ -1954,10 +2099,15 @@ mod production {
                 sdk.confirm_identity(Some(&expected_user), Some(&expected_device))
                     .await
                     .map_err(|err| EngineError::Backend(err.to_string()))?;
-                let identity = self
-                    .install_live(Arc::new(sdk), expected_user, expected_device)
+                let session = self
+                    .install_live_if_previous(
+                        Arc::new(sdk),
+                        expected_user,
+                        expected_device,
+                        previous_generation,
+                    )
                     .await?;
-                Ok(Some(identity))
+                Ok(Some(session))
             })
         }
 
@@ -1983,9 +2133,30 @@ mod production {
                         })
                     }
                     Err(RefreshClass::Terminal(reason)) => {
-                        self.stop_sync().await;
-                        let live = self.live.lock().expect("live mutex poisoned").take();
-                        if let Some(live) = live {
+                        let removed = {
+                            let _guard = self.install_lock.lock().await;
+                            let current_matches = self
+                                .live
+                                .lock()
+                                .expect("live mutex poisoned")
+                                .as_ref()
+                                .is_some_and(|current| current.generation == live.generation);
+                            if current_matches {
+                                self.stop_sync().await;
+                                let mut slot = self.live.lock().expect("live mutex poisoned");
+                                if slot
+                                    .as_ref()
+                                    .is_some_and(|current| current.generation == live.generation)
+                                {
+                                    slot.take()
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(live) = removed {
                             let _ = live.sdk.logout().await;
                         }
                         Ok(RefreshOutcome::Terminal { message: reason })
@@ -2038,8 +2209,12 @@ mod production {
 
         pub fn logout<'a>(&'a self) -> BackendFuture<'a, ()> {
             Box::pin(async move {
-                self.stop_sync().await;
-                let live = self.live.lock().expect("live mutex poisoned").take();
+                let live = {
+                    let _guard = self.install_lock.lock().await;
+                    self.stop_sync().await;
+                    let mut slot = self.live.lock().expect("live mutex poisoned");
+                    slot.take()
+                };
                 let Some(live) = live else {
                     return Err(EngineError::BackendUnavailable(
                         "no live Matrix session is attached".into(),
@@ -2049,6 +2224,41 @@ mod production {
                     .logout()
                     .await
                     .map_err(|err| EngineError::Backend(err.to_string()))
+            })
+        }
+
+        pub fn logout_session<'a>(
+            &'a self,
+            expected: &'a super::InstalledSession,
+        ) -> BackendFuture<'a, bool> {
+            Box::pin(async move {
+                let live = {
+                    let _guard = self.install_lock.lock().await;
+                    let matches = self
+                        .live
+                        .lock()
+                        .expect("live mutex poisoned")
+                        .as_ref()
+                        .is_some_and(|live| {
+                            live.generation == expected.generation
+                                && live.own_user.as_str() == expected.identity.user_id
+                                && live.own_device.as_str() == expected.identity.device_id
+                        });
+                    if !matches {
+                        return Ok(false);
+                    }
+                    self.stop_sync().await;
+                    let mut slot = self.live.lock().expect("live mutex poisoned");
+                    slot.take()
+                };
+                let Some(live) = live else {
+                    return Ok(false);
+                };
+                live.sdk
+                    .logout()
+                    .await
+                    .map_err(|err| EngineError::Backend(err.to_string()))?;
+                Ok(true)
             })
         }
 
@@ -2457,12 +2667,19 @@ mod production {
         }
 
         pub fn own_identity(&self) -> Option<OwnIdentity> {
+            self.live_session().map(|session| session.identity)
+        }
+
+        pub fn live_session(&self) -> Option<super::InstalledSession> {
             let live = self.live.lock().ok()?.clone()?;
             let key = live.own_key.lock().ok()?.clone();
-            Some(OwnIdentity {
-                user_id: live.own_user.as_str().to_owned(),
-                device_id: live.own_device.as_str().to_owned(),
-                device_key: key.as_ref().map(|key| key.as_str().to_owned()),
+            Some(super::InstalledSession {
+                identity: OwnIdentity {
+                    user_id: live.own_user.as_str().to_owned(),
+                    device_id: live.own_device.as_str().to_owned(),
+                    device_key: key.as_ref().map(|key| key.as_str().to_owned()),
+                },
+                generation: live.generation,
             })
         }
 
@@ -2631,23 +2848,31 @@ mod production {
             })
         }
 
-        pub fn discard_session<'a>(&'a self, identity: &'a OwnIdentity) -> BackendFuture<'a, ()> {
+        pub fn discard_session<'a>(
+            &'a self,
+            session: &'a super::InstalledSession,
+        ) -> BackendFuture<'a, ()> {
             Box::pin(async move {
-                let matches = {
-                    let live = self.live.lock().expect("live mutex poisoned");
-                    live.as_ref().is_some_and(|live| {
-                        live.own_user.as_str() == identity.user_id.as_str()
-                            && live.own_device.as_str() == identity.device_id.as_str()
-                    })
-                };
+                let _guard = self.install_lock.lock().await;
+                let matches = self
+                    .live
+                    .lock()
+                    .expect("live mutex poisoned")
+                    .as_ref()
+                    .is_some_and(|live| {
+                        live.generation == session.generation
+                            && live.own_user.as_str() == session.identity.user_id
+                            && live.own_device.as_str() == session.identity.device_id
+                    });
                 if !matches {
                     return Ok(());
                 }
                 self.stop_sync().await;
                 let mut live = self.live.lock().expect("live mutex poisoned");
                 if live.as_ref().is_some_and(|live| {
-                    live.own_user.as_str() == identity.user_id.as_str()
-                        && live.own_device.as_str() == identity.device_id.as_str()
+                    live.generation == session.generation
+                        && live.own_user.as_str() == session.identity.user_id
+                        && live.own_device.as_str() == session.identity.device_id
                 }) {
                     live.take();
                 }
@@ -2657,6 +2882,7 @@ mod production {
 
         pub fn shutdown<'a>(&'a self) -> BackendFuture<'a, ()> {
             Box::pin(async move {
+                let _guard = self.install_lock.lock().await;
                 self.stop_sync().await;
                 self.cancel_pending_login().await;
                 self.live.lock().expect("live mutex poisoned").take();
@@ -3400,6 +3626,7 @@ mod production {
                 sdk.clone(),
                 UserId::parse("@alice:example.org").unwrap(),
                 MatrixDeviceId::parse("DEV").unwrap(),
+                1,
             ));
             *inner.live.lock().expect("live mutex poisoned") = Some(live);
             let (tx, rx) = mpsc::channel(4);

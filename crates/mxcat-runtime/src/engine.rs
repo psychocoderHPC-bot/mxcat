@@ -11,7 +11,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -48,10 +48,11 @@ pub use auth_refresh::{
 };
 pub use backend::{
     BackendFuture, DirectoryDevice, InboundEnrollment, InboundEvent, InboundProtocol,
-    LoginConfirmation, LoginPollOutcome, LoginStart, LoginStartRequest, MatrixBackend, OwnIdentity,
-    ProductionMatrixBackend, RefreshOutcome, RestoreSessionRequest, SasEmojiPrompt, SasPrompt,
-    SharedBackend, TurnCredentialsLease, VerificationCancelKind, VerificationFailure,
-    VerificationFailureKind, VerificationOutcome, VerificationSnapshot, VerificationStatus,
+    InstalledSession, LoginConfirmation, LoginPollOutcome, LoginStart, LoginStartRequest,
+    MatrixBackend, OwnIdentity, ProductionMatrixBackend, RefreshOutcome, RestoreSessionRequest,
+    SasEmojiPrompt, SasPrompt, SessionGeneration, SharedBackend, TurnCredentialsLease,
+    VerificationCancelKind, VerificationFailure, VerificationFailureKind, VerificationOutcome,
+    VerificationSnapshot, VerificationStatus,
 };
 pub use control::{ControlError, ControlMessage};
 pub use rtc::{
@@ -450,6 +451,54 @@ pub fn ipc_error_from_core_code(
     error
 }
 
+/// Credential serialization lock with bounded waiter observability for
+/// deterministic concurrency tests.
+pub(crate) struct CredentialLock {
+    mutex: tokio::sync::Mutex<()>,
+    waiters: AtomicUsize,
+    notify: tokio::sync::Notify,
+}
+
+impl CredentialLock {
+    fn new() -> Self {
+        Self {
+            mutex: tokio::sync::Mutex::new(()),
+            waiters: AtomicUsize::new(0),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    async fn lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        struct WaitRegistration<'a>(&'a CredentialLock);
+        impl Drop for WaitRegistration<'_> {
+            fn drop(&mut self) {
+                self.0.waiters.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.waiters.fetch_add(1, Ordering::SeqCst);
+        self.notify.notify_waiters();
+        let _waiting = WaitRegistration(self);
+        self.mutex.lock().await
+    }
+
+    fn waiters(&self) -> usize {
+        self.waiters.load(Ordering::SeqCst)
+    }
+
+    async fn wait_until_waiting(&self, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.notify.notified();
+            if self.waiters() > 0 {
+                return true;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return self.waiters() > 0;
+            }
+        }
+    }
+}
+
 /// Shared engine internals used by commands and the actor.
 pub struct EngineInner {
     pub(crate) backend: SharedBackend,
@@ -474,7 +523,11 @@ pub struct EngineInner {
     /// marker writes so logout/fail-closed cleanup cannot delete a newer
     /// login and unlock/restore cannot install stale credentials. Callers may
     /// acquire `approval_gate` after this lock (never the reverse).
-    pub(crate) credential_lock: tokio::sync::Mutex<()>,
+    pub(crate) credential_lock: CredentialLock,
+    /// Serializes speculative restore attempts through backend installation,
+    /// acceptance and rejection cleanup so a stale restore cannot overwrite a
+    /// newer accepted session.
+    pub(crate) session_restore_lock: CredentialLock,
     pub(crate) refresh_wakeup: tokio::sync::Notify,
     pub(crate) verification_timeout_ms: u64,
     enrollment_decision_fetches: Arc<AtomicU64>,
@@ -490,6 +543,7 @@ pub(crate) struct CredentialStateSnapshot {
     trust_epoch: u64,
     auth_credentials: Option<auth_refresh::CredentialFingerprint>,
     own_identity: Option<backend::OwnIdentity>,
+    own_session_generation: Option<backend::SessionGeneration>,
     store_credentials: Option<auth_refresh::CredentialFingerprint>,
 }
 
@@ -505,6 +559,7 @@ pub(crate) fn credential_snapshot_locked(
             .as_ref()
             .map(auth_refresh::credential_fingerprint),
         own_identity: auth.own_identity.clone(),
+        own_session_generation: auth.own_session_generation,
         store_credentials: store_credentials.map(auth_refresh::credential_fingerprint),
     }
 }
@@ -522,6 +577,7 @@ pub(crate) fn credential_snapshot_unchanged(
             .map(auth_refresh::credential_fingerprint)
             != snapshot.auth_credentials
         || auth.own_identity != snapshot.own_identity
+        || auth.own_session_generation != snapshot.own_session_generation
     {
         return false;
     }
@@ -661,6 +717,58 @@ impl EngineInner {
     pub(crate) async fn clear_session(&self, store: &dyn StateStore) -> Result<bool, EngineError> {
         self.clear_session_matching(store, None).await
     }
+
+    /// Clear the current session for logout and capture the exact backend
+    /// session binding and credential epoch that were cleared. The status
+    /// reset happens under `credential_lock` so a concurrent newer credential
+    /// install cannot be overwritten by a stale reset.
+    pub(crate) async fn clear_session_for_logout(
+        &self,
+        store: &dyn StateStore,
+    ) -> ClearedSessionOutcome {
+        let _credential = self.credential_lock.lock().await;
+        let _operation = self.approval_gate.lock_raw().await;
+        let (had_credentials, session, expected_fingerprint, credentials_epoch) = {
+            let mut auth = self.auth.lock().expect("auth mutex poisoned");
+            let had_credentials = auth.credentials.is_some();
+            let session = match (&auth.own_identity, auth.own_session_generation) {
+                (Some(identity), Some(generation)) => Some(backend::InstalledSession {
+                    identity: identity.clone(),
+                    generation,
+                }),
+                _ => None,
+            };
+            let fingerprint = auth
+                .credentials
+                .as_ref()
+                .map(auth_refresh::credential_fingerprint);
+            auth.clear_session();
+            let credentials_epoch = auth.credentials_epoch;
+            (had_credentials, session, fingerprint, credentials_epoch)
+        };
+        self.revoke_refresh_owner();
+        let had_state = had_credentials || session.is_some();
+        let result = self
+            .delete_credentials_fail_closed(store, expected_fingerprint)
+            .map(|()| true);
+        // Preserve logout's Idle status while still serialized with credential
+        // installation and terminal fail-closed updates.
+        self.set_auth_refresh_status(auth_refresh::AuthRefreshStatus::Idle);
+        ClearedSessionOutcome {
+            result,
+            session,
+            credentials_epoch,
+            had_state,
+        }
+    }
+}
+
+/// Result of clearing a session for logout while holding `credential_lock`.
+pub(crate) struct ClearedSessionOutcome {
+    pub(crate) result: Result<bool, EngineError>,
+    pub(crate) session: Option<backend::InstalledSession>,
+    pub(crate) credentials_epoch: u64,
+    pub(crate) had_state: bool,
 }
 
 impl EngineInner {
@@ -883,7 +991,8 @@ impl RuntimeEngine {
                 clock,
                 monotonic_clock,
                 store: Arc::new(Mutex::new(None)),
-                credential_lock: tokio::sync::Mutex::new(()),
+                credential_lock: CredentialLock::new(),
+                session_restore_lock: CredentialLock::new(),
                 refresh_wakeup: tokio::sync::Notify::new(),
                 verification_timeout_ms: u64::try_from(verification_timeout.as_millis())
                     .unwrap_or(u64::MAX)
@@ -925,6 +1034,33 @@ impl RuntimeEngine {
     #[doc(hidden)]
     pub async fn wait_for_approval_gate_waiter(&self, timeout: Duration) -> bool {
         self.inner.approval_gate.wait_until_waiting(timeout).await
+    }
+
+    /// Test hook: number of operations currently queued on credential_lock.
+    #[doc(hidden)]
+    pub fn credential_lock_waiters(&self) -> usize {
+        self.inner.credential_lock.waiters()
+    }
+
+    /// Test hook: wait until an operation is queued on credential_lock.
+    #[doc(hidden)]
+    pub async fn wait_for_credential_lock_waiter(&self, timeout: Duration) -> bool {
+        self.inner.credential_lock.wait_until_waiting(timeout).await
+    }
+
+    /// Test hook: number of operations queued on session_restore_lock.
+    #[doc(hidden)]
+    pub fn session_restore_lock_waiters(&self) -> usize {
+        self.inner.session_restore_lock.waiters()
+    }
+
+    /// Test hook: wait until an operation is queued on session_restore_lock.
+    #[doc(hidden)]
+    pub async fn wait_for_session_restore_lock_waiter(&self, timeout: Duration) -> bool {
+        self.inner
+            .session_restore_lock
+            .wait_until_waiting(timeout)
+            .await
     }
 
     /// Test hook: number of scheduled enrollment decision fetches.
@@ -1011,7 +1147,7 @@ impl EngineHandler for RuntimeEngine {
                 .lock()
                 .expect("store slot mutex poisoned")
                 .clone();
-            let (approvals, approvals_changed, credentials, snapshot, had_credentials) = {
+            let (approvals, approvals_changed, credentials, snapshot) = {
                 let _credential = self.inner.credential_lock.lock().await;
                 let _operation = self
                     .inner
@@ -1033,18 +1169,20 @@ impl EngineHandler for RuntimeEngine {
                     None
                 };
                 let snapshot = credential_snapshot_locked(&auth, store_credentials.as_ref());
+                if credentials.is_some() {
+                    // Reset while holding credential_lock so a concurrent
+                    // terminal fail-closed update cannot be overwritten by a
+                    // stale post-lock reset.
+                    self.inner
+                        .reset_refresh_status_after_credentials_installed();
+                }
                 (
                     auth.approvals.clone(),
                     auth.approvals != approvals_before,
                     credentials,
                     snapshot,
-                    auth.credentials.is_some(),
                 )
             };
-            if had_credentials {
-                self.inner
-                    .reset_refresh_status_after_credentials_installed();
-            }
             let _operation = self
                 .inner
                 .approval_gate
@@ -1073,6 +1211,26 @@ impl EngineHandler for RuntimeEngine {
             }
             drop(_operation);
             if let Some(credentials) = credentials {
+                let _restore = self.inner.session_restore_lock.lock().await;
+                {
+                    let _credential = self.inner.credential_lock.lock().await;
+                    let _operation = self.inner.approval_gate.lock_raw().await;
+                    let auth = self.inner.auth.lock().expect("auth mutex poisoned");
+                    if !credential_snapshot_unchanged(&auth, store.as_deref(), &snapshot) {
+                        let has_credentials = auth.credentials.is_some();
+                        drop(auth);
+                        drop(_operation);
+                        drop(_credential);
+                        let error = if has_credentials {
+                            EngineError::Busy("session state changed during restore; retry".into())
+                        } else {
+                            EngineError::LoginRequired(
+                                "session state changed during restore; login required".into(),
+                            )
+                        };
+                        return Err(error.to_ipc_error());
+                    }
+                }
                 let request = RestoreSessionRequest {
                     credentials,
                     state_dir: None,
@@ -1080,13 +1238,21 @@ impl EngineHandler for RuntimeEngine {
                     now_ms: self.inner.now_ms(),
                 };
                 match self.inner.backend.restore_session(request).await {
-                    Ok(Some(identity)) => {
+                    Ok(Some(session)) => {
                         let (accepted, has_credentials) = {
                             let _credential = self.inner.credential_lock.lock().await;
                             let _operation = self.inner.approval_gate.lock_raw().await;
                             let mut auth = self.inner.auth.lock().expect("auth mutex poisoned");
-                            if credential_snapshot_unchanged(&auth, store.as_deref(), &snapshot) {
-                                auth.own_identity = Some(identity.clone());
+                            let live_matches = self
+                                .inner
+                                .backend
+                                .live_session()
+                                .is_some_and(|live| live.matches(&session));
+                            if credential_snapshot_unchanged(&auth, store.as_deref(), &snapshot)
+                                && live_matches
+                            {
+                                auth.own_identity = Some(session.identity.clone());
+                                auth.own_session_generation = Some(session.generation);
                                 (true, auth.credentials.is_some())
                             } else {
                                 if auth.credentials.is_none() {
@@ -1096,7 +1262,7 @@ impl EngineHandler for RuntimeEngine {
                             }
                         };
                         if !accepted {
-                            let _ = self.inner.backend.discard_session(&identity).await;
+                            let _ = self.inner.backend.discard_session(&session).await;
                             let error = if has_credentials {
                                 EngineError::Busy(
                                     "session state changed during restore; retry".into(),
