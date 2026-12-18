@@ -191,6 +191,7 @@ fn matrix_stun_ice() -> IcePolicyWire {
         turn: TurnModeWire::Matrix,
         relay_only: false,
         ip_family: IpFamilyWire::Auto,
+        network_consent: true,
     }
 }
 
@@ -201,6 +202,7 @@ fn matrix_relay_only_ice() -> IcePolicyWire {
         turn: TurnModeWire::Matrix,
         relay_only: true,
         ip_family: IpFamilyWire::Auto,
+        network_consent: true,
     }
 }
 
@@ -211,6 +213,7 @@ fn listener_ice() -> IcePolicyWire {
         turn: TurnModeWire::Off,
         relay_only: false,
         ip_family: IpFamilyWire::Auto,
+        network_consent: false,
     }
 }
 

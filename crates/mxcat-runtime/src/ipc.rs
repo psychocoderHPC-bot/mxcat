@@ -258,6 +258,9 @@ pub struct IcePolicyWire {
     pub relay_only: bool,
     /// Transport family restriction.
     pub ip_family: IpFamilyWire,
+    /// Explicit confirmation of the pre-gathering STUN/TURN disclosure.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub network_consent: bool,
 }
 
 impl Default for IcePolicyWire {
@@ -268,7 +271,87 @@ impl Default for IcePolicyWire {
             turn: TurnModeWire::Off,
             relay_only: false,
             ip_family: IpFamilyWire::Auto,
+            network_consent: false,
         }
+    }
+}
+
+/// Safe pre-gathering STUN/TURN disclosure returned to the local job owner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkDisclosureInfo {
+    /// Configured STUN URIs (scheme, host and explicit port).
+    pub stun_hosts: Vec<String>,
+    /// Configured TURN mode.
+    pub turn_mode: TurnModeWire,
+    /// Whether direct transport is forbidden.
+    pub relay_only: bool,
+    /// ICE transport family restriction.
+    pub ip_family: IpFamilyWire,
+    /// Whether an external STUN or TURN service will be contacted.
+    pub contacts_external: bool,
+    /// Network metadata observed or contacted during candidate gathering.
+    pub observed_metadata: Vec<String>,
+}
+
+impl NetworkDisclosureInfo {
+    /// Whether explicit confirmation is required before gathering candidates.
+    #[must_use]
+    pub const fn requires_confirmation(&self) -> bool {
+        self.contacts_external
+    }
+
+    /// Render the disclosure shown to the local user before gathering.
+    #[must_use]
+    pub fn render_text(&self) -> String {
+        let mut out =
+            String::from("STUN/TURN network disclosure before ICE candidate gathering:\n");
+        if self.stun_hosts.is_empty() {
+            out.push_str("- Configured STUN hosts: none (standalone STUN disabled)\n");
+        } else {
+            for host in &self.stun_hosts {
+                out.push_str(&format!("- Configured STUN host: {host}\n"));
+            }
+        }
+        match self.turn_mode {
+            TurnModeWire::Off => {
+                out.push_str("- Configured TURN hosts: none (turn off)\n");
+            }
+            TurnModeWire::Matrix => {
+                if self.relay_only {
+                    out.push_str(
+                        "- Configured TURN hosts: homeserver-provided Matrix relay (relay-only; standalone STUN suppressed); actual relay URI(s) are fetched from the homeserver through authenticated GET /_matrix/client/v3/voip/turnServer and contacted after consent\n",
+                    );
+                } else {
+                    out.push_str(
+                        "- Configured TURN hosts: homeserver-provided Matrix relay; actual relay URI(s) are fetched from the homeserver through authenticated GET /_matrix/client/v3/voip/turnServer and contacted after consent\n",
+                    );
+                }
+            }
+        }
+        out.push_str(&format!(
+            "- ICE transport family: {}; relay-only: {}\n",
+            match self.ip_family {
+                IpFamilyWire::Auto => "automatic",
+                IpFamilyWire::Ipv4 => "IPv4 only",
+                IpFamilyWire::Ipv6 => "IPv6 only",
+            },
+            if self.relay_only { "yes" } else { "no" }
+        ));
+        out.push_str("Network metadata observed or contacted when gathering candidates:\n");
+        for item in &self.observed_metadata {
+            out.push_str(&format!("- {item}\n"));
+        }
+        if self.contacts_external {
+            out.push_str(
+                "Confirmation allows mxcat to contact these configured STUN/TURN services and gather ICE candidates; refusal starts no network gathering.\n",
+            );
+        } else {
+            out.push_str(
+                "No external STUN/TURN host is configured; only local host candidates are gathered and shared with the peer.\n",
+            );
+        }
+        out
     }
 }
 
@@ -1122,6 +1205,23 @@ pub struct ApprovalRequestInfo {
     pub confirmation_phrase: Option<String>,
 }
 
+/// One observed local ICE candidate summary for status/diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservedCandidateInfo {
+    /// Candidate type (`host`, `srflx`, `prflx`, `relay` or `unknown`).
+    pub candidate_type: String,
+    /// Observed address, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    /// Observed port, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    /// Transport protocol (`udp` or `tcp`), when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+}
+
 /// Job status row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1154,6 +1254,9 @@ pub struct JobInfo {
     pub bytes_in: u64,
     /// Bytes sent.
     pub bytes_out: u64,
+    /// Observed local ICE candidates for local diagnostics.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub observed_candidates: Vec<ObservedCandidateInfo>,
 }
 
 /// One SAS emoji symbol in a verification prompt result.
@@ -1314,6 +1417,11 @@ pub enum IpcResult {
         name: String,
         /// Role label.
         role: String,
+    },
+    /// Pre-gathering STUN/TURN disclosure confirmation is required.
+    NetworkDisclosureRequired {
+        /// Safe disclosure of configured hosts and observed metadata.
+        disclosure: NetworkDisclosureInfo,
     },
     /// Job status snapshot.
     Status {

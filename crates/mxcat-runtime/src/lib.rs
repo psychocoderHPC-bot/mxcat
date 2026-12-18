@@ -23,6 +23,7 @@ pub use daemon::{
     default_store_for, exit_code_for_daemon_error, resolve_stop_selector, try_connect,
     wait_for_ready,
 };
+pub use engine::proto::network_disclosure_for_wire;
 pub use engine::{
     ControlError, ControlMessage, DeviceUpdateStream, DirectoryDevice, EngineError, EventStream,
     FilteredSyncSource, InboundEnrollment, InboundEvent, InboundProtocol, LoginConfirmation,
@@ -43,9 +44,9 @@ pub use ipc::{
     IPC_PROTOCOL_VERSION, IcePolicyWire, IpFamilyWire, IpcClient, IpcConnectionConfig,
     IpcConnectionHandler, IpcError, IpcEvent, IpcRequest, IpcResponse, IpcResult, IpcServer,
     IpcServerError, JobInfo, LinuxPeerUid, ListenRequest, ListenerModeWire, MAX_IPC_FRAME_BYTES,
-    PeerUidSource, RequestFrame, RequestId, ResponseFrame, SasEmojiInfo, ServerFrame,
-    StopSelectorWire, TurnModeWire, WirePath, decode_frame, encode_frame, read_frame_bytes,
-    validate_feature_id, write_frame_body,
+    NetworkDisclosureInfo, ObservedCandidateInfo, PeerUidSource, RequestFrame, RequestId,
+    ResponseFrame, SasEmojiInfo, ServerFrame, StopSelectorWire, TurnModeWire, WirePath,
+    decode_frame, encode_frame, read_frame_bytes, validate_feature_id, write_frame_body,
 };
 pub use shutdown::{
     DEFAULT_IDLE_EXIT, DEFAULT_SHUTDOWN_TIMEOUT, IdleTimer, LogError, LogLevel, LogOptions,

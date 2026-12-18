@@ -14,7 +14,10 @@ use std::process::{Command, Output as ProcessOutput, Stdio};
 use std::time::Duration;
 
 use common::*;
-use mxcat_runtime::{IpcClient, IpcResult};
+use mxcat_runtime::{
+    IcePolicyWire, IpFamilyWire, IpcClient, IpcRequest, IpcResult, ListenRequest, ListenerModeWire,
+    TurnModeWire,
+};
 use serde_json::Value;
 
 fn build_rt() -> tokio::runtime::Runtime {
@@ -563,7 +566,19 @@ fn mock_foreground_listen_connect_sigint_and_status_stop() {
     let daemon = start_mock_daemon(&rt, &env, "default");
     let paths = daemon.paths.clone();
 
-    let listen = ChildSession::spawn(&env, &["--json", "listen", "foo", "-p", "4096"]);
+    let listen = ChildSession::spawn(
+        &env,
+        &[
+            "--json",
+            "listen",
+            "foo",
+            "-p",
+            "4096",
+            "--no-stun",
+            "--turn",
+            "off",
+        ],
+    );
     let line = listen.wait_line(Duration::from_secs(5));
     let ready: Value = serde_json::from_str(&line).expect("ready json");
     assert_eq!(ready["schema"].as_u64(), Some(1));
@@ -612,7 +627,20 @@ fn mock_foreground_listen_connect_sigint_and_status_stop() {
     assert!(stdout.contains("stop:") && stdout.contains("stopped job"));
     assert!(status_jobs(&rt, &paths).is_empty());
 
-    let connect = ChildSession::spawn(&env, &["--json", "--quiet", "connect", "foo", "-p", "8080"]);
+    let connect = ChildSession::spawn(
+        &env,
+        &[
+            "--json",
+            "--quiet",
+            "connect",
+            "foo",
+            "-p",
+            "8080",
+            "--no-stun",
+            "--turn",
+            "off",
+        ],
+    );
     let line = connect.wait_line(Duration::from_secs(5));
     let ready: Value = serde_json::from_str(&line).expect("ready json");
     assert_eq!(ready["schema"].as_u64(), Some(1));
@@ -642,17 +670,46 @@ fn mock_foreground_listen_connect_sigint_and_status_stop() {
         "connect job was not cancelled"
     );
 
-    let busy = env.run(&["--json", "connect", "busy", "-p", "8080"]);
+    let busy = env.run(&[
+        "--json",
+        "connect",
+        "busy",
+        "-p",
+        "8080",
+        "--no-stun",
+        "--turn",
+        "off",
+    ]);
     assert_error_json(&busy, "BUSY", 6);
-    let addr_in_use = env.run(&["--json", "connect", "addr-in-use", "-p", "8080"]);
+    let addr_in_use = env.run(&[
+        "--json",
+        "connect",
+        "addr-in-use",
+        "-p",
+        "8080",
+        "--no-stun",
+        "--turn",
+        "off",
+    ]);
     assert_error_json(&addr_in_use, "ADDRESS_IN_USE", 8);
-    let busy_human = env.run(&["connect", "busy", "-p", "8080"]);
+    let busy_human = env.run(&[
+        "connect",
+        "busy",
+        "-p",
+        "8080",
+        "--no-stun",
+        "--turn",
+        "off",
+    ]);
     assert_eq!(busy_human.status.code(), Some(6));
     let (stdout, stderr) = output_text(&busy_human);
     assert!(stdout.is_empty());
     assert!(stderr.contains("error [BUSY]") && stderr.contains("recovery:"));
 
-    let human = ChildSession::spawn(&env, &["connect", "bar", "-p", "8081"]);
+    let human = ChildSession::spawn(
+        &env,
+        &["connect", "bar", "-p", "8081", "--no-stun", "--turn", "off"],
+    );
     let line = human.wait_output_line(Duration::from_secs(5), |line| line.contains("ready:"));
     assert!(line.contains("bar") && line.contains("127.0.0.1:8081"));
     send_signal(human.child.id(), "INT");
@@ -676,6 +733,9 @@ fn mock_foreground_listen_connect_sigint_and_status_stop() {
             "192.168.50.10:8080",
             "--allow-from",
             "192.168.50.21/32",
+            "--no-stun",
+            "--turn",
+            "off",
         ],
     );
     let line = lan.wait_line(Duration::from_secs(5));
@@ -769,7 +829,16 @@ fn production_live_matrix_errors_are_clean() {
     let devices = env.run(&["--json", "devices"]);
     assert_error_json(&devices, "LOGIN_REQUIRED", 3);
 
-    let listen = env.run(&["--json", "listen", "foo", "-p", "4096"]);
+    let listen = env.run(&[
+        "--json",
+        "listen",
+        "foo",
+        "-p",
+        "4096",
+        "--no-stun",
+        "--turn",
+        "off",
+    ]);
     assert_error_json(&listen, "LOGIN_REQUIRED", 3);
 
     send_signal(pid, "TERM");
@@ -779,4 +848,144 @@ fn production_live_matrix_errors_are_clean() {
     );
     assert!(wait_until(Duration::from_secs(3), || !pid_running(pid)));
     guard.disarm();
+}
+
+#[test]
+fn stun_turn_disclosure_consent_gate_is_fail_closed_and_deterministic() {
+    let env = TestEnv::new();
+    let rt = build_rt();
+    let daemon = start_mock_daemon(&rt, &env, "default");
+    let paths = daemon.paths.clone();
+
+    // Non-interactive JSON invocation fails closed and shows configured hosts/metadata.
+    let out = env.run(&["--json", "listen", "foo", "-p", "4096"]);
+    let event = assert_error_json(&out, "NETWORK_DISCLOSURE_REQUIRED", 2);
+    let message = event["message"].as_str().unwrap();
+    assert!(
+        message.contains("stun:stun.cloudflare.com:3478"),
+        "{message}"
+    );
+    assert!(message.contains("public source IP address"), "{message}");
+    assert!(message.contains("source UDP port"), "{message}");
+    assert!(message.contains("controlling terminal"), "{message}");
+    assert!(status_jobs(&rt, &paths).is_empty());
+
+    let custom = env.run(&[
+        "--json",
+        "connect",
+        "foo",
+        "-p",
+        "8080",
+        "--stun",
+        "stun:stun.example.org:3478",
+        "--turn",
+        "matrix",
+    ]);
+    let event = assert_error_json(&custom, "NETWORK_DISCLOSURE_REQUIRED", 2);
+    let message = event["message"].as_str().unwrap();
+    assert!(message.contains("stun:stun.example.org:3478"), "{message}");
+    assert!(
+        message.contains("homeserver-provided Matrix relay"),
+        "{message}"
+    );
+    assert!(!message.contains("stun.cloudflare.com"), "{message}");
+    assert!(status_jobs(&rt, &paths).is_empty());
+
+    // Human non-interactive invocation also fails closed without starting a job.
+    let human = env.run(&[
+        "connect",
+        "foo",
+        "-p",
+        "8080",
+        "--stun",
+        "stun:stun.example.org:3478",
+    ]);
+    assert_eq!(human.status.code(), Some(2));
+    let (stdout, stderr) = output_text(&human);
+    assert!(stdout.is_empty());
+    assert!(stderr.contains("NETWORK_DISCLOSURE_REQUIRED"));
+    assert!(stderr.contains("stun:stun.example.org:3478"));
+    assert!(status_jobs(&rt, &paths).is_empty());
+
+    // Injected confirmation callback: refusal and missing terminal start no job.
+    rt.block_on(async {
+        let mut client = IpcClient::connect(&paths.socket_path)
+            .await
+            .expect("connect daemon");
+        let mut request = IpcRequest::Listen {
+            job: ListenRequest {
+                name: "foo".into(),
+                target: "127.0.0.1:4096".into(),
+                mode: ListenerModeWire::Exclusive,
+                max_clients: None,
+                heartbeat_ms: 20_000,
+                timeout_ms: 120_000,
+                handshake_timeout_ms: 30_000,
+                ice: IcePolicyWire {
+                    stun: vec!["stun:stun.example.org:3478".into()],
+                    no_stun: false,
+                    turn: TurnModeWire::Off,
+                    relay_only: false,
+                    ip_family: IpFamilyWire::Auto,
+                    network_consent: false,
+                },
+            },
+        };
+        let declined = mxcat_cli::run::start_foreground_job(
+            &mut client,
+            &mut request,
+            |disclosure| async move {
+                assert_eq!(disclosure.stun_hosts, vec!["stun:stun.example.org:3478"]);
+                Ok::<_, std::io::Error>(Some(false))
+            },
+        )
+        .await;
+        let error = match declined {
+            Ok(other) => panic!("declined disclosure must not start a job: {other:?}"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code, "NETWORK_DISCLOSURE_DECLINED");
+        assert_eq!(error.exit_status, 2);
+        assert!(error.message.contains("stun:stun.example.org:3478"));
+        assert!(matches!(
+            client.call(IpcRequest::Status { job: None }).await.unwrap(),
+            IpcResult::Status { jobs } if jobs.is_empty()
+        ));
+
+        let missing_tty = mxcat_cli::run::start_foreground_job(
+            &mut client,
+            &mut request,
+            |_disclosure| async move { Ok::<_, std::io::Error>(None) },
+        )
+        .await;
+        let error = match missing_tty {
+            Ok(other) => panic!("missing terminal must not start a job: {other:?}"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code, "NETWORK_DISCLOSURE_REQUIRED");
+        assert!(matches!(
+            client.call(IpcRequest::Status { job: None }).await.unwrap(),
+            IpcResult::Status { jobs } if jobs.is_empty()
+        ));
+
+        // Explicit confirmation resends the request with consent and starts one job.
+        let accepted = mxcat_cli::run::start_foreground_job(
+            &mut client,
+            &mut request,
+            |_disclosure| async move { Ok::<_, std::io::Error>(Some(true)) },
+        )
+        .await
+        .expect("confirmed disclosure");
+        assert!(matches!(accepted, IpcResult::JobAccepted { .. }));
+        let _ = client
+            .call(IpcRequest::Stop {
+                selector: mxcat_runtime::StopSelectorWire::Name { name: "foo".into() },
+            })
+            .await
+            .expect("stop job");
+    });
+
+    let report = daemon.finish(&rt);
+    assert!(report.socket_removed);
+    assert!(!paths.socket_path.exists());
 }

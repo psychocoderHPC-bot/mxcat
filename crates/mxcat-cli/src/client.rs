@@ -222,13 +222,12 @@ pub fn controlling_tty_available() -> bool {
         .is_ok_and(|file| file.is_terminal())
 }
 
-/// Display the SAS comparison preamble and read an explicit yes/no answer from
-/// the controlling terminal with echo disabled.
-///
-/// The blocking implementation polls in 50 ms slices so a cancellation flag set
-/// by the async caller stops it promptly and restores the terminal state.
-pub fn prompt_verify_confirmation_blocking(
-    preamble: &str,
+/// Display a prompt on the controlling terminal and read an explicit yes/no
+/// answer with echo disabled. The blocking implementation polls in 50 ms slices
+/// so a cancellation flag set by the async caller stops it promptly and restores
+/// the terminal state.
+fn prompt_tty_confirmation(
+    prompt_text: &str,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> io::Result<Option<bool>> {
     use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
@@ -245,7 +244,6 @@ pub fn prompt_verify_confirmation_blocking(
     if !tty.is_terminal() {
         return Ok(None);
     }
-    let prompt_text = format!("{}\nMatches the other device? [y/N] ", preamble.trim_end());
     tty.write_all(prompt_text.as_bytes())?;
     tty.flush()?;
     let original = tcgetattr(tty.as_fd())?;
@@ -302,6 +300,34 @@ pub fn prompt_verify_confirmation_blocking(
     Ok(Some(parse_confirmation_answer(&answer)))
 }
 
+/// Display the SAS comparison preamble and read an explicit yes/no answer from
+/// the controlling terminal with echo disabled.
+///
+/// The blocking implementation polls in 50 ms slices so a cancellation flag set
+/// by the async caller stops it promptly and restores the terminal state.
+pub fn prompt_verify_confirmation_blocking(
+    preamble: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> io::Result<Option<bool>> {
+    let prompt_text = format!("{}\nMatches the other device? [y/N] ", preamble.trim_end());
+    prompt_tty_confirmation(&prompt_text, cancel)
+}
+
+/// Display the STUN/TURN disclosure and read an explicit yes/no consent answer
+/// from the controlling terminal with echo disabled. Returns `Ok(None)` when
+/// no controlling terminal is available so non-interactive invocations fail
+/// closed instead of silently starting network gathering.
+pub fn prompt_network_disclosure_blocking(
+    disclosure: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> io::Result<Option<bool>> {
+    let prompt_text = format!(
+        "{}\nAllow mxcat to contact these STUN/TURN services and gather ICE candidates? [y/N] ",
+        disclosure.trim_end()
+    );
+    prompt_tty_confirmation(&prompt_text, cancel)
+}
+
 /// Async wrapper around [`prompt_verify_confirmation_blocking`] using a
 /// blocking task so the CLI runtime stays responsive to signals.
 pub async fn prompt_verify_confirmation(
@@ -310,6 +336,17 @@ pub async fn prompt_verify_confirmation(
 ) -> io::Result<Option<bool>> {
     let preamble = preamble.to_owned();
     tokio::task::spawn_blocking(move || prompt_verify_confirmation_blocking(&preamble, &cancel))
+        .await
+        .map_err(io::Error::other)?
+}
+
+/// Async wrapper around [`prompt_network_disclosure_blocking`].
+pub async fn prompt_network_disclosure(
+    disclosure: &str,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> io::Result<Option<bool>> {
+    let disclosure = disclosure.to_owned();
+    tokio::task::spawn_blocking(move || prompt_network_disclosure_blocking(&disclosure, &cancel))
         .await
         .map_err(io::Error::other)?
 }

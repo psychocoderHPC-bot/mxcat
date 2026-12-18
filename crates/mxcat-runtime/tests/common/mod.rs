@@ -418,7 +418,10 @@ pub fn listen_request(name: &str, target: &str) -> ListenRequest {
         heartbeat_ms: 20_000,
         timeout_ms: 120_000,
         handshake_timeout_ms: 30_000,
-        ice: IcePolicyWire::default(),
+        ice: IcePolicyWire {
+            network_consent: true,
+            ..IcePolicyWire::default()
+        },
     }
 }
 
@@ -432,7 +435,10 @@ pub fn connect_request(name: &str, bind: &str) -> ConnectRequest {
         device: None,
         wait_ms: 0,
         discovery_timeout_ms: 3_000,
-        ice: IcePolicyWire::default(),
+        ice: IcePolicyWire {
+            network_consent: true,
+            ..IcePolicyWire::default()
+        },
     }
 }
 

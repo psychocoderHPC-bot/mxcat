@@ -860,10 +860,10 @@ async fn ordinary_matrix_turn_warning_continues_but_relay_only_fails_closed() {
     // Ordinary Matrix mode: no provider produces a warning and direct policy remains usable.
     let ordinary_policy =
         NetworkPolicy::new(StunOption::Disabled, TurnMode::Matrix, false, IpFamily::Any).unwrap();
-    let ordinary = RtcSession::new_listener(AdapterConfig::loopback_for_tests(
-        Generation::new(11),
-        ordinary_policy,
-    ))
+    let ordinary = RtcSession::new_listener(
+        AdapterConfig::loopback_for_tests(Generation::new(11), ordinary_policy)
+            .with_network_consent(true),
+    )
     .await
     .expect("ordinary Matrix mode continues without TURN");
     ordinary
@@ -880,6 +880,7 @@ async fn ordinary_matrix_turn_warning_continues_but_relay_only_fails_closed() {
     });
     let relay_only = RtcSession::new_listener(
         AdapterConfig::loopback_for_tests(Generation::new(12), relay_policy)
+            .with_network_consent(true)
             .with_turn_provider(provider.clone()),
     )
     .await
@@ -903,6 +904,7 @@ async fn relay_only_unverified_path_stats_fail_closed() {
     });
     let relay_only = RtcSession::new_listener(
         AdapterConfig::loopback_for_tests(Generation::new(13), relay_policy)
+            .with_network_consent(true)
             .with_turn_provider(provider),
     )
     .await
@@ -914,4 +916,53 @@ async fn relay_only_unverified_path_stats_fail_closed() {
     assert!(matches!(error, RtcError::NoIcePath(_)));
     assert_eq!(relay_only.connection_state(), RtcConnectionState::Failed);
     relay_only.close().await.expect("close relay-only");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rtc_gathering_refuses_unconfirmed_stun_turn_before_provider_or_gather() {
+    struct RecordingProvider {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+    impl TurnCredentialProvider for RecordingProvider {
+        fn credentials(&self) -> Result<TurnCredentials, TurnProviderError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(TurnCredentials::new(
+                ["turn:127.0.0.1:3478?transport=udp"],
+                "turn-user",
+                "turn-secret",
+                Duration::from_secs(60),
+            ))
+        }
+    }
+    let provider = Arc::new(RecordingProvider {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let policy = NetworkPolicy::new(
+        StunOption::replacement(["stun:stun.example.org:3478"]),
+        TurnMode::Matrix,
+        false,
+        IpFamily::Any,
+    )
+    .unwrap();
+    let config = AdapterConfig::loopback_for_tests(Generation::new(77), policy)
+        .with_turn_provider(provider.clone());
+    let result = RtcSession::new_connector(config).await;
+    let error = match result {
+        Ok(_) => panic!("unconfirmed STUN/TURN gathering must fail closed"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(error, RtcError::NetworkDisclosureRequired),
+        "{error}"
+    );
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+
+    // A policy that contacts no external STUN/TURN service builds without consent.
+    let host_only = RtcSession::new_listener(AdapterConfig::loopback_for_tests(
+        Generation::new(78),
+        host_only_policy(),
+    ))
+    .await
+    .expect("host-only policy needs no confirmation");
+    host_only.close().await.expect("close");
 }

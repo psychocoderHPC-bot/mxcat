@@ -34,8 +34,8 @@ pub use channels::{
     parse_channel_label, stream_label,
 };
 pub use network::{
-    CallbackTurnProvider, DEFAULT_STUN_URI, IceHost, IceServerSpec, IpFamily, NetworkPolicy,
-    PolicyError, ResolvedIceServers, StunOption, StunServer, TurnCredentialProvider,
+    CallbackTurnProvider, DEFAULT_STUN_URI, IceHost, IceServerSpec, IpFamily, NetworkDisclosure,
+    NetworkPolicy, PolicyError, ResolvedIceServers, StunOption, StunServer, TurnCredentialProvider,
     TurnCredentials, TurnMode, TurnProviderError, ValidatedTurnCredentials,
 };
 pub use stats::{

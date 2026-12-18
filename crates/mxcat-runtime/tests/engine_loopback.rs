@@ -196,6 +196,7 @@ async fn start_listen_with_handshake(
             turn: mxcat_runtime::TurnModeWire::Off,
             relay_only: false,
             ip_family: mxcat_runtime::IpFamilyWire::Auto,
+            network_consent: false,
         },
     };
     match client
@@ -541,6 +542,7 @@ async fn start_connect_with_wait(
             turn: mxcat_runtime::TurnModeWire::Off,
             relay_only: false,
             ip_family: mxcat_runtime::IpFamilyWire::Auto,
+            network_consent: false,
         },
     };
     match client
@@ -2844,6 +2846,7 @@ async fn trust_change_persistence_failure_poisons_and_stops_admissions() {
             turn: mxcat_runtime::TurnModeWire::Off,
             relay_only: false,
             ip_family: mxcat_runtime::IpFamilyWire::Auto,
+            network_consent: false,
         },
     };
     let failed_job = match client
@@ -3620,6 +3623,47 @@ async fn listener_buffers_early_candidates_and_preserves_order() {
         "listener must apply early buffered candidates in signaling order"
     );
     assert!(setup.hub.remote_candidates_applied("CONNECTOR1") > 0);
+    stop_named_job(&mut connector_client).await;
+    stop_named_job(&mut listener_client).await;
+    drop(target_listener);
+    setup.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn status_reports_observed_local_candidates_with_ip_and_port() {
+    let setup = PairSetup::new(true).await;
+    setup.hub.emit_local_candidate_events("LISTENER1");
+    setup.hub.emit_local_candidate_events("CONNECTOR1");
+    let mut listener_client = setup.listener_client().await;
+    let mut connector_client = setup.connector_client().await;
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let (_connect_job, _local_addr) = establish_session(
+        &mut listener_client,
+        &mut connector_client,
+        target_addr.port(),
+        100,
+        500,
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let jobs = status_jobs(&mut listener_client).await;
+        if let Some(job) = jobs.iter().find(|job| job.role == "listener")
+            && let Some(candidate) = job.observed_candidates.first()
+        {
+            assert_eq!(candidate.candidate_type, "host");
+            assert_eq!(candidate.address.as_deref(), Some("127.0.0.1"));
+            assert_eq!(candidate.port, Some(40000));
+            assert_eq!(candidate.protocol.as_deref(), Some("udp"));
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "listener status never reported observed local candidate"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     stop_named_job(&mut connector_client).await;
     stop_named_job(&mut listener_client).await;
     drop(target_listener);

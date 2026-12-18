@@ -332,6 +332,28 @@ impl NetworkPolicy {
         self.stun_servers.is_empty() && self.turn_mode == TurnMode::Off && !self.relay_only
     }
 
+    /// Whether this policy contacts an external STUN or TURN service.
+    ///
+    /// Host-candidates-only policies still gather local candidates but contact
+    /// no configured STUN/TURN host and therefore need no pre-gathering consent.
+    pub fn contacts_external_ice_services(&self) -> bool {
+        !self.stun_servers.is_empty() || self.turn_mode == TurnMode::Matrix
+    }
+
+    /// Build the pre-gathering disclosure for this policy.
+    pub fn disclosure(&self) -> NetworkDisclosure {
+        NetworkDisclosure {
+            stun_servers: self
+                .stun_servers
+                .iter()
+                .map(|server| server.uri.clone())
+                .collect(),
+            turn_mode: self.turn_mode,
+            relay_only: self.relay_only,
+            ip_family: self.ip_family,
+        }
+    }
+
     /// Whether a local candidate is allowed for this policy.
     pub fn allows_local_candidate(&self, is_relay: bool, address: Option<&str>) -> bool {
         if self.relay_only && !is_relay {
@@ -641,6 +663,76 @@ impl ResolvedIceServers {
     /// Whether an effective TURN relay is configured.
     pub fn uses_relay(&self) -> bool {
         self.turn.is_some()
+    }
+}
+
+/// Pre-gathering disclosure of the configured STUN/TURN hosts and the network
+/// metadata that ICE gathering observes or discloses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkDisclosure {
+    stun_servers: Vec<String>,
+    turn_mode: TurnMode,
+    relay_only: bool,
+    ip_family: IpFamily,
+}
+
+impl NetworkDisclosure {
+    /// Configured STUN URIs (scheme, host and explicit port).
+    pub fn stun_servers(&self) -> &[String] {
+        &self.stun_servers
+    }
+
+    /// Configured TURN mode.
+    pub fn turn_mode(&self) -> TurnMode {
+        self.turn_mode
+    }
+
+    /// Whether direct transport is forbidden.
+    pub fn relay_only(&self) -> bool {
+        self.relay_only
+    }
+
+    /// Configured IP family filter.
+    pub fn ip_family(&self) -> IpFamily {
+        self.ip_family
+    }
+
+    /// Whether confirmation is required before any network gathering.
+    pub fn requires_confirmation(&self) -> bool {
+        !self.stun_servers.is_empty() || self.turn_mode == TurnMode::Matrix
+    }
+
+    /// Metadata observed or contacted when candidates are gathered.
+    pub fn observed_metadata(&self) -> Vec<String> {
+        let mut metadata = Vec::new();
+        if self.relay_only {
+            metadata.push(
+                "Relay-only suppresses non-relay local host and server-reflexive candidates; only relay IP addresses and ports are gathered for path selection, while Matrix still sees signaling routing metadata and direct peer connectivity checks may expose local network reachability."
+                    .to_owned(),
+            );
+        } else {
+            metadata.push(
+                "Local host candidates expose local interface IP addresses and UDP ports to the direct peer; Matrix sees signaling routing metadata."
+                    .to_owned(),
+            );
+        }
+        if !self.stun_servers.is_empty() {
+            metadata.push(
+                "The configured STUN service observes your public source IP address, source UDP port, and request timing; server-reflexive candidates expose the observed public IP address and port to the peer."
+                    .to_owned(),
+            );
+        }
+        if self.turn_mode == TurnMode::Matrix {
+            metadata.push(
+                "Matrix TURN relay candidates expose relay IP addresses and ports; the TURN provider sees relayed traffic volume and endpoints. Actual relay hosts are fetched from the homeserver with authenticated GET /_matrix/client/v3/voip/turnServer after consent."
+                    .to_owned(),
+            );
+        }
+        metadata.push(
+            "DTLS protects application payloads but not network metadata; TURN credentials and secrets stay in memory and are never displayed or logged."
+                .to_owned(),
+        );
+        metadata
     }
 }
 

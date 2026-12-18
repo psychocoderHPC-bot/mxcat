@@ -227,6 +227,49 @@ pub struct LocalCandidateEvent {
     pub url: Option<String>,
 }
 
+impl LocalCandidateEvent {
+    /// Candidate address (explicit field, falling back to the candidate line).
+    pub fn observed_address(&self) -> Option<String> {
+        self.address
+            .clone()
+            .or_else(|| candidate_address(&self.candidate.candidate).map(str::to_owned))
+    }
+
+    /// Candidate port (explicit field, falling back to the candidate line).
+    pub fn observed_port(&self) -> Option<u16> {
+        if self.port.is_some() {
+            return self.port;
+        }
+        let value = self
+            .candidate
+            .candidate
+            .strip_prefix("candidate:")
+            .unwrap_or(&self.candidate.candidate);
+        let fields: Vec<&str> = value.split_whitespace().collect();
+        if fields.len() < 8 || fields[6] != "typ" {
+            return None;
+        }
+        fields[5].parse::<u16>().ok()
+    }
+
+    /// Transport protocol label from the explicit field or candidate line.
+    pub fn observed_protocol(&self) -> Option<String> {
+        if self.protocol.is_some() {
+            return self.protocol.clone();
+        }
+        let value = self
+            .candidate
+            .candidate
+            .strip_prefix("candidate:")
+            .unwrap_or(&self.candidate.candidate);
+        let fields: Vec<&str> = value.split_whitespace().collect();
+        if fields.len() < 8 || fields[6] != "typ" {
+            return None;
+        }
+        (!fields[2].is_empty()).then(|| fields[2].to_ascii_lowercase())
+    }
+}
+
 /// Signaling events emitted by the adapter.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -367,6 +410,9 @@ pub enum RtcError {
     /// Relay is required but unavailable.
     #[error("relay-only requires an effective TURN relay: {0}")]
     RelayRequired(String),
+    /// STUN/TURN gathering was requested without the required pre-use disclosure confirmation.
+    #[error("STUN/TURN network disclosure confirmation is required before gathering candidates")]
+    NetworkDisclosureRequired,
     /// Transport/session closed.
     #[error("remote transport closed")]
     Closed,
@@ -382,6 +428,8 @@ pub struct AdapterConfig {
     pub generation: Generation,
     /// Local ICE/STUN/TURN policy.
     pub policy: NetworkPolicy,
+    /// Explicit confirmation of the pre-gathering STUN/TURN disclosure.
+    pub network_consent: bool,
     /// Session/channel limits.
     pub limits: SessionLimits,
     /// Matrix TURN credential source, when `--turn matrix` is selected.
@@ -405,6 +453,7 @@ impl fmt::Debug for AdapterConfig {
         f.debug_struct("AdapterConfig")
             .field("generation", &self.generation)
             .field("policy", &self.policy)
+            .field("network_consent", &self.network_consent)
             .field("limits", &self.limits)
             .field("turn_provider", &self.turn_provider.is_some())
             .field("udp_bind_addrs", &self.udp_bind_addrs)
@@ -423,6 +472,7 @@ impl AdapterConfig {
         Self {
             generation,
             policy,
+            network_consent: false,
             limits: SessionLimits::default(),
             turn_provider: None,
             udp_bind_addrs: None,
@@ -449,6 +499,12 @@ impl AdapterConfig {
     /// Replace session limits.
     pub fn with_limits(mut self, limits: SessionLimits) -> Self {
         self.limits = limits;
+        self
+    }
+
+    /// Record explicit confirmation of the pre-gathering STUN/TURN disclosure.
+    pub fn with_network_consent(mut self, confirmed: bool) -> Self {
+        self.network_consent = confirmed;
         self
     }
 
@@ -489,8 +545,11 @@ impl AdapterConfig {
         self
     }
 
-    /// Validate limits and optional bind configuration.
+    /// Validate limits, pre-gathering disclosure consent and optional bind configuration.
     pub fn validate(&self) -> Result<(), RtcError> {
+        if self.policy.contacts_external_ice_services() && !self.network_consent {
+            return Err(RtcError::NetworkDisclosureRequired);
+        }
         self.limits.validate()?;
         if let Some(addrs) = &self.udp_bind_addrs {
             if addrs.is_empty() {

@@ -31,7 +31,8 @@ use crate::ipc::{
     ConnectRequest, ConnectionContext, DEFAULT_SUPPORTED_FEATURES, EventSink, IPC_PROTOCOL_VERSION,
     IpcClient, IpcConnectionConfig, IpcConnectionHandler, IpcError, IpcEvent, IpcRequest,
     IpcResponse, IpcResult, IpcServer, IpcServerError, JobInfo, LinuxPeerUid, ListenRequest,
-    PeerUidSource, RequestFrame, StopSelectorWire, serve_connection,
+    NetworkDisclosureInfo, ObservedCandidateInfo, PeerUidSource, RequestFrame, StopSelectorWire,
+    serve_connection,
 };
 use crate::shutdown::{
     DEFAULT_IDLE_EXIT, DEFAULT_SHUTDOWN_TIMEOUT, IdleTimer, Shutdown, exit_code_for_ipc,
@@ -103,6 +104,20 @@ impl JobSpec {
             Self::Listen(request) => &request.name,
             Self::Connect(request) => &request.name,
         }
+    }
+
+    /// Effective ICE policy carried by the job request.
+    pub fn ice(&self) -> &crate::ipc::IcePolicyWire {
+        match self {
+            Self::Listen(request) => &request.ice,
+            Self::Connect(request) => &request.ice,
+        }
+    }
+
+    /// Compute the pre-gathering network disclosure for this job.
+    pub fn network_disclosure(&self) -> Result<NetworkDisclosureInfo, IpcError> {
+        crate::engine::proto::network_disclosure_for_wire(self.ice())
+            .map_err(|error| error.to_ipc_error())
     }
 }
 
@@ -336,6 +351,12 @@ impl JobEventSender {
         let mut registry = self.registry.lock().unwrap();
         registry.update_stats(&self.job_id, streams, bytes_in, bytes_out);
     }
+
+    /// Publish one observed local ICE candidate for status diagnostics.
+    pub fn observed_candidate(&self, candidate: ObservedCandidateInfo) {
+        let mut registry = self.registry.lock().unwrap();
+        registry.update_observed_candidate(&self.job_id, candidate);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -355,6 +376,7 @@ struct JobEntry {
     streams: u32,
     bytes_in: u64,
     bytes_out: u64,
+    observed_candidates: Vec<ObservedCandidateInfo>,
 }
 
 impl JobEntry {
@@ -372,6 +394,7 @@ impl JobEntry {
             streams: self.streams,
             bytes_in: self.bytes_in,
             bytes_out: self.bytes_out,
+            observed_candidates: self.observed_candidates.clone(),
         }
     }
 }
@@ -527,6 +550,7 @@ impl JobRegistry {
                 streams: 0,
                 bytes_in: 0,
                 bytes_out: 0,
+                observed_candidates: Vec::new(),
             },
         );
         Ok((job_id, cancel))
@@ -609,6 +633,21 @@ impl JobRegistry {
             }
         };
         self.broadcast(job_id, event);
+    }
+
+    fn update_observed_candidate(&mut self, job_id: &str, candidate: ObservedCandidateInfo) {
+        let Some(entry) = self.jobs.get_mut(job_id) else {
+            return;
+        };
+        if entry.observed_candidates.len() >= 64
+            || entry
+                .observed_candidates
+                .iter()
+                .any(|item| item == &candidate)
+        {
+            return;
+        }
+        entry.observed_candidates.push(candidate);
     }
 
     fn attach(
@@ -1017,6 +1056,10 @@ impl DaemonHandler {
     ) -> Result<IpcResult, IpcError> {
         if self.state.store.is_locked() {
             return Err(IpcError::from_store(&StoreError::Locked));
+        }
+        let disclosure = spec.network_disclosure()?;
+        if disclosure.requires_confirmation() && !spec.ice().network_consent {
+            return Ok(IpcResult::NetworkDisclosureRequired { disclosure });
         }
         let role = spec.role();
         let name = spec.name().to_owned();
