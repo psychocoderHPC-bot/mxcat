@@ -1,0 +1,702 @@
+// SPDX-FileCopyrightText: 2026 mxcat contributors
+// SPDX-License-Identifier: MPL-2.0
+
+//! Fail-closed credential storage primitives.
+//!
+//! Production builds never fall back to plaintext files. The only production
+//! backend implemented in this crate is a passphrase-derived encrypted file
+//! store with private directories (0700), private files (0600) and atomic
+//! replacement. An OS keyring (Linux Secret Service) can be added later behind
+//! the [`KeyProvider`] and [`SecureStore`] traits without changing callers.
+//!
+//! The passphrase construction below uses PBKDF2-HMAC-SHA256 for key
+//! derivation, an HMAC-SHA256 counter-mode keystream for confidentiality and
+//! encrypt-then-MAC with HMAC-SHA256 for integrity. It is intentionally
+//! self-contained because this crate may only use dependencies already present
+//! in the workspace lockfile. Prefer an OS-protected random key where a future
+//! approved dependency provides Secret Service integration.
+//!
+//! **Secret Service limitation.** No Linux Secret Service, keyring or TPM
+//! dependency is approved in this workspace lockfile, so no keyring backend is
+//! implemented here. Production behavior fails closed: a non-empty passphrase
+//! must be available at process start (for example through a systemd
+//! credential, a protected stdin prompt or an operator-supplied secret file
+//! descriptor). The passphrase and derived keys are never accepted on the
+//! command line, never persisted in plaintext and never logged. Unattended
+//! startup requires provisioning the passphrase through such an OS-protected
+//! channel before launching the daemon; when it is unavailable startup fails
+//! instead of writing plaintext. The passphrase-based HMAC keystream is a
+//! self-contained construction, not a substitute for a reviewed AEAD keyring
+//! backend.
+
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+/// Minimum PBKDF2 iteration count accepted by the production constructor.
+pub const MIN_PBKDF2_ITERATIONS: u32 = 100_000;
+const SALT_LEN: usize = 16;
+const NONCE_LEN: usize = 16;
+const TAG_LEN: usize = 32;
+const MAGIC: &[u8; 4] = b"MXC1";
+const ENVELOPE_VERSION: u8 = 1;
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Storage errors. Messages never include secret material.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum StoreError {
+    #[error("secure store unavailable: {0}")]
+    Unavailable(String),
+    #[error("invalid storage name")]
+    InvalidName,
+    #[error("refusing symlink at storage path")]
+    Symlink,
+    #[error("unsafe permissions on private storage path")]
+    UnsafePermissions,
+    #[error("storage path is owned by another user")]
+    UnsafeOwner,
+    #[error("storage I/O error: {0}")]
+    Io(String),
+    #[error("stored envelope is corrupt or authentication failed")]
+    Corrupt,
+    #[error("passphrase must not be empty")]
+    EmptyPassphrase,
+    #[error("PBKDF2 iteration count is too low")]
+    InvalidIterations,
+    #[error("randomness source failed")]
+    Randomness,
+}
+
+impl From<std::io::Error> for StoreError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err.kind().to_string())
+    }
+}
+
+/// A secret byte buffer that redacts its `Debug` output.
+#[derive(Clone)]
+pub struct SecretBytes(Vec<u8>);
+
+impl SecretBytes {
+    /// Copies bytes into a redacted container.
+    #[must_use]
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
+    /// Borrows the secret bytes.
+    #[must_use]
+    pub fn expose(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SecretBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SecretBytes(<redacted>)")
+    }
+}
+
+impl Drop for SecretBytes {
+    fn drop(&mut self) {
+        self.0.fill(0);
+    }
+}
+
+/// A secret UTF-8 string that redacts its `Debug` output and zeroizes its
+/// backing bytes on drop.
+#[derive(Clone)]
+pub struct SecretString(SecretBytes);
+
+impl SecretString {
+    /// Wraps a secret string.
+    #[must_use]
+    pub fn new(value: String) -> Self {
+        Self(SecretBytes::new(value.into_bytes()))
+    }
+
+    /// Borrows the secret as `&str`.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        std::str::from_utf8(self.0.expose()).unwrap_or("")
+    }
+}
+
+impl fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SecretString(<redacted>)")
+    }
+}
+
+/// Trait for a key provider. Derives 64 bytes (encryption key + MAC key) from
+/// a per-entry salt. Fail-closed implementations return an error when no
+/// protected key material is available.
+pub trait KeyProvider: Send + Sync {
+    /// Derive encryption and authentication key material.
+    fn derive_keys(&self, salt: &[u8], out: &mut [u8; 64]) -> Result<(), StoreError>;
+}
+
+/// Passphrase-backed key provider using PBKDF2-HMAC-SHA256.
+pub struct PassphraseKeyProvider {
+    passphrase: SecretBytes,
+    iterations: u32,
+}
+
+impl PassphraseKeyProvider {
+    /// Creates a production provider and enforces the minimum iteration count.
+    pub fn new(passphrase: &str) -> Result<Self, StoreError> {
+        Self::with_iterations(passphrase, MIN_PBKDF2_ITERATIONS)
+    }
+
+    /// Creates a provider with an explicit iteration count.
+    ///
+    /// Counts below [`MIN_PBKDF2_ITERATIONS`] are only intended for
+    /// deterministic tests and are rejected by [`Self::new`].
+    #[doc(hidden)]
+    pub fn with_iterations(passphrase: &str, iterations: u32) -> Result<Self, StoreError> {
+        if passphrase.is_empty() {
+            return Err(StoreError::EmptyPassphrase);
+        }
+        if iterations == 0 {
+            return Err(StoreError::InvalidIterations);
+        }
+        Ok(Self {
+            passphrase: SecretBytes::new(passphrase.as_bytes().to_vec()),
+            iterations,
+        })
+    }
+}
+
+impl KeyProvider for PassphraseKeyProvider {
+    fn derive_keys(&self, salt: &[u8], out: &mut [u8; 64]) -> Result<(), StoreError> {
+        if salt.len() != SALT_LEN {
+            return Err(StoreError::Corrupt);
+        }
+        pbkdf2_hmac_sha256(self.passphrase.expose(), salt, self.iterations, out);
+        Ok(())
+    }
+}
+
+impl fmt::Debug for PassphraseKeyProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PassphraseKeyProvider")
+            .field("passphrase", &"<redacted>")
+            .field("iterations", &self.iterations)
+            .finish()
+    }
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut normalized = [0u8; 64];
+    if key.len() > 64 {
+        let digest = Sha256::digest(key);
+        normalized[..32].copy_from_slice(&digest);
+    } else {
+        normalized[..key.len()].copy_from_slice(key);
+    }
+    let mut inner_pad = [0x36u8; 64];
+    let mut outer_pad = [0x5cu8; 64];
+    for i in 0..64 {
+        inner_pad[i] ^= normalized[i];
+        outer_pad[i] ^= normalized[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(inner_pad);
+    inner.update(data);
+    let inner_digest = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(outer_pad);
+    outer.update(inner_digest);
+    let outer_digest = outer.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&outer_digest);
+    out
+}
+
+fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32, out: &mut [u8]) {
+    let mut block_index: u32 = 1;
+    let mut offset = 0;
+    while offset < out.len() {
+        let mut input = Vec::with_capacity(salt.len() + 4);
+        input.extend_from_slice(salt);
+        input.extend_from_slice(&block_index.to_be_bytes());
+        let mut u = hmac_sha256(password, &input);
+        let mut t = u;
+        for _ in 1..iterations {
+            u = hmac_sha256(password, &u);
+            for i in 0..32 {
+                t[i] ^= u[i];
+            }
+        }
+        let take = (out.len() - offset).min(32);
+        out[offset..offset + take].copy_from_slice(&t[..take]);
+        offset += take;
+        block_index = block_index.wrapping_add(1);
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn keystream_xor(key: &[u8], nonce: &[u8], data: &mut [u8]) {
+    let mut counter: u32 = 0;
+    let mut offset = 0;
+    while offset < data.len() {
+        let mut input = Vec::with_capacity(nonce.len() + 4);
+        input.extend_from_slice(nonce);
+        input.extend_from_slice(&counter.to_be_bytes());
+        let block = hmac_sha256(key, &input);
+        let take = (data.len() - offset).min(32);
+        for i in 0..take {
+            data[offset + i] ^= block[i];
+        }
+        offset += take;
+        counter = counter.wrapping_add(1);
+    }
+}
+
+fn encrypt_envelope(
+    key_provider: &dyn KeyProvider,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, StoreError> {
+    let mut salt = [0u8; SALT_LEN];
+    let mut nonce = [0u8; NONCE_LEN];
+    getrandom::fill(&mut salt).map_err(|_| StoreError::Randomness)?;
+    getrandom::fill(&mut nonce).map_err(|_| StoreError::Randomness)?;
+    let mut keys = [0u8; 64];
+    key_provider.derive_keys(&salt, &mut keys)?;
+    let mut ciphertext = plaintext.to_vec();
+    keystream_xor(&keys[32..], &nonce, &mut ciphertext);
+    let mut envelope =
+        Vec::with_capacity(4 + 1 + 4 + SALT_LEN + NONCE_LEN + ciphertext.len() + TAG_LEN);
+    envelope.extend_from_slice(MAGIC);
+    envelope.push(ENVELOPE_VERSION);
+    let iterations = key_provider_iterations_hint();
+    // The iteration count is carried only for diagnostics; key derivation is
+    // controlled by the provider. Keep the field stable and bounded.
+    envelope.extend_from_slice(&iterations.to_be_bytes());
+    envelope.extend_from_slice(&salt);
+    envelope.extend_from_slice(&nonce);
+    envelope.extend_from_slice(&ciphertext);
+    let tag = hmac_sha256(&keys[..32], &envelope);
+    envelope.extend_from_slice(&tag);
+    Ok(envelope)
+}
+
+fn key_provider_iterations_hint() -> u32 {
+    0
+}
+
+fn decrypt_envelope(
+    key_provider: &dyn KeyProvider,
+    envelope: &[u8],
+) -> Result<Vec<u8>, StoreError> {
+    let header_len = 4 + 1 + 4 + SALT_LEN + NONCE_LEN;
+    if envelope.len() < header_len + TAG_LEN {
+        return Err(StoreError::Corrupt);
+    }
+    if &envelope[..4] != MAGIC || envelope[4] != ENVELOPE_VERSION {
+        return Err(StoreError::Corrupt);
+    }
+    let salt = &envelope[9..9 + SALT_LEN];
+    let nonce = &envelope[9 + SALT_LEN..header_len];
+    let (body, tag) = envelope.split_at(envelope.len() - TAG_LEN);
+    let ciphertext = &body[header_len..];
+    let mut keys = [0u8; 64];
+    key_provider.derive_keys(salt, &mut keys)?;
+    let expected_tag = hmac_sha256(&keys[..32], body);
+    if !constant_time_eq(&expected_tag, tag) {
+        return Err(StoreError::Corrupt);
+    }
+    let mut plaintext = ciphertext.to_vec();
+    keystream_xor(&keys[32..], nonce, &mut plaintext);
+    Ok(plaintext)
+}
+
+/// Trait for a bounded, fail-closed credential store.
+pub trait SecureStore: Send + Sync {
+    /// Load a named entry. Missing entries return `Ok(None)`.
+    fn load(&self, name: &str) -> Result<Option<Vec<u8>>, StoreError>;
+    /// Atomically replace a named entry.
+    fn save(&self, name: &str, bytes: &[u8]) -> Result<(), StoreError>;
+    /// Remove a named entry.
+    fn delete(&self, name: &str) -> Result<(), StoreError>;
+}
+
+/// Encrypted file store. Every read and write validates private permissions,
+/// refuses symlinks and refuses to fall back to plaintext.
+pub struct EncryptedFileStore<K: KeyProvider> {
+    root: PathBuf,
+    key_provider: K,
+}
+
+impl<K: KeyProvider> EncryptedFileStore<K> {
+    /// Opens or creates a private store directory. Refuses unsafe directories.
+    pub fn open(root: impl AsRef<Path>, key_provider: K) -> Result<Self, StoreError> {
+        let root = root.as_ref().to_path_buf();
+        prepare_private_dir(&root)?;
+        Ok(Self { root, key_provider })
+    }
+
+    /// Returns the store directory.
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn entry_path(&self, name: &str) -> Result<PathBuf, StoreError> {
+        if name.is_empty()
+            || name.len() > 128
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            || name == "."
+            || name == ".."
+            || name.contains("..")
+        {
+            return Err(StoreError::InvalidName);
+        }
+        Ok(self.root.join(format!("{name}.enc")))
+    }
+}
+
+impl<K: KeyProvider + fmt::Debug> fmt::Debug for EncryptedFileStore<K> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EncryptedFileStore")
+            .field("root", &self.root)
+            .field("key_provider", &self.key_provider)
+            .finish()
+    }
+}
+
+impl<K: KeyProvider> SecureStore for EncryptedFileStore<K> {
+    fn load(&self, name: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        let path = self.entry_path(name)?;
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        validate_private_file(&path, &meta)?;
+        let mut file = File::open(&path)?;
+        let mut envelope = Vec::new();
+        file.read_to_end(&mut envelope)?;
+        let plaintext = decrypt_envelope(&self.key_provider, &envelope)?;
+        Ok(Some(plaintext))
+    }
+
+    fn save(&self, name: &str, bytes: &[u8]) -> Result<(), StoreError> {
+        let path = self.entry_path(name)?;
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(StoreError::Symlink);
+        }
+        let envelope = encrypt_envelope(&self.key_provider, bytes)?;
+        atomic_private_write(&self.root, &path, &envelope)
+    }
+
+    fn delete(&self, name: &str) -> Result<(), StoreError> {
+        let path = self.entry_path(name)?;
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(StoreError::Symlink);
+                }
+                fs::remove_file(&path)?;
+                sync_dir(&self.root)?;
+                Ok(())
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err.into()),
+        }
+    }
+}
+
+fn current_uid() -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata("/proc/self").ok().map(|meta| meta.uid())
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+/// Ensures `path` is a private directory (0700) owned by the current user.
+/// Refuses symlinks and refuses foreign ownership.
+pub fn ensure_private_directory(path: &Path) -> Result<(), StoreError> {
+    prepare_private_dir(path)
+}
+
+fn prepare_private_dir(path: &Path) -> Result<(), StoreError> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(StoreError::Symlink);
+        }
+        if !meta.is_dir() {
+            return Err(StoreError::Unavailable(
+                "store root is not a directory".into(),
+            ));
+        }
+        enforce_owner(&meta)?;
+    } else {
+        fs::create_dir_all(path)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() {
+            return Err(StoreError::Symlink);
+        }
+        enforce_owner(&meta)?;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        }
+        let meta = fs::symlink_metadata(path)?;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(StoreError::UnsafePermissions);
+        }
+    }
+    Ok(())
+}
+
+/// Tightens an existing private tree to directories 0700 and files 0600,
+/// refusing symlinks and foreign ownership.
+pub fn harden_private_tree(root: &Path) -> Result<(), StoreError> {
+    let meta = fs::symlink_metadata(root)?;
+    if meta.file_type().is_symlink() {
+        return Err(StoreError::Symlink);
+    }
+    enforce_owner(&meta)?;
+    if meta.is_dir() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+        }
+        for entry in fs::read_dir(root)? {
+            let entry = entry?;
+            harden_private_tree(&entry.path())?;
+        }
+    } else if meta.is_file() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(root, fs::Permissions::from_mode(0o600))?;
+        }
+    } else {
+        return Err(StoreError::Unavailable(
+            "unsupported file type in private tree".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn enforce_owner(meta: &fs::Metadata) -> Result<(), StoreError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Some(uid) = current_uid()
+            && meta.uid() != uid
+        {
+            return Err(StoreError::UnsafeOwner);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+    }
+    Ok(())
+}
+
+fn validate_private_file(path: &Path, meta: &fs::Metadata) -> Result<(), StoreError> {
+    if meta.file_type().is_symlink() {
+        return Err(StoreError::Symlink);
+    }
+    if !meta.is_file() {
+        return Err(StoreError::Unavailable(
+            "entry is not a regular file".into(),
+        ));
+    }
+    enforce_owner(meta)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = path;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 || mode & 0o111 != 0 {
+            return Err(StoreError::UnsafePermissions);
+        }
+    }
+    Ok(())
+}
+
+fn atomic_private_write(root: &Path, target: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        ".tmp-{}-{}-{}.enc",
+        std::process::id(),
+        counter,
+        hex::encode(random_bytes::<4>()?)
+    );
+    let tmp_path = root.join(tmp_name);
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp_path)?;
+    if let Err(err) = (|| -> Result<(), StoreError> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, target)?;
+        sync_dir(root)?;
+        Ok(())
+    })() {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn sync_dir(path: &Path) -> Result<(), StoreError> {
+    let dir = File::open(path)?;
+    dir.sync_all()?;
+    Ok(())
+}
+
+fn random_bytes<const N: usize>() -> Result<[u8; N], StoreError> {
+    let mut bytes = [0u8; N];
+    getrandom::fill(&mut bytes).map_err(|_| StoreError::Randomness)?;
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MemoryStore {
+        entries: std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>,
+    }
+
+    impl SecureStore for MemoryStore {
+        fn load(&self, name: &str) -> Result<Option<Vec<u8>>, StoreError> {
+            Ok(self.entries.lock().unwrap().get(name).cloned())
+        }
+        fn save(&self, name: &str, bytes: &[u8]) -> Result<(), StoreError> {
+            self.entries
+                .lock()
+                .unwrap()
+                .insert(name.to_owned(), bytes.to_vec());
+            Ok(())
+        }
+        fn delete(&self, name: &str) -> Result<(), StoreError> {
+            self.entries.lock().unwrap().remove(name);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn encrypted_file_store_roundtrip_and_atomic_replace() {
+        let root = std::env::temp_dir().join(format!(
+            "mxcat-store-test-{}-{}",
+            std::process::id(),
+            hex::encode(random_bytes::<4>().unwrap())
+        ));
+        let provider = PassphraseKeyProvider::with_iterations("correct horse", 1000).unwrap();
+        let store = EncryptedFileStore::open(&root, provider).unwrap();
+        assert!(store.load("credentials").unwrap().is_none());
+        store.save("credentials", b"secret-one").unwrap();
+        assert_eq!(store.load("credentials").unwrap().unwrap(), b"secret-one");
+        store.save("credentials", b"secret-two").unwrap();
+        assert_eq!(store.load("credentials").unwrap().unwrap(), b"secret-two");
+        let raw = fs::read(root.join("credentials.enc")).unwrap();
+        assert!(!raw.windows(10).any(|w| w == b"secret-two"));
+        store.delete("credentials").unwrap();
+        assert!(store.load("credentials").unwrap().is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wrong_passphrase_and_tampering_fail_closed() {
+        let root = std::env::temp_dir().join(format!(
+            "mxcat-store-tamper-{}-{}",
+            std::process::id(),
+            hex::encode(random_bytes::<4>().unwrap())
+        ));
+        let provider = PassphraseKeyProvider::with_iterations("pass-a", 1000).unwrap();
+        let store = EncryptedFileStore::open(&root, provider).unwrap();
+        store.save("session", b"token-value").unwrap();
+
+        let wrong = PassphraseKeyProvider::with_iterations("pass-b", 1000).unwrap();
+        let wrong_store = EncryptedFileStore::open(&root, wrong).unwrap();
+        assert!(matches!(
+            wrong_store.load("session"),
+            Err(StoreError::Corrupt)
+        ));
+
+        let path = root.join("session.enc");
+        let mut bytes = fs::read(&path).unwrap();
+        let idx = bytes.len() / 2;
+        bytes[idx] ^= 0x55;
+        fs::write(&path, bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let good = PassphraseKeyProvider::with_iterations("pass-a", 1000).unwrap();
+        let good_store = EncryptedFileStore::open(&root, good).unwrap();
+        assert!(matches!(
+            good_store.load("session"),
+            Err(StoreError::Corrupt)
+        ));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_invalid_names_and_empty_passphrase() {
+        assert!(matches!(
+            PassphraseKeyProvider::new(""),
+            Err(StoreError::EmptyPassphrase)
+        ));
+        let root = std::env::temp_dir().join(format!("mxcat-store-name-{}", std::process::id()));
+        let provider = PassphraseKeyProvider::with_iterations("p", 1000).unwrap();
+        let store = EncryptedFileStore::open(&root, provider).unwrap();
+        assert!(matches!(
+            store.load("../escape"),
+            Err(StoreError::InvalidName)
+        ));
+        assert!(matches!(
+            store.save("a/b", b"x"),
+            Err(StoreError::InvalidName)
+        ));
+        let map = MemoryStore {
+            entries: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+        };
+        map.save("x", b"y").unwrap();
+        assert_eq!(map.load("x").unwrap().unwrap(), b"y");
+        let _ = fs::remove_dir_all(&root);
+    }
+}

@@ -2551,10 +2551,14 @@ dependencies = [
 name = "mxcat-matrix"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.4.4",
+ "hex",
  "matrix-sdk",
- "mxcat-core",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
  "thiserror 2.0.21",
- "tracing",
+ "tokio",
 ]
 
 [[package]]

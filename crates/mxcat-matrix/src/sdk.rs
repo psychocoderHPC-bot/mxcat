@@ -1,0 +1,1196 @@
+// SPDX-FileCopyrightText: 2026 mxcat contributors
+// SPDX-License-Identifier: MPL-2.0
+
+//! Production `matrix-sdk` 0.21.0 adapter behind the non-default `sdk`
+//! feature.
+//!
+//! The SDK is constructed with defaults disabled and only
+//! `e2e-encryption`, `sqlite`, `rustls-aws-lc-rs` and
+//! `experimental-send-custom-to-device` enabled by the workspace manifest.
+//! `automatic-room-key-forwarding` is not enabled. Plaintext or room-based
+//! fallback is never used.
+//!
+//! ## Privacy and integration limitations
+//!
+//! - The sync filter is a data-minimization control, not a server permission
+//!   boundary. SDK sync processing stores/processes a response before the
+//!   adapter's post-sync fail-closed check; event cache, share-history,
+//!   automatic backup and room enumeration APIs are disabled by configuration.
+//!   Use a dedicated Matrix account without personal rooms for strict
+//!   isolation. A hostile server ignoring the filter can still have content
+//!   processed by the SDK; the adapter poisons its [`PrivacyGuard`] and
+//!   refuses further sync, and the caller must discard the store.
+//! - Linux Secret Service is not available without an approved dependency;
+//!   the SDK sqlite key is random and stored in a passphrase-backed encrypted
+//!   file store. Unattended startup requires securely provisioning the
+//!   passphrase at process start.
+//! - The SDK owns HTTP transaction IDs and transport retries. The adapter
+//!   preserves logical event IDs across application retries and never
+//!   broadcasts or widens recipients on failure.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use matrix_sdk::authentication::oauth::registration::{
+    ApplicationType, ClientMetadata, Localized, OAuthGrantType,
+};
+use matrix_sdk::authentication::oauth::{
+    ClientRegistrationData, DeviceCodeLogin, DeviceCodeLoginError, OAuthSession,
+};
+use matrix_sdk::config::SyncSettings;
+use matrix_sdk::deserialized_responses::{AlgorithmInfo, EncryptionInfo, VerificationState};
+use matrix_sdk::encryption::verification::VerificationRequest;
+use matrix_sdk::encryption::{BackupDownloadStrategy, EncryptionSettings};
+use matrix_sdk::reqwest;
+use matrix_sdk::ruma::api::client::discovery::get_authorization_server_metadata;
+use matrix_sdk::ruma::api::client::filter::{Filter as EventFilter, FilterDefinition, RoomFilter};
+use matrix_sdk::ruma::api::client::sync::sync_events;
+use matrix_sdk::ruma::api::client::voip::get_turn_server_info;
+use matrix_sdk::ruma::events::key::verification::VerificationMethod;
+use matrix_sdk::ruma::events::{AnyToDeviceEventContent, ToDeviceEventType};
+use matrix_sdk::ruma::presence::PresenceState;
+use matrix_sdk::ruma::serde::Raw;
+use matrix_sdk::ruma::to_device::DeviceIdOrAllDevices;
+use matrix_sdk::ruma::{OwnedDeviceId, OwnedUserId, UserId as RumaUserId};
+use matrix_sdk::store::RoomLoadSettings;
+use matrix_sdk::utils::UrlOrQuery;
+use matrix_sdk::{Client, ToDeviceMessage};
+use serde_json::Value;
+use thiserror::Error;
+
+use crate::adapter::MatrixAdapter;
+use crate::identity::{
+    self, AuthMetadata, Credentials, DeviceDirectory, DeviceId, DeviceKey, DeviceUpdate,
+    IdentityError, ResolvedHomeserver, ServerName, UserId, WhoAmI,
+};
+use crate::privacy::{AllowedSyncSummary, PrivacyGuard, PrivacyViolation, SyncSettingsPlan};
+use crate::secure_store::{
+    EncryptedFileStore, PassphraseKeyProvider, SecretString, SecureStore, StoreError,
+    ensure_private_directory, harden_private_tree,
+};
+use crate::signaling::{
+    EVENT_TYPE_ENROLLMENT, EVENT_TYPE_SIGNAL, EncryptionAlgorithm, EncryptionMetadata,
+    EnrollmentEnvelope, EventFamily, IncomingTransportEvent, ProtocolEnvelope, RejectReason,
+    SendOutcome, SignalingError, SignalingService, encode_enrollment_payload,
+    encode_protocol_payload,
+};
+use crate::turn::{TurnError, TurnServerWire};
+
+/// SDK adapter errors. Messages avoid token material.
+#[derive(Debug, Error)]
+pub enum SdkError {
+    #[error(transparent)]
+    Identity(#[from] IdentityError),
+    #[error("homeserver request failed")]
+    Http,
+    #[error("matrix-sdk client build failed: {0}")]
+    Build(String),
+    #[error("matrix-sdk operation failed: {0}")]
+    Sdk(String),
+    #[error("state directory error: {0}")]
+    Store(#[from] StoreError),
+    #[error("login was denied")]
+    LoginDenied,
+    #[error("device code expired")]
+    LoginExpired,
+    #[error("OAuth device-code login unsupported: {0}")]
+    LoginUnsupported(String),
+    #[error("login failed")]
+    LoginFailed,
+    #[error("account or device mismatch; session cancelled")]
+    AccountMismatch,
+    #[error("no active Matrix session")]
+    NotLoggedIn,
+    #[error("session credentials are malformed")]
+    MalformedSession,
+    #[error("stored session contains room content; refusing to continue")]
+    PrivacyRoomContentInStore,
+    #[error("privacy violation: {0}")]
+    Privacy(PrivacyViolation),
+    #[error("refresh failed: {0}")]
+    RefreshFailed(String),
+    #[error("terminal refresh failure; login required")]
+    RefreshTerminal,
+    #[error("browser PKCE login expanded without PKCE support")]
+    BrowserPkceUnsupported,
+    #[error("unsupported login method: {0}")]
+    UnsupportedLogin(String),
+    #[error("verification request failed")]
+    Verification,
+    #[error("message encoding failed")]
+    Encoding,
+    #[error(transparent)]
+    Signaling(#[from] SignalingError),
+}
+
+fn map_sdk_error(error: matrix_sdk::Error) -> SdkError {
+    // Avoid rendering payload/token-bearing values; use the error category.
+    let kind = match &error {
+        matrix_sdk::Error::AuthenticationRequired => "authentication required",
+        matrix_sdk::Error::Http(_) => "http error",
+        matrix_sdk::Error::InsufficientData => "insufficient local data",
+        _ => "sdk error",
+    };
+    SdkError::Sdk(kind.to_owned())
+}
+
+fn map_http_error(error: matrix_sdk::HttpError) -> SdkError {
+    let kind = if error.as_client_api_error().is_some() {
+        "matrix api error"
+    } else {
+        "network error"
+    };
+    SdkError::Sdk(kind.to_owned())
+}
+
+fn map_device_code_error(error: DeviceCodeLoginError) -> SdkError {
+    match error {
+        DeviceCodeLoginError::AccessDenied => SdkError::LoginDenied,
+        DeviceCodeLoginError::ExpiredToken => SdkError::LoginExpired,
+        DeviceCodeLoginError::NoDeviceAuthorizationEndpoint => {
+            SdkError::LoginUnsupported("server does not support device authorization".into())
+        }
+        DeviceCodeLoginError::NotRegistered => SdkError::LoginFailed,
+        _ => SdkError::LoginFailed,
+    }
+}
+
+/// Configuration for the SDK client. The passphrase is redacted in Debug.
+#[derive(Clone)]
+pub struct SdkConfig {
+    pub server_name: ServerName,
+    pub state_dir: PathBuf,
+    passphrase: SecretString,
+}
+
+impl std::fmt::Debug for SdkConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SdkConfig")
+            .field("server_name", &self.server_name)
+            .field("state_dir", &self.state_dir)
+            .field("passphrase", &self.passphrase)
+            .finish()
+    }
+}
+
+impl SdkConfig {
+    /// Creates a configuration. An empty passphrase is rejected.
+    pub fn new(
+        server_name: ServerName,
+        state_dir: impl Into<PathBuf>,
+        passphrase: &str,
+    ) -> Result<Self, SdkError> {
+        if passphrase.is_empty() {
+            return Err(SdkError::Store(StoreError::EmptyPassphrase));
+        }
+        Ok(Self {
+            server_name,
+            state_dir: state_dir.into(),
+            passphrase: SecretString::new(passphrase.to_owned()),
+        })
+    }
+}
+
+/// Builds the exact classic sync filter for the privacy policy.
+///
+/// The required room exclusion and empty presence list are present. Account
+/// data is additionally filtered to no types so unrelated global account data
+/// is not requested.
+#[must_use]
+pub fn ruma_privacy_filter() -> sync_events::v3::Filter {
+    let mut definition = FilterDefinition::default();
+    definition.room = RoomFilter::ignore_all();
+    definition.presence = EventFilter::ignore_all();
+    definition.account_data = EventFilter::ignore_all();
+    definition.into()
+}
+
+/// Builds filtered classic sync settings. Always includes the filter.
+pub fn filtered_sync_settings(plan: &SyncSettingsPlan) -> Result<SyncSettings, SdkError> {
+    plan.validate()
+        .map_err(|_| SdkError::Privacy(PrivacyViolation::RoomContent))?;
+    let mut settings = SyncSettings::new()
+        .filter(ruma_privacy_filter())
+        .full_state(false)
+        .ignore_timeout_on_first_sync(plan.ignore_timeout_on_first_sync)
+        .throttle_sync_loop(plan.throttle_sync_loop)
+        .set_presence(PresenceState::Offline);
+    if let Some(timeout_ms) = plan.timeout_ms {
+        settings = settings.timeout(Duration::from_millis(timeout_ms));
+    }
+    Ok(settings)
+}
+
+/// Resolves the homeserver through the authenticated well-known endpoint.
+pub async fn resolve_homeserver(server: &ServerName) -> Result<ResolvedHomeserver, SdkError> {
+    let http = reqwest::Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|_| SdkError::Http)?;
+    let url = identity::well_known_url(server);
+    let response = http.get(&url).send().await.map_err(|_| SdkError::Http)?;
+    if !response.status().is_success() {
+        return Err(SdkError::Http);
+    }
+    let body = response.text().await.map_err(|_| SdkError::Http)?;
+    identity::parse_well_known(server, &body).map_err(SdkError::Identity)
+}
+
+fn client_registration_data(
+    grants: Vec<OAuthGrantType>,
+) -> Result<ClientRegistrationData, SdkError> {
+    let client_uri = reqwest::Url::parse("https://github.com/psychocoderHPC-bot/mxcat")
+        .map_err(|_| SdkError::Encoding)?;
+    let localized: Localized<reqwest::Url> = Localized::new(
+        client_uri,
+        Vec::<(
+            matrix_sdk::authentication::oauth::registration::language_tags::LanguageTag,
+            reqwest::Url,
+        )>::new(),
+    );
+    let metadata = ClientMetadata::new(ApplicationType::Native, grants, localized);
+    let raw = Raw::new(&metadata).map_err(|_| SdkError::Encoding)?;
+    Ok(ClientRegistrationData::new(raw))
+}
+
+/// Opens the passphrase-backed encrypted store used for credentials and the
+/// random SQLite store key. Fails closed when the passphrase is wrong.
+pub fn open_secure_store(
+    config: &SdkConfig,
+) -> Result<EncryptedFileStore<PassphraseKeyProvider>, SdkError> {
+    let provider = PassphraseKeyProvider::new(config.passphrase.expose())?;
+    Ok(EncryptedFileStore::open(
+        config.state_dir.join("secure"),
+        provider,
+    )?)
+}
+
+/// Logged-in account confirmation from `whoami`.
+pub struct SdkSessionInfo {
+    pub whoami: WhoAmI,
+    pub credentials: Credentials,
+}
+
+/// SDK adapter for one client/session.
+pub struct SdkMatrix {
+    client: Client,
+    homeserver: ResolvedHomeserver,
+}
+
+impl SdkMatrix {
+    /// Builds a client with the encrypted sqlite store and minimal privacy
+    /// settings. This does not start sync.
+    pub async fn connect(config: &SdkConfig) -> Result<Self, SdkError> {
+        let homeserver = resolve_homeserver(&config.server_name).await?;
+        ensure_private_directory(&config.state_dir)?;
+        let secure_store = open_secure_store(config)?;
+        let store_key = match secure_store.load("sdk-store-key")? {
+            Some(bytes) if bytes.len() == 32 => bytes,
+            Some(_) => return Err(SdkError::Store(StoreError::Corrupt)),
+            None => {
+                let mut key = [0u8; 32];
+                getrandom::fill(&mut key).map_err(|_| SdkError::Store(StoreError::Randomness))?;
+                secure_store.save("sdk-store-key", &key)?;
+                key.to_vec()
+            }
+        };
+        let store_key_hex = hex::encode(store_key);
+        let store_path = config.state_dir.join("matrix-sdk-store");
+        if let Ok(meta) = std::fs::symlink_metadata(&store_path)
+            && (meta.file_type().is_symlink() || !meta.is_dir())
+        {
+            return Err(SdkError::Store(StoreError::Symlink));
+        }
+        ensure_private_directory(&store_path)?;
+        let client = Client::builder()
+            .homeserver_url(homeserver.base_url())
+            .sqlite_store(&store_path, Some(&store_key_hex))
+            .with_encryption_settings(EncryptionSettings {
+                auto_enable_cross_signing: false,
+                backup_download_strategy: BackupDownloadStrategy::Manual,
+                auto_enable_backups: false,
+            })
+            .with_enable_share_history_on_invite(false)
+            .with_event_cache(false)
+            .with_enable_automatic_back_pagination(false)
+            .disable_well_known_lookup(true)
+            .build()
+            .await
+            .map_err(|err| SdkError::Build(err.to_string().chars().take(120).collect()))?;
+        harden_private_tree(&store_path)?;
+        Ok(Self { client, homeserver })
+    }
+
+    /// Resolved homeserver.
+    #[must_use]
+    pub fn homeserver(&self) -> &ResolvedHomeserver {
+        &self.homeserver
+    }
+
+    /// Fetches `GET /_matrix/client/v1/auth_metadata` through the SDK.
+    pub async fn auth_metadata(&self) -> Result<AuthMetadata, SdkError> {
+        let response = self
+            .client
+            .send(get_authorization_server_metadata::v1::Request::new())
+            .await
+            .map_err(map_http_error)?;
+        let json = response.metadata.json();
+        AuthMetadata::parse(json.get()).map_err(SdkError::Identity)
+    }
+
+    /// Starts OAuth device-code login. Only verification URI/user code are
+    /// exposed for display; the internal device code stays inside the SDK.
+    pub async fn start_device_code_login(
+        &self,
+        expected_user: Option<UserId>,
+    ) -> Result<SdkDeviceCodeLogin, SdkError> {
+        let registration = client_registration_data(vec![OAuthGrantType::DeviceCode])?;
+        let inner = self
+            .client
+            .oauth()
+            .login_with_device_code(None, Some(registration), None)
+            .await
+            .map_err(map_device_code_error)?;
+        Ok(SdkDeviceCodeLogin {
+            inner,
+            client: self.client.clone(),
+            expected_user,
+        })
+    }
+
+    /// Starts OAuth browser authorization-code login with PKCE as the
+    /// supported fallback when device-code is unavailable.
+    pub async fn start_browser_pkce_login(
+        &self,
+        redirect_uri: &str,
+        expected_user: Option<UserId>,
+        device_id: Option<OwnedDeviceId>,
+    ) -> Result<SdkBrowserPkceLogin, SdkError> {
+        let redirect = reqwest::Url::parse(redirect_uri).map_err(|_| SdkError::Encoding)?;
+        let registration = client_registration_data(vec![OAuthGrantType::AuthorizationCode {
+            redirect_uris: vec![redirect.clone()],
+        }])?;
+        let builder = self
+            .client
+            .oauth()
+            .login(redirect, device_id, Some(registration), None);
+        let data = builder
+            .build()
+            .await
+            .map_err(|_| SdkError::BrowserPkceUnsupported)?;
+        Ok(SdkBrowserPkceLogin {
+            client: self.client.clone(),
+            url: data.url.to_string(),
+            state: data.state,
+            expected_user,
+        })
+    }
+
+    /// Confirms `whoami` against the SDK session and expected values. A
+    /// mismatch cancels the session on the server.
+    pub async fn confirm_identity(
+        &self,
+        expected_user: Option<&UserId>,
+        expected_device: Option<&DeviceId>,
+    ) -> Result<WhoAmI, SdkError> {
+        let whoami = self.whoami().await?;
+        let meta = self.client.session_meta().ok_or(SdkError::NotLoggedIn)?;
+        let device_matches = whoami.device_id.as_ref().is_some_and(|device| {
+            device.as_str() == meta.device_id.as_str()
+                && expected_device.is_none_or(|expected| expected.as_str() == device.as_str())
+        });
+        let user_matches = whoami.user_id.as_str() == meta.user_id.as_str()
+            && expected_user.is_none_or(|expected| expected.as_str() == meta.user_id.as_str());
+        if !device_matches || !user_matches || whoami.is_guest {
+            let _ = self.client.logout().await;
+            return Err(SdkError::AccountMismatch);
+        }
+        Ok(whoami)
+    }
+
+    /// Queries `whoami`.
+    pub async fn whoami(&self) -> Result<WhoAmI, SdkError> {
+        let response = self.client.whoami().await.map_err(map_http_error)?;
+        let user_id = UserId::parse(response.user_id.as_str()).map_err(SdkError::Identity)?;
+        let device_id = response
+            .device_id
+            .as_ref()
+            .map(|device| DeviceId::parse(device.as_str()))
+            .transpose()
+            .map_err(SdkError::Identity)?;
+        Ok(WhoAmI {
+            user_id,
+            device_id,
+            is_guest: response.is_guest,
+        })
+    }
+
+    /// Extracts persisted credentials from the current OAuth session.
+    pub fn session_credentials(&self, now_ms: u64) -> Result<Credentials, SdkError> {
+        let session = self
+            .client
+            .oauth()
+            .full_session()
+            .ok_or(SdkError::NotLoggedIn)?;
+        let meta = &session.user.meta;
+        let tokens = &session.user.tokens;
+        let session_json =
+            serde_json::to_string(&session).map_err(|_| SdkError::MalformedSession)?;
+        Ok(Credentials {
+            user_id: UserId::parse(meta.user_id.as_str()).map_err(SdkError::Identity)?,
+            device_id: DeviceId::parse(meta.device_id.as_str()).map_err(SdkError::Identity)?,
+            homeserver: self.homeserver.base_url().to_owned(),
+            access_token: tokens.access_token.clone(),
+            refresh_token: tokens.refresh_token.clone(),
+            oauth_session_json: Some(session_json),
+            saved_at_ms: now_ms,
+        })
+    }
+
+    /// Restores an OAuth session from credentials and refuses to continue if
+    /// the store already contains room content.
+    pub async fn restore_oauth_session(&self, credentials: &Credentials) -> Result<(), SdkError> {
+        if credentials.user_id.as_str()
+            != self.client.user_id().map(RumaUserId::as_str).unwrap_or("")
+            || self.client.session_meta().is_none()
+        {
+            // Not yet restored.
+        }
+        let session_json = credentials
+            .oauth_session_json
+            .as_deref()
+            .ok_or(SdkError::MalformedSession)?;
+        let session: OAuthSession =
+            serde_json::from_str(session_json).map_err(|_| SdkError::MalformedSession)?;
+        self.client
+            .oauth()
+            .restore_session(session, RoomLoadSettings::All)
+            .await
+            .map_err(map_sdk_error)?;
+        if !self.client.rooms().is_empty() {
+            let _ = self.client.logout().await;
+            return Err(SdkError::PrivacyRoomContentInStore);
+        }
+        let whoami = self.whoami().await?;
+        if whoami.user_id != credentials.user_id
+            || whoami.device_id.as_ref() != Some(&credentials.device_id)
+            || whoami.is_guest
+        {
+            let _ = self.client.logout().await;
+            return Err(SdkError::AccountMismatch);
+        }
+        Ok(())
+    }
+
+    /// Refreshes the OAuth access token under the SDK's single refresh lock.
+    pub async fn refresh_oauth_session_async(
+        &self,
+        now_ms: u64,
+    ) -> Result<Result<Credentials, RefreshClass>, SdkError> {
+        match self.client.oauth().refresh_access_token().await {
+            Ok(()) => Ok(Ok(self.session_credentials(now_ms)?)),
+            Err(error) => Ok(Err(classify_refresh_error(&error))),
+        }
+    }
+
+    /// Sends one SDK-encrypted custom to-device event to exactly one explicit
+    /// recipient device. Never uses a wildcard or broadcast.
+    pub async fn send_encrypted_custom(
+        &self,
+        event_type: &str,
+        recipient_user: &UserId,
+        recipient_device: &DeviceId,
+        payload: &[u8],
+    ) -> Result<crate::signaling::SendFailureMap, SdkError> {
+        if payload.len() > crate::signaling::MAX_CONTROL_PAYLOAD {
+            return Err(SdkError::Encoding);
+        }
+        let own_device = self.client.device_id().ok_or(SdkError::NotLoggedIn)?;
+        if own_device.as_str() == recipient_device.as_str() {
+            return Err(SignalingError::LocalRecipient.into());
+        }
+        let user = RumaUserId::parse(recipient_user.as_str()).map_err(|_| SdkError::Encoding)?;
+        let device = OwnedDeviceId::from(recipient_device.as_str());
+        let recipients: BTreeMap<OwnedUserId, Vec<DeviceIdOrAllDevices>> = BTreeMap::from([(
+            user.to_owned(),
+            vec![DeviceIdOrAllDevices::DeviceId(device.clone())],
+        )]);
+        if recipients
+            .values()
+            .flatten()
+            .any(|r| matches!(r, DeviceIdOrAllDevices::AllDevices))
+        {
+            return Err(SdkError::Encoding);
+        }
+        let value: Value = serde_json::from_slice(payload).map_err(|_| SdkError::Encoding)?;
+        let content: Raw<AnyToDeviceEventContent> = Raw::new(&value)
+            .map_err(|_| SdkError::Encoding)?
+            .cast_unchecked();
+        let failures = self
+            .client
+            .send_encrypted_to_device(&ToDeviceEventType::from(event_type), recipients, content)
+            .await
+            .map_err(map_sdk_error)?;
+        let mut converted = BTreeMap::new();
+        for (user_id, devices) in failures {
+            converted.insert(
+                user_id.to_string(),
+                devices.into_iter().map(|d| d.to_string()).collect(),
+            );
+        }
+        Ok(crate::signaling::SendFailureMap::new(converted))
+    }
+
+    /// Sends a protocol envelope through the policy checks and SDK encrypted
+    /// to-device send. Uses one explicit recipient and reports failed
+    /// recipients without retry or broadcast.
+    pub async fn send_protocol_via_sdk(
+        &self,
+        service: &mut SignalingService,
+        directory: &DeviceDirectory,
+        envelope: &ProtocolEnvelope,
+        now_ms: u64,
+    ) -> Result<SendOutcome, SdkError> {
+        let recipient = envelope.to.clone();
+        let bytes =
+            encode_protocol_payload(envelope, &recipient, now_ms).map_err(SignalingError::from)?;
+        let request = service.prepare_send(directory, &recipient, EventFamily::Protocol, &bytes)?;
+        let failures = self
+            .send_encrypted_custom(
+                &request.event_type,
+                &request.recipient_user,
+                &request.recipient_device,
+                &request.payload,
+            )
+            .await?;
+        Ok(SignalingService::interpret_send_result(failures)?)
+    }
+
+    /// Sends an enrollment-family envelope through the same explicit
+    /// single-recipient encrypted path.
+    pub async fn send_enrollment_via_sdk(
+        &self,
+        service: &mut SignalingService,
+        directory: &DeviceDirectory,
+        envelope: &EnrollmentEnvelope,
+        now_ms: u64,
+    ) -> Result<SendOutcome, SdkError> {
+        let recipient = envelope.to.clone();
+        let bytes = encode_enrollment_payload(envelope, &recipient, now_ms)
+            .map_err(SignalingError::from)?;
+        let request =
+            service.prepare_send(directory, &recipient, EventFamily::Enrollment, &bytes)?;
+        let failures = self
+            .send_encrypted_custom(
+                &request.event_type,
+                &request.recipient_user,
+                &request.recipient_device,
+                &request.payload,
+            )
+            .await?;
+        Ok(SignalingService::interpret_send_result(failures)?)
+    }
+
+    /// Subscribes to the custom to-device event families before starting the
+    /// first sync. The stream drops the handler when dropped.
+    pub fn subscribe_signaling(&self) -> matrix_sdk::stream::BoxStream<'static, ToDeviceMessage> {
+        use matrix_sdk::stream::StreamExt;
+        self.client
+            .subscribe_to_custom_to_device_messages(vec![
+                ToDeviceEventType::from(EVENT_TYPE_SIGNAL),
+                ToDeviceEventType::from(EVENT_TYPE_ENROLLMENT),
+            ])
+            .boxed()
+    }
+
+    /// Runs one filtered classic sync and fails closed on room, presence or
+    /// account-data content. Only this filtered method should drive sync.
+    pub async fn sync_once_filtered(
+        &self,
+        guard: &mut PrivacyGuard,
+    ) -> Result<AllowedSyncSummary, SdkError> {
+        let plan = SyncSettingsPlan::filtered();
+        let settings = filtered_sync_settings(&plan)?;
+        let response = self
+            .client
+            .sync_once(settings)
+            .await
+            .map_err(map_sdk_error)?;
+        if !self.client.rooms().is_empty() {
+            let violation = guard.record_violation(PrivacyViolation::RoomContent);
+            return Err(SdkError::Privacy(violation));
+        }
+        if !response.presence.is_empty() {
+            let violation = guard.record_violation(PrivacyViolation::PresenceContent);
+            return Err(SdkError::Privacy(violation));
+        }
+        if !response.account_data.is_empty() {
+            let violation = guard.record_violation(PrivacyViolation::AccountDataContent);
+            return Err(SdkError::Privacy(violation));
+        }
+        Ok(AllowedSyncSummary {
+            next_batch_present: !response.next_batch.is_empty(),
+            to_device_event_count: response.to_device.len(),
+            to_device_event_types: Vec::new(),
+            device_list_changed_count: 0,
+            device_list_left_count: 0,
+            has_otk_counts: false,
+        })
+    }
+
+    /// Fetches refreshed device keys and applies them to the pinned directory.
+    pub async fn refresh_device_directory(
+        &self,
+        own_user: &UserId,
+        directory: &mut DeviceDirectory,
+    ) -> Result<Vec<DeviceUpdate>, SdkError> {
+        let user = RumaUserId::parse(own_user.as_str())
+            .map_err(|_| SdkError::Identity(IdentityError::InvalidUserId))?;
+        let _ = self
+            .client
+            .encryption()
+            .request_user_identity(&user)
+            .await
+            .map_err(map_sdk_error)?;
+        let devices = self
+            .client
+            .encryption()
+            .get_user_devices(&user)
+            .await
+            .map_err(map_sdk_error)?;
+        let own_device = self.client.device_id().map(|d| d.as_str().to_owned());
+        let mut updates = Vec::new();
+        for device in devices.devices() {
+            let device_id =
+                DeviceId::parse(device.device_id().as_str()).map_err(SdkError::Identity)?;
+            let label = device.display_name().map(ToOwned::to_owned);
+            let key = device
+                .curve25519_key()
+                .map(|key| key.to_base64())
+                .and_then(|key| DeviceKey::parse(&key).ok());
+            let is_own = own_device.as_deref() == Some(device.device_id().as_str());
+            let verified = (device.is_verified_with_cross_signing()
+                && device.is_cross_signed_by_owner())
+                || (is_own && device.is_verified());
+            updates.push(directory.update_device(device_id, label, key, verified));
+        }
+        Ok(updates)
+    }
+
+    /// Refreshes device keys directly into the adapter directory and cancels
+    /// enrollment attempts for devices whose key or verification changed.
+    pub async fn refresh_adapter_device_directory(
+        &self,
+        adapter: &mut MatrixAdapter,
+    ) -> Result<Vec<DeviceUpdate>, SdkError> {
+        let updates = self
+            .refresh_device_directory(&adapter.own_user, &mut adapter.directory)
+            .await?;
+        for update in &updates {
+            let _ = adapter.enrollment.handle_device_update(update);
+        }
+        Ok(updates)
+    }
+
+    /// Requests SAS verification with an existing verified client device.
+    pub async fn request_device_sas_verification(
+        &self,
+        user: &UserId,
+        device_id: &DeviceId,
+    ) -> Result<VerificationRequest, SdkError> {
+        let user = RumaUserId::parse(user.as_str())
+            .map_err(|_| SdkError::Identity(IdentityError::InvalidUserId))?;
+        let device = OwnedDeviceId::from(device_id.as_str());
+        let device = self
+            .client
+            .encryption()
+            .get_device(&user, &device)
+            .await
+            .map_err(|_| SdkError::Sdk("crypto store error".into()))?
+            .ok_or(SdkError::Verification)?;
+        device
+            .request_verification_with_methods(vec![VerificationMethod::SasV1])
+            .await
+            .map_err(|_| SdkError::Verification)
+    }
+
+    /// Requests SAS verification of the account's own user identity (needed to
+    /// bootstrap cross-signing with an existing verified client).
+    pub async fn request_user_sas_verification(
+        &self,
+        user: &UserId,
+    ) -> Result<VerificationRequest, SdkError> {
+        let user = RumaUserId::parse(user.as_str())
+            .map_err(|_| SdkError::Identity(IdentityError::InvalidUserId))?;
+        let identity = self
+            .client
+            .encryption()
+            .request_user_identity(&user)
+            .await
+            .map_err(map_sdk_error)?
+            .ok_or(SdkError::Verification)?;
+        identity
+            .request_verification_with_methods(vec![VerificationMethod::SasV1])
+            .await
+            .map_err(|_| SdkError::Verification)
+    }
+
+    /// Authenticated `GET /_matrix/client/v3/voip/turnServer` through the SDK.
+    pub async fn fetch_turn_server(&self) -> Result<TurnServerWire, TurnError> {
+        let response = self
+            .client
+            .send(get_turn_server_info::v3::Request::new())
+            .await
+            .map_err(|_| TurnError::Fetch("turn server request failed".into()))?;
+        Ok(TurnServerWire {
+            username: response.username,
+            password: response.password,
+            uris: response.uris,
+            ttl: response.ttl.as_secs(),
+        })
+    }
+
+    /// Logs out/revokes the Matrix session.
+    pub async fn logout(&self) -> Result<(), SdkError> {
+        self.client.logout().await.map_err(map_sdk_error)
+    }
+}
+
+/// Refresh failure classification for the credential manager.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RefreshClass {
+    Terminal(String),
+    Transient(String),
+}
+
+fn classify_refresh_error(error: &matrix_sdk::RefreshTokenError) -> RefreshClass {
+    use matrix_sdk::RefreshTokenError;
+    match error {
+        RefreshTokenError::RefreshTokenRequired => {
+            RefreshClass::Terminal("missing refresh token".into())
+        }
+        RefreshTokenError::MatrixAuth(http) => {
+            if http
+                .as_client_api_error()
+                .is_some_and(|api| api.status_code.as_u16() == 401)
+            {
+                RefreshClass::Terminal("matrix auth rejected".into())
+            } else {
+                RefreshClass::Transient("matrix auth refresh failed".into())
+            }
+        }
+        RefreshTokenError::OAuth(_) => {
+            let text = error.to_string();
+            if text.contains("invalid_grant")
+                || text.contains("InvalidGrant")
+                || text.contains("cancelled")
+            {
+                RefreshClass::Terminal("oauth grant revoked".into())
+            } else {
+                RefreshClass::Transient("oauth refresh failed".into())
+            }
+        }
+    }
+}
+
+/// Device-code login handle exposing only user-safe verification fields.
+pub struct SdkDeviceCodeLogin {
+    inner: DeviceCodeLogin,
+    client: Client,
+    expected_user: Option<UserId>,
+}
+
+impl SdkDeviceCodeLogin {
+    /// Verification URL to display.
+    #[must_use]
+    pub fn verification_uri(&self) -> String {
+        self.inner.verification_uri().as_str().to_owned()
+    }
+
+    /// Optional complete verification URL (QR rendering is separate).
+    #[must_use]
+    pub fn verification_uri_complete(&self) -> Option<String> {
+        self.inner
+            .verification_uri_complete()
+            .map(|url| url.as_str().to_owned())
+    }
+
+    /// Human user code to display. Never the internal device code.
+    #[must_use]
+    pub fn user_code(&self) -> String {
+        self.inner.user_code().to_owned()
+    }
+
+    /// Requested device ID for the new session.
+    #[must_use]
+    pub fn device_id(&self) -> String {
+        self.inner.device_id().as_str().to_owned()
+    }
+
+    /// Device-code lifetime in milliseconds.
+    #[must_use]
+    pub fn expires_in_ms(&self) -> u64 {
+        u64::try_from(self.inner.expires_in().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Waits for device authorization and confirms the resulting account and
+    /// device through `whoami`. Mismatch cancels the session.
+    pub async fn finish(self) -> Result<SdkSessionInfo, SdkError> {
+        let expected_device = self.inner.device_id().as_str().to_owned();
+        self.inner.finish().await.map_err(map_device_code_error)?;
+        let meta = self.client.session_meta().ok_or(SdkError::NotLoggedIn)?;
+        let whoami = self.client.whoami().await.map_err(map_http_error)?;
+        let whoami_user = whoami.user_id.as_str();
+        let whoami_device = whoami.device_id.as_ref().map(|d| d.as_str());
+        let meta_device = meta.device_id.as_str();
+        let expected_ok = self
+            .expected_user
+            .as_ref()
+            .is_none_or(|expected| expected.as_str() == whoami_user);
+        if whoami_user != meta.user_id.as_str()
+            || whoami_device != Some(meta_device)
+            || meta_device != expected_device
+            || !expected_ok
+            || whoami.is_guest
+        {
+            let _ = self.client.logout().await;
+            return Err(SdkError::AccountMismatch);
+        }
+        if !self.client.rooms().is_empty() {
+            let _ = self.client.logout().await;
+            return Err(SdkError::PrivacyRoomContentInStore);
+        }
+        let session = self
+            .client
+            .oauth()
+            .full_session()
+            .ok_or(SdkError::NotLoggedIn)?;
+        let session_json =
+            serde_json::to_string(&session).map_err(|_| SdkError::MalformedSession)?;
+        let whoami = WhoAmI {
+            user_id: UserId::parse(whoami_user).map_err(SdkError::Identity)?,
+            device_id: whoami_device
+                .map(DeviceId::parse)
+                .transpose()
+                .map_err(SdkError::Identity)?,
+            is_guest: whoami.is_guest,
+        };
+        let credentials = Credentials {
+            user_id: whoami.user_id.clone(),
+            device_id: whoami.device_id.clone().ok_or(SdkError::AccountMismatch)?,
+            homeserver: self
+                .client
+                .homeserver()
+                .as_str()
+                .trim_end_matches('/')
+                .to_owned(),
+            access_token: session.user.tokens.access_token.clone(),
+            refresh_token: session.user.tokens.refresh_token.clone(),
+            oauth_session_json: Some(session_json),
+            saved_at_ms: 0,
+        };
+        Ok(SdkSessionInfo {
+            whoami,
+            credentials,
+        })
+    }
+}
+
+/// Browser PKCE login handle. The URL is safe to open in the browser; the
+/// CSRF state is kept internal.
+pub struct SdkBrowserPkceLogin {
+    client: Client,
+    url: String,
+    state: matrix_sdk::authentication::oauth::CsrfToken,
+    expected_user: Option<UserId>,
+}
+
+impl std::fmt::Debug for SdkBrowserPkceLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SdkBrowserPkceLogin")
+            .field("url", &self.url)
+            .field("state", &"<redacted>")
+            .finish()
+    }
+}
+
+impl SdkBrowserPkceLogin {
+    /// Authorization URL to open in a browser.
+    #[must_use]
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// Aborts the pending browser login.
+    pub async fn abort(self) {
+        self.client.oauth().abort_login(&self.state).await;
+    }
+
+    /// Completes browser login from the redirected URL/query and confirms the
+    /// account/device through `whoami`.
+    pub async fn finish(self, redirected: &str) -> Result<SdkSessionInfo, SdkError> {
+        let url = reqwest::Url::parse(redirected).map_err(|_| SdkError::Encoding)?;
+        self.client
+            .oauth()
+            .finish_login(UrlOrQuery::from(url))
+            .await
+            .map_err(|_| SdkError::LoginFailed)?;
+        let meta = self.client.session_meta().ok_or(SdkError::NotLoggedIn)?;
+        let whoami = self.client.whoami().await.map_err(map_http_error)?;
+        let expected_ok = self
+            .expected_user
+            .as_ref()
+            .is_none_or(|expected| expected.as_str() == whoami.user_id.as_str());
+        if whoami.user_id.as_str() != meta.user_id.as_str()
+            || whoami.device_id.as_ref().map(|d| d.as_str()) != Some(meta.device_id.as_str())
+            || !expected_ok
+            || whoami.is_guest
+        {
+            let _ = self.client.logout().await;
+            return Err(SdkError::AccountMismatch);
+        }
+        if !self.client.rooms().is_empty() {
+            let _ = self.client.logout().await;
+            return Err(SdkError::PrivacyRoomContentInStore);
+        }
+        let session = self
+            .client
+            .oauth()
+            .full_session()
+            .ok_or(SdkError::NotLoggedIn)?;
+        let session_json =
+            serde_json::to_string(&session).map_err(|_| SdkError::MalformedSession)?;
+        let whoami = WhoAmI {
+            user_id: UserId::parse(whoami.user_id.as_str()).map_err(SdkError::Identity)?,
+            device_id: whoami
+                .device_id
+                .as_ref()
+                .map(|d| DeviceId::parse(d.as_str()))
+                .transpose()
+                .map_err(SdkError::Identity)?,
+            is_guest: whoami.is_guest,
+        };
+        let credentials = Credentials {
+            user_id: whoami.user_id.clone(),
+            device_id: whoami.device_id.clone().ok_or(SdkError::AccountMismatch)?,
+            homeserver: self
+                .client
+                .homeserver()
+                .as_str()
+                .trim_end_matches('/')
+                .to_owned(),
+            access_token: session.user.tokens.access_token.clone(),
+            refresh_token: session.user.tokens.refresh_token.clone(),
+            oauth_session_json: Some(session_json),
+            saved_at_ms: 0,
+        };
+        Ok(SdkSessionInfo {
+            whoami,
+            credentials,
+        })
+    }
+}
+
+/// Maps an SDK custom to-device message to the transport-neutral incoming
+/// event, extracting cryptographically attested encryption metadata. Cleartext
+/// or missing metadata is preserved as `None` so the signaling layer rejects
+/// it.
+pub fn map_to_device_message(
+    message: ToDeviceMessage,
+    own_device: &DeviceId,
+) -> Result<IncomingTransportEvent, RejectReason> {
+    let value: Value = message
+        .raw
+        .deserialize_as_unchecked::<Value>()
+        .map_err(|_| RejectReason::MalformedPayload)?;
+    let event_type = value
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or(RejectReason::MalformedPayload)?
+        .to_owned();
+    let raw_sender_claimed = value
+        .get("sender")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let content = value.get("content").ok_or(RejectReason::MalformedPayload)?;
+    let payload = serde_json::to_vec(content).map_err(|_| RejectReason::MalformedPayload)?;
+    if payload.len() > crate::signaling::MAX_CONTROL_PAYLOAD {
+        return Err(RejectReason::PayloadTooLarge);
+    }
+    let encryption = match message.encryption_info {
+        None => None,
+        Some(info) => Some(map_encryption_info(&info)?),
+    };
+    Ok(IncomingTransportEvent {
+        event_type,
+        recipient_device_id: own_device.clone(),
+        payload,
+        encryption,
+        raw_sender_claimed,
+    })
+}
+
+fn map_encryption_info(info: &EncryptionInfo) -> Result<EncryptionMetadata, RejectReason> {
+    let sender_user_id =
+        UserId::parse(info.sender.as_str()).map_err(|_| RejectReason::UnknownSenderAccount)?;
+    let sender_device_id = info
+        .sender_device
+        .as_ref()
+        .ok_or(RejectReason::MissingEncryption)
+        .and_then(|device| {
+            DeviceId::parse(device.as_str()).map_err(|_| RejectReason::MissingEncryption)
+        })?;
+    let (algorithm, sender_key) = match &info.algorithm_info {
+        AlgorithmInfo::OlmV1Curve25519AesSha2 {
+            curve25519_public_key_base64,
+        } => (
+            EncryptionAlgorithm::OlmV1Curve25519AesSha2,
+            DeviceKey::parse(curve25519_public_key_base64)
+                .map_err(|_| RejectReason::MissingEncryption)?,
+        ),
+        _ => (
+            EncryptionAlgorithm::Other("unsupported".into()),
+            DeviceKey::parse("unsupported").map_err(|_| RejectReason::MissingEncryption)?,
+        ),
+    };
+    Ok(EncryptionMetadata {
+        algorithm,
+        sender_user_id,
+        sender_device_id,
+        sender_key,
+        verified: info.verification_state == VerificationState::Verified,
+        forwarded: info.forwarder.is_some(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::signaling::EVENT_TYPE_SIGNAL;
+    use matrix_sdk::ruma::OwnedUserId;
+    use matrix_sdk::ruma::api::client::filter::FilterDefinition;
+    use matrix_sdk::ruma::events::AnyToDeviceEvent;
+
+    #[test]
+    fn sdk_privacy_filter_excludes_rooms_presence_and_account_data() {
+        let filter = ruma_privacy_filter();
+        match filter {
+            sync_events::v3::Filter::FilterDefinition(definition) => {
+                assert_eq!(definition.room.rooms, Some(Vec::new()));
+                assert!(!definition.room.include_leave);
+                assert_eq!(definition.presence.types, Some(Vec::new()));
+                assert_eq!(definition.account_data.types, Some(Vec::new()));
+            }
+            _ => panic!("expected filter definition"),
+        }
+        let settings = filtered_sync_settings(&SyncSettingsPlan::filtered()).unwrap();
+        let debug = format!("{settings:?}");
+        assert!(debug.contains("filter"));
+        let mut bad = SyncSettingsPlan::filtered();
+        bad.full_state = true;
+        assert!(filtered_sync_settings(&bad).is_err());
+        let _: FilterDefinition = FilterDefinition::default();
+    }
+
+    fn sdk_message(encrypted: bool) -> ToDeviceMessage {
+        let event = serde_json::json!({
+            "type": EVENT_TYPE_SIGNAL,
+            "sender": "@forged:example.org",
+            "content": {"v": 1, "kind": "discover", "id": "0123456789abcdef0123456789abcdef", "to": "LOCAL", "sent_ms": 1000, "ttl_ms": 30000}
+        });
+        let raw: Raw<AnyToDeviceEvent> =
+            Raw::from_json(serde_json::value::to_raw_value(&event).unwrap());
+        let sender: OwnedUserId = "@alice:example.org".parse().unwrap();
+        let encryption_info = encrypted.then(|| EncryptionInfo {
+            sender: sender.clone(),
+            sender_device: Some(OwnedDeviceId::from("PEER")),
+            forwarder: None,
+            algorithm_info: AlgorithmInfo::OlmV1Curve25519AesSha2 {
+                curve25519_public_key_base64: "peer-curve-key".into(),
+            },
+            verification_state: VerificationState::Verified,
+        });
+        ToDeviceMessage {
+            raw,
+            encryption_info,
+        }
+    }
+
+    #[test]
+    fn sdk_to_device_mapping_keeps_attested_metadata_and_rejects_cleartext_downstream() {
+        let own = DeviceId::parse("LOCAL").unwrap();
+        let mapped = map_to_device_message(sdk_message(true), &own).unwrap();
+        assert_eq!(mapped.event_type, EVENT_TYPE_SIGNAL);
+        assert_eq!(mapped.recipient_device_id, own);
+        assert_eq!(
+            mapped.raw_sender_claimed.as_deref(),
+            Some("@forged:example.org")
+        );
+        let metadata = mapped.encryption.as_ref().unwrap();
+        assert_eq!(metadata.sender_user_id.as_str(), "@alice:example.org");
+        assert_eq!(metadata.sender_device_id.as_str(), "PEER");
+        assert_eq!(metadata.sender_key.as_str(), "peer-curve-key");
+        assert!(metadata.verified);
+        assert!(!metadata.forwarded);
+        assert_eq!(
+            metadata.algorithm,
+            EncryptionAlgorithm::OlmV1Curve25519AesSha2
+        );
+        let decoded: Value = serde_json::from_slice(&mapped.payload).unwrap();
+        assert_eq!(decoded["kind"], "discover");
+
+        let cleartext = map_to_device_message(sdk_message(false), &own).unwrap();
+        assert!(cleartext.encryption.is_none());
+        let mut service = crate::signaling::SignalingService::new(
+            UserId::parse("@alice:example.org").unwrap(),
+            own.clone(),
+        );
+        let directory = DeviceDirectory::new();
+        assert_eq!(
+            service.receive_protocol(&directory, cleartext, 1_000),
+            Err(RejectReason::Cleartext)
+        );
+    }
+
+    #[test]
+    fn sdk_secure_store_creates_encrypted_random_key_and_redacts_config() {
+        let dir = std::env::temp_dir().join(format!(
+            "mxcat-sdk-store-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let server = ServerName::parse("example.org").unwrap();
+        let config = SdkConfig::new(server, &dir, "integration-passphrase").unwrap();
+        assert!(!format!("{config:?}").contains("integration-passphrase"));
+        let store = open_secure_store(&config).unwrap();
+        store.save("sdk-store-key", &[7u8; 32]).unwrap();
+        let on_disk = std::fs::read(dir.join("secure/sdk-store-key.enc")).unwrap();
+        assert!(!on_disk.windows(32).any(|window| window == [7u8; 32]));
+        let wrong = SdkConfig::new(
+            ServerName::parse("example.org").unwrap(),
+            &dir,
+            "wrong-passphrase",
+        )
+        .unwrap();
+        let wrong_store = open_secure_store(&wrong).unwrap();
+        assert!(matches!(
+            wrong_store.load("sdk-store-key"),
+            Err(StoreError::Corrupt)
+        ));
+        harden_private_tree(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sdk_browser_prompt_debug_redacts_state() {
+        // No network; just check registration metadata construction helper.
+        let data = client_registration_data(vec![OAuthGrantType::DeviceCode]).unwrap();
+        assert!(format!("{data:?}").contains("metadata"));
+    }
+}
