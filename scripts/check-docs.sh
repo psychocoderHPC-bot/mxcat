@@ -41,6 +41,7 @@ def rel(path: Path) -> str:
 
 required_files = [
     "README.md",
+    "docs/cli.md",
     "docs/getting-started.md",
     "docs/authentication.md",
     "docs/networking.md",
@@ -197,6 +198,10 @@ if readme_path.is_file():
     first_40_requirements = {
         "clone command": "git clone",
         "release build command": "cargo build --release --locked -p mxcat-cli --bin mxcat",
+        "release binary invocation": "./target/release/mxcat",
+        "login command": "login --user",
+        "devices command": "mxcat devices",
+        "trust command": "trust --device",
         "listen command": "listen foo -p 4096",
         "connect command": "connect foo -p 8080",
     }
@@ -207,6 +212,7 @@ if readme_path.is_file():
         "login command": "login --user",
         "devices command": "mxcat devices",
         "trust command": "trust --device",
+        "CLI reference link": "docs/cli.md",
         "local HTTP fixture": "examples/local-http-demo.sh",
         "license identifier": "MPL-2.0",
     }

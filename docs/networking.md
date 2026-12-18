@@ -3,9 +3,9 @@
 
 # Networking
 
-mxcat has two TCP roles. A `listen` job owns a persistent service on the service machine and connects outward to a fixed local target only when an authorized client opens a TCP stream. A `connect` job owns the local TCP listening socket on the machine where you run it. The default bind is loopback; a private LAN bind is explicit and requires source restrictions. Neither role changes router settings, edits a firewall, enables UPnP, or binds a public address. Standard unprivileged ports work without root.
+mxcat has two TCP roles. A `listen` job owns a persistent service on the service machine and connects outward to a fixed local target only when an authorized client stream opens. A `connect` job owns the local TCP listening socket on the machine where you run it. The default bind is loopback; a private LAN bind is explicit and requires source restrictions. Neither role changes router settings, edits a firewall, enables UPnP, or binds a public address. Standard unprivileged ports work without root.
 
-Live Matrix discovery, public STUN, and Matrix TURN paths are pending controlled two-machine verification in this repository. The behavior below is the v1 design contract.
+The endpoint policy, DNS pinning, interface selection, source filtering, bind preparation, TCP session multiplexing, credit/queue limits, half-close, and RTC network-policy validation are implemented and covered by tests. Real-stack loopback WebRTC/TCP tests and engine loopback E2E forwarding are verified. Live Matrix discovery, public STUN, Matrix TURN relay, relay-only, and NAT traversal paths are not verified end to end in this environment. See the [CLI reference](cli.md) for complete option and error semantics.
 
 ## TCP target and local bind
 
@@ -38,10 +38,10 @@ The target is configured locally and fixed for one listener generation. A peer c
 
 - Accept canonical dotted IPv4, bracketed IPv6 such as `[::1]:8080`, and DNS names including single-label container names for listener targets. Require an explicit port for DNS names and IPv6.
 - Reject abbreviated or ambiguous numeric hosts such as `127.0.01`, unbracketed IPv6 with a port, zone IDs in v1, URLs, credentials, paths, CIDR targets, and wildcards. Normalize IPv4-mapped IPv6 before policy checks.
-- Explicit binds must be literal local IP addresses that are currently assigned. Interface selection resolves the interface name to exactly one eligible IPv4 address at startup; zero or multiple matches fail with `BIND_ADDRESS_REQUIRED` and suggest `--bind`. Use an explicit bracketed IPv6 address and an IPv6-only socket to avoid dual-stack surprises. Device selection does not force egress routing or require `SO_BINDTODEVICE`; never silently choose another NIC or switch to a wildcard. If the bound address is removed, the job stops.
-- For v1, application endpoints must be unicast loopback, RFC 1918 IPv4, or IPv6 unique-local addresses. Reject unspecified, link-local, multicast, broadcast, and public addresses. Apply this policy to every DNS answer before dialing; mixed permitted and forbidden answers reject the set.
+- Explicit binds must be literal local IP addresses that are currently assigned; DNS names are rejected for bind. Interface selection resolves the interface name to exactly one eligible IPv4 address at startup; zero or multiple matches fail with `BIND_ADDRESS_REQUIRED` and suggest `--bind`. Use an explicit bracketed IPv6 address and an IPv6-only socket to avoid dual-stack surprises. Device selection does not force egress routing or require `SO_BINDTODEVICE`; never silently choose another NIC or switch to a wildcard. If the bound address is removed, the job stops.
+- For v1, application endpoints must be unicast loopback, RFC 1918 IPv4, or IPv6 unique-local (`fc00::/7`) addresses. Reject unspecified, link-local, multicast, broadcast, and public addresses. Apply this policy to every DNS answer before dialing; mixed permitted and forbidden answers reject the set.
 - ICE and configured STUN/TURN endpoints are separate from this application address policy and do not inherit it.
-- Non-loopback binds require at least one explicit `--allow-from CIDR`; see [Sharing a client socket on a LAN](#sharing-a-client-socket-on-a-lan).
+- Non-loopback binds require at least one explicit `--allow-from CIDR` matching the bind address family; see [Sharing a client socket on a LAN](#sharing-a-client-socket-on-a-lan).
 
 For a named listener target, the listener daemon resolves the name in its own namespace during listener setup, validates the entire returned address set, and pins the approved socket addresses for that listener generation. It never passes the original hostname to a second resolver during connect. Retries use only pinned addresses within the overall 5 second connect budget. An IP pin does not protect against IP reassignment. If a Podman container moves to a different address, restart the listener to resolve the name again. Use application TLS and verify the service identity for sensitive endpoints. The listener resolves locally without probing the service before an authorized stream request.
 
@@ -128,15 +128,15 @@ Each endpoint controls its own network policy. The default gathers host candidat
 - **Direct path:** ICE finds a candidate pair that connects the two peers, for example on a LAN or through working NAT mappings. STUN discovers the public address and port observed by the STUN service.
 - **Relayed path:** when `--turn matrix` is selected and the homeserver provides authorized relays, TURN relays encrypted WebRTC packets. DTLS still protects payloads between mxcat processes. A TURN provider sees relayed volume and endpoints.
 - **No path:** if UDP or NAT rules block a direct path and no usable authorized relay exists, mxcat reports `NO_ICE_PATH`. STUN alone cannot solve every network restriction.
-- **Path reporting:** verify selected candidate pair statistics before claiming direct or relayed operation. Report unknown while statistics are unavailable.
+- **Path reporting:** the RTC adapter queries selected candidate-pair statistics and the status path reports `direct`, `relay`, or `unknown`. In relay-only mode a verified selected path that is not relayed fails closed with `RelayPropertyLost`, which maps to `NO_ICE_PATH`.
 
-A working call in Element does not establish that the Matrix TURN endpoint is available to mxcat; modern Matrix calling systems can use other infrastructure. mxcat retrieves Matrix TURN with authenticated `GET /_matrix/client/v3/voip/turnServer` through the SDK, keeps URI list, username, password, and TTL in memory, respects URI schemes and TLS validation, refreshes before future allocations, and tests credential expiry behavior.
+A working call in Element does not establish that the Matrix TURN endpoint is available to mxcat; modern Matrix calling systems can use other infrastructure. mxcat retrieves Matrix TURN with authenticated `GET /_matrix/client/v3/voip/turnServer` through the SDK, validates URI schemes, TLS and transports (never downgrading `turns:`), validates IP-family compatibility, and keeps URI list, username, password, and TTL in memory. **Current limitation:** credentials are fetched when a session is created; the RTC adapter exposes a pre-expiry refresh method, but the runtime does not yet schedule TURN TTL refresh before future allocations, and live TURN behavior has not been verified.
 
 ## Public STUN and privacy disclosure
 
 The default STUN URI is `stun:stun.cloudflare.com:3478` over UDP. This is a third-party dependency with no availability guarantee. It learns a source address, port, and timing. Direct peers learn network candidates; Matrix sees routing metadata; a TURN provider sees relayed traffic volume and endpoints. Application data remains encrypted by DTLS, and application authentication should stay enabled.
 
-On first network use, mxcat discloses the configured STUN or TURN host and the observed IP and port metadata before gathering candidates. A server supplied by a peer never replaces local configuration. No embedded credentials or hidden public defaults are appended by a library. When STUN is overridden or disabled, the default public hostname is not resolved or contacted.
+The configured STUN/TURN policy is passed to the RTC adapter, which logs relay warnings and never appends hidden public defaults from the library when STUN is overridden or disabled. The design requires disclosing the configured STUN or TURN host and observed IP/port metadata before gathering candidates; an interactive pre-gathering disclosure prompt is **not wired into the current CLI**, so treat the configured policy shown in your command line/config as the disclosure and review it before first network use. A server supplied by a peer never replaces local configuration. When STUN is overridden or disabled, the default public hostname is not resolved or contacted.
 
 Each endpoint configures its own network policy. Configure both endpoints if external STUN must never be contacted.
 
@@ -170,11 +170,11 @@ mxcat connect foo -p 8080 --no-stun --turn matrix
 | `--no-stun --turn matrix` | No standalone STUN service, but TURN allocations can still expose mapped addresses |
 | `--relay-only` | Require a local TURN relay; requires effective `--turn matrix`; suppress standalone STUN and non-relay candidates; reject explicit `--stun`; fail closed on any loss of relayed property; never fall back to direct |
 
-`--relay-only` and address-family restrictions must be configured on both peers when both must enforce them. Explicit `-4/--ipv4` or `-6/--ipv6` filters ICE transport family independently of the TCP target and bind family. Unsupported transport or family restrictions are rejected before use. There is no payload fallback through Matrix and no automatic probing of unrelated hosts.
+The CLI/config parser accepts `stun:` and `stuns:` URI syntax, but the current RTC network policy validates only `stun:` URIs and rejects other schemes before use; use `stun:` until the policy supports additional schemes. `--relay-only` and address-family restrictions must be configured on both peers when both must enforce them. Explicit `-4/--ipv4` or `-6/--ipv6` filters ICE transport family independently of the TCP target and bind family. Unsupported transport or family restrictions are rejected before use. There is no payload fallback through Matrix and no automatic probing of unrelated hosts.
 
 ## Configuration file example
 
-The example configuration in [examples/config.toml](../examples/config.toml) uses the v1 field names:
+The example configuration in [examples/config.toml](../examples/config.toml) uses the actual field names, including `[discovery]` and `[log]` tables:
 
 ```toml
 [ice]
@@ -186,9 +186,15 @@ heartbeat_seconds = 20
 timeout_seconds = 120
 handshake_seconds = 30
 wait_seconds = 150
+
+[discovery]
+timeout_seconds = 3
+
+[log]
+level = "warn"
 ```
 
-`_seconds` fields use integer seconds. An empty `stun` array disables STUN. Precedence is command line, then `MXCAT_` environment overrides, then the selected TOML profile, then built-in defaults. Apply settings per job, including jobs started through an already running daemon. Environment overrides include `MXCAT_CONFIG`, `MXCAT_PROFILE`, `MXCAT_STUN` (comma-separated replacement list), `MXCAT_TURN`, `MXCAT_HEARTBEAT`, `MXCAT_TIMEOUT`, `MXCAT_HANDSHAKE_TIMEOUT`, `MXCAT_WAIT`, `MXCAT_DISCOVERY_TIMEOUT`, `MXCAT_LOG_LEVEL`, and `MXCAT_NO_COLOR`. Malformed values are rejected; identity grants, secrets, device pins, and tokens are never accepted from the environment.
+`_seconds` fields use integer seconds. An empty `stun` array disables STUN. Precedence is command line, then `MXCAT_` environment overrides, then the selected TOML profile, then built-in defaults. Named profiles under `[profiles.<name>]` do not inherit top-level default-profile tables. Apply settings per job, including jobs started through an already running daemon. Environment overrides include `MXCAT_CONFIG`, `MXCAT_PROFILE`, `MXCAT_STUN` (comma-separated replacement list), `MXCAT_TURN`, `MXCAT_HEARTBEAT`, `MXCAT_TIMEOUT`, `MXCAT_HANDSHAKE_TIMEOUT`, `MXCAT_WAIT`, `MXCAT_DISCOVERY_TIMEOUT`, `MXCAT_LOG_LEVEL`, and `MXCAT_NO_COLOR`. Malformed values are rejected; identity grants, secrets, device pins, and tokens are never accepted from the environment, and secret-like `MXCAT_*` names are rejected. See [CLI reference](cli.md#configuration-and-precedence) for the full resolution rules.
 
 ## Diagnostics and failure examples
 
@@ -200,8 +206,8 @@ mxcat -vv listen foo -p 4096 --log-file ~/.local/state/mxcat/diagnostics.log
 ```
 
 - `status` reports the effective local bind, job state, peer IDs, direct or relayed path, stream counts, and byte totals.
-- `doctor` checks offline configuration, store, and permissions. `--network` explicitly probes configured infrastructure only; it does not scan unrelated hosts.
-- `--log-file` appends redacted diagnostics to a user-owned private file, rejecting symlinks and unsafe permissions. Logs exclude tokens, SDP, raw payloads, and persistent private addresses.
+- `doctor` checks offline configuration paths, store access, permissions, approvals, and policy state; a locked credential store is reported as a failed check until unlocked. `--network` attempts only an authenticated Matrix homeserver probe (`whoami`) through a live session; it does not probe STUN or TURN and fails if no live session is attached.
+- `--log-file` appends redacted diagnostics to a user-owned private file, rejecting symlinks and unsafe permissions. Logs exclude tokens, device codes, passphrases, SDP, raw payloads, and persistent private addresses.
 
 | Failure | Meaning | Recovery |
 |---|---|---|
@@ -214,6 +220,7 @@ mxcat -vv listen foo -p 4096 --log-file ~/.local/state/mxcat/diagnostics.log
 | `ADDRESS_IN_USE` | Requested local port is already bound | Choose another local port; mxcat never silently selects one |
 | `NO_ICE_PATH` | No direct or allowed relayed candidate pair succeeded | Permit UDP or configured relay, use `--turn matrix` on both peers, or test on a LAN with `--no-stun --turn off` |
 | `BUSY` | Exclusive listener already owns a client session | Wait with `--wait`, use `--multi`, or stop the existing job |
+| `TURN_UNAVAILABLE` | Matrix relay policy could not be satisfied, including relay-only failure | Configure a working authorized relay on both peers or relax `--relay-only`; live TURN is not verified here |
 
 If the target is down, the TCP stream fails with a generic stream error rather than exposing the listener-side address. The next stream after recovery can succeed in the same authorized session. Before authorization, no target socket opens.
 
@@ -222,8 +229,9 @@ If the target is down, the TCP stream fails with a generic stream error rather t
 - Carrier-grade NAT, symmetric NAT, firewall policies, or blocked UDP can prevent a direct path. STUN discovers mappings but does not create a relay. Without an authorized TURN relay, report failure clearly.
 - Some networks block all UDP; TURN over supported transports must be configured and verified on that network. Do not assume TCP fallback through Matrix exists.
 - ICE candidate and path behavior can differ between IPv4 and IPv6. Family filters apply only to ICE, not to the application TCP endpoints.
-- TURN credentials can expire; refresh happens before future allocations, and behavior under expiry must be tested.
-- `--relay-only` fails closed if relayed candidate property cannot be confirmed. A transient path downgrade must not silently switch to direct traffic.
+- TURN credentials can expire. The RTC adapter has a refresh method, but the runtime does not yet schedule pre-expiry refresh; behavior under expiry and live relay-only remain pending verification.
+- `--relay-only` fails closed if the selected path is verified as non-relayed and fails when no relay is available. A transient path downgrade must not silently switch to direct traffic.
+- Public STUN, Matrix TURN, and real two-host WebRTC connectivity have not been verified in this environment; loopback WebRTC and TCP/engine loopback tests are verified.
 - Router and firewall configuration remains the network owner's responsibility. mxcat does not open ports, create NAT mappings, or edit firewall rules.
 
 ## Browser caveats

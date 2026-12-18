@@ -3,14 +3,16 @@
 
 # Android milestone
 
-Android support is a later milestone and is not implemented in this repository snapshot. No Android app, UniFFI crate, FFI bindings, Gradle project, or APK exists yet. The Android app reuses the same protocol v1 and Rust engine as the Linux release; the Linux listener and protocol remain unchanged.
+Android support is a later milestone and is not implemented as an application in this repository snapshot. No Android app, UniFFI crate, FFI bindings, Gradle project, or APK exists yet. The shared Rust library crates (`mxcat-protocol`, `mxcat-core`, `mxcat-matrix`, `mxcat-rtc`, `mxcat-tcp`, `mxcat-runtime`) are intended to back both the Linux release and the future Android app, and the Linux listener/protocol remain unchanged.
 
 ## Status
 
-- Future milestone: not started in code, no downloadable artifact.
+- Future milestone: no Android app or downloadable artifact; no Android lifecycle, Keystore, or UI code exists.
+- Shared Rust workspace: CI includes an Android arm64 compile probe using NDK r27c and `cargo check --workspace --all-features --locked --target aarch64-linux-android`. A local NDK r27c compile probe was reported passing during development; this is a compile check only, not an Android runtime or app test. See [dependencies](dependencies.md#android-probe).
+- Live Matrix login/verification/trust, public STUN, Matrix TURN relay/refresh, and Android device behavior remain unverified in this environment. Loopback WebRTC/TCP and engine tests are verified on Linux.
 - Target architecture: Kotlin with Jetpack Compose and UniFFI, using a Rust library built for `arm64-v8a` plus `x86_64` emulator tests.
-- Priority: `connect` and device approval first. The app reuses the same protocol fixtures and engine as Linux and must interoperate with an unmodified released Linux listener.
-- v1 parity: the `device-v1` authorization boundary; TOTP remains deferred and reserved flags are rejected until implemented.
+- Priority: `connect` and device approval first. The app must reuse the same protocol fixtures and engine as Linux and interoperate with an unmodified released Linux listener; no such release exists yet.
+- v1 parity: the `device-v1` authorization boundary; TOTP remains deferred and reserved identifiers/flags are rejected until implemented.
 
 ## Architecture and library boundary
 
@@ -29,7 +31,8 @@ Rust engine (mxcat-core, mxcat-protocol, mxcat-matrix, mxcat-rtc, mxcat-tcp)
 - Commands are cancellable asynchronous calls. Events are subscribed with lifecycle-safe subscriptions; callbacks never require blocking the UI thread. Marshal UI updates onto the main thread.
 - No polling loops, access tokens, device codes, OTPs, or crypto material in UI state snapshots. Show only user-facing state such as account, device ID, verification state, pending request, service, local port, state, and path.
 - Keep the same state machine and authorization capability boundary as Linux: Matrix grant reserves capacity, encrypted WebRTC control confirmation and HELLO are verified, local policy authorizes, READY is sent, and only then may a local listener socket bind and accept streams.
-- Preserve protocol v1 limits, deduplication, lease timers, and error codes. Android uses elapsed realtime for suspend-aware deadlines. Capabilities and error codes map to the same recovery guidance as the Linux CLI.
+- Preserve protocol v1 limits, deduplication, lease timers, and error codes. Android uses elapsed realtime for suspend-aware deadlines; Linux runtime suspend-aware clock integration and live timing are still being validated. Capabilities and error codes map to the same recovery guidance as the Linux CLI.
+- The existing Linux login path is interactive device-code over local IPC with a passphrase-encrypted profile store and no OS keyring backend. Android needs its own native login/session surface and secure-store integration; it cannot reuse the Linux `/dev/tty` prompt.
 
 ## Engine lifecycle and background limits
 
@@ -38,7 +41,7 @@ Rust engine (mxcat-core, mxcat-protocol, mxcat-matrix, mxcat-rtc, mxcat-tcp)
 - Support opening the app to review pending approvals. A requester waiting for approval must be able to retry or continue after returning to the foreground; approval expiration remains binding.
 - Handle activity backgrounding, locked screen, Doze, process death, and mobile-to-Wi-Fi transitions. If connectivity cannot be restored within the original active lease, close old TCP streams and require fresh connection intent.
 - Never transfer an old session to a different device, replay partially transmitted requests, or silently reattach a TCP stream to a new session. A new connection requires fresh admission.
-- Cancel jobs cleanly when the user disconnects or the foreground service ends; restore engine state from encrypted persistence, never stale sessions.
+- Cancel jobs cleanly when the user disconnects or the foreground service ends; restore engine state from encrypted persistence, never stale sessions. The Linux runtime currently restores credentials only after passphrase unlock and never restores jobs/sessions; Android must preserve the same no-stale-session rule.
 
 ## Local port and browser handoff
 
@@ -48,35 +51,36 @@ Rust engine (mxcat-core, mxcat-protocol, mxcat-matrix, mxcat-rtc, mxcat-tcp)
 - No VPN permission or root requirement. Check local-network permissions again at release time for the target SDK.
 - The browser sends the local Host and Origin and may have certificate or origin assumptions about the original port. Document supported application settings and do not disable browser protections.
 
-## Screens and approval UI
+## Screens and approval UI (future)
 
-The Android UI covers:
+The planned Android UI covers:
 
-- Account choice and device-code or supported native login, with a clear distinction between Matrix sign-in, cross-signing device verification, and mxcat approval.
+- Account choice and device-code or supported native login, with a clear distinction between Matrix sign-in, cross-signing device verification, and mxcat approval. The current CLI has device-code login only, no PKCE/SSO fallback, and live account login is unverified.
 - SAS verification with local symbol comparison and cancellation/expiry handling. Do not approve unexpected or mismatched requests.
 - Trusted device management, including labels, device IDs, verification, approval state, and short fingerprints.
-- Pending approval review: list bounded requests with requester, expiry, and short confirmation phrase; approve or deny explicitly. Approver privileges are not transitive.
+- Pending approval review: list bounded requests with requester, expiry, and short confirmation phrase; approve or deny explicitly. Approver privileges are not transitive. Live delegated enrollment transport is not wired in the production backend yet, so this cannot be claimed end to end for Android until the shared backend gap is fixed.
 - Service discovery with device IDs and ambiguity handling; pin a device for sensitive services.
 - Custom local port, connection status, direct or relayed path, Open browser, and Disconnect.
 - Clear error and recovery messages for missing trust, ambiguous names, busy leases, clock errors, blocked UDP, missing TURN, port collisions, and storage or key errors, without exposing secrets or remote network details.
 
 Approval prompts require the app to be running with a live engine session or opened to review pending requests. Do not promise immediate push delivery to a stopped app or approval through an ordinary Matrix chat message.
 
-## Permissions and storage
+## Permissions and storage (future)
 
 - Declare `INTERNET`. Declare only permissions required by the chosen foreground service type and validated Android release policy; no root or VPN permission.
 - Protect a random store key with Android Keystore. Keep the encrypted Matrix crypto store and credentials in app-private storage.
 - Exclude credentials, crypto databases, and sensitive settings from Android backup and device transfer. A restore requires a fresh verified device session with new verification and approval.
 - Keep tokens, device codes, SDP, raw payloads, and persistent private addresses out of logs, notifications, screenshots where avoidable, and UI state snapshots.
 - The app never scrapes passwords or copies tokens from another Matrix client. A complete independent session import is allowed only with its matching crypto store, matching the Linux rule.
+- No Android Keystore, UniFFI, Gradle, or Android storage code exists yet; these are milestone requirements, not current behavior. The current Linux passphrase file store is not an Android backend.
 
-## Test plan
+## Test plan (not executed for Android)
 
 Required before claiming Android support:
 
-- Build and link the Rust library for `arm64-v8a`; run protocol and engine tests on `x86_64` emulator.
-- Verify interoperation with an unmodified released Linux listener: discovery, approval, connect, multiple streams, TCP half-close, bounded queues, and graceful stop.
-- Exercise device-code login, SAS verification, approval/deny, approval expiry, revoked credentials, stale sessions, and reinstall with a new device ID.
+- Build and link the Rust library for `arm64-v8a`; run protocol and engine tests on `x86_64` emulator. (Current CI/local coverage is only a workspace compile probe.)
+- Verify interoperation with an unmodified released Linux listener: discovery, approval, connect, multiple streams, TCP half-close, bounded queues, and graceful stop. No Linux release exists yet and live Matrix/TURN paths are pending.
+- Exercise device-code login, SAS verification, approval/deny, approval expiry, revoked credentials, stale sessions, and reinstall with a new device ID; delegated approval requires the live enrollment transport gap to be closed first.
 - Test a browser and a native client through a forwarded local port, including multiple profiles and local port collision.
 - Test app background, locked screen, Doze, process death, mobile/Wi-Fi transition, foreground notification Disconnect, and battery consumption.
 - Verify that reconnect after lease expiry closes old streams and requires fresh intent, and that an old session never transfers to another device.
@@ -84,4 +88,4 @@ Required before claiming Android support:
 - Confirm UI state, logs, notifications, and crash output contain no credentials, tokens, OTPs, SDP, raw payloads, or persistent private addresses.
 - Record device models, Android versions, target SDK, server versions, and measured battery/connectivity behavior with actual results. Mark unavailable hardware or provider checks as pending.
 
-See [Protocol v1](protocol-v1.md), [Authentication](authentication.md), and [Security](security.md) for the shared engine contract.
+See [Protocol v1](protocol-v1.md), [Authentication](authentication.md), and [Security](security.md) for the shared engine contract. All Android implementation and live Matrix/TURN/Android verification remain pending.

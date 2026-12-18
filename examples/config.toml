@@ -8,13 +8,20 @@
 #
 # Precedence: command line > MXCAT_ environment > selected TOML profile
 # > built-in defaults. Identity grants, OTPs, secrets, device pins, and
-# tokens never belong in this file or in environment variables.
+# tokens never belong in this file or in environment variables; secret-like
+# MXCAT_* environment names are rejected.
+#
+# The top-level [ice], [session], [discovery] and [log] tables define the
+# built-in "default" profile. Named profiles live under [profiles.<name>]
+# and do not inherit top-level tables; include the fields they need.
+# Defining both top-level tables and [profiles.default] is an error.
 
 [ice]
-# Public STUN is contacted only when listed here and not disabled by
-# --no-stun. The list is a complete replacement: remove the default entry
-# to stop contacting the public host. Both peers configure their own policy.
-# An empty array or --no-stun disables standalone STUN gathering.
+# Public STUN is contacted only when listed in the effective policy and not
+# disabled by --no-stun or an empty array. The list is a complete
+# replacement: remove the default entry to stop contacting the public host.
+# Both peers configure their own policy. The current WebRTC policy validates
+# only "stun:" URIs, not "stuns:" URIs.
 stun = ["stun:stun.cloudflare.com:3478"]
 
 # "off" is the default. Use "matrix" to add authenticated homeserver
@@ -31,3 +38,29 @@ timeout_seconds = 120
 handshake_seconds = 30
 # Busy retry budget on connect; --no-wait equals 0 seconds.
 wait_seconds = 150
+
+[discovery]
+# Discovery round timeout in integer seconds.
+timeout_seconds = 3
+
+[log]
+# error, warn, info, debug, or trace.
+level = "warn"
+
+[profiles.work]
+# Named profile selected with --profile work or MXCAT_PROFILE=work.
+[profiles.work.ice]
+stun = ["stun:stun.example.org:3478"]
+turn = "matrix"
+
+[profiles.work.session]
+heartbeat_seconds = 30
+timeout_seconds = 180
+handshake_seconds = 30
+wait_seconds = 60
+
+[profiles.work.discovery]
+timeout_seconds = 5
+
+[profiles.work.log]
+level = "info"
