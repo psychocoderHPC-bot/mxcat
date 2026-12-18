@@ -34,6 +34,10 @@ pub struct DirectoryDevice {
     pub key: Option<String>,
     /// Whether Matrix verification succeeded for this key.
     pub verified: bool,
+    /// Whether the current key is cross-signed by the account owner. This can
+    /// be true before our own identity is trusted and only permits starting
+    /// SAS verification; it never satisfies trust or approval checks.
+    pub cross_signed_by_owner: bool,
 }
 
 /// Own installation identity reported by the backend.
@@ -1119,6 +1123,7 @@ mod production {
                 device.label.clone(),
                 device.key.clone(),
                 device.verified,
+                device.cross_signed_by_owner,
             ));
         }
         let before: Vec<MatrixDeviceId> = directory
@@ -1986,11 +1991,15 @@ mod production {
                         record.verification == VerificationState::Verified
                             && !record.session_revoked
                     });
+                    let cross_signed_by_owner = record.is_some_and(|record| {
+                        record.cross_signed_by_owner && !record.session_revoked
+                    });
                     devices.push(DirectoryDevice {
                         device_id: summary.device_id.as_str().to_owned(),
                         label: summary.label,
                         key: key.map(|key| key.as_str().to_owned()),
                         verified,
+                        cross_signed_by_owner,
                     });
                 }
                 Ok(devices)
@@ -2019,32 +2028,69 @@ mod production {
             message: Message,
         ) -> BackendFuture<'a, ()> {
             Box::pin(async move {
-                let live = self.ensure_live()?;
-                let recipient_device = MatrixDeviceId::parse(recipient)
-                    .map_err(|_| EngineError::InvalidRequest("invalid recipient device".into()))?;
-                let bytes = message
-                    .to_json_bytes()
-                    .map_err(|err| EngineError::Protocol(err.to_string()))?;
-                let directory = live.directory_snapshot();
-                let request = {
-                    let signaling = live.signaling.lock().expect("signaling mutex poisoned");
-                    signaling
-                        .prepare_send(&directory, &recipient_device, EventFamily::Protocol, &bytes)
-                        .map_err(|err| EngineError::AuthDenied(err.to_string()))?
-                };
-                let failures = live
-                    .sdk
-                    .send_encrypted_custom(
-                        &request.event_type,
-                        &request.recipient_user,
-                        &request.recipient_device,
-                        &request.payload,
-                    )
-                    .await
-                    .map_err(|err| EngineError::Backend(err.to_string()))?;
-                SignalingService::interpret_send_result(failures)
-                    .map_err(|err| EngineError::Backend(err.to_string()))?;
-                Ok(())
+                let kind = message.kind.as_str();
+                let session = message.session.as_ref().map(|value| value.as_str());
+                let attempt = message.attempt.as_ref().map(|value| value.as_str());
+                tracing::debug!(
+                    kind,
+                    recipient_device = %recipient,
+                    session = ?session,
+                    attempt = ?attempt,
+                    "sending protocol message"
+                );
+                let result: Result<(), EngineError> = async {
+                    let live = self.ensure_live()?;
+                    let recipient_device = MatrixDeviceId::parse(recipient).map_err(|_| {
+                        EngineError::InvalidRequest("invalid recipient device".into())
+                    })?;
+                    let bytes = message
+                        .to_json_bytes()
+                        .map_err(|err| EngineError::Protocol(err.to_string()))?;
+                    let directory = live.directory_snapshot();
+                    let request = {
+                        let signaling = live.signaling.lock().expect("signaling mutex poisoned");
+                        signaling
+                            .prepare_send(
+                                &directory,
+                                &recipient_device,
+                                EventFamily::Protocol,
+                                &bytes,
+                            )
+                            .map_err(|err| EngineError::AuthDenied(err.to_string()))?
+                    };
+                    let failures = live
+                        .sdk
+                        .send_encrypted_custom(
+                            &request.event_type,
+                            &request.recipient_user,
+                            &request.recipient_device,
+                            &request.payload,
+                        )
+                        .await
+                        .map_err(|err| EngineError::Backend(err.to_string()))?;
+                    SignalingService::interpret_send_result(failures)
+                        .map_err(|err| EngineError::Backend(err.to_string()))?;
+                    Ok(())
+                }
+                .await;
+                match &result {
+                    Ok(()) => tracing::debug!(
+                        kind,
+                        recipient_device = %recipient,
+                        session = ?session,
+                        attempt = ?attempt,
+                        "protocol message sent"
+                    ),
+                    Err(error) => tracing::debug!(
+                        kind,
+                        recipient_device = %recipient,
+                        session = ?session,
+                        attempt = ?attempt,
+                        %error,
+                        "protocol message send failed"
+                    ),
+                }
+                result
             })
         }
 
@@ -2202,6 +2248,16 @@ mod production {
                             return Ok(Some(InboundEvent::Sync(control)));
                         }
                         SyncLoopEvent::Inbound(event) => {
+                            let event_type = event.event_type.clone();
+                            let sender_device = event
+                                .encryption
+                                .as_ref()
+                                .map(|metadata| metadata.sender_device_id.as_str().to_owned());
+                            tracing::debug!(
+                                event_type = %event_type,
+                                sender_device = ?sender_device,
+                                "received encrypted to-device event"
+                            );
                             let live = self.live_snapshot().ok_or_else(|| {
                                 EngineError::BackendUnavailable(
                                     "no live Matrix session is attached".into(),
@@ -2214,10 +2270,20 @@ mod production {
                                     let mut signaling =
                                         live.signaling.lock().expect("signaling mutex poisoned");
                                     match signaling.receive_enrollment(&directory, event, now) {
-                                        Ok(decoded) => decoded,
+                                        Ok(decoded) => {
+                                            tracing::debug!(
+                                                sender_device = %decoded.sender.device_id().as_str(),
+                                                kind = decoded.envelope.kind.as_str(),
+                                                approved = decoded.sender.approved(),
+                                                "received enrollment message"
+                                            );
+                                            decoded
+                                        }
                                         Err(reason) => {
                                             tracing::debug!(
                                                 %reason,
+                                                event_type = %event_type,
+                                                sender_device = ?sender_device,
                                                 "rejected inbound enrollment event"
                                             );
                                             continue;
@@ -2237,6 +2303,11 @@ mod production {
                                 })));
                             }
                             if event.event_type != EVENT_TYPE_SIGNAL {
+                                tracing::debug!(
+                                    event_type = %event_type,
+                                    sender_device = ?sender_device,
+                                    "ignoring inbound event outside signal and enrollment families"
+                                );
                                 continue;
                             }
                             let decoded = {
@@ -2245,13 +2316,36 @@ mod production {
                                 match signaling.receive_protocol(&directory, event, now) {
                                     Ok(decoded) => decoded,
                                     Err(reason) => {
-                                        tracing::debug!(%reason, "rejected inbound protocol event");
+                                        tracing::debug!(
+                                            %reason,
+                                            event_type = %event_type,
+                                            sender_device = ?sender_device,
+                                            "rejected inbound protocol event"
+                                        );
                                         continue;
                                     }
                                 }
                             };
-                            let message = envelope_to_message(decoded.envelope)?;
+                            let kind = decoded.envelope.kind;
+                            let message = match envelope_to_message(decoded.envelope) {
+                                Ok(message) => message,
+                                Err(error) => {
+                                    tracing::debug!(
+                                        sender_device = %decoded.sender.device_id().as_str(),
+                                        kind = kind_name(kind),
+                                        %error,
+                                        "rejected inbound protocol envelope"
+                                    );
+                                    return Err(error);
+                                }
+                            };
                             let sender = decoded.sender;
+                            tracing::debug!(
+                                sender_device = %sender.device_id().as_str(),
+                                kind = message.kind.as_str(),
+                                approved = sender.approved(),
+                                "received protocol message"
+                            );
                             let key = sender.key();
                             return Ok(Some(InboundEvent::Protocol(InboundProtocol {
                                 sender_device: sender.device_id().as_str().to_owned(),
@@ -2954,6 +3048,7 @@ mod production {
                 label: Some("self".to_owned()),
                 key: Some(self_key.clone()),
                 verified: true,
+                cross_signed_by_owner: false,
             };
 
             // Approved device removed from the current SDK directory.
@@ -2963,6 +3058,7 @@ mod production {
                 Some("peer".to_owned()),
                 Some(old_key.clone()),
                 true,
+                false,
             );
             directory.trust_device(&peer, &old_key, 1).unwrap();
             let mut approvals = approval(&old_fp);
@@ -3015,6 +3111,7 @@ mod production {
                 Some("peer".to_owned()),
                 Some(old_key.clone()),
                 true,
+                false,
             );
             key_directory.trust_device(&peer, &old_key, 1).unwrap();
             let mut key_approvals = approval(&old_fp);
@@ -3023,6 +3120,7 @@ mod production {
                 label: Some("peer".to_owned()),
                 key: Some(new_key.clone()),
                 verified: true,
+                cross_signed_by_owner: false,
             };
             let (updates, missing, _) = revalidate_directory_with_fetch(
                 &mut key_directory,
@@ -3054,6 +3152,7 @@ mod production {
                 Some("peer".to_owned()),
                 Some(old_key.clone()),
                 true,
+                false,
             );
             unverified_directory
                 .trust_device(&peer, &old_key, 1)
@@ -3064,6 +3163,7 @@ mod production {
                 label: Some("peer".to_owned()),
                 key: Some(old_key.clone()),
                 verified: false,
+                cross_signed_by_owner: false,
             };
             let (updates, missing, _) = revalidate_directory_with_fetch(
                 &mut unverified_directory,
@@ -3165,7 +3265,7 @@ mod production {
             let key = DeviceKey::parse("curve-key-peer").unwrap();
             let fingerprint = key.short_fingerprint();
             let mut directory = DeviceDirectory::new();
-            directory.update_device(device_id.clone(), None, Some(key.clone()), true);
+            directory.update_device(device_id.clone(), None, Some(key.clone()), true, false);
             let approvals = ApprovalState {
                 schema_version: 1,
                 approved_devices: vec![ApprovedDevice {
@@ -3188,6 +3288,7 @@ mod production {
                 device_id.clone(),
                 None,
                 Some(DeviceKey::parse("curve-key-new").unwrap()),
+                false,
                 false,
             );
             apply_approvals_to_directory(&mut directory, &approvals);

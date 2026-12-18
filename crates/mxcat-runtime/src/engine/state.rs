@@ -426,6 +426,7 @@ impl AuthState {
                 device.label.clone(),
                 key.clone(),
                 device.verified,
+                device.cross_signed_by_owner,
             );
             if device.verified
                 && let Some(key) = &key
@@ -1189,24 +1190,28 @@ mod tests {
                 label: None,
                 key: None,
                 verified: true,
+                cross_signed_by_owner: false,
             },
             DirectoryDevice {
                 device_id: "PEER".to_owned(),
                 label: Some("peer".to_owned()),
                 key: Some(peer_key.as_str().to_owned()),
                 verified: true,
+                cross_signed_by_owner: false,
             },
             DirectoryDevice {
                 device_id: "CHANGED".to_owned(),
                 label: None,
                 key: Some(changed_key.as_str().to_owned()),
                 verified: true,
+                cross_signed_by_owner: false,
             },
             DirectoryDevice {
                 device_id: "UNVERIFIED".to_owned(),
                 label: None,
                 key: Some(unverified_key.as_str().to_owned()),
                 verified: false,
+                cross_signed_by_owner: false,
             },
         ];
         state.sync_devices(&devices, 10).unwrap();

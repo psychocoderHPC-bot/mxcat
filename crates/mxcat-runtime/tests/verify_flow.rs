@@ -53,6 +53,14 @@ impl VerifyEnv {
             Some("new"),
             false,
         );
+        hub.add_device(
+            USER,
+            "CROSSSIGNED1",
+            "curve-key-CROSSSIGNED1",
+            Some("element-current"),
+            false,
+        );
+        hub.set_cross_signed_by_owner("CROSSSIGNED1", true);
         let paths = env.paths("verify");
         {
             let store = env.store(&paths);
@@ -225,6 +233,75 @@ async fn successful_sas_prompt_requires_explicit_confirm_and_refreshes_devices()
         runtime.hub.list_devices_calls() > refreshes_before,
         "device directory must be refreshed after verification completes"
     );
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cross_signed_unverified_target_starts_sas_without_auto_confirm_or_access() {
+    let mut runtime = VerifyEnv::new("verify-cross-signed", Duration::from_secs(30)).await;
+    runtime.hub.script_verification_polls(
+        "CROSSSIGNED1",
+        vec![
+            VerificationStatus::Accepted,
+            VerificationStatus::Prompt(sample_sas_prompt()),
+        ],
+    );
+    let start = runtime
+        .client
+        .call(IpcRequest::Verify {
+            device: "CROSSSIGNED1".into(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        start,
+        IpcResult::VerifyWaiting { ref state, .. } if state == "requested"
+    ));
+    let (emojis, _decimals) = wait_for_prompt(&mut runtime.client, "CROSSSIGNED1").await;
+    assert_eq!(emojis.len(), 7);
+
+    // The SAS prompt must never auto-confirm and must not grant approval.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(runtime.hub.verification_confirm_calls("CROSSSIGNED1"), 0);
+    assert_eq!(runtime.hub.verification_mismatch_calls("CROSSSIGNED1"), 0);
+    match runtime.client.call(IpcRequest::Devices).await.unwrap() {
+        IpcResult::Devices { devices } => {
+            let device = devices
+                .into_iter()
+                .find(|device| device.device_id == "CROSSSIGNED1")
+                .expect("cross-signed device listed");
+            assert!(!device.verified);
+            assert!(!device.approved);
+        }
+        other => panic!("unexpected devices result: {other:?}"),
+    }
+
+    // Once SAS succeeds, the refreshed directory reports verification while
+    // local mxcat approval still requires an explicit trust decision.
+    runtime.hub.set_verified("CROSSSIGNED1", true);
+    let response = runtime
+        .client
+        .call(IpcRequest::VerifyRespond {
+            device: "CROSSSIGNED1".into(),
+            confirm: true,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(response, IpcResult::VerifyWaiting { .. }));
+    assert_eq!(runtime.hub.verification_confirm_calls("CROSSSIGNED1"), 1);
+    assert_eq!(runtime.hub.verification_mismatch_calls("CROSSSIGNED1"), 0);
+    poll_until_completed(&mut runtime.client, "CROSSSIGNED1").await;
+    match runtime.client.call(IpcRequest::Devices).await.unwrap() {
+        IpcResult::Devices { devices } => {
+            let device = devices
+                .into_iter()
+                .find(|device| device.device_id == "CROSSSIGNED1")
+                .expect("cross-signed device listed");
+            assert!(device.verified);
+            assert!(!device.approved);
+        }
+        other => panic!("unexpected devices result: {other:?}"),
+    }
     runtime.shutdown().await;
 }
 

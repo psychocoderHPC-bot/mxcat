@@ -2045,6 +2045,43 @@ async fn sync_failure_stops_admissions_until_trust_refresh() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_ice_candidates_are_processed_while_waiting_for_connection() {
+    let setup = PairSetup::new(true).await;
+    setup
+        .hub
+        .require_remote_candidate_before_connected("LISTENER1");
+    setup
+        .hub
+        .require_remote_candidate_before_connected("CONNECTOR1");
+    setup.hub.emit_local_candidate_events("LISTENER1");
+    setup.hub.emit_local_candidate_events("CONNECTOR1");
+    let mut listener_client = setup.listener_client().await;
+    let mut connector_client = setup.connector_client().await;
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let (_connect_job, _local_addr) = establish_session(
+        &mut listener_client,
+        &mut connector_client,
+        target_addr.port(),
+        100,
+        500,
+    )
+    .await;
+    assert!(
+        setup.hub.remote_candidates_applied("LISTENER1") > 0,
+        "listener driver must apply remote candidates received while waiting for connection"
+    );
+    assert!(
+        setup.hub.remote_candidates_applied("CONNECTOR1") > 0,
+        "connector driver must apply remote candidates received while waiting for connection"
+    );
+    stop_named_job(&mut connector_client).await;
+    stop_named_job(&mut listener_client).await;
+    drop(target_listener);
+    setup.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rtc_path_property_loss_fails_connector_with_no_ice_path() {
     let setup = PairSetup::new(true).await;
     let mut listener_client = setup.listener_client().await;

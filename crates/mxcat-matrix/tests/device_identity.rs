@@ -30,6 +30,7 @@ fn reinstall_same_display_name_needs_new_approval_and_key_change_resets_approval
         Some(label.into()),
         Some(old_key.clone()),
         false,
+        false,
     );
     assert!(matches!(
         directory.trust_device(&old_id, &old_key, 100),
@@ -45,6 +46,7 @@ fn reinstall_same_display_name_needs_new_approval_and_key_change_resets_approval
         new_id.clone(),
         Some(label.into()),
         Some(new_key.clone()),
+        false,
         false,
     );
     assert!(!update.key_changed);
@@ -107,6 +109,7 @@ fn reinstall_same_display_name_needs_new_approval_and_key_change_resets_approval
         Some(label.into()),
         Some(replacement_key.clone()),
         true,
+        false,
     );
     assert!(update.key_changed);
     assert!(update.verification_reset);

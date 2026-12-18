@@ -22,9 +22,9 @@ use std::time::Duration;
 use mxcat_matrix::identity::{DeviceKey, UserId};
 use mxcat_protocol::{EnrollmentMessage, Message};
 use mxcat_rtc::{
-    CandidateOutcome, DtlsFingerprint, Generation as RtcGeneration, LocalDescriptionSignal,
-    NetworkPolicy, RemoteCandidate, RemoteDescription, SIGNAL_VERSION, SdpType, SignalingEvent,
-    TurnCredentialProvider,
+    CandidateInit, CandidateKind, CandidateOutcome, DtlsFingerprint, Generation as RtcGeneration,
+    LocalCandidateEvent, LocalDescriptionSignal, NetworkPolicy, RemoteCandidate, RemoteDescription,
+    SIGNAL_VERSION, SdpType, SignalingEvent, TurnCredentialProvider,
 };
 use mxcat_runtime::engine::backend::BackendFuture;
 use mxcat_runtime::engine::rtc::RtcFuture;
@@ -174,6 +174,7 @@ pub struct LoopbackDevice {
     pub label: Option<String>,
     pub key: String,
     pub verified: bool,
+    pub cross_signed_by_owner: bool,
 }
 
 struct PendingRtc {
@@ -214,6 +215,9 @@ struct HubState {
     enrollment_sent: Vec<(String, String, EnrollmentMessage)>,
     synced_approvals: Vec<(String, ApprovalState)>,
     path_kind_errors: BTreeMap<String, String>,
+    candidate_gated_devices: BTreeSet<String>,
+    local_candidate_devices: BTreeSet<String>,
+    applied_remote_candidates: BTreeMap<String, usize>,
     verifications: BTreeMap<String, LoopbackVerification>,
     verification_scripts: BTreeMap<String, VecDeque<VerificationStatus>>,
     verification_start_errors: BTreeMap<String, LoopbackVerificationStartError>,
@@ -241,6 +245,9 @@ impl LoopbackHub {
                 enrollment_sent: Vec::new(),
                 synced_approvals: Vec::new(),
                 path_kind_errors: BTreeMap::new(),
+                candidate_gated_devices: BTreeSet::new(),
+                local_candidate_devices: BTreeSet::new(),
+                applied_remote_candidates: BTreeMap::new(),
                 verifications: BTreeMap::new(),
                 verification_scripts: BTreeMap::new(),
                 verification_start_errors: BTreeMap::new(),
@@ -268,6 +275,7 @@ impl LoopbackHub {
                 label: label.map(str::to_owned),
                 key: key.to_owned(),
                 verified,
+                cross_signed_by_owner: false,
             },
         );
     }
@@ -287,6 +295,12 @@ impl LoopbackHub {
 
     pub fn remove_device(&self, device_id: &str) {
         self.inner.lock().unwrap().devices.remove(device_id);
+    }
+
+    pub fn set_cross_signed_by_owner(&self, device_id: &str, cross_signed_by_owner: bool) {
+        if let Some(device) = self.inner.lock().unwrap().devices.get_mut(device_id) {
+            device.cross_signed_by_owner = cross_signed_by_owner;
+        }
     }
 
     pub fn sent_enrollments(&self) -> Vec<(String, String, EnrollmentMessage)> {
@@ -316,6 +330,56 @@ impl LoopbackHub {
                 guard.path_kind_errors.remove(device_id);
             }
         }
+    }
+
+    pub fn require_remote_candidate_before_connected(&self, device_id: &str) {
+        self.inner
+            .lock()
+            .unwrap()
+            .candidate_gated_devices
+            .insert(device_id.to_owned());
+    }
+
+    pub fn emit_local_candidate_events(&self, device_id: &str) {
+        self.inner
+            .lock()
+            .unwrap()
+            .local_candidate_devices
+            .insert(device_id.to_owned());
+    }
+
+    pub fn remote_candidates_applied(&self, device_id: &str) -> usize {
+        self.inner
+            .lock()
+            .unwrap()
+            .applied_remote_candidates
+            .get(device_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn remote_candidate_required(&self, device_id: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .candidate_gated_devices
+            .contains(device_id)
+    }
+
+    fn local_candidate_events_enabled(&self, device_id: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .local_candidate_devices
+            .contains(device_id)
+    }
+
+    fn record_remote_candidate(&self, device_id: &str) {
+        let mut guard = self.inner.lock().unwrap();
+        *guard
+            .applied_remote_candidates
+            .entry(device_id.to_owned())
+            .or_default() += 1;
     }
 
     pub fn script_verification_polls(
@@ -574,6 +638,7 @@ impl LoopbackHub {
                 label: device.label.clone(),
                 key: Some(device.key.clone()),
                 verified: device.verified,
+                cross_signed_by_owner: device.cross_signed_by_owner,
             })
             .collect()
     }
@@ -1042,6 +1107,11 @@ struct LoopbackRtcPeer {
     used_stream_ids: Mutex<HashSet<u64>>,
     network_policy: NetworkPolicy,
     turn_provider: Option<Arc<dyn TurnCredentialProvider>>,
+    require_remote_candidate: bool,
+    emit_local_candidate: bool,
+    remote_candidate_applied: AtomicBool,
+    local_candidate_emitted: AtomicBool,
+    candidate_notify: tokio::sync::Notify,
 }
 
 impl LoopbackRtcPeer {
@@ -1069,6 +1139,8 @@ impl RtcBackend for LoopbackRtcBackend {
                 .unwrap()
                 .turn_policies
                 .insert(self.local_device.clone(), stun);
+            let require_remote_candidate = self.hub.remote_candidate_required(&self.local_device);
+            let emit_local_candidate = self.hub.local_candidate_events_enabled(&self.local_device);
             Ok(Arc::new(LoopbackRtcPeer {
                 hub: self.hub.clone(),
                 local_device: self.local_device.clone(),
@@ -1088,6 +1160,11 @@ impl RtcBackend for LoopbackRtcBackend {
                 used_stream_ids: Mutex::new(HashSet::new()),
                 network_policy: request.network_policy,
                 turn_provider: request.turn_provider,
+                require_remote_candidate,
+                emit_local_candidate,
+                remote_candidate_applied: AtomicBool::new(false),
+                local_candidate_emitted: AtomicBool::new(false),
+                candidate_notify: tokio::sync::Notify::new(),
             }) as Arc<dyn RtcPeer>)
         })
     }
@@ -1211,11 +1288,36 @@ impl RtcPeer for LoopbackRtcPeer {
         &'a self,
         _candidate: &'a RemoteCandidate,
     ) -> RtcFuture<'a, CandidateOutcome> {
-        Box::pin(async move { Ok(CandidateOutcome::Applied) })
+        Box::pin(async move {
+            self.hub.record_remote_candidate(&self.local_device);
+            if self.require_remote_candidate {
+                self.remote_candidate_applied.store(true, Ordering::Release);
+                self.candidate_notify.notify_waiters();
+            }
+            Ok(CandidateOutcome::Applied)
+        })
     }
 
     fn next_signaling_event<'a>(&'a self) -> RtcFuture<'a, SignalingEvent> {
         Box::pin(async move {
+            if self.emit_local_candidate
+                && !self.local_candidate_emitted.swap(true, Ordering::AcqRel)
+            {
+                return Ok(SignalingEvent::LocalCandidate(LocalCandidateEvent {
+                    generation: self.generation,
+                    candidate: CandidateInit {
+                        candidate: "candidate:1 1 udp 2122260223 127.0.0.1 40000 typ host"
+                            .to_owned(),
+                        ..CandidateInit::default()
+                    },
+                    candidate_type: CandidateKind::Host,
+                    address: None,
+                    port: None,
+                    protocol: None,
+                    relay_protocol: None,
+                    url: None,
+                }));
+            }
             Ok(SignalingEvent::IceGatheringComplete {
                 generation: self.generation,
             })
@@ -1247,12 +1349,33 @@ impl RtcPeer for LoopbackRtcPeer {
 
     fn wait_connected<'a>(&'a self) -> RtcFuture<'a, ()> {
         Box::pin(async move {
-            if self.connected.load(Ordering::Acquire) {
-                Ok(())
-            } else {
-                Err(EngineError::Negotiation(
+            if !self.connected.load(Ordering::Acquire) {
+                return Err(EngineError::Negotiation(
                     "loopback RTC session is not connected".into(),
-                ))
+                ));
+            }
+            if !self.require_remote_candidate {
+                return Ok(());
+            }
+            let link = self.link_token()?;
+            loop {
+                if self.remote_candidate_applied.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                let notified = self.candidate_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.remote_candidate_applied.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                tokio::select! {
+                    () = link.cancelled() => {
+                        return Err(EngineError::Negotiation(
+                            "loopback RTC session closed while waiting for remote candidate".into(),
+                        ));
+                    }
+                    () = &mut notified => {}
+                }
             }
         })
     }

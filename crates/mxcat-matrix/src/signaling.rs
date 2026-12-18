@@ -1199,7 +1199,13 @@ mod tests {
 
     fn directory_with_peer(peer: &DeviceId, key: &DeviceKey, approved: bool) -> DeviceDirectory {
         let mut directory = DeviceDirectory::new();
-        directory.update_device(peer.clone(), Some("Peer".into()), Some(key.clone()), false);
+        directory.update_device(
+            peer.clone(),
+            Some("Peer".into()),
+            Some(key.clone()),
+            false,
+            false,
+        );
         directory.mark_verified(peer, key, true).unwrap();
         if approved {
             directory.trust_device(peer, key, 1).unwrap();
@@ -1308,7 +1314,7 @@ mod tests {
 
         // Unapproved recipient is refused before any backend call.
         let mut unapproved_dir = DeviceDirectory::new();
-        unapproved_dir.update_device(peer.clone(), None, Some(key.clone()), false);
+        unapproved_dir.update_device(peer.clone(), None, Some(key.clone()), false, false);
         unapproved_dir.mark_verified(&peer, &key, true).unwrap();
         let before = backend.sent.len();
         assert_eq!(
