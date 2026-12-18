@@ -1,0 +1,374 @@
+// SPDX-FileCopyrightText: 2026 mxcat contributors
+// SPDX-License-Identifier: MPL-2.0
+
+//! End-to-end CLI login tests against a fake peer-verified IPC server.
+
+mod common;
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use common::*;
+use mxcat_runtime::{
+    IpcRequest, IpcResponse, IpcResult, RequestFrame, ResponseFrame, encode_frame, read_frame_bytes,
+};
+use tokio::io::AsyncWriteExt;
+use tokio::task::JoinHandle;
+
+fn build_rt() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime")
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or(0)
+}
+
+#[derive(Clone, Copy)]
+enum LoginMode {
+    Success,
+    Denied,
+    Expiry,
+    PendingForever,
+}
+
+#[derive(Default)]
+struct ServerState {
+    polls: usize,
+    cancels: usize,
+    login_passphrase_seen: bool,
+    expires_at_ms: u64,
+}
+
+fn spawn_fake_login_server(
+    rt: &tokio::runtime::Runtime,
+    env: &TestEnv,
+    profile: &str,
+    mode: LoginMode,
+) -> (PathBuf, Arc<Mutex<ServerState>>, JoinHandle<()>) {
+    let paths = env.paths(profile);
+    paths.prepare_runtime().expect("prepare runtime");
+    let socket_path = paths.socket_path.clone();
+    let _ = std::fs::remove_file(&socket_path);
+    let listener = rt
+        .block_on(async { tokio::net::UnixListener::bind(&socket_path) })
+        .expect("bind fake socket");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))
+        .expect("socket mode");
+    let state = Arc::new(Mutex::new(ServerState::default()));
+    let task_state = state.clone();
+    let task = rt.spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let state = task_state.clone();
+            tokio::spawn(async move {
+                loop {
+                    let body = match read_frame_bytes(&mut stream).await {
+                        Ok(body) => body,
+                        Err(_) => break,
+                    };
+                    let Ok(frame) = serde_json::from_slice::<RequestFrame>(&body) else {
+                        break;
+                    };
+                    let response = match frame.request {
+                        IpcRequest::Login {
+                            user,
+                            homeserver,
+                            passphrase,
+                        } => {
+                            if passphrase.is_some() {
+                                state.lock().unwrap().login_passphrase_seen = true;
+                            }
+                            let now = now_ms();
+                            let expires = match mode {
+                                LoginMode::Expiry => now.saturating_add(60),
+                                LoginMode::PendingForever => now.saturating_add(600_000),
+                                _ => now.saturating_add(60_000),
+                            };
+                            let interval = match mode {
+                                LoginMode::Success => 10,
+                                LoginMode::PendingForever => 60_000,
+                                LoginMode::Expiry => 60_000,
+                                LoginMode::Denied => 1_000,
+                            };
+                            state.lock().unwrap().expires_at_ms = expires;
+                            IpcResponse::Ok {
+                                result: IpcResult::LoginStarted {
+                                    user,
+                                    homeserver: homeserver
+                                        .or_else(|| Some("https://matrix.example.org".into())),
+                                    state: "device_code_pending".into(),
+                                    login_id: Some("login-1".into()),
+                                    verification_uri: Some("https://verify.example/device".into()),
+                                    verification_uri_complete: Some(
+                                        "https://verify.example/device?user_code=ABCD-1234".into(),
+                                    ),
+                                    user_code: Some("ABCD-1234".into()),
+                                    interval_ms: Some(interval),
+                                    expires_at_ms: Some(expires),
+                                },
+                            }
+                        }
+                        IpcRequest::LoginPoll { login_id } => {
+                            let mut guard = state.lock().unwrap();
+                            guard.polls += 1;
+                            let poll = guard.polls;
+                            drop(guard);
+                            match mode {
+                                LoginMode::Success if poll >= 2 => IpcResponse::Ok {
+                                    result: IpcResult::LoginCompleted {
+                                        login_id,
+                                        user: "@you:example.org".into(),
+                                        device: "DEV-NEW".into(),
+                                        homeserver: "https://matrix.example.org".into(),
+                                        state: "complete".into(),
+                                    },
+                                },
+                                LoginMode::Success => IpcResponse::Ok {
+                                    result: IpcResult::LoginPending {
+                                        login_id,
+                                        user: "@you:example.org".into(),
+                                        state: "device_code_pending".into(),
+                                        next_poll_at_ms: now_ms().saturating_add(10),
+                                        interval_ms: 10,
+                                        expires_at_ms: now_ms().saturating_add(60_000),
+                                    },
+                                },
+                                LoginMode::Denied => IpcResponse::Error {
+                                    error: mxcat_runtime::IpcError::new(
+                                        "LOGIN_DENIED",
+                                        "authorization was denied",
+                                        mxcat_core::ExitStatus::AuthorizationDenied,
+                                        false,
+                                    ),
+                                },
+                                LoginMode::Expiry => {
+                                    let fixed = state.lock().unwrap().expires_at_ms;
+                                    IpcResponse::Ok {
+                                        result: IpcResult::LoginPending {
+                                            login_id,
+                                            user: "@you:example.org".into(),
+                                            state: "device_code_pending".into(),
+                                            next_poll_at_ms: now_ms().saturating_add(600_000),
+                                            interval_ms: 60_000,
+                                            expires_at_ms: fixed,
+                                        },
+                                    }
+                                }
+                                LoginMode::PendingForever => IpcResponse::Ok {
+                                    result: IpcResult::LoginPending {
+                                        login_id,
+                                        user: "@you:example.org".into(),
+                                        state: "device_code_pending".into(),
+                                        next_poll_at_ms: now_ms().saturating_add(600_000),
+                                        interval_ms: 60_000,
+                                        expires_at_ms: now_ms().saturating_add(600_000),
+                                    },
+                                },
+                            }
+                        }
+                        IpcRequest::LoginCancel { login_id } => {
+                            state.lock().unwrap().cancels += 1;
+                            IpcResponse::Ok {
+                                result: IpcResult::LoginCancelled { login_id },
+                            }
+                        }
+                        other => IpcResponse::Error {
+                            error: mxcat_runtime::IpcError::invalid_request(format!(
+                                "unexpected request {other:?}"
+                            )),
+                        },
+                    };
+                    let frame = ResponseFrame {
+                        protocol: 1,
+                        id: frame.id,
+                        response,
+                    };
+                    let Ok(bytes) = encode_frame(&frame) else {
+                        break;
+                    };
+                    if stream.write_all(&bytes).await.is_err() || stream.flush().await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    (socket_path, state, task)
+}
+
+fn assert_no_login_secret(text: &str) {
+    for marker in [
+        "ACCESS-TOKEN-SECRET",
+        "REFRESH-TOKEN-SECRET",
+        "OAUTH-SESSION-SECRET",
+        "DEVICE-CODE-SECRET",
+        "STORE-PASSPHRASE-SECRET",
+    ] {
+        assert!(
+            !text.contains(marker),
+            "secret marker {marker} leaked in {text}"
+        );
+    }
+}
+
+#[test]
+fn login_cli_polls_and_prints_only_safe_prompt_fields() {
+    let env = TestEnv::new();
+    let rt = build_rt();
+    let (socket, state, server) = spawn_fake_login_server(&rt, &env, "default", LoginMode::Success);
+    let log_path = env.base.join("login.log");
+
+    let output = env.run(&[
+        "--log-level",
+        "debug",
+        "--log-file",
+        log_path.to_str().unwrap(),
+        "--json",
+        "login",
+        "--user",
+        "@you:example.org",
+        "--homeserver",
+        "https://matrix.example.org",
+    ]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        output_text(&output).1
+    );
+    let (stdout, stderr) = output_text(&output);
+    assert!(stderr.is_empty(), "stderr: {stderr}");
+    let events = json_lines(&stdout);
+    assert_eq!(events.len(), 2, "stdout: {stdout}");
+    assert_eq!(events[0]["event"].as_str(), Some("result"));
+    assert_eq!(events[0]["action"].as_str(), Some("login"));
+    let start_message = events[0]["message"].as_str().unwrap();
+    assert!(start_message.contains("https://verify.example/device"));
+    assert!(start_message.contains("ABCD-1234"));
+    assert_eq!(events[1]["action"].as_str(), Some("login_completed"));
+    let complete_message = events[1]["message"].as_str().unwrap();
+    assert!(complete_message.contains("@you:example.org"));
+    assert!(complete_message.contains("DEV-NEW"));
+    assert_no_login_secret(&stdout);
+    assert_no_login_secret(&stderr);
+    assert!(state.lock().unwrap().polls >= 2);
+    assert!(!state.lock().unwrap().login_passphrase_seen);
+    let log_contents = std::fs::read_to_string(&log_path).unwrap_or_default();
+    assert_no_login_secret(&log_contents);
+
+    // Human output on the same fake server.
+    state.lock().unwrap().polls = 0;
+    let human = env.run(&["login", "--user", "@you:example.org"]);
+    assert_eq!(human.status.code(), Some(0));
+    let (stdout, stderr) = output_text(&human);
+    assert!(stderr.is_empty(), "stderr: {stderr}");
+    assert!(stdout.contains("login:"));
+    assert!(stdout.contains("https://verify.example/device"));
+    assert!(stdout.contains("ABCD-1234"));
+    assert!(stdout.contains("login_completed:"));
+    assert_no_login_secret(&stdout);
+
+    server.abort();
+    let _ = std::fs::remove_file(socket);
+}
+
+#[test]
+fn login_cli_denial_and_expiry_exit_cleanly_without_secrets() {
+    let env = TestEnv::new();
+    let rt = build_rt();
+    let (socket, _state, server) = spawn_fake_login_server(&rt, &env, "default", LoginMode::Denied);
+    let denied = env.run(&["--json", "login", "--user", "@you:example.org"]);
+    assert_eq!(denied.status.code(), Some(10));
+    let (stdout, stderr) = output_text(&denied);
+    let stdout_events = json_lines(&stdout);
+    assert_eq!(stdout_events[0]["action"].as_str(), Some("login"));
+    let errors = json_lines(&stderr);
+    assert_eq!(errors.len(), 1, "stderr: {stderr}");
+    assert_eq!(errors[0]["code"].as_str(), Some("LOGIN_DENIED"));
+    assert_eq!(errors[0]["exit_status"].as_i64(), Some(10));
+    assert_no_login_secret(&stdout);
+    assert_no_login_secret(&stderr);
+    server.abort();
+    let _ = std::fs::remove_file(&socket);
+
+    let env = TestEnv::new();
+    let (socket, _state, server) = spawn_fake_login_server(&rt, &env, "default", LoginMode::Expiry);
+    let expired = env.run(&["--json", "login", "--user", "@you:example.org"]);
+    assert_eq!(expired.status.code(), Some(3));
+    let (stdout, stderr) = output_text(&expired);
+    let stdout_events = json_lines(&stdout);
+    assert_eq!(stdout_events[0]["action"].as_str(), Some("login"));
+    let errors = json_lines(&stderr);
+    assert_eq!(errors.len(), 1, "stderr: {stderr}");
+    assert_eq!(errors[0]["code"].as_str(), Some("LOGIN_EXPIRED"));
+    assert_eq!(errors[0]["exit_status"].as_i64(), Some(3));
+    assert_no_login_secret(&stdout);
+    assert_no_login_secret(&stderr);
+    server.abort();
+    let _ = std::fs::remove_file(&socket);
+}
+
+#[test]
+fn login_cli_ctrl_c_cancels_pending_flow_with_exit_130() {
+    let env = TestEnv::new();
+    let rt = build_rt();
+    let (socket, state, server) =
+        spawn_fake_login_server(&rt, &env, "default", LoginMode::PendingForever);
+    let session = ChildSession::spawn(&env, &["--json", "login", "--user", "@you:example.org"]);
+    let line = session.wait_line(Duration::from_secs(5));
+    let event: serde_json::Value = serde_json::from_str(&line).expect("json");
+    assert_eq!(event["action"].as_str(), Some("login"));
+    send_signal(session.child.id(), "INT");
+    let (status, stdout_rest, stderr) = session.finish(Duration::from_secs(5));
+    assert_eq!(status.code(), Some(130));
+    assert!(stdout_rest.trim().is_empty(), "extra stdout: {stdout_rest}");
+    let errors = json_lines(&stderr);
+    assert_eq!(errors.len(), 1, "stderr: {stderr}");
+    assert_eq!(errors[0]["code"].as_str(), Some("INTERRUPTED"));
+    assert_eq!(errors[0]["exit_status"].as_i64(), Some(130));
+    assert_no_login_secret(&stderr);
+    assert!(state.lock().unwrap().cancels >= 1);
+    server.abort();
+    let _ = std::fs::remove_file(socket);
+}
+
+#[test]
+fn login_cli_rejects_cleartext_homeserver_before_daemon_activity() {
+    let env = TestEnv::new();
+    let paths = env.paths("default");
+    for url in [
+        "http://matrix.example.org",
+        "https://user:pass@matrix.example.org",
+        "https://matrix.example.org/?x=1",
+        "https://matrix.example.org/#frag",
+    ] {
+        let output = env.run(&[
+            "--json",
+            "login",
+            "--user",
+            "@you:example.org",
+            "--homeserver",
+            url,
+        ]);
+        assert_eq!(output.status.code(), Some(2), "url {url}");
+        let (stdout, stderr) = output_text(&output);
+        assert!(stdout.is_empty());
+        let errors = json_lines(&stderr);
+        assert_eq!(errors[0]["code"].as_str(), Some("INVALID_ARGUMENT"));
+        assert_eq!(errors[0]["exit_status"].as_i64(), Some(2));
+        assert_no_login_secret(&stderr);
+    }
+    assert!(!paths.socket_path.exists());
+    assert!(!env.runtime_dir.join("mxcat").exists());
+}

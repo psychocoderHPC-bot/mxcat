@@ -182,7 +182,11 @@ impl EngineHandler for MockEngine {
     ) -> EngineFuture<'a, Result<IpcResult, IpcError>> {
         Box::pin(async move {
             match command {
-                EngineCommand::Login { user, homeserver } => {
+                EngineCommand::Login {
+                    user,
+                    homeserver,
+                    passphrase: _,
+                } => {
                     if user == "@fail:example.org" {
                         return Err(ipc_error(
                             "MATRIX_BACKEND_UNAVAILABLE",
@@ -195,6 +199,12 @@ impl EngineHandler for MockEngine {
                         user,
                         homeserver,
                         state: "device_code_pending".into(),
+                        login_id: None,
+                        verification_uri: None,
+                        verification_uri_complete: None,
+                        user_code: None,
+                        interval_ms: None,
+                        expires_at_ms: None,
                     })
                 }
                 EngineCommand::Devices => Ok(IpcResult::Devices {
@@ -359,6 +369,22 @@ impl EngineHandler for MockEngine {
                     Ok(IpcResult::Approved { request })
                 }
                 EngineCommand::Deny { request } => Ok(IpcResult::Denied { request }),
+                EngineCommand::LoginPoll { login_id } => Ok(IpcResult::LoginPending {
+                    login_id,
+                    user: "@you:example.org".into(),
+                    state: "device_code_pending".into(),
+                    next_poll_at_ms: 0,
+                    interval_ms: 1000,
+                    expires_at_ms: 10_000,
+                }),
+                EngineCommand::LoginCancel { login_id } => {
+                    Ok(IpcResult::LoginCancelled { login_id })
+                }
+                EngineCommand::Unlock { .. } => Ok(IpcResult::Unlocked {
+                    user: None,
+                    device: None,
+                    homeserver: None,
+                }),
             }
         })
     }

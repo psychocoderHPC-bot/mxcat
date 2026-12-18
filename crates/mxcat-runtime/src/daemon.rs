@@ -38,8 +38,8 @@ use crate::shutdown::{
     spawn_signal_handler,
 };
 use crate::store::{
-    ProfilePaths, RestoredState, SecretKeyProvider, StateStore, StoreError, current_uid,
-    ensure_private_dir, validate_private_file,
+    ProfilePaths, RestoredState, SecretKeyProvider, SecretText, StateStore, StoreError,
+    current_uid, ensure_private_dir, validate_private_file,
 };
 
 /// Helper text only for an explicit systemd user service; the runtime does not
@@ -128,6 +128,23 @@ pub enum EngineCommand {
         user: String,
         /// Optional homeserver URL.
         homeserver: Option<String>,
+        /// Optional profile store passphrase from peer-verified local IPC.
+        passphrase: Option<SecretText>,
+    },
+    /// Poll one pending device-code login flow.
+    LoginPoll {
+        /// Opaque login flow identifier.
+        login_id: String,
+    },
+    /// Cancel one pending device-code login flow.
+    LoginCancel {
+        /// Opaque login flow identifier.
+        login_id: String,
+    },
+    /// Unlock a locked profile store and restore the stored session.
+    Unlock {
+        /// Profile store passphrase from peer-verified local IPC.
+        passphrase: SecretText,
     },
     /// List own devices.
     Devices,
@@ -1036,7 +1053,11 @@ impl IpcConnectionHandler for DaemonHandler {
                     "completions are generated offline by the CLI",
                 )),
                 IpcRequest::Logout => self.handle_logout(ctx, engine_ctx).await,
-                IpcRequest::Login { user, homeserver } => {
+                IpcRequest::Login {
+                    user,
+                    homeserver,
+                    passphrase,
+                } => {
                     if let Some(bound) = &self.state.bound_account
                         && bound != &user
                     {
@@ -1049,9 +1070,34 @@ impl IpcConnectionHandler for DaemonHandler {
                     } else {
                         self.state
                             .engine
-                            .handle_command(&engine_ctx, EngineCommand::Login { user, homeserver })
+                            .handle_command(
+                                &engine_ctx,
+                                EngineCommand::Login {
+                                    user,
+                                    homeserver,
+                                    passphrase,
+                                },
+                            )
                             .await
                     }
+                }
+                IpcRequest::LoginPoll { login_id } => {
+                    self.state
+                        .engine
+                        .handle_command(&engine_ctx, EngineCommand::LoginPoll { login_id })
+                        .await
+                }
+                IpcRequest::LoginCancel { login_id } => {
+                    self.state
+                        .engine
+                        .handle_command(&engine_ctx, EngineCommand::LoginCancel { login_id })
+                        .await
+                }
+                IpcRequest::Unlock { passphrase } => {
+                    self.state
+                        .engine
+                        .handle_command(&engine_ctx, EngineCommand::Unlock { passphrase })
+                        .await
                 }
                 IpcRequest::Listen { job } => {
                     self.handle_start_job(ctx, engine_ctx, JobSpec::Listen(job))

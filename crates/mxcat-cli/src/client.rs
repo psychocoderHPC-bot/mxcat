@@ -8,6 +8,8 @@
 //! the ping/attach/detach requests used by foreground commands. It performs
 //! no network activity and never reads or logs secret credentials.
 
+use std::io::{self, IsTerminal, Read, Write};
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -15,7 +17,7 @@ use std::time::Duration;
 use mxcat_core::ExitStatus;
 use mxcat_runtime::{
     DaemonError, IpcClient, IpcError, IpcRequest, IpcResult, LogLevel, PathEnv, ProfilePaths,
-    SecretKeyProvider, StoreError, connect_or_start,
+    SecretKeyProvider, SecretText, StoreError, connect_or_start,
 };
 
 /// Default wait for an auto-started daemon to accept connections.
@@ -212,4 +214,65 @@ pub async fn detach(client: &mut IpcClient, job: &str) -> Result<IpcResult, IpcE
 /// Send an arbitrary validated IPC request.
 pub async fn call(client: &mut IpcClient, request: IpcRequest) -> Result<IpcResult, IpcError> {
     client.call(request).await
+}
+
+/// Read a profile store passphrase from the controlling terminal with echo
+/// disabled. Returns `Ok(None)` when no controlling terminal is available so
+/// non-interactive invocations fail closed instead of reading secrets from
+/// stdin, argv or the environment.
+pub fn prompt_passphrase(prompt: &str) -> io::Result<Option<SecretText>> {
+    use nix::sys::termios::{LocalFlags, SetArg, tcgetattr, tcsetattr};
+
+    let mut tty = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+    {
+        Ok(tty) => tty,
+        Err(_) => return Ok(None),
+    };
+    if !tty.is_terminal() {
+        return Ok(None);
+    }
+    tty.write_all(prompt.as_bytes())?;
+    tty.flush()?;
+    let original = match tcgetattr(tty.as_fd()) {
+        Ok(termios) => termios,
+        Err(_) => {
+            let _ = tty.write_all(b"\n");
+            return Ok(None);
+        }
+    };
+    let mut quiet = original.clone();
+    quiet.local_flags.remove(LocalFlags::ECHO);
+    let _ = tcsetattr(tty.as_fd(), SetArg::TCSANOW, &quiet);
+    let mut bytes = Vec::new();
+    let mut buffer = [0u8; 1];
+    let read_result = loop {
+        match tty.read(&mut buffer) {
+            Ok(0) => break Ok(()),
+            Ok(_) => {
+                if buffer[0] == b'\n' {
+                    break Ok(());
+                }
+                if buffer[0] != b'\r' {
+                    bytes.push(buffer[0]);
+                }
+                if bytes.len() > 1024 {
+                    break Ok(());
+                }
+            }
+            Err(error) => break Err(error),
+        }
+    };
+    let _ = tcsetattr(tty.as_fd(), SetArg::TCSANOW, &original);
+    let _ = tty.write_all(b"\n");
+    let _ = tty.flush();
+    read_result?;
+    let value = String::from_utf8_lossy(&bytes).into_owned();
+    if value.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(SecretText::new(value)))
+    }
 }

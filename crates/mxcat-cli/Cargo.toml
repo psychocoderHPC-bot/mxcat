@@ -25,6 +25,7 @@ clap_mangen = "0.3.4"
 mxcat-core = { path = "../mxcat-core" }
 mxcat-protocol = { path = "../mxcat-protocol" }
 mxcat-runtime = { path = "../mxcat-runtime" }
+nix = { version = "=0.31.4", features = ["term"] }
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = [

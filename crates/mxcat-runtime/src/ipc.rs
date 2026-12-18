@@ -27,7 +27,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::store::StoreError;
+use crate::store::{SecretText, StoreError};
 
 pub use mxcat_protocol::MAX_IPC_FRAME_BYTES;
 
@@ -49,6 +49,8 @@ pub const FEATURE_AUTHZ_DEVICE_V1: &str = "authz.device-v1";
 pub const FEATURE_ENROLLMENT_V1: &str = "enrollment.v1";
 /// Mandatory capability for job attach/detach subscriptions.
 pub const FEATURE_ATTACH_V1: &str = "attach.v1";
+/// Mandatory capability for interactive device-code login, polling and unlock.
+pub const FEATURE_LOGIN_DEVICE_CODE_V1: &str = "login.device-code.v1";
 
 /// Default features supported by the runtime daemon.
 pub const DEFAULT_SUPPORTED_FEATURES: &[&str] = &[
@@ -56,6 +58,7 @@ pub const DEFAULT_SUPPORTED_FEATURES: &[&str] = &[
     FEATURE_AUTHZ_DEVICE_V1,
     FEATURE_ENROLLMENT_V1,
     FEATURE_ATTACH_V1,
+    FEATURE_LOGIN_DEVICE_CODE_V1,
 ];
 
 /// Validate a capability feature token.
@@ -460,6 +463,24 @@ pub enum IpcRequest {
         /// Optional HTTPS homeserver URL.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         homeserver: Option<String>,
+        /// Optional profile store passphrase sent only over peer-verified local IPC.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        passphrase: Option<SecretText>,
+    },
+    /// Poll one pending device-code login flow.
+    LoginPoll {
+        /// Opaque login flow id from `LoginStarted`.
+        login_id: String,
+    },
+    /// Cancel one pending device-code login flow.
+    LoginCancel {
+        /// Opaque login flow id from `LoginStarted`.
+        login_id: String,
+    },
+    /// Unlock a locked profile store and restore the stored session.
+    Unlock {
+        /// Profile store passphrase sent only over peer-verified local IPC.
+        passphrase: SecretText,
     },
     /// List own devices and approval state.
     Devices,
@@ -577,6 +598,10 @@ impl IpcRequest {
             | Self::Approve { .. }
             | Self::Deny { .. } => vec![FEATURE_ENROLLMENT_V1.to_owned()],
             Self::Attach { .. } | Self::Detach { .. } => vec![FEATURE_ATTACH_V1.to_owned()],
+            Self::Login { .. }
+            | Self::LoginPoll { .. }
+            | Self::LoginCancel { .. }
+            | Self::Unlock { .. } => vec![FEATURE_LOGIN_DEVICE_CODE_V1.to_owned()],
             _ => Vec::new(),
         }
     }
@@ -584,10 +609,27 @@ impl IpcRequest {
     /// Validate fields before engine dispatch.
     pub fn validate(&self) -> Result<(), IpcError> {
         match self {
-            Self::Login { user, homeserver } => {
+            Self::Login {
+                user,
+                homeserver,
+                passphrase,
+            } => {
                 validate_short_text(user, 255, "user")?;
                 if let Some(server) = homeserver {
                     validate_short_text(server, 512, "homeserver")?;
+                }
+                if let Some(passphrase) = passphrase
+                    && (passphrase.is_empty() || passphrase.expose().len() > 1024)
+                {
+                    return Err(IpcError::invalid_request("invalid passphrase"));
+                }
+            }
+            Self::LoginPoll { login_id } | Self::LoginCancel { login_id } => {
+                validate_login_id(login_id)?;
+            }
+            Self::Unlock { passphrase } => {
+                if passphrase.is_empty() || passphrase.expose().len() > 1024 {
+                    return Err(IpcError::invalid_request("invalid passphrase"));
                 }
             }
             Self::Trust { device }
@@ -665,6 +707,19 @@ fn validate_device(device: &str) -> Result<(), IpcError> {
 
 fn validate_job_id(job: &str) -> Result<(), IpcError> {
     mxcat_core::JobId::new(job).map_err(|_| IpcError::invalid_request("invalid job id"))?;
+    Ok(())
+}
+
+fn validate_login_id(login_id: &str) -> Result<(), IpcError> {
+    let bytes = login_id.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > 128
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(IpcError::invalid_request("invalid login id"));
+    }
     Ok(())
 }
 
@@ -801,14 +856,38 @@ impl IpcError {
         }
     }
 
-    /// Map a store error to daemon/storage exit status.
+    /// Map a store error to daemon/storage exit status. Locked and failed
+    /// unlock states use dedicated login-required codes.
     pub fn from_store(error: &StoreError) -> Self {
-        Self::new(
-            "STORAGE_FAILURE",
-            error.to_string(),
-            ExitStatus::DaemonOrStorage,
-            true,
-        )
+        match error {
+            StoreError::Locked => {
+                let mut err = Self::new(
+                    "STORE_LOCKED",
+                    error.to_string(),
+                    ExitStatus::LoginOrTrustRequired,
+                    false,
+                );
+                err.recovery =
+                    Some("Run `mxcat login` or unlock the profile with its passphrase.".into());
+                err
+            }
+            StoreError::UnlockFailed => {
+                let mut err = Self::new(
+                    "STORE_UNLOCK_FAILED",
+                    error.to_string(),
+                    ExitStatus::LoginOrTrustRequired,
+                    false,
+                );
+                err.recovery = Some("Enter the correct profile store passphrase and retry.".into());
+                err
+            }
+            _ => Self::new(
+                "STORAGE_FAILURE",
+                error.to_string(),
+                ExitStatus::DaemonOrStorage,
+                true,
+            ),
+        }
     }
 
     /// Malformed or invalid request (exit 2).
@@ -1043,6 +1122,69 @@ pub enum IpcResult {
         homeserver: Option<String>,
         /// Flow state label.
         state: String,
+        /// Opaque flow identifier for polling and cancellation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        login_id: Option<String>,
+        /// User-safe verification URL to display.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        verification_uri: Option<String>,
+        /// Optional complete verification URL (for QR encoding).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        verification_uri_complete: Option<String>,
+        /// User-safe verification code to display.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user_code: Option<String>,
+        /// Current RFC 8628 polling interval in milliseconds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        interval_ms: Option<u64>,
+        /// Wall-clock expiry timestamp in milliseconds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at_ms: Option<u64>,
+    },
+    /// Device-code login is still pending.
+    LoginPending {
+        /// Opaque flow identifier.
+        login_id: String,
+        /// Matrix user.
+        user: String,
+        /// Flow state label.
+        state: String,
+        /// Wall-clock time of the next permitted poll.
+        next_poll_at_ms: u64,
+        /// Current polling interval in milliseconds.
+        interval_ms: u64,
+        /// Wall-clock expiry timestamp in milliseconds.
+        expires_at_ms: u64,
+    },
+    /// Device-code login completed and credentials were stored atomically.
+    LoginCompleted {
+        /// Opaque flow identifier.
+        login_id: String,
+        /// Confirmed Matrix user.
+        user: String,
+        /// Confirmed device identifier.
+        device: String,
+        /// Confirmed homeserver base URL.
+        homeserver: String,
+        /// Flow state label.
+        state: String,
+    },
+    /// Pending login was cancelled.
+    LoginCancelled {
+        /// Opaque flow identifier.
+        login_id: String,
+    },
+    /// Profile store unlocked; stored session restored when present.
+    Unlocked {
+        /// Stored account, when one was restored.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user: Option<String>,
+        /// Stored device, when one was restored.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device: Option<String>,
+        /// Stored homeserver, when one was restored.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        homeserver: Option<String>,
     },
     /// Own devices list.
     Devices {

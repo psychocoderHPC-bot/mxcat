@@ -77,14 +77,80 @@ pub fn render_ipc_result(result: IpcResult) -> CommandOutcome {
             user,
             homeserver,
             state,
+            login_id: _,
+            verification_uri,
+            verification_uri_complete,
+            user_code,
+            interval_ms,
+            expires_at_ms,
         } => {
-            let mut message = format!(
-                "login started for {user} (state {state}); verification URL and user code are not exposed by this IPC protocol version and interactive completion is not yet wired into the CLI"
-            );
+            let mut message = if let (Some(verification_uri), Some(user_code)) =
+                (verification_uri.as_deref(), user_code.as_deref())
+            {
+                let mut message = format!(
+                    "login started for {user} (state {state}); open {verification_uri} and enter user code {user_code}"
+                );
+                if let Some(complete) = verification_uri_complete.as_deref() {
+                    message.push_str(&format!("; complete URL {complete}"));
+                }
+                if let Some(interval_ms) = interval_ms {
+                    message.push_str(&format!("; poll interval {interval_ms} ms"));
+                }
+                if let Some(expires_at_ms) = expires_at_ms {
+                    message.push_str(&format!("; expires_at_ms {expires_at_ms}"));
+                }
+                message
+            } else {
+                format!(
+                    "login started for {user} (state {state}); verification URL and user code are not exposed by this IPC protocol version and interactive completion is not yet wired into the CLI"
+                )
+            };
             if let Some(homeserver) = homeserver {
                 message.push_str(&format!("; homeserver {homeserver}"));
             }
             CommandOutcome::result("login", message)
+        }
+        IpcResult::LoginPending {
+            login_id: _,
+            user,
+            state,
+            next_poll_at_ms,
+            interval_ms,
+            expires_at_ms,
+        } => CommandOutcome::result(
+            "login_pending",
+            format!(
+                "login pending for {user} (state {state}); next_poll_at_ms {next_poll_at_ms} interval_ms {interval_ms} expires_at_ms {expires_at_ms}"
+            ),
+        ),
+        IpcResult::LoginCompleted {
+            login_id: _,
+            user,
+            device,
+            homeserver,
+            state,
+        } => CommandOutcome::result(
+            "login_completed",
+            format!("logged in {user} with device {device} at {homeserver} (state {state})"),
+        ),
+        IpcResult::LoginCancelled { login_id } => {
+            CommandOutcome::result("login_cancelled", format!("cancelled login {login_id}"))
+        }
+        IpcResult::Unlocked {
+            user,
+            device,
+            homeserver,
+        } => {
+            let message = if let Some(user) = user {
+                format!(
+                    "profile store unlocked; restored {user} device {} at {}",
+                    device.as_deref().unwrap_or("-"),
+                    homeserver.as_deref().unwrap_or("-")
+                )
+            } else {
+                "profile store unlocked; no stored Matrix session".to_owned()
+            };
+            CommandOutcome::result("unlocked", message)
         }
         IpcResult::Devices { devices } => {
             let message = if devices.is_empty() {

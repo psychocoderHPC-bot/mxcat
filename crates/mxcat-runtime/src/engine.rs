@@ -24,19 +24,21 @@ use crate::daemon::{
     EngineCommand, EngineContext, EngineFuture, EngineHandler, JobContext, JobEventSender, JobSpec,
 };
 use crate::ipc::{IpcError, IpcResult};
-use crate::store::{RestoredState, StoreError};
+use crate::store::{RestoredState, StoreError, StoredCredentials};
 
 pub mod actor;
 pub mod backend;
 pub mod commands;
 pub mod control;
+pub mod login;
 pub mod proto;
 pub mod rtc;
 pub mod state;
 
 pub use backend::{
-    BackendFuture, DirectoryDevice, InboundEnrollment, InboundEvent, InboundProtocol, LoginStart,
-    MatrixBackend, OwnIdentity, ProductionMatrixBackend, SharedBackend,
+    BackendFuture, DirectoryDevice, InboundEnrollment, InboundEvent, InboundProtocol,
+    LoginConfirmation, LoginPollOutcome, LoginStart, LoginStartRequest, MatrixBackend, OwnIdentity,
+    ProductionMatrixBackend, RefreshOutcome, RestoreSessionRequest, SharedBackend,
 };
 pub use control::{ControlError, ControlMessage};
 pub use rtc::{
@@ -64,6 +66,21 @@ pub enum EngineError {
     /// Matrix login is required.
     #[error("login required: {0}")]
     LoginRequired(String),
+    /// Encrypted profile store is locked and needs a passphrase.
+    #[error("profile store locked: {0}")]
+    StoreLocked(String),
+    /// Device-code authorization was denied.
+    #[error("login denied: {0}")]
+    LoginDenied(String),
+    /// Device code expired before authorization.
+    #[error("login expired: {0}")]
+    LoginExpired(String),
+    /// Interactive login was cancelled.
+    #[error("login cancelled: {0}")]
+    LoginCancelled(String),
+    /// Authorization returned a different account or device.
+    #[error("login account mismatch: {0}")]
+    LoginAccountMismatch(String),
     /// Explicit peer trust is required.
     #[error("trust required: {0}")]
     TrustRequired(String),
@@ -134,6 +151,41 @@ impl EngineError {
                 ExitStatus::LoginOrTrustRequired,
                 false,
                 "Run `mxcat login` and complete device verification.",
+            ),
+            Self::StoreLocked(message) => ipc(
+                "STORE_LOCKED",
+                message,
+                ExitStatus::LoginOrTrustRequired,
+                false,
+                "Run `mxcat login` or unlock the profile with its passphrase.",
+            ),
+            Self::LoginDenied(message) => ipc(
+                "LOGIN_DENIED",
+                message,
+                ExitStatus::AuthorizationDenied,
+                false,
+                "The authorization request was denied and no session was stored; run `mxcat login` again.",
+            ),
+            Self::LoginExpired(message) => ipc(
+                "LOGIN_EXPIRED",
+                message,
+                ExitStatus::LoginOrTrustRequired,
+                false,
+                "The device code expired; run `mxcat login` again.",
+            ),
+            Self::LoginCancelled(message) => ipc(
+                "LOGIN_CANCELLED",
+                message,
+                ExitStatus::Interrupted,
+                false,
+                "The login was cancelled; run `mxcat login` again when ready.",
+            ),
+            Self::LoginAccountMismatch(message) => ipc(
+                "LOGIN_ACCOUNT_MISMATCH",
+                message,
+                ExitStatus::AuthorizationDenied,
+                false,
+                "The authorization returned a different account or device and no session was stored; run `mxcat login` for the intended account.",
             ),
             Self::TrustRequired(message) => ipc(
                 "TRUST_REQUIRED",
@@ -287,10 +339,19 @@ pub struct EngineInner {
     pub(crate) backend: SharedBackend,
     pub(crate) rtc: SharedRtcBackend,
     pub(crate) auth: Arc<Mutex<AuthState>>,
+    pub(crate) login: tokio::sync::Mutex<Option<login::PendingLogin>>,
     pub(crate) shutdown_token: CancellationToken,
     actor_tx: Mutex<Option<mpsc::Sender<actor::ActorMsg>>>,
     actor_task: Mutex<Option<JoinHandle<()>>>,
     start_lock: tokio::sync::Mutex<()>,
+    refresh_lock: tokio::sync::Mutex<()>,
+    clock: Arc<dyn mxcat_matrix::Clock>,
+}
+
+impl EngineInner {
+    pub(crate) fn now_ms(&self) -> u64 {
+        self.clock.now_ms()
+    }
 }
 
 impl EngineInner {
@@ -321,6 +382,19 @@ impl EngineInner {
         if let Some(handle) = self.actor_task.lock().expect("actor task mutex").take() {
             handle.abort();
         }
+    }
+}
+
+/// Wall clock used by engine scheduling and login expiry.
+#[derive(Debug, Default)]
+pub struct SystemClock;
+
+impl mxcat_matrix::Clock for SystemClock {
+    fn now_ms(&self) -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
+            .unwrap_or(0)
     }
 }
 
@@ -360,15 +434,28 @@ impl RuntimeEngine {
     /// This is intended for embedding and for test-only loopback backends.
     /// Release CLI paths construct [`Self::production`] only.
     pub fn with_backends(backend: SharedBackend, rtc: SharedRtcBackend) -> Self {
+        Self::with_backends_and_clock(backend, rtc, Arc::new(SystemClock))
+    }
+
+    /// Compose an engine with explicit backends and an injected clock for
+    /// deterministic login scheduling tests.
+    pub fn with_backends_and_clock(
+        backend: SharedBackend,
+        rtc: SharedRtcBackend,
+        clock: Arc<dyn mxcat_matrix::Clock>,
+    ) -> Self {
         Self {
             inner: Arc::new(EngineInner {
                 backend,
                 rtc,
                 auth: Arc::new(Mutex::new(AuthState::new())),
+                login: tokio::sync::Mutex::new(None),
                 shutdown_token: CancellationToken::new(),
                 actor_tx: Mutex::new(None),
                 actor_task: Mutex::new(None),
                 start_lock: tokio::sync::Mutex::new(()),
+                refresh_lock: tokio::sync::Mutex::new(()),
+                clock,
             }),
         }
     }
@@ -390,6 +477,80 @@ impl RuntimeEngine {
             .await
             .is_ok()
     }
+
+    /// Refresh the live session once under a single owner.
+    ///
+    /// Concurrent callers that observed the same credential generation make
+    /// only one backend refresh call. Terminal revocation deletes stored
+    /// credentials and requires a fresh login.
+    pub async fn refresh_session(
+        &self,
+        ctx: &EngineContext,
+    ) -> Result<StoredCredentials, EngineError> {
+        if ctx.store.is_locked() {
+            return Err(EngineError::StoreLocked(
+                "profile store is locked; passphrase required".into(),
+            ));
+        }
+        let snapshot = {
+            let auth = self.inner.auth.lock().expect("auth mutex poisoned");
+            auth.credentials()?.clone()
+        };
+        let _guard = self.inner.refresh_lock.lock().await;
+        let current = {
+            let auth = self.inner.auth.lock().expect("auth mutex poisoned");
+            auth.credentials()?.clone()
+        };
+        if current.saved_at_ms != snapshot.saved_at_ms
+            || current.access_token.expose() != snapshot.access_token.expose()
+        {
+            return Ok(current);
+        }
+        let now = self.inner.now_ms();
+        match self.inner.backend.refresh_session(now).await? {
+            RefreshOutcome::Refreshed {
+                confirmation,
+                credentials,
+            } => {
+                let matches = !confirmation.is_guest
+                    && confirmation.user_id == current.user_id
+                    && confirmation.device_id == current.device_id
+                    && credentials.user_id == current.user_id
+                    && credentials.device_id == current.device_id;
+                if !matches {
+                    let _ = ctx.store.delete_credentials();
+                    let mut auth = self.inner.auth.lock().expect("auth mutex poisoned");
+                    auth.credentials = None;
+                    auth.own_identity = None;
+                    return Err(EngineError::LoginAccountMismatch(
+                        "session refresh changed account or device; login required".into(),
+                    ));
+                }
+                credentials.validate().map_err(EngineError::Storage)?;
+                ctx.store
+                    .save_credentials(&credentials)
+                    .map_err(EngineError::Storage)?;
+                let mut auth = self.inner.auth.lock().expect("auth mutex poisoned");
+                auth.credentials = Some(credentials.clone());
+                auth.own_identity = self
+                    .inner
+                    .backend
+                    .own_identity()
+                    .or(auth.own_identity.clone());
+                Ok(credentials)
+            }
+            RefreshOutcome::Terminal { message } => {
+                let _ = ctx.store.delete_credentials();
+                let mut auth = self.inner.auth.lock().expect("auth mutex poisoned");
+                auth.credentials = None;
+                auth.own_identity = None;
+                Err(EngineError::LoginRequired(format!(
+                    "terminal session revocation: {message}; run mxcat login"
+                )))
+            }
+            RefreshOutcome::Transient { message } => Err(EngineError::Network(message)),
+        }
+    }
 }
 
 impl Drop for RuntimeEngine {
@@ -402,16 +563,34 @@ impl Drop for RuntimeEngine {
 impl EngineHandler for RuntimeEngine {
     fn restore<'a>(&'a self, state: RestoredState) -> EngineFuture<'a, Result<(), IpcError>> {
         Box::pin(async move {
-            let approvals = {
+            let (approvals, credentials) = {
                 let mut auth = self.inner.auth.lock().expect("auth mutex poisoned");
                 auth.restore(state).map_err(|err| err.to_ipc_error())?;
-                auth.approvals.clone()
+                (auth.approvals.clone(), auth.credentials.clone())
             };
             self.inner
                 .backend
                 .sync_approvals(&approvals)
                 .await
                 .map_err(|err| err.to_ipc_error())?;
+            if let Some(credentials) = credentials {
+                let request = RestoreSessionRequest {
+                    credentials,
+                    state_dir: None,
+                    passphrase: None,
+                    now_ms: self.inner.now_ms(),
+                };
+                match self.inner.backend.restore_session(request).await {
+                    Ok(Some(identity)) => {
+                        let mut auth = self.inner.auth.lock().expect("auth mutex poisoned");
+                        auth.own_identity = Some(identity);
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::debug!(%error, "stored Matrix session not attached during restore");
+                    }
+                }
+            }
             self.inner
                 .ensure_started()
                 .await

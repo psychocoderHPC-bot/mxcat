@@ -10,7 +10,8 @@ use std::sync::Arc;
 
 use mxcat_core::DeviceId as CoreDeviceId;
 use mxcat_matrix::identity::{
-    DeviceId as MatrixDeviceId, DeviceKey, RequestId as MatrixRequestId, UserId,
+    DeviceCodeAction, DeviceCodePoll, DeviceCodeStatus, DeviceId as MatrixDeviceId, DeviceKey,
+    RequestId as MatrixRequestId, ServerName, UserId,
 };
 use mxcat_protocol::{
     ChallengeId, EnrollmentKind, EnrollmentMessage, InstanceId, PeerKey, TimestampMs,
@@ -18,13 +19,18 @@ use mxcat_protocol::{
 use tokio::sync::{mpsc, oneshot};
 
 use super::actor::{ActorMsg, CoreCommand};
-use super::backend::OwnIdentity;
+use super::backend::{
+    LoginConfirmation, LoginPollOutcome, LoginStartRequest, OwnIdentity, RestoreSessionRequest,
+    validate_homeserver_override,
+};
+use super::login::{PendingLogin, map_device_code_error};
 use super::state::{AuthState, PendingApproval, approver_record_for};
 use super::{EngineError, EngineInner, proto};
 use crate::daemon::{EngineCommand, EngineContext};
 use crate::ipc::{DeviceInfo, DoctorCheck, IpcResult};
 use crate::store::{
-    ApprovalState, ApprovedDevice, ApproverRecord, ServicePolicyState, StoredCredentials,
+    ApprovalState, ApprovedDevice, ApproverRecord, SecretText, ServicePolicyState,
+    StoredCredentials,
 };
 
 /// Dispatch one non-job engine command.
@@ -35,9 +41,23 @@ pub async fn handle_command(
     command: EngineCommand,
 ) -> Result<IpcResult, EngineError> {
     match command {
-        EngineCommand::Login { user, homeserver } => {
-            login(inner, ctx, &user, homeserver.as_deref()).await
+        EngineCommand::Login {
+            user,
+            homeserver,
+            passphrase,
+        } => {
+            login(
+                inner,
+                ctx,
+                &user,
+                homeserver.as_deref(),
+                passphrase.as_ref(),
+            )
+            .await
         }
+        EngineCommand::LoginPoll { login_id } => login_poll(inner, ctx, &login_id).await,
+        EngineCommand::LoginCancel { login_id } => login_cancel(inner, &login_id).await,
+        EngineCommand::Unlock { passphrase } => unlock(inner, ctx, &passphrase).await,
         EngineCommand::Devices => devices(inner, ctx).await,
         EngineCommand::Trust { device } => trust(inner, ctx, &device).await,
         EngineCommand::Revoke { device } => revoke(inner, actor_tx, ctx, &device).await,
@@ -66,23 +86,58 @@ fn validate_device(value: &str) -> Result<CoreDeviceId, EngineError> {
     CoreDeviceId::new(value).map_err(EngineError::Core)
 }
 
-fn validate_homeserver_url(value: &str) -> Result<(), EngineError> {
-    let rest = value
-        .strip_prefix("https://")
-        .ok_or_else(|| EngineError::InvalidRequest("homeserver must use HTTPS".into()))?;
-    if rest.is_empty()
-        || value.chars().any(|c| c.is_whitespace() || c.is_control())
-        || value.contains('?')
-        || value.contains('#')
-    {
-        return Err(EngineError::InvalidRequest(
-            "homeserver URL is malformed".into(),
+fn matrix_server_name(user: &str) -> Result<ServerName, EngineError> {
+    let (_, server) = user
+        .split_once(':')
+        .ok_or_else(|| EngineError::InvalidRequest("invalid Matrix user id".into()))?;
+    ServerName::parse(server).map_err(|err| EngineError::InvalidRequest(err.to_string()))
+}
+
+fn delete_local_session(ctx: &EngineContext, inner: &Arc<EngineInner>) {
+    let _ = ctx.store.delete_credentials();
+    let mut auth = inner.auth.lock().expect("auth mutex poisoned");
+    auth.credentials = None;
+    auth.own_identity = None;
+}
+
+fn validate_login_success(
+    pending: &PendingLogin,
+    confirmation: &LoginConfirmation,
+    credentials: &StoredCredentials,
+) -> Result<(), EngineError> {
+    if confirmation.is_guest {
+        return Err(EngineError::LoginAccountMismatch(
+            "authorization returned a guest account".into(),
         ));
     }
-    let authority = rest.split('/').next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
-        return Err(EngineError::InvalidRequest(
-            "homeserver URL must not contain credentials".into(),
+    if confirmation.user_id != pending.user || credentials.user_id != pending.user {
+        return Err(EngineError::LoginAccountMismatch(
+            "authorization returned a different Matrix account".into(),
+        ));
+    }
+    if confirmation.device_id.is_empty() || credentials.device_id != confirmation.device_id {
+        return Err(EngineError::LoginAccountMismatch(
+            "authorization returned inconsistent device metadata".into(),
+        ));
+    }
+    if let Some(expected) = &pending.expected_device
+        && expected != &confirmation.device_id
+    {
+        return Err(EngineError::LoginAccountMismatch(
+            "authorization returned a different device id".into(),
+        ));
+    }
+    if let Some(expected_homeserver) = &pending.homeserver
+        && credentials.homeserver != *expected_homeserver
+    {
+        return Err(EngineError::LoginAccountMismatch(
+            "authorization returned a different homeserver".into(),
+        ));
+    }
+    credentials.validate().map_err(EngineError::Storage)?;
+    if !credentials.has_oauth_session() {
+        return Err(EngineError::Backend(
+            "authorization did not return an SDK OAuth session".into(),
         ));
     }
     Ok(())
@@ -93,42 +148,435 @@ async fn login(
     ctx: &EngineContext,
     user: &str,
     homeserver: Option<&str>,
+    passphrase: Option<&SecretText>,
 ) -> Result<IpcResult, EngineError> {
     UserId::parse(user).map_err(|err| EngineError::InvalidRequest(err.to_string()))?;
-    if let Some(homeserver) = homeserver {
-        validate_homeserver_url(homeserver)?;
+    let server_name = matrix_server_name(user)?;
+    let normalized_homeserver = match homeserver {
+        Some(raw) => Some(
+            validate_homeserver_override(&server_name, raw)?
+                .base_url()
+                .to_owned(),
+        ),
+        None => None,
+    };
+    if let Some(passphrase) = passphrase {
+        ctx.store
+            .unlock(passphrase.expose())
+            .map_err(EngineError::Storage)?;
+    } else if ctx.store.is_locked() {
+        return Err(EngineError::StoreLocked(
+            "profile store is locked; provide its passphrase".into(),
+        ));
+    }
+    let stored = ctx.store.load_credentials().map_err(EngineError::Storage)?;
+    if let Some(credentials) = &stored {
+        credentials.validate().map_err(EngineError::Storage)?;
     }
     {
         let auth = inner.auth.lock().expect("auth mutex poisoned");
-        if let Some(credentials) = &auth.credentials
-            && credentials.user_id != user
+        let bound = auth
+            .credentials
+            .as_ref()
+            .map(|credentials| credentials.user_id.as_str())
+            .or_else(|| {
+                stored
+                    .as_ref()
+                    .map(|credentials| credentials.user_id.as_str())
+            });
+        if let Some(bound) = bound
+            && bound != user
         {
             return Err(EngineError::AccountMismatch(
                 "profile is already bound to a different Matrix account".into(),
             ));
         }
     }
-    let started = inner.backend.start_login(user, homeserver).await?;
+    {
+        let mut pending = inner.login.lock().await;
+        if let Some(mut old) = pending.take() {
+            let _ = old.cancel();
+        }
+    }
+    let _ = inner.backend.cancel_login().await;
+    let now = inner.now_ms();
+    let started = inner
+        .backend
+        .start_login(LoginStartRequest {
+            user: user.to_owned(),
+            homeserver: normalized_homeserver.clone(),
+            passphrase: passphrase.cloned(),
+            state_dir: Some(ctx.paths.profile_state_dir.clone()),
+            now_ms: now,
+        })
+        .await?;
+    let reported_homeserver = started.homeserver.clone().or(normalized_homeserver.clone());
     if let Some(credentials) = &started.credentials {
+        if credentials.user_id != user {
+            return Err(EngineError::LoginAccountMismatch(
+                "authorization returned a different Matrix account".into(),
+            ));
+        }
         credentials.validate().map_err(EngineError::Storage)?;
+        if let Some(expected) = &reported_homeserver
+            && credentials.homeserver != *expected
+        {
+            return Err(EngineError::LoginAccountMismatch(
+                "authorization returned a different homeserver".into(),
+            ));
+        }
         ctx.store
             .save_credentials(credentials)
             .map_err(EngineError::Storage)?;
         let mut auth = inner.auth.lock().expect("auth mutex poisoned");
         auth.credentials = Some(credentials.clone());
+        auth.own_identity = inner.backend.own_identity().or_else(|| {
+            Some(OwnIdentity {
+                user_id: credentials.user_id.clone(),
+                device_id: credentials.device_id.clone(),
+                device_key: None,
+            })
+        });
+        return Ok(IpcResult::LoginStarted {
+            user: user.to_owned(),
+            homeserver: reported_homeserver,
+            state: started.state,
+            login_id: None,
+            verification_uri: started.verification_uri,
+            verification_uri_complete: started.verification_uri_complete,
+            user_code: started.user_code,
+            interval_ms: started.interval_ms,
+            expires_at_ms: None,
+        });
     }
-    if started.verification_uri.is_some() || started.user_code.is_some() {
-        // The current IPC result predates login prompt events. Keep prompt
-        // values out of logs and never fake a completed login.
-        tracing::info!(
-            state = %started.state,
-            "login started; interactive prompt delivery requires the CLI/T9b event channel"
-        );
+    match (started.verification_uri.clone(), started.user_code.clone()) {
+        (Some(verification_uri), Some(user_code)) => {
+            let login_id = proto::random_hex_16()?;
+            let pending = PendingLogin::new(
+                login_id.clone(),
+                user.to_owned(),
+                reported_homeserver.clone(),
+                started.expected_device.clone(),
+                started.state.clone(),
+                verification_uri,
+                started.verification_uri_complete.clone(),
+                user_code,
+                started.interval_ms,
+                started.expires_in_ms,
+                now,
+            )?;
+            let interval_ms = pending.flow.interval_ms();
+            let expires_at_ms = pending.flow.expires_at_ms();
+            let verification_uri = pending.flow.verification_uri().to_owned();
+            let verification_uri_complete =
+                pending.flow.verification_uri_complete().map(str::to_owned);
+            let user_code = pending.flow.user_code().to_owned();
+            *inner.login.lock().await = Some(pending);
+            Ok(IpcResult::LoginStarted {
+                user: user.to_owned(),
+                homeserver: reported_homeserver,
+                state: started.state,
+                login_id: Some(login_id),
+                verification_uri: Some(verification_uri),
+                verification_uri_complete,
+                user_code: Some(user_code),
+                interval_ms: Some(interval_ms),
+                expires_at_ms: Some(expires_at_ms),
+            })
+        }
+        (None, None) => Ok(IpcResult::LoginStarted {
+            user: user.to_owned(),
+            homeserver: reported_homeserver,
+            state: started.state,
+            login_id: None,
+            verification_uri: None,
+            verification_uri_complete: None,
+            user_code: None,
+            interval_ms: None,
+            expires_at_ms: None,
+        }),
+        _ => Err(EngineError::Backend(
+            "login backend returned an incomplete device-code prompt".into(),
+        )),
     }
-    Ok(IpcResult::LoginStarted {
-        user: user.to_owned(),
-        homeserver: homeserver.map(str::to_owned),
-        state: started.state,
+}
+
+fn login_pending_result(pending: &mut PendingLogin, now_ms: u64) -> Result<IpcResult, EngineError> {
+    match pending.flow.next_action(now_ms) {
+        DeviceCodeAction::WaitUntil(next_poll_at_ms) => Ok(IpcResult::LoginPending {
+            login_id: pending.id.clone(),
+            user: pending.user.clone(),
+            state: pending.status_label().to_owned(),
+            next_poll_at_ms,
+            interval_ms: pending.flow.interval_ms(),
+            expires_at_ms: pending.flow.expires_at_ms(),
+        }),
+        DeviceCodeAction::Terminal(status) => match status {
+            DeviceCodeStatus::Denied => {
+                Err(EngineError::LoginDenied("authorization was denied".into()))
+            }
+            DeviceCodeStatus::Expired => {
+                Err(EngineError::LoginExpired("device code expired".into()))
+            }
+            DeviceCodeStatus::Cancelled => {
+                Err(EngineError::LoginCancelled("login was cancelled".into()))
+            }
+            DeviceCodeStatus::Complete => Err(EngineError::LoginDenied(
+                "login already completed; start a new login".into(),
+            )),
+            DeviceCodeStatus::Pending => Ok(IpcResult::LoginPending {
+                login_id: pending.id.clone(),
+                user: pending.user.clone(),
+                state: pending.status_label().to_owned(),
+                next_poll_at_ms: now_ms.saturating_add(pending.flow.interval_ms()),
+                interval_ms: pending.flow.interval_ms(),
+                expires_at_ms: pending.flow.expires_at_ms(),
+            }),
+        },
+        DeviceCodeAction::PollNow => Ok(IpcResult::LoginPending {
+            login_id: pending.id.clone(),
+            user: pending.user.clone(),
+            state: pending.status_label().to_owned(),
+            next_poll_at_ms: now_ms,
+            interval_ms: pending.flow.interval_ms(),
+            expires_at_ms: pending.flow.expires_at_ms(),
+        }),
+    }
+}
+
+async fn login_poll(
+    inner: &Arc<EngineInner>,
+    ctx: &EngineContext,
+    login_id: &str,
+) -> Result<IpcResult, EngineError> {
+    let now = inner.now_ms();
+    let mut cancel_backend = false;
+    let early = {
+        let mut guard = inner.login.lock().await;
+        let Some(pending) = guard.as_mut() else {
+            return Err(EngineError::NotFound("no pending login flow".into()));
+        };
+        if pending.id != login_id {
+            return Err(EngineError::NotFound("unknown login flow".into()));
+        }
+        match pending.flow.next_action(now) {
+            DeviceCodeAction::WaitUntil(_) => Some(login_pending_result(pending, now)),
+            DeviceCodeAction::Terminal(status) => {
+                let id = pending.id.clone();
+                *guard = None;
+                cancel_backend = true;
+                Some(match status {
+                    DeviceCodeStatus::Denied => {
+                        Err(EngineError::LoginDenied("authorization was denied".into()))
+                    }
+                    DeviceCodeStatus::Expired => {
+                        Err(EngineError::LoginExpired("device code expired".into()))
+                    }
+                    DeviceCodeStatus::Cancelled => {
+                        Err(EngineError::LoginCancelled("login was cancelled".into()))
+                    }
+                    _ => Err(EngineError::LoginDenied(format!(
+                        "login flow {id} already reached a terminal state"
+                    ))),
+                })
+            }
+            DeviceCodeAction::PollNow => None,
+        }
+    };
+    if let Some(result) = early {
+        if cancel_backend {
+            let denied = matches!(result, Err(EngineError::LoginDenied(_)));
+            let _ = inner.backend.cancel_login().await;
+            if denied {
+                delete_local_session(ctx, inner);
+            }
+        }
+        return result;
+    }
+    let outcome = inner.backend.poll_login(now).await?;
+    let mut guard = inner.login.lock().await;
+    let Some(pending) = guard.as_mut() else {
+        return Err(EngineError::NotFound(
+            "login flow is no longer pending".into(),
+        ));
+    };
+    if pending.id != login_id {
+        return Err(EngineError::NotFound("unknown login flow".into()));
+    }
+    match outcome {
+        LoginPollOutcome::Pending => {
+            pending
+                .flow
+                .on_poll_response(now, DeviceCodePoll::AuthorizationPending)
+                .map_err(map_device_code_error)?;
+            login_pending_result(pending, now)
+        }
+        LoginPollOutcome::SlowDown => {
+            pending
+                .flow
+                .on_poll_response(now, DeviceCodePoll::SlowDown)
+                .map_err(map_device_code_error)?;
+            login_pending_result(pending, now)
+        }
+        LoginPollOutcome::AccessDenied => {
+            pending
+                .flow
+                .on_poll_response(now, DeviceCodePoll::AccessDenied)
+                .map_err(map_device_code_error)?;
+            *guard = None;
+            drop(guard);
+            let _ = inner.backend.cancel_login().await;
+            delete_local_session(ctx, inner);
+            Err(EngineError::LoginDenied("authorization was denied".into()))
+        }
+        LoginPollOutcome::ExpiredToken => {
+            pending
+                .flow
+                .on_poll_response(now, DeviceCodePoll::ExpiredToken)
+                .map_err(map_device_code_error)?;
+            *guard = None;
+            drop(guard);
+            let _ = inner.backend.cancel_login().await;
+            Err(EngineError::LoginExpired("device code expired".into()))
+        }
+        LoginPollOutcome::AccountMismatch => {
+            *guard = None;
+            drop(guard);
+            let _ = inner.backend.cancel_login().await;
+            delete_local_session(ctx, inner);
+            Err(EngineError::LoginAccountMismatch(
+                "authorization returned a different account or device; session cancelled".into(),
+            ))
+        }
+        LoginPollOutcome::Failed(message) => {
+            *guard = None;
+            drop(guard);
+            let _ = inner.backend.cancel_login().await;
+            Err(EngineError::Backend(message))
+        }
+        LoginPollOutcome::Success {
+            confirmation,
+            credentials,
+        } => {
+            if let Err(error) = validate_login_success(pending, &confirmation, &credentials) {
+                *guard = None;
+                drop(guard);
+                let _ = inner.backend.cancel_login().await;
+                delete_local_session(ctx, inner);
+                return Err(error);
+            }
+            let user = pending.user.clone();
+            let expected_state = pending.state.clone();
+            pending
+                .flow
+                .on_poll_response(now, DeviceCodePoll::Success)
+                .map_err(map_device_code_error)?;
+            let flow_state = pending.status_label().to_owned();
+            *guard = None;
+            drop(guard);
+            if let Err(error) = ctx.store.save_credentials(&credentials) {
+                let _ = inner.backend.logout().await;
+                let _ = inner.backend.cancel_login().await;
+                delete_local_session(ctx, inner);
+                return Err(EngineError::Storage(error));
+            }
+            let own_identity = inner.backend.own_identity().or_else(|| {
+                Some(OwnIdentity {
+                    user_id: credentials.user_id.clone(),
+                    device_id: credentials.device_id.clone(),
+                    device_key: None,
+                })
+            });
+            {
+                let mut auth = inner.auth.lock().expect("auth mutex poisoned");
+                auth.credentials = Some(credentials.clone());
+                auth.own_identity = own_identity;
+            }
+            let _ = expected_state;
+            Ok(IpcResult::LoginCompleted {
+                login_id: login_id.to_owned(),
+                user,
+                device: credentials.device_id,
+                homeserver: credentials.homeserver,
+                state: if flow_state == "complete" {
+                    "complete".to_owned()
+                } else {
+                    flow_state
+                },
+            })
+        }
+    }
+}
+
+async fn login_cancel(inner: &Arc<EngineInner>, login_id: &str) -> Result<IpcResult, EngineError> {
+    let mut guard = inner.login.lock().await;
+    let Some(mut pending) = guard.take() else {
+        return Ok(IpcResult::LoginCancelled {
+            login_id: login_id.to_owned(),
+        });
+    };
+    if pending.id != login_id {
+        *guard = Some(pending);
+        return Err(EngineError::NotFound("unknown login flow".into()));
+    }
+    let cancel = pending.cancel();
+    drop(guard);
+    let _ = inner.backend.cancel_login().await;
+    cancel?;
+    Ok(IpcResult::LoginCancelled {
+        login_id: login_id.to_owned(),
+    })
+}
+
+async fn unlock(
+    inner: &Arc<EngineInner>,
+    ctx: &EngineContext,
+    passphrase: &SecretText,
+) -> Result<IpcResult, EngineError> {
+    ctx.store
+        .unlock(passphrase.expose())
+        .map_err(EngineError::Storage)?;
+    let Some(credentials) = ctx.store.load_credentials().map_err(EngineError::Storage)? else {
+        return Ok(IpcResult::Unlocked {
+            user: None,
+            device: None,
+            homeserver: None,
+        });
+    };
+    credentials.validate().map_err(EngineError::Storage)?;
+    {
+        let auth = inner.auth.lock().expect("auth mutex poisoned");
+        if let Some(bound) = &auth.credentials
+            && bound.user_id != credentials.user_id
+        {
+            return Err(EngineError::AccountMismatch(
+                "stored credentials belong to a different Matrix account".into(),
+            ));
+        }
+    }
+    let request = RestoreSessionRequest {
+        credentials: credentials.clone(),
+        state_dir: Some(ctx.paths.profile_state_dir.clone()),
+        passphrase: Some(passphrase.clone()),
+        now_ms: inner.now_ms(),
+    };
+    let identity = match inner.backend.restore_session(request).await {
+        Ok(identity) => identity,
+        Err(EngineError::LoginRequired(message)) | Err(EngineError::AccountMismatch(message)) => {
+            delete_local_session(ctx, inner);
+            return Err(EngineError::LoginRequired(message));
+        }
+        Err(error) => return Err(error),
+    };
+    {
+        let mut auth = inner.auth.lock().expect("auth mutex poisoned");
+        auth.credentials = Some(credentials.clone());
+        auth.own_identity = identity;
+    }
+    Ok(IpcResult::Unlocked {
+        user: Some(credentials.user_id),
+        device: Some(credentials.device_id),
+        homeserver: Some(credentials.homeserver),
     })
 }
 
@@ -136,7 +584,11 @@ async fn refresh_devices(
     inner: &Arc<EngineInner>,
     ctx: &EngineContext,
 ) -> Result<(Vec<super::backend::DirectoryDevice>, ApprovalState), EngineError> {
-    let _ = ctx;
+    if ctx.store.is_locked() {
+        return Err(EngineError::StoreLocked(
+            "profile store is locked; passphrase required".into(),
+        ));
+    }
     {
         let auth = inner.auth.lock().expect("auth mutex poisoned");
         auth.credentials()?;
@@ -409,12 +861,19 @@ async fn doctor(
         policy_detail,
     ) = {
         let auth = inner.auth.lock().expect("auth mutex poisoned");
-        let (credentials_ok, credentials_detail) = match &auth.credentials {
-            Some(credentials) => match credentials.validate() {
-                Ok(()) => (true, "credentials present and valid".to_owned()),
-                Err(_) => (false, "stored credentials are invalid".to_owned()),
-            },
-            None => (true, "not logged in".to_owned()),
+        let (credentials_ok, credentials_detail) = if ctx.store.is_locked() {
+            (
+                false,
+                "profile store is locked (passphrase required)".to_owned(),
+            )
+        } else {
+            match &auth.credentials {
+                Some(credentials) => match credentials.validate() {
+                    Ok(()) => (true, "credentials present and valid".to_owned()),
+                    Err(_) => (false, "stored credentials are invalid".to_owned()),
+                },
+                None => (true, "not logged in".to_owned()),
+            }
         };
         let (approvals_ok, approvals_detail) = match auth.approvals.validate() {
             Ok(()) => (

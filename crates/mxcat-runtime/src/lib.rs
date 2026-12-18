@@ -25,20 +25,22 @@ pub use daemon::{
 };
 pub use engine::{
     ControlError, ControlMessage, DirectoryDevice, EngineError, InboundEnrollment, InboundEvent,
-    InboundProtocol, LoginStart, MatrixBackend, OwnIdentity, ProductionMatrixBackend, RtcBackend,
-    RtcChannel, RtcPeer, RtcRole, RtcSessionRequest, RtcStreamTransport, RuntimeEngine,
-    SharedBackend, SharedRtcBackend, StreamByteStats, UnavailableRtcBackend, WebrtcBackend,
+    InboundProtocol, LoginConfirmation, LoginPollOutcome, LoginStart, LoginStartRequest,
+    MatrixBackend, OwnIdentity, ProductionMatrixBackend, RefreshOutcome, RestoreSessionRequest,
+    RtcBackend, RtcChannel, RtcPeer, RtcRole, RtcSessionRequest, RtcStreamTransport, RuntimeEngine,
+    SharedBackend, SharedRtcBackend, StreamByteStats, SystemClock, UnavailableRtcBackend,
+    WebrtcBackend,
 };
 pub use ipc::{
     ApprovalRequestInfo, CONNECTION_EVENT_BUFFER, ConnectRequest, ConnectionContext,
     DEFAULT_SUPPORTED_FEATURES, DeviceInfo, DiscoveryOffer, DoctorCheck, EventFrame, EventSink,
     FEATURE_ATTACH_V1, FEATURE_AUTHZ_DEVICE_V1, FEATURE_ENROLLMENT_V1, FEATURE_FORWARDING_V1,
-    FixedPeerUid, FrameReadError, IcePolicyWire, IpFamilyWire, IpcClient, IpcConnectionConfig,
-    IpcConnectionHandler, IpcError, IpcEvent, IpcRequest, IpcResponse, IpcResult, IpcServer,
-    IpcServerError, JobInfo, LinuxPeerUid, ListenRequest, ListenerModeWire, MAX_IPC_FRAME_BYTES,
-    PeerUidSource, RequestFrame, RequestId, ResponseFrame, ServerFrame, StopSelectorWire,
-    TurnModeWire, WirePath, decode_frame, encode_frame, read_frame_bytes, validate_feature_id,
-    write_frame_body,
+    FEATURE_LOGIN_DEVICE_CODE_V1, FixedPeerUid, FrameReadError, IcePolicyWire, IpFamilyWire,
+    IpcClient, IpcConnectionConfig, IpcConnectionHandler, IpcError, IpcEvent, IpcRequest,
+    IpcResponse, IpcResult, IpcServer, IpcServerError, JobInfo, LinuxPeerUid, ListenRequest,
+    ListenerModeWire, MAX_IPC_FRAME_BYTES, PeerUidSource, RequestFrame, RequestId, ResponseFrame,
+    ServerFrame, StopSelectorWire, TurnModeWire, WirePath, decode_frame, encode_frame,
+    read_frame_bytes, validate_feature_id, write_frame_body,
 };
 pub use shutdown::{
     DEFAULT_IDLE_EXIT, DEFAULT_SHUTDOWN_TIMEOUT, IdleTimer, LogError, LogLevel, LogOptions,
@@ -48,9 +50,10 @@ pub use shutdown::{
 };
 pub use store::{
     APPROVALS_FILE, ApprovalState, ApprovedDevice, ApproverRecord, CREDENTIALS_ENTRY,
-    DEFAULT_PROFILE, MemoryStateStore, POLICIES_FILE, PassphraseKeyProvider, PathEnv, ProfilePaths,
-    ProfileStateStore, RestoredState, SecretKeyProvider, SecretText, ServicePolicyRecord,
-    ServicePolicyState, StateStore, StoreError, StoredCredentials, atomic_write_private,
-    current_uid, ensure_private_dir, open_private_log_file, resolve_paths, validate_private_file,
+    CREDENTIALS_SCHEMA_VERSION, DEFAULT_PROFILE, MemoryStateStore, POLICIES_FILE,
+    PassphraseKeyProvider, PathEnv, ProfilePaths, ProfileStateStore, RestoredState,
+    SecretKeyProvider, SecretText, ServicePolicyRecord, ServicePolicyState, StateStore, StoreError,
+    StoredCredentials, UnlockablePassphraseKeyProvider, atomic_write_private, current_uid,
+    ensure_private_dir, open_private_log_file, resolve_paths, validate_private_file,
     validate_profile_name,
 };

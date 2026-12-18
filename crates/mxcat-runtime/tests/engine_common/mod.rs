@@ -30,8 +30,9 @@ use mxcat_runtime::engine::rtc::RtcFuture;
 use mxcat_runtime::store::{ApprovalState, ApprovedDevice, StoredCredentials};
 use mxcat_runtime::{
     DirectoryDevice, EngineError, InboundEnrollment, InboundEvent, InboundProtocol, LoginStart,
-    MatrixBackend, OwnIdentity, PathEnv, ProfilePaths, ProfileStateStore, RtcBackend, RtcChannel,
-    RtcPeer, RtcRole, RtcSessionRequest, SecretKeyProvider, StateStore, StoreError,
+    LoginStartRequest, MatrixBackend, OwnIdentity, PathEnv, ProfilePaths, ProfileStateStore,
+    RtcBackend, RtcChannel, RtcPeer, RtcRole, RtcSessionRequest, SecretKeyProvider, StateStore,
+    StoreError,
 };
 use mxcat_runtime::{SecretText, ServicePolicyRecord};
 use tokio::sync::mpsc;
@@ -112,6 +113,7 @@ pub fn credentials_for(user: &str, device: &str) -> StoredCredentials {
         homeserver: "https://matrix.example.org".to_owned(),
         access_token: SecretText::new(format!("access-{device}")),
         refresh_token: Some(SecretText::new(format!("refresh-{device}"))),
+        oauth_session_json: None,
         saved_at_ms: 1,
     }
 }
@@ -355,18 +357,20 @@ impl LoopbackBackend {
 }
 
 impl MatrixBackend for LoopbackBackend {
-    fn start_login<'a>(
-        &'a self,
-        user: &'a str,
-        _homeserver: Option<&'a str>,
-    ) -> BackendFuture<'a, LoginStart> {
+    fn start_login<'a>(&'a self, request: LoginStartRequest) -> BackendFuture<'a, LoginStart> {
         Box::pin(async move {
-            UserId::parse(user).map_err(|err| EngineError::InvalidRequest(err.to_string()))?;
+            UserId::parse(&request.user)
+                .map_err(|err| EngineError::InvalidRequest(err.to_string()))?;
             Ok(LoginStart {
                 state: "loopback_login_started".to_owned(),
                 credentials: None,
                 verification_uri: Some("https://example.invalid/verify".to_owned()),
+                verification_uri_complete: None,
                 user_code: Some("LOOP-BACK".to_owned()),
+                interval_ms: None,
+                expires_in_ms: None,
+                expected_device: None,
+                homeserver: request.homeserver,
             })
         })
     }

@@ -215,10 +215,18 @@ impl EngineHandler for MockEngine {
                 }
             }
             match command {
-                EngineCommand::Login { user, homeserver } => Ok(IpcResult::LoginStarted {
+                EngineCommand::Login {
+                    user, homeserver, ..
+                } => Ok(IpcResult::LoginStarted {
                     user,
                     homeserver,
                     state: "pending".into(),
+                    login_id: None,
+                    verification_uri: None,
+                    verification_uri_complete: None,
+                    user_code: None,
+                    interval_ms: None,
+                    expires_at_ms: None,
                 }),
                 EngineCommand::Devices => {
                     let approvals = ctx
@@ -336,6 +344,22 @@ impl EngineHandler for MockEngine {
                 }),
                 EngineCommand::Approve { request } => Ok(IpcResult::Approved { request }),
                 EngineCommand::Deny { request } => Ok(IpcResult::Denied { request }),
+                EngineCommand::LoginPoll { login_id } => Ok(IpcResult::LoginPending {
+                    login_id,
+                    user: "@test:example.org".into(),
+                    state: "pending".into(),
+                    next_poll_at_ms: 0,
+                    interval_ms: 1000,
+                    expires_at_ms: 10_000,
+                }),
+                EngineCommand::LoginCancel { login_id } => {
+                    Ok(IpcResult::LoginCancelled { login_id })
+                }
+                EngineCommand::Unlock { .. } => Ok(IpcResult::Unlocked {
+                    user: None,
+                    device: None,
+                    homeserver: None,
+                }),
             }
         })
     }
@@ -435,6 +459,7 @@ pub fn sample_credentials(token: &str) -> StoredCredentials {
         homeserver: "https://matrix.example.org".into(),
         access_token: SecretText::new(token),
         refresh_token: Some(SecretText::new("refresh-secret-value")),
+        oauth_session_json: None,
         saved_at_ms: 1234,
     }
 }

@@ -87,6 +87,7 @@ async fn command_dispatch_identity_devices_trust_approver_doctor_logout() {
         .call(IpcRequest::Login {
             user: "@alice:example.org".into(),
             homeserver: Some("http://insecure.example.org".into()),
+            passphrase: None,
         })
         .await
         .unwrap_err();
@@ -96,6 +97,7 @@ async fn command_dispatch_identity_devices_trust_approver_doctor_logout() {
         .call(IpcRequest::Login {
             user: "@alice:example.org".into(),
             homeserver: None,
+            passphrase: None,
         })
         .await
         .unwrap();
@@ -104,6 +106,7 @@ async fn command_dispatch_identity_devices_trust_approver_doctor_logout() {
         .call(IpcRequest::Login {
             user: "@other:example.org".into(),
             homeserver: None,
+            passphrase: None,
         })
         .await
         .unwrap_err();

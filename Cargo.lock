@@ -2552,6 +2552,7 @@ dependencies = [
  "mxcat-core",
  "mxcat-protocol",
  "mxcat-runtime",
+ "nix",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",

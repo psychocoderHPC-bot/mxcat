@@ -18,9 +18,9 @@ use std::time::Duration;
 use clap::Parser;
 use mxcat_runtime::{
     ConnectRequest, Daemon, DaemonConfig, EngineHandler, IcePolicyWire, IpFamilyWire, IpcClient,
-    IpcEvent, IpcRequest, ListenerModeWire, LogError, LogLevel as RuntimeLogLevel, LogOptions,
-    ProfileStateStore, RuntimeEngine, StateStore, StopSelectorWire, TurnModeWire, WirePath,
-    init_logging,
+    IpcEvent, IpcRequest, IpcResult, ListenerModeWire, LogError, LogLevel as RuntimeLogLevel,
+    LogOptions, ProfileStateStore, RuntimeEngine, StateStore, StopSelectorWire, TurnModeWire,
+    UnlockablePassphraseKeyProvider, WirePath, init_logging,
 };
 
 use crate::args::Cli;
@@ -207,14 +207,15 @@ async fn run_daemon(settings: ResolvedSettings, output: Output) -> i32 {
             return write_stderr_error(&output, &event);
         }
     };
-    let store = match ProfileStateStore::open(&paths, Arc::new(client::FailClosedKeyProvider)) {
-        Ok(store) => store,
-        Err(error) => {
-            let ipc = client::store_error_to_ipc(&error);
-            let event = render::error_event_from_ipc(&ipc);
-            return write_stderr_error(&output, &event);
-        }
-    };
+    let store =
+        match ProfileStateStore::open(&paths, Arc::new(UnlockablePassphraseKeyProvider::new())) {
+            Ok(store) => store,
+            Err(error) => {
+                let ipc = client::store_error_to_ipc(&error);
+                let event = render::error_event_from_ipc(&ipc);
+                return write_stderr_error(&output, &event);
+            }
+        };
     let config = match DaemonConfig::foreground(paths) {
         Ok(config) => config,
         Err(error) => {
@@ -270,17 +271,7 @@ async fn run_client_action(action: Action, settings: ResolvedSettings, output: O
     };
 
     match action {
-        Action::Login(spec) => {
-            send_single(
-                &mut client,
-                IpcRequest::Login {
-                    user: spec.user,
-                    homeserver: spec.homeserver,
-                },
-                &output,
-            )
-            .await
-        }
+        Action::Login(spec) => run_login(&mut client, spec.user, spec.homeserver, &output).await,
         Action::Devices => send_single(&mut client, IpcRequest::Devices, &output).await,
         Action::Trust { device } => {
             send_single(&mut client, IpcRequest::Trust { device }, &output).await
@@ -390,11 +381,151 @@ async fn run_client_action(action: Action, settings: ResolvedSettings, output: O
 }
 
 async fn send_single(client: &mut IpcClient, request: IpcRequest, output: &Output) -> i32 {
-    match client.call(request).await {
+    match call_with_unlock(client, request).await {
         Ok(result) => emit_outcome(output, render::render_ipc_result(result)),
         Err(error) => {
             let event = render::error_event_from_ipc(&error);
             write_stderr_error(output, &event)
+        }
+    }
+}
+
+async fn call_with_unlock(
+    client: &mut IpcClient,
+    request: IpcRequest,
+) -> Result<IpcResult, mxcat_runtime::IpcError> {
+    match client.call(request.clone()).await {
+        Err(error) if error.code == "STORE_LOCKED" => {
+            let Ok(Some(passphrase)) =
+                client::prompt_passphrase("Matrix profile store passphrase: ")
+            else {
+                return Err(error);
+            };
+            client.call(IpcRequest::Unlock { passphrase }).await?;
+            client.call(request).await
+        }
+        other => other,
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or(0)
+}
+
+async fn run_login(
+    client: &mut IpcClient,
+    user: String,
+    homeserver: Option<String>,
+    output: &Output,
+) -> i32 {
+    let passphrase = client::prompt_passphrase("Matrix profile store passphrase: ")
+        .ok()
+        .flatten();
+    let request = IpcRequest::Login {
+        user,
+        homeserver,
+        passphrase,
+    };
+    let result = match client.call(request).await {
+        Ok(result) => result,
+        Err(error) => {
+            let event = render::error_event_from_ipc(&error);
+            return write_stderr_error(output, &event);
+        }
+    };
+    let outcome = render::render_ipc_result(result.clone());
+    let status = emit_outcome(output, outcome);
+    if status != 0 {
+        return status;
+    }
+    let IpcResult::LoginStarted {
+        login_id: Some(login_id),
+        verification_uri: Some(_),
+        user_code: Some(_),
+        interval_ms,
+        expires_at_ms,
+        ..
+    } = &result
+    else {
+        return EXIT_SUCCESS;
+    };
+    let login_id = login_id.clone();
+    let mut next_poll_ms = now_ms().saturating_add(interval_ms.unwrap_or(5_000));
+    let mut expires_at_ms = expires_at_ms.unwrap_or_else(|| now_ms().saturating_add(600_000));
+    let mut signals = ForegroundSignals::install();
+    loop {
+        let now = now_ms();
+        if now >= expires_at_ms {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(1),
+                client.call(IpcRequest::LoginCancel {
+                    login_id: login_id.clone(),
+                }),
+            )
+            .await;
+            let mut event = ErrorEvent::new("LOGIN_EXPIRED", "device-code login expired");
+            event.exit_status = i32::from(mxcat_core::ExitStatus::LoginOrTrustRequired.code());
+            event.recovery = "Run `mxcat login` again to obtain a fresh device code.".to_owned();
+            return write_stderr_error(output, &event);
+        }
+        let wait_ms = next_poll_ms
+            .saturating_sub(now)
+            .max(10)
+            .min(expires_at_ms.saturating_sub(now).max(1));
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+        tokio::select! {
+            () = signals.recv() => {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(1),
+                    client.call(IpcRequest::LoginCancel { login_id: login_id.clone() }),
+                ).await;
+                let event = ErrorEvent::new("INTERRUPTED", "login cancelled; no session was stored");
+                return write_stderr_error(output, &event);
+            }
+            _ = tokio::time::sleep_until(deadline) => {}
+        }
+        if now_ms() >= expires_at_ms {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(1),
+                client.call(IpcRequest::LoginCancel {
+                    login_id: login_id.clone(),
+                }),
+            )
+            .await;
+            let mut event = ErrorEvent::new("LOGIN_EXPIRED", "device-code login expired");
+            event.exit_status = i32::from(mxcat_core::ExitStatus::LoginOrTrustRequired.code());
+            event.recovery = "Run `mxcat login` again to obtain a fresh device code.".to_owned();
+            return write_stderr_error(output, &event);
+        }
+        match client
+            .call(IpcRequest::LoginPoll {
+                login_id: login_id.clone(),
+            })
+            .await
+        {
+            Ok(IpcResult::LoginPending {
+                next_poll_at_ms,
+                interval_ms,
+                expires_at_ms: new_expires,
+                ..
+            }) => {
+                next_poll_ms = next_poll_at_ms.max(now_ms().saturating_add(10));
+                expires_at_ms = new_expires;
+                let _ = interval_ms;
+            }
+            Ok(result @ IpcResult::LoginCompleted { .. }) => {
+                return emit_outcome(output, render::render_ipc_result(result));
+            }
+            Ok(other) => {
+                return emit_outcome(output, render::render_ipc_result(other));
+            }
+            Err(error) => {
+                let event = render::error_event_from_ipc(&error);
+                return write_stderr_error(output, &event);
+            }
         }
     }
 }
@@ -418,7 +549,7 @@ async fn run_foreground(
     quiet: bool,
     verbose: u8,
 ) -> i32 {
-    let (job, _name, _role) = match client.call(request).await {
+    let (job, _name, _role) = match call_with_unlock(client, request).await {
         Ok(mxcat_runtime::IpcResult::JobAccepted { job, name, role }) => (job, name, role),
         Ok(other) => return emit_outcome(output, render::render_ipc_result(other)),
         Err(error) => {

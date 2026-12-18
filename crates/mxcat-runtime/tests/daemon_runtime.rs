@@ -617,6 +617,7 @@ async fn account_binding_and_logout_keep_policy_and_approvals() {
         .call(IpcRequest::Login {
             user: "@other:example.org".into(),
             homeserver: None,
+            passphrase: None,
         })
         .await
         .unwrap_err();
@@ -626,6 +627,7 @@ async fn account_binding_and_logout_keep_policy_and_approvals() {
         .call(IpcRequest::Login {
             user: "@test:example.org".into(),
             homeserver: None,
+            passphrase: None,
         })
         .await
         .unwrap();

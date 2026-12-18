@@ -10,13 +10,15 @@
 //! rooms.
 
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use mxcat_matrix::identity::{ResolvedHomeserver, ServerName};
 use mxcat_protocol::{EnrollmentMessage, Message};
 
 use super::EngineError;
-use crate::store::{ApprovalState, StoredCredentials};
+use crate::store::{ApprovalState, SecretText, StoredCredentials};
 
 /// Boxed backend future.
 pub type BackendFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, EngineError>> + Send + 'a>>;
@@ -45,6 +47,33 @@ pub struct OwnIdentity {
     pub device_key: Option<String>,
 }
 
+/// Input for starting one explicit Matrix login flow.
+#[derive(Clone)]
+pub struct LoginStartRequest {
+    /// Full Matrix user identifier.
+    pub user: String,
+    /// Optional validated and normalized HTTPS homeserver base URL override.
+    pub homeserver: Option<String>,
+    /// Optional profile store passphrase used by the SDK adapter (never logged).
+    pub passphrase: Option<SecretText>,
+    /// Private profile state directory for the encrypted SDK session store.
+    pub state_dir: Option<PathBuf>,
+    /// Current wall time in milliseconds.
+    pub now_ms: u64,
+}
+
+impl std::fmt::Debug for LoginStartRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoginStartRequest")
+            .field("user", &self.user)
+            .field("homeserver", &self.homeserver)
+            .field("passphrase", &self.passphrase)
+            .field("state_dir", &self.state_dir)
+            .field("now_ms", &self.now_ms)
+            .finish()
+    }
+}
+
 /// Result of starting a login flow.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoginStart {
@@ -54,8 +83,114 @@ pub struct LoginStart {
     pub credentials: Option<StoredCredentials>,
     /// User-safe verification URL when the backend has one.
     pub verification_uri: Option<String>,
+    /// Optional complete user-safe verification URL.
+    pub verification_uri_complete: Option<String>,
     /// User-safe verification code when the backend has one.
     pub user_code: Option<String>,
+    /// Polling interval recommended by the authorization server.
+    pub interval_ms: Option<u64>,
+    /// Lifetime of the user code in milliseconds.
+    pub expires_in_ms: Option<u64>,
+    /// Device identifier reserved by the device authorization request.
+    pub expected_device: Option<String>,
+    /// Resolved/approved homeserver base URL when known.
+    pub homeserver: Option<String>,
+}
+
+/// Account confirmation returned by a completed login or refresh.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginConfirmation {
+    /// Confirmed Matrix user identifier.
+    pub user_id: String,
+    /// Confirmed device identifier.
+    pub device_id: String,
+    /// Whether the server marked the account as a guest.
+    pub is_guest: bool,
+}
+
+/// Outcome of one device-code poll.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoginPollOutcome {
+    /// Authorization is still pending.
+    Pending,
+    /// RFC 8628 `slow_down` response.
+    SlowDown,
+    /// Authorization was denied.
+    AccessDenied,
+    /// The device code expired.
+    ExpiredToken,
+    /// Login completed with confirmed identity and pending credentials.
+    Success {
+        /// Confirmed account and device.
+        confirmation: LoginConfirmation,
+        /// Credentials to persist atomically after validation.
+        credentials: StoredCredentials,
+    },
+    /// Returned account, device or guest state did not match the request.
+    AccountMismatch,
+    /// Backend failure with a non-secret diagnostic.
+    Failed(String),
+}
+
+/// Input for restoring an encrypted SDK session after unlock or restart.
+#[derive(Clone)]
+pub struct RestoreSessionRequest {
+    /// Stored account/device metadata and encrypted OAuth session material.
+    pub credentials: StoredCredentials,
+    /// Private profile state directory for the SDK store.
+    pub state_dir: Option<PathBuf>,
+    /// Unlocked profile store passphrase for the SDK store (never logged).
+    pub passphrase: Option<SecretText>,
+    /// Current wall time in milliseconds.
+    pub now_ms: u64,
+}
+
+impl std::fmt::Debug for RestoreSessionRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RestoreSessionRequest")
+            .field("credentials", &self.credentials)
+            .field("state_dir", &self.state_dir)
+            .field("passphrase", &self.passphrase)
+            .field("now_ms", &self.now_ms)
+            .finish()
+    }
+}
+
+/// Outcome of a token refresh attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefreshOutcome {
+    /// Refreshed and still bound to the same account and device.
+    Refreshed {
+        /// Confirmed account and device.
+        confirmation: LoginConfirmation,
+        /// Refreshed credentials to persist atomically.
+        credentials: StoredCredentials,
+    },
+    /// Transient network/server failure; stored credentials remain usable.
+    Transient {
+        /// Non-secret diagnostic.
+        message: String,
+    },
+    /// Terminal revocation; local credentials must be deleted and login required.
+    Terminal {
+        /// Non-secret diagnostic.
+        message: String,
+    },
+}
+
+/// Validates an explicit homeserver base URL through the Matrix identity
+/// well-known parser without any network access. Only HTTPS URLs without
+/// credentials, query or fragment are accepted.
+pub fn validate_homeserver_override(
+    server: &ServerName,
+    raw: &str,
+) -> Result<ResolvedHomeserver, EngineError> {
+    let body = serde_json::json!({
+        "m.homeserver": {"base_url": raw}
+    })
+    .to_string();
+    mxcat_matrix::identity::parse_well_known(server, &body)
+        .map_err(|err| EngineError::InvalidRequest(format!("invalid homeserver URL: {err}")))
 }
 
 /// Authenticated inbound protocol event.
@@ -102,12 +237,45 @@ pub enum InboundEvent {
 
 /// Matrix identity, device, approval, signaling and TURN boundary.
 pub trait MatrixBackend: Send + Sync {
-    /// Start or complete a login flow for one Matrix user.
-    fn start_login<'a>(
+    /// Start a device-code login flow for one Matrix user.
+    fn start_login<'a>(&'a self, request: LoginStartRequest) -> BackendFuture<'a, LoginStart>;
+
+    /// Poll the pending device-code flow once.
+    fn poll_login<'a>(&'a self, _now_ms: u64) -> BackendFuture<'a, LoginPollOutcome> {
+        Box::pin(async { Ok(LoginPollOutcome::Pending) })
+    }
+
+    /// Cancel and discard any pending login flow.
+    fn cancel_login<'a>(&'a self) -> BackendFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Restore an encrypted live Matrix session from stored credentials.
+    ///
+    /// The default is used by transport-neutral test backends and returns the
+    /// stored account identity without network access. Production backends
+    /// attach the SDK session and fail closed when unlock material is absent.
+    fn restore_session<'a>(
         &'a self,
-        user: &'a str,
-        homeserver: Option<&'a str>,
-    ) -> BackendFuture<'a, LoginStart>;
+        request: RestoreSessionRequest,
+    ) -> BackendFuture<'a, Option<OwnIdentity>> {
+        Box::pin(async move {
+            Ok(Some(OwnIdentity {
+                user_id: request.credentials.user_id,
+                device_id: request.credentials.device_id,
+                device_key: None,
+            }))
+        })
+    }
+
+    /// Refresh the live session under a single owner.
+    fn refresh_session<'a>(&'a self, _now_ms: u64) -> BackendFuture<'a, RefreshOutcome> {
+        Box::pin(async {
+            Err(EngineError::BackendUnavailable(
+                "session refresh is not supported by this backend".into(),
+            ))
+        })
+    }
 
     /// List own same-account devices with verification and key state.
     fn list_devices<'a>(&'a self) -> BackendFuture<'a, Vec<DirectoryDevice>>;
@@ -192,18 +360,80 @@ impl ProductionMatrixBackend {
 }
 
 impl MatrixBackend for ProductionMatrixBackend {
-    fn start_login<'a>(
-        &'a self,
-        user: &'a str,
-        homeserver: Option<&'a str>,
-    ) -> BackendFuture<'a, LoginStart> {
+    fn start_login<'a>(&'a self, request: LoginStartRequest) -> BackendFuture<'a, LoginStart> {
         #[cfg(feature = "matrix-sdk")]
         {
-            self.inner.start_login(user, homeserver)
+            self.inner.start_login(request)
         }
         #[cfg(not(feature = "matrix-sdk"))]
         {
-            let _ = (user, homeserver);
+            let _ = request;
+            Box::pin(async {
+                Err(EngineError::BackendUnavailable(
+                    "matrix-sdk feature is not enabled".into(),
+                ))
+            })
+        }
+    }
+
+    fn poll_login<'a>(&'a self, now_ms: u64) -> BackendFuture<'a, LoginPollOutcome> {
+        #[cfg(feature = "matrix-sdk")]
+        {
+            self.inner.poll_login(now_ms)
+        }
+        #[cfg(not(feature = "matrix-sdk"))]
+        {
+            let _ = now_ms;
+            Box::pin(async {
+                Err(EngineError::BackendUnavailable(
+                    "matrix-sdk feature is not enabled".into(),
+                ))
+            })
+        }
+    }
+
+    fn cancel_login<'a>(&'a self) -> BackendFuture<'a, ()> {
+        #[cfg(feature = "matrix-sdk")]
+        {
+            self.inner.cancel_login()
+        }
+        #[cfg(not(feature = "matrix-sdk"))]
+        {
+            Box::pin(async {
+                Err(EngineError::BackendUnavailable(
+                    "matrix-sdk feature is not enabled".into(),
+                ))
+            })
+        }
+    }
+
+    fn restore_session<'a>(
+        &'a self,
+        request: RestoreSessionRequest,
+    ) -> BackendFuture<'a, Option<OwnIdentity>> {
+        #[cfg(feature = "matrix-sdk")]
+        {
+            self.inner.restore_session(request)
+        }
+        #[cfg(not(feature = "matrix-sdk"))]
+        {
+            let _ = request;
+            Box::pin(async {
+                Err(EngineError::BackendUnavailable(
+                    "matrix-sdk feature is not enabled".into(),
+                ))
+            })
+        }
+    }
+
+    fn refresh_session<'a>(&'a self, now_ms: u64) -> BackendFuture<'a, RefreshOutcome> {
+        #[cfg(feature = "matrix-sdk")]
+        {
+            self.inner.refresh_session(now_ms)
+        }
+        #[cfg(not(feature = "matrix-sdk"))]
+        {
+            let _ = now_ms;
             Box::pin(async {
                 Err(EngineError::BackendUnavailable(
                     "matrix-sdk feature is not enabled".into(),
@@ -354,15 +584,19 @@ pub type SharedBackend = Arc<dyn MatrixBackend>;
 mod production {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
+    use std::sync::Arc;
     use std::time::Duration;
 
     use futures_util::StreamExt;
     use mxcat_matrix::adapter::MatrixAdapter;
     use mxcat_matrix::identity::{
-        DeviceDirectory, DeviceId as MatrixDeviceId, DeviceKey, UserId, VerificationState,
+        Credentials as MatrixCredentials, DeviceDirectory, DeviceId as MatrixDeviceId, DeviceKey,
+        UserId, VerificationState,
     };
     use mxcat_matrix::privacy::PrivacyGuard;
-    use mxcat_matrix::sdk::{SdkConfig, SdkMatrix, map_to_device_message};
+    use mxcat_matrix::sdk::{
+        RefreshClass, SdkConfig, SdkError, SdkMatrix, SdkSessionInfo, map_to_device_message,
+    };
     use mxcat_matrix::signaling::{
         EVENT_TYPE_ENROLLMENT, EVENT_TYPE_SIGNAL, EventFamily, IncomingTransportEvent,
         ProtocolEnvelope, ProtocolKind, SignalingService,
@@ -370,17 +604,18 @@ mod production {
     use mxcat_matrix::turn::TurnCredentials as MatrixTurnCredentials;
     use mxcat_protocol::{EnrollmentMessage, Message};
     use serde_json::{Map, Value};
-    use tokio::sync::{Mutex, mpsc};
+    use tokio::sync::{Mutex, mpsc, oneshot};
 
     use super::{
         BackendFuture, DirectoryDevice, InboundEnrollment, InboundEvent, InboundProtocol,
-        LoginStart, OwnIdentity,
+        LoginConfirmation, LoginPollOutcome, LoginStart, LoginStartRequest, OwnIdentity,
+        RefreshOutcome, RestoreSessionRequest,
     };
     use crate::engine::EngineError;
-    use crate::store::{ApprovalState, StoredCredentials};
+    use crate::store::{ApprovalState, CREDENTIALS_SCHEMA_VERSION, SecretText, StoredCredentials};
 
     struct LiveState {
-        sdk: SdkMatrix,
+        sdk: Arc<SdkMatrix>,
         own_user: UserId,
         own_device: MatrixDeviceId,
         own_key: Option<DeviceKey>,
@@ -395,12 +630,23 @@ mod production {
         passphrase: String,
     }
 
+    struct ProductionPendingLogin {
+        sdk: Arc<SdkMatrix>,
+        expected_user: UserId,
+        expected_device: Option<MatrixDeviceId>,
+        receiver: oneshot::Receiver<Result<SdkSessionInfo, SdkError>>,
+        task: tokio::task::JoinHandle<()>,
+        expires_at_ms: u64,
+        homeserver: String,
+    }
+
     pub struct ProductionInner {
         state: Mutex<Option<LiveState>>,
         login_store: Mutex<Option<LoginStoreConfig>>,
-        pending_login: Mutex<Option<mxcat_matrix::sdk::SdkDeviceCodeLogin>>,
+        pending_login: Mutex<Option<ProductionPendingLogin>>,
         inbound_rx: Mutex<Option<mpsc::Receiver<IncomingTransportEvent>>>,
         inbound_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+        refresh_lock: tokio::sync::Mutex<()>,
     }
 
     impl ProductionInner {
@@ -411,6 +657,7 @@ mod production {
                 pending_login: Mutex::new(None),
                 inbound_rx: Mutex::new(None),
                 inbound_task: Mutex::new(None),
+                refresh_lock: tokio::sync::Mutex::new(()),
             }
         }
 
@@ -423,20 +670,17 @@ mod production {
             }
         }
 
-        pub async fn connect_sdk(
-            config: SdkConfig,
+        async fn install_live(
+            &self,
+            sdk: Arc<SdkMatrix>,
             own_user: UserId,
             own_device: MatrixDeviceId,
-        ) -> Result<Self, EngineError> {
-            let sdk = SdkMatrix::connect(&config)
-                .await
-                .map_err(|err| EngineError::Backend(err.to_string()))?;
-            sdk.confirm_identity(Some(&own_user), Some(&own_device))
-                .await
-                .map_err(|err| EngineError::Backend(err.to_string()))?;
+        ) -> Result<OwnIdentity, EngineError> {
+            if let Some(task) = self.inbound_task.lock().await.take() {
+                task.abort();
+            }
             let mut directory = DeviceDirectory::new();
-            let _ = sdk
-                .refresh_device_directory(&own_user, &mut directory)
+            sdk.refresh_device_directory(&own_user, &mut directory)
                 .await
                 .map_err(|err| EngineError::Backend(err.to_string()))?;
             let own_key = directory
@@ -462,50 +706,69 @@ mod production {
             });
             let signaling = SignalingService::new(own_user.clone(), own_device.clone());
             let adapter = MatrixAdapter::with_os_random(own_user.clone(), own_device.clone(), 1);
-            Ok(Self {
-                state: Mutex::new(Some(LiveState {
-                    sdk,
-                    own_user,
-                    own_device,
-                    own_key,
-                    signaling,
-                    directory,
-                    adapter,
-                    guard: PrivacyGuard::new(),
-                })),
-                login_store: Mutex::new(None),
-                pending_login: Mutex::new(None),
-                inbound_rx: Mutex::new(Some(rx)),
-                inbound_task: Mutex::new(Some(handle)),
-            })
+            let identity = OwnIdentity {
+                user_id: own_user.as_str().to_owned(),
+                device_id: own_device.as_str().to_owned(),
+                device_key: own_key.as_ref().map(|key| key.as_str().to_owned()),
+            };
+            *self.inbound_rx.lock().await = Some(rx);
+            *self.inbound_task.lock().await = Some(handle);
+            *self.state.lock().await = Some(LiveState {
+                sdk,
+                own_user,
+                own_device,
+                own_key,
+                signaling,
+                directory,
+                adapter,
+                guard: PrivacyGuard::new(),
+            });
+            Ok(identity)
+        }
+
+        pub async fn connect_sdk(
+            config: SdkConfig,
+            own_user: UserId,
+            own_device: MatrixDeviceId,
+        ) -> Result<Self, EngineError> {
+            let sdk = SdkMatrix::connect(&config)
+                .await
+                .map_err(|err| EngineError::Backend(err.to_string()))?;
+            sdk.confirm_identity(Some(&own_user), Some(&own_device))
+                .await
+                .map_err(|err| EngineError::Backend(err.to_string()))?;
+            let inner = Self::new();
+            inner
+                .install_live(Arc::new(sdk), own_user, own_device)
+                .await?;
+            Ok(inner)
         }
 
         pub fn start_login<'a>(
             &'a self,
-            user: &'a str,
-            homeserver: Option<&'a str>,
+            request: LoginStartRequest,
         ) -> BackendFuture<'a, LoginStart> {
             Box::pin(async move {
-                let user_id = UserId::parse(user)
+                let user_id = UserId::parse(&request.user)
                     .map_err(|err| EngineError::InvalidRequest(err.to_string()))?;
-                if homeserver.is_some() {
-                    return Err(EngineError::BackendUnavailable(
-                        "explicit homeserver URL login is not wired through SdkConfig; \
-                         use well-known discovery for the account domain"
-                            .into(),
-                    ));
-                }
                 let (_, server) = user_id
                     .as_str()
                     .split_once(':')
                     .ok_or_else(|| EngineError::InvalidRequest("invalid Matrix user id".into()))?;
                 let server_name = mxcat_matrix::identity::ServerName::parse(server)
                     .map_err(|err| EngineError::InvalidRequest(err.to_string()))?;
+                let explicit = match &request.homeserver {
+                    Some(raw) => Some(super::validate_homeserver_override(&server_name, raw)?),
+                    None => None,
+                };
                 let (state_dir, passphrase) = {
                     let guard = self.login_store.lock().await;
-                    match guard.as_ref() {
-                        Some(config) => (config.state_dir.clone(), config.passphrase.clone()),
-                        None => {
+                    match (&request.state_dir, &request.passphrase, guard.as_ref()) {
+                        (Some(dir), Some(pass), _) => (dir.clone(), pass.expose().to_owned()),
+                        (_, _, Some(config)) => {
+                            (config.state_dir.clone(), config.passphrase.clone())
+                        }
+                        _ => {
                             return Err(EngineError::BackendUnavailable(
                                 "live login requires a configured secure store passphrase".into(),
                             ));
@@ -517,19 +780,232 @@ mod production {
                 let sdk = SdkMatrix::connect(&config)
                     .await
                     .map_err(|err| EngineError::Backend(err.to_string()))?;
+                if let Some(expected) = &explicit
+                    && sdk.homeserver().base_url() != expected.base_url()
+                {
+                    return Err(EngineError::BackendUnavailable(
+                        "explicit homeserver URL differs from the well-known resolution; the linked SDK adapter cannot override the resolved base URL".into(),
+                    ));
+                }
                 let pending = sdk
-                    .start_device_code_login(Some(user_id))
+                    .start_device_code_login(Some(user_id.clone()))
                     .await
                     .map_err(|err| EngineError::Backend(err.to_string()))?;
-                let verification_uri = Some(pending.verification_uri());
-                let user_code = Some(pending.user_code());
-                *self.pending_login.lock().await = Some(pending);
+                let verification_uri = pending.verification_uri();
+                let verification_uri_complete = pending.verification_uri_complete();
+                let user_code = pending.user_code();
+                let expires_in_ms = pending.expires_in_ms();
+                let device_id = pending.device_id();
+                let expected_device = MatrixDeviceId::parse(&device_id).ok();
+                let (tx, rx) = oneshot::channel();
+                let task = tokio::spawn(async move {
+                    let result = pending.finish().await;
+                    let _ = tx.send(result);
+                });
+                let sdk = Arc::new(sdk);
+                let homeserver = sdk.homeserver().base_url().to_owned();
+                let interval_ms = 5_000;
+                if let Some(old) = self.pending_login.lock().await.take() {
+                    old.task.abort();
+                }
+                *self.pending_login.lock().await = Some(ProductionPendingLogin {
+                    sdk,
+                    expected_user: user_id,
+                    expected_device,
+                    receiver: rx,
+                    task,
+                    expires_at_ms: request.now_ms.saturating_add(expires_in_ms),
+                    homeserver: homeserver.clone(),
+                });
                 Ok(LoginStart {
                     state: "device_code_pending".to_owned(),
                     credentials: None,
-                    verification_uri,
-                    user_code,
+                    verification_uri: Some(verification_uri),
+                    verification_uri_complete,
+                    user_code: Some(user_code),
+                    interval_ms: Some(interval_ms),
+                    expires_in_ms: Some(expires_in_ms),
+                    expected_device: Some(device_id),
+                    homeserver: Some(homeserver),
                 })
+            })
+        }
+
+        pub fn poll_login<'a>(&'a self, now_ms: u64) -> BackendFuture<'a, LoginPollOutcome> {
+            Box::pin(async move {
+                let mut guard = self.pending_login.lock().await;
+                let Some(pending) = guard.as_mut() else {
+                    return Ok(LoginPollOutcome::Failed("no pending login".into()));
+                };
+                if now_ms >= pending.expires_at_ms {
+                    if let Some(old) = guard.take() {
+                        old.task.abort();
+                    }
+                    return Ok(LoginPollOutcome::ExpiredToken);
+                }
+                match pending.receiver.try_recv() {
+                    Ok(Ok(info)) => {
+                        let pending = guard.take().expect("pending login present");
+                        drop(guard);
+                        let _ = pending.task.await;
+                        let own_user = info.whoami.user_id.clone();
+                        let Some(own_device) = info.whoami.device_id.clone() else {
+                            let _ = pending.sdk.logout().await;
+                            return Ok(LoginPollOutcome::AccountMismatch);
+                        };
+                        let matches = own_user == pending.expected_user
+                            && !info.whoami.is_guest
+                            && pending
+                                .expected_device
+                                .as_ref()
+                                .is_none_or(|expected| *expected == own_device);
+                        if !matches {
+                            let _ = pending.sdk.logout().await;
+                            return Ok(LoginPollOutcome::AccountMismatch);
+                        }
+                        let credentials =
+                            stored_from_sdk_session(&info, now_ms, &pending.homeserver)?;
+                        let confirmation = LoginConfirmation {
+                            user_id: own_user.as_str().to_owned(),
+                            device_id: own_device.as_str().to_owned(),
+                            is_guest: info.whoami.is_guest,
+                        };
+                        self.install_live(pending.sdk.clone(), own_user, own_device)
+                            .await?;
+                        Ok(LoginPollOutcome::Success {
+                            confirmation,
+                            credentials,
+                        })
+                    }
+                    Ok(Err(err)) => {
+                        if let Some(pending) = guard.take() {
+                            pending.task.abort();
+                        }
+                        Ok(match err {
+                            SdkError::LoginDenied => LoginPollOutcome::AccessDenied,
+                            SdkError::LoginExpired => LoginPollOutcome::ExpiredToken,
+                            SdkError::AccountMismatch => LoginPollOutcome::AccountMismatch,
+                            SdkError::PrivacyRoomContentInStore => LoginPollOutcome::Failed(
+                                "stored session contains room content; login cancelled".into(),
+                            ),
+                            other => LoginPollOutcome::Failed(other.to_string()),
+                        })
+                    }
+                    Err(oneshot::error::TryRecvError::Empty) => Ok(LoginPollOutcome::Pending),
+                    Err(oneshot::error::TryRecvError::Closed) => {
+                        if let Some(pending) = guard.take() {
+                            pending.task.abort();
+                        }
+                        Ok(LoginPollOutcome::Failed(
+                            "login task ended without a result".into(),
+                        ))
+                    }
+                }
+            })
+        }
+
+        pub fn cancel_login<'a>(&'a self) -> BackendFuture<'a, ()> {
+            Box::pin(async move {
+                if let Some(pending) = self.pending_login.lock().await.take() {
+                    pending.task.abort();
+                    let _ = pending.task.await;
+                }
+                Ok(())
+            })
+        }
+
+        pub fn restore_session<'a>(
+            &'a self,
+            request: RestoreSessionRequest,
+        ) -> BackendFuture<'a, Option<OwnIdentity>> {
+            Box::pin(async move {
+                let Some(state_dir) = request.state_dir.clone() else {
+                    return Ok(None);
+                };
+                let Some(passphrase) = request.passphrase.clone() else {
+                    return Ok(None);
+                };
+                let stored = request.credentials;
+                let matrix_credentials = sdk_credentials_from_stored(&stored)?;
+                let (_, server) = stored
+                    .user_id
+                    .split_once(':')
+                    .ok_or_else(|| EngineError::InvalidRequest("invalid Matrix user id".into()))?;
+                let server_name = mxcat_matrix::identity::ServerName::parse(server)
+                    .map_err(|err| EngineError::InvalidRequest(err.to_string()))?;
+                let config = SdkConfig::new(server_name, state_dir, passphrase.expose())
+                    .map_err(|err| EngineError::Backend(err.to_string()))?;
+                let sdk = SdkMatrix::connect(&config)
+                    .await
+                    .map_err(|err| EngineError::Backend(err.to_string()))?;
+                sdk.restore_oauth_session(&matrix_credentials)
+                    .await
+                    .map_err(|err| match err {
+                        SdkError::AccountMismatch
+                        | SdkError::NotLoggedIn
+                        | SdkError::MalformedSession => EngineError::LoginRequired(
+                            "stored Matrix session cannot be restored; run mxcat login".into(),
+                        ),
+                        other => EngineError::Backend(other.to_string()),
+                    })?;
+                let expected_user = UserId::parse(&stored.user_id)
+                    .map_err(|err| EngineError::InvalidRequest(err.to_string()))?;
+                let expected_device = MatrixDeviceId::parse(&stored.device_id)
+                    .map_err(|err| EngineError::InvalidRequest(err.to_string()))?;
+                sdk.confirm_identity(Some(&expected_user), Some(&expected_device))
+                    .await
+                    .map_err(|err| EngineError::Backend(err.to_string()))?;
+                let identity = self
+                    .install_live(Arc::new(sdk), expected_user, expected_device)
+                    .await?;
+                Ok(Some(identity))
+            })
+        }
+
+        pub fn refresh_session<'a>(&'a self, now_ms: u64) -> BackendFuture<'a, RefreshOutcome> {
+            Box::pin(async move {
+                let _guard = self.refresh_lock.lock().await;
+                let sdk = {
+                    let guard = self.state.lock().await;
+                    guard.as_ref().map(|live| live.sdk.clone())
+                };
+                let Some(sdk) = sdk else {
+                    return Err(EngineError::BackendUnavailable(
+                        "no live Matrix session is attached".into(),
+                    ));
+                };
+                match sdk
+                    .refresh_oauth_session_async(now_ms)
+                    .await
+                    .map_err(|err| EngineError::Backend(err.to_string()))?
+                {
+                    Ok(credentials) => {
+                        let confirmation = LoginConfirmation {
+                            user_id: credentials.user_id.as_str().to_owned(),
+                            device_id: credentials.device_id.as_str().to_owned(),
+                            is_guest: false,
+                        };
+                        let stored = stored_from_matrix_credentials(credentials, now_ms)?;
+                        Ok(RefreshOutcome::Refreshed {
+                            confirmation,
+                            credentials: stored,
+                        })
+                    }
+                    Err(RefreshClass::Terminal(reason)) => {
+                        if let Some(task) = self.inbound_task.lock().await.take() {
+                            task.abort();
+                        }
+                        *self.inbound_rx.lock().await = None;
+                        let live = self.state.lock().await.take();
+                        if let Some(live) = live {
+                            let _ = live.sdk.logout().await;
+                        }
+                        Ok(RefreshOutcome::Terminal { message: reason })
+                    }
+                    Err(RefreshClass::Transient(reason)) => {
+                        Ok(RefreshOutcome::Transient { message: reason })
+                    }
+                }
             })
         }
 
@@ -658,8 +1134,6 @@ mod production {
                         }
                     };
                     if event.event_type == EVENT_TYPE_ENROLLMENT {
-                        // Enrollment protocol/schema live bridging is not wired in
-                        // this slice; never downgrade to plaintext or rooms.
                         tracing::debug!("quarantined live enrollment event without handler");
                         continue;
                     }
@@ -816,7 +1290,80 @@ mod production {
             {
                 task.abort();
             }
+            if let Ok(mut slot) = self.pending_login.try_lock()
+                && let Some(pending) = slot.take()
+            {
+                pending.task.abort();
+            }
         }
+    }
+
+    fn stored_from_sdk_session(
+        info: &SdkSessionInfo,
+        now_ms: u64,
+        homeserver: &str,
+    ) -> Result<StoredCredentials, EngineError> {
+        let credentials = &info.credentials;
+        let stored = StoredCredentials {
+            schema_version: CREDENTIALS_SCHEMA_VERSION,
+            user_id: credentials.user_id.as_str().to_owned(),
+            device_id: credentials.device_id.as_str().to_owned(),
+            homeserver: homeserver.to_owned(),
+            access_token: SecretText::new(credentials.access_token.clone()),
+            refresh_token: credentials
+                .refresh_token
+                .as_ref()
+                .map(|token| SecretText::new(token.clone())),
+            oauth_session_json: credentials
+                .oauth_session_json
+                .as_ref()
+                .map(|session| SecretText::new(session.clone())),
+            saved_at_ms: now_ms,
+        };
+        stored.validate().map_err(EngineError::Storage)?;
+        Ok(stored)
+    }
+
+    fn stored_from_matrix_credentials(
+        credentials: MatrixCredentials,
+        now_ms: u64,
+    ) -> Result<StoredCredentials, EngineError> {
+        let stored = StoredCredentials {
+            schema_version: CREDENTIALS_SCHEMA_VERSION,
+            user_id: credentials.user_id.as_str().to_owned(),
+            device_id: credentials.device_id.as_str().to_owned(),
+            homeserver: credentials.homeserver,
+            access_token: SecretText::new(credentials.access_token),
+            refresh_token: credentials.refresh_token.map(SecretText::new),
+            oauth_session_json: credentials.oauth_session_json.map(SecretText::new),
+            saved_at_ms: now_ms,
+        };
+        stored.validate().map_err(EngineError::Storage)?;
+        Ok(stored)
+    }
+
+    fn sdk_credentials_from_stored(
+        stored: &StoredCredentials,
+    ) -> Result<MatrixCredentials, EngineError> {
+        let session = stored.oauth_session_json.as_ref().ok_or_else(|| {
+            EngineError::LoginRequired(
+                "stored credentials lack an OAuth session; run mxcat login".into(),
+            )
+        })?;
+        Ok(MatrixCredentials {
+            user_id: UserId::parse(&stored.user_id)
+                .map_err(|err| EngineError::InvalidRequest(err.to_string()))?,
+            device_id: MatrixDeviceId::parse(&stored.device_id)
+                .map_err(|err| EngineError::InvalidRequest(err.to_string()))?,
+            homeserver: stored.homeserver.clone(),
+            access_token: stored.access_token.expose().to_owned(),
+            refresh_token: stored
+                .refresh_token
+                .as_ref()
+                .map(|token| token.expose().to_owned()),
+            oauth_session_json: Some(session.expose().to_owned()),
+            saved_at_ms: stored.saved_at_ms,
+        })
     }
 
     fn kind_name(kind: ProtocolKind) -> &'static str {
@@ -870,7 +1417,6 @@ mod production {
         Message::from_json_bytes(&bytes).map_err(|err| EngineError::Protocol(err.to_string()))
     }
 
-    // Keep the unused imports compile-checked without changing the trait surface.
     #[allow(dead_code)]
     fn _assert_types(_: &StoredCredentials, _: &InboundEnrollment, _: &IncomingTransportEvent) {}
 }

@@ -34,6 +34,9 @@ pub const DEFAULT_PROFILE: &str = "default";
 pub const MAX_PROFILE_NAME_LEN: usize = 63;
 /// State schema version understood by this runtime.
 pub const STATE_SCHEMA_VERSION: u32 = 1;
+/// Credential record schema version. Version 1 records without SDK OAuth
+/// state remain readable for migration; new records persist version 2.
+pub const CREDENTIALS_SCHEMA_VERSION: u32 = 2;
 /// Encrypted credentials entry name.
 pub const CREDENTIALS_ENTRY: &str = "credentials";
 /// Approval metadata file name.
@@ -88,6 +91,12 @@ pub enum StoreError {
     /// Policy requires an unsupported authorization method.
     #[error("unsupported stored policy method")]
     UnsupportedPolicy,
+    /// Encrypted credentials exist but the profile key has not been unlocked.
+    #[error("profile store is locked; passphrase required")]
+    Locked,
+    /// The supplied passphrase could not unlock the encrypted profile store.
+    #[error("profile store passphrase was rejected")]
+    UnlockFailed,
     /// Platform lacks the required safe primitives.
     #[error("this platform is unsupported")]
     UnsupportedPlatform,
@@ -665,6 +674,9 @@ pub struct StoredCredentials {
     /// Optional refresh token (secret).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_token: Option<SecretText>,
+    /// Serialized Matrix SDK OAuth session (contains tokens; secret).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_session_json: Option<SecretText>,
     /// Saved wall time in milliseconds.
     pub saved_at_ms: u64,
 }
@@ -678,6 +690,7 @@ impl fmt::Debug for StoredCredentials {
             .field("homeserver", &self.homeserver)
             .field("access_token", &self.access_token)
             .field("refresh_token", &self.refresh_token)
+            .field("oauth_session_json", &self.oauth_session_json)
             .field("saved_at_ms", &self.saved_at_ms)
             .finish()
     }
@@ -686,7 +699,9 @@ impl fmt::Debug for StoredCredentials {
 impl StoredCredentials {
     /// Validate schema and required non-secret fields.
     pub fn validate(&self) -> Result<(), StoreError> {
-        if self.schema_version != STATE_SCHEMA_VERSION {
+        if self.schema_version != STATE_SCHEMA_VERSION
+            && self.schema_version != CREDENTIALS_SCHEMA_VERSION
+        {
             return Err(StoreError::UnsupportedSchema(self.schema_version));
         }
         if self.user_id.is_empty()
@@ -695,11 +710,33 @@ impl StoredCredentials {
             || self.device_id.len() > 255
             || self.homeserver.is_empty()
             || self.homeserver.len() > 512
+            || !self.homeserver.starts_with("https://")
             || self.access_token.is_empty()
         {
             return Err(StoreError::InvalidMetadata("credentials fields"));
         }
+        if self.oauth_session_json.as_ref().is_some_and(|session| {
+            session.expose().is_empty() || session.expose().len() > 1_048_576
+        }) {
+            return Err(StoreError::InvalidMetadata("credentials OAuth session"));
+        }
         Ok(())
+    }
+
+    /// Whether this record carries the SDK OAuth session needed for restore.
+    #[must_use]
+    pub fn has_oauth_session(&self) -> bool {
+        self.oauth_session_json
+            .as_ref()
+            .is_some_and(|session| !session.is_empty())
+    }
+
+    /// Return a copy normalized to the current credential schema version.
+    #[must_use]
+    pub fn normalized(&self) -> Self {
+        let mut value = self.clone();
+        value.schema_version = CREDENTIALS_SCHEMA_VERSION;
+        value
     }
 }
 
@@ -891,6 +928,22 @@ pub trait SecretKeyProvider: Send + Sync {
     /// Derive 64 bytes of key material (encryption key + MAC key) for a
     /// 16-byte salt.
     fn derive_keys(&self, salt: &[u8; 16], out: &mut [u8; 64]) -> Result<(), StoreError>;
+
+    /// Install a passphrase into a deferred provider. Static providers return
+    /// an error; callers must not fall back to plaintext.
+    fn unlock(&self, _passphrase: &str) -> Result<(), StoreError> {
+        Err(StoreError::KeyProviderUnavailable(
+            "key provider does not support runtime unlock".into(),
+        ))
+    }
+
+    /// Remove any installed runtime passphrase.
+    fn lock(&self) {}
+
+    /// Whether a deferred provider currently holds key material.
+    fn is_unlocked(&self) -> bool {
+        true
+    }
 }
 
 /// Production passphrase-backed key provider.
@@ -928,6 +981,89 @@ impl fmt::Debug for PassphraseKeyProvider {
     }
 }
 
+/// Deferred passphrase provider for a long-lived daemon. The daemon starts
+/// locked so a profile with encrypted credentials can be opened and unlocked
+/// over the peer-verified local IPC channel instead of taking the passphrase
+/// from argv or the environment.
+pub struct UnlockablePassphraseKeyProvider {
+    inner: std::sync::RwLock<Option<MatrixPassphrase>>,
+    iterations: Option<u32>,
+}
+
+impl Default for UnlockablePassphraseKeyProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UnlockablePassphraseKeyProvider {
+    /// Creates a locked provider that will use production PBKDF2 iterations.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            inner: std::sync::RwLock::new(None),
+            iterations: None,
+        }
+    }
+
+    /// Creates a locked provider with an explicit fixture iteration count.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_iterations(iterations: u32) -> Self {
+        Self {
+            inner: std::sync::RwLock::new(None),
+            iterations: Some(iterations),
+        }
+    }
+
+    fn build(&self, passphrase: &str) -> Result<MatrixPassphrase, StoreError> {
+        match self.iterations {
+            Some(iterations) => MatrixPassphrase::with_iterations(passphrase, iterations),
+            None => MatrixPassphrase::new(passphrase),
+        }
+        .map_err(|err| StoreError::KeyProviderUnavailable(err.to_string()))
+    }
+}
+
+impl SecretKeyProvider for UnlockablePassphraseKeyProvider {
+    fn derive_keys(&self, salt: &[u8; 16], out: &mut [u8; 64]) -> Result<(), StoreError> {
+        let guard = self.inner.read().expect("passphrase provider lock");
+        let Some(inner) = guard.as_ref() else {
+            return Err(StoreError::KeyProviderUnavailable(
+                "profile store is locked; passphrase required".into(),
+            ));
+        };
+        MatrixKeyProvider::derive_keys(inner, salt, out)
+            .map_err(|err| StoreError::KeyProviderUnavailable(err.to_string()))
+    }
+
+    fn unlock(&self, passphrase: &str) -> Result<(), StoreError> {
+        let provider = self.build(passphrase)?;
+        let mut guard = self.inner.write().expect("passphrase provider lock");
+        *guard = Some(provider);
+        Ok(())
+    }
+
+    fn lock(&self) {
+        if let Ok(mut guard) = self.inner.write() {
+            *guard = None;
+        }
+    }
+
+    fn is_unlocked(&self) -> bool {
+        self.inner
+            .read()
+            .expect("passphrase provider lock")
+            .is_some()
+    }
+}
+
+impl fmt::Debug for UnlockablePassphraseKeyProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("UnlockablePassphraseKeyProvider(<redacted>)")
+    }
+}
+
 struct KeyBridge(Arc<dyn SecretKeyProvider>);
 
 impl MatrixKeyProvider for KeyBridge {
@@ -955,6 +1091,19 @@ pub trait StateStore: Send + Sync {
     fn load_service_policies(&self) -> Result<ServicePolicyState, StoreError>;
     /// Insert or replace one service policy record.
     fn save_service_policy(&self, record: &ServicePolicyRecord) -> Result<(), StoreError>;
+    /// Unlock a deferred key provider with a passphrase and verify that any
+    /// existing encrypted credentials decrypt. Wrong passphrases fail closed.
+    fn unlock(&self, _passphrase: &str) -> Result<(), StoreError> {
+        Err(StoreError::KeyProviderUnavailable(
+            "profile store does not support runtime unlock".into(),
+        ))
+    }
+    /// Lock any runtime-installed key material.
+    fn lock(&self) {}
+    /// Whether encrypted credentials exist but cannot be decrypted yet.
+    fn is_locked(&self) -> bool {
+        false
+    }
     /// Consolidate restored state at daemon startup.
     fn load_restored(&self) -> Result<RestoredState, StoreError> {
         Ok(RestoredState {
@@ -970,7 +1119,7 @@ pub struct ProfileStateStore {
     paths: ProfilePaths,
     root: PathBuf,
     secrets: EncryptedFileStore<KeyBridge>,
-    _key_provider: Arc<dyn SecretKeyProvider>,
+    key_provider: Arc<dyn SecretKeyProvider>,
 }
 
 impl fmt::Debug for ProfileStateStore {
@@ -997,7 +1146,7 @@ impl ProfileStateStore {
             paths: paths.clone(),
             root: paths.profile_state_dir.clone(),
             secrets,
-            _key_provider: key_provider,
+            key_provider,
         })
     }
 
@@ -1009,6 +1158,23 @@ impl ProfileStateStore {
     /// Store root directory.
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    fn read_credentials_raw(&self) -> Result<Option<StoredCredentials>, StoreError> {
+        let Some(bytes) = self.secrets.load(CREDENTIALS_ENTRY)? else {
+            return Ok(None);
+        };
+        let credentials: StoredCredentials =
+            serde_json::from_slice(&bytes).map_err(|_| StoreError::Corrupt)?;
+        credentials.validate()?;
+        Ok(Some(credentials))
+    }
+
+    fn credential_file_exists(&self) -> bool {
+        match fs::symlink_metadata(self.root.join("credentials.enc")) {
+            Ok(meta) => !meta.is_dir(),
+            Err(_) => false,
+        }
     }
 
     fn approvals_path(&self) -> PathBuf {
@@ -1036,20 +1202,41 @@ impl ProfileStateStore {
 
 impl StateStore for ProfileStateStore {
     fn load_credentials(&self) -> Result<Option<StoredCredentials>, StoreError> {
-        let Some(bytes) = self.secrets.load(CREDENTIALS_ENTRY)? else {
+        if self.is_locked() {
             return Ok(None);
-        };
-        let credentials: StoredCredentials =
-            serde_json::from_slice(&bytes).map_err(|_| StoreError::Corrupt)?;
-        credentials.validate()?;
-        Ok(Some(credentials))
+        }
+        self.read_credentials_raw()
     }
 
     fn save_credentials(&self, credentials: &StoredCredentials) -> Result<(), StoreError> {
+        let credentials = credentials.normalized();
         credentials.validate()?;
-        let bytes = serde_json::to_vec(credentials).map_err(|_| StoreError::Corrupt)?;
+        let bytes = serde_json::to_vec(&credentials).map_err(|_| StoreError::Corrupt)?;
         self.secrets.save(CREDENTIALS_ENTRY, &bytes)?;
         Ok(())
+    }
+
+    fn unlock(&self, passphrase: &str) -> Result<(), StoreError> {
+        self.key_provider.unlock(passphrase)?;
+        if self.credential_file_exists() {
+            match self.read_credentials_raw() {
+                Ok(_) => Ok(()),
+                Err(_) => {
+                    self.key_provider.lock();
+                    Err(StoreError::UnlockFailed)
+                }
+            }
+        } else {
+            Ok(())
+        }
+    }
+
+    fn lock(&self) {
+        self.key_provider.lock();
+    }
+
+    fn is_locked(&self) -> bool {
+        self.credential_file_exists() && !self.key_provider.is_unlocked()
     }
 
     fn delete_credentials(&self) -> Result<(), StoreError> {
