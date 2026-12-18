@@ -1,0 +1,30 @@
+# SPDX-FileCopyrightText: 2026 mxcat contributors
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "mxcat-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[lib]
+name = "mxcat_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mxcat"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+mxcat-core = { path = "../mxcat-core" }
+mxcat-protocol = { path = "../mxcat-protocol" }
+mxcat-runtime = { path = "../mxcat-runtime" }
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

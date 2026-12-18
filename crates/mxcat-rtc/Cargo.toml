@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: 2026 mxcat contributors
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "mxcat-rtc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+webrtc-backend = ["dep:webrtc"]
+
+[dependencies]
+bytes.workspace = true
+mxcat-core = { path = "../mxcat-core" }
+thiserror.workspace = true
+tracing.workspace = true
+webrtc = { workspace = true, optional = true }

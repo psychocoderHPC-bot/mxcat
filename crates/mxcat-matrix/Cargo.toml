@@ -1,0 +1,20 @@
+# SPDX-FileCopyrightText: 2026 mxcat contributors
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "mxcat-matrix"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+sdk = ["dep:matrix-sdk"]
+
+[dependencies]
+matrix-sdk = { workspace = true, optional = true }
+mxcat-core = { path = "../mxcat-core" }
+thiserror.workspace = true
+tracing.workspace = true

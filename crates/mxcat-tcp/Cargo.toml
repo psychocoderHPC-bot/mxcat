@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: 2026 mxcat contributors
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "mxcat-tcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+bytes.workspace = true
+mxcat-core = { path = "../mxcat-core" }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "net"] }
+tokio-util = { workspace = true, features = ["rt"] }
+tracing.workspace = true

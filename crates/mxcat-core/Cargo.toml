@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: 2026 mxcat contributors
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "mxcat-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+mxcat-protocol = { path = "../mxcat-protocol" }
+serde.workspace = true
+thiserror.workspace = true

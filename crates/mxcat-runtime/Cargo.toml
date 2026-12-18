@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: 2026 mxcat contributors
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "mxcat-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+mxcat-core = { path = "../mxcat-core" }
+mxcat-matrix = { path = "../mxcat-matrix" }
+mxcat-protocol = { path = "../mxcat-protocol" }
+mxcat-rtc = { path = "../mxcat-rtc" }
+mxcat-tcp = { path = "../mxcat-tcp" }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "signal", "time"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true

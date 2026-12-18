@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: 2026 mxcat contributors
+# SPDX-License-Identifier: MPL-2.0
+
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]
