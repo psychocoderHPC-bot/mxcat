@@ -279,6 +279,9 @@ async fn run_client_action(action: Action, settings: ResolvedSettings, output: O
         Action::Revoke { device } => {
             send_single(&mut client, IpcRequest::Revoke { device }, &output).await
         }
+        Action::Verify { device } => {
+            run_verify(&mut client, device, &output, settings.log.quiet).await
+        }
         Action::Discover(spec) => {
             let request = IpcRequest::Discover {
                 name: spec
@@ -527,6 +530,257 @@ async fn run_login(
                 let event = render::error_event_from_ipc(&error);
                 return write_stderr_error(output, &event);
             }
+        }
+    }
+}
+
+const VERIFY_POLL_INTERVAL_MS: u64 = 200;
+
+fn verification_waiting_message(state: &str) -> String {
+    match state {
+        "requested" => {
+            "waiting for verification request to be accepted on the other device".to_owned()
+        }
+        "accepted" => {
+            "verification request accepted on the other device; waiting for SAS symbols".to_owned()
+        }
+        "confirmed" => {
+            "SAS symbols confirmed; waiting for the other device to complete verification"
+                .to_owned()
+        }
+        "done" => "verification completed".to_owned(),
+        other => format!("verification state {other}"),
+    }
+}
+
+async fn cancel_verification(client: &mut IpcClient, device: &str) {
+    let _ = tokio::time::timeout(
+        Duration::from_secs(1),
+        client.call(IpcRequest::VerifyCancel {
+            device: device.to_owned(),
+        }),
+    )
+    .await;
+}
+
+fn interrupted_verification(output: &Output) -> i32 {
+    let mut event = ErrorEvent::new("INTERRUPTED", "verification cancelled");
+    event.exit_status = EXIT_INTERRUPTED;
+    write_stderr_error(output, &event)
+}
+
+fn interactive_required(output: &Output, detail: &str) -> i32 {
+    let event = ErrorEvent::new(
+        "VERIFICATION_INTERACTIVE_REQUIRED",
+        format!("{detail}; refusing to auto-confirm outside a controlling terminal"),
+    );
+    write_stderr_error(output, &event)
+}
+
+fn emit_verify_waiting(output: &Output, state: &str) -> i32 {
+    let event = ResultEvent::new("verify_waiting", verification_waiting_message(state));
+    let text = output.result_text(&event);
+    match emit_stdout(output, &text) {
+        Ok(()) => EXIT_SUCCESS,
+        Err(error) => write_stderr_error(output, &error),
+    }
+}
+
+async fn run_verify(client: &mut IpcClient, device: String, output: &Output, quiet: bool) -> i32 {
+    let start = match call_with_unlock(
+        client,
+        IpcRequest::Verify {
+            device: device.clone(),
+        },
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => {
+            let event = render::error_event_from_ipc(&error);
+            return write_stderr_error(output, &event);
+        }
+    };
+    let mut last_state = match &start {
+        IpcResult::VerifyWaiting { state, .. } => {
+            if !quiet {
+                let status = emit_verify_waiting(output, state);
+                if status != EXIT_SUCCESS {
+                    return status;
+                }
+            }
+            Some(state.clone())
+        }
+        other => return emit_outcome(output, render::render_ipc_result((*other).clone())),
+    };
+    let has_tty = client::controlling_tty_available();
+    let mut signals = ForegroundSignals::install();
+    let mut prompted = false;
+    loop {
+        let poll_result = tokio::select! {
+            () = signals.recv() => {
+                cancel_verification(client, &device).await;
+                return interrupted_verification(output);
+            }
+            result = call_with_unlock(
+                client,
+                IpcRequest::VerifyPoll {
+                    device: device.clone(),
+                    include_symbols: has_tty,
+                },
+            ) => result,
+        };
+        let poll = match poll_result {
+            Ok(result) => result,
+            Err(error) => {
+                let event = render::error_event_from_ipc(&error);
+                return write_stderr_error(output, &event);
+            }
+        };
+        match poll {
+            IpcResult::VerifyWaiting { state, .. } => {
+                if last_state.as_deref() != Some(state.as_str()) {
+                    if !quiet {
+                        let status = emit_verify_waiting(output, &state);
+                        if status != EXIT_SUCCESS {
+                            return status;
+                        }
+                    }
+                    last_state = Some(state);
+                }
+            }
+            IpcResult::VerifyPromptReady { .. } => {
+                return interactive_required(
+                    output,
+                    "SAS symbols require interactive confirmation on the controlling terminal",
+                );
+            }
+            IpcResult::VerifyPrompt {
+                emojis, decimals, ..
+            } => {
+                if prompted {
+                    continue;
+                }
+                if !quiet {
+                    let event = ResultEvent::new(
+                        "verify_prompt",
+                        format!(
+                            "SAS symbols are ready for device {device}; compare them on the controlling terminal and confirm"
+                        ),
+                    );
+                    let text = output.result_text(&event);
+                    if let Err(error) = emit_stdout(output, &text) {
+                        return write_stderr_error(output, &error);
+                    }
+                }
+                let Some(preamble) = render::format_sas_prompt(&emojis, &decimals) else {
+                    let event = ErrorEvent::new(
+                        "VERIFICATION_UNSUPPORTED",
+                        "SAS symbols returned an unexpected number of values",
+                    );
+                    return write_stderr_error(output, &event);
+                };
+                let tty_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let tty_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let (prompt_tx, mut prompt_rx) = tokio::sync::oneshot::channel();
+                {
+                    let preamble = preamble.clone();
+                    let cancel_flag = tty_cancel.clone();
+                    let done_flag = tty_done.clone();
+                    tokio::spawn(async move {
+                        let result =
+                            client::prompt_verify_confirmation(&preamble, cancel_flag).await;
+                        done_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        let _ = prompt_tx.send(result);
+                    });
+                }
+                let answer = tokio::select! {
+                    result = &mut prompt_rx => match result {
+                        Ok(result) => result,
+                        Err(_) => Err(io::Error::other("confirmation prompt stopped")),
+                    },
+                    () = signals.recv() => {
+                        tty_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                        for _ in 0..20 {
+                            if tty_done.load(std::sync::atomic::Ordering::SeqCst) {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        cancel_verification(client, &device).await;
+                        return interrupted_verification(output);
+                    }
+                };
+                let confirm = match answer {
+                    Ok(Some(answer)) => answer,
+                    Ok(None) => {
+                        return interactive_required(
+                            output,
+                            "a controlling terminal is required to compare SAS symbols",
+                        );
+                    }
+                    Err(error) => {
+                        return interactive_required(
+                            output,
+                            &format!("failed to read SAS confirmation: {}", error.kind()),
+                        );
+                    }
+                };
+                prompted = true;
+                let response_result = tokio::select! {
+                    () = signals.recv() => {
+                        cancel_verification(client, &device).await;
+                        return interrupted_verification(output);
+                    }
+                    result = call_with_unlock(
+                        client,
+                        IpcRequest::VerifyRespond {
+                            device: device.clone(),
+                            confirm,
+                        },
+                    ) => result,
+                };
+                let response = match response_result {
+                    Ok(result) => result,
+                    Err(error) => {
+                        let event = render::error_event_from_ipc(&error);
+                        return write_stderr_error(output, &event);
+                    }
+                };
+                if let IpcResult::VerifyWaiting { state, .. } = &response {
+                    if last_state.as_deref() != Some(state.as_str()) {
+                        if !quiet {
+                            let status = emit_verify_waiting(output, state);
+                            if status != EXIT_SUCCESS {
+                                return status;
+                            }
+                        }
+                        last_state = Some(state.clone());
+                    }
+                } else {
+                    return emit_outcome(output, render::render_ipc_result(response));
+                }
+            }
+            IpcResult::VerifyCompleted { device } => {
+                return emit_outcome(
+                    output,
+                    render::render_ipc_result(IpcResult::VerifyCompleted { device }),
+                );
+            }
+            IpcResult::VerifyCancelled { device } => {
+                return emit_outcome(
+                    output,
+                    render::render_ipc_result(IpcResult::VerifyCancelled { device }),
+                );
+            }
+            other => return emit_outcome(output, render::render_ipc_result(other)),
+        }
+        tokio::select! {
+            () = signals.recv() => {
+                cancel_verification(client, &device).await;
+                return interrupted_verification(output);
+            }
+            () = tokio::time::sleep(Duration::from_millis(VERIFY_POLL_INTERVAL_MS)) => {}
         }
     }
 }

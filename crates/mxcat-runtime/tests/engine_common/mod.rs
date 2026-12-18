@@ -32,8 +32,9 @@ use mxcat_runtime::store::{ApprovalState, ApprovedDevice, StoredCredentials};
 use mxcat_runtime::{
     DirectoryDevice, EngineError, InboundEnrollment, InboundEvent, InboundProtocol, LoginStart,
     LoginStartRequest, MatrixBackend, OwnIdentity, PathEnv, ProfilePaths, ProfileStateStore,
-    RtcBackend, RtcChannel, RtcPeer, RtcRole, RtcSessionRequest, SecretKeyProvider, StateStore,
-    StoreError, TurnCredentialsLease,
+    RtcBackend, RtcChannel, RtcPeer, RtcRole, RtcSessionRequest, SasEmojiPrompt, SasPrompt,
+    SecretKeyProvider, StateStore, StoreError, TurnCredentialsLease, VerificationCancelKind,
+    VerificationSnapshot, VerificationStatus,
 };
 use mxcat_runtime::{SecretText, ServicePolicyRecord};
 use tokio::sync::mpsc;
@@ -186,6 +187,19 @@ pub struct LoopbackHub {
     inner: Mutex<HubState>,
 }
 
+#[derive(Clone, Debug)]
+pub enum LoopbackVerificationStartError {
+    Unsupported(String),
+    Denied(String),
+    Backend(String),
+}
+
+struct LoopbackVerification {
+    device: String,
+    status: VerificationStatus,
+    poll_script: VecDeque<VerificationStatus>,
+}
+
 struct HubState {
     inboxes: BTreeMap<String, mpsc::UnboundedSender<InboundEvent>>,
     devices: BTreeMap<String, LoopbackDevice>,
@@ -200,6 +214,14 @@ struct HubState {
     enrollment_sent: Vec<(String, String, EnrollmentMessage)>,
     synced_approvals: Vec<(String, ApprovalState)>,
     path_kind_errors: BTreeMap<String, String>,
+    verifications: BTreeMap<String, LoopbackVerification>,
+    verification_scripts: BTreeMap<String, VecDeque<VerificationStatus>>,
+    verification_start_errors: BTreeMap<String, LoopbackVerificationStartError>,
+    verification_confirm_calls: BTreeMap<String, usize>,
+    verification_mismatch_calls: BTreeMap<String, usize>,
+    verification_cancel_calls: BTreeMap<String, usize>,
+    verification_counter: u64,
+    list_devices_calls: usize,
 }
 
 impl LoopbackHub {
@@ -219,6 +241,14 @@ impl LoopbackHub {
                 enrollment_sent: Vec::new(),
                 synced_approvals: Vec::new(),
                 path_kind_errors: BTreeMap::new(),
+                verifications: BTreeMap::new(),
+                verification_scripts: BTreeMap::new(),
+                verification_start_errors: BTreeMap::new(),
+                verification_confirm_calls: BTreeMap::new(),
+                verification_mismatch_calls: BTreeMap::new(),
+                verification_cancel_calls: BTreeMap::new(),
+                verification_counter: 0,
+                list_devices_calls: 0,
             }),
         })
     }
@@ -275,6 +305,64 @@ impl LoopbackHub {
                 guard.path_kind_errors.remove(device_id);
             }
         }
+    }
+
+    pub fn script_verification_polls(
+        &self,
+        device: &str,
+        states: impl IntoIterator<Item = VerificationStatus>,
+    ) {
+        self.inner
+            .lock()
+            .unwrap()
+            .verification_scripts
+            .insert(device.to_owned(), states.into_iter().collect());
+    }
+
+    pub fn set_verification_start_error(
+        &self,
+        device: &str,
+        error: LoopbackVerificationStartError,
+    ) {
+        self.inner
+            .lock()
+            .unwrap()
+            .verification_start_errors
+            .insert(device.to_owned(), error);
+    }
+
+    pub fn verification_confirm_calls(&self, device: &str) -> usize {
+        *self
+            .inner
+            .lock()
+            .unwrap()
+            .verification_confirm_calls
+            .get(device)
+            .unwrap_or(&0)
+    }
+
+    pub fn verification_mismatch_calls(&self, device: &str) -> usize {
+        *self
+            .inner
+            .lock()
+            .unwrap()
+            .verification_mismatch_calls
+            .get(device)
+            .unwrap_or(&0)
+    }
+
+    pub fn verification_cancel_calls(&self, device: &str) -> usize {
+        *self
+            .inner
+            .lock()
+            .unwrap()
+            .verification_cancel_calls
+            .get(device)
+            .unwrap_or(&0)
+    }
+
+    pub fn list_devices_calls(&self) -> usize {
+        self.inner.lock().unwrap().list_devices_calls
     }
 
     pub fn inject_inbound_event(&self, recipient: &str, event: InboundEvent) {
@@ -465,9 +553,9 @@ impl LoopbackHub {
     }
 
     fn list_devices(&self) -> Vec<DirectoryDevice> {
-        self.inner
-            .lock()
-            .unwrap()
+        let mut guard = self.inner.lock().unwrap();
+        guard.list_devices_calls += 1;
+        guard
             .devices
             .iter()
             .map(|(device_id, device)| DirectoryDevice {
@@ -489,6 +577,42 @@ impl LoopbackHub {
 
     fn take_rtc(&self, session_id: &str) -> Option<PendingRtc> {
         self.inner.lock().unwrap().rtc_pending.remove(session_id)
+    }
+}
+
+pub fn sample_sas_prompt() -> SasPrompt {
+    SasPrompt {
+        emojis: vec![
+            SasEmojiPrompt {
+                symbol: "🐶".into(),
+                description: "Dog".into(),
+            },
+            SasEmojiPrompt {
+                symbol: "🐱".into(),
+                description: "Cat".into(),
+            },
+            SasEmojiPrompt {
+                symbol: "🦁".into(),
+                description: "Lion".into(),
+            },
+            SasEmojiPrompt {
+                symbol: "🐎".into(),
+                description: "Horse".into(),
+            },
+            SasEmojiPrompt {
+                symbol: "🦄".into(),
+                description: "Unicorn".into(),
+            },
+            SasEmojiPrompt {
+                symbol: "🐷".into(),
+                description: "Pig".into(),
+            },
+            SasEmojiPrompt {
+                symbol: "🐘".into(),
+                description: "Elephant".into(),
+            },
+        ],
+        decimals: [12345, 54321, 11111],
     }
 }
 
@@ -609,6 +733,161 @@ impl MatrixBackend for LoopbackBackend {
 
     fn own_identity(&self) -> Option<OwnIdentity> {
         Some(self.identity.clone())
+    }
+
+    fn verification_start<'a>(&'a self, device: String) -> BackendFuture<'a, VerificationSnapshot> {
+        Box::pin(async move {
+            let mut guard = self.hub.inner.lock().unwrap();
+            if device == self.identity.device_id {
+                return Err(EngineError::InvalidRequest(
+                    "cannot verify the current device itself".into(),
+                ));
+            }
+            if !guard.devices.contains_key(&device) {
+                return Err(EngineError::NotFound(
+                    "target device is not known in this account".into(),
+                ));
+            }
+            if let Some(error) = guard.verification_start_errors.get(&device).cloned() {
+                return Err(match error {
+                    LoopbackVerificationStartError::Unsupported(message) => {
+                        EngineError::VerificationUnsupported(message)
+                    }
+                    LoopbackVerificationStartError::Denied(message) => {
+                        EngineError::VerificationDenied(message)
+                    }
+                    LoopbackVerificationStartError::Backend(message) => {
+                        EngineError::Backend(message)
+                    }
+                });
+            }
+            guard.verification_counter += 1;
+            let verification_id = format!("verify-{}-{}", device, guard.verification_counter);
+            let script = guard
+                .verification_scripts
+                .remove(&device)
+                .unwrap_or_default();
+            let status = VerificationStatus::Requested;
+            guard.verifications.insert(
+                verification_id.clone(),
+                LoopbackVerification {
+                    device: device.clone(),
+                    status: status.clone(),
+                    poll_script: script,
+                },
+            );
+            Ok(VerificationSnapshot {
+                verification_id,
+                device,
+                status,
+            })
+        })
+    }
+
+    fn verification_poll<'a>(
+        &'a self,
+        verification_id: String,
+    ) -> BackendFuture<'a, VerificationSnapshot> {
+        Box::pin(async move {
+            let mut guard = self.hub.inner.lock().unwrap();
+            let record = guard
+                .verifications
+                .get_mut(&verification_id)
+                .ok_or_else(|| EngineError::NotFound("verification flow is not active".into()))?;
+            if let Some(next) = record.poll_script.pop_front() {
+                record.status = next;
+            }
+            Ok(VerificationSnapshot {
+                verification_id,
+                device: record.device.clone(),
+                status: record.status.clone(),
+            })
+        })
+    }
+
+    fn verification_confirm<'a>(
+        &'a self,
+        verification_id: String,
+    ) -> BackendFuture<'a, VerificationSnapshot> {
+        Box::pin(async move {
+            let mut guard = self.hub.inner.lock().unwrap();
+            let device = guard
+                .verifications
+                .get(&verification_id)
+                .map(|record| record.device.clone())
+                .ok_or_else(|| EngineError::NotFound("verification flow is not active".into()))?;
+            *guard
+                .verification_confirm_calls
+                .entry(device.clone())
+                .or_default() += 1;
+            let record = guard
+                .verifications
+                .get_mut(&verification_id)
+                .ok_or_else(|| EngineError::NotFound("verification flow is not active".into()))?;
+            if !matches!(record.status, VerificationStatus::Prompt(_)) {
+                return Err(EngineError::VerificationUnsupported(
+                    "SAS symbols are not ready for confirmation".into(),
+                ));
+            }
+            record.status = VerificationStatus::Done;
+            Ok(VerificationSnapshot {
+                verification_id,
+                device,
+                status: VerificationStatus::Done,
+            })
+        })
+    }
+
+    fn verification_mismatch<'a>(
+        &'a self,
+        verification_id: String,
+    ) -> BackendFuture<'a, VerificationSnapshot> {
+        Box::pin(async move {
+            let mut guard = self.hub.inner.lock().unwrap();
+            let device = guard
+                .verifications
+                .get(&verification_id)
+                .map(|record| record.device.clone())
+                .ok_or_else(|| EngineError::NotFound("verification flow is not active".into()))?;
+            *guard
+                .verification_mismatch_calls
+                .entry(device.clone())
+                .or_default() += 1;
+            let status = VerificationStatus::Cancelled {
+                kind: VerificationCancelKind::Mismatch,
+                reason: "SAS symbols did not match".into(),
+            };
+            let record = guard
+                .verifications
+                .get_mut(&verification_id)
+                .ok_or_else(|| EngineError::NotFound("verification flow is not active".into()))?;
+            record.status = status.clone();
+            Ok(VerificationSnapshot {
+                verification_id,
+                device,
+                status,
+            })
+        })
+    }
+
+    fn verification_cancel<'a>(&'a self, verification_id: String) -> BackendFuture<'a, ()> {
+        Box::pin(async move {
+            let mut guard = self.hub.inner.lock().unwrap();
+            if let Some(device) = guard
+                .verifications
+                .get(&verification_id)
+                .map(|record| record.device.clone())
+            {
+                *guard.verification_cancel_calls.entry(device).or_default() += 1;
+                if let Some(record) = guard.verifications.get_mut(&verification_id) {
+                    record.status = VerificationStatus::Cancelled {
+                        kind: VerificationCancelKind::User,
+                        reason: "verification cancelled".into(),
+                    };
+                }
+            }
+            Ok(())
+        })
     }
 
     fn probe_network<'a>(&'a self) -> BackendFuture<'a, String> {

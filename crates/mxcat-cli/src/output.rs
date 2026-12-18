@@ -94,7 +94,8 @@ pub fn exit_status_for_error_code(code: &str) -> i32 {
         | "NETWORK_FAILURE"
         | "TARGET_RESOLUTION_FAILED"
         | "TURN_UNAVAILABLE"
-        | "ICE_FAILED" => EXIT_NEGOTIATION_OR_NETWORK,
+        | "ICE_FAILED"
+        | "VERIFICATION_TIMEOUT" => EXIT_NEGOTIATION_OR_NETWORK,
         "ADDRESS_IN_USE" | "BIND_ADDRESS_REQUIRED" | "BIND_NOT_LOCAL" | "LOCAL_SOCKET_FAILURE" => {
             EXIT_LOCAL_SOCKET
         }
@@ -105,7 +106,12 @@ pub fn exit_status_for_error_code(code: &str) -> i32 {
         | "SESSION_AUTHORIZATION_DENIED"
         | "AUTHORIZATION_METHOD_UNSUPPORTED"
         | "UNSUPPORTED_AUTH_METHOD"
-        | "TOTP_UNSUPPORTED" => EXIT_AUTHORIZATION_DENIED,
+        | "TOTP_UNSUPPORTED"
+        | "VERIFICATION_DENIED"
+        | "VERIFICATION_UNSUPPORTED"
+        | "VERIFICATION_MISMATCH"
+        | "VERIFICATION_CANCELLED"
+        | "VERIFICATION_INTERACTIVE_REQUIRED" => EXIT_AUTHORIZATION_DENIED,
         "INTERRUPTED" | "CANCELLED" => EXIT_INTERRUPTED,
         _ => EXIT_DAEMON_OR_STORAGE,
     }
@@ -175,6 +181,18 @@ pub fn recovery_for_error_code(code: &str) -> &'static str {
         }
         "NETWORK_FAILURE" => {
             "Check network connectivity and the configured STUN or TURN endpoints, then retry."
+        }
+        "VERIFICATION_DENIED" | "VERIFICATION_MISMATCH" | "VERIFICATION_CANCELLED" => {
+            "Compare the SAS symbols locally with the existing verified device; retry `mxcat verify --device DEVICE_ID` and never approve an unexpected request."
+        }
+        "VERIFICATION_UNSUPPORTED" => {
+            "Use an existing same-account device that supports Matrix SAS emoji or decimal verification."
+        }
+        "VERIFICATION_TIMEOUT" => {
+            "Check that the existing verified device is online and retry `mxcat verify --device DEVICE_ID`."
+        }
+        "VERIFICATION_INTERACTIVE_REQUIRED" => {
+            "Run `mxcat verify --device DEVICE_ID` with a controlling terminal so the SAS symbols can be compared and confirmed; mxcat never auto-confirms or prints SAS symbols in JSON events."
         }
         "TARGET_RESOLUTION_FAILED" => {
             "Fix the listener target name or network namespace and restart the listener."

@@ -188,6 +188,132 @@ pub async fn connect_or_start_daemon(
     .map_err(daemon_error_to_ipc)
 }
 
+/// Parse a SAS confirmation answer from the controlling terminal. Only an
+/// explicit "y" or "yes" (case-insensitive, surrounding whitespace ignored)
+/// confirms; every other answer, including empty input, declines.
+#[must_use]
+pub fn parse_confirmation_answer(input: &str) -> bool {
+    matches!(input.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+struct TtyTermiosGuard {
+    fd: std::os::fd::OwnedFd,
+    original: nix::sys::termios::Termios,
+}
+
+impl Drop for TtyTermiosGuard {
+    fn drop(&mut self) {
+        let _ = nix::sys::termios::tcsetattr(
+            self.fd.as_fd(),
+            nix::sys::termios::SetArg::TCSANOW,
+            &self.original,
+        );
+    }
+}
+
+/// Check whether a controlling terminal is available for interactive SAS
+/// confirmation without touching stdin or stdout.
+#[must_use]
+pub fn controlling_tty_available() -> bool {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .is_ok_and(|file| file.is_terminal())
+}
+
+/// Display the SAS comparison preamble and read an explicit yes/no answer from
+/// the controlling terminal with echo disabled.
+///
+/// The blocking implementation polls in 50 ms slices so a cancellation flag set
+/// by the async caller stops it promptly and restores the terminal state.
+pub fn prompt_verify_confirmation_blocking(
+    preamble: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> io::Result<Option<bool>> {
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+    use nix::sys::termios::{LocalFlags, SetArg, tcgetattr, tcsetattr};
+
+    let mut tty = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+    {
+        Ok(tty) => tty,
+        Err(_) => return Ok(None),
+    };
+    if !tty.is_terminal() {
+        return Ok(None);
+    }
+    let prompt_text = format!("{}\nMatches the other device? [y/N] ", preamble.trim_end());
+    tty.write_all(prompt_text.as_bytes())?;
+    tty.flush()?;
+    let original = tcgetattr(tty.as_fd())?;
+    let restore_fd = tty.as_fd().try_clone_to_owned()?;
+    let _guard = TtyTermiosGuard {
+        fd: restore_fd,
+        original: original.clone(),
+    };
+    let mut quiet = original;
+    quiet.local_flags.remove(LocalFlags::ECHO);
+    tcsetattr(tty.as_fd(), SetArg::TCSANOW, &quiet)?;
+    let mut bytes = Vec::new();
+    let mut read_line = || -> io::Result<bool> {
+        loop {
+            if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(false);
+            }
+            {
+                let mut fds = [PollFd::new(tty.as_fd(), PollFlags::POLLIN)];
+                match poll(&mut fds, PollTimeout::from(50u16)) {
+                    Ok(0) => continue,
+                    Ok(_) => {}
+                    Err(nix::errno::Errno::EINTR) => continue,
+                    Err(error) => return Err(io::Error::from(error)),
+                }
+            }
+            let mut buffer = [0u8; 64];
+            let read = tty.read(&mut buffer)?;
+            if read == 0 {
+                return Ok(true);
+            }
+            for byte in &buffer[..read] {
+                if *byte == b'\n' {
+                    return Ok(true);
+                }
+                if *byte != b'\r' {
+                    bytes.push(*byte);
+                }
+                if bytes.len() > 64 {
+                    return Ok(true);
+                }
+            }
+        }
+    };
+    let completed = read_line()?;
+    drop(read_line);
+    drop(_guard);
+    let _ = tty.write_all(b"\n");
+    let _ = tty.flush();
+    if !completed {
+        return Ok(None);
+    }
+    let answer = String::from_utf8_lossy(&bytes);
+    Ok(Some(parse_confirmation_answer(&answer)))
+}
+
+/// Async wrapper around [`prompt_verify_confirmation_blocking`] using a
+/// blocking task so the CLI runtime stays responsive to signals.
+pub async fn prompt_verify_confirmation(
+    preamble: &str,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> io::Result<Option<bool>> {
+    let preamble = preamble.to_owned();
+    tokio::task::spawn_blocking(move || prompt_verify_confirmation_blocking(&preamble, &cancel))
+        .await
+        .map_err(io::Error::other)?
+}
+
 /// Send a liveness and capability probe.
 pub async fn ping(client: &mut IpcClient) -> Result<IpcResult, IpcError> {
     client.call(IpcRequest::Ping).await

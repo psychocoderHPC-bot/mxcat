@@ -303,6 +303,177 @@ pub enum InboundEvent {
     Sync(super::sync::SyncControl),
 }
 
+/// One SAS emoji symbol exposed through the runtime boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SasEmojiPrompt {
+    /// Emoji glyph.
+    pub symbol: String,
+    /// Human-readable description.
+    pub description: String,
+}
+
+/// SAS short authentication string presented for local comparison.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SasPrompt {
+    /// Seven emoji entries when the peer supports the emoji method.
+    pub emojis: Vec<SasEmojiPrompt>,
+    /// Three decimal numbers.
+    pub decimals: [u16; 3],
+}
+
+/// Coarse verification cancellation classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerificationCancelKind {
+    /// Local or remote user cancellation.
+    User,
+    /// Verification timed out.
+    Timeout,
+    /// SAS symbols did not match.
+    Mismatch,
+    /// Method unsupported.
+    Unsupported,
+    /// Request denied or rejected.
+    Denied,
+    /// Other cancellation.
+    Other,
+}
+
+/// Runtime snapshot of one SAS verification flow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerificationSnapshot {
+    /// Matrix flow identifier.
+    pub verification_id: String,
+    /// Target Matrix device identifier.
+    pub device: String,
+    /// Current verification status.
+    pub status: VerificationStatus,
+}
+
+/// Phase/status of one SAS verification flow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerificationStatus {
+    /// Request sent, waiting for the other device to accept.
+    Requested,
+    /// Request accepted; waiting for SAS keys or confirmation.
+    Accepted,
+    /// SAS symbols are ready and require explicit human confirmation.
+    Prompt(SasPrompt),
+    /// This side confirmed; waiting for the other device.
+    Confirmed,
+    /// Both sides confirmed.
+    Done,
+    /// Flow cancelled or denied.
+    Cancelled {
+        /// Cancellation classification.
+        kind: VerificationCancelKind,
+        /// Safe reason.
+        reason: String,
+    },
+    /// Runtime deadline elapsed.
+    TimedOut,
+}
+
+/// Verification error classification preserved when crossing engine tasks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerificationFailureKind {
+    /// Denied or rejected.
+    Denied,
+    /// Unsupported target/method.
+    Unsupported,
+    /// SAS mismatch / local rejection.
+    Mismatch,
+    /// Cancelled.
+    Cancelled,
+    /// Timed out.
+    Timeout,
+    /// Network/negotiation failure.
+    Network,
+    /// Backend failure.
+    Backend,
+    /// Target/session not found.
+    NotFound,
+    /// Invalid request.
+    InvalidRequest,
+    /// Backend session unavailable.
+    Unavailable,
+}
+
+/// Cloneable verification failure used by actor messages and IPC replies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerificationFailure {
+    /// Failure classification.
+    pub kind: VerificationFailureKind,
+    /// Safe message.
+    pub message: String,
+}
+
+impl VerificationFailure {
+    /// Convert an engine error into a cloneable verification failure.
+    #[must_use]
+    pub fn from_engine_error(error: &EngineError) -> Self {
+        let kind = match error {
+            EngineError::VerificationDenied(_) => VerificationFailureKind::Denied,
+            EngineError::VerificationUnsupported(_) => VerificationFailureKind::Unsupported,
+            EngineError::VerificationMismatch(_) => VerificationFailureKind::Mismatch,
+            EngineError::VerificationCancelled(_) => VerificationFailureKind::Cancelled,
+            EngineError::VerificationTimeout(_) => VerificationFailureKind::Timeout,
+            EngineError::Network(_) | EngineError::Negotiation(_) => {
+                VerificationFailureKind::Network
+            }
+            EngineError::NotFound(_) => VerificationFailureKind::NotFound,
+            EngineError::InvalidRequest(_) => VerificationFailureKind::InvalidRequest,
+            EngineError::BackendUnavailable(_) => VerificationFailureKind::Unavailable,
+            _ => VerificationFailureKind::Backend,
+        };
+        Self {
+            kind,
+            message: error.to_string(),
+        }
+    }
+
+    /// Reconstruct the engine error.
+    #[must_use]
+    pub fn into_engine_error(self) -> EngineError {
+        match self.kind {
+            VerificationFailureKind::Denied => EngineError::VerificationDenied(self.message),
+            VerificationFailureKind::Unsupported => {
+                EngineError::VerificationUnsupported(self.message)
+            }
+            VerificationFailureKind::Mismatch => EngineError::VerificationMismatch(self.message),
+            VerificationFailureKind::Cancelled => EngineError::VerificationCancelled(self.message),
+            VerificationFailureKind::Timeout => EngineError::VerificationTimeout(self.message),
+            VerificationFailureKind::Network => EngineError::Network(self.message),
+            VerificationFailureKind::Backend => EngineError::Backend(self.message),
+            VerificationFailureKind::NotFound => EngineError::NotFound(self.message),
+            VerificationFailureKind::InvalidRequest => EngineError::InvalidRequest(self.message),
+            VerificationFailureKind::Unavailable => EngineError::BackendUnavailable(self.message),
+        }
+    }
+}
+
+/// Cloneable verification outcome crossing actor messages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerificationOutcome {
+    /// Current snapshot.
+    Snapshot(VerificationSnapshot),
+    /// Terminal failure.
+    Failed(VerificationFailure),
+}
+
+impl VerificationOutcome {
+    /// Convert a snapshot into an outcome.
+    #[must_use]
+    pub fn snapshot(snapshot: VerificationSnapshot) -> Self {
+        Self::Snapshot(snapshot)
+    }
+
+    /// Convert an engine error into a failed outcome.
+    #[must_use]
+    pub fn from_error(error: &EngineError) -> Self {
+        Self::Failed(VerificationFailure::from_engine_error(error))
+    }
+}
+
 /// Matrix identity, device, approval, signaling and TURN boundary.
 pub trait MatrixBackend: Send + Sync {
     /// Start a device-code login flow for one Matrix user.
@@ -389,6 +560,59 @@ pub trait MatrixBackend: Send + Sync {
     /// Explicit network probe used only by `doctor --network`.
     fn probe_network<'a>(&'a self) -> BackendFuture<'a, String> {
         Box::pin(async { Ok("network probe unavailable".to_owned()) })
+    }
+
+    /// Start SAS verification toward one existing same-account device.
+    fn verification_start<'a>(
+        &'a self,
+        _device: String,
+    ) -> BackendFuture<'a, VerificationSnapshot> {
+        Box::pin(async {
+            Err(EngineError::BackendUnavailable(
+                "matrix verification is not supported by this backend".into(),
+            ))
+        })
+    }
+
+    /// Observe and advance one active verification flow without confirming.
+    fn verification_poll<'a>(
+        &'a self,
+        _verification_id: String,
+    ) -> BackendFuture<'a, VerificationSnapshot> {
+        Box::pin(async {
+            Err(EngineError::BackendUnavailable(
+                "matrix verification is not supported by this backend".into(),
+            ))
+        })
+    }
+
+    /// Submit the user's explicit SAS confirmation.
+    fn verification_confirm<'a>(
+        &'a self,
+        _verification_id: String,
+    ) -> BackendFuture<'a, VerificationSnapshot> {
+        Box::pin(async {
+            Err(EngineError::BackendUnavailable(
+                "matrix verification is not supported by this backend".into(),
+            ))
+        })
+    }
+
+    /// Submit a mismatch/cancel decision.
+    fn verification_mismatch<'a>(
+        &'a self,
+        _verification_id: String,
+    ) -> BackendFuture<'a, VerificationSnapshot> {
+        Box::pin(async {
+            Err(EngineError::BackendUnavailable(
+                "matrix verification is not supported by this backend".into(),
+            ))
+        })
+    }
+
+    /// Cancel and discard one active verification flow.
+    fn verification_cancel<'a>(&'a self, _verification_id: String) -> BackendFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
     }
 
     /// Stop background Matrix tasks (sync, subscriptions, pending login).
@@ -679,6 +903,91 @@ impl MatrixBackend for ProductionMatrixBackend {
         }
     }
 
+    fn verification_start<'a>(&'a self, device: String) -> BackendFuture<'a, VerificationSnapshot> {
+        #[cfg(feature = "matrix-sdk")]
+        {
+            self.inner.verification_start(device)
+        }
+        #[cfg(not(feature = "matrix-sdk"))]
+        {
+            let _ = device;
+            Box::pin(async {
+                Err(EngineError::BackendUnavailable(
+                    "matrix-sdk feature is not enabled".into(),
+                ))
+            })
+        }
+    }
+
+    fn verification_poll<'a>(
+        &'a self,
+        verification_id: String,
+    ) -> BackendFuture<'a, VerificationSnapshot> {
+        #[cfg(feature = "matrix-sdk")]
+        {
+            self.inner.verification_poll(verification_id)
+        }
+        #[cfg(not(feature = "matrix-sdk"))]
+        {
+            let _ = verification_id;
+            Box::pin(async {
+                Err(EngineError::BackendUnavailable(
+                    "matrix-sdk feature is not enabled".into(),
+                ))
+            })
+        }
+    }
+
+    fn verification_confirm<'a>(
+        &'a self,
+        verification_id: String,
+    ) -> BackendFuture<'a, VerificationSnapshot> {
+        #[cfg(feature = "matrix-sdk")]
+        {
+            self.inner.verification_confirm(verification_id)
+        }
+        #[cfg(not(feature = "matrix-sdk"))]
+        {
+            let _ = verification_id;
+            Box::pin(async {
+                Err(EngineError::BackendUnavailable(
+                    "matrix-sdk feature is not enabled".into(),
+                ))
+            })
+        }
+    }
+
+    fn verification_mismatch<'a>(
+        &'a self,
+        verification_id: String,
+    ) -> BackendFuture<'a, VerificationSnapshot> {
+        #[cfg(feature = "matrix-sdk")]
+        {
+            self.inner.verification_mismatch(verification_id)
+        }
+        #[cfg(not(feature = "matrix-sdk"))]
+        {
+            let _ = verification_id;
+            Box::pin(async {
+                Err(EngineError::BackendUnavailable(
+                    "matrix-sdk feature is not enabled".into(),
+                ))
+            })
+        }
+    }
+
+    fn verification_cancel<'a>(&'a self, verification_id: String) -> BackendFuture<'a, ()> {
+        #[cfg(feature = "matrix-sdk")]
+        {
+            self.inner.verification_cancel(verification_id)
+        }
+        #[cfg(not(feature = "matrix-sdk"))]
+        {
+            let _ = verification_id;
+            Box::pin(async { Ok(()) })
+        }
+    }
+
     fn shutdown<'a>(&'a self) -> BackendFuture<'a, ()> {
         #[cfg(feature = "matrix-sdk")]
         {
@@ -709,7 +1018,8 @@ mod production {
     };
     use mxcat_matrix::privacy::{AllowedSyncSummary, SyncSettingsPlan};
     use mxcat_matrix::sdk::{
-        RefreshClass, SdkConfig, SdkError, SdkMatrix, SdkSessionInfo, map_to_device_message,
+        RefreshClass, SdkConfig, SdkError, SdkMatrix, SdkSessionInfo, SdkVerification,
+        map_to_device_message,
     };
     use mxcat_matrix::signaling::{
         EVENT_TYPE_ENROLLMENT, EVENT_TYPE_SIGNAL, EventFamily, IncomingTransportEvent,
@@ -731,7 +1041,8 @@ mod production {
     use super::{
         BackendFuture, DirectoryDevice, InboundEnrollment, InboundEvent, InboundProtocol,
         LoginConfirmation, LoginPollOutcome, LoginStart, LoginStartRequest, OwnIdentity,
-        RefreshOutcome, RestoreSessionRequest, TurnCredentialsLease,
+        RefreshOutcome, RestoreSessionRequest, SasEmojiPrompt, SasPrompt, TurnCredentialsLease,
+        VerificationCancelKind, VerificationSnapshot, VerificationStatus,
     };
     use crate::engine::EngineError;
     use crate::store::{ApprovalState, CREDENTIALS_SCHEMA_VERSION, SecretText, StoredCredentials};
@@ -1001,6 +1312,11 @@ mod production {
         homeserver: String,
     }
 
+    struct ActiveProductionVerification {
+        device: String,
+        handle: Arc<Mutex<SdkVerification>>,
+    }
+
     pub struct ProductionInner {
         live: StdMutex<Option<Arc<LiveShared>>>,
         approvals: Arc<StdMutex<ApprovalState>>,
@@ -1011,6 +1327,7 @@ mod production {
         privacy_poisoned: AtomicBool,
         install_lock: Mutex<()>,
         refresh_lock: Mutex<()>,
+        verifications: StdMutex<BTreeMap<String, ActiveProductionVerification>>,
     }
 
     impl ProductionInner {
@@ -1025,6 +1342,7 @@ mod production {
                 privacy_poisoned: AtomicBool::new(false),
                 install_lock: Mutex::new(()),
                 refresh_lock: Mutex::new(()),
+                verifications: StdMutex::new(BTreeMap::new()),
             }
         }
 
@@ -1935,6 +2253,134 @@ mod production {
             })
         }
 
+        fn verification_entry(
+            &self,
+            verification_id: &str,
+        ) -> Result<ActiveProductionVerification, EngineError> {
+            let map = self
+                .verifications
+                .lock()
+                .expect("verifications mutex poisoned");
+            map.get(verification_id)
+                .map(|entry| ActiveProductionVerification {
+                    device: entry.device.clone(),
+                    handle: entry.handle.clone(),
+                })
+                .ok_or_else(|| EngineError::NotFound("verification flow is not active".into()))
+        }
+
+        fn remove_verification(&self, verification_id: &str) {
+            self.verifications
+                .lock()
+                .expect("verifications mutex poisoned")
+                .remove(verification_id);
+        }
+
+        pub fn verification_start<'a>(
+            &'a self,
+            device: String,
+        ) -> BackendFuture<'a, VerificationSnapshot> {
+            Box::pin(async move {
+                let live = self.ensure_live()?;
+                let device_id = MatrixDeviceId::parse(&device).map_err(|err| {
+                    EngineError::InvalidRequest(format!("invalid device id: {err}"))
+                })?;
+                let mut verification = live
+                    .sdk
+                    .start_device_sas_verification(&live.own_user, &device_id)
+                    .await
+                    .map_err(map_verification_error)?;
+                let flow_id = verification.flow_id();
+                let snapshot = map_matrix_verification(&device, verification.snapshot());
+                self.verifications
+                    .lock()
+                    .expect("verifications mutex poisoned")
+                    .insert(
+                        flow_id,
+                        ActiveProductionVerification {
+                            device,
+                            handle: Arc::new(Mutex::new(verification)),
+                        },
+                    );
+                Ok(snapshot)
+            })
+        }
+
+        pub fn verification_poll<'a>(
+            &'a self,
+            verification_id: String,
+        ) -> BackendFuture<'a, VerificationSnapshot> {
+            Box::pin(async move {
+                let entry = self.verification_entry(&verification_id)?;
+                let matrix_snapshot = {
+                    let mut verification = entry.handle.lock().await;
+                    verification.poll().await.map_err(map_verification_error)?
+                };
+                let terminal = matrix_snapshot.is_terminal();
+                let snapshot = map_matrix_verification(&entry.device, matrix_snapshot);
+                if terminal {
+                    self.remove_verification(&verification_id);
+                }
+                Ok(snapshot)
+            })
+        }
+
+        pub fn verification_confirm<'a>(
+            &'a self,
+            verification_id: String,
+        ) -> BackendFuture<'a, VerificationSnapshot> {
+            Box::pin(async move {
+                let entry = self.verification_entry(&verification_id)?;
+                let matrix_snapshot = {
+                    let mut verification = entry.handle.lock().await;
+                    verification
+                        .confirm()
+                        .await
+                        .map_err(map_verification_error)?
+                };
+                let terminal = matrix_snapshot.is_terminal();
+                let snapshot = map_matrix_verification(&entry.device, matrix_snapshot);
+                if terminal {
+                    self.remove_verification(&verification_id);
+                }
+                Ok(snapshot)
+            })
+        }
+
+        pub fn verification_mismatch<'a>(
+            &'a self,
+            verification_id: String,
+        ) -> BackendFuture<'a, VerificationSnapshot> {
+            Box::pin(async move {
+                let entry = self.verification_entry(&verification_id)?;
+                let matrix_snapshot = {
+                    let mut verification = entry.handle.lock().await;
+                    verification
+                        .mismatch()
+                        .await
+                        .map_err(map_verification_error)?
+                };
+                let snapshot = map_matrix_verification(&entry.device, matrix_snapshot);
+                self.remove_verification(&verification_id);
+                Ok(snapshot)
+            })
+        }
+
+        pub fn verification_cancel<'a>(&'a self, verification_id: String) -> BackendFuture<'a, ()> {
+            Box::pin(async move {
+                let entry = self
+                    .verifications
+                    .lock()
+                    .expect("verifications mutex poisoned")
+                    .remove(&verification_id);
+                if let Some(entry) = entry {
+                    let mut verification = entry.handle.lock().await;
+                    let _ = verification.cancel().await;
+                }
+                Ok(())
+            })
+        }
+
         pub fn probe_network<'a>(&'a self) -> BackendFuture<'a, String> {
             Box::pin(async move {
                 let live = self.ensure_live()?;
@@ -1953,6 +2399,90 @@ mod production {
                 self.live.lock().expect("live mutex poisoned").take();
                 Ok(())
             })
+        }
+    }
+
+    fn map_verification_error(error: SdkError) -> EngineError {
+        match error {
+            SdkError::VerificationOwnDevice => {
+                EngineError::InvalidRequest("cannot verify the current device itself".into())
+            }
+            SdkError::VerificationTargetUnknown => EngineError::NotFound(
+                "target device is not known to the current Matrix session".into(),
+            ),
+            SdkError::VerificationUnsupported(message) => {
+                EngineError::VerificationUnsupported(message)
+            }
+            SdkError::VerificationDenied(message) => EngineError::VerificationDenied(message),
+            SdkError::Verification => EngineError::VerificationUnsupported(
+                "SAS verification request failed".into(),
+            ),
+            SdkError::Network | SdkError::Http => {
+                EngineError::Network("matrix network operation failed during verification".into())
+            }
+            SdkError::HttpApi(status) => EngineError::Network(format!(
+                "matrix server error during verification (status {status})"
+            )),
+            SdkError::AuthenticationRequired
+            | SdkError::NotLoggedIn
+            | SdkError::MalformedSession
+            | SdkError::AccountMismatch
+            | SdkError::RefreshTerminal => EngineError::LoginRequired(
+                "matrix session authentication is required for verification".into(),
+            ),
+            SdkError::PrivacyPoisonedStore => EngineError::BackendUnavailable(
+                "privacy policy violation poisoned the SDK store; discard the profile state and log in with a fresh store"
+                    .into(),
+            ),
+            SdkError::Privacy(violation) => {
+                EngineError::VerificationDenied(format!("privacy violation: {violation}"))
+            }
+            other => EngineError::Backend(other.to_string()),
+        }
+    }
+
+    fn map_matrix_verification(
+        device: &str,
+        snapshot: mxcat_matrix::verification::VerificationSnapshot,
+    ) -> VerificationSnapshot {
+        use mxcat_matrix::verification::{CancelKind, VerificationPhase};
+        let status = match snapshot.phase {
+            VerificationPhase::Requested => VerificationStatus::Requested,
+            VerificationPhase::Accepted => VerificationStatus::Accepted,
+            VerificationPhase::Prompt => match snapshot.symbols {
+                Some(symbols) if symbols.is_valid() => VerificationStatus::Prompt(SasPrompt {
+                    emojis: symbols
+                        .emojis
+                        .into_iter()
+                        .map(|emoji| SasEmojiPrompt {
+                            symbol: emoji.symbol,
+                            description: emoji.description,
+                        })
+                        .collect(),
+                    decimals: symbols.decimals,
+                }),
+                _ => VerificationStatus::Accepted,
+            },
+            VerificationPhase::Confirmed => VerificationStatus::Confirmed,
+            VerificationPhase::Done => VerificationStatus::Done,
+            VerificationPhase::Cancelled => VerificationStatus::Cancelled {
+                kind: match snapshot.cancel_kind.unwrap_or(CancelKind::Other) {
+                    CancelKind::User => VerificationCancelKind::User,
+                    CancelKind::Timeout => VerificationCancelKind::Timeout,
+                    CancelKind::Mismatch => VerificationCancelKind::Mismatch,
+                    CancelKind::Unsupported => VerificationCancelKind::Unsupported,
+                    CancelKind::Denied => VerificationCancelKind::Denied,
+                    CancelKind::Other => VerificationCancelKind::Other,
+                },
+                reason: snapshot
+                    .reason
+                    .unwrap_or_else(|| "verification cancelled".into()),
+            },
+        };
+        VerificationSnapshot {
+            verification_id: snapshot.flow_id,
+            device: device.to_owned(),
+            status,
         }
     }
 

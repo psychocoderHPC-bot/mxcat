@@ -1,0 +1,515 @@
+// SPDX-FileCopyrightText: 2026 mxcat contributors
+// SPDX-License-Identifier: MPL-2.0
+
+mod engine_common;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use engine_common::*;
+use mxcat_runtime::{
+    DEFAULT_SUPPORTED_FEATURES, DaemonConfig, DaemonError, DaemonExitReport, FEATURE_FORWARDING_V1,
+    FEATURE_VERIFY_SAS_V1, IPC_PROTOCOL_VERSION, IpcClient, IpcRequest, IpcResult, RequestFrame,
+    RequestId, RuntimeEngine, SasEmojiInfo, VerificationCancelKind, VerificationStatus,
+};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+const USER: &str = "@alice:example.org";
+const OWN: &str = "MXCAT1";
+const OWN_KEY: &str = "curve-key-MXCAT1";
+
+struct VerifyEnv {
+    env: EngineEnv,
+    hub: Arc<LoopbackHub>,
+    cancel: CancellationToken,
+    handle: JoinHandle<Result<DaemonExitReport, DaemonError>>,
+    client: IpcClient,
+}
+
+impl VerifyEnv {
+    async fn new(label: &str, timeout: Duration) -> Self {
+        let env = EngineEnv::new(label);
+        let hub = LoopbackHub::new();
+        hub.add_device(USER, OWN, OWN_KEY, Some("mxcat"), true);
+        hub.add_device(
+            USER,
+            "ELEMENT1",
+            "curve-key-ELEMENT1",
+            Some("element"),
+            true,
+        );
+        hub.add_device(
+            USER,
+            "ELEMENT2",
+            "curve-key-ELEMENT2",
+            Some("element2"),
+            true,
+        );
+        hub.add_device(
+            USER,
+            "UNVERIFIED1",
+            "curve-key-UNVERIFIED1",
+            Some("new"),
+            false,
+        );
+        let paths = env.paths("verify");
+        {
+            let store = env.store(&paths);
+            store.save_credentials(&credentials_for(USER, OWN)).unwrap();
+        }
+        let engine = Arc::new(RuntimeEngine::with_backends_verification_timeout(
+            LoopbackBackend::new(hub.clone(), loopback_identity(USER, OWN, OWN_KEY)),
+            LoopbackRtcBackend::new(hub.clone(), OWN),
+            timeout,
+        ));
+        let cancel = CancellationToken::new();
+        let handle = spawn_engine_daemon(
+            DaemonConfig::new(paths.clone()).unwrap(),
+            engine,
+            env.store(&paths),
+            cancel.clone(),
+        )
+        .await;
+        let client = ready_client(&paths).await;
+        Self {
+            env,
+            hub,
+            cancel,
+            handle,
+            client,
+        }
+    }
+
+    async fn shutdown(self) {
+        let _keep = &self.env;
+        self.cancel.cancel();
+        let report = self.handle.await.unwrap().unwrap();
+        assert_eq!(report.remaining_tasks, 0);
+    }
+}
+
+async fn wait_for_prompt(client: &mut IpcClient, device: &str) -> (Vec<SasEmojiInfo>, Vec<u16>) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match client
+            .call(IpcRequest::VerifyPoll {
+                device: device.to_owned(),
+                include_symbols: true,
+            })
+            .await
+        {
+            Ok(IpcResult::VerifyPrompt {
+                emojis, decimals, ..
+            }) => return (emojis, decimals),
+            Ok(IpcResult::VerifyWaiting { .. }) => {}
+            Ok(other) => panic!("unexpected verification poll result: {other:?}"),
+            Err(error) => panic!("verification poll failed: {error}"),
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for SAS prompt"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn poll_until_completed(client: &mut IpcClient, device: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match client
+            .call(IpcRequest::VerifyPoll {
+                device: device.to_owned(),
+                include_symbols: false,
+            })
+            .await
+        {
+            Ok(IpcResult::VerifyCompleted { .. }) => return,
+            Ok(
+                IpcResult::VerifyWaiting { .. }
+                | IpcResult::VerifyPrompt { .. }
+                | IpcResult::VerifyPromptReady { .. },
+            ) => {}
+            Ok(other) => panic!("unexpected verification poll result: {other:?}"),
+            Err(error) => panic!("verification poll failed: {error}"),
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for verification completion"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn wait_for_poll_error(client: &mut IpcClient, device: &str) -> mxcat_runtime::IpcError {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match client
+            .call(IpcRequest::VerifyPoll {
+                device: device.to_owned(),
+                include_symbols: true,
+            })
+            .await
+        {
+            Ok(IpcResult::VerifyWaiting { .. }) => {}
+            Ok(other) => panic!("unexpected verification poll result: {other:?}"),
+            Err(error) => return error,
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for verification poll error"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn successful_sas_prompt_requires_explicit_confirm_and_refreshes_devices() {
+    let mut runtime = VerifyEnv::new("verify-success", Duration::from_secs(30)).await;
+    runtime.hub.script_verification_polls(
+        "ELEMENT1",
+        vec![
+            VerificationStatus::Accepted,
+            VerificationStatus::Prompt(sample_sas_prompt()),
+        ],
+    );
+    let start = runtime
+        .client
+        .call(IpcRequest::Verify {
+            device: "ELEMENT1".into(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        start,
+        IpcResult::VerifyWaiting { ref state, .. } if state == "requested"
+    ));
+    let (emojis, decimals) = wait_for_prompt(&mut runtime.client, "ELEMENT1").await;
+    assert_eq!(emojis.len(), 7);
+    assert_eq!(emojis[0].symbol, "🐶");
+    assert_eq!(emojis[6].description, "Elephant");
+    assert_eq!(decimals, vec![12345, 54321, 11111]);
+    assert_eq!(runtime.hub.verification_confirm_calls("ELEMENT1"), 0);
+    assert_eq!(runtime.hub.verification_mismatch_calls("ELEMENT1"), 0);
+
+    // The driver keeps polling the prompt; it must never auto-confirm.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(runtime.hub.verification_confirm_calls("ELEMENT1"), 0);
+    let ready = runtime
+        .client
+        .call(IpcRequest::VerifyPoll {
+            device: "ELEMENT1".into(),
+            include_symbols: false,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        ready,
+        IpcResult::VerifyPromptReady { ref device } if device == "ELEMENT1"
+    ));
+
+    let refreshes_before = runtime.hub.list_devices_calls();
+    let response = runtime
+        .client
+        .call(IpcRequest::VerifyRespond {
+            device: "ELEMENT1".into(),
+            confirm: true,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(response, IpcResult::VerifyWaiting { .. }));
+    assert_eq!(runtime.hub.verification_confirm_calls("ELEMENT1"), 1);
+    assert_eq!(runtime.hub.verification_mismatch_calls("ELEMENT1"), 0);
+    poll_until_completed(&mut runtime.client, "ELEMENT1").await;
+    assert!(
+        runtime.hub.list_devices_calls() > refreshes_before,
+        "device directory must be refreshed after verification completes"
+    );
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mismatch_rejects_and_cancels_without_confirming() {
+    let mut runtime = VerifyEnv::new("verify-mismatch", Duration::from_secs(30)).await;
+    runtime.hub.script_verification_polls(
+        "ELEMENT1",
+        vec![VerificationStatus::Prompt(sample_sas_prompt())],
+    );
+    runtime
+        .client
+        .call(IpcRequest::Verify {
+            device: "ELEMENT1".into(),
+        })
+        .await
+        .unwrap();
+    let _ = wait_for_prompt(&mut runtime.client, "ELEMENT1").await;
+    let error = runtime
+        .client
+        .call(IpcRequest::VerifyRespond {
+            device: "ELEMENT1".into(),
+            confirm: false,
+        })
+        .await
+        .expect_err("mismatch must fail");
+    assert_eq!(error.code, "VERIFICATION_MISMATCH");
+    assert_eq!(error.exit_code(), 10);
+    assert_eq!(runtime.hub.verification_mismatch_calls("ELEMENT1"), 1);
+    assert_eq!(runtime.hub.verification_confirm_calls("ELEMENT1"), 0);
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_cancel_denied_and_timeout_are_propagated() {
+    let mut runtime = VerifyEnv::new("verify-cancel", Duration::from_secs(30)).await;
+    runtime.hub.script_verification_polls(
+        "ELEMENT1",
+        vec![VerificationStatus::Cancelled {
+            kind: VerificationCancelKind::Denied,
+            reason: "denied by the other device".into(),
+        }],
+    );
+    runtime
+        .client
+        .call(IpcRequest::Verify {
+            device: "ELEMENT1".into(),
+        })
+        .await
+        .unwrap();
+    let error = wait_for_poll_error(&mut runtime.client, "ELEMENT1").await;
+    assert_eq!(error.code, "VERIFICATION_DENIED");
+    assert_eq!(error.exit_code(), 10);
+    assert_eq!(runtime.hub.verification_confirm_calls("ELEMENT1"), 0);
+
+    runtime.hub.script_verification_polls(
+        "ELEMENT2",
+        vec![VerificationStatus::Cancelled {
+            kind: VerificationCancelKind::User,
+            reason: "cancelled by the other device".into(),
+        }],
+    );
+    runtime
+        .client
+        .call(IpcRequest::Verify {
+            device: "ELEMENT2".into(),
+        })
+        .await
+        .unwrap();
+    let error = wait_for_poll_error(&mut runtime.client, "ELEMENT2").await;
+    assert_eq!(error.code, "VERIFICATION_CANCELLED");
+    assert_eq!(error.exit_code(), 10);
+    runtime.shutdown().await;
+
+    let mut timeout_runtime = VerifyEnv::new("verify-timeout", Duration::from_millis(150)).await;
+    timeout_runtime
+        .client
+        .call(IpcRequest::Verify {
+            device: "ELEMENT1".into(),
+        })
+        .await
+        .unwrap();
+    let error = wait_for_poll_error(&mut timeout_runtime.client, "ELEMENT1").await;
+    assert_eq!(error.code, "VERIFICATION_TIMEOUT");
+    assert_eq!(error.exit_code(), 7);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while timeout_runtime.hub.verification_cancel_calls("ELEMENT1") == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timeout must cancel the backend verification"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    timeout_runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explicit_cancel_command_stops_active_verification() {
+    let mut runtime = VerifyEnv::new("verify-cancel-command", Duration::from_secs(30)).await;
+    runtime
+        .hub
+        .script_verification_polls("ELEMENT1", vec![VerificationStatus::Accepted]);
+    runtime
+        .client
+        .call(IpcRequest::Verify {
+            device: "ELEMENT1".into(),
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let cancelled = runtime
+        .client
+        .call(IpcRequest::VerifyCancel {
+            device: "ELEMENT1".into(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        cancelled,
+        IpcResult::VerifyCancelled { ref device } if device == "ELEMENT1"
+    ));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while runtime.hub.verification_cancel_calls("ELEMENT1") == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "cancel command must cancel the backend verification"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(runtime.hub.verification_confirm_calls("ELEMENT1"), 0);
+    assert_eq!(runtime.hub.verification_mismatch_calls("ELEMENT1"), 0);
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wrong_device_unsupported_and_denied_start_map_to_stable_errors() {
+    let mut runtime = VerifyEnv::new("verify-errors", Duration::from_secs(30)).await;
+    let unknown = runtime
+        .client
+        .call(IpcRequest::Verify {
+            device: "UNKNOWN".into(),
+        })
+        .await
+        .expect_err("unknown device");
+    assert_eq!(unknown.code, "NOT_FOUND");
+    assert_eq!(unknown.exit_code(), 2);
+
+    let own = runtime
+        .client
+        .call(IpcRequest::Verify { device: OWN.into() })
+        .await
+        .expect_err("own device");
+    assert_eq!(own.code, "INVALID_REQUEST");
+    assert_eq!(own.exit_code(), 2);
+
+    let unverified = runtime
+        .client
+        .call(IpcRequest::Verify {
+            device: "UNVERIFIED1".into(),
+        })
+        .await
+        .expect_err("unverified target");
+    assert_eq!(unverified.code, "VERIFICATION_DENIED");
+    assert_eq!(unverified.exit_code(), 10);
+
+    runtime.hub.set_verification_start_error(
+        "ELEMENT1",
+        LoopbackVerificationStartError::Unsupported("SAS unsupported".into()),
+    );
+    let unsupported = runtime
+        .client
+        .call(IpcRequest::Verify {
+            device: "ELEMENT1".into(),
+        })
+        .await
+        .expect_err("unsupported");
+    assert_eq!(unsupported.code, "VERIFICATION_UNSUPPORTED");
+    assert_eq!(unsupported.exit_code(), 10);
+
+    runtime.hub.set_verification_start_error(
+        "ELEMENT2",
+        LoopbackVerificationStartError::Denied("request denied".into()),
+    );
+    let denied = runtime
+        .client
+        .call(IpcRequest::Verify {
+            device: "ELEMENT2".into(),
+        })
+        .await
+        .expect_err("denied");
+    assert_eq!(denied.code, "VERIFICATION_DENIED");
+    assert_eq!(denied.exit_code(), 10);
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn client_disconnect_cancels_active_verification() {
+    let VerifyEnv {
+        env,
+        hub,
+        cancel,
+        handle,
+        mut client,
+    } = VerifyEnv::new("verify-disconnect", Duration::from_secs(30)).await;
+    hub.script_verification_polls("ELEMENT1", vec![VerificationStatus::Accepted]);
+    client
+        .call(IpcRequest::Verify {
+            device: "ELEMENT1".into(),
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(hub.verification_confirm_calls("ELEMENT1"), 0);
+    drop(client);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while hub.verification_cancel_calls("ELEMENT1") == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "disconnect must cancel active verification"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let _keep = &env;
+    cancel.cancel();
+    let report = handle.await.unwrap().unwrap();
+    assert_eq!(report.remaining_tasks, 0);
+}
+
+#[test]
+fn verify_ipc_requires_capability_feature_and_protocol() {
+    let supported: Vec<String> = DEFAULT_SUPPORTED_FEATURES
+        .iter()
+        .map(|feature| (*feature).to_owned())
+        .collect();
+    assert!(
+        supported
+            .iter()
+            .any(|feature| feature == FEATURE_VERIFY_SAS_V1)
+    );
+    let frame = RequestFrame::new(
+        RequestId::generate(),
+        IpcRequest::Verify {
+            device: "ELEMENT1".into(),
+        },
+    );
+    assert!(
+        frame
+            .required_features
+            .iter()
+            .any(|feature| feature == FEATURE_VERIFY_SAS_V1)
+    );
+    frame.validate_protocol(&supported).unwrap();
+    let unsupported = frame
+        .validate_protocol(&[FEATURE_FORWARDING_V1.to_owned()])
+        .expect_err("feature missing from daemon");
+    assert_eq!(unsupported.code, "UNSUPPORTED_FEATURE");
+    assert_eq!(unsupported.exit_code(), 10);
+
+    let missing = RequestFrame {
+        protocol: IPC_PROTOCOL_VERSION,
+        id: RequestId::generate(),
+        required_features: Vec::new(),
+        request: IpcRequest::VerifyPoll {
+            device: "ELEMENT1".into(),
+            include_symbols: false,
+        },
+    };
+    let error = missing
+        .validate_protocol(&supported)
+        .expect_err("missing mandatory feature");
+    assert_eq!(error.code, "MISSING_REQUIRED_FEATURE");
+    assert_eq!(error.exit_code(), 10);
+
+    let missing_feature_value = serde_json::json!({
+        "protocol": 1,
+        "id": "req-verify",
+        "required_features": ["verify.sas.v1"],
+        "request": {"op": "verify_poll", "device": "ELEMENT1"}
+    });
+    let parsed: RequestFrame = serde_json::from_value(missing_feature_value).unwrap();
+    assert!(matches!(
+        parsed.request,
+        IpcRequest::VerifyPoll {
+            include_symbols: false,
+            ..
+        }
+    ));
+}

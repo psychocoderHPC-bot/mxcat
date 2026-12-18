@@ -7,7 +7,7 @@
 //! the current IPC limitation instead of inventing prompt values, and doctor
 //! failures surface as a storage/daemon exit status after the check list.
 
-use mxcat_runtime::{IpcError, IpcResult};
+use mxcat_runtime::{IpcError, IpcResult, SasEmojiInfo};
 
 use crate::output::{
     ErrorEvent, ReadyEvent, ResultEvent, StatusEvent, StatusJob, recovery_for_error_code,
@@ -22,6 +22,32 @@ pub enum OutputEvent {
     Status(StatusEvent),
     /// Generic result event.
     Result(ResultEvent),
+}
+
+/// Format SAS symbols for display on the controlling terminal. Rejects
+/// unexpected cardinalities rather than presenting a partial comparison.
+#[must_use]
+pub fn format_sas_prompt(emojis: &[SasEmojiInfo], decimals: &[u16]) -> Option<String> {
+    if !(emojis.is_empty() || emojis.len() == 7) || decimals.len() != 3 {
+        return None;
+    }
+    let mut text = String::from("Compare these Matrix SAS symbols with the other device:");
+    if !emojis.is_empty() {
+        text.push_str("\nEmojis:");
+        for (index, emoji) in emojis.iter().enumerate() {
+            text.push_str(&format!(
+                "\n  {}: {} ({})",
+                index + 1,
+                emoji.symbol,
+                emoji.description
+            ));
+        }
+    }
+    text.push_str(&format!(
+        "\nDecimals:\n  {} {} {}",
+        decimals[0], decimals[1], decimals[2]
+    ));
+    Some(text)
 }
 
 /// Result of rendering one IPC result.
@@ -196,6 +222,29 @@ pub fn render_ipc_result(result: IpcResult) -> CommandOutcome {
         IpcResult::Revoked { device } => {
             CommandOutcome::result("revoke", format!("revoked device {device}"))
         }
+        IpcResult::VerifyWaiting { device, state } => CommandOutcome::result(
+            "verify_waiting",
+            format!("device {device} verification state {state}"),
+        ),
+        IpcResult::VerifyPrompt { device, .. } => CommandOutcome::result(
+            "verify_prompt",
+            format!(
+                "SAS symbols are ready for device {device}; compare them on the controlling terminal and confirm"
+            ),
+        ),
+        IpcResult::VerifyPromptReady { device } => CommandOutcome::result(
+            "verify_prompt",
+            format!(
+                "SAS symbols are ready for device {device}; interactive confirmation on the controlling terminal is required"
+            ),
+        ),
+        IpcResult::VerifyCompleted { device } => {
+            CommandOutcome::result("verify", format!("verified device {device}"))
+        }
+        IpcResult::VerifyCancelled { device } => CommandOutcome::result(
+            "verify_cancelled",
+            format!("cancelled verification for device {device}"),
+        ),
         IpcResult::Discovered { services } => {
             let message = if services.is_empty() {
                 "no services discovered".to_owned()

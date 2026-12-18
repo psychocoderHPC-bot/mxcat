@@ -28,6 +28,7 @@ Commands:
   devices         List this account's Matrix devices and mxcat approvals
   trust           Trust and pin a verified peer device
   revoke          Revoke local approval for a device
+  verify          Verify this device with an existing verified Matrix device
   discover        Ask trusted peers for available services
   listen          Offer a persistent named service to trusted clients
   connect         Open a local TCP socket backed by a remote service session
@@ -97,6 +98,7 @@ Command-specific arguments and options:
 | `devices` | No command options. Lists own device IDs, labels, verification, mxcat approval state, and short fingerprints. |
 | `trust` | Required `-d/--device ID`. Requires a known Matrix-verified device and pins its key after the local user selects the device ID. |
 | `revoke` | Required `-d/--device ID`. Revokes local approval, persists approvals, and closes active sessions for that peer. |
+| `verify` | Required `-d/--device ID`. Starts Matrix SAS verification toward an existing verified same-account device, displays SAS emoji/decimal symbols only on the controlling terminal, prompts `Matches the other device? [y/N]` with echo disabled, sends explicit confirm or mismatch, waits for completion and refreshes device state. Never auto-confirms; JSON mode omits SAS symbols and requires a terminal for confirmation. Ctrl+C cancels (exit 130). |
 | `discover` | Optional positional `NAME` or `-n/--name NAME`, never both; neither lists all available services. Optional `--discovery-timeout DURATION` (default `3s`). |
 | `listen` | Exactly one of positional `NAME` or `-n/--name NAME`. Required target selector: `-T/--target HOST:PORT` or `-p/--port PORT` (expands to `127.0.0.1:PORT`); the two conflict. Mode: `-m/--multi` or `--exclusive` (default exclusive; mutually exclusive). `--max-clients N` (only with multi; 1..16; default 4). Timers: `--heartbeat DURATION` (default `20s`), `-t/--timeout DURATION` (default `120s`, at least 3x heartbeat), `--handshake-timeout DURATION` (default `30s`). Network policy: repeatable `-s/--stun URI` (replaces default list), `--no-stun` (conflicts with `--stun`), `--turn off|matrix` (default `off`), `--relay-only` (conflicts with `--stun`, requires effective `turn = matrix`), `-4/--ipv4` or `-6/--ipv6` (mutually exclusive). |
 | `connect` | Exactly one of positional `NAME` or `-n/--name NAME`. Local socket: `-p/--port PORT` (loopback port), `-b/--bind IP:PORT` (conflicts with `--interface` and `--port`), or `-i/--interface IFNAME` (with optional `-p PORT`). `--allow-from CIDR` is repeatable and required for non-loopback binds; rejected for loopback. Optional `-d/--device ID`; if omitted, ambiguity fails. `-w/--wait DURATION` (default `150s`, zero allowed) or `--no-wait` (= `0s`, conflicts with `--wait`). `--discovery-timeout DURATION`. Network policy options are the same as `listen`: `--stun`, `--no-stun`, `--turn`, `--relay-only`, `-4`, `-6`. |
@@ -221,11 +223,11 @@ TOML fields ending in `_seconds` take integer seconds and must be positive excep
 | 4 | No live matching response | `NO_LIVE_RESPONSE`, `NO_RESPONSE`, `PEER_UNREACHABLE`. Check peer online/trusted/reachable; a missing reply does not identify which condition applies. |
 | 5 | Ambiguous selection | `AMBIGUOUS`, `AMBIGUOUS_SELECTION`, `AMBIGUOUS_SERVICE`, `AMBIGUOUS_JOB`. Run `mxcat discover NAME` or `mxcat status` and select a device ID or job ID. |
 | 6 | Busy or queue deadline | `BUSY`, `BUSY_DEADLINE`, `QUEUE_DEADLINE`. Retry with `--wait`, enable `--multi`, or stop the existing job. |
-| 7 | Negotiation or network failure | `NO_ICE_PATH`, `NEGOTIATION_FAILED`, `NETWORK_FAILURE`, `TARGET_RESOLUTION_FAILED`, `MATRIX_BACKEND_UNAVAILABLE`, `MATRIX_BACKEND_FAILURE`. Permit configured UDP/TURN, fix listener DNS, or test on a LAN with `--no-stun --turn off`. |
+| 7 | Negotiation or network failure | `NO_ICE_PATH`, `NEGOTIATION_FAILED`, `NETWORK_FAILURE`, `TARGET_RESOLUTION_FAILED`, `MATRIX_BACKEND_UNAVAILABLE`, `MATRIX_BACKEND_FAILURE`, `VERIFICATION_TIMEOUT`. Permit configured UDP/TURN, fix listener DNS, retry verification while the peer is online, or test on a LAN with `--no-stun --turn off`. |
 | 8 | Local socket failure | `ADDRESS_IN_USE`, `BIND_ADDRESS_REQUIRED`, `BIND_NOT_LOCAL`, `LOCAL_SOCKET_FAILURE`. Choose another local port, explicit `--bind`, or correct local address/interface. |
 | 9 | Daemon or storage failure | `DAEMON_FAILURE`, `STORAGE_FAILURE`, `IPC_FAILURE`, `RUNTIME_FAILURE`, unknown codes; also `doctor` check failures. Run `mxcat doctor`, fix private path ownership/permissions (0700/0600), or restart the daemon. |
-| 10 | Session authorization denied or unsupported | `AUTHORIZATION_DENIED`, `SESSION_AUTHORIZATION_DENIED`, `AUTHORIZATION_METHOD_UNSUPPORTED`, `UNSUPPORTED_AUTH_METHOD`, `TOTP_UNSUPPORTED`, `LOGIN_DENIED`, `LOGIN_ACCOUNT_MISMATCH`. Verify/approve the device; v1 supports only `device-v1` and login denial stores no session. |
-| 130 | Interrupted foreground command | `INTERRUPTED`, `CANCELLED` (Ctrl+C/SIGTERM on foreground command, login, or attach flow). Rerun when ready. |
+| 10 | Session authorization denied or unsupported | `AUTHORIZATION_DENIED`, `SESSION_AUTHORIZATION_DENIED`, `AUTHORIZATION_METHOD_UNSUPPORTED`, `UNSUPPORTED_AUTH_METHOD`, `TOTP_UNSUPPORTED`, `LOGIN_DENIED`, `LOGIN_ACCOUNT_MISMATCH`, `VERIFICATION_DENIED`, `VERIFICATION_UNSUPPORTED`, `VERIFICATION_MISMATCH`, `VERIFICATION_CANCELLED`, `VERIFICATION_INTERACTIVE_REQUIRED`. Verify/approve the device; v1 supports only `device-v1`, login denial stores no session, and SAS verification never auto-confirms. |
+| 130 | Interrupted foreground command | `INTERRUPTED`, `CANCELLED` (Ctrl+C/SIGTERM on foreground command, login, verification, or attach flow). Rerun when ready. |
 
 Errors print a stable code, message, recovery action, and exit status. In JSON mode the error is an `error` event on stderr with the same `exit_status` field. Unknown error codes fall back to exit 9.
 
@@ -237,7 +239,7 @@ Errors print a stable code, message, recovery action, and exit status. In JSON m
 |---|---|
 | `ready` | `schema` (1), `event` (`"ready"`), `job` (string), `name` (string), `local` (string, bound address or port hint), `peer` (string, selected device ID or `-`), `path` (string: `direct`, `relay`, `unknown`, or `-`). Emitted after local bind succeeds. |
 | `status` | `schema`, `event` (`"status"`), `jobs` (array). Each job object has `job`, `role` (`listener` or `connect`), `name`, `local_port` (number or null), `service_port` (number or null), `peer` (string or null), `path` (string or null), `state` (string), `age_seconds` (number), `streams` (number), `bytes_in` (number), `bytes_out` (number). |
-| `result` | `schema`, `event` (`"result"`), `action` (string such as `login`, `login_completed`, `login_pending`, `login_cancelled`, `unlocked`, `devices`, `trust`, `revoke`, `discover`, `stop`, `daemon`, `logout`, `doctor`, `approver-list`, `approver-add`, `approver-remove`, `request-access`, `approvals`, `approve`, `deny`, `job`, `job_state`, `job_ended`, `attach`, `detach`, `warning`), `message` (safe text). |
+| `result` | `schema`, `event` (`"result"`), `action` (string such as `login`, `login_completed`, `login_pending`, `login_cancelled`, `unlocked`, `devices`, `trust`, `revoke`, `verify_waiting`, `verify_prompt`, `verify`, `verify_cancelled`, `discover`, `stop`, `daemon`, `logout`, `doctor`, `approver-list`, `approver-add`, `approver-remove`, `request-access`, `approvals`, `approve`, `deny`, `job`, `job_state`, `job_ended`, `attach`, `detach`, `warning`), `message` (safe text). |
 | `error` | `schema`, `event` (`"error"`), `code` (stable string), `message` (safe text), `recovery` (action text), `exit_status` (number). Written to stderr, never stdout. |
 
 Examples matching the implemented serializer:
@@ -251,6 +253,8 @@ Examples matching the implemented serializer:
 
 Login in JSON mode emits a `result` event with `action: "login"` containing the safe verification URL, user code, optional complete URL, poll interval and expiry, then `login_completed` on success. Pending polls are not emitted as separate events by the CLI loop. The internal device code, tokens, OAuth session JSON, and store passphrase are never placed in any event or log.
 
+SAS verification JSON mode emits safe `verify_waiting`, `verify_prompt`, `verify`, and `verify_cancelled` result actions without emoji or decimal values. Prompts and SAS symbols stay on the controlling terminal, and no confirmation is sent without an explicit terminal answer.
+
 ## Concurrent jobs, profiles, daemon, and IPC
 
 One daemon runs per Linux user and validated profile. Paths are profile-isolated:
@@ -259,7 +263,7 @@ One daemon runs per Linux user and validated profile. Paths are profile-isolated
 - State: `$XDG_STATE_HOME/mxcat/<profile>/` or `~/.local/state/mxcat/<profile>/`; encrypted credentials (`credentials.enc`, schema v2 including OAuth session material; v1 readable), private `approvals.json`, `policies.json`, and bounded `audit.json` metadata, and the encrypted SDK store.
 - Runtime: `$XDG_RUNTIME_DIR/mxcat/<profile>/` with `daemon.sock` (`0600`) and `daemon.lock`; `HOME` must be absolute and `XDG_RUNTIME_DIR` must already exist as a private directory owned by the user.
 
-The daemon holds an exclusive profile lock, verifies local IPC peer UID with `SO_PEERCRED`, and rejects symlinks, foreign owners, and unsafe modes. IPC uses 4-byte big-endian length-prefixed JSON frames with a 64 KiB limit, protocol version 1, required capability features (`forwarding.v1`, `authz.device-v1`, `enrollment.v1`, `attach.v1`, `login.device-code.v1`), request IDs with duplicate detection, and bounded event queues. Unknown fields, unknown required features, and protocol mismatches fail closed.
+The daemon holds an exclusive profile lock, verifies local IPC peer UID with `SO_PEERCRED`, and rejects symlinks, foreign owners, and unsafe modes. IPC uses 4-byte big-endian length-prefixed JSON frames with a 64 KiB limit, protocol version 1, required capability features (`forwarding.v1`, `authz.device-v1`, `enrollment.v1`, `attach.v1`, `login.device-code.v1`, `verify.sas.v1`), request IDs with duplicate detection, and bounded event queues. Unknown fields, unknown required features, and protocol mismatches fail closed.
 
 Any client action that is not `daemon` auto-starts the daemon from the current executable when no daemon is reachable (5 s startup wait), forwarding `--profile`, explicit `--config`, effective `--log-level`, and `--log-file`. Concurrent callers serialize on the profile lock and connect to the winner. `help`, `version`, and `completions` do not start a daemon. An idle daemon without jobs exits after 60 seconds; credentials and approvals persist, but live jobs/sessions do not.
 
@@ -282,6 +286,15 @@ Job ownership and foreground behavior:
 4. The CLI prints a `login` result (or human line) including the safe method label and the URL; device authorization also includes the user code. Open the URL on a browser-capable device and, for device-code, enter the code; browser approval may require SSO. For browser PKCE, complete the flow in a browser on the same machine so the loopback callback is delivered. The internal device code, PKCE state, and tokens are never displayed.
 5. The CLI polls over IPC according to the reported interval. Device-code login uses a fixed 5000 ms daemon/IPC display interval (the SDK `finish` task owns actual token polling and slow-down; the transport-neutral scheduler enforces wait/slow-down/expiry transitions and is covered with mock-clock tests). Browser PKCE uses a 1000 ms display interval. Ctrl+C cancels the pending flow and exits 130 (`INTERRUPTED`); denial exits 10 (`LOGIN_DENIED`); expiry exits 3 (`LOGIN_EXPIRED`); account/device/homeserver mismatch cancels and deletes any local session with exit 10 (`LOGIN_ACCOUNT_MISMATCH`). Denial, expiry, cancellation, and mismatch leave no stored session. Live login approval and browser callback behavior are unverified.
 6. On success, the validated credentials (including serialized SDK OAuth session JSON) are saved atomically to the encrypted profile store in schema v2, and the live SDK session is installed; the daemon starts its single filtered sync loop for the live session. The result is `login_completed` with confirmed user, device, and homeserver.
+
+## Device SAS verification
+
+`mxcat verify --device DEVICE_ID` (also `-d DEVICE_ID`) initiates Matrix SAS verification with an existing verified device of the same account, such as an existing Element session:
+
+1. The engine refreshes the device directory, rejects unknown, current, or unverified devices, and sends a single-device SAS request. The CLI reports `waiting for verification request to be accepted on the other device` until the peer accepts.
+2. After the peer accepts and SAS keys are exchanged, the CLI writes the seven emoji symbols with descriptions and the three decimal numbers to `/dev/tty`, not stdout, and prompts `Matches the other device? [y/N]` with echo disabled. Only an explicit `y` or `yes` confirms; empty input, any other answer, a missing controlling terminal, or Ctrl+C declines or cancels. The answer is never echoed or logged, and the engine never auto-confirms.
+3. On confirmation the engine submits the Matrix confirm and waits for the peer to finish. On success it refreshes the device directory and exits 0. Mismatch sends a mismatch/cancel and exits 10 (`VERIFICATION_MISMATCH`); remote denial/cancellation exits 10; timeout exits 7 (`VERIFICATION_TIMEOUT`). Ctrl+C cancels and exits 130.
+4. `--json` emits safe `verify_waiting`, `verify_prompt`, `verify`, and `verify_cancelled` result events without SAS symbols. Without a controlling terminal the prompt path fails closed with `VERIFICATION_INTERACTIVE_REQUIRED` (exit 10). The command requires the `verify.sas.v1` IPC capability.
 
 Unlock and restore:
 

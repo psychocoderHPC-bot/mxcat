@@ -1,0 +1,369 @@
+// SPDX-FileCopyrightText: 2026 mxcat contributors
+// SPDX-License-Identifier: MPL-2.0
+
+//! Actor-owned bounded SAS verification driver.
+//!
+//! The driver polls the Matrix backend off the actor loop, publishes typed
+//! snapshots to the actor and never calls `confirm` without an explicit user
+//! decision.
+
+use std::time::Duration;
+
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+
+use super::EngineError;
+use super::actor::ActorMsg;
+use super::backend::{
+    SharedBackend, VerificationCancelKind, VerificationFailure, VerificationFailureKind,
+    VerificationOutcome, VerificationSnapshot, VerificationStatus,
+};
+
+/// Default bounded verification deadline (120 s).
+pub const DEFAULT_VERIFICATION_TIMEOUT_MS: u64 = 120_000;
+/// Poll interval for observing SDK verification state transitions.
+const VERIFICATION_POLL_INTERVAL_MS: u64 = 50;
+
+/// Explicit user decision forwarded from the actor to the driver.
+pub struct VerificationDecision {
+    /// True confirms matching symbols; false cancels as a mismatch.
+    pub confirm: bool,
+    /// Acknowledgement sent after the backend call completes.
+    pub ack: oneshot::Sender<Result<VerificationOutcome, EngineError>>,
+}
+
+/// Safe state label for IPC waiting results.
+pub(crate) fn status_label(status: &VerificationStatus) -> &'static str {
+    match status {
+        VerificationStatus::Requested => "requested",
+        VerificationStatus::Accepted => "accepted",
+        VerificationStatus::Prompt(_) => "prompt",
+        VerificationStatus::Confirmed => "confirmed",
+        VerificationStatus::Done => "done",
+        VerificationStatus::Cancelled { .. } => "cancelled",
+        VerificationStatus::TimedOut => "timed_out",
+    }
+}
+
+/// Map a terminal cancellation/timeout status into a stable engine error.
+pub(crate) fn status_error(status: &VerificationStatus) -> Option<EngineError> {
+    match status {
+        VerificationStatus::Cancelled { kind, reason } => Some(match kind {
+            VerificationCancelKind::Timeout => {
+                EngineError::VerificationTimeout(format!("verification timed out: {reason}"))
+            }
+            VerificationCancelKind::Mismatch => {
+                EngineError::VerificationMismatch(format!("SAS symbols did not match: {reason}"))
+            }
+            VerificationCancelKind::Unsupported => {
+                EngineError::VerificationUnsupported(reason.clone())
+            }
+            VerificationCancelKind::Denied => EngineError::VerificationDenied(reason.clone()),
+            VerificationCancelKind::User | VerificationCancelKind::Other => {
+                EngineError::VerificationCancelled(format!("verification cancelled: {reason}"))
+            }
+        }),
+        VerificationStatus::TimedOut => Some(EngineError::VerificationTimeout(
+            "verification deadline elapsed".into(),
+        )),
+        _ => None,
+    }
+}
+
+/// Convert a terminal status into a cloneable verification failure.
+pub(crate) fn status_failure(status: &VerificationStatus) -> Option<VerificationFailure> {
+    status_error(status).map(|error| VerificationFailure::from_engine_error(&error))
+}
+
+fn drain_decision(
+    decisions: &mut mpsc::UnboundedReceiver<VerificationDecision>,
+    failure: VerificationFailure,
+) {
+    while let Ok(decision) = decisions.try_recv() {
+        let _ = decision.ack.send(Err(failure.clone().into_engine_error()));
+    }
+}
+
+fn cancelled_failure(message: &str) -> VerificationFailure {
+    VerificationFailure {
+        kind: VerificationFailureKind::Cancelled,
+        message: message.to_owned(),
+    }
+}
+
+fn timeout_failure(message: &str) -> VerificationFailure {
+    VerificationFailure {
+        kind: VerificationFailureKind::Timeout,
+        message: message.to_owned(),
+    }
+}
+
+fn mismatch_failure(message: &str) -> VerificationFailure {
+    VerificationFailure {
+        kind: VerificationFailureKind::Mismatch,
+        message: message.to_owned(),
+    }
+}
+
+async fn cancel_backend(backend: &SharedBackend, verification_id: &str) {
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        backend.verification_cancel(verification_id.to_owned()),
+    )
+    .await;
+}
+
+async fn poll_with_deadline(
+    backend: &SharedBackend,
+    verification_id: &str,
+    cancel: &CancellationToken,
+    deadline: tokio::time::Instant,
+) -> Result<VerificationSnapshot, EngineError> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(EngineError::VerificationCancelled(
+            "verification cancelled by the local client".into(),
+        )),
+        _ = tokio::time::sleep_until(deadline) => Err(EngineError::VerificationTimeout(
+            "verification timed out waiting for the other device".into(),
+        )),
+        result = backend.verification_poll(verification_id.to_owned()) => result,
+    }
+}
+
+async fn confirm_with_deadline(
+    backend: &SharedBackend,
+    verification_id: &str,
+    cancel: &CancellationToken,
+    deadline: tokio::time::Instant,
+) -> Result<VerificationSnapshot, EngineError> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(EngineError::VerificationCancelled(
+            "verification cancelled by the local client".into(),
+        )),
+        _ = tokio::time::sleep_until(deadline) => Err(EngineError::VerificationTimeout(
+            "verification timed out waiting for confirmation".into(),
+        )),
+        result = backend.verification_confirm(verification_id.to_owned()) => result,
+    }
+}
+
+async fn mismatch_with_deadline(
+    backend: &SharedBackend,
+    verification_id: &str,
+    cancel: &CancellationToken,
+    deadline: tokio::time::Instant,
+) -> Result<VerificationSnapshot, EngineError> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(EngineError::VerificationCancelled(
+            "verification cancelled by the local client".into(),
+        )),
+        _ = tokio::time::sleep_until(deadline) => Err(EngineError::VerificationTimeout(
+            "verification timed out while cancelling a mismatch".into(),
+        )),
+        result = backend.verification_mismatch(verification_id.to_owned()) => result,
+    }
+}
+
+/// Runs one verification flow until terminal state, cancellation or timeout.
+pub(crate) async fn run_verification_driver(
+    backend: SharedBackend,
+    tx: mpsc::Sender<ActorMsg>,
+    connection_id: u64,
+    mut snapshot: VerificationSnapshot,
+    mut decisions: mpsc::UnboundedReceiver<VerificationDecision>,
+    cancel: CancellationToken,
+    timeout_ms: u64,
+) {
+    let poll_interval = Duration::from_millis(VERIFICATION_POLL_INTERVAL_MS);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms.max(1));
+    let outcome = loop {
+        let _ = tx
+            .send(ActorMsg::VerificationUpdate {
+                connection_id,
+                outcome: VerificationOutcome::Snapshot(snapshot.clone()),
+            })
+            .await;
+        let verification_id = snapshot.verification_id.clone();
+        match snapshot.status.clone() {
+            VerificationStatus::Done => {
+                break VerificationOutcome::Snapshot(snapshot.clone());
+            }
+            VerificationStatus::Cancelled { .. } | VerificationStatus::TimedOut => {
+                let failure = status_failure(&snapshot.status)
+                    .unwrap_or_else(|| cancelled_failure("verification was cancelled"));
+                drain_decision(&mut decisions, failure.clone());
+                break VerificationOutcome::Failed(failure);
+            }
+            VerificationStatus::Prompt(_) => {
+                tokio::select! {
+                    _ = cancel.cancelled() => {
+                        cancel_backend(&backend, &verification_id).await;
+                        let failure = cancelled_failure("verification cancelled by the local client");
+                        drain_decision(&mut decisions, failure.clone());
+                        break VerificationOutcome::Failed(failure);
+                    }
+                    decision = decisions.recv() => {
+                        let Some(decision) = decision else {
+                            cancel_backend(&backend, &verification_id).await;
+                            break VerificationOutcome::Failed(cancelled_failure(
+                                "verification task stopped",
+                            ));
+                        };
+                        if decision.confirm {
+                            match confirm_with_deadline(
+                                &backend,
+                                &verification_id,
+                                &cancel,
+                                deadline,
+                            )
+                            .await
+                            {
+                                Ok(next) => {
+                                    snapshot = next;
+                                    let _ = tx
+                                        .send(ActorMsg::VerificationUpdate {
+                                            connection_id,
+                                            outcome: VerificationOutcome::Snapshot(snapshot.clone()),
+                                        })
+                                        .await;
+                                    let _ = decision
+                                        .ack
+                                        .send(Ok(VerificationOutcome::Snapshot(snapshot.clone())));
+                                    if let Some(failure) = status_failure(&snapshot.status) {
+                                        break VerificationOutcome::Failed(failure);
+                                    }
+                                    if matches!(&snapshot.status, VerificationStatus::Done) {
+                                        break VerificationOutcome::Snapshot(snapshot.clone());
+                                    }
+                                    continue;
+                                }
+                                Err(error) => {
+                                    let failure = VerificationFailure::from_engine_error(&error);
+                                    let _ = decision
+                                        .ack
+                                        .send(Err(failure.clone().into_engine_error()));
+                                    cancel_backend(&backend, &verification_id).await;
+                                    break VerificationOutcome::Failed(failure);
+                                }
+                            }
+                        } else {
+                            let failure = match mismatch_with_deadline(
+                                &backend,
+                                &verification_id,
+                                &cancel,
+                                deadline,
+                            )
+                            .await
+                            {
+                                Ok(_) => mismatch_failure(
+                                    "SAS symbols did not match; verification was cancelled",
+                                ),
+                                Err(error) => {
+                                    let mapped = VerificationFailure::from_engine_error(&error);
+                                    if mapped.kind == VerificationFailureKind::Mismatch {
+                                        mapped
+                                    } else {
+                                        mismatch_failure(&format!(
+                                            "SAS symbols did not match; cancellation error: {}",
+                                            mapped.message
+                                        ))
+                                    }
+                                }
+                            };
+                            let _ = decision
+                                .ack
+                                .send(Err(failure.clone().into_engine_error()));
+                            break VerificationOutcome::Failed(failure);
+                        }
+                    }
+                    _ = tokio::time::sleep(poll_interval) => {
+                        match poll_with_deadline(&backend, &verification_id, &cancel, deadline).await
+                        {
+                            Ok(next) => snapshot = next,
+                            Err(error) => {
+                                let failure = VerificationFailure::from_engine_error(&error);
+                                cancel_backend(&backend, &verification_id).await;
+                                break VerificationOutcome::Failed(failure);
+                            }
+                        }
+                    }
+                    _ = tokio::time::sleep_until(deadline) => {
+                        cancel_backend(&backend, &verification_id).await;
+                        break VerificationOutcome::Failed(timeout_failure(
+                            "verification timed out waiting for confirmation",
+                        ));
+                    }
+                }
+            }
+            VerificationStatus::Requested
+            | VerificationStatus::Accepted
+            | VerificationStatus::Confirmed => {
+                tokio::select! {
+                    _ = cancel.cancelled() => {
+                        cancel_backend(&backend, &verification_id).await;
+                        let failure = cancelled_failure("verification cancelled by the local client");
+                        drain_decision(&mut decisions, failure.clone());
+                        break VerificationOutcome::Failed(failure);
+                    }
+                    decision = decisions.recv() => {
+                        let Some(decision) = decision else {
+                            cancel_backend(&backend, &verification_id).await;
+                            break VerificationOutcome::Failed(cancelled_failure(
+                                "verification task stopped",
+                            ));
+                        };
+                        if decision.confirm {
+                            let error = EngineError::VerificationUnsupported(
+                                "SAS symbols are not ready for confirmation".into(),
+                            );
+                            let failure = VerificationFailure::from_engine_error(&error);
+                            let _ = decision.ack.send(Err(error));
+                            cancel_backend(&backend, &verification_id).await;
+                            break VerificationOutcome::Failed(failure);
+                        }
+                        let _ = mismatch_with_deadline(
+                            &backend,
+                            &verification_id,
+                            &cancel,
+                            deadline,
+                        )
+                        .await;
+                        let failure = mismatch_failure(
+                            "verification was declined before the SAS prompt",
+                        );
+                        let _ = decision
+                            .ack
+                            .send(Err(failure.clone().into_engine_error()));
+                        break VerificationOutcome::Failed(failure);
+                    }
+                    _ = tokio::time::sleep(poll_interval) => {
+                        match poll_with_deadline(&backend, &verification_id, &cancel, deadline).await
+                        {
+                            Ok(next) => snapshot = next,
+                            Err(error) => {
+                                let failure = VerificationFailure::from_engine_error(&error);
+                                cancel_backend(&backend, &verification_id).await;
+                                break VerificationOutcome::Failed(failure);
+                            }
+                        }
+                    }
+                    _ = tokio::time::sleep_until(deadline) => {
+                        cancel_backend(&backend, &verification_id).await;
+                        break VerificationOutcome::Failed(timeout_failure(
+                            "verification timed out waiting for the other device",
+                        ));
+                    }
+                }
+            }
+        }
+    };
+    let _ = tx
+        .send(ActorMsg::VerificationUpdate {
+            connection_id,
+            outcome,
+        })
+        .await;
+}

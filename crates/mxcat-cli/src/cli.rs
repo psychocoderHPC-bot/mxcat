@@ -407,6 +407,11 @@ pub enum Action {
         /// Device ID.
         device: String,
     },
+    /// `verify`.
+    Verify {
+        /// Target device ID.
+        device: String,
+    },
     /// `discover`.
     Discover(DiscoverSpec),
     /// `listen`.
@@ -662,6 +667,9 @@ pub fn normalize(cli: Cli) -> Result<ParsedInvocation, CliError> {
             device: validate_opaque_id(&args.device, "device ID")?,
         },
         ActionCommand::Revoke(args) => Action::Revoke {
+            device: validate_opaque_id(&args.device, "device ID")?,
+        },
+        ActionCommand::Verify(args) => Action::Verify {
             device: validate_opaque_id(&args.device, "device ID")?,
         },
         ActionCommand::Discover(args) => Action::Discover(normalize_discover(args)?),
