@@ -221,6 +221,7 @@ impl EngineHandler for MockEngine {
                     user,
                     homeserver,
                     state: "pending".into(),
+                    method: None,
                     login_id: None,
                     verification_uri: None,
                     verification_uri_complete: None,

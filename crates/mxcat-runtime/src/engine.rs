@@ -34,6 +34,7 @@ pub mod login;
 pub mod proto;
 pub mod rtc;
 pub mod state;
+pub mod sync;
 
 pub use backend::{
     BackendFuture, DirectoryDevice, InboundEnrollment, InboundEvent, InboundProtocol,
@@ -45,6 +46,11 @@ pub use control::{ControlError, ControlMessage};
 pub use rtc::{
     ManagedTurnProvider, RtcBackend, RtcChannel, RtcFuture, RtcPeer, RtcRole, RtcSessionRequest,
     RtcStreamTransport, SharedRtcBackend, StreamByteStats, UnavailableRtcBackend, WebrtcBackend,
+};
+pub use sync::{
+    DeviceUpdateStream, EventStream, FilteredSyncSource, SyncControl, SyncFailure, SyncFuture,
+    SyncLoopEvent, SyncLoopHandle, SyncSubscriptions, SyncTiming, TrustRefresh,
+    spawn_filtered_sync,
 };
 
 use state::AuthState;
@@ -70,6 +76,9 @@ pub enum EngineError {
     /// Encrypted profile store is locked and needs a passphrase.
     #[error("profile store locked: {0}")]
     StoreLocked(String),
+    /// No supported headless Matrix login method is available.
+    #[error("login method unsupported: {0}")]
+    LoginUnsupported(String),
     /// Device-code authorization was denied.
     #[error("login denied: {0}")]
     LoginDenied(String),
@@ -159,6 +168,13 @@ impl EngineError {
                 ExitStatus::LoginOrTrustRequired,
                 false,
                 "Run `mxcat login` or unlock the profile with its passphrase.",
+            ),
+            Self::LoginUnsupported(message) => ipc(
+                "LOGIN_UNSUPPORTED",
+                message,
+                ExitStatus::LoginOrTrustRequired,
+                false,
+                "Use a homeserver that supports OAuth device-code or browser PKCE login; mxcat never scrapes passwords or copies another client's token.",
             ),
             Self::LoginDenied(message) => ipc(
                 "LOGIN_DENIED",
@@ -653,6 +669,7 @@ impl EngineHandler for RuntimeEngine {
 
     fn shutdown<'a>(&'a self) -> EngineFuture<'a, ()> {
         Box::pin(async move {
+            let _ = self.inner.backend.shutdown().await;
             let tx = self.inner.actor_tx.lock().expect("actor tx mutex").clone();
             if let Some(tx) = tx {
                 let (reply_tx, reply_rx) = oneshot::channel();

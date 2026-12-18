@@ -434,6 +434,7 @@ impl Actor {
             ActorMsg::Inbound(event) => match event {
                 InboundEvent::Protocol(event) => self.handle_inbound_protocol(event),
                 InboundEvent::Enrollment(event) => self.handle_inbound_enrollment(event),
+                InboundEvent::Sync(control) => self.handle_sync_control(control),
             },
             ActorMsg::InboundFailed(detail) => {
                 tracing::debug!(%detail, "signaling transport failed");
@@ -2619,6 +2620,63 @@ impl Actor {
                             .to_ipc_error()),
                     );
                 }
+            }
+        }
+    }
+
+    fn handle_sync_control(&mut self, control: super::sync::SyncControl) {
+        match control {
+            super::sync::SyncControl::Failed { reason } => {
+                tracing::debug!(%reason, "Matrix sync failed; stopping new admissions");
+                self.apply_input(Input::Event(CoreEvent::SyncFailed), None);
+            }
+            super::sync::SyncControl::Restored => {
+                tracing::debug!("Matrix sync restored; trust refresh required");
+                self.apply_input(Input::Event(CoreEvent::SyncRestored), None);
+            }
+            super::sync::SyncControl::TrustRefreshed => {
+                tracing::debug!("Matrix trust refresh completed; admissions may reopen");
+                self.apply_input(Input::Event(CoreEvent::TrustRefreshed), None);
+            }
+            super::sync::SyncControl::TrustChanged {
+                revoked_devices,
+                changed_devices,
+            } => {
+                let mut affected = std::collections::BTreeSet::new();
+                affected.extend(revoked_devices);
+                affected.extend(changed_devices);
+                if affected.is_empty() {
+                    return;
+                }
+                {
+                    let mut auth = self.auth.lock().expect("auth mutex poisoned");
+                    auth.approvals
+                        .approved_devices
+                        .retain(|device| !affected.contains(device.device_id.as_str()));
+                    if let Some(adapter) = auth.adapter.as_mut() {
+                        for device in &affected {
+                            if let Ok(device_id) = mxcat_matrix::identity::DeviceId::parse(device) {
+                                let _ = adapter.revoke_trust(&device_id);
+                            }
+                        }
+                    }
+                }
+                for device in affected {
+                    if let Ok(core_device) = core::DeviceId::new(&device) {
+                        self.apply_input(
+                            Input::Command(CoreMachineCommand::Revoke(core_device.clone())),
+                            None,
+                        );
+                        self.revoke_peer_sessions(&core_device);
+                    }
+                }
+            }
+            super::sync::SyncControl::PrivacyPoisoned(violation) => {
+                tracing::warn!(
+                    %violation,
+                    "privacy policy violation poisoned live sync; stopping admissions"
+                );
+                self.apply_input(Input::Event(CoreEvent::SyncFailed), None);
             }
         }
     }

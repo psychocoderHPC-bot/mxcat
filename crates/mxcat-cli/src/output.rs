@@ -79,6 +79,7 @@ pub fn exit_status_for_error_code(code: &str) -> i32 {
         | ENV_FORBIDDEN
         | INVALID_SETTINGS => EXIT_INVALID_INPUT,
         "LOGIN_REQUIRED"
+        | "LOGIN_UNSUPPORTED"
         | "TRUST_REQUIRED"
         | "DEVICE_UNTRUSTED"
         | "VERIFICATION_REQUIRED"
@@ -145,6 +146,9 @@ pub fn recovery_for_error_code(code: &str) -> &'static str {
             "Adjust the configuration so listener timeouts are at least three heartbeat intervals and conflicting policies agree."
         }
         "LOGIN_REQUIRED" => "Run `mxcat login --user @you:example.org` to sign in to Matrix.",
+        "LOGIN_UNSUPPORTED" => {
+            "Use a homeserver that supports OAuth device-code or browser PKCE login; mxcat does not scrape passwords or copy another client's token."
+        }
         "TRUST_REQUIRED" | "DEVICE_UNTRUSTED" | "VERIFICATION_REQUIRED" | "ENROLLMENT_REQUIRED" => {
             "Verify the peer device in Element, compare fingerprints, and run `mxcat trust --device DEVICE_ID` on both sides."
         }

@@ -444,7 +444,6 @@ async fn run_login(
     let IpcResult::LoginStarted {
         login_id: Some(login_id),
         verification_uri: Some(_),
-        user_code: Some(_),
         interval_ms,
         expires_at_ms,
         ..
@@ -466,7 +465,8 @@ async fn run_login(
                 }),
             )
             .await;
-            let mut event = ErrorEvent::new("LOGIN_EXPIRED", "device-code login expired");
+            let mut event =
+                ErrorEvent::new("LOGIN_EXPIRED", "login expired before it was completed");
             event.exit_status = i32::from(mxcat_core::ExitStatus::LoginOrTrustRequired.code());
             event.recovery = "Run `mxcat login` again to obtain a fresh device code.".to_owned();
             return write_stderr_error(output, &event);
@@ -495,7 +495,8 @@ async fn run_login(
                 }),
             )
             .await;
-            let mut event = ErrorEvent::new("LOGIN_EXPIRED", "device-code login expired");
+            let mut event =
+                ErrorEvent::new("LOGIN_EXPIRED", "login expired before it was completed");
             event.exit_status = i32::from(mxcat_core::ExitStatus::LoginOrTrustRequired.code());
             event.recovery = "Run `mxcat login` again to obtain a fresh device code.".to_owned();
             return write_stderr_error(output, &event);

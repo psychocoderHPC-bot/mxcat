@@ -381,6 +381,13 @@ impl LoopbackHub {
             .map_err(|_| EngineError::BackendUnavailable("loopback inbox closed".into()))
     }
 
+    pub fn deliver_sync_control(&self, recipient: &str, control: mxcat_runtime::SyncControl) {
+        let guard = self.inner.lock().unwrap();
+        if let Some(inbox) = guard.inboxes.get(recipient) {
+            let _ = inbox.send(InboundEvent::Sync(control));
+        }
+    }
+
     fn list_devices(&self) -> Vec<DirectoryDevice> {
         self.inner
             .lock()
@@ -433,6 +440,7 @@ impl MatrixBackend for LoopbackBackend {
                 .map_err(|err| EngineError::InvalidRequest(err.to_string()))?;
             Ok(LoginStart {
                 state: "loopback_login_started".to_owned(),
+                method: "device_code".to_owned(),
                 credentials: None,
                 verification_uri: Some("https://example.invalid/verify".to_owned()),
                 verification_uri_complete: None,

@@ -77,6 +77,7 @@ pub fn render_ipc_result(result: IpcResult) -> CommandOutcome {
             user,
             homeserver,
             state,
+            method,
             login_id: _,
             verification_uri,
             verification_uri_complete,
@@ -84,11 +85,16 @@ pub fn render_ipc_result(result: IpcResult) -> CommandOutcome {
             interval_ms,
             expires_at_ms,
         } => {
+            let method = method.as_deref().unwrap_or(if user_code.is_some() {
+                "device_code"
+            } else {
+                "browser_pkce"
+            });
             let mut message = if let (Some(verification_uri), Some(user_code)) =
                 (verification_uri.as_deref(), user_code.as_deref())
             {
                 let mut message = format!(
-                    "login started for {user} (state {state}); open {verification_uri} and enter user code {user_code}"
+                    "login started for {user} (method {method}, state {state}); open {verification_uri} and enter user code {user_code}"
                 );
                 if let Some(complete) = verification_uri_complete.as_deref() {
                     message.push_str(&format!("; complete URL {complete}"));
@@ -100,9 +106,20 @@ pub fn render_ipc_result(result: IpcResult) -> CommandOutcome {
                     message.push_str(&format!("; expires_at_ms {expires_at_ms}"));
                 }
                 message
+            } else if let Some(verification_uri) = verification_uri.as_deref() {
+                let mut message = format!(
+                    "login started for {user} (method {method}, state {state}); open {verification_uri} in a browser to complete login"
+                );
+                if let Some(interval_ms) = interval_ms {
+                    message.push_str(&format!("; poll interval {interval_ms} ms"));
+                }
+                if let Some(expires_at_ms) = expires_at_ms {
+                    message.push_str(&format!("; expires_at_ms {expires_at_ms}"));
+                }
+                message
             } else {
                 format!(
-                    "login started for {user} (state {state}); verification URL and user code are not exposed by this IPC protocol version and interactive completion is not yet wired into the CLI"
+                    "login started for {user} (method {method}, state {state}); verification URL and user code are not exposed by this backend"
                 )
             };
             if let Some(homeserver) = homeserver {

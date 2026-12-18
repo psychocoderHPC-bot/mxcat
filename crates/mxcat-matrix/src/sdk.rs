@@ -84,6 +84,12 @@ pub enum SdkError {
     Identity(#[from] IdentityError),
     #[error("homeserver request failed")]
     Http,
+    #[error("matrix network operation failed")]
+    Network,
+    #[error("matrix authentication is required")]
+    AuthenticationRequired,
+    #[error("matrix client API error (status {0})")]
+    HttpApi(u16),
     #[error("matrix-sdk client build failed: {0}")]
     Build(String),
     #[error("matrix-sdk operation failed: {0}")]
@@ -125,23 +131,27 @@ pub enum SdkError {
 }
 
 fn map_sdk_error(error: matrix_sdk::Error) -> SdkError {
-    // Avoid rendering payload/token-bearing values; use the error category.
-    let kind = match &error {
-        matrix_sdk::Error::AuthenticationRequired => "authentication required",
-        matrix_sdk::Error::Http(_) => "http error",
-        matrix_sdk::Error::InsufficientData => "insufficient local data",
-        _ => "sdk error",
-    };
-    SdkError::Sdk(kind.to_owned())
+    // Avoid rendering payload/token-bearing values; use typed categories.
+    match error {
+        matrix_sdk::Error::AuthenticationRequired => SdkError::AuthenticationRequired,
+        matrix_sdk::Error::Http(http) => map_http_error(*http),
+        matrix_sdk::Error::InsufficientData => SdkError::Sdk("insufficient local data".to_owned()),
+        _ => SdkError::Sdk("sdk error".to_owned()),
+    }
 }
 
 fn map_http_error(error: matrix_sdk::HttpError) -> SdkError {
-    let kind = if error.as_client_api_error().is_some() {
-        "matrix api error"
-    } else {
-        "network error"
-    };
-    SdkError::Sdk(kind.to_owned())
+    match error.as_client_api_error() {
+        Some(api) => {
+            let status = api.status_code.as_u16();
+            if matches!(status, 401 | 403) {
+                SdkError::AuthenticationRequired
+            } else {
+                SdkError::HttpApi(status)
+            }
+        }
+        None => SdkError::Network,
+    }
 }
 
 fn map_device_code_error(error: DeviceCodeLoginError) -> SdkError {
@@ -249,10 +259,20 @@ pub fn ruma_privacy_filter() -> sync_events::v3::Filter {
     definition.into()
 }
 
-/// Builds filtered classic sync settings. Always includes the filter.
-pub fn filtered_sync_settings(plan: &SyncSettingsPlan) -> Result<SyncSettings, SdkError> {
+/// Validates that a sync plan carries the exact canonical privacy filter and
+/// cannot request full state or unfiltered rooms.
+pub fn validate_sync_plan_for_request(plan: &SyncSettingsPlan) -> Result<(), SdkError> {
     plan.validate()
         .map_err(|_| SdkError::Privacy(PrivacyViolation::RoomContent))?;
+    if plan.filter_json != crate::privacy::PRIVACY_FILTER_JSON {
+        return Err(SdkError::Privacy(PrivacyViolation::RoomContent));
+    }
+    Ok(())
+}
+
+/// Builds filtered classic sync settings. Always includes the filter.
+pub fn filtered_sync_settings(plan: &SyncSettingsPlan) -> Result<SyncSettings, SdkError> {
+    validate_sync_plan_for_request(plan)?;
     let mut settings = SyncSettings::new()
         .filter(ruma_privacy_filter())
         .full_state(false)
@@ -309,6 +329,14 @@ pub fn open_secure_store(
         config.state_dir.join("secure"),
         provider,
     )?)
+}
+
+/// One device key record fetched from the SDK crypto store.
+pub struct FetchedDevice {
+    pub device_id: DeviceId,
+    pub label: Option<String>,
+    pub key: Option<DeviceKey>,
+    pub verified: bool,
 }
 
 /// Logged-in account confirmation from `whoami`.
@@ -657,30 +685,44 @@ impl SdkMatrix {
             .boxed()
     }
 
-    /// Runs one filtered classic sync and fails closed on room, presence or
-    /// account-data content. Only this filtered method should drive sync.
-    pub async fn sync_once_filtered(
+    /// Subscribes to crypto device-list update notifications before the first
+    /// sync. Each item signals that pinned device trust must be refreshed.
+    pub async fn subscribe_device_updates(
         &self,
-        guard: &mut PrivacyGuard,
+    ) -> Result<matrix_sdk::stream::BoxStream<'static, ()>, SdkError> {
+        use matrix_sdk::stream::StreamExt;
+        let stream = self
+            .client
+            .encryption()
+            .devices_stream()
+            .await
+            .map_err(map_sdk_error)?;
+        Ok(stream.map(|_| ()).boxed())
+    }
+
+    /// Runs one filtered classic sync using the exact provided privacy plan
+    /// and fails closed on room, presence or account-data content.
+    ///
+    /// The plan is revalidated here; a plan with a non-canonical filter or
+    /// `full_state` is refused before any HTTP request is issued.
+    pub async fn sync_once_with_plan(
+        &self,
+        plan: &SyncSettingsPlan,
     ) -> Result<AllowedSyncSummary, SdkError> {
-        let plan = SyncSettingsPlan::filtered();
-        let settings = filtered_sync_settings(&plan)?;
+        let settings = filtered_sync_settings(plan)?;
         let response = self
             .client
             .sync_once(settings)
             .await
             .map_err(map_sdk_error)?;
         if !self.client.rooms().is_empty() {
-            let violation = guard.record_violation(PrivacyViolation::RoomContent);
-            return Err(SdkError::Privacy(violation));
+            return Err(SdkError::Privacy(PrivacyViolation::RoomContent));
         }
         if !response.presence.is_empty() {
-            let violation = guard.record_violation(PrivacyViolation::PresenceContent);
-            return Err(SdkError::Privacy(violation));
+            return Err(SdkError::Privacy(PrivacyViolation::PresenceContent));
         }
         if !response.account_data.is_empty() {
-            let violation = guard.record_violation(PrivacyViolation::AccountDataContent);
-            return Err(SdkError::Privacy(violation));
+            return Err(SdkError::Privacy(PrivacyViolation::AccountDataContent));
         }
         Ok(AllowedSyncSummary {
             next_batch_present: !response.next_batch.is_empty(),
@@ -692,12 +734,29 @@ impl SdkMatrix {
         })
     }
 
-    /// Fetches refreshed device keys and applies them to the pinned directory.
-    pub async fn refresh_device_directory(
+    /// Runs one filtered classic sync and poisons `guard` on policy violation.
+    ///
+    /// This compatibility entry point always uses the canonical privacy plan.
+    pub async fn sync_once_filtered(
+        &self,
+        guard: &mut PrivacyGuard,
+    ) -> Result<AllowedSyncSummary, SdkError> {
+        let plan = SyncSettingsPlan::filtered();
+        match self.sync_once_with_plan(&plan).await {
+            Ok(summary) => Ok(summary),
+            Err(SdkError::Privacy(violation)) => {
+                let violation = guard.record_violation(violation);
+                Err(SdkError::Privacy(violation))
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    /// Fetches refreshed device keys without mutating the pinned directory.
+    pub async fn fetch_device_directory(
         &self,
         own_user: &UserId,
-        directory: &mut DeviceDirectory,
-    ) -> Result<Vec<DeviceUpdate>, SdkError> {
+    ) -> Result<Vec<FetchedDevice>, SdkError> {
         let user = RumaUserId::parse(own_user.as_str())
             .map_err(|_| SdkError::Identity(IdentityError::InvalidUserId))?;
         let _ = self
@@ -713,7 +772,7 @@ impl SdkMatrix {
             .await
             .map_err(map_sdk_error)?;
         let own_device = self.client.device_id().map(|d| d.as_str().to_owned());
-        let mut updates = Vec::new();
+        let mut fetched = Vec::new();
         for device in devices.devices() {
             let device_id =
                 DeviceId::parse(device.device_id().as_str()).map_err(SdkError::Identity)?;
@@ -726,7 +785,31 @@ impl SdkMatrix {
             let verified = (device.is_verified_with_cross_signing()
                 && device.is_cross_signed_by_owner())
                 || (is_own && device.is_verified());
-            updates.push(directory.update_device(device_id, label, key, verified));
+            fetched.push(FetchedDevice {
+                device_id,
+                label,
+                key,
+                verified,
+            });
+        }
+        Ok(fetched)
+    }
+
+    /// Fetches refreshed device keys and applies them to the pinned directory.
+    pub async fn refresh_device_directory(
+        &self,
+        own_user: &UserId,
+        directory: &mut DeviceDirectory,
+    ) -> Result<Vec<DeviceUpdate>, SdkError> {
+        let fetched = self.fetch_device_directory(own_user).await?;
+        let mut updates = Vec::with_capacity(fetched.len());
+        for device in fetched {
+            updates.push(directory.update_device(
+                device.device_id,
+                device.label,
+                device.key,
+                device.verified,
+            ));
         }
         Ok(updates)
     }
@@ -1120,6 +1203,17 @@ mod tests {
     #[test]
     fn sdk_privacy_filter_excludes_rooms_presence_and_account_data() {
         let filter = ruma_privacy_filter();
+        let serialized = serde_json::to_string(&filter).unwrap();
+        let inner: String = serde_json::from_str(&serialized).unwrap();
+        let value: Value = serde_json::from_str(&inner).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "room": {"rooms": []},
+                "presence": {"types": []},
+                "account_data": {"types": []}
+            })
+        );
         match filter {
             sync_events::v3::Filter::FilterDefinition(definition) => {
                 assert_eq!(definition.room.rooms, Some(Vec::new()));
@@ -1129,12 +1223,32 @@ mod tests {
             }
             _ => panic!("expected filter definition"),
         }
-        let settings = filtered_sync_settings(&SyncSettingsPlan::filtered()).unwrap();
+        let plan = SyncSettingsPlan::filtered();
+        validate_sync_plan_for_request(&plan).unwrap();
+        let settings = filtered_sync_settings(&plan).unwrap();
         let debug = format!("{settings:?}");
         assert!(debug.contains("filter"));
         let mut bad = SyncSettingsPlan::filtered();
         bad.full_state = true;
         assert!(filtered_sync_settings(&bad).is_err());
+
+        let mut altered = SyncSettingsPlan::filtered();
+        altered.filter_json =
+            r#"{"room":{"rooms":["!room:example.org"],"include_leave":false},"presence":{"types":[]}}"#
+                .to_owned();
+        assert!(matches!(
+            validate_sync_plan_for_request(&altered),
+            Err(SdkError::Privacy(PrivacyViolation::RoomContent))
+        ));
+        assert!(filtered_sync_settings(&altered).is_err());
+
+        let mut reserialized = SyncSettingsPlan::filtered();
+        reserialized.filter_json =
+            r#"{"presence":{"types":[]},"room":{"rooms":[],"include_leave":false}}"#.to_owned();
+        assert!(matches!(
+            validate_sync_plan_for_request(&reserialized),
+            Err(SdkError::Privacy(PrivacyViolation::RoomContent))
+        ));
         let _: FilterDefinition = FilterDefinition::default();
     }
 

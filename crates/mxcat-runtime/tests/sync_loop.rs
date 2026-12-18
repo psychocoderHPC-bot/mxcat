@@ -1,0 +1,514 @@
+// SPDX-FileCopyrightText: 2026 mxcat contributors
+// SPDX-License-Identifier: MPL-2.0
+
+//! Deterministic tests for the production filtered Matrix sync loop using a
+//! mock transport boundary. No network, homeserver or SDK credentials are used.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use futures_util::stream::BoxStream;
+use mxcat_matrix::identity::{DeviceId, DeviceKey, UserId};
+use mxcat_matrix::privacy::{
+    AllowedSyncSummary, PRIVACY_FILTER_JSON, PrivacyViolation, SyncSettingsPlan,
+};
+use mxcat_matrix::signaling::{
+    EVENT_TYPE_SIGNAL, EncryptionAlgorithm, EncryptionMetadata, IncomingTransportEvent,
+};
+use mxcat_runtime::{
+    FilteredSyncSource, SyncControl, SyncFailure, SyncFuture, SyncLoopEvent, SyncSubscriptions,
+    SyncTiming, TrustRefresh, spawn_filtered_sync,
+};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+enum ScriptedSync {
+    Ok(AllowedSyncSummary),
+    Transient(String),
+    Terminal(String),
+    Privacy(PrivacyViolation),
+    Pending,
+}
+
+struct MockState {
+    started: bool,
+    start_calls: usize,
+    first_sync_after_start: Option<bool>,
+    plans: Vec<SyncSettingsPlan>,
+    call_times: Vec<tokio::time::Instant>,
+    inflight: usize,
+    max_inflight: usize,
+    script: VecDeque<ScriptedSync>,
+    refresh_script: VecDeque<Result<TrustRefresh, SyncFailure>>,
+    refresh_calls: usize,
+    event_rx: Option<mpsc::UnboundedReceiver<IncomingTransportEvent>>,
+    device_rx: Option<mpsc::UnboundedReceiver<()>>,
+}
+
+struct MockSource {
+    state: Mutex<MockState>,
+    event_tx: mpsc::UnboundedSender<IncomingTransportEvent>,
+    device_tx: mpsc::UnboundedSender<()>,
+}
+
+struct InflightGuard<'a> {
+    source: &'a MockSource,
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.source.state.lock().unwrap();
+        state.inflight = state.inflight.saturating_sub(1);
+    }
+}
+
+fn receiver_stream<T: Send + 'static>(rx: mpsc::UnboundedReceiver<T>) -> BoxStream<'static, T> {
+    futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    })
+    .boxed()
+}
+
+impl MockSource {
+    fn new(script: Vec<ScriptedSync>) -> Arc<Self> {
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (device_tx, device_rx) = mpsc::unbounded_channel();
+        Arc::new(Self {
+            state: Mutex::new(MockState {
+                started: false,
+                start_calls: 0,
+                first_sync_after_start: None,
+                plans: Vec::new(),
+                call_times: Vec::new(),
+                inflight: 0,
+                max_inflight: 0,
+                script: VecDeque::from(script),
+                refresh_script: VecDeque::new(),
+                refresh_calls: 0,
+                event_rx: Some(event_rx),
+                device_rx: Some(device_rx),
+            }),
+            event_tx,
+            device_tx,
+        })
+    }
+
+    fn push_refresh(&self, result: Result<TrustRefresh, SyncFailure>) {
+        self.state.lock().unwrap().refresh_script.push_back(result);
+    }
+
+    fn send_event(&self, event: IncomingTransportEvent) {
+        let _ = self.event_tx.send(event);
+    }
+
+    fn signal_device_update(&self) {
+        let _ = self.device_tx.send(());
+    }
+
+    fn sync_calls(&self) -> usize {
+        self.state.lock().unwrap().plans.len()
+    }
+}
+
+impl FilteredSyncSource for MockSource {
+    fn start<'a>(&'a self) -> SyncFuture<'a, SyncSubscriptions> {
+        Box::pin(async move {
+            let (events, device_updates) = {
+                let mut state = self.state.lock().unwrap();
+                state.started = true;
+                state.start_calls += 1;
+                (
+                    state.event_rx.take().unwrap(),
+                    state.device_rx.take().unwrap(),
+                )
+            };
+            Ok(SyncSubscriptions {
+                events: receiver_stream(events),
+                device_updates: receiver_stream(device_updates),
+            })
+        })
+    }
+
+    fn sync_once<'a>(&'a self, plan: &'a SyncSettingsPlan) -> SyncFuture<'a, AllowedSyncSummary> {
+        Box::pin(async move {
+            let action = {
+                let mut state = self.state.lock().unwrap();
+                if state.first_sync_after_start.is_none() {
+                    state.first_sync_after_start = Some(state.started);
+                }
+                state.plans.push(plan.clone());
+                state.call_times.push(tokio::time::Instant::now());
+                state.inflight += 1;
+                state.max_inflight = state.max_inflight.max(state.inflight);
+                state.script.pop_front().unwrap_or(ScriptedSync::Pending)
+            };
+            let _guard = InflightGuard { source: self };
+            match action {
+                ScriptedSync::Ok(summary) => Ok(summary),
+                ScriptedSync::Transient(message) => Err(SyncFailure::Transient(message)),
+                ScriptedSync::Terminal(message) => Err(SyncFailure::Terminal(message)),
+                ScriptedSync::Privacy(violation) => Err(SyncFailure::Privacy(violation)),
+                ScriptedSync::Pending => std::future::pending().await,
+            }
+        })
+    }
+
+    fn refresh_trust<'a>(&'a self) -> SyncFuture<'a, TrustRefresh> {
+        Box::pin(async move {
+            let mut state = self.state.lock().unwrap();
+            state.refresh_calls += 1;
+            state
+                .refresh_script
+                .pop_front()
+                .unwrap_or(Ok(TrustRefresh::default()))
+        })
+    }
+}
+
+fn test_event() -> IncomingTransportEvent {
+    IncomingTransportEvent {
+        event_type: EVENT_TYPE_SIGNAL.to_owned(),
+        recipient_device_id: DeviceId::parse("LOCAL").unwrap(),
+        payload: br#"{"v":1,"kind":"discover"}"#.to_vec(),
+        encryption: Some(EncryptionMetadata {
+            algorithm: EncryptionAlgorithm::OlmV1Curve25519AesSha2,
+            sender_user_id: UserId::parse("@alice:example.org").unwrap(),
+            sender_device_id: DeviceId::parse("PEER").unwrap(),
+            sender_key: DeviceKey::parse("peer-curve-key").unwrap(),
+            verified: true,
+            forwarded: false,
+        }),
+        raw_sender_claimed: Some("@forged:example.org".to_owned()),
+    }
+}
+
+fn test_timing() -> SyncTiming {
+    SyncTiming {
+        success_delay: Duration::from_millis(1),
+        backoff_initial: Duration::from_millis(10),
+        backoff_max: Duration::from_millis(80),
+    }
+}
+
+async fn wait_until_sync_calls(source: &MockSource, count: usize) {
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if source.sync_calls() >= count {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("sync call timeout");
+}
+
+#[tokio::test]
+async fn first_sync_uses_exact_filter_and_delivers_events_once_subscribed() {
+    let source = MockSource::new(vec![
+        ScriptedSync::Ok(AllowedSyncSummary {
+            next_batch_present: true,
+            ..AllowedSyncSummary::default()
+        }),
+        ScriptedSync::Pending,
+    ]);
+    let (tx, mut rx) = mpsc::channel(16);
+    let handle = spawn_filtered_sync(source.clone(), tx, CancellationToken::new(), test_timing());
+    wait_until_sync_calls(&source, 1).await;
+    let event = test_event();
+    source.send_event(event.clone());
+    let received = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            match rx.recv().await {
+                Some(SyncLoopEvent::Inbound(found)) => break found,
+                Some(_) => continue,
+                None => panic!("sync event channel closed"),
+            }
+        }
+    })
+    .await
+    .expect("event timeout");
+    assert_eq!(received, event);
+    assert_eq!(
+        received.raw_sender_claimed.as_deref(),
+        Some("@forged:example.org")
+    );
+    {
+        let state = source.state.lock().unwrap();
+        assert_eq!(
+            state.start_calls, 1,
+            "subscription established exactly once"
+        );
+        assert_eq!(state.first_sync_after_start, Some(true));
+        assert_eq!(state.max_inflight, 1, "single sync owner");
+        assert_eq!(state.plans.len(), 1);
+        let plan = &state.plans[0];
+        assert_eq!(plan.filter_json, PRIVACY_FILTER_JSON);
+        assert_eq!(plan, &SyncSettingsPlan::filtered());
+        plan.validate().expect("canonical privacy plan");
+        assert!(!plan.full_state);
+    }
+    handle.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(1), handle.wait()).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn repeated_failures_back_off_exponentially_with_single_owner() {
+    let source = MockSource::new(vec![
+        ScriptedSync::Transient("network down".into()),
+        ScriptedSync::Transient("network down".into()),
+        ScriptedSync::Transient("network down".into()),
+        ScriptedSync::Transient("network down".into()),
+        ScriptedSync::Ok(AllowedSyncSummary::default()),
+        ScriptedSync::Pending,
+    ]);
+    let timing = SyncTiming {
+        success_delay: Duration::from_millis(1_000),
+        backoff_initial: Duration::from_millis(100),
+        backoff_max: Duration::from_millis(400),
+    };
+    let (tx, mut rx) = mpsc::channel(16);
+    let handle = spawn_filtered_sync(source.clone(), tx, CancellationToken::new(), timing);
+    let mut controls = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await {
+                Some(SyncLoopEvent::Control(control)) => {
+                    controls.push(control.clone());
+                    if matches!(control, SyncControl::TrustRefreshed) {
+                        break;
+                    }
+                }
+                Some(_) => {}
+                None => panic!("channel closed before restore"),
+            }
+        }
+    })
+    .await
+    .expect("backoff loop timeout");
+    assert_eq!(controls.len(), 3);
+    assert!(matches!(
+        &controls[0],
+        SyncControl::Failed {
+            reason: SyncFailure::Transient(_)
+        }
+    ));
+    assert_eq!(controls[1], SyncControl::Restored);
+    assert_eq!(controls[2], SyncControl::TrustRefreshed);
+    {
+        let state = source.state.lock().unwrap();
+        assert_eq!(state.start_calls, 1);
+        assert_eq!(state.max_inflight, 1);
+        assert_eq!(state.plans.len(), 5);
+        for plan in &state.plans {
+            assert_eq!(plan.filter_json, PRIVACY_FILTER_JSON);
+            plan.validate().unwrap();
+        }
+        let gaps: Vec<Duration> = state
+            .call_times
+            .windows(2)
+            .map(|pair| pair[1].saturating_duration_since(pair[0]))
+            .collect();
+        assert!(gaps[0] >= Duration::from_millis(100), "gap {gaps:?}");
+        assert!(gaps[1] >= Duration::from_millis(200), "gap {gaps:?}");
+        assert_eq!(gaps.len(), 4, "gap {gaps:?}");
+        assert!(gaps[2] >= Duration::from_millis(400), "gap {gaps:?}");
+        assert!(gaps[3] >= Duration::from_millis(400), "gap {gaps:?}");
+    }
+    handle.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(1), handle.wait()).await;
+}
+
+#[tokio::test]
+async fn restore_refreshes_trust_and_reports_revocations_before_readmission() {
+    let source = MockSource::new(vec![
+        ScriptedSync::Transient("offline".into()),
+        ScriptedSync::Ok(AllowedSyncSummary::default()),
+        ScriptedSync::Pending,
+    ]);
+    source.push_refresh(Ok(TrustRefresh {
+        revoked_devices: vec!["PEER".into()],
+        changed_devices: vec!["PEER".into()],
+    }));
+    let (tx, mut rx) = mpsc::channel(16);
+    let handle = spawn_filtered_sync(source.clone(), tx, CancellationToken::new(), test_timing());
+    let mut controls = Vec::new();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if let Some(SyncLoopEvent::Control(control)) = rx.recv().await {
+                controls.push(control.clone());
+                if matches!(control, SyncControl::TrustRefreshed) {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("restore control timeout");
+    assert_eq!(controls.len(), 4, "controls: {controls:?}");
+    assert!(matches!(controls[0], SyncControl::Failed { .. }));
+    assert_eq!(controls[1], SyncControl::Restored);
+    assert_eq!(
+        controls[2],
+        SyncControl::TrustChanged {
+            revoked_devices: vec!["PEER".into()],
+            changed_devices: vec!["PEER".into()],
+        }
+    );
+    assert_eq!(controls[3], SyncControl::TrustRefreshed);
+    assert_eq!(source.state.lock().unwrap().refresh_calls, 1);
+    handle.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(1), handle.wait()).await;
+}
+
+#[tokio::test]
+async fn device_update_stream_refreshes_trust_while_sync_stays_healthy() {
+    let source = MockSource::new(vec![
+        ScriptedSync::Ok(AllowedSyncSummary::default()),
+        ScriptedSync::Ok(AllowedSyncSummary::default()),
+        ScriptedSync::Pending,
+    ]);
+    source.push_refresh(Ok(TrustRefresh {
+        revoked_devices: vec!["PEER".into()],
+        changed_devices: Vec::new(),
+    }));
+    let timing = SyncTiming {
+        success_delay: Duration::from_millis(50),
+        ..test_timing()
+    };
+    let (tx, mut rx) = mpsc::channel(16);
+    let handle = spawn_filtered_sync(source.clone(), tx, CancellationToken::new(), timing);
+    wait_until_sync_calls(&source, 1).await;
+    source.signal_device_update();
+    let control = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            match rx.recv().await {
+                Some(SyncLoopEvent::Control(control)) => break control,
+                Some(_) => {}
+                None => panic!("channel closed"),
+            }
+        }
+    })
+    .await
+    .expect("device update trust refresh timeout");
+    assert_eq!(
+        control,
+        SyncControl::TrustChanged {
+            revoked_devices: vec!["PEER".into()],
+            changed_devices: Vec::new(),
+        }
+    );
+    assert_eq!(source.state.lock().unwrap().refresh_calls, 1);
+    handle.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(1), handle.wait()).await;
+}
+
+#[tokio::test]
+async fn device_list_updates_refresh_trust_while_sync_stays_healthy() {
+    let source = MockSource::new(vec![
+        ScriptedSync::Ok(AllowedSyncSummary {
+            device_list_changed_count: 1,
+            ..AllowedSyncSummary::default()
+        }),
+        ScriptedSync::Pending,
+    ]);
+    source.push_refresh(Ok(TrustRefresh {
+        revoked_devices: vec!["PEER".into()],
+        changed_devices: vec!["PEER".into()],
+    }));
+    let (tx, mut rx) = mpsc::channel(16);
+    let handle = spawn_filtered_sync(source.clone(), tx, CancellationToken::new(), test_timing());
+    let control = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            match rx.recv().await {
+                Some(SyncLoopEvent::Control(control)) => break control,
+                Some(_) => {}
+                None => panic!("channel closed"),
+            }
+        }
+    })
+    .await
+    .expect("trust change timeout");
+    assert_eq!(
+        control,
+        SyncControl::TrustChanged {
+            revoked_devices: vec!["PEER".into()],
+            changed_devices: vec!["PEER".into()],
+        }
+    );
+    assert_eq!(source.state.lock().unwrap().refresh_calls, 1);
+    handle.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(1), handle.wait()).await;
+}
+
+#[tokio::test]
+async fn cancellation_stops_pending_sync_without_leaking_task() {
+    let source = MockSource::new(vec![ScriptedSync::Pending]);
+    let (tx, _rx) = mpsc::channel(16);
+    let handle = spawn_filtered_sync(source.clone(), tx, CancellationToken::new(), test_timing());
+    wait_until_sync_calls(&source, 1).await;
+    handle.cancel();
+    tokio::time::timeout(Duration::from_secs(1), handle.wait())
+        .await
+        .expect("sync task did not stop after cancellation");
+    assert_eq!(source.sync_calls(), 1, "no task continued syncing");
+    assert_eq!(source.state.lock().unwrap().start_calls, 1);
+}
+
+#[tokio::test]
+async fn privacy_poison_stops_loop_and_never_exposes_room_content() {
+    let source = MockSource::new(vec![
+        ScriptedSync::Privacy(PrivacyViolation::RoomContent),
+        ScriptedSync::Ok(AllowedSyncSummary::default()),
+        ScriptedSync::Ok(AllowedSyncSummary::default()),
+    ]);
+    let (tx, mut rx) = mpsc::channel(16);
+    let handle = spawn_filtered_sync(source.clone(), tx, CancellationToken::new(), test_timing());
+    let event = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .expect("privacy event timeout")
+        .expect("event present");
+    assert_eq!(
+        event,
+        SyncLoopEvent::Control(SyncControl::PrivacyPoisoned(PrivacyViolation::RoomContent))
+    );
+    let rendered = format!("{event:?} {}", PrivacyViolation::RoomContent);
+    assert!(rendered.contains("room content"));
+    assert!(!rendered.contains("LEAK"));
+    tokio::time::timeout(Duration::from_secs(1), handle.wait())
+        .await
+        .expect("loop did not stop after privacy poison");
+    assert_eq!(source.sync_calls(), 1, "poisoned loop must not sync again");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), rx.recv())
+            .await
+            .unwrap_or(None)
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn terminal_sync_failure_stops_loop_without_retry() {
+    let source = MockSource::new(vec![
+        ScriptedSync::Terminal("authentication required".into()),
+        ScriptedSync::Ok(AllowedSyncSummary::default()),
+    ]);
+    let (tx, mut rx) = mpsc::channel(16);
+    let handle = spawn_filtered_sync(source.clone(), tx, CancellationToken::new(), test_timing());
+    let event = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .expect("terminal event timeout")
+        .expect("event present");
+    assert!(matches!(
+        event,
+        SyncLoopEvent::Control(SyncControl::Failed {
+            reason: SyncFailure::Terminal(_)
+        })
+    ));
+    tokio::time::timeout(Duration::from_secs(1), handle.wait())
+        .await
+        .expect("terminal loop did not stop");
+    assert_eq!(source.sync_calls(), 1);
+}

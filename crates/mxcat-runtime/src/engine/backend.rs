@@ -79,6 +79,8 @@ impl std::fmt::Debug for LoginStartRequest {
 pub struct LoginStart {
     /// Safe state label for IPC output.
     pub state: String,
+    /// Safe login method label (`device_code` or `browser_pkce`).
+    pub method: String,
     /// Credentials if the backend completed login synchronously.
     pub credentials: Option<StoredCredentials>,
     /// User-safe verification URL when the backend has one.
@@ -297,6 +299,8 @@ pub enum InboundEvent {
     Protocol(InboundProtocol),
     /// Delegated enrollment-family message.
     Enrollment(InboundEnrollment),
+    /// Matrix sync control-plane transition or trust change.
+    Sync(super::sync::SyncControl),
 }
 
 /// Matrix identity, device, approval, signaling and TURN boundary.
@@ -385,6 +389,14 @@ pub trait MatrixBackend: Send + Sync {
     /// Explicit network probe used only by `doctor --network`.
     fn probe_network<'a>(&'a self) -> BackendFuture<'a, String> {
         Box::pin(async { Ok("network probe unavailable".to_owned()) })
+    }
+
+    /// Stop background Matrix tasks (sync, subscriptions, pending login).
+    ///
+    /// This is a local cancellation only; it does not revoke the Matrix
+    /// session on the homeserver.
+    fn shutdown<'a>(&'a self) -> BackendFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
     }
 }
 
@@ -666,6 +678,17 @@ impl MatrixBackend for ProductionMatrixBackend {
             })
         }
     }
+
+    fn shutdown<'a>(&'a self) -> BackendFuture<'a, ()> {
+        #[cfg(feature = "matrix-sdk")]
+        {
+            self.inner.shutdown()
+        }
+        #[cfg(not(feature = "matrix-sdk"))]
+        {
+            Box::pin(async { Ok(()) })
+        }
+    }
 }
 
 /// Shared engine backend handle.
@@ -673,18 +696,18 @@ pub type SharedBackend = Arc<dyn MatrixBackend>;
 
 #[cfg(feature = "matrix-sdk")]
 mod production {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::path::PathBuf;
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex as StdMutex};
     use std::time::Duration;
 
     use futures_util::StreamExt;
-    use mxcat_matrix::adapter::MatrixAdapter;
     use mxcat_matrix::identity::{
         Credentials as MatrixCredentials, DeviceDirectory, DeviceId as MatrixDeviceId, DeviceKey,
         UserId, VerificationState,
     };
-    use mxcat_matrix::privacy::PrivacyGuard;
+    use mxcat_matrix::privacy::{AllowedSyncSummary, SyncSettingsPlan};
     use mxcat_matrix::sdk::{
         RefreshClass, SdkConfig, SdkError, SdkMatrix, SdkSessionInfo, map_to_device_message,
     };
@@ -695,8 +718,16 @@ mod production {
     use mxcat_matrix::turn::TurnCredentials as MatrixTurnCredentials;
     use mxcat_protocol::{EnrollmentMessage, Message};
     use serde_json::{Map, Value};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
     use tokio::sync::{Mutex, mpsc, oneshot};
+    use tokio_util::sync::CancellationToken;
 
+    use super::super::login::{StartupLoginChoice, choose_startup_login};
+    use super::super::sync::{
+        FilteredSyncSource, SyncFailure, SyncFuture, SyncLoopEvent, SyncLoopHandle,
+        SyncSubscriptions, SyncTiming, TrustRefresh, spawn_filtered_sync,
+    };
     use super::{
         BackendFuture, DirectoryDevice, InboundEnrollment, InboundEvent, InboundProtocol,
         LoginConfirmation, LoginPollOutcome, LoginStart, LoginStartRequest, OwnIdentity,
@@ -705,15 +736,247 @@ mod production {
     use crate::engine::EngineError;
     use crate::store::{ApprovalState, CREDENTIALS_SCHEMA_VERSION, SecretText, StoredCredentials};
 
-    struct LiveState {
+    const BROWSER_PKCE_EXPIRY_MS: u64 = 600_000;
+    const BROWSER_PKCE_POLL_MS: u64 = 1_000;
+
+    struct LiveShared {
         sdk: Arc<SdkMatrix>,
         own_user: UserId,
         own_device: MatrixDeviceId,
-        own_key: Option<DeviceKey>,
-        signaling: SignalingService,
-        directory: DeviceDirectory,
-        adapter: MatrixAdapter,
-        guard: PrivacyGuard,
+        own_key: StdMutex<Option<DeviceKey>>,
+        signaling: StdMutex<SignalingService>,
+        directory: StdMutex<DeviceDirectory>,
+    }
+
+    impl LiveShared {
+        fn new(sdk: Arc<SdkMatrix>, own_user: UserId, own_device: MatrixDeviceId) -> Self {
+            Self {
+                sdk,
+                own_user: own_user.clone(),
+                own_device: own_device.clone(),
+                own_key: StdMutex::new(None),
+                signaling: StdMutex::new(SignalingService::new(own_user, own_device)),
+                directory: StdMutex::new(DeviceDirectory::new()),
+            }
+        }
+
+        fn directory_snapshot(&self) -> DeviceDirectory {
+            self.directory
+                .lock()
+                .expect("directory mutex poisoned")
+                .clone()
+        }
+
+        fn apply_approvals(&self, approvals: &ApprovalState) {
+            let mut directory = self.directory.lock().expect("directory mutex poisoned");
+            apply_approvals_to_directory(&mut directory, approvals);
+        }
+
+        async fn refresh_directory(
+            &self,
+        ) -> Result<
+            (
+                Vec<mxcat_matrix::identity::DeviceUpdate>,
+                Vec<MatrixDeviceId>,
+            ),
+            SdkError,
+        > {
+            let fetched = self.sdk.fetch_device_directory(&self.own_user).await?;
+            let mut directory = self.directory.lock().expect("directory mutex poisoned");
+            let before: BTreeMap<MatrixDeviceId, bool> = directory
+                .list()
+                .into_iter()
+                .map(|summary| (summary.device_id, summary.approved))
+                .collect();
+            let mut seen = BTreeSet::new();
+            let mut updates = Vec::with_capacity(fetched.len());
+            let mut own_key = None;
+            for device in fetched {
+                seen.insert(device.device_id.clone());
+                if device.device_id == self.own_device {
+                    own_key = device.key.clone();
+                }
+                updates.push(directory.update_device(
+                    device.device_id,
+                    device.label,
+                    device.key,
+                    device.verified,
+                ));
+            }
+            let mut missing = Vec::new();
+            for (device_id, approved) in before {
+                if !seen.contains(&device_id) {
+                    if approved {
+                        missing.push(device_id.clone());
+                    }
+                    let _ = directory.revoke_matrix_session(&device_id);
+                }
+            }
+            if let Some(key) = own_key {
+                *self.own_key.lock().expect("own key mutex poisoned") = Some(key);
+            }
+            Ok((updates, missing))
+        }
+    }
+
+    fn apply_approvals_to_directory(directory: &mut DeviceDirectory, approvals: &ApprovalState) {
+        let approved_ids: BTreeMap<&str, &str> = approvals
+            .approved_devices
+            .iter()
+            .map(|device| (device.device_id.as_str(), device.key_fingerprint.as_str()))
+            .collect();
+        let device_ids: Vec<MatrixDeviceId> = directory
+            .list()
+            .into_iter()
+            .map(|summary| summary.device_id)
+            .collect();
+        let now = crate::engine::proto::now_ms();
+        for device_id in device_ids {
+            if approved_ids.contains_key(device_id.as_str()) {
+                let record = directory.get(&device_id);
+                let Some(record) = record else { continue };
+                if record.session_revoked || record.verification != VerificationState::Verified {
+                    continue;
+                }
+                let Some(key) = record.key.clone() else {
+                    continue;
+                };
+                let expected = approved_ids[device_id.as_str()];
+                if key.short_fingerprint() != expected {
+                    continue;
+                }
+                if !record.approval.is_approved() {
+                    let _ = directory.trust_device(&device_id, &key, now);
+                }
+            } else if directory
+                .get(&device_id)
+                .is_some_and(|record| record.approval.is_approved())
+            {
+                let _ = directory.revoke_trust(&device_id);
+            }
+        }
+    }
+
+    struct ProductionSyncSource {
+        live: Arc<LiveShared>,
+        approvals: Arc<StdMutex<ApprovalState>>,
+    }
+
+    fn map_sync_sdk_failure(error: SdkError) -> SyncFailure {
+        match error {
+            SdkError::Privacy(violation) => SyncFailure::Privacy(violation),
+            SdkError::PrivacyRoomContentInStore => {
+                SyncFailure::Privacy(mxcat_matrix::privacy::PrivacyViolation::RoomContent)
+            }
+            SdkError::AuthenticationRequired
+            | SdkError::NotLoggedIn
+            | SdkError::MalformedSession
+            | SdkError::AccountMismatch
+            | SdkError::RefreshTerminal => {
+                SyncFailure::Terminal("matrix authentication required".to_owned())
+            }
+            SdkError::Network | SdkError::Http => {
+                SyncFailure::Transient("matrix network error".to_owned())
+            }
+            SdkError::HttpApi(status) if status == 401 || status == 403 => {
+                SyncFailure::Terminal(format!("matrix authentication rejected (status {status})"))
+            }
+            SdkError::HttpApi(status) => {
+                SyncFailure::Transient(format!("matrix server error (status {status})"))
+            }
+            SdkError::Sdk(kind) => {
+                if kind == "authentication required" {
+                    SyncFailure::Terminal("matrix authentication required".to_owned())
+                } else {
+                    SyncFailure::Transient(kind)
+                }
+            }
+            _ => SyncFailure::Transient("matrix sync operation failed".to_owned()),
+        }
+    }
+
+    impl FilteredSyncSource for ProductionSyncSource {
+        fn start<'a>(&'a self) -> SyncFuture<'a, SyncSubscriptions> {
+            Box::pin(async move {
+                let own_device = self.live.own_device.clone();
+                let stream = self.live.sdk.subscribe_signaling();
+                let events = stream
+                    .filter_map(move |message| {
+                        let own = own_device.clone();
+                        let mapped = match map_to_device_message(message, &own) {
+                            Ok(event) => Some(event),
+                            Err(reason) => {
+                                tracing::debug!(%reason, "rejected malformed encrypted to-device event");
+                                None
+                            }
+                        };
+                        futures_util::future::ready(mapped)
+                    })
+                    .boxed();
+                let device_updates = match self.live.sdk.subscribe_device_updates().await {
+                    Ok(stream) => stream,
+                    Err(error) => {
+                        tracing::debug!(%error, "device update stream unavailable");
+                        futures_util::stream::empty().boxed()
+                    }
+                };
+                Ok(SyncSubscriptions {
+                    events,
+                    device_updates,
+                })
+            })
+        }
+
+        fn sync_once<'a>(
+            &'a self,
+            plan: &'a SyncSettingsPlan,
+        ) -> SyncFuture<'a, AllowedSyncSummary> {
+            Box::pin(async move {
+                self.live
+                    .sdk
+                    .sync_once_with_plan(plan)
+                    .await
+                    .map_err(map_sync_sdk_failure)
+            })
+        }
+
+        fn refresh_trust<'a>(&'a self) -> SyncFuture<'a, TrustRefresh> {
+            Box::pin(async move {
+                let (updates, missing) = self
+                    .live
+                    .refresh_directory()
+                    .await
+                    .map_err(map_sync_sdk_failure)?;
+                let approvals = self
+                    .approvals
+                    .lock()
+                    .expect("approvals mutex poisoned")
+                    .clone();
+                self.live.apply_approvals(&approvals);
+                let mut revoked = BTreeSet::new();
+                let mut changed = BTreeSet::new();
+                for update in updates {
+                    if let Some(device_id) = update.device_id {
+                        let text = device_id.as_str().to_owned();
+                        if update.approval_removed || update.session_revoked {
+                            revoked.insert(text.clone());
+                        }
+                        if update.key_changed || update.verification_reset {
+                            changed.insert(text);
+                        }
+                    }
+                }
+                for device_id in missing {
+                    let text = device_id.as_str().to_owned();
+                    revoked.insert(text.clone());
+                    changed.insert(text);
+                }
+                Ok(TrustRefresh {
+                    revoked_devices: revoked.into_iter().collect(),
+                    changed_devices: changed.into_iter().collect(),
+                })
+            })
+        }
     }
 
     struct LoginStoreConfig {
@@ -727,28 +990,35 @@ mod production {
         expected_device: Option<MatrixDeviceId>,
         receiver: oneshot::Receiver<Result<SdkSessionInfo, SdkError>>,
         task: tokio::task::JoinHandle<()>,
+        cancel: CancellationToken,
         expires_at_ms: u64,
         homeserver: String,
     }
 
     pub struct ProductionInner {
-        state: Mutex<Option<LiveState>>,
+        live: StdMutex<Option<Arc<LiveShared>>>,
+        approvals: Arc<StdMutex<ApprovalState>>,
         login_store: Mutex<Option<LoginStoreConfig>>,
         pending_login: Mutex<Option<ProductionPendingLogin>>,
-        inbound_rx: Mutex<Option<mpsc::Receiver<IncomingTransportEvent>>>,
-        inbound_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
-        refresh_lock: tokio::sync::Mutex<()>,
+        inbound_rx: Mutex<Option<mpsc::Receiver<SyncLoopEvent>>>,
+        sync_task: Mutex<Option<SyncLoopHandle>>,
+        privacy_poisoned: AtomicBool,
+        install_lock: Mutex<()>,
+        refresh_lock: Mutex<()>,
     }
 
     impl ProductionInner {
         pub fn new() -> Self {
             Self {
-                state: Mutex::new(None),
+                live: StdMutex::new(None),
+                approvals: Arc::new(StdMutex::new(ApprovalState::empty())),
                 login_store: Mutex::new(None),
                 pending_login: Mutex::new(None),
                 inbound_rx: Mutex::new(None),
-                inbound_task: Mutex::new(None),
-                refresh_lock: tokio::sync::Mutex::new(()),
+                sync_task: Mutex::new(None),
+                privacy_poisoned: AtomicBool::new(false),
+                install_lock: Mutex::new(()),
+                refresh_lock: Mutex::new(()),
             }
         }
 
@@ -761,59 +1031,85 @@ mod production {
             }
         }
 
+        fn live_snapshot(&self) -> Option<Arc<LiveShared>> {
+            self.live
+                .lock()
+                .expect("live mutex poisoned")
+                .as_ref()
+                .cloned()
+        }
+
+        fn ensure_live(&self) -> Result<Arc<LiveShared>, EngineError> {
+            if self.privacy_poisoned.load(Ordering::SeqCst) {
+                return Err(EngineError::BackendUnavailable(
+                    "privacy policy violation poisoned the live sync session; logout and login with a fresh store"
+                        .into(),
+                ));
+            }
+            self.live_snapshot().ok_or_else(|| {
+                EngineError::BackendUnavailable("no live Matrix session is attached".into())
+            })
+        }
+
+        async fn stop_sync(&self) {
+            if let Some(handle) = self.sync_task.lock().await.take() {
+                handle.shutdown().await;
+            }
+            *self.inbound_rx.lock().await = None;
+        }
+
+        async fn cancel_pending_login(&self) {
+            let pending = self.pending_login.lock().await.take();
+            if let Some(pending) = pending {
+                pending.cancel.cancel();
+                let mut task = pending.task;
+                if tokio::time::timeout(Duration::from_millis(500), &mut task)
+                    .await
+                    .is_err()
+                {
+                    task.abort();
+                }
+            }
+        }
+
         async fn install_live(
             &self,
             sdk: Arc<SdkMatrix>,
             own_user: UserId,
             own_device: MatrixDeviceId,
         ) -> Result<OwnIdentity, EngineError> {
-            if let Some(task) = self.inbound_task.lock().await.take() {
-                task.abort();
-            }
-            let mut directory = DeviceDirectory::new();
-            sdk.refresh_device_directory(&own_user, &mut directory)
+            let _guard = self.install_lock.lock().await;
+            self.stop_sync().await;
+            self.privacy_poisoned.store(false, Ordering::SeqCst);
+            let live = Arc::new(LiveShared::new(sdk, own_user.clone(), own_device.clone()));
+            let (_, _missing) = live
+                .refresh_directory()
                 .await
-                .map_err(|err| EngineError::Backend(err.to_string()))?;
-            let own_key = directory
-                .get(&own_device)
-                .and_then(|record| record.key.clone());
-            let stream = sdk.subscribe_signaling();
-            let (tx, rx) = mpsc::channel(64);
-            let device_for_task = own_device.clone();
-            let handle = tokio::spawn(async move {
-                let mut stream = stream;
-                while let Some(message) = stream.next().await {
-                    match map_to_device_message(message, &device_for_task) {
-                        Ok(event) => {
-                            if tx.send(event).await.is_err() {
-                                break;
-                            }
-                        }
-                        Err(_) => {
-                            tracing::debug!("rejected malformed encrypted to-device event");
-                        }
-                    }
-                }
-            });
-            let signaling = SignalingService::new(own_user.clone(), own_device.clone());
-            let adapter = MatrixAdapter::with_os_random(own_user.clone(), own_device.clone(), 1);
+                .map_err(|error| EngineError::Backend(error.to_string()))?;
+            {
+                let approvals = self
+                    .approvals
+                    .lock()
+                    .expect("approvals mutex poisoned")
+                    .clone();
+                live.apply_approvals(&approvals);
+            }
+            let own_key = live.own_key.lock().expect("own key mutex poisoned").clone();
             let identity = OwnIdentity {
                 user_id: own_user.as_str().to_owned(),
                 device_id: own_device.as_str().to_owned(),
                 device_key: own_key.as_ref().map(|key| key.as_str().to_owned()),
             };
+            *self.live.lock().expect("live mutex poisoned") = Some(live.clone());
+            let (tx, rx) = mpsc::channel(64);
             *self.inbound_rx.lock().await = Some(rx);
-            *self.inbound_task.lock().await = Some(handle);
-            *self.state.lock().await = Some(LiveState {
-                sdk,
-                own_user,
-                own_device,
-                own_key,
-                signaling,
-                directory,
-                adapter,
-                guard: PrivacyGuard::new(),
+            let source: Arc<dyn FilteredSyncSource> = Arc::new(ProductionSyncSource {
+                live,
+                approvals: self.approvals.clone(),
             });
+            let handle =
+                spawn_filtered_sync(source, tx, CancellationToken::new(), SyncTiming::default());
+            *self.sync_task.lock().await = Some(handle);
             Ok(identity)
         }
 
@@ -833,6 +1129,28 @@ mod production {
                 .install_live(Arc::new(sdk), own_user, own_device)
                 .await?;
             Ok(inner)
+        }
+
+        fn map_login_error(error: SdkError) -> EngineError {
+            match error {
+                SdkError::LoginUnsupported(message) | SdkError::UnsupportedLogin(message) => {
+                    EngineError::LoginUnsupported(message)
+                }
+                SdkError::BrowserPkceUnsupported => EngineError::LoginUnsupported(
+                    "browser PKCE login is unavailable in the linked Matrix SDK build".into(),
+                ),
+                SdkError::LoginDenied => {
+                    EngineError::LoginDenied("authorization was denied".into())
+                }
+                SdkError::LoginExpired => EngineError::LoginExpired("login expired".into()),
+                SdkError::AccountMismatch => EngineError::LoginAccountMismatch(
+                    "the account did not match the request".into(),
+                ),
+                SdkError::Privacy(violation) => {
+                    EngineError::LoginDenied(format!("privacy violation: {violation}"))
+                }
+                other => EngineError::Backend(other.to_string()),
+            }
         }
 
         pub fn start_login<'a>(
@@ -889,51 +1207,145 @@ mod production {
                     authority = sdk.homeserver().authority(),
                     "resolved Matrix homeserver for login"
                 );
-                let pending = sdk
-                    .start_device_code_login(Some(user_id.clone()))
-                    .await
-                    .map_err(|err| EngineError::Backend(err.to_string()))?;
-                let verification_uri = pending.verification_uri();
-                let verification_uri_complete = pending.verification_uri_complete();
-                let user_code = pending.user_code();
-                let expires_in_ms = pending.expires_in_ms();
-                let device_id = pending.device_id();
-                let expected_device = MatrixDeviceId::parse(&device_id).ok();
-                let (tx, rx) = oneshot::channel();
-                let task = tokio::spawn(async move {
-                    let result = pending.finish().await;
-                    let _ = tx.send(result);
-                });
-                let sdk = Arc::new(sdk);
+                let metadata = sdk.auth_metadata().await.map_err(|error| match error {
+                    SdkError::HttpApi(404) => EngineError::LoginUnsupported(
+                        "homeserver does not expose Matrix auth_metadata; cannot select a supported login method"
+                            .into(),
+                    ),
+                    other => Self::map_login_error(other),
+                })?;
                 let homeserver = sdk.homeserver().base_url().to_owned();
-                // matrix-sdk 0.21.0 `DeviceCodeLogin` exposes `expires_in()` but
-                // no public poll-interval accessor; the SDK's `finish()` task owns
-                // the RFC 8628 polling loop and slow_down handling. This outer
-                // interval is only the daemon/IPC poll cadence.
-                let interval_ms = 5_000;
-                if let Some(old) = self.pending_login.lock().await.take() {
-                    old.task.abort();
+                match choose_startup_login(&metadata) {
+                    StartupLoginChoice::DeviceCode => {
+                        let pending = sdk
+                            .start_device_code_login(Some(user_id.clone()))
+                            .await
+                            .map_err(Self::map_login_error)?;
+                        let verification_uri = pending.verification_uri();
+                        let verification_uri_complete = pending.verification_uri_complete();
+                        let user_code = pending.user_code();
+                        let expires_in_ms = pending.expires_in_ms();
+                        let device_id = pending.device_id();
+                        let expected_device = MatrixDeviceId::parse(&device_id).ok();
+                        let (tx, rx) = oneshot::channel();
+                        let cancel = CancellationToken::new();
+                        let task_cancel = cancel.clone();
+                        let task = tokio::spawn(async move {
+                            let result = tokio::select! {
+                                biased;
+                                () = task_cancel.cancelled() => Err(SdkError::LoginFailed),
+                                result = pending.finish() => result,
+                            };
+                            let _ = tx.send(result);
+                        });
+                        let sdk = Arc::new(sdk);
+                        // matrix-sdk 0.21.0 `DeviceCodeLogin` exposes `expires_in()` but
+                        // no public poll-interval accessor; the SDK's `finish()` task owns
+                        // the RFC 8628 polling loop and slow_down handling. This outer
+                        // interval is only the daemon/IPC poll cadence.
+                        let interval_ms = 5_000;
+                        if let Some(old) = self.pending_login.lock().await.take() {
+                            old.cancel.cancel();
+                            old.task.abort();
+                        }
+                        *self.pending_login.lock().await = Some(ProductionPendingLogin {
+                            sdk,
+                            expected_user: user_id,
+                            expected_device,
+                            receiver: rx,
+                            task,
+                            cancel,
+                            expires_at_ms: request.now_ms.saturating_add(expires_in_ms),
+                            homeserver: homeserver.clone(),
+                        });
+                        Ok(LoginStart {
+                            state: "device_code_pending".to_owned(),
+                            method: "device_code".to_owned(),
+                            credentials: None,
+                            verification_uri: Some(verification_uri),
+                            verification_uri_complete,
+                            user_code: Some(user_code),
+                            interval_ms: Some(interval_ms),
+                            expires_in_ms: Some(expires_in_ms),
+                            expected_device: Some(device_id),
+                            homeserver: Some(homeserver),
+                        })
+                    }
+                    StartupLoginChoice::BrowserPkce => {
+                        let listener = TcpListener::bind(("127.0.0.1", 0)).await.map_err(|_| {
+                            EngineError::LoginUnsupported(
+                                "browser PKCE login requires a loopback callback listener, which could not be bound in this headless session"
+                                    .into(),
+                            )
+                        })?;
+                        let addr = listener.local_addr().map_err(|_| {
+                            EngineError::LoginUnsupported(
+                                "browser PKCE loopback callback listener has no local address"
+                                    .into(),
+                            )
+                        })?;
+                        let redirect_uri = format!("http://127.0.0.1:{}/callback", addr.port());
+                        let pending = sdk
+                            .start_browser_pkce_login(&redirect_uri, Some(user_id.clone()), None)
+                            .await
+                            .map_err(Self::map_login_error)?;
+                        let url = pending.url().to_owned();
+                        if !url.starts_with("https://")
+                            || url.contains('@')
+                            || url.chars().any(|character| {
+                                character.is_whitespace() || character.is_control()
+                            })
+                        {
+                            pending.abort().await;
+                            return Err(EngineError::LoginUnsupported(
+                                "homeserver returned an unsafe browser authorization URL".into(),
+                            ));
+                        }
+                        let (tx, rx) = oneshot::channel();
+                        let cancel = CancellationToken::new();
+                        let task_cancel = cancel.clone();
+                        let task = tokio::spawn(async move {
+                            let result = run_browser_pkce_login(
+                                listener,
+                                redirect_uri,
+                                pending,
+                                task_cancel,
+                            )
+                            .await;
+                            let _ = tx.send(result);
+                        });
+                        let sdk = Arc::new(sdk);
+                        if let Some(old) = self.pending_login.lock().await.take() {
+                            old.cancel.cancel();
+                            old.task.abort();
+                        }
+                        *self.pending_login.lock().await = Some(ProductionPendingLogin {
+                            sdk,
+                            expected_user: user_id,
+                            expected_device: None,
+                            receiver: rx,
+                            task,
+                            cancel,
+                            expires_at_ms: request.now_ms.saturating_add(BROWSER_PKCE_EXPIRY_MS),
+                            homeserver: homeserver.clone(),
+                        });
+                        Ok(LoginStart {
+                            state: "browser_pkce_pending".to_owned(),
+                            method: "browser_pkce".to_owned(),
+                            credentials: None,
+                            verification_uri: Some(url),
+                            verification_uri_complete: None,
+                            user_code: None,
+                            interval_ms: Some(BROWSER_PKCE_POLL_MS),
+                            expires_in_ms: Some(BROWSER_PKCE_EXPIRY_MS),
+                            expected_device: None,
+                            homeserver: Some(homeserver),
+                        })
+                    }
+                    StartupLoginChoice::Unsupported(diagnostic) => {
+                        Err(EngineError::LoginUnsupported(diagnostic))
+                    }
                 }
-                *self.pending_login.lock().await = Some(ProductionPendingLogin {
-                    sdk,
-                    expected_user: user_id,
-                    expected_device,
-                    receiver: rx,
-                    task,
-                    expires_at_ms: request.now_ms.saturating_add(expires_in_ms),
-                    homeserver: homeserver.clone(),
-                });
-                Ok(LoginStart {
-                    state: "device_code_pending".to_owned(),
-                    credentials: None,
-                    verification_uri: Some(verification_uri),
-                    verification_uri_complete,
-                    user_code: Some(user_code),
-                    interval_ms: Some(interval_ms),
-                    expires_in_ms: Some(expires_in_ms),
-                    expected_device: Some(device_id),
-                    homeserver: Some(homeserver),
-                })
             })
         }
 
@@ -945,6 +1357,7 @@ mod production {
                 };
                 if now_ms >= pending.expires_at_ms {
                     if let Some(old) = guard.take() {
+                        old.cancel.cancel();
                         old.task.abort();
                     }
                     return Ok(LoginPollOutcome::ExpiredToken);
@@ -985,6 +1398,7 @@ mod production {
                     }
                     Ok(Err(err)) => {
                         if let Some(pending) = guard.take() {
+                            pending.cancel.cancel();
                             pending.task.abort();
                         }
                         Ok(match err {
@@ -1000,6 +1414,7 @@ mod production {
                     Err(oneshot::error::TryRecvError::Empty) => Ok(LoginPollOutcome::Pending),
                     Err(oneshot::error::TryRecvError::Closed) => {
                         if let Some(pending) = guard.take() {
+                            pending.cancel.cancel();
                             pending.task.abort();
                         }
                         Ok(LoginPollOutcome::Failed(
@@ -1012,10 +1427,7 @@ mod production {
 
         pub fn cancel_login<'a>(&'a self) -> BackendFuture<'a, ()> {
             Box::pin(async move {
-                if let Some(pending) = self.pending_login.lock().await.take() {
-                    pending.task.abort();
-                    let _ = pending.task.await;
-                }
+                self.cancel_pending_login().await;
                 Ok(())
             })
         }
@@ -1082,16 +1494,9 @@ mod production {
         pub fn refresh_session<'a>(&'a self, now_ms: u64) -> BackendFuture<'a, RefreshOutcome> {
             Box::pin(async move {
                 let _guard = self.refresh_lock.lock().await;
-                let sdk = {
-                    let guard = self.state.lock().await;
-                    guard.as_ref().map(|live| live.sdk.clone())
-                };
-                let Some(sdk) = sdk else {
-                    return Err(EngineError::BackendUnavailable(
-                        "no live Matrix session is attached".into(),
-                    ));
-                };
-                match sdk
+                let live = self.ensure_live()?;
+                match live
+                    .sdk
                     .refresh_oauth_session_async(now_ms)
                     .await
                     .map_err(|err| EngineError::Backend(err.to_string()))?
@@ -1109,11 +1514,8 @@ mod production {
                         })
                     }
                     Err(RefreshClass::Terminal(reason)) => {
-                        if let Some(task) = self.inbound_task.lock().await.take() {
-                            task.abort();
-                        }
-                        *self.inbound_rx.lock().await = None;
-                        let live = self.state.lock().await.take();
+                        self.stop_sync().await;
+                        let live = self.live.lock().expect("live mutex poisoned").take();
                         if let Some(live) = live {
                             let _ = live.sdk.logout().await;
                         }
@@ -1128,20 +1530,23 @@ mod production {
 
         pub fn list_devices<'a>(&'a self) -> BackendFuture<'a, Vec<DirectoryDevice>> {
             Box::pin(async move {
-                let mut guard = self.state.lock().await;
-                let Some(live) = guard.as_mut() else {
-                    return Err(EngineError::BackendUnavailable(
-                        "no live Matrix session is attached".into(),
-                    ));
-                };
-                let _ = live
-                    .sdk
-                    .refresh_device_directory(&live.own_user, &mut live.directory)
+                let live = self.ensure_live()?;
+                let (_, _) = live
+                    .refresh_directory()
                     .await
                     .map_err(|err| EngineError::Backend(err.to_string()))?;
+                {
+                    let approvals = self
+                        .approvals
+                        .lock()
+                        .expect("approvals mutex poisoned")
+                        .clone();
+                    live.apply_approvals(&approvals);
+                }
+                let directory = live.directory_snapshot();
                 let mut devices = Vec::new();
-                for summary in live.directory.list() {
-                    let record = live.directory.get(&summary.device_id);
+                for summary in directory.list() {
+                    let record = directory.get(&summary.device_id);
                     let key = record.and_then(|record| record.key.clone());
                     let verified = record.is_some_and(|record| {
                         record.verification == VerificationState::Verified
@@ -1160,22 +1565,17 @@ mod production {
 
         pub fn logout<'a>(&'a self) -> BackendFuture<'a, ()> {
             Box::pin(async move {
-                let live = self.state.lock().await.take();
+                self.stop_sync().await;
+                let live = self.live.lock().expect("live mutex poisoned").take();
                 let Some(live) = live else {
                     return Err(EngineError::BackendUnavailable(
                         "no live Matrix session is attached".into(),
                     ));
                 };
-                let result = live
-                    .sdk
+                live.sdk
                     .logout()
                     .await
-                    .map_err(|err| EngineError::Backend(err.to_string()));
-                if let Some(task) = self.inbound_task.lock().await.take() {
-                    task.abort();
-                }
-                *self.inbound_rx.lock().await = None;
-                result
+                    .map_err(|err| EngineError::Backend(err.to_string()))
             })
         }
 
@@ -1185,26 +1585,19 @@ mod production {
             message: Message,
         ) -> BackendFuture<'a, ()> {
             Box::pin(async move {
+                let live = self.ensure_live()?;
                 let recipient_device = MatrixDeviceId::parse(recipient)
                     .map_err(|_| EngineError::InvalidRequest("invalid recipient device".into()))?;
                 let bytes = message
                     .to_json_bytes()
                     .map_err(|err| EngineError::Protocol(err.to_string()))?;
-                let mut guard = self.state.lock().await;
-                let Some(live) = guard.as_mut() else {
-                    return Err(EngineError::BackendUnavailable(
-                        "no live Matrix session is attached".into(),
-                    ));
+                let directory = live.directory_snapshot();
+                let request = {
+                    let signaling = live.signaling.lock().expect("signaling mutex poisoned");
+                    signaling
+                        .prepare_send(&directory, &recipient_device, EventFamily::Protocol, &bytes)
+                        .map_err(|err| EngineError::AuthDenied(err.to_string()))?
                 };
-                let request = live
-                    .signaling
-                    .prepare_send(
-                        &live.directory,
-                        &recipient_device,
-                        EventFamily::Protocol,
-                        &bytes,
-                    )
-                    .map_err(|err| EngineError::AuthDenied(err.to_string()))?;
                 let failures = live
                     .sdk
                     .send_encrypted_custom(
@@ -1237,8 +1630,14 @@ mod production {
 
         pub fn next_inbound<'a>(&'a self) -> BackendFuture<'a, Option<InboundEvent>> {
             Box::pin(async move {
+                if self.privacy_poisoned.load(Ordering::SeqCst) {
+                    return Err(EngineError::BackendUnavailable(
+                        "privacy policy violation poisoned the live sync session; logout and login with a fresh store"
+                            .into(),
+                    ));
+                }
                 loop {
-                    let event = {
+                    let loop_event = {
                         let mut rx_guard = self.inbound_rx.lock().await;
                         let Some(rx) = rx_guard.as_mut() else {
                             return Err(EngineError::BackendUnavailable(
@@ -1250,54 +1649,71 @@ mod production {
                             None => return Ok(None),
                         }
                     };
-                    if event.event_type == EVENT_TYPE_ENROLLMENT {
-                        tracing::debug!("quarantined live enrollment event without handler");
-                        continue;
-                    }
-                    if event.event_type != EVENT_TYPE_SIGNAL {
-                        continue;
-                    }
-                    let now = crate::engine::proto::now_ms();
-                    let mut guard = self.state.lock().await;
-                    let Some(live) = guard.as_mut() else {
-                        return Err(EngineError::BackendUnavailable(
-                            "no live Matrix session is attached".into(),
-                        ));
-                    };
-                    let decoded =
-                        match live
-                            .signaling
-                            .receive_protocol(&live.directory, event.clone(), now)
-                        {
-                            Ok(decoded) => decoded,
-                            Err(reason) => {
-                                tracing::debug!(%reason, "rejected inbound protocol event");
+                    match loop_event {
+                        SyncLoopEvent::Control(control) => {
+                            if matches!(
+                                control,
+                                super::super::sync::SyncControl::PrivacyPoisoned(_)
+                            ) {
+                                self.privacy_poisoned.store(true, Ordering::SeqCst);
+                            }
+                            return Ok(Some(InboundEvent::Sync(control)));
+                        }
+                        SyncLoopEvent::Inbound(event) => {
+                            let live = self.live_snapshot().ok_or_else(|| {
+                                EngineError::BackendUnavailable(
+                                    "no live Matrix session is attached".into(),
+                                )
+                            })?;
+                            let directory = live.directory_snapshot();
+                            let now = crate::engine::proto::now_ms();
+                            if event.event_type == EVENT_TYPE_ENROLLMENT {
+                                let mut signaling =
+                                    live.signaling.lock().expect("signaling mutex poisoned");
+                                match signaling.receive_enrollment(&directory, event, now) {
+                                    Ok(_) => tracing::debug!(
+                                        "authenticated live enrollment signal quarantined pending schema alignment"
+                                    ),
+                                    Err(reason) => {
+                                        tracing::debug!(%reason, "rejected inbound enrollment signal");
+                                    }
+                                }
                                 continue;
                             }
-                        };
-                    let message = envelope_to_message(decoded.envelope)?;
-                    let sender = decoded.sender;
-                    let key = sender.key();
-                    return Ok(Some(InboundEvent::Protocol(InboundProtocol {
-                        sender_device: sender.device_id().as_str().to_owned(),
-                        sender_key: key.as_str().to_owned(),
-                        sender_key_fingerprint: sender.key_fingerprint().to_owned(),
-                        verified: true,
-                        approved: sender.approved(),
-                        message,
-                    })));
+                            if event.event_type != EVENT_TYPE_SIGNAL {
+                                continue;
+                            }
+                            let decoded = {
+                                let mut signaling =
+                                    live.signaling.lock().expect("signaling mutex poisoned");
+                                match signaling.receive_protocol(&directory, event, now) {
+                                    Ok(decoded) => decoded,
+                                    Err(reason) => {
+                                        tracing::debug!(%reason, "rejected inbound protocol event");
+                                        continue;
+                                    }
+                                }
+                            };
+                            let message = envelope_to_message(decoded.envelope)?;
+                            let sender = decoded.sender;
+                            let key = sender.key();
+                            return Ok(Some(InboundEvent::Protocol(InboundProtocol {
+                                sender_device: sender.device_id().as_str().to_owned(),
+                                sender_key: key.as_str().to_owned(),
+                                sender_key_fingerprint: sender.key_fingerprint().to_owned(),
+                                verified: true,
+                                approved: sender.approved(),
+                                message,
+                            })));
+                        }
+                    }
                 }
             })
         }
 
         pub fn turn_credentials<'a>(&'a self) -> BackendFuture<'a, mxcat_rtc::TurnCredentials> {
             Box::pin(async move {
-                let guard = self.state.lock().await;
-                let Some(live) = guard.as_ref() else {
-                    return Err(EngineError::BackendUnavailable(
-                        "no live Matrix session is attached".into(),
-                    ));
-                };
+                let live = self.ensure_live()?;
                 let wire = live
                     .sdk
                     .fetch_turn_server()
@@ -1321,12 +1737,7 @@ mod production {
 
         pub fn turn_lease<'a>(&'a self, now_ms: u64) -> BackendFuture<'a, TurnCredentialsLease> {
             Box::pin(async move {
-                let guard = self.state.lock().await;
-                let Some(live) = guard.as_ref() else {
-                    return Err(EngineError::BackendUnavailable(
-                        "no live Matrix session is attached".into(),
-                    ));
-                };
+                let live = self.ensure_live()?;
                 let wire = live
                     .sdk
                     .fetch_turn_server()
@@ -1357,76 +1768,27 @@ mod production {
 
         pub fn sync_approvals<'a>(&'a self, approvals: &'a ApprovalState) -> BackendFuture<'a, ()> {
             Box::pin(async move {
-                let mut guard = self.state.lock().await;
-                let Some(live) = guard.as_mut() else {
-                    return Ok(());
-                };
-                let approved_ids: BTreeMap<&str, &str> = approvals
-                    .approved_devices
-                    .iter()
-                    .map(|device| (device.device_id.as_str(), device.key_fingerprint.as_str()))
-                    .collect();
-                let device_ids: Vec<MatrixDeviceId> = live
-                    .directory
-                    .list()
-                    .into_iter()
-                    .map(|summary| summary.device_id)
-                    .collect();
-                for device_id in device_ids {
-                    if approved_ids.contains_key(device_id.as_str()) {
-                        let record = live.directory.get(&device_id);
-                        let Some(record) = record else { continue };
-                        if record.session_revoked
-                            || record.verification != VerificationState::Verified
-                        {
-                            continue;
-                        }
-                        let Some(key) = record.key.clone() else {
-                            continue;
-                        };
-                        let expected = approved_ids[device_id.as_str()];
-                        if key.short_fingerprint() != expected {
-                            continue;
-                        }
-                        if !record.approval.is_approved() {
-                            let _ = live.directory.trust_device(
-                                &device_id,
-                                &key,
-                                crate::engine::proto::now_ms(),
-                            );
-                        }
-                    } else if live
-                        .directory
-                        .get(&device_id)
-                        .is_some_and(|record| record.approval.is_approved())
-                    {
-                        let _ = live.directory.revoke_trust(&device_id);
-                    }
+                *self.approvals.lock().expect("approvals mutex poisoned") = approvals.clone();
+                if let Some(live) = self.live_snapshot() {
+                    live.apply_approvals(approvals);
                 }
-                let _ = &live.adapter;
-                let _ = &live.guard;
                 Ok(())
             })
         }
 
         pub fn own_identity(&self) -> Option<OwnIdentity> {
-            let guard = self.state.try_lock().ok()?;
-            let live = guard.as_ref()?;
+            let live = self.live.lock().ok()?.clone()?;
+            let key = live.own_key.lock().ok()?.clone();
             Some(OwnIdentity {
                 user_id: live.own_user.as_str().to_owned(),
                 device_id: live.own_device.as_str().to_owned(),
-                device_key: live.own_key.as_ref().map(|key| key.as_str().to_owned()),
+                device_key: key.as_ref().map(|key| key.as_str().to_owned()),
             })
         }
 
         pub fn probe_network<'a>(&'a self) -> BackendFuture<'a, String> {
             Box::pin(async move {
-                let guard = self.state.lock().await;
-                let Some(live) = guard.as_ref() else {
-                    return Err(EngineError::BackendUnavailable(
-                        "no live Matrix session is attached".into(),
-                    ));
-                };
+                let live = self.ensure_live()?;
                 live.sdk
                     .whoami()
                     .await
@@ -1434,18 +1796,118 @@ mod production {
                 Ok("homeserver authentication reachable".to_owned())
             })
         }
+
+        pub fn shutdown<'a>(&'a self) -> BackendFuture<'a, ()> {
+            Box::pin(async move {
+                self.stop_sync().await;
+                self.cancel_pending_login().await;
+                self.live.lock().expect("live mutex poisoned").take();
+                Ok(())
+            })
+        }
+    }
+
+    async fn accept_pkce_callback(
+        listener: &TcpListener,
+        redirect_uri: &str,
+    ) -> Result<String, SdkError> {
+        for _ in 0..8 {
+            let (mut stream, _) = listener.accept().await.map_err(|_| SdkError::LoginFailed)?;
+            let mut buffer = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
+                    .await
+                    .map_err(|_| SdkError::LoginFailed)?
+                    .map_err(|_| SdkError::LoginFailed)?;
+                if read == 0 || buffer.len() + read > 8192 {
+                    break;
+                }
+                buffer.extend_from_slice(&chunk[..read]);
+                if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let text = String::from_utf8_lossy(&buffer);
+            let first_line = text.lines().next().unwrap_or("");
+            let mut parts = first_line.split_whitespace();
+            let method = parts.next().unwrap_or("");
+            let target = parts.next().unwrap_or("");
+            let valid_target = method == "GET"
+                && target.starts_with("/callback")
+                && target.len() <= 4096
+                && !target
+                    .chars()
+                    .any(|character| character.is_whitespace() || character.is_control());
+            if !valid_target {
+                let response =
+                    "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+                continue;
+            }
+            let body = "mxcat login callback received. Close this window.\n";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+            let query = target.strip_prefix("/callback").unwrap_or("");
+            return Ok(format!("{redirect_uri}{query}"));
+        }
+        Err(SdkError::LoginFailed)
+    }
+
+    async fn run_browser_pkce_login(
+        listener: TcpListener,
+        redirect_uri: String,
+        login: mxcat_matrix::sdk::SdkBrowserPkceLogin,
+        cancel: CancellationToken,
+    ) -> Result<SdkSessionInfo, SdkError> {
+        let mut login = Some(login);
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                if let Some(login) = login.take() {
+                    login.abort().await;
+                }
+                Err(SdkError::LoginFailed)
+            }
+            result = accept_pkce_callback(&listener, &redirect_uri) => {
+                match result {
+                    Ok(redirected) => {
+                        let Some(login) = login.take() else {
+                            return Err(SdkError::LoginFailed);
+                        };
+                        login.finish(&redirected).await
+                    }
+                    Err(error) => {
+                        if let Some(login) = login.take() {
+                            login.abort().await;
+                        }
+                        Err(error)
+                    }
+                }
+            }
+        }
     }
 
     impl Drop for ProductionInner {
         fn drop(&mut self) {
-            if let Ok(mut slot) = self.inbound_task.try_lock()
-                && let Some(task) = slot.take()
+            if let Ok(mut slot) = self.sync_task.try_lock()
+                && let Some(mut handle) = slot.take()
             {
-                task.abort();
+                handle.abort();
+            }
+            if let Ok(mut slot) = self.inbound_rx.try_lock() {
+                *slot = None;
             }
             if let Ok(mut slot) = self.pending_login.try_lock()
                 && let Some(pending) = slot.take()
             {
+                pending.cancel.cancel();
                 pending.task.abort();
             }
         }
@@ -1572,4 +2034,83 @@ mod production {
 
     #[allow(dead_code)]
     fn _assert_types(_: &StoredCredentials, _: &InboundEnrollment, _: &IncomingTransportEvent) {}
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::store::ApprovedDevice;
+
+        #[test]
+        fn sync_errors_are_classified_typed_without_payloads() {
+            assert_eq!(
+                map_sync_sdk_failure(SdkError::Privacy(
+                    mxcat_matrix::privacy::PrivacyViolation::RoomContent
+                )),
+                SyncFailure::Privacy(mxcat_matrix::privacy::PrivacyViolation::RoomContent)
+            );
+            assert!(matches!(
+                map_sync_sdk_failure(SdkError::Network),
+                SyncFailure::Transient(_)
+            ));
+            assert!(matches!(
+                map_sync_sdk_failure(SdkError::AuthenticationRequired),
+                SyncFailure::Terminal(_)
+            ));
+            assert!(matches!(
+                map_sync_sdk_failure(SdkError::HttpApi(503)),
+                SyncFailure::Transient(_)
+            ));
+            assert!(matches!(
+                map_sync_sdk_failure(SdkError::HttpApi(401)),
+                SyncFailure::Terminal(_)
+            ));
+            assert!(matches!(
+                ProductionInner::map_login_error(SdkError::LoginUnsupported("no method".into())),
+                EngineError::LoginUnsupported(_)
+            ));
+            assert!(matches!(
+                ProductionInner::map_login_error(SdkError::BrowserPkceUnsupported),
+                EngineError::LoginUnsupported(_)
+            ));
+        }
+
+        #[test]
+        fn approvals_refresh_only_for_matching_verified_keys() {
+            let device_id = MatrixDeviceId::parse("PEER").unwrap();
+            let key = DeviceKey::parse("curve-key-peer").unwrap();
+            let fingerprint = key.short_fingerprint();
+            let mut directory = DeviceDirectory::new();
+            directory.update_device(device_id.clone(), None, Some(key.clone()), true);
+            let approvals = ApprovalState {
+                schema_version: 1,
+                approved_devices: vec![ApprovedDevice {
+                    device_id: "PEER".into(),
+                    key_fingerprint: fingerprint,
+                    delegated_by: None,
+                    approved_at_ms: 1,
+                }],
+                approvers: Vec::new(),
+            };
+            apply_approvals_to_directory(&mut directory, &approvals);
+            assert!(
+                directory
+                    .get(&device_id)
+                    .is_some_and(|record| record.approval.is_approved())
+            );
+
+            // A changed key resets verification and must not regain approval.
+            directory.update_device(
+                device_id.clone(),
+                None,
+                Some(DeviceKey::parse("curve-key-new").unwrap()),
+                false,
+            );
+            apply_approvals_to_directory(&mut directory, &approvals);
+            assert!(
+                !directory
+                    .get(&device_id)
+                    .is_some_and(|record| record.approval.is_approved())
+            );
+        }
+    }
 }

@@ -1122,6 +1122,9 @@ pub enum IpcResult {
         homeserver: Option<String>,
         /// Flow state label.
         state: String,
+        /// Safe login method label (`device_code` or `browser_pkce`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        method: Option<String>,
         /// Opaque flow identifier for polling and cancellation.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         login_id: Option<String>,

@@ -24,12 +24,14 @@ pub use daemon::{
     wait_for_ready,
 };
 pub use engine::{
-    ControlError, ControlMessage, DirectoryDevice, EngineError, InboundEnrollment, InboundEvent,
-    InboundProtocol, LoginConfirmation, LoginPollOutcome, LoginStart, LoginStartRequest,
-    ManagedTurnProvider, MatrixBackend, OwnIdentity, ProductionMatrixBackend, RefreshOutcome,
-    RestoreSessionRequest, RtcBackend, RtcChannel, RtcPeer, RtcRole, RtcSessionRequest,
-    RtcStreamTransport, RuntimeEngine, SharedBackend, SharedRtcBackend, StreamByteStats,
-    SystemClock, TurnCredentialsLease, UnavailableRtcBackend, WebrtcBackend,
+    ControlError, ControlMessage, DeviceUpdateStream, DirectoryDevice, EngineError, EventStream,
+    FilteredSyncSource, InboundEnrollment, InboundEvent, InboundProtocol, LoginConfirmation,
+    LoginPollOutcome, LoginStart, LoginStartRequest, ManagedTurnProvider, MatrixBackend,
+    OwnIdentity, ProductionMatrixBackend, RefreshOutcome, RestoreSessionRequest, RtcBackend,
+    RtcChannel, RtcPeer, RtcRole, RtcSessionRequest, RtcStreamTransport, RuntimeEngine,
+    SharedBackend, SharedRtcBackend, StreamByteStats, SyncControl, SyncFailure, SyncFuture,
+    SyncLoopEvent, SyncLoopHandle, SyncSubscriptions, SyncTiming, SystemClock, TrustRefresh,
+    TurnCredentialsLease, UnavailableRtcBackend, WebrtcBackend, spawn_filtered_sync,
 };
 pub use ipc::{
     ApprovalRequestInfo, CONNECTION_EVENT_BUFFER, ConnectRequest, ConnectionContext,

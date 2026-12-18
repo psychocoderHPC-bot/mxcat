@@ -34,9 +34,11 @@ fn now_ms() -> u64 {
 #[derive(Clone, Copy)]
 enum LoginMode {
     Success,
+    BrowserPkceSuccess,
     Denied,
     Expiry,
     PendingForever,
+    Unsupported,
 }
 
 #[derive(Default)]
@@ -90,33 +92,68 @@ fn spawn_fake_login_server(
                                 state.lock().unwrap().login_passphrase_seen = true;
                             }
                             let now = now_ms();
-                            let expires = match mode {
-                                LoginMode::Expiry => now.saturating_add(60),
-                                LoginMode::PendingForever => now.saturating_add(600_000),
-                                _ => now.saturating_add(60_000),
-                            };
-                            let interval = match mode {
-                                LoginMode::Success => 10,
-                                LoginMode::PendingForever => 60_000,
-                                LoginMode::Expiry => 60_000,
-                                LoginMode::Denied => 1_000,
-                            };
-                            state.lock().unwrap().expires_at_ms = expires;
-                            IpcResponse::Ok {
-                                result: IpcResult::LoginStarted {
-                                    user,
-                                    homeserver: homeserver
-                                        .or_else(|| Some("https://matrix.example.org".into())),
-                                    state: "device_code_pending".into(),
-                                    login_id: Some("login-1".into()),
-                                    verification_uri: Some("https://verify.example/device".into()),
-                                    verification_uri_complete: Some(
-                                        "https://verify.example/device?user_code=ABCD-1234".into(),
+                            if matches!(mode, LoginMode::Unsupported) {
+                                state.lock().unwrap().expires_at_ms = 0;
+                                IpcResponse::Error {
+                                    error: mxcat_runtime::IpcError::new(
+                                        "LOGIN_UNSUPPORTED",
+                                        "homeserver advertises neither OAuth device-code nor PKCE browser login, and legacy SSO is unavailable",
+                                        mxcat_core::ExitStatus::LoginOrTrustRequired,
+                                        false,
                                     ),
-                                    user_code: Some("ABCD-1234".into()),
-                                    interval_ms: Some(interval),
-                                    expires_at_ms: Some(expires),
-                                },
+                                }
+                            } else {
+                                let expires = match mode {
+                                    LoginMode::Expiry => now.saturating_add(60),
+                                    LoginMode::PendingForever => now.saturating_add(600_000),
+                                    LoginMode::BrowserPkceSuccess => now.saturating_add(600_000),
+                                    _ => now.saturating_add(60_000),
+                                };
+                                let interval = match mode {
+                                    LoginMode::Success | LoginMode::BrowserPkceSuccess => 10,
+                                    LoginMode::PendingForever => 60_000,
+                                    LoginMode::Expiry => 60_000,
+                                    LoginMode::Denied => 1_000,
+                                    LoginMode::Unsupported => 1_000,
+                                };
+                                state.lock().unwrap().expires_at_ms = expires;
+                                let result = if matches!(mode, LoginMode::BrowserPkceSuccess) {
+                                    IpcResult::LoginStarted {
+                                        user,
+                                        homeserver: homeserver
+                                            .or_else(|| Some("https://matrix.example.org".into())),
+                                        state: "browser_pkce_pending".into(),
+                                        method: Some("browser_pkce".into()),
+                                        login_id: Some("login-1".into()),
+                                        verification_uri: Some(
+                                            "https://auth.example.org/login?state=opaque".into(),
+                                        ),
+                                        verification_uri_complete: None,
+                                        user_code: None,
+                                        interval_ms: Some(interval),
+                                        expires_at_ms: Some(expires),
+                                    }
+                                } else {
+                                    IpcResult::LoginStarted {
+                                        user,
+                                        homeserver: homeserver
+                                            .or_else(|| Some("https://matrix.example.org".into())),
+                                        state: "device_code_pending".into(),
+                                        method: Some("device_code".into()),
+                                        login_id: Some("login-1".into()),
+                                        verification_uri: Some(
+                                            "https://verify.example/device".into(),
+                                        ),
+                                        verification_uri_complete: Some(
+                                            "https://verify.example/device?user_code=ABCD-1234"
+                                                .into(),
+                                        ),
+                                        user_code: Some("ABCD-1234".into()),
+                                        interval_ms: Some(interval),
+                                        expires_at_ms: Some(expires),
+                                    }
+                                };
+                                IpcResponse::Ok { result }
                             }
                         }
                         IpcRequest::LoginPoll { login_id } => {
@@ -125,25 +162,35 @@ fn spawn_fake_login_server(
                             let poll = guard.polls;
                             drop(guard);
                             match mode {
-                                LoginMode::Success if poll >= 2 => IpcResponse::Ok {
-                                    result: IpcResult::LoginCompleted {
-                                        login_id,
-                                        user: "@you:example.org".into(),
-                                        device: "DEV-NEW".into(),
-                                        homeserver: "https://matrix.example.org".into(),
-                                        state: "complete".into(),
-                                    },
-                                },
-                                LoginMode::Success => IpcResponse::Ok {
-                                    result: IpcResult::LoginPending {
-                                        login_id,
-                                        user: "@you:example.org".into(),
-                                        state: "device_code_pending".into(),
-                                        next_poll_at_ms: now_ms().saturating_add(10),
-                                        interval_ms: 10,
-                                        expires_at_ms: now_ms().saturating_add(60_000),
-                                    },
-                                },
+                                LoginMode::Success | LoginMode::BrowserPkceSuccess
+                                    if poll >= 2 =>
+                                {
+                                    IpcResponse::Ok {
+                                        result: IpcResult::LoginCompleted {
+                                            login_id,
+                                            user: "@you:example.org".into(),
+                                            device: "DEV-NEW".into(),
+                                            homeserver: "https://matrix.example.org".into(),
+                                            state: "complete".into(),
+                                        },
+                                    }
+                                }
+                                LoginMode::Success | LoginMode::BrowserPkceSuccess => {
+                                    IpcResponse::Ok {
+                                        result: IpcResult::LoginPending {
+                                            login_id,
+                                            user: "@you:example.org".into(),
+                                            state: if matches!(mode, LoginMode::BrowserPkceSuccess) {
+                                                "browser_pkce_pending".into()
+                                            } else {
+                                                "device_code_pending".into()
+                                            },
+                                            next_poll_at_ms: now_ms().saturating_add(10),
+                                            interval_ms: 10,
+                                            expires_at_ms: now_ms().saturating_add(60_000),
+                                        },
+                                    }
+                                }
                                 LoginMode::Denied => IpcResponse::Error {
                                     error: mxcat_runtime::IpcError::new(
                                         "LOGIN_DENIED",
@@ -174,6 +221,14 @@ fn spawn_fake_login_server(
                                         interval_ms: 60_000,
                                         expires_at_ms: now_ms().saturating_add(600_000),
                                     },
+                                },
+                                LoginMode::Unsupported => IpcResponse::Error {
+                                    error: mxcat_runtime::IpcError::new(
+                                        "LOGIN_UNSUPPORTED",
+                                        "homeserver advertises neither OAuth device-code nor PKCE browser login, and legacy SSO is unavailable",
+                                        mxcat_core::ExitStatus::LoginOrTrustRequired,
+                                        false,
+                                    ),
                                 },
                             }
                         }
@@ -371,4 +426,71 @@ fn login_cli_rejects_cleartext_homeserver_before_daemon_activity() {
     }
     assert!(!paths.socket_path.exists());
     assert!(!env.runtime_dir.join("mxcat").exists());
+}
+
+#[test]
+fn login_cli_browser_pkce_prints_url_without_tokens_and_completes() {
+    let env = TestEnv::new();
+    let rt = build_rt();
+    let (socket, state, server) =
+        spawn_fake_login_server(&rt, &env, "default", LoginMode::BrowserPkceSuccess);
+    let log_path = env.base.join("login-pkce.log");
+    let output = env.run(&[
+        "--log-level",
+        "debug",
+        "--log-file",
+        log_path.to_str().unwrap(),
+        "--json",
+        "login",
+        "--user",
+        "@you:example.org",
+    ]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        output_text(&output).1
+    );
+    let (stdout, stderr) = output_text(&output);
+    assert!(stderr.is_empty(), "stderr: {stderr}");
+    let events = json_lines(&stdout);
+    assert_eq!(events.len(), 2, "stdout: {stdout}");
+    assert_eq!(events[0]["action"].as_str(), Some("login"));
+    let start_message = events[0]["message"].as_str().unwrap();
+    assert!(start_message.contains("browser_pkce"));
+    assert!(start_message.contains("https://auth.example.org/login?state=opaque"));
+    assert!(!start_message.contains("user code"));
+    assert_eq!(events[1]["action"].as_str(), Some("login_completed"));
+    assert_no_login_secret(&stdout);
+    assert_no_login_secret(&stderr);
+    assert!(state.lock().unwrap().polls >= 2);
+    let log_contents = std::fs::read_to_string(&log_path).unwrap_or_default();
+    assert_no_login_secret(&log_contents);
+    server.abort();
+    let _ = std::fs::remove_file(socket);
+}
+
+#[test]
+fn login_cli_unsupported_diagnostic_exits_without_tokens() {
+    let env = TestEnv::new();
+    let rt = build_rt();
+    let (socket, _state, server) =
+        spawn_fake_login_server(&rt, &env, "default", LoginMode::Unsupported);
+    let output = env.run(&["--json", "login", "--user", "@you:example.org"]);
+    assert_eq!(output.status.code(), Some(3));
+    let (stdout, stderr) = output_text(&output);
+    assert!(stdout.is_empty(), "stdout: {stdout}");
+    let errors = json_lines(&stderr);
+    assert_eq!(errors.len(), 1, "stderr: {stderr}");
+    assert_eq!(errors[0]["code"].as_str(), Some("LOGIN_UNSUPPORTED"));
+    assert_eq!(errors[0]["exit_status"].as_i64(), Some(3));
+    assert!(
+        errors[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("device-code")
+    );
+    assert_no_login_secret(&stderr);
+    server.abort();
+    let _ = std::fs::remove_file(socket);
 }

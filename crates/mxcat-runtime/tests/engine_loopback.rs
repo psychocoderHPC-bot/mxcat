@@ -169,6 +169,14 @@ async fn start_listen(
 }
 
 async fn start_connect(client: &mut mxcat_runtime::IpcClient, bind_port: u16) -> String {
+    start_connect_with_wait(client, bind_port, 1_000).await
+}
+
+async fn start_connect_with_wait(
+    client: &mut mxcat_runtime::IpcClient,
+    bind_port: u16,
+    wait_ms: u64,
+) -> String {
     let request = ConnectRequest {
         name: "foo".into(),
         bind: Some(format!("127.0.0.1:{bind_port}")),
@@ -176,7 +184,7 @@ async fn start_connect(client: &mut mxcat_runtime::IpcClient, bind_port: u16) ->
         port: None,
         allow_from: Vec::new(),
         device: None,
-        wait_ms: 1_000,
+        wait_ms,
         discovery_timeout_ms: 300,
         ice: mxcat_runtime::IcePolicyWire {
             stun: Vec::new(),
@@ -716,5 +724,141 @@ async fn discover_command_reports_named_and_list_offers() {
         })
         .await
         .unwrap();
+    setup.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sync_failure_stops_admissions_until_trust_refresh() {
+    let setup = PairSetup::new(true).await;
+    let mut listener_client = setup.listener_client().await;
+    let mut connector_client = setup.connector_client().await;
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let target_task =
+        tokio::spawn(async move { while let Ok((_stream, _)) = target_listener.accept().await {} });
+    start_listen(&mut listener_client, target_addr.port(), 100, 500).await;
+    let _ = wait_for_job_state(&mut listener_client, "listening").await;
+
+    // Stop admissions with a sync failure.
+    setup.hub.deliver_sync_control(
+        "LISTENER1",
+        mxcat_runtime::SyncControl::Failed {
+            reason: mxcat_runtime::SyncFailure::Transient("offline".into()),
+        },
+    );
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let bind_port = free_loopback_port().await;
+    let failed_job = start_connect_with_wait(&mut connector_client, bind_port, 0).await;
+    let error = wait_for_job_ended(&mut connector_client, &failed_job, Duration::from_secs(3))
+        .await
+        .expect("connect during sync failure must fail");
+    assert_eq!(error.code, "BUSY");
+    assert_eq!(error.exit_code(), 6);
+
+    // Sync restored alone keeps admissions closed until trust refresh completes.
+    setup
+        .hub
+        .deliver_sync_control("LISTENER1", mxcat_runtime::SyncControl::Restored);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let bind_port = free_loopback_port().await;
+    let still_blocked = start_connect_with_wait(&mut connector_client, bind_port, 0).await;
+    let error = wait_for_job_ended(
+        &mut connector_client,
+        &still_blocked,
+        Duration::from_secs(3),
+    )
+    .await
+    .expect("connect before trust refresh must fail");
+    assert_eq!(error.code, "BUSY");
+
+    // Trust refresh completes and new admissions succeed.
+    setup
+        .hub
+        .deliver_sync_control("LISTENER1", mxcat_runtime::SyncControl::TrustRefreshed);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let bind_port = free_loopback_port().await;
+    let _job = start_connect(&mut connector_client, bind_port).await;
+    let (_ready_job, _local, peer, _path) =
+        wait_for_ready_event(&mut connector_client, "connect").await;
+    assert_eq!(peer.as_deref(), Some("LISTENER1"));
+
+    let _ = listener_client
+        .call(IpcRequest::Stop {
+            selector: mxcat_runtime::StopSelectorWire::Name { name: "foo".into() },
+        })
+        .await
+        .unwrap();
+    target_task.abort();
+    setup.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trust_change_revokes_active_session_and_approval() {
+    let setup = PairSetup::new(true).await;
+    let mut listener_client = setup.listener_client().await;
+    let mut connector_client = setup.connector_client().await;
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let target_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = target_listener.accept().await else {
+                break;
+            };
+            let mut buffer = [0u8; 1024];
+            while let Ok(count) = stream.read(&mut buffer).await {
+                if count == 0 {
+                    break;
+                }
+                let _ = stream.write_all(&buffer[..count]).await;
+            }
+        }
+    });
+    let (connect_job, local_addr) = establish_session(
+        &mut listener_client,
+        &mut connector_client,
+        target_addr.port(),
+        100,
+        500,
+    )
+    .await;
+    let mut app = tokio::net::TcpStream::connect(local_addr).await.unwrap();
+    app.write_all(b"held-open").await.unwrap();
+    let mut hello = [0u8; 9];
+    app.read_exact(&mut hello).await.unwrap();
+    assert_eq!(&hello, b"held-open");
+
+    setup.hub.deliver_sync_control(
+        "LISTENER1",
+        mxcat_runtime::SyncControl::TrustChanged {
+            revoked_devices: vec!["CONNECTOR1".into()],
+            changed_devices: Vec::new(),
+        },
+    );
+    let mut trailing = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), app.read_to_end(&mut trailing))
+        .await
+        .expect("trust change tears down local socket")
+        .unwrap();
+    assert!(trailing.is_empty());
+    let _ = wait_for_job_ended(&mut connector_client, &connect_job, Duration::from_secs(3))
+        .await
+        .expect("trust change ends connector job with error");
+    match listener_client.call(IpcRequest::Devices).await.unwrap() {
+        IpcResult::Devices { devices } => {
+            let peer = devices
+                .iter()
+                .find(|device| device.device_id == "CONNECTOR1")
+                .expect("peer listed");
+            assert!(!peer.approved, "trust refresh removed local approval");
+        }
+        other => panic!("expected devices, got {other:?}"),
+    }
+    let _ = listener_client
+        .call(IpcRequest::Stop {
+            selector: mxcat_runtime::StopSelectorWire::Name { name: "foo".into() },
+        })
+        .await
+        .unwrap();
+    target_task.abort();
     setup.shutdown().await;
 }

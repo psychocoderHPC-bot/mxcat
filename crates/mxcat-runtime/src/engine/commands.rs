@@ -241,6 +241,7 @@ async fn login(
             user: user.to_owned(),
             homeserver: reported_homeserver,
             state: started.state,
+            method: Some(started.method),
             login_id: None,
             verification_uri: started.verification_uri,
             verification_uri_complete: started.verification_uri_complete,
@@ -249,8 +250,12 @@ async fn login(
             expires_at_ms: None,
         });
     }
-    match (started.verification_uri.clone(), started.user_code.clone()) {
-        (Some(verification_uri), Some(user_code)) => {
+    match (
+        started.verification_uri.clone(),
+        started.user_code.clone(),
+        started.method.as_str(),
+    ) {
+        (Some(verification_uri), Some(user_code), "device_code") => {
             let login_id = proto::random_hex_16()?;
             let pending = PendingLogin::new(
                 login_id.clone(),
@@ -265,17 +270,17 @@ async fn login(
                 started.expires_in_ms,
                 now,
             )?;
-            let interval_ms = pending.flow.interval_ms();
-            let expires_at_ms = pending.flow.expires_at_ms();
-            let verification_uri = pending.flow.verification_uri().to_owned();
-            let verification_uri_complete =
-                pending.flow.verification_uri_complete().map(str::to_owned);
-            let user_code = pending.flow.user_code().to_owned();
+            let interval_ms = pending.interval_ms();
+            let expires_at_ms = pending.expires_at_ms();
+            let verification_uri = pending.verification_uri().unwrap_or_default().to_owned();
+            let verification_uri_complete = pending.verification_uri_complete().map(str::to_owned);
+            let user_code = pending.user_code().unwrap_or_default().to_owned();
             *inner.login.lock().await = Some(pending);
             Ok(IpcResult::LoginStarted {
                 user: user.to_owned(),
                 homeserver: reported_homeserver,
                 state: started.state,
+                method: Some("device_code".to_owned()),
                 login_id: Some(login_id),
                 verification_uri: Some(verification_uri),
                 verification_uri_complete,
@@ -284,10 +289,40 @@ async fn login(
                 expires_at_ms: Some(expires_at_ms),
             })
         }
-        (None, None) => Ok(IpcResult::LoginStarted {
+        (Some(verification_uri), None, "browser_pkce") => {
+            let login_id = proto::random_hex_16()?;
+            let pending = PendingLogin::new_browser_pkce(
+                login_id.clone(),
+                user.to_owned(),
+                reported_homeserver.clone(),
+                started.expected_device.clone(),
+                started.state.clone(),
+                verification_uri.clone(),
+                started.interval_ms,
+                started.expires_in_ms,
+                now,
+            )?;
+            let interval_ms = pending.interval_ms();
+            let expires_at_ms = pending.expires_at_ms();
+            *inner.login.lock().await = Some(pending);
+            Ok(IpcResult::LoginStarted {
+                user: user.to_owned(),
+                homeserver: reported_homeserver,
+                state: started.state,
+                method: Some("browser_pkce".to_owned()),
+                login_id: Some(login_id),
+                verification_uri: Some(verification_uri),
+                verification_uri_complete: None,
+                user_code: None,
+                interval_ms: Some(interval_ms),
+                expires_at_ms: Some(expires_at_ms),
+            })
+        }
+        (None, None, _) => Ok(IpcResult::LoginStarted {
             user: user.to_owned(),
             homeserver: reported_homeserver,
             state: started.state,
+            method: Some(started.method),
             login_id: None,
             verification_uri: None,
             verification_uri_complete: None,
@@ -296,28 +331,26 @@ async fn login(
             expires_at_ms: None,
         }),
         _ => Err(EngineError::Backend(
-            "login backend returned an incomplete device-code prompt".into(),
+            "login backend returned an incomplete or inconsistent login prompt".into(),
         )),
     }
 }
 
 fn login_pending_result(pending: &mut PendingLogin, now_ms: u64) -> Result<IpcResult, EngineError> {
-    match pending.flow.next_action(now_ms) {
+    match pending.next_action(now_ms) {
         DeviceCodeAction::WaitUntil(next_poll_at_ms) => Ok(IpcResult::LoginPending {
             login_id: pending.id.clone(),
             user: pending.user.clone(),
             state: pending.status_label().to_owned(),
             next_poll_at_ms,
-            interval_ms: pending.flow.interval_ms(),
-            expires_at_ms: pending.flow.expires_at_ms(),
+            interval_ms: pending.interval_ms(),
+            expires_at_ms: pending.expires_at_ms(),
         }),
         DeviceCodeAction::Terminal(status) => match status {
             DeviceCodeStatus::Denied => {
                 Err(EngineError::LoginDenied("authorization was denied".into()))
             }
-            DeviceCodeStatus::Expired => {
-                Err(EngineError::LoginExpired("device code expired".into()))
-            }
+            DeviceCodeStatus::Expired => Err(EngineError::LoginExpired("login expired".into())),
             DeviceCodeStatus::Cancelled => {
                 Err(EngineError::LoginCancelled("login was cancelled".into()))
             }
@@ -328,9 +361,9 @@ fn login_pending_result(pending: &mut PendingLogin, now_ms: u64) -> Result<IpcRe
                 login_id: pending.id.clone(),
                 user: pending.user.clone(),
                 state: pending.status_label().to_owned(),
-                next_poll_at_ms: now_ms.saturating_add(pending.flow.interval_ms()),
-                interval_ms: pending.flow.interval_ms(),
-                expires_at_ms: pending.flow.expires_at_ms(),
+                next_poll_at_ms: now_ms.saturating_add(pending.interval_ms()),
+                interval_ms: pending.interval_ms(),
+                expires_at_ms: pending.expires_at_ms(),
             }),
         },
         DeviceCodeAction::PollNow => Ok(IpcResult::LoginPending {
@@ -338,8 +371,8 @@ fn login_pending_result(pending: &mut PendingLogin, now_ms: u64) -> Result<IpcRe
             user: pending.user.clone(),
             state: pending.status_label().to_owned(),
             next_poll_at_ms: now_ms,
-            interval_ms: pending.flow.interval_ms(),
-            expires_at_ms: pending.flow.expires_at_ms(),
+            interval_ms: pending.interval_ms(),
+            expires_at_ms: pending.expires_at_ms(),
         }),
     }
 }
@@ -359,7 +392,7 @@ async fn login_poll(
         if pending.id != login_id {
             return Err(EngineError::NotFound("unknown login flow".into()));
         }
-        match pending.flow.next_action(now) {
+        match pending.next_action(now) {
             DeviceCodeAction::WaitUntil(_) => Some(login_pending_result(pending, now)),
             DeviceCodeAction::Terminal(status) => {
                 let id = pending.id.clone();
@@ -406,21 +439,18 @@ async fn login_poll(
     match outcome {
         LoginPollOutcome::Pending => {
             pending
-                .flow
                 .on_poll_response(now, DeviceCodePoll::AuthorizationPending)
                 .map_err(map_device_code_error)?;
             login_pending_result(pending, now)
         }
         LoginPollOutcome::SlowDown => {
             pending
-                .flow
                 .on_poll_response(now, DeviceCodePoll::SlowDown)
                 .map_err(map_device_code_error)?;
             login_pending_result(pending, now)
         }
         LoginPollOutcome::AccessDenied => {
             pending
-                .flow
                 .on_poll_response(now, DeviceCodePoll::AccessDenied)
                 .map_err(map_device_code_error)?;
             *guard = None;
@@ -431,7 +461,6 @@ async fn login_poll(
         }
         LoginPollOutcome::ExpiredToken => {
             pending
-                .flow
                 .on_poll_response(now, DeviceCodePoll::ExpiredToken)
                 .map_err(map_device_code_error)?;
             *guard = None;
@@ -468,7 +497,6 @@ async fn login_poll(
             let user = pending.user.clone();
             let expected_state = pending.state.clone();
             pending
-                .flow
                 .on_poll_response(now, DeviceCodePoll::Success)
                 .map_err(map_device_code_error)?;
             let flow_state = pending.status_label().to_owned();

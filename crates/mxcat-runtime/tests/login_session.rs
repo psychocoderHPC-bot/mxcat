@@ -66,7 +66,15 @@ struct RecordedRestore {
     state_dir_present: bool,
 }
 
+#[derive(Clone, Debug)]
+enum MockStartMode {
+    DeviceCode,
+    BrowserPkce,
+    Unsupported(String),
+}
+
 struct MockState {
+    start_mode: MockStartMode,
     outcomes: VecDeque<LoginPollOutcome>,
     refresh_outcomes: VecDeque<RefreshOutcome>,
     start_requests: Vec<RecordedStart>,
@@ -88,6 +96,7 @@ impl MockLoginBackend {
     fn new() -> Self {
         Self {
             state: Mutex::new(MockState {
+                start_mode: MockStartMode::DeviceCode,
                 outcomes: VecDeque::new(),
                 refresh_outcomes: VecDeque::new(),
                 start_requests: Vec::new(),
@@ -122,6 +131,14 @@ impl MockLoginBackend {
     fn set_refresh_delay_ms(&self, delay_ms: u64) {
         self.state.lock().unwrap().refresh_delay_ms = delay_ms;
     }
+
+    fn set_browser_pkce_start(&self) {
+        self.state.lock().unwrap().start_mode = MockStartMode::BrowserPkce;
+    }
+
+    fn set_start_unsupported(&self, diagnostic: &str) {
+        self.state.lock().unwrap().start_mode = MockStartMode::Unsupported(diagnostic.to_owned());
+    }
 }
 
 impl MatrixBackend for MockLoginBackend {
@@ -144,19 +161,39 @@ impl MatrixBackend for MockLoginBackend {
                 .homeserver
                 .clone()
                 .unwrap_or_else(|| "https://matrix.example.org".to_owned());
-            Ok(LoginStart {
-                state: "device_code_pending".to_owned(),
-                credentials: None,
-                verification_uri: Some("https://verify.example/device".to_owned()),
-                verification_uri_complete: Some(
-                    "https://verify.example/device?user_code=ABCD-1234".to_owned(),
-                ),
-                user_code: Some("ABCD-1234".to_owned()),
-                interval_ms: Some(1_000),
-                expires_in_ms: Some(guard.start_expires_ms),
-                expected_device: Some("DEV-NEW".to_owned()),
-                homeserver: Some(homeserver),
-            })
+            match &guard.start_mode {
+                MockStartMode::DeviceCode => Ok(LoginStart {
+                    state: "device_code_pending".to_owned(),
+                    method: "device_code".to_owned(),
+                    credentials: None,
+                    verification_uri: Some("https://verify.example/device".to_owned()),
+                    verification_uri_complete: Some(
+                        "https://verify.example/device?user_code=ABCD-1234".to_owned(),
+                    ),
+                    user_code: Some("ABCD-1234".to_owned()),
+                    interval_ms: Some(1_000),
+                    expires_in_ms: Some(guard.start_expires_ms),
+                    expected_device: Some("DEV-NEW".to_owned()),
+                    homeserver: Some(homeserver),
+                }),
+                MockStartMode::BrowserPkce => Ok(LoginStart {
+                    state: "browser_pkce_pending".to_owned(),
+                    method: "browser_pkce".to_owned(),
+                    credentials: None,
+                    verification_uri: Some(
+                        "https://auth.example.org/auth?state=opaque&client_id=mxcat".to_owned(),
+                    ),
+                    verification_uri_complete: None,
+                    user_code: None,
+                    interval_ms: Some(1_000),
+                    expires_in_ms: Some(guard.start_expires_ms),
+                    expected_device: None,
+                    homeserver: Some(homeserver),
+                }),
+                MockStartMode::Unsupported(diagnostic) => {
+                    Err(EngineError::LoginUnsupported(diagnostic.clone()))
+                }
+            }
         })
     }
 
@@ -1402,4 +1439,182 @@ fn unlockable_provider_locked_store_fails_closed_without_plaintext_fallback() {
             .schema_version,
         CREDENTIALS_SCHEMA_VERSION
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn browser_pkce_login_shows_url_without_tokens_and_completes() {
+    let mut fixture = start_fixture("browser-pkce-success").await;
+    let user = "@alice:example.org";
+    let passphrase = Some(SecretText::new("STORE-PASSPHRASE-PKCE-E"));
+    fixture.backend.set_browser_pkce_start();
+    fixture.backend.push_outcome(success_outcome(
+        user,
+        "DEV-PKCE",
+        "https://matrix.example.org",
+        "ACCESS-TOKEN-PKCE-A",
+    ));
+    let started = fixture
+        .client
+        .call(IpcRequest::Login {
+            user: user.to_owned(),
+            homeserver: None,
+            passphrase,
+        })
+        .await
+        .expect("browser pkce start");
+    let login_id = match &started {
+        IpcResult::LoginStarted {
+            login_id: Some(login_id),
+            method,
+            state,
+            verification_uri,
+            verification_uri_complete,
+            user_code,
+            interval_ms,
+            expires_at_ms,
+            ..
+        } => {
+            assert_eq!(method.as_deref(), Some("browser_pkce"));
+            assert_eq!(state, "browser_pkce_pending");
+            assert_eq!(
+                verification_uri.as_deref(),
+                Some("https://auth.example.org/auth?state=opaque&client_id=mxcat")
+            );
+            assert!(verification_uri_complete.is_none());
+            assert!(user_code.is_none());
+            assert_eq!(*interval_ms, Some(1_000));
+            assert_eq!(*expires_at_ms, Some(1_060_000));
+            login_id.clone()
+        }
+        other => panic!("expected LoginStarted, got {other:?}"),
+    };
+    let started_json = serde_json::to_string(&started).expect("json");
+    for secret in [
+        "STORE-PASSPHRASE-PKCE-E",
+        "ACCESS-TOKEN-PKCE-A",
+        "REFRESH-SECRET-TOKEN-B",
+        "OAUTH-SESSION-SECRET-C",
+    ] {
+        assert!(!started_json.contains(secret), "secret leaked: {secret}");
+        assert!(!format!("{started:?}").contains(secret));
+    }
+    fixture.clock.advance(1_000);
+    let completed = fixture
+        .client
+        .call(IpcRequest::LoginPoll { login_id })
+        .await
+        .expect("browser pkce completion");
+    match completed {
+        IpcResult::LoginCompleted {
+            user: completed_user,
+            device,
+            state,
+            ..
+        } => {
+            assert_eq!(completed_user, user);
+            assert_eq!(device, "DEV-PKCE");
+            assert_eq!(state, "complete");
+        }
+        other => panic!("expected LoginCompleted, got {other:?}"),
+    }
+    let stored = fixture
+        .store
+        .load_credentials()
+        .expect("load credentials")
+        .expect("stored credentials");
+    assert_eq!(stored.user_id, user);
+    assert_eq!(stored.device_id, "DEV-PKCE");
+    stop_fixture(fixture).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn browser_pkce_mismatch_expiry_and_unsupported_fail_closed() {
+    let mut fixture = start_fixture("browser-pkce-fail").await;
+    let user = "@alice:example.org";
+    let passphrase = Some(SecretText::new("STORE-PASSPHRASE-PKCE-F"));
+    fixture.backend.set_browser_pkce_start();
+
+    fixture.backend.push_outcome(success_outcome(
+        "@mallory:example.org",
+        "DEV-PKCE",
+        "https://matrix.example.org",
+        "MISMATCH-PKCE-TOKEN",
+    ));
+    let mismatch = fixture
+        .client
+        .call(IpcRequest::Login {
+            user: user.to_owned(),
+            homeserver: None,
+            passphrase: passphrase.clone(),
+        })
+        .await
+        .expect("browser pkce mismatch start");
+    let mismatch_id = match mismatch {
+        IpcResult::LoginStarted {
+            login_id: Some(id), ..
+        } => id,
+        other => panic!("expected LoginStarted, got {other:?}"),
+    };
+    fixture.clock.advance(1_000);
+    let error = fixture
+        .client
+        .call(IpcRequest::LoginPoll {
+            login_id: mismatch_id,
+        })
+        .await
+        .expect_err("mismatch must fail");
+    assert_eq!(error.code, "LOGIN_ACCOUNT_MISMATCH");
+    assert!(fixture.store.load_credentials().unwrap().is_none());
+    let json = serde_json::to_string(&error).unwrap();
+    assert!(!json.contains("MISMATCH-PKCE-TOKEN"));
+    assert!(!json.contains("STORE-PASSPHRASE-PKCE-F"));
+
+    fixture.backend.set_start_expires_ms(5_000);
+    let expiring = fixture
+        .client
+        .call(IpcRequest::Login {
+            user: user.to_owned(),
+            homeserver: None,
+            passphrase: passphrase.clone(),
+        })
+        .await
+        .expect("browser pkce expiry start");
+    let expiry_id = match expiring {
+        IpcResult::LoginStarted {
+            login_id: Some(id), ..
+        } => id,
+        other => panic!("expected LoginStarted, got {other:?}"),
+    };
+    fixture.clock.advance(5_000);
+    let error = fixture
+        .client
+        .call(IpcRequest::LoginPoll {
+            login_id: expiry_id,
+        })
+        .await
+        .expect_err("expiry must fail");
+    assert_eq!(error.code, "LOGIN_EXPIRED");
+    assert!(fixture.store.load_credentials().unwrap().is_none());
+
+    fixture.backend.set_start_unsupported(
+        "homeserver advertises neither OAuth device-code nor PKCE browser login; legacy SSO is unavailable",
+    );
+    let error = fixture
+        .client
+        .call(IpcRequest::Login {
+            user: user.to_owned(),
+            homeserver: None,
+            passphrase,
+        })
+        .await
+        .expect_err("unsupported login must fail with diagnostic");
+    assert_eq!(error.code, "LOGIN_UNSUPPORTED");
+    assert_eq!(error.exit_code(), 3);
+    assert!(
+        error
+            .message
+            .contains("homeserver advertises neither OAuth device-code nor PKCE")
+    );
+    assert!(fixture.store.load_credentials().unwrap().is_none());
+    stop_fixture(fixture).await;
 }

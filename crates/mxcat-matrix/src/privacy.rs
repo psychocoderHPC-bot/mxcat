@@ -162,7 +162,8 @@ impl PrivacyReport {
             scope_warning: SCOPE_WARNING,
             limitations: &[
                 "A sync filter is not a server permission boundary; a stolen bearer token or modified client can still request room data.",
-                "The homeserver may ignore or partially ignore the empty room inclusion list; the adapter fails closed on room content but SDK storage may already have processed a malicious server response.",
+                "The homeserver may ignore or partially ignore the empty room inclusion list; the adapter fails closed on room content without logging or displaying it, but SDK storage may already have processed a malicious server response before the post-sync check.",
+                "A privacy violation poisons the live session and stops sync; discard the store and log in with a fresh store, preferably on a dedicated account without personal rooms.",
                 "Encrypted room-key sharing or secret sharing offered by other clients cannot be fully rejected without breaking SDK crypto; use a dedicated account without rooms for strict isolation.",
                 "OAuth scope urn:matrix:client:api:* is broad; narrower server-specific grants are not automatically requested.",
             ],
