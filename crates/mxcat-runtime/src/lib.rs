@@ -9,6 +9,10 @@
 //! IPC, store permissions, job ownership or shutdown semantics.
 
 #![forbid(unsafe_code)]
+// Rust 1.96 overflows the default trait-evaluation recursion depth when proving
+// the deeply nested Matrix SDK sync future is `Send`; 256 is the compiler's
+// suggested limit for this crate.
+#![recursion_limit = "256"]
 
 pub mod daemon;
 pub mod engine;
