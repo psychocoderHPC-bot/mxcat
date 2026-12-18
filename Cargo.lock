@@ -2542,11 +2542,6 @@ dependencies = [
 [[package]]
 name = "mxcat-core"
 version = "0.1.0"
-dependencies = [
- "mxcat-protocol",
- "serde",
- "thiserror 2.0.21",
-]
 
 [[package]]
 name = "mxcat-feasibility"
