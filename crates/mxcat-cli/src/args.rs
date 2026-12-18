@@ -1,0 +1,419 @@
+// SPDX-FileCopyrightText: 2026 mxcat contributors
+// SPDX-License-Identifier: MPL-2.0
+
+//! Clap derive command model for the `mxcat` command-line contract.
+//!
+//! This module only describes syntax and the raw CLI-only structure. The
+//! cross-option checks, endpoint validation and conversion into typed values
+//! live in [`crate::cli`].
+
+use std::ffi::OsString;
+
+use clap::{ArgAction, ArgGroup, Args, Parser, Subcommand, ValueEnum};
+
+/// Top-level `mxcat` parser.
+#[derive(Debug, Clone, Parser)]
+#[command(
+    name = "mxcat",
+    version,
+    about = "Reach a named TCP service on another computer through MXCAT",
+    long_about = None,
+    propagate_version = true,
+    disable_help_subcommand = true,
+    infer_long_args = false
+)]
+pub struct Cli {
+    /// Selected action. Exactly one action is required.
+    #[command(subcommand)]
+    pub action: ActionCommand,
+
+    /// Increase verbosity: -v info, -vv debug, -vvv trace.
+    #[arg(
+        short = 'v',
+        long = "verbose",
+        action = ArgAction::Count,
+        global = true,
+        conflicts_with_all = ["quiet", "log_level"]
+    )]
+    pub verbose: u8,
+
+    /// Suppress informational chatter.
+    #[arg(
+        short = 'q',
+        long = "quiet",
+        action = ArgAction::SetTrue,
+        global = true,
+        conflicts_with_all = ["verbose", "log_level"]
+    )]
+    pub quiet: bool,
+
+    /// Explicit log level: error, warn, info, debug or trace.
+    #[arg(
+        long = "log-level",
+        value_name = "LEVEL",
+        value_enum,
+        global = true,
+        conflicts_with_all = ["verbose", "quiet"]
+    )]
+    pub log_level: Option<LogLevelArg>,
+
+    /// Append redacted diagnostics to a private file.
+    #[arg(long = "log-file", value_name = "PATH", global = true)]
+    pub log_file: Option<OsString>,
+
+    /// Select a TOML configuration file.
+    #[arg(short = 'c', long = "config", value_name = "PATH", global = true)]
+    pub config: Option<OsString>,
+
+    /// Select a Matrix installation profile (default: default).
+    #[arg(long = "profile", value_name = "NAME", global = true)]
+    pub profile: Option<String>,
+
+    /// Emit versioned newline-delimited JSON on stdout.
+    #[arg(long = "json", action = ArgAction::SetTrue, global = true)]
+    pub json: bool,
+
+    /// Disable ANSI formatting.
+    #[arg(long = "no-color", action = ArgAction::SetTrue, global = true)]
+    pub no_color: bool,
+}
+
+/// Raw command-line subcommand model.
+#[derive(Debug, Clone, Subcommand)]
+pub enum ActionCommand {
+    /// Sign in to Matrix using device authorization or SSO.
+    Login(LoginArgs),
+    /// List this account's Matrix devices and mxcat approvals.
+    Devices,
+    /// Trust and pin a verified peer device.
+    Trust(DeviceSelectorArgs),
+    /// Revoke local approval for a device.
+    Revoke(DeviceSelectorArgs),
+    /// Ask trusted peers for available services.
+    #[command(group(
+        ArgGroup::new("discover_name")
+            .required(false)
+            .multiple(false)
+            .args(["name_pos", "name_opt"])
+    ))]
+    Discover(DiscoverArgs),
+    /// Offer a persistent named service to trusted clients.
+    #[command(group(
+        ArgGroup::new("listen_name")
+            .required(true)
+            .multiple(false)
+            .args(["name_pos", "name_opt"])
+    ))]
+    Listen(ListenArgs),
+    /// Open a local TCP socket backed by a remote service session.
+    #[command(group(
+        ArgGroup::new("connect_name")
+            .required(true)
+            .multiple(false)
+            .args(["name_pos", "name_opt"])
+    ))]
+    Connect(ConnectArgs),
+    /// Show local jobs and session statistics.
+    Status,
+    /// Stop one unique local job in this profile.
+    #[command(group(
+        ArgGroup::new("stop_selector")
+            .required(true)
+            .multiple(false)
+            .args(["name", "job"])
+    ))]
+    Stop(StopArgs),
+    /// Run the per-user engine in the foreground.
+    Daemon,
+    /// Cancel profile jobs and erase local Matrix credentials.
+    Logout,
+    /// Run offline configuration, store and permission checks.
+    Doctor(DoctorArgs),
+    /// Generate shell completions to stdout.
+    Completions(CompletionsArgs),
+    /// Manage delegated enrollment approvers.
+    Approver(ApproverArgs),
+    /// Request delegated enrollment from an approver.
+    RequestAccess(DeviceSelectorArgs),
+    /// List outstanding enrollment requests.
+    Approvals,
+    /// Approve a pending enrollment request.
+    Approve(RequestSelectorArgs),
+    /// Decline a pending enrollment request.
+    Deny(RequestSelectorArgs),
+}
+
+/// Raw arguments for `login`.
+#[derive(Debug, Clone, Args)]
+pub struct LoginArgs {
+    /// Full Matrix ID, for example @rene:example.org.
+    #[arg(short = 'u', long = "user", value_name = "MATRIX_ID")]
+    pub user: String,
+
+    /// Explicit HTTPS homeserver URL.
+    #[arg(long = "homeserver", value_name = "HTTPS_URL")]
+    pub homeserver: Option<String>,
+}
+
+/// Raw `--device` selector shared by management commands.
+#[derive(Debug, Clone, Args)]
+pub struct DeviceSelectorArgs {
+    /// Matrix device ID.
+    #[arg(short = 'd', long = "device", value_name = "ID")]
+    pub device: String,
+}
+
+/// Raw `--request` selector for approve/deny.
+#[derive(Debug, Clone, Args)]
+pub struct RequestSelectorArgs {
+    /// Enrollment request ID.
+    #[arg(long = "request", value_name = "REQUEST_ID")]
+    pub request: String,
+}
+
+/// Raw arguments for `discover`.
+#[derive(Debug, Clone, Args)]
+pub struct DiscoverArgs {
+    /// Optional service name as a positional convenience.
+    #[arg(value_name = "NAME")]
+    pub name_pos: Option<String>,
+
+    /// Optional service name as an option.
+    #[arg(short = 'n', long = "name", value_name = "NAME")]
+    pub name_opt: Option<String>,
+
+    /// Discovery round timeout (default: 3s).
+    #[arg(long = "discovery-timeout", value_name = "DURATION")]
+    pub discovery_timeout: Option<String>,
+}
+
+/// Raw arguments for `listen`.
+#[derive(Debug, Clone, Args)]
+pub struct ListenArgs {
+    /// Service name as a positional convenience.
+    #[arg(value_name = "NAME")]
+    pub name_pos: Option<String>,
+
+    /// Service name as an option.
+    #[arg(short = 'n', long = "name", value_name = "NAME")]
+    pub name_opt: Option<String>,
+
+    /// Hidden placeholder used to reject the retired two-positional syntax
+    /// with an actionable error message.
+    #[arg(value_name = "LEGACY", hide = true)]
+    pub legacy: Option<String>,
+
+    /// Port-only shorthand expanding to 127.0.0.1:PORT.
+    #[arg(short = 'p', long = "port", value_name = "PORT")]
+    pub port: Option<String>,
+
+    /// Fixed service endpoint HOST:PORT.
+    #[arg(short = 'T', long = "target", value_name = "HOST:PORT")]
+    pub target: Option<String>,
+
+    /// Admit multiple independent client sessions.
+    #[arg(short = 'm', long = "multi", action = ArgAction::SetTrue, conflicts_with = "exclusive")]
+    pub multi: bool,
+
+    /// Admit only one client session (default).
+    #[arg(long = "exclusive", action = ArgAction::SetTrue)]
+    pub exclusive: bool,
+
+    /// Maximum client sessions in multi mode (range 1-16, default 4).
+    #[arg(long = "max-clients", value_name = "N")]
+    pub max_clients: Option<String>,
+
+    /// Heartbeat interval (default: 20s).
+    #[arg(long = "heartbeat", value_name = "DURATION")]
+    pub heartbeat: Option<String>,
+
+    /// Lease timeout, at least three heartbeat intervals (default: 120s).
+    #[arg(short = 't', long = "timeout", value_name = "DURATION")]
+    pub timeout: Option<String>,
+
+    /// Handshake deadline (default: 30s).
+    #[arg(long = "handshake-timeout", value_name = "DURATION")]
+    pub handshake_timeout: Option<String>,
+
+    /// Replace the STUN list with an explicit URI; repeat for several.
+    #[arg(short = 's', long = "stun", value_name = "URI")]
+    pub stun: Vec<String>,
+
+    /// Disable standalone STUN gathering.
+    #[arg(long = "no-stun", action = ArgAction::SetTrue, conflicts_with = "stun")]
+    pub no_stun: bool,
+
+    /// TURN policy: off (default) or matrix.
+    #[arg(long = "turn", value_name = "MODE", value_enum)]
+    pub turn: Option<TurnModeArg>,
+
+    /// Require a local TURN relay and forbid direct fallback.
+    #[arg(
+        long = "relay-only",
+        action = ArgAction::SetTrue,
+        conflicts_with = "stun"
+    )]
+    pub relay_only: bool,
+
+    /// Restrict ICE transport to IPv4.
+    #[arg(short = '4', long = "ipv4", action = ArgAction::SetTrue, conflicts_with = "ipv6")]
+    pub ipv4: bool,
+
+    /// Restrict ICE transport to IPv6.
+    #[arg(short = '6', long = "ipv6", action = ArgAction::SetTrue)]
+    pub ipv6: bool,
+}
+
+/// Raw arguments for `connect`.
+#[derive(Debug, Clone, Args)]
+pub struct ConnectArgs {
+    /// Service name as a positional convenience.
+    #[arg(value_name = "NAME")]
+    pub name_pos: Option<String>,
+
+    /// Service name as an option.
+    #[arg(short = 'n', long = "name", value_name = "NAME")]
+    pub name_opt: Option<String>,
+
+    /// Hidden placeholder used to reject the retired two-positional syntax
+    /// with an actionable error message.
+    #[arg(value_name = "LEGACY", hide = true)]
+    pub legacy: Option<String>,
+
+    /// Local port on 127.0.0.1; omitted uses the offered port.
+    #[arg(short = 'p', long = "port", value_name = "PORT")]
+    pub port: Option<String>,
+
+    /// Explicit local bind address IP:PORT.
+    #[arg(
+        short = 'b',
+        long = "bind",
+        value_name = "IP:PORT",
+        conflicts_with_all = ["interface", "port"]
+    )]
+    pub bind: Option<String>,
+
+    /// Select the local address of a named interface.
+    #[arg(short = 'i', long = "interface", value_name = "IFNAME")]
+    pub interface: Option<String>,
+
+    /// Restrict accepted TCP peers to a private CIDR; repeat for several.
+    #[arg(long = "allow-from", value_name = "CIDR")]
+    pub allow_from: Vec<String>,
+
+    /// Select one trusted remote device; ambiguity fails if omitted.
+    #[arg(short = 'd', long = "device", value_name = "ID")]
+    pub device: Option<String>,
+
+    /// Busy retry budget (default: 150s; 0s is allowed).
+    #[arg(short = 'w', long = "wait", value_name = "DURATION")]
+    pub wait: Option<String>,
+
+    /// Do not wait for a busy service; equivalent to --wait 0s.
+    #[arg(long = "no-wait", action = ArgAction::SetTrue, conflicts_with = "wait")]
+    pub no_wait: bool,
+
+    /// Discovery round timeout (default: 3s).
+    #[arg(long = "discovery-timeout", value_name = "DURATION")]
+    pub discovery_timeout: Option<String>,
+
+    /// Replace the STUN list with an explicit URI; repeat for several.
+    #[arg(short = 's', long = "stun", value_name = "URI")]
+    pub stun: Vec<String>,
+
+    /// Disable standalone STUN gathering.
+    #[arg(long = "no-stun", action = ArgAction::SetTrue, conflicts_with = "stun")]
+    pub no_stun: bool,
+
+    /// TURN policy: off (default) or matrix.
+    #[arg(long = "turn", value_name = "MODE", value_enum)]
+    pub turn: Option<TurnModeArg>,
+
+    /// Require a local TURN relay and forbid direct fallback.
+    #[arg(
+        long = "relay-only",
+        action = ArgAction::SetTrue,
+        conflicts_with = "stun"
+    )]
+    pub relay_only: bool,
+
+    /// Restrict ICE transport to IPv4.
+    #[arg(short = '4', long = "ipv4", action = ArgAction::SetTrue, conflicts_with = "ipv6")]
+    pub ipv4: bool,
+
+    /// Restrict ICE transport to IPv6.
+    #[arg(short = '6', long = "ipv6", action = ArgAction::SetTrue)]
+    pub ipv6: bool,
+}
+
+/// Raw selector for `stop`; the ArgGroup requires exactly one member.
+#[derive(Debug, Clone, Args)]
+pub struct StopArgs {
+    /// Service name to stop.
+    #[arg(short = 'n', long = "name", value_name = "NAME")]
+    pub name: Option<String>,
+
+    /// Local job ID to stop, for example c7.
+    #[arg(long = "job", value_name = "JOB")]
+    pub job: Option<String>,
+}
+
+/// Raw arguments for `doctor`.
+#[derive(Debug, Clone, Args)]
+pub struct DoctorArgs {
+    /// Explicitly probe configured network infrastructure.
+    #[arg(long = "network", action = ArgAction::SetTrue)]
+    pub network: bool,
+}
+
+/// Raw arguments for `completions`.
+#[derive(Debug, Clone, Args)]
+pub struct CompletionsArgs {
+    /// Target shell.
+    #[arg(long = "shell", value_name = "SHELL", value_enum)]
+    pub shell: ShellArg,
+}
+
+/// Raw arguments for `approver`.
+#[derive(Debug, Clone, Args)]
+pub struct ApproverArgs {
+    /// Approver subcommand.
+    #[command(subcommand)]
+    pub command: ApproverCommand,
+}
+
+/// Raw approver subcommands.
+#[derive(Debug, Clone, Subcommand)]
+pub enum ApproverCommand {
+    /// Authorize an existing trusted device as approver.
+    Add(DeviceSelectorArgs),
+    /// List configured approvers.
+    List,
+    /// Remove a configured approver.
+    Remove(DeviceSelectorArgs),
+}
+
+/// Raw log-level option value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum LogLevelArg {
+    Error,
+    Warn,
+    Info,
+    Debug,
+    Trace,
+}
+
+/// Raw TURN mode option value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum TurnModeArg {
+    Off,
+    Matrix,
+}
+
+/// Raw shell selector for completions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ShellArg {
+    Bash,
+    Zsh,
+    Fish,
+}
