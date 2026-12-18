@@ -363,12 +363,14 @@ impl EngineInner {
             return Ok(tx);
         }
         let (tx, rx) = mpsc::channel(256);
+        let namespace = proto::random_request_namespace()?;
         let actor = actor::Actor::new(
             self.backend.clone(),
             self.rtc.clone(),
             self.auth.clone(),
             self.shutdown_token.clone(),
             tx.clone(),
+            mxcat_core::SessionMachine::with_request_namespace(namespace),
         );
         let handle = tokio::spawn(async move {
             actor.run(rx).await;

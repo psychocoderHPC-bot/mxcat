@@ -50,6 +50,15 @@ pub fn random_hex_16() -> Result<String, EngineError> {
     Ok(hex::encode(bytes))
 }
 
+/// Generate a fresh 128-bit namespace for locally generated request IDs.
+pub fn random_request_namespace() -> Result<[u8; 16], EngineError> {
+    let mut bytes = [0u8; 16];
+    OsRandom
+        .fill_bytes(&mut bytes)
+        .map_err(|_| EngineError::Daemon("randomness source failed".into()))?;
+    Ok(bytes)
+}
+
 /// Generate a fresh protocol message identifier.
 pub fn new_message_id() -> Result<MessageId, EngineError> {
     let hex = random_hex_16()?;

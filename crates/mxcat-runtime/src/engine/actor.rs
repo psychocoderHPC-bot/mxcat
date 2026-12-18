@@ -315,6 +315,7 @@ impl Actor {
         auth: Arc<Mutex<AuthState>>,
         shutdown: CancellationToken,
         tx: mpsc::Sender<ActorMsg>,
+        machine: SessionMachine,
     ) -> Self {
         Self {
             backend,
@@ -324,7 +325,7 @@ impl Actor {
             tx,
             started_at: tokio::time::Instant::now(),
             last_tick_ms: 0,
-            machine: SessionMachine::new(),
+            machine,
             jobs: BTreeMap::new(),
             job_by_name: BTreeMap::new(),
             listeners: BTreeMap::new(),
