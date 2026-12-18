@@ -1,0 +1,10 @@
+{
+  "v": 1,
+  "kind": "approver_add",
+  "id": "0123456789abcdef0123456789abcdef",
+  "to": "WORK_ID",
+  "sent_ms": 1800000000000,
+  "ttl_ms": 120000,
+  "approver": "ADMIN_ID",
+  "single_use": true
+}
