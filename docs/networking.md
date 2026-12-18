@@ -5,7 +5,7 @@
 
 mxcat has two TCP roles. A `listen` job owns a persistent service on the service machine and connects outward to a fixed local target only when an authorized client stream opens. A `connect` job owns the local TCP listening socket on the machine where you run it. The default bind is loopback; a private LAN bind is explicit and requires source restrictions. Neither role changes router settings, edits a firewall, enables UPnP, or binds a public address. Standard unprivileged ports work without root.
 
-The endpoint policy, DNS pinning, interface selection, source filtering, bind preparation, TCP session multiplexing, credit/queue limits, half-close, RTC network-policy validation, TURN lease validation, and pre-expiry TURN refresh scheduling are implemented and covered by tests. Real-stack loopback WebRTC/TCP tests, engine loopback E2E forwarding, and focused TURN refresh tests are verified. Live Matrix discovery, public STUN, Matrix TURN relay, relay-only, and NAT traversal paths are not verified end to end in this environment. See the [CLI reference](cli.md) for complete option and error semantics.
+The endpoint policy, DNS pinning, interface selection, source filtering, bind preparation, TCP session multiplexing, credit/queue limits, half-close, RTC network-policy validation, TURN lease validation, and pre-expiry TURN refresh scheduling are implemented and covered by tests. Real-stack loopback WebRTC/TCP tests, engine loopback E2E forwarding, and focused TURN refresh tests are verified. Live two-host Matrix discovery and TURN-relayed `listen`/`connect` transfers (small HTTP, 64 MiB, and two concurrent 8 MiB downloads) are verified between `hal` and `fwk394` through matrix.org TURN when direct UDP between container public endpoints was blocked; use `--turn matrix` on both endpoints when direct UDP is blocked. Live TURN expiry/refresh, live `--relay-only`, a controlled TURN/STUN lab, public STUN direct traversal across NAT, OpenCode/browser, and Android runtime remain pending. See the [CLI reference](cli.md) for complete option and error semantics.
 
 ## TCP target and local bind
 
@@ -130,7 +130,7 @@ Each endpoint controls its own network policy. The default gathers host candidat
 - **No path:** if UDP or NAT rules block a direct path and no usable authorized relay exists, mxcat reports `NO_ICE_PATH`. STUN alone cannot solve every network restriction.
 - **Path reporting:** the RTC adapter queries selected candidate-pair statistics and the status path reports `direct`, `relay`, or `unknown`. In relay-only mode an unverified selected path also fails closed with `NO_ICE_PATH`, and a verified selected path that is not relayed fails closed with `RelayPropertyLost`, which maps to `NO_ICE_PATH`.
 
-A working call in Element does not establish that the Matrix TURN endpoint is available to mxcat; modern Matrix calling systems can use other infrastructure. mxcat retrieves Matrix TURN with authenticated `GET /_matrix/client/v3/voip/turnServer` through the SDK, validates URI schemes, TLS and transports (never downgrading `turns:`), validates IP-family compatibility, and keeps URI list, username, password, and TTL in memory. The runtime schedules refresh before credential expiry using the injected clock with a refresh margin of `min(TTL/4, 30s)`: expired credentials are rejected before allocation; a successful refresh passes updated credentials to the active RTC session without changing the independently configured local STUN policy; a failed or expired refresh in ordinary `--turn matrix` mode logs a warning, invalidates the relay credentials, retries after 30 seconds, and keeps the session on configured direct candidates; in `--relay-only` mode any refresh failure or expiry closes the peer and ends the session closed with no direct fallback (the focused refresh test reports `NEGOTIATION_FAILED`), while allocation-time relay-only failures report `NO_ICE_PATH`, including expired or unavailable credentials and a failed homeserver TURN fetch, as do pre-connection ICE or relay-required failures. Focused tests cover pre-expiry refresh, failed refresh in matrix mode, expired-lease rejection, relay-only closure, and allocation-time/pre-connection `NO_ICE_PATH` mapping. **Live gap:** real TURN relay traffic and provider behavior have not been verified in this environment.
+A working call in Element does not establish that the Matrix TURN endpoint is available to mxcat; modern Matrix calling systems can use other infrastructure. mxcat retrieves Matrix TURN with authenticated `GET /_matrix/client/v3/voip/turnServer` through the SDK, validates URI schemes, TLS and transports (never downgrading `turns:`), validates IP-family compatibility, and keeps URI list, username, password, and TTL in memory. The runtime schedules refresh before credential expiry using the injected clock with a refresh margin of `min(TTL/4, 30s)`: expired credentials are rejected before allocation; a successful refresh passes updated credentials to the active RTC session without changing the independently configured local STUN policy; a failed or expired refresh in ordinary `--turn matrix` mode logs a warning, invalidates the relay credentials, retries after 30 seconds, and keeps the session on configured direct candidates; in `--relay-only` mode any refresh failure or expiry closes the peer and ends the session closed with no direct fallback (the focused refresh test reports `NEGOTIATION_FAILED`), while allocation-time relay-only failures report `NO_ICE_PATH`, including expired or unavailable credentials and a failed homeserver TURN fetch, as do pre-connection ICE or relay-required failures. Focused tests cover pre-expiry refresh, failed refresh in matrix mode, expired-lease rejection, relay-only closure, and allocation-time/pre-connection `NO_ICE_PATH` mapping. **Live evidence:** with `--turn matrix` on both peers, `listen` on `hal` and `connect` on `fwk394` selected `path=relay` through matrix.org TURN while direct UDP between the container public endpoints was blocked; the DTLS fingerprint was verified, `HELLO`/`READY` were accepted, and small HTTP plus 64 MiB and two concurrent 8 MiB downloads matched expected hashes. **Live gap:** TURN credential expiry/refresh, live `--relay-only`, controlled TURN/STUN lab fixtures, and provider expiry behavior remain pending verification.
 
 ## Public STUN and privacy disclosure
 
@@ -156,8 +156,9 @@ mxcat listen foo -p 4096 --stun stun:internal.example:3478
 # Host candidates only for a LAN test
 mxcat connect foo -p 8080 --no-stun --turn off
 
-# Optional authenticated homeserver relays
-mxcat connect foo -p 8080 --no-stun --turn matrix
+# Authenticated homeserver relays; use on both peers when direct UDP is blocked
+mxcat listen foo -p 4096 --turn matrix
+mxcat connect foo -p 8080 --turn matrix
 ```
 
 | Policy | Behavior |
@@ -166,7 +167,7 @@ mxcat connect foo -p 8080 --no-stun --turn matrix
 | `--stun URI` | Replace the list completely; repeat the option for multiple URIs; validate `stun:host:port` and bracketed IPv6 with ports; no embedded credentials |
 | `--no-stun` | Disable standalone STUN gathering; conflicts with `--stun` |
 | `--turn off` | Default; no TURN relay |
-| `--turn matrix` | Add authenticated homeserver-provided relays; local STUN policy stays independent; warns and continues with configured direct candidates on ordinary relay failure |
+| `--turn matrix` | Add authenticated homeserver-provided relays; local STUN policy stays independent; warns and continues with configured direct candidates on ordinary relay failure; live two-host relay verified, so use it on both endpoints when direct UDP is blocked |
 | `--no-stun --turn matrix` | No standalone STUN service, but TURN allocations can still expose mapped addresses |
 | `--relay-only` | Require a local TURN relay; requires effective `--turn matrix`; suppress standalone STUN and non-relay candidates; reject explicit `--stun`; fail closed on any loss of relayed property; never fall back to direct |
 
@@ -218,7 +219,7 @@ mxcat -vv listen foo -p 4096 --log-file ~/.local/state/mxcat/diagnostics.log
 | `BIND_NOT_LOCAL` | Explicit bind address is not assigned to the daemon's namespace | Use a local address or choose the correct interface/host |
 | `SOURCE_POLICY_REQUIRED` | Non-loopback bind lacks `--allow-from` | Add one or more private CIDRs, or switch back to loopback |
 | `ADDRESS_IN_USE` | Requested local port is already bound | Choose another local port; mxcat never silently selects one |
-| `NO_ICE_PATH` | No direct or allowed relayed candidate pair succeeded, relay-only selected path is not relayed or unverified, or pre-connection relay-only allocation failed because TURN credentials were expired/unavailable, the homeserver TURN fetch failed, or ICE failed before connected | Permit UDP or configured relay, use `--turn matrix` on both peers, or test on a LAN with `--no-stun --turn off` |
+| `NO_ICE_PATH` | No direct or allowed relayed candidate pair succeeded, relay-only selected path is not relayed or unverified, or pre-connection relay-only allocation failed because TURN credentials were expired/unavailable, the homeserver TURN fetch failed, or ICE failed before connected | Permit UDP or configured relay, use `--turn matrix` on both peers (verified live through matrix.org TURN when direct UDP was blocked), or test on a LAN with `--no-stun --turn off` |
 | `NEGOTIATION_FAILED` | ICE/DTLS negotiation failed or relay-only TURN refresh failed closed | Retry with compatible settings, verify peer trust, and configure an authorized relay on both peers |
 | `BUSY` | Exclusive listener already owns a client session | Wait with `--wait`, use `--multi`, or stop the existing job |
 
@@ -229,9 +230,9 @@ If the target is down, the TCP stream fails with a generic stream error rather t
 - Carrier-grade NAT, symmetric NAT, firewall policies, or blocked UDP can prevent a direct path. STUN discovers mappings but does not create a relay. Without an authorized TURN relay, report failure clearly.
 - Some networks block all UDP; TURN over supported transports must be configured and verified on that network. Do not assume TCP fallback through Matrix exists.
 - ICE candidate and path behavior can differ between IPv4 and IPv6. Family filters apply only to ICE, not to the application TCP endpoints.
-- TURN credentials can expire. The runtime schedules pre-expiry refresh, rejects expired leases, warns and continues with configured direct candidates in ordinary matrix mode on failure, and fails closed in relay-only mode; live provider expiry behavior and live relay-only remain pending verification.
+- TURN credentials can expire. The runtime schedules pre-expiry refresh, rejects expired leases, warns and continues with configured direct candidates in ordinary matrix mode on failure, and fails closed in relay-only mode; live TURN relay basics are verified, while live provider expiry behavior and live relay-only remain pending verification.
 - `--relay-only` fails closed if the selected path is verified as non-relayed and fails when no relay is available. A transient path downgrade must not silently switch to direct traffic.
-- Public STUN, Matrix TURN, and real two-host WebRTC connectivity have not been verified in this environment; loopback WebRTC and TCP/engine loopback tests are verified.
+- Real two-host WebRTC connectivity was verified over matrix.org TURN with `--turn matrix` on both peers when direct UDP between container public endpoints was blocked; public STUN direct traversal across NAT, live TURN expiry/refresh, live relay-only, and a controlled STUN/TURN lab remain pending. Loopback WebRTC and TCP/engine loopback tests are verified.
 - Router and firewall configuration remains the network owner's responsibility. mxcat does not open ports, create NAT mappings, or edit firewall rules.
 
 ## Browser caveats
