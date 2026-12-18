@@ -9,9 +9,11 @@
 
 #![forbid(unsafe_code)]
 
+pub mod admission;
 pub mod auth;
 pub mod error;
 pub mod lease;
+pub mod machine;
 pub mod model;
 
 pub use auth::{
@@ -21,7 +23,11 @@ pub use auth::{
 pub use error::{CoreError, CoreResult, ErrorCode, ExitStatus, RecoveryAction};
 pub use lease::{
     ControlPlaneGate, ControlPlaneState, Lease, LeaseCloseReason, LeaseConfig, LeaseState,
-    MonotonicClock, MonotonicMs, Ping, PingNonce, Pong, PongOutcome,
+    ManualClock, MonotonicClock, MonotonicMs, Ping, PingNonce, Pong, PongOutcome,
+};
+pub use machine::{
+    Command, ConnectFail, ConnectState, DropReason, Effect, FatalKind, Input, Reservation,
+    SessionMachine, StreamErr, StreamId, Tick,
 };
 pub use model::{
     AttemptId, BindSpec, ChallengeHandle, ChallengeId, ConnectSpec, DeviceId, DurationMs,
