@@ -1072,7 +1072,7 @@ fn validate_path(path: OsString, option: &str) -> Result<PathBuf, CliError> {
     Ok(PathBuf::from(path))
 }
 
-fn validate_service_name(raw: &str, field: &str) -> Result<String, CliError> {
+pub(crate) fn validate_service_name(raw: &str, field: &str) -> Result<String, CliError> {
     let bytes = raw.as_bytes();
     let valid = !bytes.is_empty()
         && bytes.len() <= 63
@@ -1273,7 +1273,11 @@ fn parse_duration_or_default(
     }
 }
 
-fn parse_duration(raw: &str, option: &str, allow_zero: bool) -> Result<DurationMs, CliError> {
+pub(crate) fn parse_duration(
+    raw: &str,
+    option: &str,
+    allow_zero: bool,
+) -> Result<DurationMs, CliError> {
     let invalid = |detail: &str| {
         CliError::new(
             INVALID_DURATION,
@@ -1309,7 +1313,7 @@ fn parse_duration(raw: &str, option: &str, allow_zero: bool) -> Result<DurationM
     Ok(DurationMs::from_millis(millis))
 }
 
-fn validate_timeout(timeout: DurationMs, heartbeat: DurationMs) -> Result<(), CliError> {
+pub(crate) fn validate_timeout(timeout: DurationMs, heartbeat: DurationMs) -> Result<(), CliError> {
     let minimum = heartbeat.as_millis().checked_mul(3).ok_or_else(|| {
         CliError::new(
             INVALID_DURATION,
@@ -1833,7 +1837,7 @@ fn build_source_prefix_v6(addr: Ipv6Addr, prefix_len: u8) -> Result<SourcePrefix
     })
 }
 
-fn parse_stun_uri(raw: &str) -> Result<StunEndpoint, CliError> {
+pub(crate) fn parse_stun_uri(raw: &str) -> Result<StunEndpoint, CliError> {
     let invalid = |detail: &str| {
         CliError::new(
             INVALID_ENDPOINT,
