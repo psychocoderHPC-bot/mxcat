@@ -427,6 +427,7 @@ fn daemon_privacy_config_strict_isolation_is_authoritative_for_legacy_ipc_and_do
             homeserver: None,
             passphrase: None,
             strict_isolation: false,
+            device_name: None,
         };
         let private = mxcat_runtime::PrivateRequestFrame::new(request_id, login).expect("frame");
         let body = private.encode_body().expect("encode private frame");

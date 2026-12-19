@@ -841,6 +841,7 @@ async fn send_legacy_login_frame(
         homeserver: None,
         passphrase: None,
         strict_isolation: false,
+        device_name: None,
     };
     let private =
         mxcat_runtime::PrivateRequestFrame::new(request_id, request).expect("private frame");

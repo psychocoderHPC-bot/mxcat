@@ -1303,12 +1303,16 @@ impl PrivateRequestFrame {
                 homeserver,
                 passphrase,
                 strict_isolation,
+                device_name,
             } => {
                 body.push(1);
                 put_str(&mut body, user, 512)?;
                 put_opt_str(&mut body, homeserver.as_deref(), 1024)?;
                 put_opt_secret(&mut body, passphrase.as_ref(), 1024)?;
                 body.push(u8::from(*strict_isolation));
+                if let Some(device_name) = device_name {
+                    put_opt_str(&mut body, Some(device_name.as_str()), 400)?;
+                }
             }
             IpcRequest::Unlock { passphrase } => {
                 body.push(2);
@@ -1441,11 +1445,17 @@ impl PrivateRequestFrame {
                 let homeserver = take_opt_str(body, &mut offset, 1024)?;
                 let passphrase = take_opt_secret(body, &mut offset, 1024)?;
                 let strict_isolation = take_bool(body, &mut offset)?;
+                let device_name = if offset < body.len() {
+                    take_opt_str(body, &mut offset, 400)?
+                } else {
+                    None
+                };
                 IpcRequest::Login {
                     user,
                     homeserver,
                     passphrase,
                     strict_isolation,
+                    device_name,
                 }
             }
             2 => {
@@ -3701,6 +3711,7 @@ mod tests {
                 homeserver: Some("https://matrix.example.org".into()),
                 passphrase: Some(SecretText::new("SECRET-PASSPHRASE")),
                 strict_isolation: true,
+                device_name: Some("mxcat on my-laptop".into()),
             },
             IpcRequest::Unlock {
                 passphrase: SecretText::new("SECRET-PASSPHRASE"),
@@ -3820,6 +3831,38 @@ mod tests {
     }
 
     #[test]
+    fn private_login_preserves_optional_device_name_and_accepts_legacy_frames() {
+        let base = IpcRequest::Login {
+            user: "@alice:example.org".into(),
+            homeserver: None,
+            passphrase: Some(SecretText::new("SECRET-PASSPHRASE")),
+            strict_isolation: false,
+            device_name: None,
+        };
+        let body = PrivateRequestFrame::new(RequestId::new("legacy-login").unwrap(), base.clone())
+            .unwrap()
+            .encode_body()
+            .unwrap();
+        let decoded = PrivateRequestFrame::decode_body(&body).expect("legacy private login");
+        assert_eq!(decoded.request(), &base);
+
+        let named = IpcRequest::Login {
+            device_name: Some("mxcat on my-laptop".into()),
+            ..base
+        };
+        let body = PrivateRequestFrame::new(RequestId::new("named-login").unwrap(), named.clone())
+            .unwrap()
+            .encode_body()
+            .unwrap();
+        let decoded = PrivateRequestFrame::decode_body(&body).expect("named private login");
+        assert_eq!(decoded.request(), &named);
+        let IpcRequest::Login { device_name, .. } = decoded.request() else {
+            panic!("expected login");
+        };
+        assert_eq!(device_name.as_deref(), Some("mxcat on my-laptop"));
+    }
+
+    #[test]
     fn strict_json_rejects_duplicate_keys_and_secret_json() {
         let duplicate = br#"{"protocol":1,"id":"dup","required_features":[],"request":{"op":"ping","op":"ping"}}"#;
         assert!(parse_strict::<RequestFrame>(duplicate).is_err());
@@ -3838,6 +3881,7 @@ mod tests {
                     homeserver: None,
                     passphrase: Some(SecretText::new("SECRET-PASSPHRASE")),
                     strict_isolation: false,
+                    device_name: None,
                 }
             )
             .contains("SECRET-PASSPHRASE")
