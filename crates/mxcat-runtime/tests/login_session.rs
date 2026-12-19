@@ -17,13 +17,14 @@ use engine_common::{
 use mxcat_protocol::{EnrollmentMessage, Message};
 use mxcat_runtime::engine::backend::BackendFuture;
 use mxcat_runtime::{
-    ApprovalState, CREDENTIALS_SCHEMA_VERSION, ConnectRequest, DaemonConfig, DirectoryDevice,
-    EngineCommand, EngineContext, EngineError, EngineHandler, IcePolicyWire, InstalledSession,
-    IpFamilyWire, IpcClient, IpcRequest, IpcResult, ListenRequest, ListenerModeWire,
-    LoginConfirmation, LoginPollOutcome, LoginStart, LoginStartRequest, MatrixBackend, OwnIdentity,
-    ProfilePaths, ProfileStateStore, RefreshOutcome, RestoreSessionRequest, RuntimeEngine,
-    SecretText, SharedBackend, StateStore, StoreError, StoredCredentials, TurnModeWire,
-    UnavailableRtcBackend, UnlockablePassphraseKeyProvider, read_frame_bytes, write_frame_body,
+    ApprovalState, AuthRefreshStatus, CREDENTIALS_SCHEMA_VERSION, ConnectRequest, DaemonConfig,
+    DirectoryDevice, EngineCommand, EngineContext, EngineError, EngineHandler, IcePolicyWire,
+    InstalledSession, IpFamilyWire, IpcClient, IpcRequest, IpcResult, ListenRequest,
+    ListenerModeWire, LoginConfirmation, LoginPollOutcome, LoginStart, LoginStartRequest,
+    MatrixBackend, OwnIdentity, ProfilePaths, ProfileStateStore, RefreshOutcome,
+    RestoreSessionRequest, RuntimeEngine, SecretText, SharedBackend, StateStore, StoreError,
+    StoredCredentials, TurnModeWire, UnavailableRtcBackend, UnlockablePassphraseKeyProvider,
+    read_frame_bytes, write_frame_body,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -234,6 +235,10 @@ impl MockLoginBackend {
 
     fn discard_calls(&self) -> usize {
         self.state.lock().unwrap().discard_calls
+    }
+
+    fn refresh_calls(&self) -> usize {
+        self.state.lock().unwrap().refresh_calls
     }
 
     fn logout_calls(&self) -> usize {
@@ -638,6 +643,7 @@ struct Fixture {
     paths: ProfilePaths,
     clock: Arc<TestClock>,
     backend: Arc<MockLoginBackend>,
+    engine: Arc<RuntimeEngine>,
     store: Arc<dyn StateStore>,
     cancel: CancellationToken,
     handle: tokio::task::JoinHandle<
@@ -702,10 +708,109 @@ async fn start_policy_fixture(
         paths,
         clock,
         backend,
+        engine,
         store,
         cancel,
         handle,
         client,
+    }
+}
+
+fn stale_locked_credentials(token: &str) -> StoredCredentials {
+    StoredCredentials {
+        schema_version: CREDENTIALS_SCHEMA_VERSION,
+        user_id: "@alice:example.org".to_owned(),
+        device_id: "DEV1".to_owned(),
+        homeserver: "https://matrix.example.org".to_owned(),
+        access_token: SecretText::new(token),
+        refresh_token: Some(SecretText::new("REFRESH-STALE-SECRET")),
+        oauth_session_json: Some(SecretText::new(
+            "{\"oauth-stale-secret\":\"OAUTH-STALE-SECRET\"}",
+        )),
+        access_token_expires_at_ms: Some(500),
+        saved_at_ms: 10,
+    }
+}
+
+fn refreshed_outcome(token: &str) -> RefreshOutcome {
+    RefreshOutcome::Refreshed {
+        confirmation: LoginConfirmation {
+            user_id: "@alice:example.org".to_owned(),
+            device_id: "DEV1".to_owned(),
+            is_guest: false,
+        },
+        credentials: StoredCredentials {
+            schema_version: CREDENTIALS_SCHEMA_VERSION,
+            user_id: "@alice:example.org".to_owned(),
+            device_id: "DEV1".to_owned(),
+            homeserver: "https://matrix.example.org".to_owned(),
+            access_token: SecretText::new(token),
+            refresh_token: Some(SecretText::new("REFRESH-NEW-SECRET")),
+            oauth_session_json: Some(SecretText::new(
+                "{\"oauth-new-secret\":\"OAUTH-NEW-SECRET\"}",
+            )),
+            access_token_expires_at_ms: None,
+            saved_at_ms: 1_000_000,
+        },
+    }
+}
+
+fn seed_locked_stale_store(paths: &ProfilePaths) -> Arc<dyn StateStore> {
+    {
+        let provider = Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1));
+        let seed = ProfileStateStore::open(paths, provider).expect("open seed store");
+        seed.unlock("STORE-PASSPHRASE-SECRET-E")
+            .expect("unlock seed store");
+        seed.save_credentials(&stale_locked_credentials("OLD-STALE-TOKEN"))
+            .expect("seed stale credentials");
+    }
+    let provider = Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1));
+    Arc::new(ProfileStateStore::open(paths, provider).expect("reopen locked store"))
+}
+
+async fn start_stale_locked_fixture(label: &str, refresh_outcomes: Vec<RefreshOutcome>) -> Fixture {
+    let env = EngineEnv::new(label);
+    let paths = env.paths("default");
+    let store = seed_locked_stale_store(&paths);
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let backend = Arc::new(MockLoginBackend::new());
+    for outcome in refresh_outcomes {
+        backend.push_refresh(outcome);
+    }
+    let backend_trait: SharedBackend = backend.clone();
+    let engine = Arc::new(RuntimeEngine::with_backends_and_clock(
+        backend_trait,
+        Arc::new(UnavailableRtcBackend),
+        clock.clone(),
+    ));
+    let cancel = CancellationToken::new();
+    let config = DaemonConfig::new(paths.clone()).expect("daemon config");
+    let handle = spawn_engine_daemon(config, engine.clone(), store.clone(), cancel.clone()).await;
+    let client = ready_client(&paths).await;
+    Fixture {
+        env,
+        paths,
+        clock,
+        backend,
+        engine,
+        store,
+        cancel,
+        handle,
+        client,
+    }
+}
+
+async fn wait_for_condition(label: &str, mut predicate: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if predicate() {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {label}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 
@@ -3777,4 +3882,350 @@ async fn stale_discard_cannot_kill_newer_same_device_login_or_refresh() {
         other => panic!("expected devices, got {other:?}"),
     }
     fx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unlock_stale_credentials_past_modeled_expiry_refreshes_and_continues() {
+    let mut fx = start_stale_locked_fixture(
+        "unlock-stale-refresh",
+        vec![refreshed_outcome("NEW-REFRESHED-TOKEN")],
+    )
+    .await;
+    assert!(fx.store.is_locked(), "fixture must start locked");
+    let unlocked = fx
+        .client
+        .call(IpcRequest::Unlock {
+            passphrase: SecretText::new("STORE-PASSPHRASE-SECRET-E"),
+        })
+        .await
+        .expect("unlock stale credentials");
+    assert!(matches!(
+        unlocked,
+        IpcResult::Unlocked {
+            user: Some(_),
+            device: Some(_),
+            homeserver: Some(_),
+        }
+    ));
+    wait_for_condition("unlock refresh attempt and persisted credentials", || {
+        fx.backend.refresh_calls() == 1
+            && fx
+                .store
+                .load_credentials()
+                .ok()
+                .flatten()
+                .is_some_and(|creds| creds.access_token.expose() == "NEW-REFRESHED-TOKEN")
+    })
+    .await;
+    wait_for_condition("healthy or scheduled refresh status", || {
+        matches!(
+            fx.engine.auth_refresh_status(),
+            AuthRefreshStatus::Healthy { .. } | AuthRefreshStatus::Scheduled { .. }
+        )
+    })
+    .await;
+    assert_eq!(fx.backend.refresh_calls(), 1);
+    assert_eq!(fx.backend.logout_calls(), 0);
+    assert_eq!(fx.backend.discard_calls(), 0);
+    let stored = fx
+        .store
+        .load_credentials()
+        .expect("load credentials")
+        .expect("refreshed credentials persisted");
+    assert_eq!(stored.access_token.expose(), "NEW-REFRESHED-TOKEN");
+    assert_eq!(
+        stored.refresh_token.as_ref().map(|token| token.expose()),
+        Some("REFRESH-NEW-SECRET")
+    );
+    assert_eq!(stored.access_token_expires_at_ms, Some(4_600_000));
+    assert!(fx.backend.own_identity().is_some());
+    match fx
+        .client
+        .call(IpcRequest::Doctor {
+            network: false,
+            config_path: None,
+        })
+        .await
+        .expect("doctor")
+    {
+        IpcResult::Doctor { checks, .. } => {
+            let refresh = checks
+                .iter()
+                .find(|check| check.name == "auth_refresh")
+                .expect("auth_refresh check");
+            assert!(refresh.ok, "{refresh:?}");
+            let credentials = checks
+                .iter()
+                .find(|check| check.name == "credentials")
+                .expect("credentials check");
+            assert!(credentials.ok, "{credentials:?}");
+            assert!(!refresh.detail.contains("OLD-STALE"));
+        }
+        other => panic!("expected doctor, got {other:?}"),
+    }
+    scan_tree_for_secrets(
+        &fx.paths.profile_state_dir,
+        &[
+            "OLD-STALE-TOKEN",
+            "NEW-REFRESHED-TOKEN",
+            "REFRESH-STALE-SECRET",
+            "REFRESH-NEW-SECRET",
+            "OAUTH-STALE-SECRET",
+            "OAUTH-NEW-SECRET",
+        ],
+    );
+    stop_fixture(fx).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unlock_stale_transient_refresh_retains_credentials_for_retry() {
+    let mut fx = start_stale_locked_fixture(
+        "unlock-stale-transient",
+        vec![RefreshOutcome::Transient {
+            message: "temporary outage".into(),
+        }],
+    )
+    .await;
+    let unlocked = fx
+        .client
+        .call(IpcRequest::Unlock {
+            passphrase: SecretText::new("STORE-PASSPHRASE-SECRET-E"),
+        })
+        .await
+        .expect("unlock stale credentials");
+    assert!(matches!(unlocked, IpcResult::Unlocked { .. }));
+    wait_for_condition("unlock refresh attempt", || fx.backend.refresh_calls() == 1).await;
+    wait_for_condition("retrying refresh status", || {
+        matches!(
+            fx.engine.auth_refresh_status(),
+            AuthRefreshStatus::Retrying {
+                expires_at_ms: 500,
+                attempts: 1,
+                ..
+            }
+        )
+    })
+    .await;
+    let stored = fx
+        .store
+        .load_credentials()
+        .expect("load credentials")
+        .expect("transient failure must not delete credentials");
+    assert_eq!(stored.access_token.expose(), "OLD-STALE-TOKEN");
+    assert!(fx.backend.own_identity().is_some());
+    assert_eq!(fx.backend.logout_calls(), 0);
+    assert_eq!(fx.backend.discard_calls(), 0);
+    scan_tree_for_secrets(
+        &fx.paths.profile_state_dir,
+        &[
+            "OLD-STALE-TOKEN",
+            "REFRESH-STALE-SECRET",
+            "OAUTH-STALE-SECRET",
+        ],
+    );
+    stop_fixture(fx).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unlock_stale_terminal_invalid_grant_fails_closed_after_attempt() {
+    let mut fx = start_stale_locked_fixture(
+        "unlock-stale-terminal",
+        vec![RefreshOutcome::Terminal {
+            message: "oauth invalid_grant".into(),
+        }],
+    )
+    .await;
+    let unlocked = fx
+        .client
+        .call(IpcRequest::Unlock {
+            passphrase: SecretText::new("STORE-PASSPHRASE-SECRET-E"),
+        })
+        .await
+        .expect("unlock stale credentials");
+    assert!(matches!(unlocked, IpcResult::Unlocked { .. }));
+    wait_for_condition("terminal fail-closed after refresh attempt", || {
+        fx.backend.refresh_calls() == 1
+            && fx
+                .store
+                .load_credentials()
+                .expect("load credentials")
+                .is_none()
+            && matches!(
+                fx.engine.auth_refresh_status(),
+                AuthRefreshStatus::Revoked { .. }
+            )
+    })
+    .await;
+    assert_eq!(fx.backend.refresh_calls(), 1);
+    assert!(fx.backend.own_identity().is_none());
+    match fx
+        .client
+        .call(IpcRequest::Doctor {
+            network: false,
+            config_path: None,
+        })
+        .await
+        .expect("doctor")
+    {
+        IpcResult::Doctor { checks, .. } => {
+            let refresh = checks
+                .iter()
+                .find(|check| check.name == "auth_refresh")
+                .expect("auth_refresh check");
+            assert!(!refresh.ok, "{refresh:?}");
+            assert!(refresh.detail.contains("revoked"));
+            assert!(!refresh.detail.contains("OLD-STALE"));
+        }
+        other => panic!("expected doctor, got {other:?}"),
+    }
+    let ctx = EngineContext {
+        profile: "default".into(),
+        paths: fx.paths.clone(),
+        store: fx.store.clone(),
+        connection_id: 1,
+        peer_uid: 1000,
+        strict_isolation: false,
+        local_test_harness: false,
+    };
+    let error = fx
+        .engine
+        .refresh_session(&ctx)
+        .await
+        .expect_err("terminal invalid_grant requires login");
+    assert!(matches!(error, EngineError::LoginRequired(_)));
+    scan_tree_for_secrets(
+        &fx.paths.profile_state_dir,
+        &[
+            "OLD-STALE-TOKEN",
+            "REFRESH-STALE-SECRET",
+            "OAUTH-STALE-SECRET",
+        ],
+    );
+    stop_fixture(fx).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn daemon_idle_exit_then_late_unlock_refreshes_past_modeled_expiry() {
+    let env = EngineEnv::new("idle-late-unlock");
+    let paths = env.paths("default");
+    let store = seed_locked_stale_store(&paths);
+    let clock = Arc::new(TestClock::new(1_000_000));
+
+    let backend_idle = Arc::new(MockLoginBackend::new());
+    let backend_trait: SharedBackend = backend_idle.clone();
+    let engine_idle = Arc::new(RuntimeEngine::with_backends_and_clock(
+        backend_trait,
+        Arc::new(UnavailableRtcBackend),
+        clock.clone(),
+    ));
+    let cancel_idle = CancellationToken::new();
+    let config_idle = DaemonConfig::new(paths.clone())
+        .expect("daemon config")
+        .with_idle_timeout(Duration::from_millis(200));
+    let handle_idle =
+        spawn_engine_daemon(config_idle, engine_idle, store.clone(), cancel_idle).await;
+    let idle_client = ready_client(&paths).await;
+    drop(idle_client);
+    let report = tokio::time::timeout(Duration::from_secs(3), handle_idle)
+        .await
+        .expect("daemon idle exit timeout")
+        .expect("daemon join")
+        .expect("daemon exit");
+    assert_eq!(report.reason, mxcat_runtime::DaemonExitReason::IdleTimeout);
+    assert_eq!(report.remaining_tasks, 0);
+    assert!(report.socket_removed);
+    assert!(!paths.socket_path.exists());
+    assert_eq!(backend_idle.refresh_calls(), 0);
+    assert!(
+        store
+            .load_credentials()
+            .expect("load credentials")
+            .is_none(),
+        "locked store remains unreadable while the daemon idles out"
+    );
+
+    let backend = Arc::new(MockLoginBackend::new());
+    backend.push_refresh(refreshed_outcome("NEW-REFRESHED-TOKEN"));
+    let backend_trait: SharedBackend = backend.clone();
+    let engine = Arc::new(RuntimeEngine::with_backends_and_clock(
+        backend_trait,
+        Arc::new(UnavailableRtcBackend),
+        clock,
+    ));
+    let cancel = CancellationToken::new();
+    let handle = spawn_engine_daemon(
+        DaemonConfig::new(paths.clone()).expect("daemon config"),
+        engine.clone(),
+        store.clone(),
+        cancel.clone(),
+    )
+    .await;
+    let mut client = ready_client(&paths).await;
+    assert_eq!(
+        backend.refresh_calls(),
+        0,
+        "startup with a locked store must not refresh before unlock"
+    );
+    let unlocked = client
+        .call(IpcRequest::Unlock {
+            passphrase: SecretText::new("STORE-PASSPHRASE-SECRET-E"),
+        })
+        .await
+        .expect("late unlock after idle exit");
+    assert!(matches!(unlocked, IpcResult::Unlocked { .. }));
+    wait_for_condition("late unlock refresh attempt after idle exit", || {
+        backend.refresh_calls() == 1
+            && store
+                .load_credentials()
+                .ok()
+                .flatten()
+                .is_some_and(|creds| creds.access_token.expose() == "NEW-REFRESHED-TOKEN")
+    })
+    .await;
+    wait_for_condition("non-terminal status after idle exit refresh", || {
+        matches!(
+            engine.auth_refresh_status(),
+            AuthRefreshStatus::Healthy { .. } | AuthRefreshStatus::Scheduled { .. }
+        )
+    })
+    .await;
+    assert_eq!(backend.refresh_calls(), 1);
+    assert_eq!(backend.logout_calls(), 0);
+    assert_eq!(backend.discard_calls(), 0);
+    match client
+        .call(IpcRequest::Doctor {
+            network: false,
+            config_path: None,
+        })
+        .await
+        .expect("doctor")
+    {
+        IpcResult::Doctor { checks, .. } => {
+            let refresh = checks
+                .iter()
+                .find(|check| check.name == "auth_refresh")
+                .expect("auth_refresh check");
+            assert!(refresh.ok, "{refresh:?}");
+        }
+        other => panic!("expected doctor, got {other:?}"),
+    }
+    scan_tree_for_secrets(
+        &paths.profile_state_dir,
+        &[
+            "OLD-STALE-TOKEN",
+            "NEW-REFRESHED-TOKEN",
+            "REFRESH-STALE-SECRET",
+            "REFRESH-NEW-SECRET",
+            "OAUTH-STALE-SECRET",
+            "OAUTH-NEW-SECRET",
+        ],
+    );
+    cancel.cancel();
+    let report = tokio::time::timeout(Duration::from_secs(3), handle)
+        .await
+        .expect("daemon shutdown timeout")
+        .expect("daemon join")
+        .expect("daemon exit");
+    assert_eq!(report.remaining_tasks, 0);
+    let _ = env;
 }

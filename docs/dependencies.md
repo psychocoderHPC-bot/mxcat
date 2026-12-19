@@ -722,7 +722,9 @@ noted above. T2c set the workspace MSRV to 1.96, extended CI with all-features,
 minimum-Rust, documentation, secret-scan and Android arm64 compile jobs, and
 verified the Android arm64 all-features compile probe locally with NDK r27c.
 The current workspace has implemented crates, filtered sync, TURN refresh,
-OAuth refresh scheduling, suspend-aware timers, pre-gathering disclosure,
+OAuth refresh scheduling with modeled expiry as a scheduling hint and refresh
+attempted before fail-closed (including next unlock/startup after idle exit),
+suspend-aware timers, pre-gathering disclosure,
 credential/restore serialization, enrollment transport and other features
 covered by targeted mocked/loopback tests recorded in
 [CHANGELOG.md](../CHANGELOG.md) and [docs/testing.md](testing.md). Live
@@ -731,6 +733,7 @@ basics were verified on the earlier T12f/T13d live-test stack; T14 onward is
 covered by automated validation only, and final-binary live smoke is blocked by
 a locked local profile and deferred by the user. Live homeserver
 sync/enrollment, live TURN expiry/refresh and relay-only, live OAuth
-refresh/revocation, live interactive disclosure and systemd user-manager
+refresh/revocation re-test after the expiry-policy fix, live interactive
+disclosure and systemd user-manager
 behavior, two-host/one-hour performance, release tag/publication, and Android
 runtime/JNI/APK tests remain pending.

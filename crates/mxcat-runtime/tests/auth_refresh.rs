@@ -456,6 +456,16 @@ impl Fixture {
         policy: AuthRefreshPolicy,
         seed: StoredCredentials,
     ) -> Self {
+        Self::start_with_outcomes(label, now_ms, policy, seed, Vec::new()).await
+    }
+
+    async fn start_with_outcomes(
+        label: &str,
+        now_ms: u64,
+        policy: AuthRefreshPolicy,
+        seed: StoredCredentials,
+        outcomes: Vec<RefreshOutcome>,
+    ) -> Self {
         let env = EngineEnv::new(label);
         let paths = env.paths("default");
         let base_store = env.store(&paths);
@@ -471,6 +481,9 @@ impl Fixture {
             device_id: "DEV1".into(),
             device_key: Some("curve-key-DEV1".into()),
         });
+        for outcome in outcomes {
+            backend.push(outcome);
+        }
         let engine = Arc::new(RuntimeEngine::with_backends_clock_and_auth_refresh(
             backend.clone(),
             Arc::new(UnavailableRtcBackend),
@@ -771,12 +784,218 @@ async fn scheduler_skips_redundant_refresh_after_concurrent_refresh_installs_new
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn transient_refresh_failure_retries_then_expiry_fails_closed() {
+async fn startup_restore_past_modeled_expiry_refreshes_success_and_continues() {
+    let mut fixture = Fixture::start_with_outcomes(
+        "auth-refresh-startup-past-expiry",
+        11_500,
+        short_policy(),
+        credentials("test-fixture-stale-access", 10_000, Some(11_000)),
+        vec![refreshed("test-fixture-refreshed-access", 11_500, None)],
+    )
+    .await;
+    let healthy = fixture
+        .wait_status(|status| matches!(status, AuthRefreshStatus::Healthy { .. }))
+        .await;
+    assert_eq!(
+        healthy,
+        AuthRefreshStatus::Healthy {
+            refreshed_at_ms: 11_500,
+            refresh_at_ms: 12_300,
+            expires_at_ms: 12_500,
+        }
+    );
+    assert_eq!(fixture.backend.calls(), 1);
+    assert_eq!(fixture.backend.max_active(), 1);
+    assert_eq!(fixture.backend.teardown_calls(), 0);
+    let stored = fixture
+        .store
+        .load_credentials()
+        .expect("load credentials")
+        .expect("refreshed credentials persisted");
+    assert_eq!(
+        stored.access_token.expose(),
+        "test-fixture-refreshed-access"
+    );
+    assert_eq!(stored.access_token_expires_at_ms, Some(12_500));
+    assert_eq!(
+        stored.refresh_token.as_ref().map(|t| t.expose()),
+        Some("test-fixture-refresh")
+    );
+    let reopened =
+        ProfileStateStore::open(&fixture.paths, Arc::new(FastKeyProvider)).expect("reopen store");
+    assert_eq!(
+        reopened
+            .load_credentials()
+            .unwrap()
+            .unwrap()
+            .access_token
+            .expose(),
+        "test-fixture-refreshed-access"
+    );
+    assert!(fixture.backend.own_identity().is_some());
+    match fixture
+        .client
+        .call(IpcRequest::Doctor {
+            network: false,
+            config_path: None,
+        })
+        .await
+        .expect("doctor")
+    {
+        IpcResult::Doctor { checks, .. } => {
+            let refresh = checks
+                .iter()
+                .find(|check| check.name == "auth_refresh")
+                .expect("auth_refresh check");
+            assert!(refresh.ok, "{refresh:?}");
+            assert!(refresh.detail.contains("automatic refresh"));
+            let credentials = checks
+                .iter()
+                .find(|check| check.name == "credentials")
+                .expect("credentials check");
+            assert!(credentials.ok, "{credentials:?}");
+            assert!(!refresh.detail.contains("test-fixture"));
+        }
+        other => panic!("expected doctor, got {other:?}"),
+    }
+    scan_tree_for_secrets(
+        &fixture.paths.profile_state_dir,
+        &["test-fixture-stale-access", "test-fixture-refreshed-access"],
+    );
+    let report = fixture.shutdown().await;
+    assert_eq!(report.remaining_tasks, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn missed_refresh_window_refreshes_success_after_modeled_expiry() {
     let mut fixture = Fixture::start(
-        "auth-refresh-expiry",
+        "auth-refresh-missed-window",
         10_000,
         short_policy(),
-        credentials("OLD-TOKEN", 10_000, Some(11_000)),
+        credentials("test-fixture-stale-access", 10_000, Some(11_000)),
+    )
+    .await;
+    fixture
+        .wait_status(|status| matches!(status, AuthRefreshStatus::Scheduled { .. }))
+        .await;
+    fixture
+        .backend
+        .push(refreshed("test-fixture-refreshed-access", 11_500, None));
+    // Simulate a suspended/sleeping daemon that wakes well after the modeled
+    // expiry instead of hitting the refresh margin.
+    fixture.clock.set(11_500);
+    fixture.timer.trigger();
+    let healthy = fixture
+        .wait_status(|status| matches!(status, AuthRefreshStatus::Healthy { .. }))
+        .await;
+    assert!(matches!(healthy, AuthRefreshStatus::Healthy { .. }));
+    assert_eq!(fixture.backend.calls(), 1);
+    assert_eq!(fixture.backend.teardown_calls(), 0);
+    assert_eq!(
+        fixture
+            .store
+            .load_credentials()
+            .unwrap()
+            .unwrap()
+            .access_token
+            .expose(),
+        "test-fixture-refreshed-access"
+    );
+    scan_tree_for_secrets(
+        &fixture.paths.profile_state_dir,
+        &["test-fixture-stale-access", "test-fixture-refreshed-access"],
+    );
+    let report = fixture.shutdown().await;
+    assert_eq!(report.remaining_tasks, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn missing_refresh_token_past_expiry_fails_closed_after_attempt() {
+    let mut fixture = Fixture::start(
+        "auth-refresh-missing-token",
+        10_000,
+        short_policy(),
+        credentials("test-fixture-stale-access", 10_000, Some(11_000)),
+    )
+    .await;
+    fixture
+        .wait_status(|status| matches!(status, AuthRefreshStatus::Scheduled { .. }))
+        .await;
+    fixture.backend.push(RefreshOutcome::Terminal {
+        message: "missing refresh token".into(),
+    });
+    fixture.clock.set(11_500);
+    let error = fixture
+        .engine
+        .refresh_session(&fixture.context())
+        .await
+        .expect_err("missing refresh token fails closed");
+    match error {
+        EngineError::LoginRequired(message) => {
+            assert!(message.contains("refresh token missing"), "{message}");
+            assert!(!message.contains("test-fixture"));
+        }
+        other => panic!("expected LoginRequired, got {other:?}"),
+    }
+    let closed = fixture
+        .wait_status(|status| {
+            matches!(
+                status,
+                AuthRefreshStatus::FailedClosed { reason, .. }
+                    if reason.contains("refresh token missing")
+            )
+        })
+        .await;
+    assert!(matches!(closed, AuthRefreshStatus::FailedClosed { .. }));
+    assert_eq!(
+        fixture.backend.calls(),
+        1,
+        "missing refresh token must be detected only after a refresh attempt"
+    );
+    assert!(fixture.backend.own_identity().is_none());
+    assert!(fixture.store.load_credentials().unwrap().is_none());
+    let error = fixture
+        .engine
+        .refresh_session(&fixture.context())
+        .await
+        .expect_err("failed-closed session cannot refresh");
+    assert!(matches!(error, EngineError::LoginRequired(_)));
+    assert_eq!(fixture.backend.calls(), 1);
+    match fixture
+        .client
+        .call(IpcRequest::Doctor {
+            network: false,
+            config_path: None,
+        })
+        .await
+        .expect("doctor")
+    {
+        IpcResult::Doctor { checks, .. } => {
+            let refresh = checks
+                .iter()
+                .find(|check| check.name == "auth_refresh")
+                .expect("auth_refresh check");
+            assert!(!refresh.ok, "{refresh:?}");
+            assert!(refresh.detail.contains("refresh token missing"));
+            assert!(!refresh.detail.contains("test-fixture"));
+        }
+        other => panic!("expected doctor, got {other:?}"),
+    }
+    scan_tree_for_secrets(
+        &fixture.paths.profile_state_dir,
+        &["test-fixture-stale-access"],
+    );
+    let report = fixture.shutdown().await;
+    assert_eq!(report.remaining_tasks, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn transient_refresh_failure_past_expiry_retries_without_deleting_credentials() {
+    let mut fixture = Fixture::start(
+        "auth-refresh-transient-past-expiry",
+        10_000,
+        short_policy(),
+        credentials("test-fixture-stale-access", 10_000, Some(11_000)),
     )
     .await;
     fixture
@@ -808,43 +1027,53 @@ async fn transient_refresh_failure_retries_then_expiry_fails_closed() {
             .unwrap()
             .access_token
             .expose(),
-        "OLD-TOKEN"
+        "test-fixture-stale-access"
     );
 
-    fixture.clock.set(11_000);
+    // The modeled deadline passes while the refresh backend is failing
+    // transiently. Credentials stay stored and the scheduler keeps the
+    // bounded backoff cadence instead of failing closed on time alone.
+    fixture.backend.push(RefreshOutcome::Transient {
+        message: "temporary outage again".into(),
+    });
+    fixture.clock.set(11_200);
     fixture.timer.trigger();
     fixture
-        .wait_status(|status| matches!(status, AuthRefreshStatus::Expired { at_ms: 11_000 }))
-        .await;
-    assert_eq!(fixture.backend.calls(), 1);
-    assert!(fixture.store.load_credentials().unwrap().is_none());
-    assert!(fixture.backend.teardown_calls() >= 1);
-    let error = fixture
-        .engine
-        .refresh_session(&fixture.context())
-        .await
-        .expect_err("expired session cannot refresh");
-    assert!(matches!(error, EngineError::LoginRequired(_)));
-    match fixture
-        .client
-        .call(IpcRequest::Doctor {
-            network: false,
-            config_path: None,
+        .wait_status(|status| {
+            matches!(
+                status,
+                AuthRefreshStatus::Retrying {
+                    retry_at_ms: 11_400,
+                    expires_at_ms: 11_000,
+                    attempts: 2
+                }
+            )
         })
-        .await
-        .expect("doctor")
-    {
-        IpcResult::Doctor { checks, .. } => {
-            let check = checks
-                .iter()
-                .find(|check| check.name == "auth_refresh")
-                .expect("auth_refresh check");
-            assert!(!check.ok, "{check:?}");
-            assert!(check.detail.contains("expired"));
-            assert!(!check.detail.contains("OLD-TOKEN"));
-        }
-        other => panic!("expected doctor, got {other:?}"),
-    }
+        .await;
+    assert_eq!(fixture.backend.calls(), 2);
+    assert_eq!(fixture.backend.teardown_calls(), 0);
+    assert!(fixture.backend.own_identity().is_some());
+    let stored = fixture
+        .store
+        .load_credentials()
+        .unwrap()
+        .expect("transient failure must keep stored credentials");
+    assert_eq!(stored.access_token.expose(), "test-fixture-stale-access");
+    let reopened =
+        ProfileStateStore::open(&fixture.paths, Arc::new(FastKeyProvider)).expect("reopen store");
+    assert_eq!(
+        reopened
+            .load_credentials()
+            .unwrap()
+            .unwrap()
+            .access_token
+            .expose(),
+        "test-fixture-stale-access"
+    );
+    scan_tree_for_secrets(
+        &fixture.paths.profile_state_dir,
+        &["test-fixture-stale-access"],
+    );
     let report = fixture.shutdown().await;
     assert_eq!(report.remaining_tasks, 0);
 }
@@ -864,10 +1093,10 @@ async fn terminal_revocation_fails_closed_and_requires_login() {
     fixture.backend.push(RefreshOutcome::Terminal {
         message: "oauth grant revoked".into(),
     });
-    fixture.clock.set(10_800);
+    fixture.clock.set(11_500);
     fixture.timer.trigger();
     fixture
-        .wait_status(|status| matches!(status, AuthRefreshStatus::Revoked { at_ms: 10_800 }))
+        .wait_status(|status| matches!(status, AuthRefreshStatus::Revoked { at_ms: 11_500 }))
         .await;
     assert_eq!(fixture.backend.calls(), 1);
     assert!(fixture.store.load_credentials().unwrap().is_none());
@@ -1048,9 +1277,9 @@ async fn refresh_then_logout_discards_inflight_result_and_never_resurrects_crede
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn refresh_then_expiry_fail_closed_discards_inflight_result() {
+async fn refresh_in_flight_past_expiry_does_not_fail_closed_and_persists_result() {
     let mut fixture = Fixture::start(
-        "auth-refresh-failclosed-race",
+        "auth-refresh-inflight-past-expiry",
         10_000,
         short_policy(),
         credentials("OLD-TOKEN", 10_000, Some(11_000)),
@@ -1062,32 +1291,52 @@ async fn refresh_then_expiry_fail_closed_discards_inflight_result() {
     let gate = fixture.backend.block_next_refresh();
     fixture
         .backend
-        .push(refreshed("RESURRECTED-TOKEN", 10_800, None));
+        .push(refreshed("RESURRECTED-TOKEN", 11_500, None));
     let engine = fixture.engine.clone();
     let ctx = fixture.context();
     let task = tokio::spawn(async move { engine.refresh_session(&ctx).await });
     fixture.backend.started.notified().await;
-    fixture.clock.set(11_000);
+    fixture.clock.set(11_500);
     fixture.timer.trigger();
-    fixture
-        .wait_status(|status| matches!(status, AuthRefreshStatus::Expired { at_ms: 11_000 }))
-        .await;
+    // The scheduler tick at/after the modeled expiry joins the in-flight
+    // refresh instead of failing closed and deleting credentials.
+    assert!(
+        fixture
+            .engine
+            .wait_for_auth_refresh_waiters(1, Duration::from_secs(3))
+            .await,
+        "scheduler must wait on the in-flight refresh after modeled expiry"
+    );
+    assert_eq!(fixture.backend.calls(), 1);
+    assert_eq!(
+        fixture
+            .store
+            .load_credentials()
+            .unwrap()
+            .unwrap()
+            .access_token
+            .expose(),
+        "OLD-TOKEN"
+    );
     gate.add_permits(1);
-    let result = task.await.expect("refresh join");
-    assert!(matches!(result, Err(EngineError::LoginRequired(_))));
+    let result = task.await.expect("refresh join").expect("refresh succeeds");
+    assert_eq!(result.access_token.expose(), "RESURRECTED-TOKEN");
+    let healthy = fixture
+        .wait_status(|status| matches!(status, AuthRefreshStatus::Healthy { .. }))
+        .await;
+    assert!(matches!(healthy, AuthRefreshStatus::Healthy { .. }));
     assert_eq!(fixture.backend.calls(), 1);
-    assert!(fixture.backend.teardown_calls() >= 1);
-    assert!(fixture.store.load_credentials().unwrap().is_none());
-    let reopened =
-        ProfileStateStore::open(&fixture.paths, Arc::new(FastKeyProvider)).expect("reopen store");
-    assert!(reopened.load_credentials().unwrap().is_none());
-    let error = fixture
-        .engine
-        .refresh_session(&fixture.context())
-        .await
-        .expect_err("expired refresh");
-    assert!(matches!(error, EngineError::LoginRequired(_)));
-    assert_eq!(fixture.backend.calls(), 1);
+    assert_eq!(fixture.backend.teardown_calls(), 0);
+    assert_eq!(
+        fixture
+            .store
+            .load_credentials()
+            .unwrap()
+            .unwrap()
+            .access_token
+            .expose(),
+        "RESURRECTED-TOKEN"
+    );
     scan_tree_for_secrets(
         &fixture.paths.profile_state_dir,
         &["RESURRECTED-TOKEN", "OLD-TOKEN"],
