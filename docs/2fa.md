@@ -432,7 +432,10 @@ Fixtures and expectation checks:
 - `tests/2fa/leak-scan.py` scans supplied log/status/history/Matrix-fixture
   directories for seed, code, passphrase, URI, secret-assignment, QR and
   private-key markers, and its self-test proves both clean and leaky cases.
-  Findings report paths and categories only, never matched values.
+  Findings report paths and categories only, never matched values; failure
+  output prints only sanitized finding category counts. CI keeps compiled
+  binaries outside the scanned artifact directory so only sanitized JSON
+  artifacts are scanned.
 - `--repo-check` rejects tracked generated secret/key/QR artifacts under the
   2FA test/example/doc paths and any literal synthetic secret URI or
   secret-assignment from the fixture. Git history scanning remains covered by
@@ -486,7 +489,7 @@ reason; SKIP is not a pass.
 
 | Job | Behavior |
 |---|---|
-| `totp-v1-off` | Runs `mxcat-core`, `mxcat-protocol`, `mxcat-totp`, default `mxcat-runtime` and default `mxcat-cli` tests with feature-off defaults, verifies `totp-v1` is default-off and `device-v1` remains default, checks Android filtered dependency metadata for absent Linux keyring packages, also runs local-signaling CLI tests/builds, and runs the 2FA fixture matrix with crate evidence (runtime/CLI feature-on cases stay SKIP because feature-on tests are not executed here). |
+| `totp-v1-off` | Runs `mxcat-core`, `mxcat-protocol`, `mxcat-totp`, default `mxcat-runtime` and default `mxcat-cli` tests with feature-off defaults, verifies `totp-v1` is default-off and `device-v1` remains default, checks Android filtered dependency metadata for absent Linux keyring packages, also runs local-signaling CLI tests/builds, and runs the 2FA fixture matrix with crate evidence (runtime/CLI feature-on cases stay SKIP because feature-on tests are not executed here). Compiled binaries stay outside the sanitized artifact directory; the leak scan covers only JSON artifacts. |
 | `totp-v1-on` | Detects the `totp-v1` Cargo feature. When present, runs feature-on core/protocol/totp/runtime/CLI tests and builds for default, `totp-v1`, `totp-v1` plus `local-signaling`, and all-features combinations, builds the feature-on binary, and runs the 2FA matrix with `--require-cli --crate-tests-passed --runtime-cli-tests-passed`. When absent, emits an explicit SKIP notice and summary; no feature-on pass is claimed. |
 | `totp-v1-gates` | TOTP-specific MSRV (Rust 1.96) checks/tests for core/protocol, `mxcat-totp --all-features`, feature-on CLI/runtime and workspace gates, plus REUSE lint and cargo-deny check, complementing the existing workspace-wide `minimum-rust`, `reuse` and `deny` jobs. |
 | `totp-v1-leak-scan` | Runs the leak-scan self-test, repository generated-secret check, fixture self-checks and matrix leak suite; no Matrix credentials or network secrets are used. |

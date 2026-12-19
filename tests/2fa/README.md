@@ -43,7 +43,7 @@ directory and removed after use.
 | `policy_fixture_selftest.py` | Validates shared-profile replay/rate/clock/rotation fixture expectations. |
 | `runbook_fixture_selftest.py` | Validates recovery/compatibility/downgrade/Android-lifecycle fixture expectations. |
 | `provenance_selftest.py` | Exercises binary provenance verification, including rejection of an old revision/tree with a matching SHA and workspace revision/tree mismatches. |
-| `leak-scan.py` | Scans logs/status/history/Matrix-fixture directories for seed, code, passphrase, URI, QR, secret-assignment and private-key markers; `--self-test` verifies detection; `--repo-check` rejects tracked generated secret/key/QR artifacts. Findings never print matched values. |
+| `leak-scan.py` | Scans logs/status/history/Matrix-fixture directories for seed, code, passphrase, URI, QR, secret-assignment and private-key markers; `--self-test` verifies detection; `--repo-check` rejects tracked generated secret/key/QR artifacts. Findings and failure summaries report only count/category metadata and paths, never matched values. |
 | `run_matrix.py` | Runs fixture self-checks, probes an optional CLI binary and emits sanitized per-case PASS/FAIL/SKIP with caller-reported cargo test evidence and explicit runtime/CLI/external/Android limitations. |
 | `features.py` | Parses Cargo manifests to detect `totp-v1`, default-off invariants, `device-v1` default, local-signaling and optional keyring features. |
 | `metadata_gate.py` | Checks `cargo metadata` package sets for required/forbidden dependencies, used for Android keyring/Linux dependency gating. |

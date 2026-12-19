@@ -1004,18 +1004,24 @@ async fn local_mode_runs_with_locked_store_and_no_matrix_credentials_access() {
         .await;
     echo_roundtrip(downstream_port, b"locked-store-local-ok\0\xff").await;
 
+    // Stop the connector while the listener is still alive; stopping the
+    // listener first can tear down the active session and let the connector
+    // job finish and leave the registry before a Stop(Job) request arrives.
+    connector_daemon
+        .call(IpcRequest::Stop {
+            selector: StopSelectorWire::Job {
+                job: connector_job.clone(),
+            },
+        })
+        .await
+        .expect("stop locked connector");
+    connector_daemon.wait_job_gone(&connector_job).await;
     listener_client
         .call(IpcRequest::Stop {
             selector: StopSelectorWire::Name { name: "foo".into() },
         })
         .await
         .expect("stop locked listener");
-    connector_daemon
-        .call(IpcRequest::Stop {
-            selector: StopSelectorWire::Job { job: connector_job },
-        })
-        .await
-        .expect("stop locked connector");
     connector_daemon.shutdown().await;
     cancel.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(3), daemon_task).await;

@@ -615,9 +615,9 @@ jobs:
           cargo test -p mxcat-cli --locked
       - name: Build default and test local-signaling CLI combinations
         run: |
-          mkdir -p "$RUNNER_TEMP/2fa-artifacts"
+          mkdir -p "$RUNNER_TEMP/2fa-artifacts" "$RUNNER_TEMP/2fa-bin"
           cargo build -p mxcat-cli --locked --bin mxcat
-          cp target/debug/mxcat "$RUNNER_TEMP/2fa-artifacts/mxcat-default"
+          cp target/debug/mxcat "$RUNNER_TEMP/2fa-bin/mxcat-default"
           if grep -Eq '^[[:space:]]*local-signaling[[:space:]]*=' crates/mxcat-cli/Cargo.toml; then
             cargo test -p mxcat-cli --features local-signaling --locked
             cargo build -p mxcat-cli --features local-signaling --locked --bin mxcat
@@ -626,7 +626,7 @@ jobs:
           fi
       - name: Run 2FA fixture matrix and leak checks
         run: |
-          bin="$RUNNER_TEMP/2fa-artifacts/mxcat-default"
+          bin="$RUNNER_TEMP/2fa-bin/mxcat-default"
           scripts/2fa-matrix.sh --suite all --crate-tests-passed \
             --bin "$bin" \
             --binary-revision "$(git rev-parse HEAD)" \
@@ -667,7 +667,7 @@ jobs:
       - name: Detect totp-v1 feature and default-off invariant
         id: feature
         run: |
-          mkdir -p "$RUNNER_TEMP/2fa-artifacts"
+          mkdir -p "$RUNNER_TEMP/2fa-artifacts" "$RUNNER_TEMP/2fa-bin"
           python3 tests/2fa/features.py --check-default-off \
             --github-output "$GITHUB_OUTPUT" \
             --out "$RUNNER_TEMP/2fa-artifacts/features-on.json"
@@ -695,7 +695,7 @@ jobs:
               cargo test -p mxcat-cli --features totp-v1,local-signaling --locked
             fi
             cargo build -p mxcat-cli --all-features --locked --bin mxcat
-            cp target/debug/mxcat "$RUNNER_TEMP/2fa-artifacts/mxcat-all"
+            cp target/debug/mxcat "$RUNNER_TEMP/2fa-bin/mxcat-all"
           fi
           if [ "${{ steps.feature.outputs.runtime }}" = "true" ]; then
             cargo test -p mxcat-runtime --features totp-v1 --locked
@@ -709,7 +709,7 @@ jobs:
         run: |
           args=(--suite all --crate-tests-passed --runtime-cli-tests-passed --require-cli
             --out "$RUNNER_TEMP/2fa-artifacts/matrix-on.json")
-          bin="$RUNNER_TEMP/2fa-artifacts/mxcat-all"
+          bin="$RUNNER_TEMP/2fa-bin/mxcat-all"
           if [ -x "$bin" ]; then
             args+=(--bin "$bin" \
               --binary-revision "$(git rev-parse HEAD)" \

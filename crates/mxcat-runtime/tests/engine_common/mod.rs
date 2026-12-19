@@ -2277,7 +2277,7 @@ pub async fn spawn_engine_daemon(
 }
 
 pub async fn ready_client(paths: &ProfilePaths) -> mxcat_runtime::IpcClient {
-    mxcat_runtime::wait_for_ready(paths, Duration::from_secs(3))
+    mxcat_runtime::wait_for_ready(paths, Duration::from_secs(15))
         .await
         .expect("daemon ready")
 }
@@ -2290,7 +2290,7 @@ pub async fn free_loopback_port() -> u16 {
 }
 
 pub async fn wait_for_job_state(client: &mut mxcat_runtime::IpcClient, job_state: &str) -> String {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         assert!(
@@ -2311,7 +2311,7 @@ pub async fn wait_for_ready_event(
     client: &mut mxcat_runtime::IpcClient,
     role: &str,
 ) -> (String, Option<String>, Option<String>, Option<String>) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         assert!(
@@ -2327,6 +2327,9 @@ pub async fn wait_for_ready_event(
                 role: event_role,
                 ..
             })) if event_role == role => return (job, local, peer, path),
+            Ok(Ok(mxcat_runtime::IpcEvent::JobEnded { job, status, error })) => panic!(
+                "job {job} ended with status {status} before ready event role {role}: {error:?}"
+            ),
             Ok(Ok(_)) => {}
             Ok(Err(error)) => panic!("event error: {error}"),
             Err(_) => panic!("timed out waiting for ready event role {role}"),

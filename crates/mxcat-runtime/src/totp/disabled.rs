@@ -136,6 +136,7 @@ impl TotpService {
     }
 
     /// Feature-off rotation fails closed.
+    #[allow(clippy::too_many_arguments)]
     pub fn rotate_begin(
         &self,
         _name: &str,
@@ -243,6 +244,7 @@ impl TotpService {
     }
 
     /// Feature-off handshake verification fails closed.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn verify_and_consume(
         &self,
         _factor: &str,

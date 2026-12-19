@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -277,6 +278,18 @@ def main() -> int:
         "note": "Findings report paths and categories only; matched secret values are never printed.",
     }
     write_json(Path(args.out) if args.out else None, result)
+    if all_findings:
+        categories: dict[str, int] = {}
+        for item in all_findings:
+            category = str(item.get("category", "unknown"))
+            categories[category] = categories.get(category, 0) + 1
+        summary = ", ".join(f"{name}={count}" for name, count in sorted(categories.items()))
+        print(
+            f"leak-scan: FAIL findings={len(all_findings)} scanned_files={scanned} categories=[{summary}]",
+            file=sys.stderr,
+        )
+    else:
+        print(f"leak-scan: PASS findings=0 scanned_files={scanned}", file=sys.stderr)
     return 0 if not all_findings else 1
 
 
