@@ -1936,7 +1936,7 @@ async fn mdns_connector_first_listener_appearing_after_half_startup_succeeds() {
     let (target_port, target_cancel, target_task) = spawn_echo_target().await;
     let mut connector_daemon = DaemonHandle::start_production(&env, "mdns-late-connector").await;
     let downstream_port = free_port();
-    let startup_ms = 2_500;
+    let startup_ms = 5_000;
     // Both peers omit lab_subnet; discovery must derive the interface subnet.
     let connect = local_connect(
         &lab.connector_dir,
@@ -1956,8 +1956,9 @@ async fn mdns_connector_first_listener_appearing_after_half_startup_succeeds() {
             .await,
     );
 
-    // Listener appears after startup/2 but within the full startup window.
-    tokio::time::sleep(Duration::from_millis(1_600)).await;
+    // Listener appears after startup/2 but within the full startup window,
+    // leaving time for mDNS probing/announcement before the deadline.
+    tokio::time::sleep(Duration::from_millis(3_000)).await;
     let mut listener_daemon = DaemonHandle::start_production(&env, "mdns-late-listener").await;
     let listen_request = LocalListenRequest {
         name: "foo".into(),
