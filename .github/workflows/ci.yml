@@ -793,6 +793,7 @@ jobs:
           tests/2fa/private_input_harness.py --out "$RUNNER_TEMP/2fa-artifacts/private-input.json"
           tests/2fa/policy_fixture_selftest.py --out "$RUNNER_TEMP/2fa-artifacts/policy-fixture.json"
           tests/2fa/runbook_fixture_selftest.py --out "$RUNNER_TEMP/2fa-artifacts/runbook-fixture.json"
+          tests/2fa/provenance_selftest.py --out "$RUNNER_TEMP/2fa-artifacts/provenance-fixture.json"
           tests/2fa/leak-scan.py --self-test --repo-check \
             --out "$RUNNER_TEMP/2fa-artifacts/leak-scan.json"
           scripts/2fa-matrix.sh --suite leak \

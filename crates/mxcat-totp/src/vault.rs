@@ -1073,6 +1073,69 @@ impl VaultStore {
         self.commit_atomic(envelope.namespace.artifact(), &bytes, envelope.generation)
     }
 
+    /// Roll back a data artifact one generation to its retained backup.
+    ///
+    /// This is used when a commit spans this store and an external rollback
+    /// anchor: if writing the anchor fails or an interrupted commit leaves the
+    /// anchor one generation behind, the newly stored envelope and marker are
+    /// reverted so the anchored generation stays usable. A generation-1
+    /// artifact is removed because it has no backup and no prior data artifact
+    /// existed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::StoreInconsistent`] when the current artifact and
+    /// marker do not match `expected_generation` or the backup is missing or
+    /// does not hold the previous generation, and I/O or validation errors
+    /// otherwise.
+    pub fn rollback_data_generation(
+        &self,
+        namespace: KeyNamespace,
+        expected_generation: u64,
+    ) -> Result<(), VaultError> {
+        if expected_generation == 0 {
+            return Err(VaultError::InvalidGeneration);
+        }
+        let artifact = namespace.artifact();
+        let Some(loaded) = self.load_artifact(artifact)? else {
+            return Err(VaultError::StoreInconsistent);
+        };
+        if loaded.marker.generation != expected_generation {
+            return Err(VaultError::StoreInconsistent);
+        }
+        let current = DataEnvelope::from_bytes(&loaded.current)?;
+        if current.namespace != namespace || current.generation != expected_generation {
+            return Err(VaultError::StoreInconsistent);
+        }
+        let current_path = self.current_path(artifact);
+        let backup_path = self.backup_path(artifact);
+        let marker_path = self.marker_path(artifact);
+        let previous_generation = expected_generation - 1;
+        if previous_generation == 0 {
+            fs::remove_file(&current_path).map_err(VaultError::Io)?;
+            if Self::path_exists(&backup_path)? {
+                fs::remove_file(&backup_path).map_err(VaultError::Io)?;
+            }
+            fs::remove_file(&marker_path).map_err(VaultError::Io)?;
+            Self::sync_dir(&self.root)?;
+            return Ok(());
+        }
+        let backup_bytes = loaded.backup.ok_or(VaultError::StoreInconsistent)?;
+        let backup = DataEnvelope::from_bytes(&backup_bytes)?;
+        if backup.namespace != namespace || backup.generation != previous_generation {
+            return Err(VaultError::StoreInconsistent);
+        }
+        self.atomic_write(&current_path, &backup_bytes)?;
+        let marker = StoreMarker {
+            schema_version: VAULT_SCHEMA_VERSION,
+            artifact: artifact.to_string(),
+            generation: previous_generation,
+        };
+        let marker_bytes = serde_json::to_vec(&marker).map_err(|_| VaultError::InvalidEnvelope)?;
+        self.atomic_write(&marker_path, &marker_bytes)?;
+        Ok(())
+    }
+
     /// Load a wrapped-key envelope after marker and backup rollback checks.
     ///
     /// # Errors

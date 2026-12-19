@@ -137,6 +137,7 @@
           "evidence": [
             "crates/mxcat-totp/tests/policy.rs::enrollment_policy_bounds",
             "crates/mxcat-totp/tests/vault.rs::atomic_store_roundtrip_backup_and_rollback_markers",
+            "crates/mxcat-totp/tests/vault.rs::rollback_data_generation_restores_previous_or_removes_first",
             "crates/mxcat-totp/tests/vault.rs::rewrap_generation_and_passphrase_change",
             "crates/mxcat-totp/tests/vault.rs::versioned_migration_and_unknown_fields"
           ]
@@ -157,7 +158,9 @@
             "crates/mxcat-runtime/tests/totp_ipc.rs::totp_ipc_enrollment_cancel_and_lock_state",
             "crates/mxcat-runtime/src/totp/tests.rs::wrong_and_failed_rotate_confirm_preserve_old_generation",
             "crates/mxcat-runtime/src/totp/tests.rs::expired_rotate_confirm_preserves_old_generation",
-            "crates/mxcat-runtime/src/totp/tests.rs::persistence_failed_rotate_confirm_preserves_old_generation"
+            "crates/mxcat-runtime/src/totp/tests.rs::persistence_failed_rotate_confirm_preserves_old_generation",
+            "crates/mxcat-runtime/src/totp/tests.rs::anchor_write_failed_rotate_confirm_rolls_back_and_preserves_old_generation",
+            "crates/mxcat-runtime/src/totp/tests.rs::stale_anchor_recovery_rolls_back_unanchored_generation"
           ]
         }
       },

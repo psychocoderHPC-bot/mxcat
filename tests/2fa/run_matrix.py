@@ -154,6 +154,20 @@ def build_binary_provenance(
         )
     binary_revision = revision_text if revision_text else None
     binary_tree = resolved_tree_value if resolved_tree_value else None
+    revision_matches_workspace = (
+        binary_revision == workspace_revision if binary_revision else None
+    )
+    tree_matches_workspace = (
+        binary_tree == workspace_tree if binary_tree else None
+    )
+    if binary_revision is not None and not revision_matches_workspace:
+        reasons.append(
+            f"binary revision {binary_revision} does not match workspace revision {workspace_revision}"
+        )
+    if binary_tree is not None and not tree_matches_workspace:
+        reasons.append(
+            f"binary tree {binary_tree} does not match workspace tree {workspace_tree}"
+        )
     provenance = {
         "status": "VERIFIED" if not reasons else "MISMATCH",
         "binary_path": str(binary),
@@ -164,12 +178,8 @@ def build_binary_provenance(
         "sha256_matches": sha_matches,
         "workspace_revision": workspace_revision,
         "workspace_revision_tree": workspace_tree,
-        "revision_matches_workspace": (
-            binary_revision == workspace_revision if binary_revision else None
-        ),
-        "tree_matches_workspace": (
-            binary_tree == workspace_tree if binary_tree else None
-        ),
+        "revision_matches_workspace": revision_matches_workspace,
+        "tree_matches_workspace": tree_matches_workspace,
         "note": (
             "Binary provenance is supplied explicitly by the caller and verified; "
             "it is never inferred from the workspace HEAD."

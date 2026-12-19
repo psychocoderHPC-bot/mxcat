@@ -553,7 +553,27 @@ fn load_data_locked(
     vault: &VaultStore,
     anchor: Option<&Anchor>,
 ) -> Result<(VaultData, u64), TotpRuntimeError> {
-    let stored = vault.load_data(KeyNamespace::Totp).map_err(map_vault)?;
+    let mut stored = vault.load_data(KeyNamespace::Totp).map_err(map_vault)?;
+    let unanchored_generation = match (stored.as_ref(), anchor) {
+        (Some(stored_data), Some(anchor_data))
+            if anchor_data.data_generation < stored_data.marker.generation
+                && anchor_data.data_generation.checked_add(1)
+                    == Some(stored_data.marker.generation) =>
+        {
+            Some(stored_data.marker.generation)
+        }
+        _ => None,
+    };
+    if let Some(generation) = unanchored_generation {
+        // A crash between the vault data commit and the external anchor write
+        // leaves the vault one generation ahead with the anchored generation
+        // in its backup. Roll back so the anchored state stays usable; other
+        // anchor mismatches still fail closed below.
+        vault
+            .rollback_data_generation(KeyNamespace::Totp, generation)
+            .map_err(|_| TotpRuntimeError::Incompatible)?;
+        stored = vault.load_data(KeyNamespace::Totp).map_err(map_vault)?;
+    }
     let declared_wrapped = vault
         .load_wrapped_key()
         .map_err(map_vault)?
@@ -625,19 +645,30 @@ fn commit_data_locked(
     let envelope = key
         .seal_data(KeyNamespace::Totp, next_generation, &plaintext)
         .map_err(map_vault)?;
-    vault.store_data_atomic(&envelope).map_err(map_vault)?;
     let wrapped_generation = vault
         .load_wrapped_key()
         .map_err(map_vault)?
         .map(|wrapped| wrapped.marker.generation)
         .unwrap_or(0);
+    vault.store_data_atomic(&envelope).map_err(map_vault)?;
     let anchor = Anchor {
         schema_version: TOTP_VAULT_SCHEMA_VERSION,
         installation_id: data.installation_id.clone(),
         data_generation: next_generation,
         wrapped_generation,
     };
-    save_anchor(anchor_path, &anchor)?;
+    if let Err(error) = save_anchor(anchor_path, &anchor) {
+        if let Err(rollback_error) =
+            vault.rollback_data_generation(KeyNamespace::Totp, next_generation)
+        {
+            tracing::error!(
+                error = ?rollback_error,
+                generation = next_generation,
+                "failed to roll back TOTP data after anchor write failure"
+            );
+        }
+        return Err(error);
+    }
     Ok(next_generation)
 }
 

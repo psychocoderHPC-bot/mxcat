@@ -499,6 +499,50 @@ fn atomic_store_roundtrip_backup_and_rollback_markers() {
 }
 
 #[test]
+fn rollback_data_generation_restores_previous_or_removes_first() {
+    let dir = TestDir::new("rollback-data");
+    let store = VaultStore::open(&dir.path).expect("open");
+    let vault = PassphraseVault::create(&passphrase()).expect("vault");
+    let envelope1 = vault
+        .seal_data(KeyNamespace::Totp, 1, b"one")
+        .expect("seal1");
+    let envelope2 = vault
+        .seal_data(KeyNamespace::Totp, 2, b"two")
+        .expect("seal2");
+    store.store_data_atomic(&envelope1).expect("store1");
+    store.store_data_atomic(&envelope2).expect("store2");
+    store
+        .rollback_data_generation(KeyNamespace::Totp, 2)
+        .expect("rollback2");
+    let loaded = store
+        .load_data(KeyNamespace::Totp)
+        .expect("load")
+        .expect("present");
+    assert_eq!(loaded.envelope, envelope1);
+    assert_eq!(loaded.marker.generation, 1);
+    store
+        .rollback_data_generation(KeyNamespace::Totp, 1)
+        .expect("rollback1");
+    assert!(
+        store
+            .load_data(KeyNamespace::Totp)
+            .expect("empty")
+            .is_none()
+    );
+    assert!(!store.current_path_for_test("totp").exists());
+    assert!(!store.backup_path_for_test("totp").exists());
+    assert!(!store.marker_path_for_test("totp").exists());
+    let envelope3 = vault
+        .seal_data(KeyNamespace::Totp, 1, b"again")
+        .expect("seal1b");
+    store.store_data_atomic(&envelope3).expect("store1b");
+    assert!(matches!(
+        store.rollback_data_generation(KeyNamespace::Totp, 2),
+        Err(VaultError::StoreInconsistent)
+    ));
+}
+
+#[test]
 fn atomic_store_generation_and_namespace_rules() {
     let dir = TestDir::new("monotonic");
     let store = VaultStore::open(&dir.path).expect("open");

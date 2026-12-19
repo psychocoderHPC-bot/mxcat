@@ -1763,6 +1763,192 @@ fn persistence_failed_rotate_confirm_preserves_old_generation() {
 }
 
 #[test]
+fn anchor_write_failed_rotate_confirm_rolls_back_and_preserves_old_generation() {
+    if nix::unistd::geteuid().is_root() {
+        // Permission-based anchor failure cannot be injected as root.
+        return;
+    }
+    let env = TestEnv::new("rotate-fail-anchor");
+    let service = env.service();
+    let now = 1_700_000_010u64;
+    let old_seed = confirm_new_profile(&service, "work", now, 4);
+    let service_name = ServiceName::new("opencode").expect("service");
+    let ListenerTotpResolution::Create(initial_binding, initial_policy_generation) = service
+        .resolve_listener(&service_name, Some("work"), None, 0)
+        .expect("create binding")
+    else {
+        panic!("expected initial binding creation");
+    };
+    let anchor_path = service.inner.lock().expect("inner").anchor_path.clone();
+    let anchor_dir = anchor_path.parent().expect("anchor parent").to_path_buf();
+    let anchor_bytes = fs::read(&anchor_path).expect("anchor before");
+    let good = SecretText::new(TEST_PASSPHRASE);
+    let started = service
+        .rotate_begin(
+            "work",
+            None,
+            None,
+            None,
+            true,
+            true,
+            Some(&good),
+            4,
+            1,
+            now,
+            0,
+        )
+        .expect("recovery rotate begin");
+    let new_seed = pending_seed(&service, &started.enrollment_id);
+    assert_ne!(new_seed, old_seed);
+    let new_code = SecretText::new(code_for(new_seed, now + 30));
+    // The vault root stays writable; only the external anchor directory
+    // rejects the anchor write after the vault data artifact was committed.
+    set_mode(&anchor_dir, 0o500);
+    let result = service.rotate_confirm(
+        &started.enrollment_id,
+        &started.nonce,
+        4,
+        &new_code,
+        now + 30,
+        0,
+    );
+    set_mode(&anchor_dir, 0o700);
+    assert_eq!(result.unwrap_err(), TotpRuntimeError::Storage);
+    assert_eq!(fs::read(&anchor_path).expect("anchor after"), anchor_bytes);
+    assert_eq!(service.pending_count(), 1);
+    assert_eq!(
+        service.verify_and_consume(
+            "work",
+            1,
+            "PEER1",
+            &code_for(old_seed, now + 30),
+            now + 30,
+            now + 30,
+            0,
+        ),
+        FactorVerification::Approved {
+            step: (now + 30) / 30
+        }
+    );
+    let (new_seed_step, new_seed_code) = differing_step_code(new_seed, old_seed, now + 60);
+    assert_eq!(
+        service.verify_and_consume(
+            "work",
+            1,
+            "PEER-NEW",
+            &new_seed_code,
+            new_seed_step,
+            new_seed_step,
+            0,
+        ),
+        FactorVerification::Rejected
+    );
+    assert_eq!(
+        service.resolve_listener(&service_name, None, Some("totp-v1"), 0),
+        Ok(ListenerTotpResolution::UseExisting(
+            initial_binding,
+            initial_policy_generation
+        ))
+    );
+    let listing = service.list(&ServicePolicyState::empty(), 0);
+    assert_eq!(listing.vault_state, "unlocked");
+    assert_eq!(listing.profiles.len(), 1);
+    assert_eq!(listing.profiles[0].generation, 1);
+    assert_eq!(listing.bindings.len(), 1);
+    assert_eq!(listing.bindings[0].factor_generation, Some(1));
+}
+
+#[test]
+fn stale_anchor_recovery_rolls_back_unanchored_generation() {
+    let env = TestEnv::new("stale-anchor-recovery");
+    let service = env.service();
+    let now = 1_700_000_010u64;
+    let old_seed = confirm_new_profile(&service, "work", now, 4);
+    let service_name = ServiceName::new("opencode").expect("service");
+    let ListenerTotpResolution::Create(initial_binding, initial_policy_generation) = service
+        .resolve_listener(&service_name, Some("work"), None, 0)
+        .expect("create binding")
+    else {
+        panic!("expected initial binding creation");
+    };
+    let anchor_path = service.inner.lock().expect("inner").anchor_path.clone();
+    let anchor_before = fs::read(&anchor_path).expect("anchor before");
+    let good = SecretText::new(TEST_PASSPHRASE);
+    let started = service
+        .rotate_begin(
+            "work",
+            None,
+            None,
+            None,
+            true,
+            true,
+            Some(&good),
+            4,
+            1,
+            now,
+            0,
+        )
+        .expect("recovery rotate begin");
+    let new_seed = pending_seed(&service, &started.enrollment_id);
+    let new_code = SecretText::new(code_for(new_seed, now + 30));
+    let rotated = service
+        .rotate_confirm(
+            &started.enrollment_id,
+            &started.nonce,
+            4,
+            &new_code,
+            now + 30,
+            0,
+        )
+        .expect("rotate confirm");
+    assert_eq!(rotated.generation, 2);
+    // Simulate a crash after the vault commit but before the anchor update:
+    // restore the older external anchor while the vault remains advanced.
+    service.lock();
+    fs::write(&anchor_path, &anchor_before).expect("restore stale anchor");
+    let recovered = TotpService::new(env.paths.clone());
+    recovered.unlock(TEST_PASSPHRASE).expect("unlock recovers");
+    assert_eq!(
+        recovered.verify_and_consume(
+            "work",
+            1,
+            "PEER1",
+            &code_for(old_seed, now + 60),
+            now + 60,
+            now + 60,
+            0,
+        ),
+        FactorVerification::Approved {
+            step: (now + 60) / 30
+        }
+    );
+    let (new_seed_step, new_seed_code) = differing_step_code(new_seed, old_seed, now + 90);
+    assert_eq!(
+        recovered.verify_and_consume(
+            "work",
+            1,
+            "PEER-NEW",
+            &new_seed_code,
+            new_seed_step,
+            new_seed_step,
+            0,
+        ),
+        FactorVerification::Rejected
+    );
+    assert_eq!(
+        recovered.resolve_listener(&service_name, None, Some("totp-v1"), 0),
+        Ok(ListenerTotpResolution::UseExisting(
+            initial_binding,
+            initial_policy_generation
+        ))
+    );
+    let listing = recovered.list(&ServicePolicyState::empty(), 0);
+    assert_eq!(listing.vault_state, "unlocked");
+    assert_eq!(listing.profiles[0].generation, 1);
+    assert_eq!(listing.bindings[0].factor_generation, Some(1));
+}
+
+#[test]
 fn rate_threshold_failures_deny_immediately_at_fifth_and_tenth() {
     let env = TestEnv::new("rate-thresholds");
     let now = 1_700_000_010u64;

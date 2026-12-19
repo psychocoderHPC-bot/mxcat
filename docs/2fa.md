@@ -457,10 +457,11 @@ for sanitized PASS/FAIL/SKIP output after the documented cargo tests pass. Runti
 cargo test execution; the runner itself runs fixture self-checks and binary
 surface probes. `--bin` requires explicit `--binary-revision` and
 `--binary-sha256` (and an optional `--binary-tree` checked against the
-revision); the runner verifies the binary SHA-256 and records the binary
-revision/tree separately from the workspace revision/tree, failing and writing
-a `MISMATCH` artifact instead of stamping the workspace HEAD onto an arbitrary
-binary. A layer that was implemented but not executed, or that has a
+revision); the runner verifies the binary SHA-256, rejects any binary
+revision/tree that differs from the workspace revision/tree, and records the
+binary revision/tree separately from the workspace revision/tree, failing and
+writing a `MISMATCH` artifact instead of stamping the workspace HEAD onto an
+arbitrary binary. A layer that was implemented but not executed, or that has a
 headless/manual/external/Android limitation, reports SKIP with its explicit
 reason; SKIP is not a pass.
 
@@ -468,7 +469,7 @@ reason; SKIP is not a pass.
 |---|---|---|---|
 | F01 | RFC 6238 vectors, six-digit truncation, leading zero, time boundaries | `mxcat-totp` `tests/rfc6238.rs`; `tests/2fa/totp-vectors.json` and `totp_fixture_selftest.py` | PASS at contract/crypto+fixture when crate tests are executed; runner reports SKIP if crate tests are not executed by that invocation. |
 | F02 | Decode generated synthetic QR locally; disposable Google Authenticator entry | `mxcat-totp` `tests/qr_enrollment.rs`; runtime `totp_ipc`/`totp_runtime_e2e` private QR tests; CLI private-frame validation; URI template fixture | Overall SKIP: runtime/CLI private-QR enrollment is implemented and tested, but manual external Google Authenticator enrollment is not executed in this offline environment. |
-| F03 | Invalid confirmation, interrupted enrollment, rotation failure | `mxcat-totp` policy/vault tests; runtime `invalid_confirmations_discard_pending...`, `rotation_switches_generation...`, `wrong_and_failed_rotate_confirm_preserve_old_generation`, `expired_rotate_confirm_preserves_old_generation`, `persistence_failed_rotate_confirm_preserves_old_generation`, `totp_pending_seed_timer...`; runbook rotation fixture | PASS when crate and runtime/CLI tests are executed; runtime tests cover rejected begin/success, wrong-code/nonce/exhausted confirmations, expired pending seed and permission-injected commit failure (non-root) preserving the old generation, binding and old/new code acceptance semantics. |
+| F03 | Invalid confirmation, interrupted enrollment, rotation failure | `mxcat-totp` policy/vault tests including `rollback_data_generation_restores_previous_or_removes_first`; runtime `invalid_confirmations_discard_pending...`, `rotation_switches_generation...`, `wrong_and_failed_rotate_confirm_preserve_old_generation`, `expired_rotate_confirm_preserves_old_generation`, `persistence_failed_rotate_confirm_preserves_old_generation`, `anchor_write_failed_rotate_confirm_rolls_back_and_preserves_old_generation`, `stale_anchor_recovery_rolls_back_unanchored_generation`, `totp_pending_seed_timer...`; runbook rotation fixture | PASS when crate and runtime/CLI tests are executed; runtime tests cover rejected begin/success, wrong-code/nonce/exhausted confirmations, expired pending seed, permission-injected vault-root commit failure (non-root), anchor-write failure injection at the external anchor write point after the vault commit (non-root, rollback preserves old generation, binding and old/new code semantics), and stale-anchor rollback recovery after an interrupted commit. |
 | F04 | Device-only and TOTP-capable clients against both policies | Core `totp_authorization.rs`, `machine_admission.rs`; protocol auth/messages tests; runtime `totp_handshake`, `totp_off`, `totp_runtime_e2e`; CLI job mapping/feature-off tests | PASS when crate and runtime/CLI tests are executed. |
 | F05 | Terminal, stdin LF/CRLF/EOF, malformed and oversized input | `mxcat-totp` strict parsing; protocol auth tests; `private_input_harness.py`; CLI stdin flow tests, parser/no-read/no-TTY tests | Overall SKIP: stdin LF/CRLF/EOF, malformed/overlong/leading-zero, no-read-before-challenge and missing-TTY tests execute, but the positive interactive controlling-terminal echo-off path is not executed by the headless matrix run; `--require-cli` fails if the CLI surface is demanded and absent. |
 | F06 | OPEN before READY, timeout, late approval | Core deadline/retry/machine admission tests; runtime `totp_timeout_late_approval_denied_without_tcp`, `totp_forged_ready_before_challenge_rejected`; runbook fixture | PASS when crate and runtime/CLI tests are executed. |

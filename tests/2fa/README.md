@@ -42,6 +42,7 @@ directory and removed after use.
 | `private_input_harness.py` | Validates private-input/stdin contract cases and probes an optional binary for the 2FA CLI surface without reading credentials. |
 | `policy_fixture_selftest.py` | Validates shared-profile replay/rate/clock/rotation fixture expectations. |
 | `runbook_fixture_selftest.py` | Validates recovery/compatibility/downgrade/Android-lifecycle fixture expectations. |
+| `provenance_selftest.py` | Exercises binary provenance verification, including rejection of an old revision/tree with a matching SHA and workspace revision/tree mismatches. |
 | `leak-scan.py` | Scans logs/status/history/Matrix-fixture directories for seed, code, passphrase, URI, QR, secret-assignment and private-key markers; `--self-test` verifies detection; `--repo-check` rejects tracked generated secret/key/QR artifacts. Findings never print matched values. |
 | `run_matrix.py` | Runs fixture self-checks, probes an optional CLI binary and emits sanitized per-case PASS/FAIL/SKIP with caller-reported cargo test evidence and explicit runtime/CLI/external/Android limitations. |
 | `features.py` | Parses Cargo manifests to detect `totp-v1`, default-off invariants, `device-v1` default, local-signaling and optional keyring features. |
@@ -60,6 +61,7 @@ tests/2fa/totp_fixture_selftest.py
 tests/2fa/private_input_harness.py
 tests/2fa/policy_fixture_selftest.py
 tests/2fa/runbook_fixture_selftest.py
+tests/2fa/provenance_selftest.py
 tests/2fa/leak-scan.py --self-test --repo-check
 scripts/2fa-matrix.sh --list
 scripts/2fa-matrix.sh --dry-run --suite all
@@ -80,11 +82,15 @@ still report SKIP with the explicit reason. With `--require-cli`, a missing
 `--binary-revision <40-hex-commit>` and `--binary-sha256 <64-hex>`; an
 optional `--binary-tree <40-hex-tree>` is checked against the revision. The
 runner verifies the binary SHA-256 against the file, resolves/checks the tree,
-records `binary_revision`/`binary_revision_tree`/`binary_sha256` from the
-supplied provenance plus separate `workspace_revision`/`workspace_revision_tree`
-and `binary_provenance` fields. A mismatch writes a FAIL `MISMATCH` artifact
-and exits nonzero; it never stamps the workspace HEAD onto an arbitrary
-binary. Example:
+rejects a binary revision or tree that differs from the workspace
+revision/tree, and records
+`binary_revision`/`binary_revision_tree`/`binary_sha256` from the supplied
+provenance plus separate `workspace_revision`/`workspace_revision_tree` and
+`binary_provenance` fields. Any SHA, revision, tree or workspace mismatch
+writes a FAIL `MISMATCH` artifact and exits nonzero; it never stamps the
+workspace HEAD onto an arbitrary binary. `provenance_selftest.py` exercises
+matching and mismatch cases (including an old revision with a matching SHA).
+Example:
 
 ```bash
 bin=target/debug/mxcat
