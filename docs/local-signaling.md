@@ -55,7 +55,12 @@ unavailable.
 - Local modes do not authenticate a Matrix user and do not create Matrix
   device identifiers. A local grant uses `local-mtls-v1`, separate from
   Matrix `device-v1`. Stronger or future policy such as required TOTP is
-  rejected rather than weakened; `--2fa` remains reserved and unimplemented.
+  rejected rather than weakened: runtime local validation rejects a
+  `totp-v1` request with `AUTH_UNSUPPORTED`/`LOCAL_POLICY_UNSUPPORTED`. The
+  optional TOTP core/protocol contract, `mxcat-totp` crypto crate, and
+  feature-gated runtime/CLI TOTP commands plus `--2fa` flags exist, and
+  local modes never fall back to TOTP; `--2fa`/`--2fa-stdin` with local
+  signaling fail before daemon IPC. See [2FA authentication](2fa.md).
 
 ## Feature gating and builds
 
@@ -589,7 +594,7 @@ The validation environment has known constraints that determine SKIP outcomes:
   No public STUN or TURN service is contacted, no public DNS infrastructure
   lookup is allowed, and no Matrix-free result is claimed as live Matrix
   verification.
-- Android, TOTP, and the original Matrix release gates remain unchanged.
+- Android and the original Matrix release gates remain pending or unchanged. The optional TOTP core/protocol contract, `mxcat-totp` crypto crate, feature-gated runtime/CLI TOTP commands and synthetic fixtures under `tests/2fa/` are present; local modes continue to reject required TOTP; see [2FA authentication](2fa.md).
 
 ## Status fields and evidence rules
 

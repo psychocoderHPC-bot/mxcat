@@ -1,0 +1,588 @@
+{
+  "schema": 1,
+  "source_spec": "2fa.md section 6 (F01-F14) and mxcat-design.md sections 2 and 4.7",
+  "synthetic_test_only": true,
+  "status_values": {
+    "PASS": "all required contract/fixture/runtime layers executed and succeeded",
+    "FAIL": "an executed assertion or required layer failed",
+    "SKIP": "at least one required layer is pending or not executed; reason is explicit"
+  },
+  "reporting": {
+    "required_fields": [
+      "case",
+      "status",
+      "reason",
+      "binary_revision",
+      "binary_revision_tree",
+      "binary_sha256",
+      "feature_set",
+      "os",
+      "tool_versions"
+    ],
+    "artifact_policy": "sanitized JSON only; no seeds, codes, passphrases, URIs, QR payloads, Matrix credentials or user traffic"
+  },
+  "current_implementation_layers": {
+    "contract_crypto": "Implemented in mxcat-core, mxcat-protocol and mxcat-totp (TOTP contract, strict AUTH frames, sticky policy, challenge/retry/rate/replay contracts, RFC 6238/QR/vault/keyring policy crate); crate tests pass in I28/I29.",
+    "fixture": "Implemented under tests/2fa/ as synthetic vector, input, shared-profile, runbook and leak-scan fixtures; local fixture/model self-checks run without Rust builds.",
+    "runtime_cli": "Implemented behind the non-default totp-v1 Cargo feature in mxcat-runtime and mxcat-cli: private non-JSON QR IPC, current-code rotation, explicit recovery confirmation/warning, monotonic rate limits and clock-jump warnings, external rollback anchor, pending-seed expiry/purge, WebRTC challenge/response enforcement, 2fa CLI commands/flags, TTY/stdin/echo/no-leak protections and feature-off rejection. Runtime/CLI layers require separate cargo test evidence reported by the caller; headless/manual limitations are explicit.",
+    "ci": "Added/preserved jobs totp-v1-off, totp-v1-on (feature-detected; runs real feature-on runtime/CLI tests and matrix when present, explicit SKIP when absent), totp-v1-gates and totp-v1-leak-scan.",
+    "android": "Pending: no Android app, UI, Keystore or lifecycle handler exists; only the arm64 workspace compile probe is present."
+  },
+  "fixtures": {
+    "totp-vectors": "tests/2fa/totp-vectors.json (public RFC 6238 synthetic vectors, time boundaries, skew, malformed and stdin cases)",
+    "shared-profile": "tests/2fa/shared-profile-fixtures.json (shared-factor replay, rate, cooldown, clock and rotation fixtures)",
+    "runbook": "tests/2fa/runbook-fixtures.json (recovery, compatibility, downgrade and Android-lifecycle expectations)",
+    "generator": "tests/2fa/generate-fixtures.sh and tests/2fa/cleanup-fixtures.sh (temp 0700/0600 synthetic vault/enrollment layout; no committed secrets)",
+    "harnesses": [
+      "tests/2fa/totp_fixture_selftest.py",
+      "tests/2fa/private_input_harness.py",
+      "tests/2fa/policy_fixture_selftest.py",
+      "tests/2fa/runbook_fixture_selftest.py",
+      "tests/2fa/leak-scan.py",
+      "tests/2fa/run_matrix.py"
+    ]
+  },
+  "cases": [
+    {
+      "id": "F01",
+      "title": "RFC 6238 Appendix B vectors, six-digit truncation, leading zero, time boundaries",
+      "spec": "2fa.md section 6 F01",
+      "layers": {
+        "contract_crypto": {
+          "status": "implemented",
+          "evidence": [
+            "crates/mxcat-totp/tests/rfc6238.rs::rfc6238_sha1_six_digit_vectors",
+            "crates/mxcat-totp/tests/rfc6238.rs::leading_zero_and_wrong_code",
+            "crates/mxcat-totp/tests/rfc6238.rs::step_boundaries_and_skew_window",
+            "crates/mxcat-totp/tests/rfc6238.rs::invalid_wall_time_is_rejected",
+            "crates/mxcat-totp/tests/rfc6238.rs::injected_wall_clock_verification"
+          ]
+        },
+        "fixture": {
+          "status": "implemented",
+          "tests": [
+            "totp_fixture_selftest.py"
+          ]
+        },
+        "runtime_cli": {
+          "status": "not_required",
+          "reason": "vector, truncation, leading-zero and time-boundary behavior is owned by the crypto crate with injectable wall clock"
+        }
+      },
+      "ci_jobs": [
+        "totp-v1-off",
+        "totp-v1-on",
+        "totp-v1-gates"
+      ],
+      "skip_rules": [
+        "SKIP if crate test evidence was not executed in this runner invocation"
+      ]
+    },
+    {
+      "id": "F02",
+      "title": "Decode generated synthetic QR locally and enroll a disposable Google Authenticator entry",
+      "spec": "2fa.md section 6 F02",
+      "layers": {
+        "contract_crypto": {
+          "status": "implemented",
+          "evidence": [
+            "crates/mxcat-totp/tests/qr_enrollment.rs::synthetic_qr_decodes_to_expected_uri",
+            "crates/mxcat-totp/tests/qr_enrollment.rs::synthetic_qr_special_label_percent_encoding",
+            "crates/mxcat-totp/tests/qr_enrollment.rs::invalid_labels_are_rejected",
+            "crates/mxcat-totp/tests/qr_enrollment.rs::terminal_qr_write_to_matches_text",
+            "crates/mxcat-totp/tests/qr_enrollment.rs::secret_bearing_types_redact_debug"
+          ]
+        },
+        "fixture": {
+          "status": "implemented",
+          "tests": [
+            "totp_fixture_selftest.py",
+            "runbook_fixture_selftest.py"
+          ],
+          "note": "URI template, label encoding requirement and synthetic enrollment layout fixtures; no QR image or URI secret is committed"
+        },
+        "runtime_cli": {
+          "status": "implemented",
+          "evidence": [
+            "crates/mxcat-runtime/tests/totp_runtime_e2e.rs::totp_active_session_invalidated_by_rotation_and_revoke (private QR fetch/decode)",
+            "crates/mxcat-runtime/tests/totp_ipc.rs::totp_ipc_capability_enrollment_binding_rotation_and_secrets (private QR, enrollment, rotation)",
+            "crates/mxcat-cli/src/totp.rs::tests::private_enrollment_qr_requires_matching_ack_and_private_frame",
+            "crates/mxcat-cli/tests/totp_cli.rs::render_redaction_completions_and_man_page_include_totp_surface"
+          ]
+        },
+        "external": {
+          "status": "pending",
+          "reason": "manual Google Authenticator enrollment is an external device check not executed in this offline environment"
+        }
+      },
+      "ci_jobs": [
+        "totp-v1-off",
+        "totp-v1-on",
+        "totp-v1-leak-scan"
+      ],
+      "skip_rules": [
+        "SKIP external manual Google Authenticator enrollment until manually exercised; runtime/CLI private-QR enrollment is implemented and covered by crate/CLI tests when executed"
+      ]
+    },
+    {
+      "id": "F03",
+      "title": "Invalid confirmation, interrupted enrollment, rotation failure",
+      "spec": "2fa.md section 6 F03",
+      "layers": {
+        "contract_crypto": {
+          "status": "implemented",
+          "evidence": [
+            "crates/mxcat-totp/tests/policy.rs::enrollment_policy_bounds",
+            "crates/mxcat-totp/tests/vault.rs::atomic_store_roundtrip_backup_and_rollback_markers",
+            "crates/mxcat-totp/tests/vault.rs::rewrap_generation_and_passphrase_change",
+            "crates/mxcat-totp/tests/vault.rs::versioned_migration_and_unknown_fields"
+          ]
+        },
+        "fixture": {
+          "status": "implemented",
+          "tests": [
+            "runbook_fixture_selftest.py"
+          ]
+        },
+        "runtime_cli": {
+          "status": "implemented",
+          "evidence": [
+            "crates/mxcat-runtime/src/totp/tests.rs::invalid_confirmations_discard_pending_and_lock_clears_pending",
+            "crates/mxcat-runtime/src/totp/tests.rs::rotation_switches_generation_and_invalidates_binding",
+            "crates/mxcat-runtime/src/totp/tests.rs::backup_rollback_and_corruption_fail_closed",
+            "crates/mxcat-runtime/tests/totp_ipc.rs::totp_pending_seed_timer_and_connection_close_purge",
+            "crates/mxcat-runtime/tests/totp_ipc.rs::totp_ipc_enrollment_cancel_and_lock_state"
+          ]
+        }
+      },
+      "ci_jobs": [
+        "totp-v1-off",
+        "totp-v1-on"
+      ],
+      "skip_rules": [
+        "SKIP if crate or runtime/CLI test evidence was not executed by the caller"
+      ]
+    },
+    {
+      "id": "F04",
+      "title": "Device-only and TOTP-capable clients against both policies",
+      "spec": "2fa.md section 6 F04",
+      "layers": {
+        "contract_crypto": {
+          "status": "implemented",
+          "evidence": [
+            "crates/mxcat-core/tests/totp_authorization.rs::totp_begin_binds_context_policy_and_connection_without_downgrade",
+            "crates/mxcat-core/tests/totp_authorization.rs::machine_totp_method_deadline_ready_ordering_and_no_downgrade",
+            "crates/mxcat-core/tests/machine_admission.rs::c06_device_only_success_unknown_method_future_daemon_and_no_totp",
+            "crates/mxcat-protocol/tests/messages.rs::c06_grant_accepts_device_v1_and_totp_v1_and_rejects_unknown_methods",
+            "crates/mxcat-protocol/tests/auth.rs::auth_challenge_response_and_denied_roundtrip_strict_schema"
+          ]
+        },
+        "fixture": {
+          "status": "implemented",
+          "tests": [
+            "runbook_fixture_selftest.py"
+          ]
+        },
+        "runtime_cli": {
+          "status": "implemented",
+          "evidence": [
+            "crates/mxcat-runtime/tests/totp_handshake.rs::totp_loopback_challenge_retry_ready_replay_and_no_premature_tcp",
+            "crates/mxcat-runtime/tests/totp_off.rs::feature_off_totp_service_fails_closed",
+            "crates/mxcat-runtime/tests/totp_off.rs::feature_off_daemon_does_not_advertise_or_execute_totp",
+            "crates/mxcat-runtime/tests/totp_runtime_e2e.rs::totp_three_attempts_exhausted_sends_generic_denied",
+            "crates/mxcat-cli/tests/totp_cli.rs::totp_list_lock_and_job_ipc_mapping_with_capability_check",
+            "crates/mxcat-cli/tests/totp_cli.rs::local_signaling_rejects_required_totp"
+          ]
+        }
+      },
+      "ci_jobs": [
+        "totp-v1-off",
+        "totp-v1-on"
+      ],
+      "skip_rules": [
+        "SKIP if crate or runtime/CLI test evidence was not executed by the caller"
+      ]
+    },
+    {
+      "id": "F05",
+      "title": "Enter code by terminal, stdin LF, CRLF and EOF; malformed and oversized input",
+      "spec": "2fa.md section 6 F05",
+      "layers": {
+        "contract_crypto": {
+          "status": "implemented",
+          "evidence": [
+            "crates/mxcat-totp/tests/rfc6238.rs::strict_code_parsing",
+            "crates/mxcat-protocol/tests/auth.rs::auth_codes_method_deadline_versions_and_ids_are_strict",
+            "crates/mxcat-protocol/tests/auth.rs::auth_control_frame_is_capped_at_one_kib_and_control_ceiling_is_16k"
+          ]
+        },
+        "fixture": {
+          "status": "implemented",
+          "tests": [
+            "totp_fixture_selftest.py",
+            "private_input_harness.py"
+          ]
+        },
+        "runtime_cli": {
+          "status": "implemented",
+          "evidence": [
+            "crates/mxcat-cli/tests/totp_cli.rs::stdin_challenge_flow_accepts_exact_lines_and_never_leaks_secrets",
+            "crates/mxcat-cli/tests/totp_cli.rs::stdin_challenge_flow_rejects_bad_input_without_respond_retry_or_leak",
+            "crates/mxcat-cli/tests/totp_cli.rs::stdin_is_not_consumed_when_listener_requires_no_code",
+            "crates/mxcat-cli/tests/totp_cli.rs::interactive_challenge_without_tty_fails_with_input_required",
+            "crates/mxcat-cli/src/totp.rs::tests::strict_stdin_parser_accepts_exact_six_digit_lines",
+            "crates/mxcat-cli/src/totp.rs::tests::strict_stdin_parser_rejects_malformed_and_overlong_input",
+            "tests/2fa/private_input_harness.py"
+          ],
+          "headless_limitation_reason": "positive interactive controlling-terminal echo-off input path is not executed by the headless matrix run; stdin LF/CRLF/EOF, malformed/overlong/leading-zero, no-read-before-challenge and missing-controlling-terminal paths execute in CLI tests"
+        }
+      },
+      "ci_jobs": [
+        "totp-v1-off",
+        "totp-v1-on",
+        "totp-v1-leak-scan"
+      ],
+      "skip_rules": [
+        "SKIP positive interactive controlling-terminal path (requires a controlling TTY; not executed headlessly); FAIL with --require-cli when the CLI surface is required but absent or runtime/CLI tests are not reported executed"
+      ]
+    },
+    {
+      "id": "F06",
+      "title": "Attempt OPEN before READY, timeout, then deliver late approval",
+      "spec": "2fa.md section 6 F06",
+      "layers": {
+        "contract_crypto": {
+          "status": "implemented",
+          "evidence": [
+            "crates/mxcat-core/tests/totp_authorization.rs::totp_deadline_is_absolute_60s_and_retry_never_resets_it",
+            "crates/mxcat-core/tests/totp_authorization.rs::machine_totp_handshake_30s_deadline_is_separate_from_60s_authorization",
+            "crates/mxcat-core/tests/machine_admission.rs::c05_pending_authorizer_premature_stream_cancel_late_and_stale"
+          ]
+        },
+        "fixture": {
+          "status": "implemented",
+          "tests": [
+            "runbook_fixture_selftest.py"
+          ]
+        },
+        "runtime_cli": {
+          "status": "implemented",
+          "evidence": [
+            "crates/mxcat-runtime/tests/totp_runtime_e2e.rs::totp_timeout_late_approval_denied_without_tcp",
+            "crates/mxcat-runtime/tests/totp_runtime_e2e.rs::totp_forged_ready_before_challenge_rejected",
+            "crates/mxcat-runtime/tests/totp_runtime_e2e.rs::totp_delivery_failure_keeps_code_consumed",
+            "crates/mxcat-runtime/tests/totp_handshake.rs::totp_loopback_challenge_retry_ready_replay_and_no_premature_tcp"
+          ]
+        }
+      },
+      "ci_jobs": [
+        "totp-v1-off",
+        "totp-v1-on"
+      ],
+      "skip_rules": [
+        "SKIP if crate or runtime/CLI test evidence was not executed by the caller"
+      ]
+    },
+    {
+      "id": "F07",
+      "title": "Two simultaneous sessions on different services sharing one profile submit the same code",
+      "spec": "2fa.md section 6 F07",
+      "layers": {
+        "contract_crypto": {
+          "status": "implemented",
+          "evidence": [
+            "crates/mxcat-totp/tests/policy.rs::replay_monotonic_high_water_rejects_equal_and_older",
+            "crates/mxcat-totp/tests/policy.rs::replay_serialization_and_restart_fixture",
+            "crates/mxcat-totp/tests/policy.rs::durable_cas_retries_conflict_and_bounds_contention",
+            "crates/mxcat-core/tests/totp_authorization.rs::totp_recheck_failure_keeps_code_consumed_and_never_grants"
+          ]
+        },
+        "fixture": {
+          "status": "implemented",
+          "tests": [
+            "policy_fixture_selftest.py"
+          ]
+        },
+        "runtime_cli": {
+          "status": "implemented",
+          "evidence": [
+            "crates/mxcat-runtime/src/totp/tests.rs::concurrent_shared_profile_service_instances_accept_one_replay",
+            "crates/mxcat-runtime/src/totp/tests.rs::replay_rate_cooldown_shared_profile_restart_and_clock_rollback",
+            "crates/mxcat-runtime/tests/totp_ipc.rs::totp_ipc_capability_enrollment_binding_rotation_and_secrets"
+          ]
+        }
+      },
+      "ci_jobs": [
+        "totp-v1-off",
+        "totp-v1-on"
+      ],
+      "skip_rules": [
+        "SKIP if crate or runtime/CLI test evidence was not executed by the caller"
+      ]
+    },
+    {
+      "id": "F08",
+      "title": "Clock drift of plus/minus one and two steps, rollback and power loss around commit",
+      "spec": "2fa.md section 6 F08",
+      "layers": {
+        "contract_crypto": {
+          "status": "implemented",
+          "evidence": [
+            "crates/mxcat-totp/tests/rfc6238.rs::step_boundaries_and_skew_window",
+            "crates/mxcat-totp/tests/rfc6238.rs::invalid_wall_time_is_rejected",
+            "crates/mxcat-totp/tests/policy.rs::rate_backward_clock_does_not_rewind",
+            "crates/mxcat-totp/tests/vault.rs::atomic_store_roundtrip_backup_and_rollback_markers"
+          ]
+        },
+        "fixture": {
+          "status": "implemented",
+          "tests": [
+            "totp_fixture_selftest.py",
+            "policy_fixture_selftest.py",
+            "runbook_fixture_selftest.py"
+          ]
+        },
+        "runtime_cli": {
+          "status": "implemented",
+          "evidence": [
+            "crates/mxcat-runtime/src/totp/tests.rs::rate_clock_uses_injected_monotonic_seconds_not_wall_jumps",
+            "crates/mxcat-runtime/src/totp/tests.rs::backup_rollback_and_corruption_fail_closed",
+            "crates/mxcat-runtime/src/totp/tests.rs::full_profile_backup_replay_detected_by_external_anchor",
+            "crates/mxcat-runtime/tests/totp_ipc.rs::totp_ipc_clock_jump_warns_and_monotonic_rate_window_survives"
+          ]
+        }
+      },
+      "ci_jobs": [
+        "totp-v1-off",
+        "totp-v1-on"
+      ],
+      "skip_rules": [
+        "SKIP if crate or runtime/CLI test evidence was not executed by the caller"
+      ]
+    },
+    {
+      "id": "F09",
+      "title": "Rapid failures across reconnects and different devices",
+      "spec": "2fa.md section 6 F09",
+      "layers": {
+        "contract_crypto": {
+          "status": "implemented",
+          "evidence": [
+            "crates/mxcat-totp/tests/policy.rs::rate_session_attempt_limit_and_reset",
+            "crates/mxcat-totp/tests/policy.rs::rate_peer_factor_threshold_and_cooldown",
+            "crates/mxcat-totp/tests/policy.rs::rate_factor_threshold_and_window_expiry",
+            "crates/mxcat-totp/tests/policy.rs::rate_cooldown_helper_and_serialization_restart"
+          ]
+        },
+        "fixture": {
+          "status": "implemented",
+          "tests": [
+            "policy_fixture_selftest.py"
+          ]
+        },
+        "runtime_cli": {
+          "status": "implemented",
+          "evidence": [
+            "crates/mxcat-runtime/src/totp/tests.rs::replay_rate_cooldown_shared_profile_restart_and_clock_rollback",
+            "crates/mxcat-runtime/tests/totp_ipc.rs::totp_ipc_clock_jump_warns_and_monotonic_rate_window_survives",
+            "crates/mxcat-runtime/tests/totp_runtime_e2e.rs::totp_three_attempts_exhausted_sends_generic_denied"
+          ]
+        }
+      },
+      "ci_jobs": [
+        "totp-v1-off",
+        "totp-v1-on"
+      ],
+      "skip_rules": [
+        "SKIP if crate or runtime/CLI test evidence was not executed by the caller"
+      ]
+    },
+    {
+      "id": "F10",
+      "title": "Restart listener without flag, use locked vault, missing secret, stale daemon or unsupported policy",
+      "spec": "2fa.md section 6 F10",
+      "layers": {
+        "contract_crypto": {
+          "status": "implemented",
+          "evidence": [
+            "crates/mxcat-core/tests/totp_authorization.rs::totp_rate_replay_sticky_helpers_and_local_refusal",
+            "crates/mxcat-runtime/tests/engine_commands.rs::totp_policy_and_reserved_control_fail_closed",
+            "crates/mxcat-totp/tests/vault.rs::store_inconsistency_version_and_permission_failures",
+            "crates/mxcat-totp/tests/vault.rs::wrong_passphrase_tamper_and_metadata_failures",
+            "crates/mxcat-totp/tests/keyring_fallback.rs::unavailable_keyring_fails_closed_to_passphrase_vault",
+            "crates/mxcat-totp/tests/keyring_fallback.rs::available_keyring_roundtrip_and_reopen",
+            "crates/mxcat-totp/tests/keyring_fallback.rs::keyring_errors_and_invalid_keys_fail_closed"
+          ]
+        },
+        "fixture": {
+          "status": "implemented",
+          "tests": [
+            "runbook_fixture_selftest.py",
+            "totp_fixture_selftest.py"
+          ]
+        },
+        "runtime_cli": {
+          "status": "implemented",
+          "evidence": [
+            "crates/mxcat-runtime/src/totp/tests.rs::sticky_binding_device_default_and_admin_bind_unbind",
+            "crates/mxcat-runtime/src/totp/tests.rs::backup_rollback_and_corruption_fail_closed",
+            "crates/mxcat-runtime/tests/totp_handshake.rs::totp_loopback_challenge_retry_ready_replay_and_no_premature_tcp",
+            "crates/mxcat-runtime/tests/totp_off.rs::feature_off_daemon_does_not_advertise_or_execute_totp",
+            "crates/mxcat-runtime/tests/totp_ipc.rs::totp_ipc_enrollment_cancel_and_lock_state"
+          ]
+        }
+      },
+      "ci_jobs": [
+        "totp-v1-off",
+        "totp-v1-on"
+      ],
+      "skip_rules": [
+        "SKIP if crate or runtime/CLI test evidence was not executed by the caller"
+      ]
+    },
+    {
+      "id": "F11",
+      "title": "Inspect logs, shell history, status, panic output, Matrix events and synthetic test stores for leakage",
+      "spec": "2fa.md section 6 F11",
+      "layers": {
+        "contract_crypto": {
+          "status": "implemented",
+          "evidence": [
+            "crates/mxcat-totp/tests/secret_hygiene.rs::debug_and_display_never_expose_secrets",
+            "crates/mxcat-totp/tests/secret_hygiene.rs::error_messages_do_not_echo_inputs",
+            "crates/mxcat-totp/tests/qr_enrollment.rs::secret_bearing_types_redact_debug",
+            "crates/mxcat-totp/tests/vault.rs::debug_and_serialization_redact_secrets"
+          ]
+        },
+        "fixture": {
+          "status": "implemented",
+          "tests": [
+            "leak-scan.py",
+            "totp_fixture_selftest.py"
+          ]
+        },
+        "runtime_cli": {
+          "status": "implemented",
+          "evidence": [
+            "crates/mxcat-runtime/src/totp/tests.rs::encrypted_store_permissions_and_secret_hygiene",
+            "crates/mxcat-runtime/tests/totp_ipc.rs::totp_ipc_capability_enrollment_binding_rotation_and_secrets (profile secret scan)",
+            "crates/mxcat-cli/tests/totp_cli.rs::stdin_challenge_flow_accepts_exact_lines_and_never_leaks_secrets",
+            "crates/mxcat-cli/tests/totp_cli.rs::totp_list_clock_jump_warning_is_shown_locally_without_secrets",
+            "tests/2fa/leak-scan.py"
+          ],
+          "headless_limitation_reason": "synthetic stores, CLI output/no-leak checks and leak-scan repository checks execute; live Matrix event capture, shell-history inspection and panic-output capture are not generated by the offline matrix run"
+        }
+      },
+      "ci_jobs": [
+        "totp-v1-leak-scan",
+        "totp-v1-off"
+      ],
+      "skip_rules": [
+        "SKIP live Matrix event/shell-history/panic-output capture until those artifacts can be generated safely; fixture leak self-test, repository hygiene, synthetic-store secret scan and CLI no-leak tests still run"
+      ]
+    },
+    {
+      "id": "F12",
+      "title": "Many browser connections, lost session, then new client takeover after timeout",
+      "spec": "2fa.md section 6 F12",
+      "layers": {
+        "contract_crypto": {
+          "status": "implemented",
+          "evidence": [
+            "crates/mxcat-core/tests/totp_authorization.rs::totp_approval_consumes_before_recheck_and_mints_capability",
+            "crates/mxcat-core/tests/totp_authorization.rs::totp_rotation_revocation_policy_generation_and_cross_session_binding",
+            "crates/mxcat-core/tests/machine_admission.rs::t12_multi_clients_isolation_capacity_and_speakers"
+          ]
+        },
+        "fixture": {
+          "status": "pending",
+          "reason": "multi-browser session takeover fixture requires runtime session harness"
+        },
+        "runtime_cli": {
+          "status": "pending",
+          "reason": "runtime TOTP browser/multi-client session-takeover harness is not implemented; only core contract multi-client admission tests exist"
+        }
+      },
+      "ci_jobs": [
+        "totp-v1-off",
+        "totp-v1-on"
+      ],
+      "skip_rules": [
+        "SKIP runtime browser/session takeover until the runtime harness exists"
+      ]
+    },
+    {
+      "id": "F13",
+      "title": "Rotate, revoke, lock or cancel during pending verification",
+      "spec": "2fa.md section 6 F13",
+      "layers": {
+        "contract_crypto": {
+          "status": "implemented",
+          "evidence": [
+            "crates/mxcat-core/tests/totp_authorization.rs::totp_rotation_revocation_policy_generation_and_cross_session_binding",
+            "crates/mxcat-totp/tests/policy.rs::replay_rotation_clears_high_water_and_invalidates_old",
+            "crates/mxcat-totp/tests/policy.rs::rotation_metadata_invalidates_old_challenges"
+          ]
+        },
+        "fixture": {
+          "status": "implemented",
+          "tests": [
+            "policy_fixture_selftest.py",
+            "runbook_fixture_selftest.py"
+          ]
+        },
+        "runtime_cli": {
+          "status": "implemented",
+          "evidence": [
+            "crates/mxcat-runtime/src/totp/tests.rs::normal_rotation_requires_and_consumes_current_code",
+            "crates/mxcat-runtime/src/totp/tests.rs::rotation_switches_generation_and_invalidates_binding",
+            "crates/mxcat-runtime/tests/totp_runtime_e2e.rs::totp_active_session_invalidated_by_rotation_and_revoke",
+            "crates/mxcat-runtime/tests/totp_runtime_e2e.rs::totp_lock_closes_active_session_and_locks_vault",
+            "crates/mxcat-runtime/tests/totp_ipc.rs::totp_ipc_enrollment_cancel_and_lock_state",
+            "crates/mxcat-cli/src/totp.rs::tests::rotate_begin_request_contract_matches_runtime_fields"
+          ]
+        }
+      },
+      "ci_jobs": [
+        "totp-v1-off",
+        "totp-v1-on"
+      ],
+      "skip_rules": [
+        "SKIP if crate or runtime/CLI test evidence was not executed by the caller"
+      ]
+    },
+    {
+      "id": "F14",
+      "title": "Android foreground/background, screen rotation, prompt dismissal and process termination",
+      "spec": "2fa.md section 6 F14",
+      "layers": {
+        "contract_crypto": {
+          "status": "pending",
+          "reason": "shared challenge binding/single-use contract exists in core, but Android callback/Keystore/UI integration is not implemented"
+        },
+        "fixture": {
+          "status": "implemented",
+          "tests": [
+            "runbook_fixture_selftest.py"
+          ]
+        },
+        "runtime_cli": {
+          "status": "not_required",
+          "reason": "Android lifecycle is separate from Linux CLI runtime"
+        },
+        "android": {
+          "status": "pending",
+          "reason": "no Android app, UI, Keystore or lifecycle handler exists; only workspace arm64 compile probe"
+        }
+      },
+      "ci_jobs": [
+        "totp-v1-on",
+        "totp-v1-gates"
+      ],
+      "skip_rules": [
+        "SKIP all Android lifecycle execution until an Android app and device/emulator runner exist"
+      ]
+    }
+  ]
+}

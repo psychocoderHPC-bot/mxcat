@@ -1,0 +1,278 @@
+{
+  "schema": 1,
+  "synthetic_test_only": true,
+  "warning": "All seeds, codes, passphrases and URIs in this file are public synthetic test fixtures. They must never be used for a real profile or committed to a live environment.",
+  "profile": {
+    "algorithm": "SHA1",
+    "digits": 6,
+    "period_secs": 30,
+    "skew_steps": 1,
+    "seed_len_bytes": 20,
+    "seed_ascii": "12345678901234567890",
+    "issuer": "mxcat",
+    "account": "WORK-opencode",
+    "label": "mxcat:WORK-opencode"
+  },
+  "otpauth": {
+    "uri_template": "otpauth://totp/mxcat:WORK-opencode?secret=${SEED_BASE32}&issuer=mxcat&algorithm=SHA1&digits=6&period=30",
+    "label_percent_encoding_required": true,
+    "query_percent_encoding_required": true,
+    "note": "The literal URI is constructed at runtime from the public RFC 6238 seed. The seeded URI must not appear in logs, status, JSON, history, Matrix fixtures or generated artifacts."
+  },
+  "rfc6238_vectors": [
+    {
+      "id": "rfc6238-t59",
+      "time_unix_secs": 59,
+      "step": 1,
+      "code": "287082",
+      "note": "RFC 6238 Appendix B SHA-1, six-digit truncation"
+    },
+    {
+      "id": "rfc6238-t1111111109",
+      "time_unix_secs": 1111111109,
+      "step": 37037036,
+      "code": "081804",
+      "note": "Leading zero must be preserved"
+    },
+    {
+      "id": "rfc6238-t1111111111",
+      "time_unix_secs": 1111111111,
+      "step": 37037037,
+      "code": "050471",
+      "note": "RFC 6238 Appendix B SHA-1"
+    },
+    {
+      "id": "rfc6238-t1234567890",
+      "time_unix_secs": 1234567890,
+      "step": 41152263,
+      "code": "005924",
+      "note": "Leading zeros must be preserved"
+    },
+    {
+      "id": "rfc6238-t2000000000",
+      "time_unix_secs": 2000000000,
+      "step": 66666666,
+      "code": "279037",
+      "note": "RFC 6238 Appendix B SHA-1"
+    },
+    {
+      "id": "rfc6238-t20000000000",
+      "time_unix_secs": 20000000000,
+      "step": 666666666,
+      "code": "353130",
+      "note": "RFC 6238 Appendix B SHA-1 extended time"
+    }
+  ],
+  "time_boundaries": [
+    {
+      "id": "boundary-step0-end",
+      "time_unix_secs": 29,
+      "step": 0,
+      "code": "755224"
+    },
+    {
+      "id": "boundary-step1-start",
+      "time_unix_secs": 30,
+      "step": 1,
+      "code": "287082"
+    },
+    {
+      "id": "boundary-step2-start",
+      "time_unix_secs": 60,
+      "step": 2,
+      "code": "359152"
+    },
+    {
+      "id": "boundary-step3-start",
+      "time_unix_secs": 90,
+      "step": 3,
+      "code": "969429"
+    }
+  ],
+  "skew_cases": [
+    {
+      "id": "skew-current",
+      "now_unix_secs": 59,
+      "code_time_unix_secs": 59,
+      "code": "287082",
+      "expected": "accept",
+      "matched_step": 1
+    },
+    {
+      "id": "skew-previous-plus1",
+      "now_unix_secs": 59,
+      "code_time_unix_secs": 29,
+      "code": "755224",
+      "expected": "accept",
+      "matched_step": 0
+    },
+    {
+      "id": "skew-next-minus1",
+      "now_unix_secs": 59,
+      "code_time_unix_secs": 60,
+      "code": "359152",
+      "expected": "accept",
+      "matched_step": 2
+    },
+    {
+      "id": "skew-future-plus2-rejected",
+      "now_unix_secs": 59,
+      "code_time_unix_secs": 90,
+      "code": "969429",
+      "expected": "reject",
+      "reason": "outside one-step skew window"
+    },
+    {
+      "id": "skew-past-minus2-rejected",
+      "now_unix_secs": 90,
+      "code_time_unix_secs": 29,
+      "code": "755224",
+      "expected": "reject",
+      "reason": "outside one-step skew window"
+    }
+  ],
+  "invalid_wall_times": [0, 253402300800],
+  "valid_code_strings": ["000000", "012345", "081804", "999999"],
+  "malformed_codes": [
+    {"input": "", "reason": "empty"},
+    {"input": "12345", "reason": "short"},
+    {"input": "1234567", "reason": "overlong"},
+    {"input": " 123456", "reason": "leading space"},
+    {"input": "123456 ", "reason": "trailing space"},
+    {"input": "12345\n", "reason": "trailing newline in parsed code"},
+    {"input": "+123456", "reason": "sign"},
+    {"input": "-123456", "reason": "sign"},
+    {"input": "12 456", "reason": "internal space"},
+    {"input": "12345a", "reason": "non-digit"},
+    {"input": "12345.6", "reason": "non-digit"},
+    {"input": "１２３４５６", "reason": "unicode fullwidth digits"},
+    {"input": "١٢٣٤٥٦", "reason": "unicode arabic-indic digits"},
+    {"input": "123456extra", "reason": "trailing input"}
+  ],
+  "stdin_cases": [
+    {
+      "id": "stdin_lf",
+      "input_hex": "3031323334350a",
+      "expected": "accept",
+      "note": "six ASCII digits plus LF, leading zero preserved"
+    },
+    {
+      "id": "stdin_crlf",
+      "input_hex": "3031323334350d0a",
+      "expected": "accept",
+      "note": "six ASCII digits plus CRLF, leading zero preserved"
+    },
+    {
+      "id": "stdin_eof",
+      "input_hex": "303132333435",
+      "expected": "accept",
+      "note": "six ASCII digits terminated by EOF"
+    },
+    {
+      "id": "stdin_leading_zero_lf",
+      "input_hex": "3030303132330a",
+      "expected": "accept",
+      "note": "double leading zero preserved"
+    },
+    {
+      "id": "stdin_premature_eof",
+      "input_hex": "3132333435",
+      "expected": "reject",
+      "note": "premature EOF before six digits"
+    },
+    {
+      "id": "stdin_short_line",
+      "input_hex": "31323334350a",
+      "expected": "reject",
+      "note": "five digits before LF"
+    },
+    {
+      "id": "stdin_overlong",
+      "input_hex": "313233343536370a",
+      "expected": "reject",
+      "note": "seven digits"
+    },
+    {
+      "id": "stdin_overlong_20_digits",
+      "input_hex": "31323334353637383930313233343536373839300a",
+      "expected": "reject",
+      "note": "oversized digit string bounded before parse"
+    },
+    {
+      "id": "stdin_leading_space",
+      "input_hex": "203132333435360a",
+      "expected": "reject",
+      "note": "leading space"
+    },
+    {
+      "id": "stdin_trailing_space",
+      "input_hex": "313233343536200a",
+      "expected": "reject",
+      "note": "trailing space before LF"
+    },
+    {
+      "id": "stdin_plus_sign",
+      "input_hex": "2b3132333435360a",
+      "expected": "reject",
+      "note": "plus sign"
+    },
+    {
+      "id": "stdin_minus_sign",
+      "input_hex": "2d3132333435360a",
+      "expected": "reject",
+      "note": "minus sign"
+    },
+    {
+      "id": "stdin_internal_space",
+      "input_hex": "3132203435360a",
+      "expected": "reject",
+      "note": "internal space"
+    },
+    {
+      "id": "stdin_alpha",
+      "input_hex": "3132333435610a",
+      "expected": "reject",
+      "note": "alphabetic character"
+    },
+    {
+      "id": "stdin_dot",
+      "input_hex": "31323334352e360a",
+      "expected": "reject",
+      "note": "decimal point"
+    },
+    {
+      "id": "stdin_unicode_fullwidth",
+      "input_hex": "efbc91efbc92efbc93efbc94efbc95efbc960a",
+      "expected": "reject",
+      "note": "Unicode fullwidth digits"
+    },
+    {
+      "id": "stdin_unicode_arabic_indic",
+      "input_hex": "d9a1d9a2d9a3d9a4d9a5d9a60a",
+      "expected": "reject",
+      "note": "Unicode Arabic-Indic digits"
+    },
+    {
+      "id": "stdin_empty_eof",
+      "input_hex": "",
+      "expected": "reject",
+      "note": "premature EOF with no digits"
+    },
+    {
+      "id": "stdin_only_newline",
+      "input_hex": "0a",
+      "expected": "reject",
+      "note": "empty line"
+    }
+  ],
+  "synthetic_passphrases": [
+    "test-only-passphrase-aaaaaaaaaaaaaaaa",
+    "test-only-passphrase-bbbbbbbbbbbbbbbb"
+  ],
+  "leak_markers": {
+    "uri_scheme": "otpauth://",
+    "secret_assignment_prefix": "secret=",
+    "qr_block_characters": ["█", "▀", "▄"],
+    "private_key_header": "PRIVATE KEY"
+  }
+}

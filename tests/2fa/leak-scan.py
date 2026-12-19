@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 mxcat contributors
+# SPDX-License-Identifier: MPL-2.0
+"""Leak scanner for synthetic 2FA artifacts and generated-secret hygiene.
+
+Loads public synthetic denylist markers from totp-vectors.json and scans
+supplied log/status/history/Matrix-fixture directories for seed, code,
+passphrase, URI, QR and private-key material. Findings report only file and
+category, never the matched secret value. `--repo-check` rejects tracked
+generated secret/key/QR artifacts.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import tempfile
+from pathlib import Path
+from typing import Any
+
+from common import REPO, VECTORS, load_json, otpauth_uri, seed_base32, write_json
+
+MAX_SCAN_BYTES = 16 * 1024 * 1024
+
+
+def build_markers(vectors: dict[str, Any]) -> dict[str, Any]:
+    b32 = seed_base32(vectors)
+    codes = sorted(
+        {
+            item["code"]
+            for item in vectors["rfc6238_vectors"] + vectors["time_boundaries"]
+        }
+        | {item["code"] for item in vectors["skew_cases"] if item.get("code")}
+        | {code for code in vectors["valid_code_strings"] if code != "000000"}
+    )
+    return {
+        "literal": {
+            "seed_ascii": vectors["profile"]["seed_ascii"].encode("ascii"),
+            "seed_base32": b32.encode("ascii"),
+            "uri": otpauth_uri(vectors).encode("ascii"),
+            "passphrases": [
+                value.encode("utf-8") for value in vectors["synthetic_passphrases"]
+            ],
+        },
+        "codes": [code.encode("ascii") for code in codes],
+        "code_regex": re.compile(
+            rb"(?<![0-9])(" + b"|".join(code.encode("ascii") for code in codes) + rb")(?![0-9])"
+        ),
+        "uri_scheme_regex": re.compile(rb"otpauth://(?:totp|hotp)/", re.IGNORECASE),
+        "secret_assignment_regex": re.compile(rb"secret=[A-Z2-7]{16,}"),
+        "qr_block_regex": re.compile(
+            rb"(?:\xe2\x96\x88|\xe2\x96\x80|\xe2\x96\x84){8,}",
+            re.MULTILINE,
+        ),
+        "private_key_regex": re.compile(rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
+    }
+
+
+def categories_at(data: bytes, markers: dict[str, Any]) -> set[str]:
+    found: set[str] = set()
+    for name, marker in markers["literal"].items():
+        if name == "passphrases":
+            if any(value in data for value in marker):
+                found.add("passphrase")
+        elif marker in data:
+            found.add(name)
+    if any(code in data for code in markers["codes"]):
+        # Binary search is fast; regex supplies token-boundary confirmation below.
+        if markers["code_regex"].search(data):
+            found.add("code")
+    if markers["uri_scheme_regex"].search(data):
+        found.add("uri_scheme")
+    if markers["secret_assignment_regex"].search(data):
+        found.add("secret_assignment")
+    if markers["qr_block_regex"].search(data):
+        found.add("qr_blocks")
+    if markers["private_key_regex"].search(data):
+        found.add("private_key_header")
+    return found
+
+
+def scan_directory(root: Path, markers: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
+    findings: list[dict[str, Any]] = []
+    scanned = 0
+    if not root.exists():
+        findings.append({"path": str(root), "category": "missing_scan_root"})
+        return findings, scanned
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        for filename in sorted(filenames):
+            path = Path(dirpath) / filename
+            if path.is_symlink() or not path.is_file():
+                continue
+            try:
+                size = path.stat().st_size
+            except OSError:
+                findings.append({"path": str(path.relative_to(root)), "category": "unreadable"})
+                continue
+            if size > MAX_SCAN_BYTES:
+                findings.append({"path": str(path.relative_to(root)), "category": "oversized_artifact"})
+                continue
+            try:
+                data = path.read_bytes()
+            except OSError:
+                findings.append({"path": str(path.relative_to(root)), "category": "unreadable"})
+                continue
+            scanned += 1
+            for category in sorted(categories_at(data, markers)):
+                findings.append({"path": str(path.relative_to(root)), "category": category})
+            suffix = path.suffix.lower()
+            if suffix in {".png", ".svg", ".ppm", ".pgm", ".bmp", ".jpg", ".jpeg"}:
+                findings.append({"path": str(path.relative_to(root)), "category": "qr_image_file"})
+            lowered = filename.lower()
+            if any(token in lowered for token in ("otpauth", "passphrase", "vault-key", "wrapped-key")):
+                findings.append({"path": str(path.relative_to(root)), "category": "suspicious_secret_filename"})
+            if filename == ".mxcat-2fa-disposable-fixture":
+                findings.append({"path": str(path.relative_to(root)), "category": "disposable_fixture_marker"})
+    return findings, scanned
+
+
+def repo_check(root: Path, vectors: dict[str, Any]) -> list[dict[str, Any]]:
+    findings: list[dict[str, Any]] = []
+    try:
+        import subprocess
+
+        out = subprocess.check_output(
+            ["git", "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"]
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return [{"path": str(root), "category": "repo_check_unavailable"}]
+    b32 = seed_base32(vectors).encode("ascii")
+    literal_uri = otpauth_uri(vectors).encode("ascii")
+    for raw in out.split(b"\x00"):
+        if not raw:
+            continue
+        rel = raw.decode("utf-8", errors="replace")
+        if "__pycache__" in Path(rel).parts or Path(rel).suffix.lower() in {".pyc", ".pyo"}:
+            continue
+        lowered = rel.lower()
+        suffix = Path(rel).suffix.lower()
+        base = Path(rel).name.lower()
+        if rel.startswith("tests/2fa/") or rel.startswith("examples/2fa/"):
+            if suffix in {".pem", ".key", ".p12", ".pfx", ".enc", ".png", ".svg", ".ppm", ".pgm"}:
+                findings.append({"path": rel, "category": "committed_secret_or_image_extension"})
+            if base in {"passphrase", "passphrase.txt", "vault-key", "wrapped-key", "otpauth-uri.txt"}:
+                findings.append({"path": rel, "category": "committed_secret_filename"})
+        if base == ".mxcat-2fa-disposable-fixture":
+            findings.append({"path": rel, "category": "committed_fixture_marker"})
+        if rel.startswith("tests/2fa/") or rel.startswith("docs/") or rel.startswith("examples/2fa/"):
+            path = root / rel
+            try:
+                data = path.read_bytes()
+            except OSError:
+                continue
+            if literal_uri in data:
+                findings.append({"path": rel, "category": "literal_synthetic_uri"})
+            if b"secret=" + b32 in data:
+                findings.append({"path": rel, "category": "literal_synthetic_secret_assignment"})
+    return findings
+
+
+def self_test(markers: dict[str, Any], vectors: dict[str, Any], root: Path) -> tuple[bool, list[dict[str, Any]]]:
+    findings: list[dict[str, Any]] = []
+    with tempfile.TemporaryDirectory(prefix="mxcat-2fa-leak-selftest-") as tmp:
+        base = Path(tmp)
+        clean = base / "clean"
+        clean.mkdir(mode=0o700)
+        (clean / "status.json").write_text(
+            '{"schema":1,"event":"result","action":"status","jobs":[]}\n', encoding="utf-8"
+        )
+        (clean / "history.txt").write_text(
+            "mxcat --help\nmxcat listen foo -p 4096 --no-stun --turn off\n", encoding="utf-8"
+        )
+        (clean / "matrix-events.json").write_text(
+            '{"type":"de.hzdr.mxcat.v1.signal","method":"totp-v1","challenge":"synthetic-challenge-id"}\n',
+            encoding="utf-8",
+        )
+        clean_findings, scanned = scan_directory(clean, markers)
+        if clean_findings:
+            findings.append({"case": "clean-artifacts", "status": "FAIL", "count": len(clean_findings)})
+        else:
+            findings.append({"case": "clean-artifacts", "status": "PASS", "scanned": scanned})
+
+        leaky = base / "leaky"
+        (leaky / "logs").mkdir(parents=True, mode=0o700)
+        (leaky / "status").mkdir(mode=0o700)
+        (leaky / "history").mkdir(mode=0o700)
+        (leaky / "matrix").mkdir(mode=0o700)
+        (leaky / "logs" / "debug.log").write_text(
+            "seed=" + vectors["profile"]["seed_ascii"] + "\n", encoding="utf-8"
+        )
+        (leaky / "logs" / "panic.log").write_text(
+            "code " + vectors["rfc6238_vectors"][0]["code"] + "\n", encoding="utf-8"
+        )
+        (leaky / "logs" / "recovery.log").write_text(
+            "passphrase=" + vectors["synthetic_passphrases"][0] + "\n", encoding="utf-8"
+        )
+        (leaky / "status" / "status.json").write_text(
+            '{"debug":"' + otpauth_uri(vectors) + '"}\n', encoding="utf-8"
+        )
+        (leaky / "matrix" / "events.json").write_text(
+            '{"debug":"seed=' + seed_base32(vectors) + '"}\n', encoding="utf-8"
+        )
+        (leaky / "history" / "shell.txt").write_text(
+            "secret=" + seed_base32(vectors) + "\n", encoding="utf-8"
+        )
+        (leaky / "logs" / "qr.txt").write_text("█▀▄" * 8 + "\n", encoding="utf-8")
+        (leaky / "logs" / "key.txt").write_text("-----BEGIN PRIVATE KEY-----\n", encoding="utf-8")
+        (leaky / "status" / "qr.png").write_bytes(b"not-a-real-image")
+        leaky_findings, _ = scan_directory(leaky, markers)
+        detected = {item["category"] for item in leaky_findings}
+        expected = {
+            "seed_ascii",
+            "code",
+            "passphrase",
+            "uri",
+            "secret_assignment",
+            "seed_base32",
+            "qr_blocks",
+            "private_key_header",
+            "qr_image_file",
+        }
+        missing = sorted(expected - detected)
+        findings.append(
+            {
+                "case": "leaky-artifacts",
+                "status": "PASS" if not missing else "FAIL",
+                "detected_categories": sorted(detected),
+                "missing_categories": missing,
+            }
+        )
+    return all(item["status"] == "PASS" for item in findings), findings
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dir", action="append", default=[], help="artifact directory to scan")
+    parser.add_argument("--self-test", action="store_true", help="run clean/leaky self-test")
+    parser.add_argument("--repo-check", nargs="?", const=str(REPO),
+                        help="check tracked repository files for generated secret artifacts")
+    parser.add_argument("--out", help="write sanitized JSON result")
+    args = parser.parse_args()
+
+    vectors = load_json(VECTORS)
+    markers = build_markers(vectors)
+    all_findings: list[dict[str, Any]] = []
+    scanned = 0
+    self_test_result: dict[str, Any] | None = None
+    repo_findings: list[dict[str, Any]] = []
+
+    run_default = not args.dir and not args.self_test and args.repo_check is None
+    if args.self_test or run_default:
+        ok, cases = self_test(markers, vectors, REPO)
+        self_test_result = {"status": "PASS" if ok else "FAIL", "cases": cases}
+        if not ok:
+            all_findings.append({"path": "self-test", "category": "self_test_failure"})
+    for directory in args.dir:
+        findings, count = scan_directory(Path(directory), markers)
+        scanned += count
+        all_findings.extend({"path": f"{directory}:{item['path']}", **{k: v for k, v in item.items() if k != "path"}}
+                            for item in findings)
+    if args.repo_check is not None or run_default:
+        repo_root = Path(args.repo_check) if args.repo_check else REPO
+        repo_findings = repo_check(repo_root, vectors)
+        all_findings.extend(repo_findings)
+
+    result = {
+        "schema": 1,
+        "synthetic_test_only": True,
+        "script": "leak-scan.py",
+        "scanned_files": scanned,
+        "self_test": self_test_result,
+        "findings_count": len(all_findings),
+        "findings": all_findings,
+        "status": "PASS" if not all_findings else "FAIL",
+        "note": "Findings report paths and categories only; matched secret values are never printed.",
+    }
+    write_json(Path(args.out) if args.out else None, result)
+    return 0 if not all_findings else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

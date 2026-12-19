@@ -497,7 +497,31 @@ Validation ran on `fwk394` (Rust 1.100.1 and 1.96.0, isolated `/tmp/mxcat-2faw3f
 | `cargo +1.96.0 check --workspace --all-features --locked` | passed; 73 s initial check, cached final rerun |
 | Android metadata gating | passed; `--filter-platform aarch64-linux-android --all-features` 485 packages without `keyring`, `zbus`, `secret-service`, `zbus-secret-service-keyring-store`, or `mdns-sd`, and with `mxcat-totp`, `totp-rs`, `qrcode`, `argon2`, `chacha20poly1305`, and `nix`; default metadata 530 packages without `keyring`; host `--all-features` 569 packages with `keyring`, `zbus`, `mdns-sd`, and TOTP dependencies. |
 
-No flakes occurred in the final validation runs. The `e15` failure is the documented `fwk394` IPv6-disabled environment limitation; all remaining workspace tests passed with the explicit skip. Live Matrix/TURN, Android runtime, and CLI presentation-layer TOTP integration (W4) remain outside this runtime workstream.
+No flakes occurred in the final validation runs. The `e15` failure is the documented `fwk394` IPv6-disabled environment limitation; all remaining workspace tests passed with the explicit skip. Live Matrix/TURN and Android runtime remain outside this runtime workstream; CLI presentation-layer TOTP integration landed in the CLI workstream and is validated in the I29 section below.
+
+## 2FA test fixtures, CI and documentation (W5)
+
+The 2FA test-documentation workstream adds `tests/2fa/` synthetic fixtures,
+self-checks, a leak scanner and the F01-F14 matrix runner; `docs/2fa.md` with
+the CLI/policy lifecycle, recovery/downgrade runbooks and implementation-status
+matrix; and CI jobs `totp-v1-off`, `totp-v1-on`, `totp-v1-gates` and
+`totp-v1-leak-scan`. Existing CI jobs are preserved. Fixtures use the public
+RFC 6238 synthetic seed, clearly marked test-only passphrases and URI
+templates; generated fixture material is created only at runtime in private
+temporary directories and never committed.
+
+Local fixture validation uses no Rust builds and no live Matrix credentials:
+`totp_fixture_selftest.py`, `private_input_harness.py`,
+`policy_fixture_selftest.py`, `runbook_fixture_selftest.py`,
+`leak-scan.py --self-test --repo-check`, fixture generator/cleanup mode
+checks, `features.py` default-off detection, `scripts/2fa-matrix.sh`
+list/dry-run/fixture runs, `bash -n`, Python compilation, JSON/`yq` parsing,
+`scripts/check-docs.sh`, `reuse lint` and `git diff --check`. Runtime and CLI
+TOTP tests now exist behind `totp-v1`; the feature-on CI job runs them and
+records runtime/CLI matrix evidence, while external authenticator entry,
+live Matrix/TURN and Android lifecycle remain pending. See
+[2FA authentication](2fa.md), [2FA test infrastructure](../tests/2fa/README.md),
+and `tests/2fa/f01-f14-matrix.json`.
 
 ## Live Matrix and TURN relay test evidence
 
