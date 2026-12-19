@@ -1271,6 +1271,15 @@ async fn trust(
 ) -> Result<IpcResult, EngineError> {
     let device_id = validate_device(device)?;
     let (devices, _, snapshot_epoch) = refresh_devices(inner, ctx).await?;
+    let own_device = {
+        let auth = inner.auth.lock().expect("auth mutex poisoned");
+        auth.own_device_id()
+    };
+    if own_device.as_deref() == Some(device) {
+        return Err(EngineError::InvalidRequest(
+            "cannot trust the current device itself".into(),
+        ));
+    }
     let directory_device = devices
         .iter()
         .find(|entry| entry.device_id == device)
@@ -1295,6 +1304,11 @@ async fn trust(
     {
         let mut auth = inner.auth.lock().expect("auth mutex poisoned");
         auth.credentials()?;
+        if auth.own_device_id().as_deref() == Some(device) {
+            return Err(EngineError::InvalidRequest(
+                "cannot trust the current device itself".into(),
+            ));
+        }
         if auth.trust_epoch != snapshot_epoch {
             return Err(EngineError::TrustRequired(
                 "device trust state changed while approving; retry".into(),

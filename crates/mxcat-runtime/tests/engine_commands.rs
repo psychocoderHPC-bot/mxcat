@@ -162,6 +162,21 @@ async fn command_dispatch_identity_devices_trust_approver_doctor_logout() {
         .await
         .unwrap_err();
     assert_eq!(unknown.code, "TRUST_REQUIRED");
+    // The current device is rejected explicitly even when its own profile
+    // reports it Matrix-verified.
+    let own_trust = client
+        .call(IpcRequest::Trust {
+            device: "ADMIN1".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(own_trust.code, "INVALID_REQUEST");
+    assert_eq!(own_trust.exit_code(), 2);
+    assert!(
+        own_trust
+            .message
+            .contains("cannot trust the current device itself")
+    );
 
     match client.call(IpcRequest::Devices).await.unwrap() {
         IpcResult::Devices { devices } => {
@@ -345,6 +360,111 @@ async fn command_dispatch_identity_devices_trust_approver_doctor_logout() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn own_device_stays_unverified_until_cross_signed_and_is_never_trusted() {
+    let env = EngineEnv::new("own-cross-signing");
+    let hub = LoopbackHub::new();
+    let own_key = "curve-key-OWN1";
+    let peer_key = "test-fixture-peer-one";
+    // The SDK reports an own device as locally trusted before cross-signing;
+    // mxcat must map that state to verified=false.
+    hub.add_device("@alice:example.org", "OWN1", own_key, Some("mxcat"), false);
+    hub.add_device("@alice:example.org", "PEER1", peer_key, Some("peer"), true);
+    let paths = env.paths("own");
+    {
+        let store = env.store(&paths);
+        store
+            .save_credentials(&credentials_for("@alice:example.org", "OWN1"))
+            .unwrap();
+    }
+    let engine = Arc::new(RuntimeEngine::with_backends(
+        LoopbackBackend::new(
+            hub.clone(),
+            loopback_identity("@alice:example.org", "OWN1", own_key),
+        ),
+        LoopbackRtcBackend::new(hub.clone(), "OWN1"),
+    ));
+    let cancel = CancellationToken::new();
+    let handle = spawn_engine_daemon(
+        DaemonConfig::new(paths.clone()).unwrap(),
+        engine,
+        env.store(&paths),
+        cancel.clone(),
+    )
+    .await;
+    let mut client = ready_client(&paths).await;
+
+    let assert_own = |devices: Vec<mxcat_runtime::DeviceInfo>, verified: bool| {
+        let own = devices
+            .iter()
+            .find(|device| device.device_id == "OWN1")
+            .expect("own device listed");
+        assert_eq!(own.verified, verified);
+        assert!(!own.approved, "own device must never be approved");
+    };
+    match client.call(IpcRequest::Devices).await.unwrap() {
+        IpcResult::Devices { devices } => assert_own(devices, false),
+        other => panic!("expected devices, got {other:?}"),
+    }
+
+    let own_trust = client
+        .call(IpcRequest::Trust {
+            device: "OWN1".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(own_trust.code, "INVALID_REQUEST");
+    assert_eq!(own_trust.exit_code(), 2);
+    assert!(
+        own_trust
+            .message
+            .contains("cannot trust the current device itself")
+    );
+    // Approver and enrollment roles fail closed for the unverified self.
+    let own_approver = client
+        .call(IpcRequest::ApproverAdd {
+            device: "OWN1".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(own_approver.code, "TRUST_REQUIRED");
+    let own_access = client
+        .call(IpcRequest::RequestAccess {
+            device: "OWN1".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(own_access.code, "TRUST_REQUIRED");
+
+    // After the owner cross-signed this device and our own identity is
+    // verified, the directory reports the own device as verified, but local
+    // self-trust remains rejected.
+    hub.set_cross_signed_by_owner("OWN1", true);
+    hub.set_verified("OWN1", true);
+    match client.call(IpcRequest::Devices).await.unwrap() {
+        IpcResult::Devices { devices } => assert_own(devices, true),
+        other => panic!("expected devices, got {other:?}"),
+    }
+    let own_trust = client
+        .call(IpcRequest::Trust {
+            device: "OWN1".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(own_trust.code, "INVALID_REQUEST");
+    let own_access = client
+        .call(IpcRequest::RequestAccess {
+            device: "OWN1".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(own_access.code, "TRUST_REQUIRED");
+
+    cancel.cancel();
+    let report = handle.await.unwrap().unwrap();
+    assert_eq!(report.remaining_tasks, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn delegated_enrollment_request_approve_deny() {
     let env = EngineEnv::new("enrollment");
     let hub = LoopbackHub::new();
@@ -436,6 +556,22 @@ async fn delegated_enrollment_request_approve_deny() {
     assert_eq!(first_request.request, request);
     assert_eq!(first_request.device, "CONNECTOR1");
     assert!(first_request.expires_in_ms.is_some());
+    // Listener self-approval must reject an unverified requester, as reported
+    // for a same-account device without cross-signing verification.
+    hub.set_verified("CONNECTOR1", false);
+    let unverified_requester = listener_client
+        .call(IpcRequest::Approve {
+            request: first_request.request.clone(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(unverified_requester.code, "AUTH_DENIED");
+    assert!(
+        unverified_requester
+            .message
+            .contains("no longer Matrix-verified")
+    );
+    hub.set_verified("CONNECTOR1", true);
     listener_client
         .call(IpcRequest::Approve {
             request: first_request.request.clone(),
