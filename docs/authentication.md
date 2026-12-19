@@ -89,8 +89,10 @@ Certificates are valid for one day, the CA private key is removed after
 issuance, and the fixture CA is trusted only through the peer's `ca.pem`,
 never the machine trust store. A new CA or peer identity starts a new test
 generation. Fixture generation and checks are in `tests/local-signaling/`;
-no private keys or certificates are committed. Local CLI/runtime integration
-and isolated labs remain pending; see [Local signaling](local-signaling.md).
+no private keys or certificates are committed. The local CLI/runtime
+integration is implemented behind the default-off `local-signaling` feature;
+isolated private-IP, Podman, namespace, and mDNS labs remain gated or pending;
+see [Local signaling](local-signaling.md).
 
 ## Element compatibility
 

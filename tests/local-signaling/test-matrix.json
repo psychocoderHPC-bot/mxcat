@@ -4,7 +4,7 @@
   "status_values": {
     "PASS": "assertion executed and succeeded",
     "FAIL": "assertion executed and failed; available runner with failing assertion",
-    "SKIP": "not executed with explicit reason such as missing privilege, tooling, socket, or pending CLI/runtime integration"
+    "SKIP": "not executed with explicit reason such as missing privilege, tooling, socket, or an unimplemented automated runner harness"
   },
   "reporting": {
     "required_fields": ["case", "status", "reason", "binary_revision", "feature_set", "os", "tool_versions"],
@@ -71,13 +71,13 @@
         "mxcat --profile lab-b discover foo --signaling direct --peer 127.0.0.1:19000 --identity-dir \"$LAB/connector\" --json"
       ],
       "harness_syntax": [
-        "mxcat --profile lab-a listen foo -p <target-port> --signaling direct --signal-bind 127.0.0.1:0 --identity-dir \"$LAB/listener\" --json",
+        "mxcat --profile lab-a listen foo -p <target-port> --signaling direct --signal-bind 127.0.0.1:<explicit-port> --identity-dir \"$LAB/listener\" --json",
         "mxcat --profile lab-a status --json",
         "mxcat --profile lab-b discover foo --signaling direct --peer 127.0.0.1:<assigned-port> --identity-dir \"$LAB/connector\" --json"
       ],
       "runner": "direct_a2",
       "requirements": ["feature-on mxcat binary with --signaling flags", "fixture", "python3"],
-      "skip_rules": ["skip when the local-signaling CLI feature is not integrated; fail when --require-cli is set and the feature-on binary lacks the flags"],
+      "skip_rules": ["skip only when the supplied binary lacks --signaling; fail when --require-cli is set"],
       "evidence": "one trusted service foo advertising the configured port, zero target connections, no Matrix credentials; discovery does not reserve the exclusive slot; reservation without ICE interface returns ICE_INTERFACE_REQUIRED"
     },
     {
@@ -90,11 +90,12 @@
         "mxcat listen foo -p 18080 --signaling direct --identity-dir \"$LAB/listener\"",
         "mxcat connect foo --signaling direct --identity-dir \"$LAB/connector\"",
         "mxcat connect foo --signaling direct --peer 0.0.0.0:19000 --identity-dir \"$LAB/connector\"",
-        "mxcat listen foo -p 18080 --signaling direct --signal-bind 127.0.0.1:19000 --identity-dir \"$LAB/listener\" --stun stun:127.0.0.1:3478"
+        "mxcat listen foo -p 18080 --signaling direct --signal-bind 127.0.0.1:19000 --identity-dir \"$LAB/listener\" --stun stun:127.0.0.1:3478",
+        "mxcat listen foo -p 18080 --signaling direct --signal-bind 127.0.0.1:0 --identity-dir \"$LAB/listener\""
       ],
       "runner": "direct_l01",
       "requirements": ["feature-on mxcat binary with --signaling flags", "fixture", "python3"],
-      "skip_rules": ["skip when the local-signaling CLI feature is not integrated"],
+      "skip_rules": ["skip only when the supplied binary lacks --signaling; fail when --require-cli is set"],
       "existing_evidence": [
         "crates/mxcat-core/tests/local_signaling.rs::matrix_is_default_and_local_modes_are_explicit",
         "crates/mxcat-core/tests/local_signaling.rs::direct_spec_validation_enforces_bind_peer_interface_and_startup_semantics",
@@ -112,9 +113,9 @@
         "mxcat --profile lab-b discover foo --signaling direct --peer 127.0.0.1:19000 --identity-dir \"$LAB/connector\" --json"
       ],
       "runner": "pending",
-      "pending_reason": "network-request audit (zero SDK starts, token reads, external server requests) needs isolated no-network runner and final CLI/runtime integration",
+      "pending_reason": "automated network-request audit (zero SDK starts, token reads, external server requests) needs an isolated no-network runner; direct loopback A2 and CLI tests cover local behavior",
       "requirements": ["feature-on mxcat binary", "network namespace without default route or syscall/network audit"],
-      "skip_rules": ["skip until CLI/runtime integration and isolated network audit are available"],
+      "skip_rules": ["skip until the isolated network audit runner is available"],
       "existing_evidence": [
         "crates/mxcat-local/tests/direct.rs::direct_discovery_reserve_grant_signaling_after_ready_and_close",
         "crates/mxcat-local/tests/direct.rs::unknown_service_is_refused_without_offer",
@@ -130,9 +131,9 @@
         "mxcat --profile lab-a listen foo -p 18080 --signaling direct --signal-bind 127.0.0.1:19000 --identity-dir \"$LAB/listener\""
       ],
       "runner": "pending",
-      "pending_reason": "CLI/runtime integration pending; startup-order harness will run after local listener/discover CLI is wired",
+      "pending_reason": "automated startup-order harness not implemented; direct loopback discovery A2 and runtime local tests cover discovery behavior",
       "requirements": ["feature-on mxcat binary", "fixture"],
-      "skip_rules": ["skip until CLI/runtime integration"],
+      "skip_rules": ["skip until the automated runner harness for this case is implemented"],
       "existing_evidence": [
         "crates/mxcat-local/tests/direct.rs::connector_started_before_listener_retries_until_granted",
         "crates/mxcat-local/tests/direct.rs::direct_backoff_is_bounded_between_100ms_and_1s",
@@ -152,7 +153,7 @@
       ],
       "runner": "direct_l04",
       "requirements": ["feature-on mxcat binary with --signaling flags", "fixture", "python3"],
-      "skip_rules": ["skip when the local-signaling CLI feature is not integrated"],
+      "skip_rules": ["skip only when the supplied binary lacks --signaling; fail when --require-cli is set"],
       "existing_evidence": [
         "crates/mxcat-local/tests/direct.rs::wrong_ca_wrong_san_wrong_name_and_wrong_role_fail_without_service_info",
         "crates/mxcat-local/tests/identity.rs::rejects_expired_not_yet_valid_wrong_eku_and_bad_san",
@@ -169,9 +170,9 @@
         "mxcat --profile lab-b discover foo --signaling mdns --signal-interface eth0 --identity-dir \"$LAB/connector\" --startup-timeout 15s --json"
       ],
       "runner": "pending",
-      "pending_reason": "requires mDNS CLI integration and a controlled spoofed responder fixture on an eligible multicast link",
+      "pending_reason": "automated spoofed-responder fixture on an eligible multicast link not implemented; runtime mDNS tests cover contract portions",
       "requirements": ["feature-on mxcat binary with mDNS", "eligible multicast private IPv4 interface", "fixture"],
-      "skip_rules": ["skip when multicast socket/interface is unavailable or CLI/runtime is not integrated"],
+      "skip_rules": ["skip when a feature-on binary is unavailable or the multicast socket/interface is ineligible"],
       "existing_evidence": [
         "crates/mxcat-local/tests/mdns_fixture.rs::announcement_requires_txt_v1_port_suffix_and_private_ipv4",
         "crates/mxcat-local/tests/mdns_fixture.rs::trusted_match_selection_dedupes_same_listener_and_reports_ambiguity",
@@ -187,9 +188,9 @@
         "mxcat --profile lab-b connect foo --signaling direct --peer 10.77.0.1:19000 --identity-dir \"$LAB/connector\" --ice-interface sig0"
       ],
       "runner": "pending",
-      "pending_reason": "requires two trusted listeners and final CLI/runtime integration",
+      "pending_reason": "automated two-listener harness not implemented; runtime local tests cover local discovery offers and ambiguity",
       "requirements": ["feature-on mxcat binary with mDNS", "two fixture listeners", "eligible multicast link"],
-      "skip_rules": ["skip until CLI/runtime integration and multicast availability"],
+      "skip_rules": ["skip until the two-listener automated harness and multicast availability are available"],
       "existing_evidence": [
         "crates/mxcat-local/tests/mdns_fixture.rs::trusted_match_selection_dedupes_same_listener_and_reports_ambiguity",
         "crates/mxcat-core/tests/local_signaling.rs::local_discovery_offers_resolve_ambiguity_without_matrix_identifiers"
@@ -197,22 +198,24 @@
     },
     {
       "id": "L07",
-      "title": "Bind port zero in test harness, concurrent jobs and duplicate signaling port",
+      "title": "Direct signaling port zero rejected by CLI, explicit port publication and duplicate port conflict",
       "spec": "signaling.md §9 L07",
       "syntax": [
         "mxcat --profile lab-a listen foo -p 18080 --signaling direct --signal-bind 127.0.0.1:0 --identity-dir \"$LAB/listener\" --json",
+        "mxcat --profile lab-a listen foo -p 18080 --signaling direct --signal-bind 127.0.0.1:19000 --identity-dir \"$LAB/listener\" --json",
         "mxcat --profile lab-a status --json",
         "mxcat --profile lab-a listen foo -p 18080 --signaling direct --signal-bind 127.0.0.1:<occupied-port> --identity-dir \"$LAB/listener\" --json"
       ],
       "runner": "direct_l07",
       "requirements": ["feature-on mxcat binary with --signaling flags", "fixture", "python3"],
-      "skip_rules": ["skip when the local-signaling CLI feature is not integrated"],
+      "skip_rules": ["skip only when the supplied binary lacks --signaling; fail when --require-cli is set"],
       "existing_evidence": [
-        "crates/mxcat-local/src/direct.rs DirectListener::local_addr publishes the assigned port",
+        "port zero is rejected by CLI validation with INVALID_SPEC and daemon production validation rejects client test-harness fields",
+        "crates/mxcat-local/src/direct.rs DirectListener::local_addr publishes the bound port",
         "crates/mxcat-local/tests/direct.rs::listener_shutdown_cancels_sessions_and_releases_port",
         "crates/mxcat-local/tests/direct.rs::pending_handshake_cap_rejects_excess_connections"
       ],
-      "evidence": "actual OS-assigned port is published; occupied port fails predictably without a surviving listener or target connection"
+      "evidence": "port zero is rejected before daemon state; explicit nonzero port is published in status; occupied port fails predictably without a surviving listener or target connection"
     },
     {
       "id": "L08",
@@ -222,7 +225,7 @@
         "mxcat --profile lab-a listen foo --target 127.0.0.1:18080 --signaling direct --signal-bind 127.0.0.1:19000 --ice-interface lo --identity-dir \"$LAB/listener\" --no-stun --turn off"
       ],
       "runner": "pending",
-      "pending_reason": "final runtime/CLI integration pending; loopback cannot certify the real WebRTC path",
+      "pending_reason": "automated private-IP runner harness not implemented; loopback cannot certify the real WebRTC path and mDNS/runtime fixture tests cover contract portions",
       "requirements": ["feature-on mxcat binary", "same-host private-IP interface or isolated namespace"],
       "skip_rules": ["loopback-only hosts skip real WebRTC certification; hal/fwk cross-host ICE tests skip because those hosts are not cross-routable"],
       "existing_evidence": [
@@ -240,9 +243,9 @@
         "mxcat --profile lab-a listen foo --target 10.77.1.2:18080 --signaling direct --signal-bind 10.77.0.1:19000 --ice-interface sig0 --identity-dir \"$LAB/listener\" --no-stun --turn off"
       ],
       "runner": "pending",
-      "pending_reason": "local signaling runtime and WebRTC wiring pending",
+      "pending_reason": "automated private-IP runner harness not implemented; runtime local-signaling and WebRTC tests cover contract portions",
       "requirements": ["feature-on mxcat binary with WebRTC", "same-host private-IP lab or namespaces"],
-      "skip_rules": ["skip when CLI/runtime integration or permitted private ICE interface is unavailable"],
+      "skip_rules": ["skip when a feature-on binary or permitted private ICE interface is unavailable"],
       "existing_evidence": [
         "crates/mxcat-rtc/tests/webrtc_loopback.rs::signaling_fingerprint_mismatch_rejected_before_remote_description",
         "crates/mxcat-rtc/tests/webrtc_loopback.rs::negative_dtls_fingerprint_fails_handshake_before_any_stream",
@@ -257,9 +260,9 @@
         "mxcat --profile lab-a listen foo -p 18080 --signaling direct --signal-bind 127.0.0.1:19000 --identity-dir \"$LAB/listener\""
       ],
       "runner": "pending",
-      "pending_reason": "final runtime session teardown wiring pending",
+      "pending_reason": "automated encrypted-session teardown lab harness not implemented; runtime local tests cover discovery-only and session contract portions",
       "requirements": ["feature-on mxcat binary", "fixture"],
-      "skip_rules": ["skip until CLI/runtime integration"],
+      "skip_rules": ["skip until the automated runner harness for this case is implemented"],
       "existing_evidence": [
         "crates/mxcat-local/tests/direct.rs::cancel_releases_attempt_and_capacity",
         "crates/mxcat-local/tests/direct.rs::listener_shutdown_cancels_sessions_and_releases_port",
@@ -274,9 +277,9 @@
         "mxcat --profile lab-c connect foo --bind 10.77.2.1:28080 --allow-from 10.77.2.2/32 --signaling direct --peer 10.77.0.1:19000 --ice-interface csig0 --identity-dir \"$LAB/connector\" --no-stun --turn off"
       ],
       "runner": "pending",
-      "pending_reason": "local runtime forwarding integration pending; deterministic TCP half-close/limits tests exist already",
+      "pending_reason": "automated private-IP forwarding harness not implemented; deterministic TCP half-close/limits tests and runtime local tests cover contract portions",
       "requirements": ["feature-on mxcat binary with WebRTC", "isolated namespace or permitted private-IP lab"],
-      "skip_rules": ["skip when CLI/runtime integration or permitted private ICE interface is unavailable"],
+      "skip_rules": ["skip when a feature-on binary or permitted private ICE interface is unavailable"],
       "existing_evidence": [
         "crates/mxcat-tcp/tests/forward_tcp.rs::half_close_keeps_reverse_direction_open_for_delayed_response",
         "crates/mxcat-tcp/tests/session_limits.rs",
@@ -291,9 +294,9 @@
         "mxcat --profile lab-c connect foo --bind 10.77.2.1:28080 --allow-from 10.77.2.2/32 --signaling direct --peer 10.77.0.1:19000 --ice-interface csig0 --identity-dir \"$LAB/connector\" --no-stun --turn off"
       ],
       "runner": "pending",
-      "pending_reason": "local runtime flow-control integration pending",
+      "pending_reason": "automated max-stream flow-control lab harness not implemented; deterministic TCP/RTC flow-control tests cover contract portions",
       "requirements": ["feature-on mxcat binary with WebRTC", "controlled slow consumer"],
-      "skip_rules": ["skip until CLI/runtime integration"],
+      "skip_rules": ["skip until the automated runner harness for this case is implemented"],
       "existing_evidence": [
         "crates/mxcat-rtc/tests/webrtc_loopback.rs::slow_consumer_is_bounded_and_receives_every_frame_once_in_order",
         "crates/mxcat-tcp/tests/forward_tcp.rs::sending_respects_window_until_window_update",
@@ -309,9 +312,9 @@
         "mxcat --profile lab-c connect foo --bind 10.77.2.1:28080 --allow-from 10.77.2.2/32 --signaling direct --peer 10.77.0.1:19000 --identity-dir \"$LAB/connector\""
       ],
       "runner": "pending",
-      "pending_reason": "local runtime/CLI integration pending; IPv6 fixture availability differs by host",
+      "pending_reason": "automated IPv6 runner harness not implemented; IPv6 fixture availability differs by host and base policy tests cover contract portions",
       "requirements": ["feature-on mxcat binary", "IPv6-capable fixture for bracketed IPv6"],
-      "skip_rules": ["skip IPv6 cases on hosts with IPv6 disabled; skip until CLI/runtime integration"],
+      "skip_rules": ["skip IPv6 cases on hosts with IPv6 disabled; skip until the automated runner harness is implemented"],
       "existing_evidence": [
         "crates/mxcat-tcp/tests/endpoint_policy.rs::e01_role_and_selector_canonicalization",
         "crates/mxcat-tcp/tests/endpoint_policy.rs::e02_target_parsing_canonicalization_and_address_policy"
@@ -326,7 +329,7 @@
         "curl --noproxy '*' --fail --silent --show-error --max-time 5 --interface 10.77.2.2 http://10.77.2.1:28080/"
       ],
       "runner": "pending",
-      "pending_reason": "requires Runbook B namespaces or an approved private-IP lab plus final CLI/runtime integration; loopback source-list tests are intentionally invalid",
+      "pending_reason": "requires Runbook B namespaces or an approved private-IP lab plus an automated source-policy harness; loopback source-list tests are intentionally invalid",
       "requirements": ["feature-on mxcat binary with WebRTC", "Runbook B namespace lab"],
       "skip_rules": ["skip on hosts without namespace privileges, iproute2, or permitted private-IP lab"],
       "existing_evidence": [
@@ -343,9 +346,9 @@
         "mxcat --profile lab-c connect foo --bind 0.0.0.0:28080 --allow-from 10.77.2.2/32 --signaling direct --peer 10.77.0.1:19000 --identity-dir \"$LAB/connector\""
       ],
       "runner": "pending",
-      "pending_reason": "CLI/runtime integration pending; exact failure codes are implemented in base TCP policy tests",
+      "pending_reason": "automated source-filter lab harness not implemented; exact failure codes are implemented in base TCP policy tests",
       "requirements": ["feature-on mxcat binary", "private bind fixture"],
-      "skip_rules": ["skip until CLI/runtime integration"],
+      "skip_rules": ["skip until the automated runner harness for this case is implemented"],
       "existing_evidence": [
         "crates/mxcat-tcp/tests/endpoint_policy.rs",
         "crates/mxcat-cli/tests/args_contract.rs::allow_from_policy_is_enforced",
@@ -360,7 +363,7 @@
         "mxcat --profile lab-c connect foo --bind 10.77.2.1:28080 --allow-from 10.77.2.2/32 --signaling direct --peer 10.77.0.1:19000 --identity-dir \"$LAB/connector\""
       ],
       "runner": "pending",
-      "pending_reason": "requires real address removal in namespaces and final CLI/runtime integration",
+      "pending_reason": "requires real address removal in namespaces and an automated runner harness",
       "requirements": ["feature-on mxcat binary", "Runbook B namespace lab"],
       "skip_rules": ["skip without namespace network privileges"],
       "existing_evidence": [
@@ -419,9 +422,9 @@
         "mxcat --profile lab-a listen foo -p 18080 --multi --max-clients 2 --signaling direct --signal-bind 127.0.0.1:19000 --identity-dir \"$LAB/listener\""
       ],
       "runner": "pending",
-      "pending_reason": "requires multi-connector fixture and final CLI/runtime integration",
+      "pending_reason": "requires a multi-connector fixture and an automated runner harness",
       "requirements": ["feature-on mxcat binary", "fixture generated with --clients 2"],
-      "skip_rules": ["skip until CLI/runtime integration"],
+      "skip_rules": ["skip until the automated runner harness for this case is implemented"],
       "existing_evidence": [
         "crates/mxcat-local/tests/direct.rs::exclusive_busy_returns_retry_and_releases_after_close",
         "crates/mxcat-local/tests/direct.rs::multi_capacity_busy_and_fingerprint_revocation",
@@ -437,9 +440,9 @@
         "mxcat --profile lab-a listen foo -p 18080 --signaling direct --signal-bind 127.0.0.1:19000 --identity-dir \"$LAB/listener\" --turn matrix --relay-only"
       ],
       "runner": "pending",
-      "pending_reason": "policy-substitution core tests exist; final runtime/CLI rejection path pending",
+      "pending_reason": "automated policy-substitution lab harness not implemented; core policy tests and CLI L01 rejection checks cover contract portions",
       "requirements": ["feature-on mxcat binary"],
-      "skip_rules": ["skip until CLI/runtime integration; runner L01 checks STUN/TURN/relay-only rejection with LOCAL_POLICY_UNSUPPORTED"],
+      "skip_rules": ["skip when a feature-on binary is unavailable; runner L01 checks STUN/TURN/relay-only rejection with LOCAL_POLICY_UNSUPPORTED"],
       "existing_evidence": [
         "crates/mxcat-core/tests/local_signaling.rs::local_and_matrix_authorizers_cannot_cross_grant",
         "crates/mxcat-core/tests/local_signaling.rs::policy_method_substitution_is_rejected_without_weakening_matrix",
@@ -455,9 +458,9 @@
         "mxcat --profile lab-a listen foo -p 18080 --signaling direct --signal-bind 127.0.0.1:19000 --identity-dir \"$LAB/listener\""
       ],
       "runner": "pending",
-      "pending_reason": "transport framing and direct duplicate/cancel tests exist; final runtime blocked-write integration pending",
+      "pending_reason": "automated blocked-write lab harness not implemented; transport framing and direct duplicate/cancel tests cover contract portions",
       "requirements": ["feature-on mxcat binary", "fixture", "direct harness"],
-      "skip_rules": ["skip until CLI/runtime integration"],
+      "skip_rules": ["skip until the automated runner harness for this case is implemented"],
       "existing_evidence": [
         "crates/mxcat-protocol/tests/local_signal.rs::signal_frames_are_length_prefixed_bounded_and_reject_partial_or_malformed",
         "crates/mxcat-protocol/tests/local_signal.rs::incremental_decoder_handles_chunks_multiple_frames_and_partial_end",
@@ -474,9 +477,9 @@
         "mxcat --profile lab-a listen foo -p 18080 --signaling mdns --signal-interface eth0 --signal-port 0 --identity-dir \"$LAB/listener\""
       ],
       "runner": "pending",
-      "pending_reason": "requires multicast-capable link with deliberate multicast disablement plus final mDNS CLI integration",
+      "pending_reason": "requires a controlled multicast-capable link with deliberate multicast disablement; automated harness not implemented",
       "requirements": ["feature-on mxcat binary with mDNS", "eligible multicast private IPv4 interface"],
-      "skip_rules": ["skip when multicast interface/socket is unavailable or CLI/runtime integration is pending"],
+      "skip_rules": ["skip when a feature-on binary is unavailable or the multicast interface/socket is ineligible"],
       "existing_evidence": [
         "crates/mxcat-local/tests/mdns_fixture.rs::missing_interface_fails_with_interface_diagnostic_and_no_daemon_start",
         "crates/mxcat-local/tests/mdns_fixture.rs::scope_error_diagnostic_suggests_explicit_direct_mode",
@@ -492,9 +495,9 @@
         "mxcat --profile lab-a stop -n foo"
       ],
       "runner": "pending",
-      "pending_reason": "fixture cleanup is covered; 100-cycle runtime task/descriptor leak count requires final local runtime integration",
+      "pending_reason": "fixture cleanup is covered; 100-cycle runtime task/descriptor leak count needs an automated runner harness",
       "requirements": ["feature-on mxcat binary", "fixture", "process/descriptor accounting"],
-      "skip_rules": ["skip until CLI/runtime integration"],
+      "skip_rules": ["skip until the automated runner harness for this case is implemented"],
       "existing_evidence": [
         "runner FIXTURE cleanup removes only marked fixtures and restores a clean temporary root",
         "crates/mxcat-local/tests/direct.rs::listener_shutdown_cancels_sessions_and_releases_port"
@@ -511,7 +514,7 @@
       ],
       "runner": "mdns",
       "requirements": ["feature-on mxcat binary with mDNS", "eligible multicast-capable private IPv4 interface", "UDP 5353 multicast socket", "no conflicting Avahi scope"],
-      "skip_rules": ["skip when CLI/runtime is not integrated, multicast socket/interface is unavailable, or Avahi scope coexistence is not guaranteed"],
+      "skip_rules": ["skip when a feature-on binary is unavailable, the multicast socket/interface is ineligible, or Avahi scope coexistence is not guaranteed"],
       "evidence": "preflight reports availability; when available, one trusted service is discovered over interface-scoped mDNS with no target connection"
     },
     {
@@ -553,7 +556,7 @@
       ],
       "runner": "runbook_b",
       "requirements": ["Runbook B1/B2", "feature-on mxcat binary", "preloaded fixture"],
-      "skip_rules": ["skip when Runbook B privileges/tooling/CLI integration are unavailable or MXCAT_RUN_LOCAL_SIGNALING_NETNS is not enabled"],
+      "skip_rules": ["skip when Runbook B privileges/tooling/feature-on binary are unavailable or MXCAT_RUN_LOCAL_SIGNALING_NETNS is not enabled"],
       "evidence": "target, named service listener and shared application socket connector start without default routes or external STUN/TURN"
     },
     {
@@ -567,7 +570,7 @@
       ],
       "runner": "runbook_b",
       "requirements": ["Runbook B3 running", "curl", "feature-on mxcat binary with local status counters"],
-      "skip_rules": ["skip when Runbook B privileges/tooling/CLI integration are unavailable or MXCAT_RUN_LOCAL_SIGNALING_NETNS is not enabled"],
+      "skip_rules": ["skip when Runbook B privileges/tooling/feature-on binary are unavailable or MXCAT_RUN_LOCAL_SIGNALING_NETNS is not enabled"],
       "evidence": "permitted body matches byte for byte; denied source increments connector denial counter; OPEN attempts and target dials unchanged; no wildcard TCP listener"
     },
     {
@@ -580,7 +583,7 @@
       ],
       "runner": "runbook_b",
       "requirements": ["Runbook B3/B4", "Runbook B1", "feature-on mxcat binary"],
-      "skip_rules": ["skip when Runbook B privileges/tooling/CLI integration are unavailable or MXCAT_RUN_LOCAL_SIGNALING_NETNS is not enabled"],
+      "skip_rules": ["skip when Runbook B privileges/tooling/feature-on binary are unavailable or MXCAT_RUN_LOCAL_SIGNALING_NETNS is not enabled"],
       "evidence": "SOURCE_POLICY_REQUIRED, BIND_NOT_LOCAL, wildcard rejection, BIND_ADDRESS_REQUIRED, ADDRESS_IN_USE and restored /32 behavior recorded with exact codes"
     },
     {

@@ -402,7 +402,7 @@ jobs:
             echo "local-signaling feature is present in crates/mxcat-cli/Cargo.toml"
           else
             echo "present=false" >> "$GITHUB_OUTPUT"
-            message="SKIP: local-signaling CLI/runtime feature is not present in crates/mxcat-cli/Cargo.toml at this revision; feature-on build, direct loopback, and mDNS integration remain pending"
+            message="SKIP: local-signaling feature is not present in crates/mxcat-cli/Cargo.toml at this revision"
             echo "$message"
             echo "$message" >> "$GITHUB_STEP_SUMMARY"
             echo "::notice title=Local signaling feature-on SKIPPED::$message"
@@ -412,13 +412,7 @@ jobs:
         run: |
           cargo build -p mxcat-cli --features local-signaling --locked --offline --bin mxcat
           cargo test -p mxcat-cli --features local-signaling --locked --offline
-          for target in local_direct local_tcp; do
-            if [ -f "crates/mxcat-cli/tests/$target.rs" ]; then
-              cargo test -p mxcat-cli --features local-signaling --locked --offline --test "$target"
-            else
-              echo "::notice title=Local signaling test target missing::SKIP cargo test --test $target: target file is not present at this revision"
-            fi
-          done
+          cargo test -p mxcat-runtime --features local-signaling,webrtc-backend --locked --offline --test local_signaling --test local_signaling_off
       - name: Run direct loopback test matrix
         if: steps.feature.outputs.present == 'true'
         run: |
@@ -460,7 +454,7 @@ jobs:
             echo "present=true" >> "$GITHUB_OUTPUT"
           else
             echo "present=false" >> "$GITHUB_OUTPUT"
-            message="SKIP: local-signaling CLI/runtime mDNS integration is not present at this revision; socket-gated mDNS smoke remains pending"
+            message="SKIP: local-signaling feature is not present in crates/mxcat-cli/Cargo.toml at this revision; socket-gated mDNS smoke requires a feature-on build"
             echo "$message"
             echo "$message" >> "$GITHUB_STEP_SUMMARY"
             echo "::notice title=Local signaling mDNS SKIPPED::$message"

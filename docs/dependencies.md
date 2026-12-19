@@ -116,9 +116,9 @@ backend is introduced. The repository's disposable OpenSSL fixture scripts
 under `tests/local-signaling/` generate keys and certificates only at runtime
 under temporary directories and commit no key material. Local modes reject
 inherited Matrix STUN/TURN defaults, and no Matrix credential or public
-infrastructure lookup is needed. The `mxcat-cli` `local-signaling` feature
-and runtime wiring remain pending separate integration; test and CI
-infrastructure is documented in [Local signaling](local-signaling.md).
+infrastructure lookup is needed. The default-off `mxcat-cli` `local-signaling` feature enables
+`mxcat-runtime/local-signaling` and wires the local CLI/runtime tests and CI
+jobs documented in [Local signaling](local-signaling.md).
 
 ### Matrix SDK
 
@@ -556,16 +556,17 @@ runs validation from the workspace root:
   the separate `fuzz/` workspace.
 - `local-signaling-off`: Linux feature-off build, fixture/A1/feature-off
   rejection harness, locked/offline local crate tests, and sanitized summary.
-- `local-signaling-on`: Linux feature-on detection/build/tests and direct
-  loopback matrix; emits an explicit SKIP summary when the CLI/runtime
-  `local-signaling` feature is absent.
+- `local-signaling-on`: Linux feature-on detection/build/tests (`mxcat-cli`
+  and runtime local-signaling integration tests) and direct loopback matrix;
+  emits an explicit SKIP summary only when the `local-signaling` feature is
+  absent at the revision.
 - `local-signaling-mdns`: `mxcat-local --features mdns` tests and a
   socket-gated mDNS smoke with explicit SKIP when multicast/interface/Avahi
-  scope or CLI integration is unavailable.
+  scope or a feature-on binary is unavailable.
 - `local-signaling-netns` and `local-signaling-podman`: isolated Runbook B/C
   skeleton jobs, disabled by default and gated by repository variables with
   explicit SKIP reasons for missing privileges, tools, pinned image digests,
-  or CLI integration.
+  or a feature-on binary.
 
 ### Linux arm64 cross-build and protocol fuzzing
 

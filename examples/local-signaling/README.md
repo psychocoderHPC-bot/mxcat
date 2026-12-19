@@ -12,13 +12,16 @@ production keys, or a personal LAN.
 
 ## Status
 
-`mxcat-core`, `mxcat-protocol`, `mxcat-local`, and `mxcat-rtc` implement the
-local signaling specification types, identities, mutual TLS transport,
-bounded framing, direct listener/client, optional mDNS adapter, and strict
-local ICE policy. The `mxcat-cli` `--signaling` options and runtime wiring are
-still pending separate integration. The commands below are the target syntax
-from the specification and are not available in the current default binary;
-the default build rejects them because the feature is absent. See
+`mxcat-core`, `mxcat-protocol`, `mxcat-local`, `mxcat-rtc`, `mxcat-runtime`,
+and `mxcat-cli` implement the local signaling specification types, identities,
+mutual TLS transport, bounded framing, direct listener/client, optional mDNS
+adapter, strict local ICE policy, and feature-gated CLI/runtime wiring. The
+commands below require a test binary built with the default-off
+`local-signaling` Cargo feature (`cargo build -p mxcat-cli --features
+local-signaling`); the default build rejects local commands clearly because
+the feature is absent, and Matrix remains the default. Public CLI direct
+listeners require an explicit nonzero signaling port; port zero and the
+loopback test harness are daemon-internal only. See
 [`docs/local-signaling.md`](../../docs/local-signaling.md) for the complete
 matrix, limitations, and certificate lifecycle.
 
@@ -39,7 +42,7 @@ key is removed after issuance. Remove the fixture when done:
 tests/local-signaling/cleanup-fixture.sh "$LAB"
 ```
 
-## Direct loopback discovery (pending CLI integration)
+## Direct loopback discovery (feature-on binary)
 
 The listener below is discovery-only: it has no `--ice-interface`, so it can
 answer discovery but reserves no WebRTC session and returns
@@ -64,7 +67,7 @@ peer. Loopback direct discovery tests authentication, framing, and discovery;
 it does not certify a real WebRTC path because RFC 8445 excludes loopback ICE
 candidates.
 
-## mDNS (pending CLI integration)
+## mDNS (eligible private interface required)
 
 mDNS needs an eligible multicast-capable private IPv4 interface and a usable
 interface-scoped multicast socket:

@@ -9,8 +9,8 @@ mxcat keeps Matrix as the default signaling backend. The local signaling
 feature adds explicit `direct` and `mdns` modes for building and testing the
 forwarding engine on an isolated network before creating a Matrix account.
 This page describes the implemented transport and RTC policy APIs, the
-specified CLI contract, the disposable certificate fixture, the test matrix,
-and the pending CLI/runtime integration.
+implemented feature-gated CLI and runtime integration, the disposable
+certificate fixture, and the test matrix.
 
 The specification for the feature is the companion `signaling.md` document
 and `mxcat-design.md` 2.2. The matrix and runbook identifiers used here
@@ -25,13 +25,18 @@ and `mxcat-design.md` 2.2. The matrix and runbook identifiers used here
 | Direct mTLS transport | Implemented | `mxcat-local` implements identity directory validation, rustls mutual TLS with client/server EKU and SAN checks, bounded frames, `DirectListener`, `DirectClient`, five-second TLS deadline, bounded retry backoff, sessions, revocation by fingerprint, and cleanup. |
 | mDNS adapter | Implemented behind `mdns` | Linux `mxcat-local::mdns` advertises `_mxcat._tcp.local.` with random instance/host labels, TXT `v=1`, actual SRV port, interface scoping, untrusted candidate collection, fresh mTLS probes, ambiguity handling, and read-only Avahi detection. |
 | Strict local RTC policy | Implemented | `mxcat-rtc` has host-only, no-STUN/no-TURN/no-relay-only policy, selected-interface UDP binding, local/remote candidate filtering, selected-pair validation, PRFLX detection, and selected-pair evidence. |
-| CLI flags and runtime engine wiring | Pending separate integration | The `mxcat-cli` `--signaling` flags, local runtime job/status counters, and the proposed `mxcat-cli` `local-signaling` Cargo feature are not wired in this branch. A default feature-off binary rejects these commands. |
-| Test infrastructure | This workstream | `tests/local-signaling/` contains the disposable OpenSSL fixture, mTLS/ALPN self-check, A1 preflight, feature-off rejection harness, mDNS preflight, and structured PASS/FAIL/SKIP runner. |
+| CLI flags and runtime engine wiring | Implemented behind `local-signaling` | `mxcat-cli` exposes `--signaling`, local endpoint/identity/timeout flags, the `local-signaling` Cargo feature (off by default), local IPC requests, owner-only and observer status/output fields, completions, and man-page entries. `mxcat-runtime` implements local jobs, discovery, configured timings, bounded discovery-only admission, READY redaction, and mandatory `signaling.local.v1`. The default feature-off binary and daemon reject local commands before daemon state. |
+| Test infrastructure | Implemented | `tests/local-signaling/` contains the disposable OpenSSL fixture, mTLS/ALPN self-check, A1 preflight, feature-off rejection harness, mDNS preflight, and structured PASS/FAIL/SKIP runner. |
 
-The fixture self-check and A1 preflight have been executed locally. The CLI
-cases in the matrix report SKIP with a reason until the CLI/runtime
-integration lands. The namespace and Podman runbooks remain isolated,
-gated operator jobs with explicit SKIP rules.
+The fixture self-check, A1 preflight, feature-off rejection, and direct
+loopback discovery cases are exercised with disposable fixtures and isolated
+profiles. The CLI direct loopback harness uses explicit nonzero signaling
+ports; production validation rejects client test-harness fields, port zero,
+and loopback ICE interfaces, while in-process runtime tests use the hidden
+daemon test harness. The namespace and Podman runbooks remain isolated,
+gated operator jobs with explicit SKIP rules; mDNS runtime discovery requires
+an eligible multicast-capable private IPv4 interface and is skipped when
+unavailable.
 
 ## Matrix remains the default
 
@@ -59,13 +64,13 @@ optional `mdns` feature is Linux-only and enables `mdns-sd = 0.23.1`; the
 crate carries rustls, tokio-rustls, rustls-pki-types, x509-parser, sha2, and
 nix for identity and direct transport support. No Go component is required.
 
-The proposed Linux test build uses a separate `local-signaling` Cargo feature
-on `mxcat-cli`, with cached dependencies and offline Cargo commands:
+The Linux test build uses a `local-signaling` Cargo feature on `mxcat-cli`
+that enables `mxcat-runtime/local-signaling`. The feature is off by default:
 
 ```bash
 cargo test --workspace --locked --offline
-cargo test -p mxcat-cli --features local-signaling --locked --offline --test local_direct
-cargo test -p mxcat-cli --features local-signaling --locked --offline --test local_tcp
+cargo test -p mxcat-cli --features local-signaling --locked --offline
+cargo test -p mxcat-runtime --features local-signaling,webrtc-backend --locked --offline
 cargo build -p mxcat-cli --features local-signaling --locked --offline --bin mxcat
 ```
 
@@ -81,7 +86,7 @@ CI preserves the existing `stable`, `minimum-rust`, `all-features`,
 | Job | Behavior |
 |---|---|
 | `local-signaling-off` | Builds the default feature-off binary, runs fixture/A1/feature-off rejection checks, and tests `mxcat-core`, `mxcat-protocol`, `mxcat-local`, and `mxcat-rtc` with `--locked --offline`. |
-| `local-signaling-on` | Detects the `local-signaling` CLI feature. When present, builds and tests the feature-on binary, runs `local_direct`/`local_tcp` test targets if present, and runs the loopback matrix. When absent, records an explicit SKIP notice and summary instead of claiming feature-on coverage. |
+| `local-signaling-on` | Detects the `local-signaling` CLI feature. When present, builds the feature-on binary, runs the feature-on `mxcat-cli` tests and runtime local-signaling integration tests, and runs the direct loopback matrix with `--require-cli`. When absent, records an explicit SKIP notice and summary instead of claiming feature-on coverage. |
 | `local-signaling-mdns` | Tests `mxcat-local --features mdns`; when CLI mDNS flags are present, runs the socket-gated mDNS smoke. Missing multicast socket, interface, or unverified Avahi scope records SKIP with the preflight reason. |
 | `local-signaling-netns` | Isolated Runbook B job. Disabled by default on shared runners; gated by repository variable `MXCAT_RUN_LOCAL_SIGNALING_NETNS=1` on an approved disposable Linux VM/runner with sudo, iproute2, util-linux, curl, Python 3, OpenSSL, and a feature-on binary. Missing prerequisites record explicit SKIP. |
 | `local-signaling-podman` | Isolated Runbook C job. Disabled by default; gated by `MXCAT_RUN_LOCAL_SIGNALING_PODMAN=1` with rootless Podman and preloaded pinned image digests. Missing Podman, rootless DNS networking, or image digests record explicit SKIP. |
@@ -90,15 +95,22 @@ No new job requests Matrix credentials or contacts STUN, TURN, or public DNS.
 
 ## Command-line contract
 
-The following options are specified for the pending CLI/runtime integration.
-Invalid combinations must be rejected before socket creation.
+The following options are implemented by the feature-gated CLI and runtime.
+Invalid combinations are rejected before socket creation or daemon state.
+A build without the `local-signaling` Cargo feature parses local flags, then
+rejects local commands with `LOCAL_SIGNALING_UNSUPPORTED` (exit 10) before
+configuration resolution, daemon socket creation, store access, or Matrix
+credentials. A feature-on CLI probes the daemon with `ping`, verifies the
+mandatory `signaling.local.v1` capability before issuing any local request,
+and reconnects once if the daemon closed the connection after a protocol or
+feature rejection. The daemon closes the connection after `UNSUPPORTED_FEATURE`.
 
 | Option | Applies to | Meaning |
 |---|---|---|
 | `--signaling matrix` | `listen`, `connect`, `discover` | Default Matrix backend with existing approval, STUN, and optional TURN rules. |
 | `--signaling direct` | `listen`, `connect`, `discover` | Explicit signaling endpoint. Never browses multicast. |
 | `--signaling mdns` | `listen`, `connect`, `discover` | Interface-scoped DNS-SD discovery followed by authenticated direct signaling. |
-| `--signal-bind IP:PORT` | Direct listener | Required numeric loopback or permitted private address. Port `0` is allowed for a test harness that consumes the actual bound address. |
+| `--signal-bind IP:PORT` | Direct listener | Required numeric loopback or permitted private address with a nonzero port. The public CLI rejects port `0` with `INVALID_SPEC`; the ephemeral-port test harness is daemon-internal and not exposed over IPC or CLI. |
 | `--peer IP:PORT` | Direct connector or discover | Required numeric unicast endpoint with a nonzero port. It is a signaling endpoint, never an application destination. |
 | `--signal-interface IFNAME` | mDNS listener, connector, discover | Required local multicast-capable interface. V1 selects one eligible private IPv4 address and refuses ambiguity. |
 | `--signal-port PORT` | mDNS listener | Default `0`. mxcat binds the signaling socket first and advertises the actual bound port. |
@@ -250,8 +262,9 @@ and starts accepting with a fresh listener generation. The direct transport
 defaults include 16 pending handshakes, 16 established sessions, a 30-second
 grant handshake limit, 20-second heartbeat, 120-second lease timeout, and
 5-second busy retry. It rejects wildcard, broadcast, multicast, public, and
-zero-port peer endpoints; port zero is permitted only on a listener bind for
-a harness that consumes the actual bound port. Discovery returns one trusted
+zero-port endpoints; port zero on a direct listener bind is accepted only by
+the daemon-internal test-harness policy, never by production validation or
+the public CLI. Discovery returns one trusted
 offer without reserving capacity or connecting to the target. Connect
 authenticates, discovers the exact service, reserves, receives a grant bound
 to the authenticated fingerprint, and returns a session channel. Transient
@@ -311,8 +324,10 @@ policy:
   family filters, fail before session creation with
   `LOCAL_POLICY_UNSUPPORTED`.
 - Production local policies reject loopback interfaces and loopback CIDRs.
-  Loopback is available only through the explicit test-only constructor and
-  adapter flag. Because RFC 8445 section 5.1.1.1 excludes loopback from host
+  Loopback RTC is available only through the daemon-internal
+  `DaemonConfig::with_local_test_harness` test policy used by in-process
+  runtime tests and the explicit RTC test-only constructor; production IPC
+  requests cannot enable it. Because RFC 8445 section 5.1.1.1 excludes loopback from host
   ICE candidates, loopback cannot certify the real WebRTC path. Loopback can
   test TCP behavior, authentication, framing, and the signaling state machine;
   a same-host permitted private interface can test a real host ICE pair.
@@ -350,11 +365,12 @@ each other's methods, and a local principal never fabricates a Matrix device
 ID. Stronger mandatory service policy is preserved or rejected, never lowered
 by precedence.
 
-The pending CLI/runtime integration must expose owner-only `status --json`
-fields for backend, authenticated principal kind, signaling endpoint,
-selected ICE pair types and interfaces, effective TCP bind, session count,
-accepted and denied counts, OPEN attempts, and target dial attempts. Local and
-remote addresses appear only in authorized local diagnostics. Harness
+The runtime and CLI expose owner-only `status --json` fields for backend,
+authenticated principal kind, signaling endpoint/port, selected ICE pair
+types and interfaces, effective TCP bind, session count, accepted and denied
+counts, OPEN attempts, and target dial attempts. Local and remote addresses
+appear only in authorized owner diagnostics; observer connections and events
+omit address-bearing owner fields, including a redacted READY event. Harness
 artifacts must exclude private keys, secret material, raw SDP, credential
 files, and user traffic. A sample merged schema from the specification is
 illustrative rather than an observed run:
@@ -373,8 +389,10 @@ illustrative rather than an observed run:
 }
 ```
 
-Until the runtime integration lands, these local status fields are specified
-and pending; the default release-binary status remains the Matrix job schema.
+Local jobs extend the schema-1 output with these optional fields while
+Matrix job objects and events remain unchanged and omit them. Discovery
+offers include explicit `principal_kind` and `principal_fingerprint` fields
+while keeping the legacy `device` field as the authenticated listener SAN.
 
 ## Runbooks and exact syntax
 
@@ -501,9 +519,9 @@ set, OS, tool versions, host capability facts, and per-case `status`
 | `FIXTURE` | `fixture-selftest.py` | PASS locally; one-day identities, modes, mTLS ALPN, negative identities, cleanup. |
 | `A1` | `a1_tcp_preflight.py` | PASS locally. |
 | `OFF1` | `feature-off-rejection.py` | Requires a feature-off binary; CI `local-signaling-off` executes it. Rejects local commands with exit 2 or 10, clear diagnostic, no socket/credentials/Matrix state. |
-| `A2`, `L01`, `L04`, `L07` | Direct loopback CLI harness in `run_matrix.py` | Implemented; SKIP until a feature-on binary exposes `--signaling`, or run with `--require-cli`. Checks discovery, invalid combinations, negative identities, port zero, and occupied port. |
-| `L02`, `L03`, `L05`, `L06`, `L08`-`L24` | Deterministic crate tests listed in `test-matrix.json`; CLI/runtime harness pending | SKIP with explicit pending reason; existing `mxcat-core`, `mxcat-protocol`, `mxcat-local`, `mxcat-rtc`, `mxcat-tcp`, and runtime tests cover contract portions. |
-| `MDNS` | `mdns_preflight.py` plus socket-gated smoke | SKIP when CLI integration is missing or UDP 5353/eligible interface/Avahi scope is unavailable; preflight records loopback socket feasibility separately. |
+| `A2`, `L01`, `L04`, `L07` | Direct loopback CLI harness in `run_matrix.py` | Implemented; runs with a feature-on binary and explicit nonzero signaling ports, or SKIPs when the supplied binary lacks `--signaling` (FAIL with `--require-cli`). Checks discovery, invalid combinations and port-zero rejection (`INVALID_SPEC`), negative identities, explicit port publication, and occupied port failure. |
+| `L02`, `L03`, `L05`, `L06`, `L08`-`L24` | Deterministic crate and runtime tests listed in `test-matrix.json`; additional operator harness pending | SKIP with explicit reason when the automated runner for a case is not implemented or the required private-IP/mDNS capability is unavailable; `mxcat-core`, `mxcat-protocol`, `mxcat-local`, `mxcat-rtc`, `mxcat-tcp`, `mxcat-runtime`, and `mxcat-cli` tests cover contract portions. |
+| `MDNS` | `mdns_preflight.py` plus socket-gated smoke | Runs only when the feature-on CLI is present and UDP 5353 with an eligible multicast-capable private IPv4 interface and verified Avahi scope are available; otherwise SKIP with the preflight reason. Preflight records loopback socket feasibility separately. |
 | `B1`-`B7` | Gated Runbook B preflight | SKIP by default; explicit reason for disabled isolated runner or missing sudo/iproute2/util-linux/curl/OpenSSL/binary. |
 | `C1`-`C6` | Gated Runbook C preflight | SKIP by default; explicit reason for missing rootless Podman, pinned image digests, DNS support, or binary. |
 
@@ -524,10 +542,17 @@ The validation environment has known constraints that determine SKIP outcomes:
   blocks user namespaces; user namespace testing on `hal` has only loopback.
 - The RTC loopback pair test accepts either validated host-pair evidence or a
   typed PRFLX rejection and teardown; it does not certify a private-IP path.
-- Private-IP namespace lab, Podman lab, mDNS CLI discovery, and local
-  signaling CLI/runtime integration remain pending separate work. No public
-  STUN or TURN service is contacted, no public DNS infrastructure lookup is
-  allowed, and no Matrix-free result is claimed as live Matrix verification.
+- Direct loopback discovery, feature-off rejection, fixture self-check, and
+  invalid CLI policy paths are exercised in automated tests. Same-host
+  private-IP CLI direct listen/connect was exercised on `hal` `eth0`
+  (`172.17.0.4`) with explicit nonzero ports, isolated disposable profiles,
+  and a disposable fixture: an 118,784-byte transfer matched SHA-256 with
+  selected host/host pair evidence on `eth0` and zero Matrix credential or
+  approval state. Private-IP namespace lab, Podman lab, and real mDNS CLI
+  discovery remain gated or pending execution on suitable isolated runners.
+  No public STUN or TURN service is contacted, no public DNS infrastructure
+  lookup is allowed, and no Matrix-free result is claimed as live Matrix
+  verification.
 - Android, TOTP, and the original Matrix release gates remain unchanged.
 
 ## Status fields and evidence rules
@@ -555,7 +580,8 @@ credentials, or application traffic.
 | `Expired`, `WrongExtendedKeyUsage`, `SanMismatch`, TLS handshake failure | Check wall clock, role EKU, peer-name list, DNS SAN, and that both peers trust the same disposable CA. Create a new fixture generation after changing CA or identities. |
 | ALPN mismatch | Both sides must negotiate `mxcat-signal/1`; do not terminate the signaling stream with a generic TLS proxy. |
 | `StaleInstance`, `Busy`, `ADDRESS_IN_USE`, `BIND_NOT_LOCAL`, `SOURCE_POLICY_REQUIRED` | Restart the listener for a new generation, wait or use `--multi`, select an available local port, or follow the base bind/source policy. Do not fall back to a wildcard or raw TCP bridge. |
-| Feature-off rejection / unknown `--signaling` | The binary was built without the local-signaling CLI feature, or the CLI/runtime integration is not present. Use a feature-on test build for local modes; the default Matrix workflow is unchanged. |
+| Feature-off rejection / unknown `--signaling` | The binary was built without the `local-signaling` CLI feature, or the daemon does not advertise `signaling.local.v1`. Rebuild both with the feature for local modes; the default Matrix workflow is unchanged. |
+| `INVALID_SPEC` on `--signal-bind` | The direct listener bind used port `0` or an invalid local specification. Public CLI signaling binds require an explicit nonzero port; port-zero and loopback test-harness allowances are daemon-internal only. |
 | Unexpected credentials, daemon socket, or keys in artifacts | Treat as a test failure. Use isolated private profiles, never place keys on command lines, remove generated fixtures with `cleanup-fixture.sh`, and sanitize CI output. |
 
 ## References

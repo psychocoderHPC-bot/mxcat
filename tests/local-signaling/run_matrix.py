@@ -6,9 +6,10 @@
 Maps signaling.md A1/A2, L01-L24 and the B/C runbooks to PASS, FAIL or SKIP
 with explicit reasons. It records binary revision, feature set, OS and tool
 versions in sanitized JSON. Direct loopback CLI cases run when a feature-on
-mxcat binary is supplied; otherwise they SKIP until final CLI/runtime
-integration. Privileged Runbook B/C jobs remain isolated and SKIP with a
-reason unless explicitly enabled on a capable disposable runner.
+mxcat binary is supplied; otherwise they SKIP with an explicit missing-feature
+reason (or FAIL under --require-cli). Privileged Runbook B/C jobs remain
+isolated and SKIP with a reason unless explicitly enabled on a capable
+disposable runner.
 """
 
 from __future__ import annotations
@@ -178,7 +179,7 @@ def detect_cli(binary: Path | None) -> tuple[bool, str]:
         return False, f"cannot query binary help: {exc}"
     if result.returncode == 0 and "--signaling" in result.stdout:
         return True, ""
-    return False, "binary help lacks --signaling (local-signaling CLI/runtime integration pending)"
+    return False, "binary help lacks --signaling (build mxcat-cli with --features local-signaling)"
 
 
 def detect_mdns_cli(binary: Path | None) -> tuple[bool, str]:
@@ -192,7 +193,7 @@ def detect_mdns_cli(binary: Path | None) -> tuple[bool, str]:
         return False, f"cannot query discover help: {exc}"
     if result.returncode == 0 and "--signal-interface" in result.stdout:
         return True, ""
-    return False, "discover help lacks --signal-interface (mDNS CLI integration pending)"
+    return False, "discover help lacks --signal-interface (build mxcat-cli with --features local-signaling)"
 
 
 def parse_signal_port(value: Any) -> int | None:
@@ -497,16 +498,19 @@ def run_direct_a2(binary: Path | None, fixture: Path | None, tmp: Path, require_
     handles: list[Any] = []
     failures: list[str] = []
     try:
+        signal_port = free_loopback_port()
         proc, out_path, err_path, out_h, err_h = start_listener(
             binary, lab_a, "lab-a",
             ["listen", "foo", "-p", str(target.port), "--signaling", "direct",
-             "--signal-bind", "127.0.0.1:0", "--identity-dir", str(fixture / "listener"), "--json"],
+             "--signal-bind", f"127.0.0.1:{signal_port}", "--identity-dir", str(fixture / "listener"), "--json"],
             tmp / "logs-a2",
         )
         handles = [out_h, err_h]
         port, wait_reason = wait_for_signal_port(binary, lab_a, "lab-a", proc, err_path)
         if port is None:
             return "FAIL", wait_reason, None
+        if port != signal_port:
+            return "FAIL", f"listener published signaling port {port}, expected explicit port {signal_port}", None
         discovery = run_profile(
             binary, lab_b, "lab-b",
             ["discover", "foo", "--signaling", "direct", "--peer", f"127.0.0.1:{port}",
@@ -581,6 +585,9 @@ def run_direct_l01(binary: Path | None, fixture: Path | None, tmp: Path, require
         ("wildcard-bind", ["listen", "foo", "-p", "18080", "--signaling", "direct",
                            "--signal-bind", "0.0.0.0:19000", "--identity-dir", str(listener)],
          ["wildcard", "unspecified", "loopback", "private", "invalid", "rejected", "endpoint"]),
+        ("zero-signal-bind-port", ["listen", "foo", "-p", "18080", "--signaling", "direct",
+                                   "--signal-bind", "127.0.0.1:0", "--identity-dir", str(listener)],
+         ["INVALID_SPEC", "port 0", "test harness", "nonzero"]),
         ("multicast-peer", ["connect", "foo", "--signaling", "direct", "--peer", "224.0.0.251:19000",
                             "--identity-dir", str(connector)],
          ["multicast", "invalid", "rejected", "endpoint"]),
@@ -642,16 +649,19 @@ def run_direct_l04(binary: Path | None, fixture: Path | None, tmp: Path, require
     proc = None
     handles: list[Any] = []
     try:
+        signal_port = free_loopback_port()
         proc, _, err_path, out_h, err_h = start_listener(
             binary, lab_a, "lab-a",
             ["listen", "foo", "-p", str(target.port), "--signaling", "direct",
-             "--signal-bind", "127.0.0.1:0", "--identity-dir", str(fixture / "listener"), "--json"],
+             "--signal-bind", f"127.0.0.1:{signal_port}", "--identity-dir", str(fixture / "listener"), "--json"],
             tmp / "logs-l04",
         )
         handles = [out_h, err_h]
         port, wait_reason = wait_for_signal_port(binary, lab_a, "lab-a", proc, err_path)
         if port is None:
             return "FAIL", wait_reason, None
+        if port != signal_port:
+            return "FAIL", f"listener published signaling port {port}, expected explicit port {signal_port}", None
         failures = run_direct_negative_loop(binary, fixture, profiles, tmp / "logs-l04", target, port, True)
         if failures:
             return "FAIL", "; ".join(failures)[:800], {"target_connections": target.count}
@@ -668,32 +678,54 @@ def run_direct_l07(binary: Path | None, fixture: Path | None, tmp: Path, require
         return ("FAIL" if require_cli else "SKIP"), reason, None
     assert binary is not None and fixture is not None
     profiles = tmp / "profiles-l07"
-    lab_a = make_profile_root(profiles, "lab-bind-zero")
     failures: list[str] = []
+    target = CountingServer()
+    # Public CLI must reject direct signaling port zero before creating daemon state.
+    zero_root = make_profile_root(profiles, "lab-bind-zero")
+    zero = run_profile(
+        binary, zero_root, "lab-a",
+        ["listen", "foo", "-p", str(target.port), "--signaling", "direct",
+         "--signal-bind", "127.0.0.1:0", "--identity-dir", str(fixture / "listener"), "--json"],
+        timeout=10.0,
+    )
+    zero_combined = f"{zero['stdout']}\n{zero['stderr']}"
+    if zero["timed_out"]:
+        failures.append("port zero listen timed out")
+    elif zero["returncode"] != 2:
+        failures.append(f"port zero listen expected exit 2, got {zero['returncode']}: {first_line(zero_combined)}")
+    elif not any(token.lower() in zero_combined.lower() for token in ("invalid_spec", "port 0", "test harness", "nonzero")):
+        failures.append(f"port zero diagnostic unclear: {first_line(zero_combined)}")
+    zero_leaks = [str(p.relative_to(zero_root)) for p in zero_root.rglob("*") if p.name in {"daemon.sock", "credentials.enc"}]
+    if zero_leaks:
+        failures.append(f"port zero rejection created daemon state: {zero_leaks}")
+
+    # Explicit nonzero port is accepted and published in status.
+    explicit_port = free_loopback_port()
+    lab_a = make_profile_root(profiles, "lab-explicit")
     proc = None
     handles: list[Any] = []
-    target = CountingServer()
+    assigned_port: int | None = None
     try:
         proc, _, err_path, out_h, err_h = start_listener(
             binary, lab_a, "lab-a",
             ["listen", "foo", "-p", str(target.port), "--signaling", "direct",
-             "--signal-bind", "127.0.0.1:0", "--identity-dir", str(fixture / "listener"), "--json"],
+             "--signal-bind", f"127.0.0.1:{explicit_port}", "--identity-dir", str(fixture / "listener"), "--json"],
             tmp / "logs-l07",
         )
         handles = [out_h, err_h]
-        port, wait_reason = wait_for_signal_port(binary, lab_a, "lab-a", proc, err_path)
-        if port is None:
+        assigned_port, wait_reason = wait_for_signal_port(binary, lab_a, "lab-a", proc, err_path)
+        if assigned_port is None:
             failures.append(wait_reason)
-        elif port == 0 or not (1 <= port < 65536):
-            failures.append(f"listener did not publish a valid OS-assigned port: {port}")
+        elif assigned_port != explicit_port:
+            failures.append(f"listener published port {assigned_port}, expected explicit port {explicit_port}")
         stop_listener(binary, lab_a, "lab-a", "foo", proc, handles)
         proc = None
         handles = []
     finally:
         if proc is not None:
             stop_listener(binary, lab_a, "lab-a", "foo", proc, handles)
-        target.close()
     occupied = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    occupied_port = None
     try:
         occupied.bind(("127.0.0.1", 0))
         occupied.listen(1)
@@ -714,9 +746,10 @@ def run_direct_l07(binary: Path | None, fixture: Path | None, tmp: Path, require
             failures.append(f"occupied signaling port diagnostic unclear: {first_line(combined)}")
     finally:
         occupied.close()
+        target.close()
     if failures:
         return "FAIL", "; ".join(failures)[:800], None
-    return "PASS", "port zero publishes the actual assigned port; occupied signaling port fails predictably", {"assigned_port": port, "occupied_port": occupied_port}
+    return "PASS", "port zero rejected by CLI validation before state; explicit port published in status; occupied signaling port fails predictably", {"assigned_port": assigned_port, "occupied_port": occupied_port}
 
 
 def run_mdns(binary: Path | None, fixture: Path | None, tmp: Path, require_cli: bool, args: argparse.Namespace) -> tuple[str, str, Any]:

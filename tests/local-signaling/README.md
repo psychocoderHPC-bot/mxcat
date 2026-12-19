@@ -10,10 +10,11 @@ test-matrix runner for the local (Matrix-free) signaling work described in
 `signaling.md` and
 [`docs/local-signaling.md`](../../docs/local-signaling.md). The production
 crates `mxcat-core`, `mxcat-protocol`, `mxcat-local`, and `mxcat-rtc` own the
-implemented transport, identity, framing, and RTC policy APIs. The `mxcat-cli`
-and `mxcat-runtime` local signaling integration is a separate workstream; CLI
-cases in the matrix report SKIP with an explicit reason until that integration
-lands.
+implemented transport, identity, framing, and RTC policy APIs. The
+`mxcat-cli` and `mxcat-runtime` local signaling integration is implemented
+behind the default-off `local-signaling` Cargo feature; CLI cases run when a
+feature-on binary is supplied and SKIP with an explicit reason when the
+supplied binary lacks `--signaling` (or FAIL with `--require-cli`).
 
 No private keys, certificates, or credentials are stored in this repository.
 The fixture generator creates everything at runtime under a private temporary
@@ -87,9 +88,8 @@ checks that no `daemon.sock`, `credentials.enc`, or approval file appears.
 
 ## Direct loopback and mDNS checks
 
-After the local signaling CLI/runtime integration provides the
-`--signaling` options from signaling.md section 3, build a feature-on binary
-and run the direct loopback suite:
+Build a feature-on binary with the `local-signaling` feature and run the
+direct loopback suite:
 
 ```bash
 cargo build -p mxcat-cli --features local-signaling --locked --offline --bin mxcat
@@ -97,13 +97,15 @@ scripts/local-signaling-matrix.sh --suite direct --bin ./target/debug/mxcat \
   --bin-off ./target/debug/mxcat-default --require-cli
 ```
 
-The direct harness starts a counting loopback target, launches a direct
-listener on `127.0.0.1:0`, reads the assigned signaling port from
-`status --json`, runs authenticated discovery with a separate connector
-profile, checks negative identities, verifies that reservation without
-`--ice-interface` returns `ICE_INTERFACE_REQUIRED`, and verifies that
-discovery does not reserve the exclusive slot. It asserts zero target
-connections and zero Matrix credential files.
+The direct harness starts a counting loopback target, launches a discovery
+listener on an explicit nonzero `127.0.0.1:<port>`, verifies the published
+signaling port through `status --json`, runs authenticated discovery with a
+separate connector profile, checks negative identities, verifies that
+reservation without `--ice-interface` returns `ICE_INTERFACE_REQUIRED`, and
+verifies that discovery does not reserve the exclusive slot. It also checks
+that public CLI signaling port zero is rejected with `INVALID_SPEC` before
+creating daemon state. It asserts zero target connections and zero Matrix
+credential files.
 
 The mDNS job runs `mdns_preflight.py` first and executes the smoke only on a
 host with an eligible multicast-capable private IPv4 interface, a usable UDP
@@ -111,9 +113,10 @@ host with an eligible multicast-capable private IPv4 interface, a usable UDP
 reports SKIP with the preflight reason. Loopback socket multicast can be
 feasible while mxcat mDNS still requires an eligible private interface.
 
-Until the CLI/runtime work merges, direct and mDNS CLI cases return SKIP with
-the reason `local-signaling CLI/runtime integration pending`; fixture, A1, and
-feature-off checks still execute.
+When no feature-on binary is supplied or the supplied binary lacks
+`--signaling`, direct and mDNS CLI cases SKIP with an explicit reason; with
+`--require-cli` a missing feature-on CLI is a FAIL. Fixture, A1, and
+feature-off checks still execute independently.
 
 ## Test-matrix runner
 
@@ -142,7 +145,7 @@ isolated, disposable runners. By default their cases SKIP with an explicit
 reason. On a capable runner, set `MXCAT_RUN_LOCAL_SIGNALING_NETNS=1` or pass
 `--enable-privileged`, or set `MXCAT_RUN_LOCAL_SIGNALING_PODMAN=1` or pass
 `--enable-podman`; the runner still checks prerequisites and records explicit
-SKIP when privileges, tools, pinned image digests, or final CLI integration
+SKIP when privileges, tools, pinned image digests, or a feature-on binary
 are missing. This infrastructure does not run privileged namespace or
 container provisioning on an ordinary shared runner.
 
