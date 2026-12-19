@@ -677,6 +677,7 @@ async fn cancel_pending_enrollment(client: &mut IpcClient, enrollment_id: String
     .await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn finish_enrollment_flow(
     client: &mut IpcClient,
     enrollment_id: String,

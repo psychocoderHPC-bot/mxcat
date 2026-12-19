@@ -581,14 +581,12 @@ mod tests {
         assert_eq!(json["current_code"], serde_json::json!("012345"));
         assert!(json.get("confirm_recovery").is_none());
         assert!(json.get("recovery").is_none() || json["recovery"] == serde_json::json!(false));
-        assert_eq!(
-            format!("{normal:?}").contains("012345"),
-            false,
+        assert!(
+            !format!("{normal:?}").contains("012345"),
             "request debug leaked code"
         );
-        assert_eq!(
-            format!("{normal:?}").contains("SYNTHETIC-PASSPHRASE"),
-            false,
+        assert!(
+            !format!("{normal:?}").contains("SYNTHETIC-PASSPHRASE"),
             "request debug leaked passphrase"
         );
 
