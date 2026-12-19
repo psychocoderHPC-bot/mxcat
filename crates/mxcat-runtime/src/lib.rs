@@ -21,6 +21,7 @@ pub mod ipc;
 pub mod local_signaling;
 pub mod shutdown;
 pub mod store;
+pub mod totp;
 
 pub use clock::{
     MonotonicInstant, SUSPEND_WAKE_SLICE, SuspendAwareClock, SystemSuspendClock,
@@ -80,4 +81,9 @@ pub use store::{
     ServicePolicyRecord, ServicePolicyState, StateStore, StoreError, StoredCredentials,
     UnlockablePassphraseKeyProvider, atomic_write_private, current_uid, ensure_private_dir,
     open_private_log_file, resolve_paths, validate_private_file, validate_profile_name,
+};
+pub use totp::{
+    FEATURE_AUTHZ_TOTP_V1, TOTP_AUTH_METHOD, TOTP_POLICY_SCHEMA_VERSION, TotpBindingInfo,
+    TotpEnrollmentStarted, TotpListSummary, TotpProfileSummary, TotpRotateOutcome,
+    TotpRuntimeError, TotpService,
 };

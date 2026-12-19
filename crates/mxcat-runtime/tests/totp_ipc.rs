@@ -1,0 +1,574 @@
+// SPDX-FileCopyrightText: 2026 mxcat contributors
+// SPDX-License-Identifier: MPL-2.0
+
+#![cfg(feature = "totp-v1")]
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use mxcat_runtime::{
+    Daemon, DaemonConfig, FEATURE_AUTHZ_TOTP_V1, IpcRequest, IpcResult, PathEnv,
+    ProductionMatrixBackend, ProfilePaths, ProfileStateStore, RuntimeEngine, SecretText,
+    StateStore, SystemSuspendClock, UnlockablePassphraseKeyProvider, WebrtcBackend, wait_for_ready,
+};
+use tokio_util::sync::CancellationToken;
+use totp_rs::{Algorithm, Builder, Secret};
+
+const PASSPHRASE: &str = "ipc-test-passphrase-not-a-secret";
+const BASE_UNIX: u64 = 1_700_000_010;
+
+struct TestEnv {
+    base: PathBuf,
+    paths: ProfilePaths,
+}
+
+impl TestEnv {
+    fn new(label: &str) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!(
+            "mxcat-totp-ipc-{label}-{}-{id}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&base).expect("base");
+        set_mode(&base, 0o700);
+        for name in ["home", "config", "state", "runtime"] {
+            let path = base.join(name);
+            fs::create_dir_all(&path).expect("env dir");
+            set_mode(&path, 0o700);
+        }
+        let env = PathEnv {
+            home: Some(base.join("home")),
+            xdg_config_home: Some(base.join("config")),
+            xdg_state_home: Some(base.join("state")),
+            xdg_runtime_dir: Some(base.join("runtime")),
+        };
+        let paths = env.resolve("default").expect("paths");
+        fs::create_dir_all(&paths.state_root).expect("state root");
+        set_mode(&paths.state_root, 0o700);
+        fs::create_dir_all(&paths.profile_state_dir).expect("profile state");
+        set_mode(&paths.profile_state_dir, 0o700);
+        Self { base, paths }
+    }
+
+    fn store(&self) -> Arc<dyn StateStore> {
+        let provider = UnlockablePassphraseKeyProvider::with_iterations(500);
+        Arc::new(ProfileStateStore::open(&self.paths, Arc::new(provider)).expect("open store"))
+    }
+}
+
+impl Drop for TestEnv {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.base);
+    }
+}
+
+fn set_mode(path: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("set mode");
+}
+
+#[derive(Clone)]
+struct SharedClock(Arc<AtomicU64>);
+
+impl SharedClock {
+    fn new(unix_secs: u64) -> Self {
+        Self(Arc::new(AtomicU64::new(unix_secs * 1000)))
+    }
+    fn advance_secs(&self, secs: u64) {
+        self.0.fetch_add(secs * 1000, Ordering::SeqCst);
+    }
+}
+
+impl mxcat_matrix::Clock for SharedClock {
+    fn now_ms(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+fn code_for(seed: [u8; 20], unix_secs: u64) -> String {
+    Builder::new()
+        .with_algorithm(Algorithm::SHA1)
+        .with_digits(6)
+        .with_step_duration(30)
+        .with_secret(Secret::new_stack(seed))
+        .build()
+        .expect("profile")
+        .generate(unix_secs)
+        .to_string()
+}
+
+fn decode_terminal_qr(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(!lines.is_empty(), "empty QR");
+    let width = lines[0].chars().count();
+    let height = lines.len() * 2;
+    let mut bitmap = vec![vec![false; width]; height];
+    for (row, line) in lines.iter().enumerate() {
+        assert_eq!(line.chars().count(), width, "ragged QR line");
+        for (col, ch) in line.chars().enumerate() {
+            let (top, bot) = match ch {
+                ' ' => (false, false),
+                '\u{2584}' => (false, true),
+                '\u{2580}' => (true, false),
+                '\u{2588}' => (true, true),
+                other => panic!("unexpected QR glyph {other:?}"),
+            };
+            bitmap[row * 2][col] = top;
+            bitmap[row * 2 + 1][col] = bot;
+        }
+    }
+    let mut image = rqrr::PreparedImage::prepare_from_bitmap(width, height, |x, y| bitmap[y][x]);
+    let grids = image.detect_grids();
+    assert_eq!(grids.len(), 1, "one QR grid expected");
+    let (_meta, content) = grids[0].decode().expect("decode QR");
+    content
+}
+
+fn parse_otpauth_secret(uri: &str) -> [u8; 20] {
+    assert!(uri.starts_with("otpauth://totp/mxcat:work?"), "{uri}");
+    assert!(uri.contains("issuer=mxcat"));
+    assert!(uri.contains("algorithm=SHA1"));
+    assert!(uri.contains("digits=6"));
+    assert!(uri.contains("period=30"));
+    let secret = uri
+        .split("secret=")
+        .nth(1)
+        .and_then(|rest| rest.split('&').next())
+        .expect("secret parameter");
+    let bytes = data_encoding::BASE32_NOPAD
+        .decode(secret.as_bytes())
+        .expect("base32");
+    bytes.try_into().expect("20-byte seed")
+}
+
+async fn spawn_env(
+    env: &TestEnv,
+    clock: SharedClock,
+) -> (
+    mxcat_runtime::IpcClient,
+    CancellationToken,
+    tokio::task::JoinHandle<Result<mxcat_runtime::DaemonExitReport, mxcat_runtime::DaemonError>>,
+) {
+    let engine = RuntimeEngine::with_backends_and_clocks(
+        Arc::new(ProductionMatrixBackend::new()),
+        Arc::new(WebrtcBackend::new()),
+        Arc::new(clock),
+        Arc::new(SystemSuspendClock),
+    );
+    let config = DaemonConfig::new(env.paths.clone()).expect("config");
+    let daemon = Daemon::new(config, Arc::new(engine), env.store());
+    let cancel = CancellationToken::new();
+    let token = cancel.clone();
+    let handle = tokio::spawn(async move { daemon.run_until(token).await });
+    let client = wait_for_ready(&env.paths, Duration::from_secs(3))
+        .await
+        .expect("daemon ready");
+    (client, cancel, handle)
+}
+
+fn scan_files(root: &std::path::Path, forbidden: &[String]) {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).expect("read dir") {
+            let entry = entry.expect("entry");
+            let path = entry.path();
+            let metadata = fs::symlink_metadata(&path).expect("metadata");
+            assert!(!metadata.file_type().is_symlink());
+            let name = entry.file_name().to_string_lossy().into_owned();
+            for secret in forbidden {
+                assert!(!name.contains(secret), "secret leaked in filename {name}");
+            }
+            if metadata.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(metadata.permissions().mode() & 0o077, 0, "file {name} mode");
+            let bytes = fs::read(&path).expect("read");
+            let text = String::from_utf8_lossy(&bytes);
+            for secret in forbidden {
+                assert!(!text.contains(secret), "secret leaked in file {name}");
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn totp_ipc_capability_enrollment_binding_rotation_and_secrets() {
+    let env = TestEnv::new("admin");
+    let clock = SharedClock::new(BASE_UNIX);
+    let (mut client, cancel, handle) = spawn_env(&env, clock.clone()).await;
+
+    match client.call(IpcRequest::Ping).await.expect("ping") {
+        IpcResult::Pong {
+            supported_features, ..
+        } => assert!(
+            supported_features
+                .iter()
+                .any(|feature| feature == FEATURE_AUTHZ_TOTP_V1),
+            "missing {FEATURE_AUTHZ_TOTP_V1} capability"
+        ),
+        other => panic!("unexpected ping result: {other:?}"),
+    }
+    match client.call(IpcRequest::TotpList).await.expect("list") {
+        IpcResult::TotpList {
+            vault_state,
+            backend,
+            ..
+        } => {
+            assert_eq!(vault_state, "uninitialized");
+            assert_eq!(backend, "passphrase");
+        }
+        other => panic!("unexpected list result: {other:?}"),
+    }
+    // TOTP operation while locked fails closed.
+    let locked = client
+        .call(IpcRequest::TotpInit {
+            name: "work".into(),
+            issuer: None,
+            account: None,
+        })
+        .await
+        .expect_err("locked init must fail");
+    assert_eq!(locked.code, "STORE_LOCKED");
+    client
+        .call(IpcRequest::Unlock {
+            passphrase: SecretText::new(PASSPHRASE),
+        })
+        .await
+        .expect("unlock");
+
+    // Enrollment: QR access is scoped to the requesting connection and nonce.
+    let started = match client
+        .call(IpcRequest::TotpInit {
+            name: "work".into(),
+            issuer: None,
+            account: None,
+        })
+        .await
+        .expect("init")
+    {
+        IpcResult::TotpEnrollmentStarted {
+            enrollment_id,
+            nonce,
+            name,
+            expires_in_ms,
+        } => {
+            assert_eq!(name, "work");
+            assert_eq!(expires_in_ms, 300_000);
+            (enrollment_id, nonce)
+        }
+        other => panic!("unexpected init result: {other:?}"),
+    };
+    let mut outsider = wait_for_ready(&env.paths, Duration::from_secs(3))
+        .await
+        .expect("second client");
+    let denied = outsider
+        .call(IpcRequest::TotpEnrollmentQr {
+            enrollment_id: started.0.clone(),
+            nonce: started.1.clone(),
+        })
+        .await
+        .expect_err("cross-connection QR must fail");
+    assert_eq!(denied.code, "AUTH_DENIED");
+    let denied_nonce = client
+        .call(IpcRequest::TotpEnrollmentQr {
+            enrollment_id: started.0.clone(),
+            nonce: "0".repeat(32),
+        })
+        .await
+        .expect_err("wrong nonce QR must fail");
+    assert_eq!(denied_nonce.code, "AUTH_DENIED");
+    let qr_text = match client
+        .call(IpcRequest::TotpEnrollmentQr {
+            enrollment_id: started.0.clone(),
+            nonce: started.1.clone(),
+        })
+        .await
+        .expect("qr")
+    {
+        IpcResult::TotpEnrollmentQr { qr, .. } => {
+            let debug = format!("{qr:?}");
+            assert_eq!(debug, "SecretText(<redacted>)");
+            qr.expose().to_owned()
+        }
+        other => panic!("unexpected QR result: {other:?}"),
+    };
+    let uri = decode_terminal_qr(&qr_text);
+    let seed = parse_otpauth_secret(&uri);
+    let code = code_for(seed, BASE_UNIX);
+    let wrong = if code == "000000" { "999999" } else { "000000" };
+    let denied = client
+        .call(IpcRequest::TotpInitConfirm {
+            enrollment_id: started.0.clone(),
+            nonce: started.1.clone(),
+            code: SecretText::new(wrong),
+        })
+        .await
+        .expect_err("wrong confirmation must fail");
+    assert_eq!(denied.code, "AUTH_DENIED");
+    match client
+        .call(IpcRequest::TotpInitConfirm {
+            enrollment_id: started.0.clone(),
+            nonce: started.1.clone(),
+            code: SecretText::new(code.clone()),
+        })
+        .await
+        .expect("confirm")
+    {
+        IpcResult::TotpProfile {
+            name, generation, ..
+        } => {
+            assert_eq!(name, "work");
+            assert_eq!(generation, 1);
+        }
+        other => panic!("unexpected confirm result: {other:?}"),
+    }
+
+    // Local verify under replay control consumes the next step.
+    clock.advance_secs(30);
+    let verify_code = code_for(seed, BASE_UNIX + 30);
+    client
+        .call(IpcRequest::TotpVerify {
+            name: "work".into(),
+            code: SecretText::new(verify_code),
+        })
+        .await
+        .expect("verify");
+    let replay = client
+        .call(IpcRequest::TotpVerify {
+            name: "work".into(),
+            code: SecretText::new(code_for(seed, BASE_UNIX + 30)),
+        })
+        .await
+        .expect_err("replay must fail");
+    assert_eq!(replay.code, "AUTH_DENIED");
+
+    // Explicit bind requires vault passphrase reauthentication.
+    let bad = client
+        .call(IpcRequest::TotpBind {
+            service: "opencode".into(),
+            factor: "work".into(),
+            reauth: SecretText::new("wrong-passphrase"),
+        })
+        .await
+        .expect_err("wrong reauth must fail");
+    assert_eq!(bad.code, "AUTH_DENIED");
+    match client
+        .call(IpcRequest::TotpBind {
+            service: "opencode".into(),
+            factor: "work".into(),
+            reauth: SecretText::new(PASSPHRASE),
+        })
+        .await
+        .expect("bind")
+    {
+        IpcResult::TotpBound {
+            service,
+            factor,
+            factor_generation,
+            policy_generation,
+        } => {
+            assert_eq!(service, "opencode");
+            assert_eq!(factor, "work");
+            assert_eq!(factor_generation, 1);
+            assert_eq!(policy_generation, 1);
+        }
+        other => panic!("unexpected bind result: {other:?}"),
+    }
+    let policies_text = fs::read_to_string(
+        env.paths
+            .profile_state_dir
+            .join(mxcat_runtime::POLICIES_FILE),
+    )
+    .expect("policies");
+    assert!(policies_text.contains("totp-v1"));
+    // Bound profile cannot be removed.
+    let bound = client
+        .call(IpcRequest::TotpRemove {
+            name: "work".into(),
+            code: SecretText::new(code_for(seed, BASE_UNIX + 60)),
+            confirmed: true,
+        })
+        .await
+        .expect_err("bound remove must fail");
+    assert_eq!(bound.code, "INVALID_REQUEST");
+    // Unbind requires explicit confirmation.
+    let unconfirmed = client
+        .call(IpcRequest::TotpUnbind {
+            service: "opencode".into(),
+            reauth: SecretText::new(PASSPHRASE),
+            confirmed: false,
+        })
+        .await
+        .expect_err("unconfirmed unbind must fail");
+    assert_eq!(unconfirmed.code, "INVALID_REQUEST");
+    client
+        .call(IpcRequest::TotpUnbind {
+            service: "opencode".into(),
+            reauth: SecretText::new(PASSPHRASE),
+            confirmed: true,
+        })
+        .await
+        .expect("unbind");
+
+    // Explicit local recovery rotates generation and invalidates the old seed.
+    let rotate = match client
+        .call(IpcRequest::TotpRotateBegin {
+            name: "work".into(),
+            issuer: None,
+            account: None,
+            recovery: true,
+            reauth: Some(SecretText::new(PASSPHRASE)),
+        })
+        .await
+        .expect("rotate begin")
+    {
+        IpcResult::TotpEnrollmentStarted {
+            enrollment_id,
+            nonce,
+            ..
+        } => (enrollment_id, nonce),
+        other => panic!("unexpected rotate result: {other:?}"),
+    };
+    let new_qr = match client
+        .call(IpcRequest::TotpEnrollmentQr {
+            enrollment_id: rotate.0.clone(),
+            nonce: rotate.1.clone(),
+        })
+        .await
+        .expect("new qr")
+    {
+        IpcResult::TotpEnrollmentQr { qr, .. } => qr.expose().to_owned(),
+        other => panic!("unexpected rotate QR: {other:?}"),
+    };
+    let new_seed = parse_otpauth_secret(&decode_terminal_qr(&new_qr));
+    assert_ne!(seed, new_seed);
+    let new_code = code_for(new_seed, BASE_UNIX + 60);
+    match client
+        .call(IpcRequest::TotpRotateConfirm {
+            enrollment_id: rotate.0.clone(),
+            nonce: rotate.1.clone(),
+            code: SecretText::new(new_code),
+        })
+        .await
+        .expect("rotate confirm")
+    {
+        IpcResult::TotpRotated {
+            name, generation, ..
+        } => {
+            assert_eq!(name, "work");
+            assert_eq!(generation, 2);
+        }
+        other => panic!("unexpected rotate result: {other:?}"),
+    }
+    let old_code = client
+        .call(IpcRequest::TotpVerify {
+            name: "work".into(),
+            code: SecretText::new(code_for(seed, BASE_UNIX + 60)),
+        })
+        .await
+        .expect_err("old generation code must fail");
+    assert_eq!(old_code.code, "AUTH_DENIED");
+    clock.advance_secs(30);
+    client
+        .call(IpcRequest::TotpVerify {
+            name: "work".into(),
+            code: SecretText::new(code_for(new_seed, BASE_UNIX + 90)),
+        })
+        .await
+        .expect("verify new generation");
+    clock.advance_secs(30);
+    client
+        .call(IpcRequest::TotpRemove {
+            name: "work".into(),
+            code: SecretText::new(code_for(new_seed, BASE_UNIX + 120)),
+            confirmed: true,
+        })
+        .await
+        .expect("remove");
+
+    // Secret hygiene over every stored profile file.
+    let seed_hex = hex::encode(seed);
+    let seed_b32 = data_encoding::BASE32_NOPAD.encode(&seed);
+    let new_b32 = data_encoding::BASE32_NOPAD.encode(&new_seed);
+    let mut forbidden = vec![
+        seed_hex,
+        seed_b32,
+        new_b32,
+        PASSPHRASE.to_owned(),
+        "otpauth://".to_owned(),
+        code.clone(),
+    ];
+    // Scan the whole profile state after all secrets were removed.
+    forbidden.push(code_for(new_seed, BASE_UNIX + 90));
+    scan_files(&env.paths.profile_state_dir, &forbidden);
+
+    cancel.cancel();
+    let report = handle.await.expect("join").expect("daemon");
+    assert_eq!(report.remaining_tasks, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn totp_ipc_enrollment_cancel_and_lock_state() {
+    let env = TestEnv::new("cancel");
+    let clock = SharedClock::new(BASE_UNIX);
+    let (mut client, cancel, handle) = spawn_env(&env, clock).await;
+    client
+        .call(IpcRequest::Unlock {
+            passphrase: SecretText::new(PASSPHRASE),
+        })
+        .await
+        .expect("unlock");
+    let started = match client
+        .call(IpcRequest::TotpInit {
+            name: "work".into(),
+            issuer: None,
+            account: None,
+        })
+        .await
+        .expect("init")
+    {
+        IpcResult::TotpEnrollmentStarted {
+            enrollment_id,
+            nonce,
+            ..
+        } => (enrollment_id, nonce),
+        other => panic!("unexpected init: {other:?}"),
+    };
+    client
+        .call(IpcRequest::TotpInitCancel {
+            enrollment_id: started.0.clone(),
+            nonce: started.1.clone(),
+        })
+        .await
+        .expect("cancel");
+    let failed = client
+        .call(IpcRequest::TotpInitConfirm {
+            enrollment_id: started.0,
+            nonce: started.1,
+            code: SecretText::new("000000"),
+        })
+        .await
+        .expect_err("cancelled enrollment must fail");
+    assert_eq!(failed.code, "AUTH_DENIED");
+    client.call(IpcRequest::Lock).await.expect("lock");
+    match client.call(IpcRequest::TotpList).await.expect("list") {
+        IpcResult::TotpList { vault_state, .. } => assert_eq!(vault_state, "locked"),
+        other => panic!("unexpected list: {other:?}"),
+    }
+    let locked = client
+        .call(IpcRequest::TotpVerify {
+            name: "work".into(),
+            code: SecretText::new("000000"),
+        })
+        .await
+        .expect_err("locked verify must fail");
+    assert_eq!(locked.code, "STORE_LOCKED");
+    cancel.cancel();
+    let _ = handle.await;
+}

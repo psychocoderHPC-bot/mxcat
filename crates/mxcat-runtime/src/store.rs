@@ -1022,21 +1022,32 @@ pub struct ServicePolicyRecord {
     pub schema_version: u32,
     /// Service name this policy applies to.
     pub service: String,
-    /// Required authorization method identifier (`device-v1`).
+    /// Required authorization method identifier (`device-v1` or `totp-v1`).
     pub required_method: String,
     /// Whether verified device approval is mandatory.
     pub require_verified_device: bool,
 }
 
 impl ServicePolicyRecord {
+    /// Whether the record selects the optional TOTP authorization method.
+    pub fn is_totp(&self) -> bool {
+        self.required_method == mxcat_core::TOTP_AUTH_METHOD
+    }
+
     /// Validate schema, service name and supported authorization method.
+    ///
+    /// `totp-v1` is accepted only when this build enables the `totp-v1`
+    /// feature. A feature-off runtime therefore rejects stored TOTP policy
+    /// records fail-closed instead of treating them as `device-v1`.
     pub fn validate(&self) -> Result<(), StoreError> {
         if self.schema_version != STATE_SCHEMA_VERSION {
             return Err(StoreError::UnsupportedSchema(self.schema_version));
         }
         mxcat_core::ServiceName::new(&self.service)
             .map_err(|_| StoreError::InvalidMetadata("service policy name"))?;
-        if self.required_method != mxcat_core::AuthorizationMethod::DEVICE_V1_ID {
+        let supported = self.required_method == mxcat_core::AuthorizationMethod::DEVICE_V1_ID
+            || (self.required_method == mxcat_core::TOTP_AUTH_METHOD && cfg!(feature = "totp-v1"));
+        if !supported {
             return Err(StoreError::UnsupportedPolicy);
         }
         if !self.require_verified_device {

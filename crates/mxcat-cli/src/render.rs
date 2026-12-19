@@ -506,5 +506,72 @@ pub fn render_ipc_result_with_signaling(
         IpcResult::Detached { job } => {
             CommandOutcome::result("detach", format!("detached from job {job}"))
         }
+        IpcResult::TotpEnrollmentStarted { name, .. } => {
+            CommandOutcome::result("2fa", format!("started TOTP enrollment for {name}"))
+        }
+        IpcResult::TotpEnrollmentQr { enrollment_id, .. } => CommandOutcome::result(
+            "2fa",
+            format!(
+                "TOTP enrollment QR ready for {enrollment_id}; display only on a trusted terminal"
+            ),
+        ),
+        IpcResult::TotpEnrollmentCancelled { enrollment_id } => {
+            CommandOutcome::result("2fa", format!("cancelled TOTP enrollment {enrollment_id}"))
+        }
+        IpcResult::TotpProfile {
+            name,
+            generation,
+            state,
+            ..
+        } => CommandOutcome::result(
+            "2fa",
+            format!("TOTP profile {name} generation {generation} {state}"),
+        ),
+        IpcResult::TotpList {
+            vault_state,
+            profiles,
+            bindings,
+            ..
+        } => CommandOutcome::result(
+            "2fa",
+            format!(
+                "TOTP vault {vault_state}; {} profiles; {} bindings",
+                profiles.len(),
+                bindings.len()
+            ),
+        ),
+        IpcResult::TotpVerified { name } => {
+            CommandOutcome::result("2fa", format!("verified TOTP profile {name}"))
+        }
+        IpcResult::TotpRotated {
+            name,
+            generation,
+            invalidated_services,
+        } => CommandOutcome::result(
+            "2fa",
+            format!(
+                "rotated TOTP profile {name} to generation {generation}; invalidated {} services",
+                invalidated_services.len()
+            ),
+        ),
+        IpcResult::TotpRemoved { name } => {
+            CommandOutcome::result("2fa", format!("removed TOTP profile {name}"))
+        }
+        IpcResult::TotpBound {
+            service,
+            factor,
+            policy_generation,
+            ..
+        } => CommandOutcome::result(
+            "2fa",
+            format!("bound service {service} to TOTP factor {factor} (policy {policy_generation})"),
+        ),
+        IpcResult::TotpUnbound { service } => {
+            CommandOutcome::result("2fa", format!("unbound service {service}"))
+        }
+        IpcResult::TotpResponded { job } => {
+            CommandOutcome::result("2fa", format!("accepted TOTP response for job {job}"))
+        }
+        IpcResult::Locked => CommandOutcome::result("lock", "profile locked"),
     }
 }

@@ -2928,7 +2928,9 @@ dependencies = [
 name = "mxcat-runtime"
 version = "0.1.0"
 dependencies = [
+ "data-encoding",
  "futures-util",
+ "getrandom 0.4.4",
  "hex",
  "mxcat-core",
  "mxcat-local",
@@ -2936,16 +2938,21 @@ dependencies = [
  "mxcat-protocol",
  "mxcat-rtc",
  "mxcat-tcp",
+ "mxcat-totp",
  "nix",
  "rcgen",
+ "rqrr",
+ "secrecy",
  "serde",
  "serde_json",
  "sha2 0.11.3",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
+ "totp-rs",
  "tracing",
  "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]

@@ -1183,6 +1183,10 @@ async fn run_foreground(
                     }
                 }
             }
+            Ok(IpcEvent::TotpChallenge { .. }) => {
+                // Minimal runtime-contract compile fix; the 2FA CLI worker
+                // supplies the trusted terminal/stdin input flow.
+            }
             Ok(IpcEvent::DaemonShutdown) => {
                 let event = ErrorEvent::new("DAEMON_FAILURE", "daemon is shutting down");
                 return write_stderr_error(output, &event);

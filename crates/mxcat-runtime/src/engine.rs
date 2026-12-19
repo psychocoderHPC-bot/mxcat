@@ -26,7 +26,7 @@ use crate::daemon::{
     EngineCommand, EngineContext, EngineFuture, EngineHandler, JobContext, JobEventSender, JobSpec,
 };
 use crate::ipc::{IpcError, IpcResult};
-use crate::store::{RestoredState, StateStore, StoreError, StoredCredentials};
+use crate::store::{ProfilePaths, RestoredState, StateStore, StoreError, StoredCredentials};
 
 pub mod actor;
 mod approval;
@@ -193,6 +193,9 @@ pub enum EngineError {
     /// SAS verification deadline elapsed without completion.
     #[error("verification timed out: {0}")]
     VerificationTimeout(String),
+    /// Runtime TOTP storage, policy or verification failure.
+    #[error(transparent)]
+    Totp(crate::totp::TotpRuntimeError),
     /// Internal daemon/engine failure.
     #[error("daemon failure: {0}")]
     Daemon(String),
@@ -450,6 +453,7 @@ impl EngineError {
                 true,
                 "Check that the other device is online and retry `mxcat verify --device DEVICE_ID`.",
             ),
+            Self::Totp(error) => error.to_ipc_error(),
             Self::Daemon(message) => ipc(
                 "DAEMON_FAILURE",
                 message,
@@ -574,6 +578,7 @@ pub struct EngineInner {
     pub(crate) session_restore_lock: CredentialLock,
     pub(crate) refresh_wakeup: tokio::sync::Notify,
     pub(crate) verification_timeout_ms: u64,
+    pub(crate) totp: Arc<Mutex<Option<Arc<crate::totp::TotpService>>>>,
     enrollment_decision_fetches: Arc<AtomicU64>,
     enrollment_decision_processed: Arc<AtomicU64>,
 }
@@ -640,6 +645,27 @@ pub(crate) fn credential_snapshot_unchanged(
 impl EngineInner {
     pub(crate) fn now_ms(&self) -> u64 {
         self.clock.now_ms()
+    }
+
+    pub(crate) fn totp_now_mono_ms(&self) -> u64 {
+        self.monotonic_clock.now_millis()
+    }
+
+    pub(crate) fn totp_now_unix_secs(&self) -> Result<u64, EngineError> {
+        let secs = self.clock.now_ms() / 1000;
+        crate::totp::validate_wall_time(secs)
+            .map(|()| secs)
+            .map_err(EngineError::Totp)
+    }
+
+    pub(crate) fn ensure_totp(&self, paths: &ProfilePaths) -> Arc<crate::totp::TotpService> {
+        let mut slot = self.totp.lock().expect("totp slot mutex poisoned");
+        if let Some(service) = slot.as_ref() {
+            return Arc::clone(service);
+        }
+        let service = Arc::new(crate::totp::TotpService::new(paths.clone()));
+        *slot = Some(Arc::clone(&service));
+        service
     }
 
     pub(crate) fn install_store(&self, store: Arc<dyn crate::store::StateStore>) {
@@ -838,6 +864,7 @@ impl EngineInner {
             mxcat_core::SessionMachine::with_request_namespace(namespace),
             self.enrollment_decision_fetches.clone(),
             self.enrollment_decision_processed.clone(),
+            self.totp.clone(),
         );
         let handle = tokio::spawn(async move {
             actor.run(rx).await;
@@ -1041,6 +1068,7 @@ impl RuntimeEngine {
                 verification_timeout_ms: u64::try_from(verification_timeout.as_millis())
                     .unwrap_or(u64::MAX)
                     .max(1),
+                totp: Arc::new(Mutex::new(None)),
                 enrollment_decision_fetches: Arc::new(AtomicU64::new(0)),
                 enrollment_decision_processed: Arc::new(AtomicU64::new(0)),
             }),
@@ -1345,6 +1373,7 @@ impl EngineHandler for RuntimeEngine {
     ) -> EngineFuture<'a, Result<IpcResult, IpcError>> {
         Box::pin(async move {
             self.inner.install_store(ctx.store.clone());
+            let _ = self.inner.ensure_totp(&ctx.paths);
             let tx = self
                 .inner
                 .ensure_started()
@@ -1366,6 +1395,7 @@ impl EngineHandler for RuntimeEngine {
     ) -> EngineFuture<'a, Result<(), IpcError>> {
         Box::pin(async move {
             self.inner.install_store(ctx.store.clone());
+            let _ = self.inner.ensure_totp(&ctx.paths);
             let tx = self
                 .inner
                 .ensure_started()
