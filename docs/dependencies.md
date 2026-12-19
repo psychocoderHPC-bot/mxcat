@@ -13,29 +13,36 @@ an application binary.
 
 The lockfile was generated with Rust 1.100.1 (`cargo generate-lockfile`) in
 T2a and updated in T2b for the bundled SQLite feature and the feasibility
-crate. The current `Cargo.lock` uses format version 4 and contains 519 package
-entries: 9 workspace packages (eight `mxcat-*` crates plus
-`mxcat-feasibility`) and 510 external crates. T2b's update added only the `cc`
+crate. The current `Cargo.lock` uses format version 4 and contains 569 package
+entries: 10 workspace packages (nine `mxcat-*` crates plus
+`mxcat-feasibility`) and 559 external crates. T2b's update added only the `cc`
 build dependency to `libsqlite3-sys` and the `mxcat-feasibility` workspace
 package; later milestones added the CLI completion/man-page crates
 `clap_complete` 4.6.12, `clap_mangen` 0.3.4 and `roff` 1.1.1, a workspace
-path edge from `mxcat-matrix` to `mxcat-protocol`, and the local signaling
-addition: the `mxcat-local` workspace crate plus `flume` 0.12.0,
-`if-addrs` 0.15.0, `mdns-sd` 0.23.1, `socket-pktinfo` 0.4.3, and `spin`
-0.9.9 for the optional Linux mDNS adapter. No pinned external backend
-version changed. Every external package comes from the crates.io registry.
-There are no git, path-external, vendored or local-registry dependencies.
+path edge from `mxcat-matrix` to `mxcat-protocol`, the PR #1 local signaling
+addition (`mxcat-local` plus `flume` 0.12.0, `if-addrs` 0.15.0, `mdns-sd`
+0.23.1, `socket-pktinfo` 0.4.3, and `spin` 0.9.9 for the optional Linux mDNS
+adapter), and the PR #2 optional TOTP addition (`mxcat-totp` plus `totp-rs`
+6.0.0, `qrcode` 0.15.0, `chacha20poly1305` 0.11.0, `argon2` 0.6.0, `hkdf`
+0.13.0, `data-encoding` 2.11.1, `constant_time_eq` 0.4.2, the optional Linux
+`keyring` 4.2.0 stack, and dev-dependency `rqrr` 0.11.0). The pre-PR #1/#2
+`v0.1.0` tag lockfile has 513 entries (8 workspace packages + 505 external).
+No pinned external backend version changed. Every external package comes from
+the crates.io registry. There are no git, path-external, vendored or
+local-registry dependencies.
 
 Package counts differ by view because Cargo metadata includes target-specific
 and optional lock entries, while `cargo tree` shows the selected host graph.
-The T2b metadata/tree counts below were measured on the earlier 510-entry
-lockfile (8 workspace crates + 502 external) while the workspace still held
-scaffold crates; they remain the recorded feasibility baseline, while the
-current lockfile has 513 entries:
+The current `Cargo.lock` has 569 package entries: 10 workspace packages and
+559 external crates.io packages. The remaining metadata/tree rows below are
+T2b baseline snapshots measured on the earlier 510-entry lockfile (8 workspace
+crates + 502 external) while the workspace still held scaffold crates; they
+are retained as historical feasibility baseline and do not describe the current
+graph.
 
 | View | Packages | Notes |
 |---|---:|---|
-| `Cargo.lock` | 519 | current: 9 workspace packages + 510 crates.io packages (T2b measured 513 entries) |
+| `Cargo.lock` | 569 | current: 10 workspace packages + 559 crates.io packages (pre-PR #1/#2 `v0.1.0` tag lockfile: 513 entries = 8 + 505) |
 | `cargo metadata --locked` | 84 | T2b snapshot: default features, all target platforms |
 | `cargo metadata --locked --all-features` | 510 | T2b snapshot: optional backends and feasibility probe enabled |
 | `cargo metadata --locked --all-features --filter-platform aarch64-linux-android` | 465 | T2b resolution only; Android compile probe result below |
@@ -397,9 +404,10 @@ linkage and device tests remain for the Android milestone.
 ## Licenses and notices
 
 `cargo deny check` reports `licenses ok` against the allow list in `deny.toml`
-in both T2a and T2b. All 502 external lock entries declare license metadata. No
-package is copyleft-only and no package requires a license outside the allow
-list.
+in both T2a and T2b, and I31 `cargo deny check` root and `fuzz/` passed for the
+PR #2 tree. All 502 external lock entries in the historical T2a/T2b lockfile
+declared license metadata. No package is copyleft-only and no package requires
+a license outside the allow list.
 
 The main license families in the resolved graph are:
 
@@ -517,7 +525,11 @@ explicit `rust-version` among the resolved packages is **1.96**:
 The minimum **1.96** recorded by T1 is consistent with these declarations, and
 the lockfile contains no package declaring a higher minimum. The current
 workspace declares `rust-version = "1.96"` and the CI `minimum-rust` job pins
-Rust 1.96.0; final I24 validation at main
+Rust 1.96.0. I31 validation on the PR #2 tree `7694c14986d4fd2fd3ffceba3810df6871321693`
+(PR #2 head `9b3dbcabbf975511eba217bb508c1ad50882b60b`, identical to merged
+main `f67a2e684709717479cf33dc5ca4ba8d2c806270`) passed
+`cargo +1.96.0 check --workspace --all-features --locked`. Historical I24
+validation at pre-PR #1/#2 main
 `e3a502501b97b4d4ba779aaa34e4b638cb9e0688` (tree
 `bfcb5e7e1099684400ba04c22e33b14562576aea`) reran Rust 1.96.0
 `check --workspace` (exit 0), `test --workspace` (528 passed, 0 failed, 5
@@ -534,8 +546,9 @@ local host with target directory `target-local-196`:
   (historical T2b count, not the current suite).
 
 T2c added `rust-version = "1.96"` to `[workspace.package]` and
-`rust-version.workspace = true` to all eight member manifests, then repeated
-the minimum-toolchain checks from the workspace root on rustc 1.96.0:
+`rust-version.workspace = true` to all eight member manifests current at that
+time, then repeated the minimum-toolchain checks from the workspace root on
+rustc 1.96.0:
 
 - `cargo +1.96.0 check --workspace --locked`: pass in 11.34 s, zero warnings.
 - `cargo +1.96.0 test --workspace --locked`: pass in 16.80 s.
@@ -616,8 +629,9 @@ The `fuzz` CI job pins cargo-fuzz 0.13.2 on nightly Rust and runs each target
 for a bounded 60-second smoke (`-max_total_time=60`). This is bounded smoke
 coverage, not an extended campaign or a guarantee of bug-free decoders.
 Local validation built all three targets with nightly and ran a 5-second smoke
-for each target with no crashes or artifacts; the 60-second GitHub Actions job
-itself has not run on a branch.
+for each target with no crashes or artifacts; PR #2 head CI passed 20/20
+including the workflow's 60-second `fuzz` job on the validated tree, while
+extended fuzzing campaigns remain pending.
 
 ## Benchmark and backend-change policy
 
@@ -710,10 +724,12 @@ feasibility link/run on both fwk394 and the local host. `cargo fmt`, clippy with
 passed locally in T2b. Rust 1.96.0 all-features check and default tests passed
 (the measured MSRV evidence). Later milestones changed the workspace and
 lockfile as recorded above; targeted tests for the implemented features are in
-[CHANGELOG.md](../CHANGELOG.md), while final combined-snapshot validation at
-main `e3a502501b97b4d4ba779aaa34e4b638cb9e0688` (tree
-`bfcb5e7e1099684400ba04c22e33b14562576aea`, I24) is recorded in
-[docs/testing.md](testing.md).
+[CHANGELOG.md](../CHANGELOG.md), while combined-snapshot validation for the
+merged PR #1/#2 tree (PR #2 head `9b3dbca`, merged main `f67a2e6`, tree
+`7694c14`) is I31 in [docs/testing.md](testing.md); I24 at pre-PR #1/#2 main
+`e3a502501b97b4d4ba779aaa34e4b638cb9e0688` (tree
+`bfcb5e7e1099684400ba04c22e33b14562576aea`) is recorded there as historical
+detail.
 The only T2b warnings were Cargo manifest warnings for unused scaffold
 dependencies and the four unused workspace dependencies (5 warning lines in
 the default release build, 31 in all-features build/test/clippy logs), plus the
@@ -724,8 +740,22 @@ verified the Android arm64 all-features compile probe locally with NDK r27c.
 The current workspace has implemented crates, filtered sync, TURN refresh,
 OAuth refresh scheduling with modeled expiry as a scheduling hint and refresh
 attempted before fail-closed (including next unlock/startup after idle exit),
-suspend-aware timers, pre-gathering disclosure,
-credential/restore serialization, enrollment transport and other features
-covered by targeted mocked/loopback tests recorded in
-[CHANGELOG.md](../CHANGELOG.md) and [docs/testing.md](testing.md). Live
-matrix.org evidence includes fresh-profile device-code login, default device display naming (`mxcat on <hostname>`), Element SAS verification (Chrome Element worked; Android Element X stalled after request acceptance), `TRUST_REQUIRED` retry, mutual trust, live `request-access`/approver delivery (~8.3 s and ~20.8 s), TURN-relayed file/SSH transfers, and STUN-only direct failure with an independent NAT proof; a final-binary live smoke is blocked by a locked local profile and deferred by the user. Live filtered-sync room-marker checks, live deny/multi-device race, live TURN expiry/refresh and relay-only, live OAuth refresh/revocation re-test after the expiry-policy fix, live interactive disclosure and systemd user-manager behavior, two-host/one-hour performance, release publication (annotated unsigned `v0.1.0` tag exists; asset upload blocked), and Android runtime/JNI/APK tests remain pending.
+default-off local signaling and optional TOTP (`totp-v1`), suspend-aware timers,
+pre-gathering disclosure, credential/restore serialization, enrollment
+transport and other features covered by targeted mocked/loopback and fixture
+tests recorded in [CHANGELOG.md](../CHANGELOG.md) and
+[docs/testing.md](testing.md). Live matrix.org evidence includes fresh-profile
+device-code login, default device display naming (`mxcat on <hostname>`),
+Element SAS verification (Chrome Element worked; Android Element X stalled after
+request acceptance), `TRUST_REQUIRED` retry, mutual trust, live
+`request-access`/approver delivery (~8.3 s and ~20.8 s), TURN-relayed
+file/SSH transfers, and STUN-only direct failure with an independent NAT proof;
+a final-binary live smoke is blocked by a locked local profile and deferred by
+the user. SIG-W7 same-host private-IP direct E2E and socket-gated mDNS CLI smoke
+passed on `hal`. Live filtered-sync room-marker checks, live deny/multi-device
+race, live TURN expiry/refresh and relay-only, live OAuth refresh/revocation
+re-test after the expiry-policy fix, live interactive disclosure and systemd
+user-manager behavior, two-host/one-hour performance, release publication
+(annotated unsigned `v0.1.0` tag exists on pre-PR #1/#2 commit `43fda97` and
+its staged artifacts lack local-signaling/2FA; no new tag or published release;
+asset upload blocked), and Android runtime/JNI/APK tests remain pending.

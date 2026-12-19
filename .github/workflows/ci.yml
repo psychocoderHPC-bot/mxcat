@@ -195,17 +195,38 @@ jobs:
           set -euo pipefail
           bash -n examples/local-http-demo.sh
           port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
-          setsid bash examples/local-http-demo.sh "$port" >"$RUNNER_TEMP/local-http-demo.log" 2>&1 &
+          log="$RUNNER_TEMP/local-http-demo.log"
+          setsid bash examples/local-http-demo.sh "$port" >"$log" 2>&1 &
           demo_pid=$!
           trap 'kill -- -"$demo_pid" 2>/dev/null || true; wait "$demo_pid" 2>/dev/null || true' EXIT
           body="$RUNNER_TEMP/local-http-demo.out"
-          for attempt in $(seq 1 50); do
-            if curl --fail --silent "http://127.0.0.1:${port}/" >"$body"; then
+          deadline=$((SECONDS + 30))
+          ready=0
+          while (( SECONDS < deadline )); do
+            if ! kill -0 "$demo_pid" 2>/dev/null; then
+              echo "local HTTP fixture exited before becoming ready" >&2
+              cat "$log" >&2 || true
+              exit 1
+            fi
+            if curl --fail --silent --show-error --connect-timeout 1 --max-time 1 \
+                "http://127.0.0.1:${port}/" >"$body" 2>/dev/null; then
+              ready=1
               break
             fi
             sleep 0.1
           done
-          grep -qx 'mxcat-ok' "$body"
+          if (( ready == 0 )); then
+            echo "local HTTP fixture did not become ready within 30s" >&2
+            cat "$log" >&2 || true
+            exit 1
+          fi
+          if ! grep -qx 'mxcat-ok' "$body"; then
+            echo "unexpected local HTTP fixture response:" >&2
+            cat "$body" >&2 || true
+            echo "--- fixture log ---" >&2
+            cat "$log" >&2 || true
+            exit 1
+          fi
 
   secret-scan:
     name: Secret scan (gitleaks)

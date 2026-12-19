@@ -28,10 +28,13 @@ and manual external authenticator enrollment remain pending.
 
 Crate/protocol/crypto evidence is recorded in
 [Testing and verification](testing.md) under the I28 2FA contract integration
-section; runtime and CLI evidence is recorded under W3F and I29. That
-automated evidence does not certify manual interactive terminal operation,
-external authenticator enrollment, live Matrix/TURN delivery or Android
-behavior.
+section; runtime and CLI evidence is recorded under W3F, I29, SEC-FIX and I31
+(`mxcat-totp` 48 tests; runtime `totp-v1` 272; CLI `totp-v1` 86; workspace
+all-features 789 passed/0 failed/8 ignored on `fwk394` with `--skip e15`). PR
+#2 was merged into main at `f67a2e6` (tree `7694c14`, same as PR #2 head
+`9b3dbca`). That automated evidence does not certify manual interactive
+terminal operation, external authenticator enrollment, live TOTP Matrix/TURN
+challenge delivery, or Android behavior.
 
 ## Enrollment and QR TTY rules
 

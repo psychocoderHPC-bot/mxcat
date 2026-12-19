@@ -47,11 +47,13 @@ unavailable.
   and [Getting started](getting-started.md) apply only to Matrix signaling.
   Matrix login creates an unverified device, own-profile `verified=true` is a
   local self-view, Element verification and outgoing `mxcat verify --device`
-  SAS apply before `mxcat trust` or delegated approval, and live
-  `request-access` delivery remains unverified. Local `direct` and `mdns`
-  modes use disposable `local-mtls-v1` identities instead: they have no Matrix
-  login, device ID, Matrix verification, Element Device overview step,
-  `mxcat devices` verification state, or delegated request-access flow.
+  SAS apply before `mxcat trust` or delegated approval, and live matrix.org
+  `request-access`/approver delivery was recorded (see
+  [Authentication](authentication.md) and [Testing](testing.md)). Local
+  `direct` and `mdns` modes use disposable `local-mtls-v1` identities instead:
+  they have no Matrix login, device ID, Matrix verification, Element Device
+  overview step, `mxcat devices` verification state, or delegated
+  request-access flow.
 - Local modes are explicit. mxcat never switches from Matrix to direct or
   mDNS because login, discovery, or verification failed, and never selects
   local signaling implicitly.
@@ -603,7 +605,7 @@ The validation environment has known constraints that determine SKIP outcomes:
   No public STUN or TURN service is contacted, no public DNS infrastructure
   lookup is allowed, and no Matrix-free result is claimed as live Matrix
   verification.
-- Android and the original Matrix release gates remain pending or unchanged. The optional TOTP core/protocol contract, `mxcat-totp` crypto crate, feature-gated runtime/CLI TOTP commands and synthetic fixtures under `tests/2fa/` are present; local modes continue to reject required TOTP; see [2FA authentication](2fa.md).
+- Android and the original Matrix release gates remain pending or unchanged. The optional TOTP core/protocol contract, `mxcat-totp` crypto crate, feature-gated runtime/CLI TOTP commands and synthetic fixtures under `tests/2fa/` are present (default-off `totp-v1`); local modes continue to reject required TOTP; see [2FA authentication](2fa.md). PR #1/#2 are merged into main at `f67a2e6` (tree `7694c14`), and the annotated unsigned `v0.1.0` tag predates them with no published GitHub Release.
 
 ## Status fields and evidence rules
 
