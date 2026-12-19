@@ -38,9 +38,8 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use super::{
-    LOCAL_HANDSHAKE_TIMEOUT_MS, LOCAL_HEARTBEAT_MS, LOCAL_LEASE_TIMEOUT_MS, LocalEngineRequest,
-    LocalJobSpec, LocalJobStatus, ResolvedLocalSpec, resolve_local_connect, resolve_local_discover,
-    resolve_local_listen, unsupported_ipc_error,
+    LocalEngineRequest, LocalJobSpec, LocalJobStatus, ResolvedLocalSpec, resolve_local_connect,
+    resolve_local_discover, resolve_local_listen, unsupported_ipc_error,
 };
 use crate::clock::{SuspendAwareClock, SystemSuspendClock};
 use crate::daemon::{EngineContext, JobContext, JobEventSender};
@@ -87,22 +86,24 @@ impl StatusReporter {
 
 struct LocalLeaseGuard {
     deadline_ms: AtomicU64,
+    lease_timeout_ms: u64,
 }
 
 impl LocalLeaseGuard {
-    fn new() -> Self {
+    fn new(lease_timeout_ms: u64) -> Self {
         let deadline = SystemSuspendClock
             .now_millis()
-            .saturating_add(LOCAL_LEASE_TIMEOUT_MS);
+            .saturating_add(lease_timeout_ms);
         Self {
             deadline_ms: AtomicU64::new(deadline),
+            lease_timeout_ms,
         }
     }
 
     fn refresh(&self) {
         let deadline = SystemSuspendClock
             .now_millis()
-            .saturating_add(LOCAL_LEASE_TIMEOUT_MS);
+            .saturating_add(self.lease_timeout_ms);
         self.deadline_ms.fetch_max(deadline, Ordering::AcqRel);
     }
 
@@ -404,13 +405,33 @@ fn build_rtc_policy(
                 "local end-to-end session requires --ice-interface IFNAME".into(),
             )
         })?;
-    let (interface_ip, interface_name, default_subnet) = if resolved.test_loopback {
-        let name = Some(interface.as_str().to_owned());
-        (
-            std::net::Ipv4Addr::LOCALHOST,
-            name,
-            "127.0.0.0/8".to_owned(),
-        )
+    let (interface_ip, interface_name, default_subnet, loopback_policy) = if resolved.test_loopback
+    {
+        // Test harness injection is daemon-side only. Even then validate the
+        // selected interface: loopback interfaces use the explicit loopback test
+        // policy, while private interfaces still use the production policy.
+        match mxcat_local::interface_loopback_ipv4_for_tests(interface.as_str()) {
+            Ok(ip) => (
+                ip,
+                Some(interface.as_str().to_owned()),
+                "127.0.0.0/8".to_owned(),
+                true,
+            ),
+            Err(_) => {
+                let ip = mxcat_local::interface_ipv4(interface.as_str()).map_err(|error| {
+                    EngineError::LocalPolicyUnsupported(format!(
+                        "ICE interface `{}` is not an eligible private IPv4 or loopback interface: {error}",
+                        interface.as_str()
+                    ))
+                })?;
+                (
+                    ip,
+                    Some(interface.as_str().to_owned()),
+                    derive_default_subnet(ip),
+                    false,
+                )
+            }
+        }
     } else {
         let ip = mxcat_local::interface_ipv4(interface.as_str()).map_err(|error| {
             EngineError::LocalPolicyUnsupported(format!(
@@ -422,6 +443,7 @@ fn build_rtc_policy(
             ip,
             Some(interface.as_str().to_owned()),
             derive_default_subnet(ip),
+            false,
         )
     };
     if let Some(subnet) = resolved.lab_subnet
@@ -438,9 +460,9 @@ fn build_rtc_policy(
         .unwrap_or_else(|| default_subnet.clone());
     let local_subnets = parse_subnet_list(&resolved.local_subnets, &default_local)?;
     let remote_subnets = parse_subnet_list(&resolved.remote_subnets, &default_local)?;
-    let local = if resolved.test_loopback {
+    let local = if loopback_policy {
         LocalRtcPolicy::loopback_for_tests(
-            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            IpAddr::V4(interface_ip),
             interface_name,
             local_subnets,
             remote_subnets,
@@ -668,11 +690,11 @@ struct EnvelopeSdp {
 }
 
 impl EnvelopeSdp {
-    fn new() -> Self {
+    fn new(handshake_timeout_ms: u64) -> Self {
         let now = proto::now_ms();
         Self {
             reassembler: None,
-            deadline_ms: now.saturating_add(LOCAL_HANDSHAKE_TIMEOUT_MS),
+            deadline_ms: now.saturating_add(handshake_timeout_ms),
         }
     }
 
@@ -712,6 +734,9 @@ fn first_envelope_fingerprint(
     proto::rtc_fingerprint(first)
 }
 
+const DISCOVERY_ONLY_MAX_PENDING_HANDSHAKES: usize = 16;
+const DISCOVERY_ONLY_MAX_ACTIVE_CONNECTIONS: usize = 32;
+
 async fn run_discover_only_listener(
     base: crate::ipc::ListenRequest,
     resolved: ResolvedLocalSpec,
@@ -730,6 +755,8 @@ async fn run_discover_only_listener(
         .as_ref()
         .ok_or_else(|| EngineError::InvalidRequest("direct listener bind missing".into()))?
         .socket_addr();
+    let handshake_timeout = Duration::from_millis(base.handshake_timeout_ms);
+    let idle_timeout = Duration::from_millis(base.timeout_ms);
     let tcp = TcpListener::bind(bind)
         .await
         .map_err(|error| EngineError::Network(format!("local listener bind failed: {error}")))?;
@@ -755,6 +782,13 @@ async fn run_discover_only_listener(
     });
     events.ready(None, None, None);
     events.state("listening");
+    let pending_handshakes = Arc::new(tokio::sync::Semaphore::new(
+        DISCOVERY_ONLY_MAX_PENDING_HANDSHAKES,
+    ));
+    let active_connections = Arc::new(tokio::sync::Semaphore::new(
+        DISCOVERY_ONLY_MAX_ACTIVE_CONNECTIONS,
+    ));
+    let connection_shutdown = CancellationToken::new();
     let tracker = TaskTracker::new();
     loop {
         tokio::select! {
@@ -762,26 +796,58 @@ async fn run_discover_only_listener(
             () = cancel.cancelled() => break,
             accepted = tcp.accept() => {
                 let Ok((stream, _peer)) = accepted else { break; };
+                let Ok(active_permit) = active_connections.clone().try_acquire_owned() else {
+                    status.update(|state| {
+                        state.denied = state.denied.saturating_add(1);
+                    });
+                    drop(stream);
+                    continue;
+                };
+                let Ok(pending_permit) = pending_handshakes.clone().try_acquire_owned() else {
+                    status.update(|state| {
+                        state.denied = state.denied.saturating_add(1);
+                    });
+                    drop(active_permit);
+                    drop(stream);
+                    continue;
+                };
                 let acceptor = acceptor.clone();
                 let names = allowed_names.clone();
                 let service = service.clone();
                 let instance = instance.clone();
-                let child_cancel = cancel.child_token();
+                let child_cancel = connection_shutdown.child_token();
+                let task_status = status.clone();
                 tracker.spawn(async move {
-                    let Ok((tls, peer)) = mxcat_local::tls::accept_tls(&acceptor, stream, &names).await else {
+                    let _active_permit = active_permit;
+                    let handshake = tokio::select! {
+                        biased;
+                        () = child_cancel.cancelled() => return,
+                        result = tokio::time::timeout(
+                            handshake_timeout,
+                            mxcat_local::tls::accept_tls(&acceptor, stream, &names),
+                        ) => result,
+                    };
+                    drop(pending_permit);
+                    let Ok(Ok((tls, peer))) = handshake else {
+                        task_status.update(|state| {
+                            state.denied = state.denied.saturating_add(1);
+                        });
                         return;
                     };
                     let mut channel = mxcat_local::SignalChannel::new(tls, peer);
                     let mut seen = std::collections::HashSet::new();
+                    let mut idle_deadline = tokio::time::Instant::now() + idle_timeout;
                     loop {
                         let envelope = tokio::select! {
                             biased;
                             () = child_cancel.cancelled() => break,
+                            () = tokio::time::sleep_until(idle_deadline) => break,
                             received = channel.recv() => match received {
                                 Ok(envelope) => envelope,
                                 Err(_) => break,
                             },
                         };
+                        idle_deadline = tokio::time::Instant::now() + idle_timeout;
                         if envelope.validate_for_role(EnvelopeRole::Connector).is_err()
                             || !seen.insert(envelope.id.clone())
                             || seen.len() > 512
@@ -789,53 +855,73 @@ async fn run_discover_only_listener(
                             break;
                         }
                         if envelope.service != service {
-                            let mut reject = match Envelope::new(EnvelopeKind::Reject, service.clone()) {
-                                Ok(value) => value,
-                                Err(_) => break,
+                            let Ok(mut reject) = Envelope::new(EnvelopeKind::Reject, service.clone())
+                            else {
+                                break;
                             };
                             reject.request_id = Some(RequestId::from(envelope.id.clone()));
                             reject.instance = Some(instance.clone());
                             reject.reason = Some(RefusalReason::NoSuchService);
-                            let _ = channel.send(&reject).await;
+                            let sent = tokio::select! {
+                                biased;
+                                () = child_cancel.cancelled() => false,
+                                result = tokio::time::timeout(idle_timeout, channel.send(&reject)) => matches!(result, Ok(Ok(()))),
+                            };
+                            if !sent {
+                                break;
+                            }
                             break;
                         }
                         match envelope.kind {
                             EnvelopeKind::Discover => {
-                                let mut offer = match Envelope::new(EnvelopeKind::Offer, service.clone()) {
-                                    Ok(value) => value,
-                                    Err(_) => break,
+                                let Ok(mut offer) = Envelope::new(EnvelopeKind::Offer, service.clone())
+                                else {
+                                    break;
                                 };
                                 offer.request_id = Some(RequestId::from(envelope.id.clone()));
                                 offer.instance = Some(instance.clone());
                                 offer.port = Some(port);
                                 offer.mode = Some(mode);
                                 offer.availability = Some(Availability::Available);
-                                if channel.send(&offer).await.is_err() {
+                                let sent = tokio::select! {
+                                    biased;
+                                    () = child_cancel.cancelled() => false,
+                                    result = tokio::time::timeout(idle_timeout, channel.send(&offer)) => matches!(result, Ok(Ok(()))),
+                                };
+                                if !sent {
                                     break;
                                 }
                             }
                             EnvelopeKind::Reserve => {
-                                let mut reject = match Envelope::new(EnvelopeKind::Reject, service.clone()) {
-                                    Ok(value) => value,
-                                    Err(_) => break,
+                                let Ok(mut reject) = Envelope::new(EnvelopeKind::Reject, service.clone())
+                                else {
+                                    break;
                                 };
                                 reject.request_id = Some(RequestId::from(envelope.id.clone()));
                                 reject.instance = Some(instance.clone());
                                 reject.reason = Some(RefusalReason::Unsupported);
-                                let _ = channel.send(&reject).await;
+                                let sent = tokio::select! {
+                                    biased;
+                                    () = child_cancel.cancelled() => false,
+                                    result = tokio::time::timeout(idle_timeout, channel.send(&reject)) => matches!(result, Ok(Ok(()))),
+                                };
+                                if !sent {
+                                    break;
+                                }
                                 break;
                             }
                             EnvelopeKind::Close | EnvelopeKind::Cancel => break,
                             _ => break,
                         }
                     }
-                    let _ = channel.shutdown().await;
+                    let _ = tokio::time::timeout(Duration::from_secs(1), channel.shutdown()).await;
                 });
             }
         }
     }
+    connection_shutdown.cancel();
     tracker.close();
-    let _ = tokio::time::timeout(Duration::from_secs(2), tracker.wait()).await;
+    tracker.wait().await;
     Ok(())
 }
 
@@ -861,21 +947,23 @@ fn fallback_ice_interface(resolved: &ResolvedLocalSpec) -> Option<String> {
         .map(|name| name.as_str().to_owned())
 }
 
+fn should_retry_bind(kind: std::io::ErrorKind, attempt: u32) -> bool {
+    attempt < 2
+        && matches!(
+            kind,
+            std::io::ErrorKind::Interrupted
+                | std::io::ErrorKind::WouldBlock
+                | std::io::ErrorKind::TimedOut
+        )
+}
+
 async fn bind_direct_with_retry(config: ListenerConfig) -> Result<DirectListener, EngineError> {
     let mut delay = Duration::from_millis(100);
     let mut last = None;
     for attempt in 0..3 {
         match DirectListener::bind(config.clone()).await {
             Ok(listener) => return Ok(listener),
-            Err(LocalError::Connect(kind))
-                if attempt < 2
-                    && matches!(
-                        kind,
-                        std::io::ErrorKind::Interrupted
-                            | std::io::ErrorKind::WouldBlock
-                            | std::io::ErrorKind::TimedOut
-                    ) =>
-            {
+            Err(LocalError::Connect(kind)) if should_retry_bind(kind, attempt) => {
                 last = Some(LocalError::Connect(kind));
                 tokio::time::sleep(delay).await;
                 delay = (delay * 2).min(Duration::from_millis(400));
@@ -931,6 +1019,9 @@ struct ListenerSessionEnv {
     bind: EffectiveBind,
     network_policy: NetworkPolicy,
     ice_interface: Option<String>,
+    handshake_timeout_ms: u64,
+    heartbeat_ms: u64,
+    lease_timeout_ms: u64,
     status: StatusReporter,
     events: JobEventSender,
 }
@@ -1068,8 +1159,8 @@ async fn run_listener_session_inner(
     .await?;
     let mut sig = Some(session);
     let result: Result<(), EngineError> = async {
-    let mut sdp = EnvelopeSdp::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(LOCAL_HANDSHAKE_TIMEOUT_MS);
+    let mut sdp = EnvelopeSdp::new(env.handshake_timeout_ms);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(env.handshake_timeout_ms);
     let offer = loop {
         let received = {
             let session = sig
@@ -1328,7 +1419,7 @@ async fn run_listener_session_inner(
     .map_err(|error| EngineError::Protocol(error.to_string()))?;
     send_control(&control, &ready).await?;
     peer.admit_streams().await?;
-    let expiry = Arc::new(LocalLeaseGuard::new());
+    let expiry = Arc::new(LocalLeaseGuard::new(env.lease_timeout_ms));
     let stats = Arc::new(StreamByteStats::default());
     let transport: Arc<dyn mxcat_tcp::StreamTransport> =
         Arc::new(RtcStreamTransport::new(peer.clone(), stats.clone()));
@@ -1352,7 +1443,7 @@ async fn run_listener_session_inner(
         .unwrap_or_default();
     env.events.ready(None, Some(peer_name), Some(path.clone()));
     env.events.state("active");
-    let mut heartbeat = tokio::time::interval(Duration::from_millis(LOCAL_HEARTBEAT_MS));
+    let mut heartbeat = tokio::time::interval(Duration::from_millis(env.heartbeat_ms));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut stats_interval = tokio::time::interval(Duration::from_millis(40));
     stats_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1524,10 +1615,13 @@ async fn run_listener_job(
     };
     let (identity, expected) = identity_for(&resolved.identity_dir, LocalRole::Listener)?;
     let policy = listener_policy(&identity, &expected)?;
+    let handshake_timeout_ms = base.handshake_timeout_ms;
+    let heartbeat_ms = base.heartbeat_ms;
+    let lease_timeout_ms = base.timeout_ms;
     let mut config = ListenerConfig::new(resolved.identity_dir.as_path(), bind, service_config);
-    config.handshake_limit_ms = LOCAL_HANDSHAKE_TIMEOUT_MS;
-    config.heartbeat_ms = LOCAL_HEARTBEAT_MS;
-    config.lease_timeout_ms = LOCAL_LEASE_TIMEOUT_MS;
+    config.handshake_limit_ms = handshake_timeout_ms;
+    config.heartbeat_ms = heartbeat_ms;
+    config.lease_timeout_ms = lease_timeout_ms;
     config.busy_retry_ms = 200;
     let listener = bind_direct_with_retry(config).await?;
     let local_addr = listener.local_addr();
@@ -1598,6 +1692,9 @@ async fn run_listener_job(
         bind: target_bind,
         network_policy,
         ice_interface,
+        handshake_timeout_ms,
+        heartbeat_ms,
+        lease_timeout_ms,
         status: status.clone(),
         events: events.clone(),
     };
@@ -1654,6 +1751,9 @@ struct ConnectorSessionEnv {
     offered_port: Option<core::Port>,
     network_policy: NetworkPolicy,
     ice_interface: Option<String>,
+    handshake_timeout_ms: u64,
+    heartbeat_ms: u64,
+    lease_timeout_ms: u64,
     status: StatusReporter,
     events: JobEventSender,
     peer_name: String,
@@ -1700,7 +1800,7 @@ async fn run_connector_session_inner(
     let core_session = core_session_id(&session)?;
     let generation = derive_generation(session.instance_id())?;
     let rtc_generation = mxcat_rtc::Generation::new(generation.get());
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(LOCAL_HANDSHAKE_TIMEOUT_MS);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(env.handshake_timeout_ms);
     let peer = create_local_rtc_peer(
         RtcRole::Connector,
         &core_session,
@@ -1717,7 +1817,7 @@ async fn run_connector_session_inner(
             .ok_or_else(|| EngineError::Negotiation("local signaling closed".into()))?;
         send_rtc_description(session, EnvelopeKind::RtcOffer, &offer).await?;
     }
-    let mut sdp = EnvelopeSdp::new();
+    let mut sdp = EnvelopeSdp::new(env.handshake_timeout_ms);
     let mut gathering_complete = false;
     loop {
         let session = sig
@@ -1995,7 +2095,7 @@ async fn run_connector_session_inner(
     .map_err(EngineError::Tcp)?;
     let bound = bind_tcp_listener(&effective).map_err(EngineError::Tcp)?;
     let listener = ConnectorListener::from_bound(bound).map_err(EngineError::Tcp)?;
-    let expiry = Arc::new(LocalLeaseGuard::new());
+    let expiry = Arc::new(LocalLeaseGuard::new(env.lease_timeout_ms));
     let stats = Arc::new(StreamByteStats::default());
     let transport: Arc<dyn mxcat_tcp::StreamTransport> =
         Arc::new(RtcStreamTransport::new(peer.clone(), stats.clone()));
@@ -2016,7 +2116,7 @@ async fn run_connector_session_inner(
         Some(path.clone()),
     );
     env.events.state("active");
-    let mut heartbeat = tokio::time::interval(Duration::from_millis(LOCAL_HEARTBEAT_MS));
+    let mut heartbeat = tokio::time::interval(Duration::from_millis(env.heartbeat_ms));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut stats_interval = tokio::time::interval(Duration::from_millis(40));
     stats_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2136,7 +2236,7 @@ async fn mdns_discover_one(
     service: &core::ServiceName,
     deadline: tokio::time::Instant,
 ) -> Result<mxcat_local::mdns::MdnsMatch, EngineError> {
-    use mxcat_local::mdns::{MdnsDiscoveryConfig, discover_mdns};
+    use mxcat_local::mdns::{MdnsDiscoveryConfig, MdnsIpv4Subnet, discover_mdns_scoped};
     let interface = resolved
         .signal_interface
         .as_ref()
@@ -2148,7 +2248,26 @@ async fn mdns_discover_one(
             .map_err(|error| EngineError::Protocol(error.to_string()))?,
         deadline,
     );
-    let found = discover_mdns(&config).await.map_err(map_mdns_error)?;
+    let subnet_filter = match resolved.lab_subnet {
+        Some(subnet) => match subnet.network() {
+            IpAddr::V4(network) => Some(
+                MdnsIpv4Subnet::new(network, subnet.prefix_len()).ok_or_else(|| {
+                    EngineError::LocalPolicyUnsupported(
+                        "configured mDNS lab subnet prefix is invalid".into(),
+                    )
+                })?,
+            ),
+            IpAddr::V6(_) => {
+                return Err(EngineError::LocalPolicyUnsupported(
+                    "mDNS v1 lab subnet must be IPv4".into(),
+                ));
+            }
+        },
+        None => None,
+    };
+    let found = discover_mdns_scoped(&config, subnet_filter)
+        .await
+        .map_err(map_mdns_error)?;
     if let Some(subnet) = resolved.lab_subnet
         && !subnet.contains(found.endpoint.ip())
     {
@@ -2202,6 +2321,18 @@ async fn connect_with_busy_wait(
             Err(error) => return Err(map_local_error(error, "connect")),
         }
     }
+}
+
+fn check_mdns_generation(
+    session_instance: &mxcat_protocol::InstanceId,
+    offer_instance: &mxcat_protocol::InstanceId,
+) -> Result<(), EngineError> {
+    if session_instance != offer_instance {
+        return Err(EngineError::Negotiation(
+            "mDNS listener generation changed after discovery; retry discovery".into(),
+        ));
+    }
+    Ok(())
 }
 
 async fn run_connector_job(
@@ -2275,7 +2406,10 @@ async fn run_connector_job(
         SignalingMode::Mdns => {
             #[cfg(target_os = "linux")]
             {
-                let found = mdns_discover_one(&resolved, &core_service, startup_deadline).await?;
+                // mDNS discovery collects candidates until its deadline; keep
+                // half of the startup budget for the authenticated connection.
+                let discovery_deadline = tokio::time::Instant::now() + startup / 2;
+                let found = mdns_discover_one(&resolved, &core_service, discovery_deadline).await?;
                 status.update(|state| {
                     state.signaling_endpoint = Some(found.endpoint.to_string());
                     state.signaling_port = Some(found.endpoint.port());
@@ -2288,11 +2422,11 @@ async fn run_connector_job(
                     base.wait_ms,
                 )
                 .await?;
-                if session.instance_id() != &found.offer.instance {
+                if let Err(error) =
+                    check_mdns_generation(session.instance_id(), &found.offer.instance)
+                {
                     let _ = session.close().await;
-                    return Err(EngineError::Negotiation(
-                        "mDNS listener generation changed after discovery; retry discovery".into(),
-                    ));
+                    return Err(error);
                 }
                 session
             }
@@ -2310,6 +2444,7 @@ async fn run_connector_job(
         }
     };
     let _instance = session.instance_id().clone();
+    let timing = session.timing();
     let peer_name = session.peer().name.clone();
     let offered_port = session
         .port()
@@ -2338,6 +2473,9 @@ async fn run_connector_job(
         offered_port,
         network_policy,
         ice_interface: fallback_ice_interface(&resolved),
+        handshake_timeout_ms: timing.handshake_limit_ms,
+        heartbeat_ms: timing.heartbeat_ms,
+        lease_timeout_ms: timing.lease_timeout_ms,
         status,
         events,
         peer_name,
@@ -2347,7 +2485,7 @@ async fn run_connector_job(
 }
 
 pub(crate) async fn handle_discover(
-    _ctx: &EngineContext,
+    ctx: &EngineContext,
     request: LocalEngineRequest,
 ) -> Result<IpcResult, IpcError> {
     let LocalEngineRequest::Discover { name, signaling } = request;
@@ -2361,6 +2499,7 @@ pub(crate) async fn handle_discover(
             relay_only: false,
             ..crate::ipc::IcePolicyWire::default()
         },
+        ctx.local_test_harness,
     )?;
     let proto_service = ProtoService::new(service.as_str()).map_err(|error| {
         IpcError::new(
@@ -2390,7 +2529,7 @@ pub(crate) async fn handle_discover(
     let deadline = tokio::time::Instant::now() + startup;
     let client = DirectClient::from_identity_dir(resolved.identity_dir.as_path())
         .map_err(|error| map_local_error(error, "discover").to_ipc_error())?;
-    let offer = match resolved.mode {
+    let (offer, listener_name, principal_fingerprint) = match resolved.mode {
         SignalingMode::Direct => {
             let peer = resolved
                 .peer
@@ -2400,19 +2539,15 @@ pub(crate) async fn handle_discover(
                         .to_ipc_error()
                 })?
                 .socket_addr();
-            let offer = client
-                .discover(peer, &proto_service, deadline)
+            let (offer, peer_identity) = client
+                .discover_with_peer(peer, &proto_service, deadline)
                 .await
                 .map_err(|error| map_local_error(error, "discover").to_ipc_error())?;
-            let listener_name = resolved
-                .identity_dir
-                .as_path()
-                .join(core::LOCAL_PEER_NAME_FILE);
-            let listener_name = std::fs::read_to_string(listener_name)
-                .ok()
-                .and_then(|text| text.lines().next().map(str::to_owned))
-                .unwrap_or_else(|| "local-listener".into());
-            (offer, listener_name, peer)
+            (
+                offer,
+                peer_identity.name,
+                peer_identity.fingerprint.to_hex(),
+            )
         }
         SignalingMode::Mdns => {
             #[cfg(target_os = "linux")]
@@ -2420,7 +2555,11 @@ pub(crate) async fn handle_discover(
                 let found = mdns_discover_one(&resolved, &service, deadline)
                     .await
                     .map_err(|error| error.to_ipc_error())?;
-                (found.offer, found.peer.name, found.endpoint)
+                (
+                    found.offer,
+                    found.peer.name,
+                    found.peer.fingerprint.to_hex(),
+                )
             }
             #[cfg(not(target_os = "linux"))]
             {
@@ -2432,12 +2571,12 @@ pub(crate) async fn handle_discover(
         }
         SignalingMode::Matrix => return Err(unsupported_ipc_error()),
     };
-    let (offer, listener_name, endpoint) = offer;
-    let _ = endpoint;
     Ok(IpcResult::Discovered {
         services: vec![IpcDiscoveryOffer {
             service: offer.service.as_str().to_owned(),
             device: listener_name,
+            principal_kind: Some(core::PrincipalKind::Local.as_str().to_owned()),
+            principal_fingerprint: Some(principal_fingerprint),
             port: offer.port.get(),
             mode: match offer.mode {
                 ProtoMode::Exclusive => "exclusive".to_owned(),
@@ -2465,7 +2604,7 @@ pub(crate) async fn run_job(
                 status.set_error(&error);
                 error.to_ipc_error()
             })?;
-            let (base, resolved) = resolve_local_listen(&request)?;
+            let (base, resolved) = resolve_local_listen(&request, ctx.local_test_harness)?;
             let mode = resolved.mode;
             let result = run_listener_job(base, resolved, cancel, status.clone(), events).await;
             if let Err(error) = &result {
@@ -2476,7 +2615,7 @@ pub(crate) async fn run_job(
             })
         }
         LocalJobSpec::Connect(request) => {
-            let (base, resolved) = resolve_local_connect(&request)?;
+            let (base, resolved) = resolve_local_connect(&request, ctx.local_test_harness)?;
             let result = run_connector_job(base, resolved, cancel, status.clone(), events).await;
             if let Err(error) = &result {
                 status.set_error(error);
@@ -2551,5 +2690,43 @@ mod tests {
         assert_eq!(ambiguous.to_ipc_error().code, "AMBIGUOUS");
         let auth = map_local_error(LocalError::PeerRejected("SAN"), "connect");
         assert_eq!(auth.to_ipc_error().code, "AUTH_DENIED");
+    }
+
+    #[tokio::test]
+    async fn lease_guard_uses_configured_timeout_and_refresh() {
+        let guard = LocalLeaseGuard::new(120);
+        assert!(!guard.expired());
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        guard.refresh();
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        assert!(
+            !guard.expired(),
+            "refresh must extend the configured lease timeout"
+        );
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        assert!(
+            guard.expired(),
+            "configured lease timeout must expire without another refresh"
+        );
+    }
+
+    #[test]
+    fn mdns_stale_generation_is_rejected_before_session_use() {
+        let first = mxcat_protocol::InstanceId::new(&"1".repeat(32)).expect("instance");
+        let second = mxcat_protocol::InstanceId::new(&"2".repeat(32)).expect("instance");
+        assert!(check_mdns_generation(&first, &first).is_ok());
+        let error = check_mdns_generation(&first, &second).expect_err("stale generation");
+        assert_eq!(error.to_ipc_error().code, "NEGOTIATION_FAILED");
+        assert!(error.to_ipc_error().message.contains("generation changed"));
+    }
+
+    #[test]
+    fn bind_retry_policy_is_bounded_to_transient_errors() {
+        assert!(should_retry_bind(std::io::ErrorKind::Interrupted, 0));
+        assert!(should_retry_bind(std::io::ErrorKind::WouldBlock, 1));
+        assert!(should_retry_bind(std::io::ErrorKind::TimedOut, 1));
+        assert!(!should_retry_bind(std::io::ErrorKind::TimedOut, 2));
+        assert!(!should_retry_bind(std::io::ErrorKind::AddrInUse, 0));
+        assert!(!should_retry_bind(std::io::ErrorKind::PermissionDenied, 0));
     }
 }

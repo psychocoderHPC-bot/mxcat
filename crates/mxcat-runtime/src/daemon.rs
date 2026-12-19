@@ -277,6 +277,10 @@ pub struct EngineContext {
     /// Daemon-configured strict-isolation login policy (authoritative even
     /// when a legacy/raw Login frame omits its request field).
     pub strict_isolation: bool,
+    /// Daemon-internal local-signaling test-harness allowance.
+    ///
+    /// This is daemon configuration and is never accepted from IPC requests.
+    pub local_test_harness: bool,
 }
 
 impl fmt::Debug for EngineContext {
@@ -286,6 +290,7 @@ impl fmt::Debug for EngineContext {
             .field("connection_id", &self.connection_id)
             .field("peer_uid", &self.peer_uid)
             .field("strict_isolation", &self.strict_isolation)
+            .field("local_test_harness", &self.local_test_harness)
             .finish()
     }
 }
@@ -796,33 +801,38 @@ impl JobRegistry {
         peer: Option<String>,
         path: Option<String>,
     ) {
-        let event = {
-            let Some(entry) = self.jobs.get_mut(job_id) else {
-                return;
-            };
-            entry.state = "ready".to_owned();
-            if let Some(local) = &local {
-                entry.local_port = local
-                    .rsplit_once(':')
-                    .and_then(|(_, port)| port.parse::<u16>().ok())
-                    .or(entry.local_port);
-            }
-            if let Some(peer) = &peer {
-                entry.peer = Some(peer.clone());
-            }
-            if let Some(path) = &path {
-                entry.path = Some(path.clone());
-            }
-            IpcEvent::Ready {
+        let Some(entry) = self.jobs.get_mut(job_id) else {
+            return;
+        };
+        entry.state = "ready".to_owned();
+        if let Some(local) = &local {
+            entry.local_port = local
+                .rsplit_once(':')
+                .and_then(|(_, port)| port.parse::<u16>().ok())
+                .or(entry.local_port);
+        }
+        if let Some(peer) = &peer {
+            entry.peer = Some(peer.clone());
+        }
+        if let Some(path) = &path {
+            entry.path = Some(path.clone());
+        }
+        let owner_connection_id = entry.owner_connection_id;
+        entry.subscribers.retain(|connection_id, sink| {
+            let event = IpcEvent::Ready {
                 job: entry.job_id.clone(),
                 name: entry.name.clone(),
                 role: entry.role.as_str().to_owned(),
-                local,
-                peer,
-                path,
-            }
-        };
-        self.broadcast(job_id, event);
+                local: if *connection_id == owner_connection_id {
+                    local.clone()
+                } else {
+                    None
+                },
+                peer: peer.clone(),
+                path: path.clone(),
+            };
+            sink.try_send(event)
+        });
     }
 
     fn update_stats(&mut self, job_id: &str, streams: u32, bytes_in: u64, bytes_out: u64) {
@@ -989,6 +999,10 @@ pub struct DaemonConfig {
     /// Authoritative daemon policy: refuse broad-scope login tokens whenever
     /// strict isolation is configured, including for raw/legacy IPC frames.
     pub strict_isolation: bool,
+    /// Daemon-internal local-signaling test-harness allowance (loopback RTC
+    /// policy and ephemeral direct signaling bind). Never set by production CLI
+    /// paths and never controlled by IPC clients.
+    pub local_test_harness: bool,
 }
 
 impl fmt::Debug for DaemonConfig {
@@ -1002,6 +1016,7 @@ impl fmt::Debug for DaemonConfig {
             .field("shutdown_timeout", &self.shutdown_timeout)
             .field("install_signal_handlers", &self.install_signal_handlers)
             .field("strict_isolation", &self.strict_isolation)
+            .field("local_test_harness", &self.local_test_harness)
             .finish()
     }
 }
@@ -1029,6 +1044,7 @@ impl DaemonConfig {
             shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
             install_signal_handlers: false,
             strict_isolation: false,
+            local_test_harness: false,
         })
     }
 
@@ -1062,6 +1078,18 @@ impl DaemonConfig {
     #[must_use]
     pub fn with_strict_isolation(mut self, strict_isolation: bool) -> Self {
         self.strict_isolation = strict_isolation;
+        self
+    }
+
+    /// Enable the daemon-internal local-signaling test harness.
+    ///
+    /// This permits loopback RTC test policy and ephemeral direct signaling
+    /// bind for in-process tests. Production CLI daemons leave it disabled;
+    /// no IPC request can enable it.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_local_test_harness(mut self, enabled: bool) -> Self {
+        self.local_test_harness = enabled;
         self
     }
 }
@@ -1200,6 +1228,7 @@ impl DaemonState {
             connection_id: ctx.connection_id,
             peer_uid: ctx.peer_uid,
             strict_isolation: self.config.strict_isolation,
+            local_test_harness: self.config.local_test_harness,
         }
     }
 
@@ -1207,6 +1236,7 @@ impl DaemonState {
         IpcConnectionConfig {
             supported_features: self.config.supported_features.clone(),
             event_buffer: self.config.event_buffer,
+            local_test_harness: self.config.local_test_harness,
         }
     }
 
@@ -1289,12 +1319,7 @@ impl DaemonHandler {
         });
     }
 
-    async fn handle_start_local_job(
-        &self,
-        ctx: &ConnectionContext,
-        engine_ctx: EngineContext,
-        spec: LocalJobSpec,
-    ) -> Result<IpcResult, IpcError> {
+    fn ensure_local_signaling_enabled(&self) -> Result<(), IpcError> {
         if !cfg!(feature = "local-signaling")
             || !self
                 .state
@@ -1306,7 +1331,17 @@ impl DaemonHandler {
         {
             return Err(unsupported_ipc_error());
         }
-        spec.validate()?;
+        Ok(())
+    }
+
+    async fn handle_start_local_job(
+        &self,
+        ctx: &ConnectionContext,
+        engine_ctx: EngineContext,
+        spec: LocalJobSpec,
+    ) -> Result<IpcResult, IpcError> {
+        self.ensure_local_signaling_enabled()?;
+        spec.validate_with_test_harness(self.state.config.local_test_harness)?;
         let mode = spec.mode()?;
         let namespace = match mode {
             mxcat_core::SignalingMode::Direct => JobNamespace::Direct,
@@ -1546,13 +1581,17 @@ impl IpcConnectionHandler for DaemonHandler {
                         .await
                 }
                 IpcRequest::LocalDiscover { name, signaling } => {
-                    self.state
-                        .engine
-                        .handle_local_request(
-                            &engine_ctx,
-                            LocalEngineRequest::Discover { name, signaling },
-                        )
-                        .await
+                    if let Err(error) = self.ensure_local_signaling_enabled() {
+                        Err(error)
+                    } else {
+                        self.state
+                            .engine
+                            .handle_local_request(
+                                &engine_ctx,
+                                LocalEngineRequest::Discover { name, signaling },
+                            )
+                            .await
+                    }
                 }
                 IpcRequest::LocalListen { job } => {
                     self.handle_start_local_job(ctx, engine_ctx, LocalJobSpec::Listen(job))
@@ -1907,4 +1946,69 @@ pub fn default_store_for(
 ) -> Result<Arc<dyn StateStore>, StoreError> {
     let store = crate::store::ProfileStateStore::open(paths, key_provider)?;
     Ok(Arc::new(store))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::local_signaling::{LocalListenRequest, LocalSignalingSpecWire};
+
+    fn minimal_local_listen(name: &str) -> LocalListenRequest {
+        LocalListenRequest {
+            name: name.to_owned(),
+            target: "127.0.0.1:18080".into(),
+            mode: crate::ipc::ListenerModeWire::Exclusive,
+            max_clients: None,
+            heartbeat_ms: 20_000,
+            timeout_ms: 120_000,
+            handshake_timeout_ms: 30_000,
+            ice: crate::ipc::IcePolicyWire {
+                no_stun: true,
+                turn: crate::ipc::TurnModeWire::Off,
+                relay_only: false,
+                ..crate::ipc::IcePolicyWire::default()
+            },
+            signaling: LocalSignalingSpecWire::Matrix,
+            authorization_method: None,
+        }
+    }
+
+    #[test]
+    fn ready_event_redacts_owner_local_bind_for_observer_subscribers() {
+        let mut registry = JobRegistry::new();
+        let (owner_tx, mut owner_rx) = mpsc::channel(4);
+        let (observer_tx, mut observer_rx) = mpsc::channel(4);
+        let mut subscribers = BTreeMap::new();
+        subscribers.insert(7, EventSink::new(owner_tx));
+        subscribers.insert(8, EventSink::new(observer_tx));
+        let spec = LocalJobSpec::Listen(minimal_local_listen("foo"));
+        let (job_id, _cancel) = registry
+            .insert_local_job(
+                &spec,
+                JobNamespace::Direct,
+                7,
+                subscribers,
+                LocalJobStatus::new(mxcat_core::SignalingMode::Direct),
+            )
+            .expect("insert local job");
+        registry.mark_ready(
+            &job_id,
+            Some("127.0.0.1:4444".into()),
+            Some("peer".into()),
+            Some("direct".into()),
+        );
+        match owner_rx.try_recv().expect("owner ready event") {
+            IpcEvent::Ready { local, .. } => {
+                assert_eq!(local.as_deref(), Some("127.0.0.1:4444"));
+            }
+            other => panic!("unexpected owner event: {other:?}"),
+        }
+        match observer_rx.try_recv().expect("observer ready event") {
+            IpcEvent::Ready { local, peer, .. } => {
+                assert_eq!(local, None);
+                assert_eq!(peer.as_deref(), Some("peer"));
+            }
+            other => panic!("unexpected observer event: {other:?}"),
+        }
+    }
 }

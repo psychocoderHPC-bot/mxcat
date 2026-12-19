@@ -526,6 +526,7 @@ impl Fixture {
             connection_id: 1,
             peer_uid: 1000,
             strict_isolation: false,
+            local_test_harness: false,
         }
     }
 
@@ -1196,6 +1197,7 @@ async fn direct_refresh_persistence_failure_fails_closed() {
         connection_id: 1,
         peer_uid: 1000,
         strict_isolation: false,
+        local_test_harness: false,
     };
     let error = engine
         .refresh_session(&ctx)

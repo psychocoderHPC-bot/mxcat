@@ -6,9 +6,9 @@
 use std::net::{Ipv4Addr, SocketAddr};
 
 use mxcat_local::mdns::{
-    DiscoveryCollector, MdnsAdvertiser, MdnsAnnouncement, MdnsBrowser, MdnsError, MdnsMatch,
-    SERVICE_TYPE, TXT_VERSION_KEY, TXT_VERSION_VALUE, build_service_info, parse_candidates,
-    select_single_trusted,
+    DiscoveryCollector, MdnsAdvertiser, MdnsAnnouncement, MdnsBrowser, MdnsError, MdnsIpv4Subnet,
+    MdnsMatch, SERVICE_TYPE, TXT_VERSION_KEY, TXT_VERSION_VALUE, build_service_info,
+    parse_candidates, select_single_trusted,
 };
 use mxcat_local::{DiscoveryOffer, Fingerprint, VerifiedPeer};
 use mxcat_protocol::{Availability, InstanceId, Port, ServiceMode, ServiceName};
@@ -267,4 +267,50 @@ fn scope_error_diagnostic_suggests_explicit_direct_mode() {
     let ambiguous = MdnsError::Ambiguous.to_string();
     assert!(ambiguous.contains("AMBIGUOUS"));
     assert!(ambiguous.contains("explicit direct mode"));
+}
+
+#[test]
+fn collector_filters_outside_lab_subnet_before_candidate_accounting() {
+    let subnet = MdnsIpv4Subnet::new(Ipv4Addr::new(10, 77, 1, 0), 24).expect("subnet");
+    let mut collector = DiscoveryCollector::new(None, None, 1).with_subnet(subnet);
+    let outside = announcement(
+        "mxcat-outside._mxcat._tcp.local.",
+        "outside-host.local.",
+        19000,
+        Some("1"),
+        &[Ipv4Addr::new(10, 77, 2, 5)],
+    );
+    assert!(collector.push_announcement(&outside).unwrap().is_empty());
+    assert_eq!(collector.total(), 0);
+
+    let mixed = announcement(
+        "mxcat-inside._mxcat._tcp.local.",
+        "inside-host.local.",
+        19000,
+        Some("1"),
+        &[Ipv4Addr::new(10, 77, 2, 9), Ipv4Addr::new(10, 77, 1, 9)],
+    );
+    let candidates = collector.push_announcement(&mixed).unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(
+        candidates[0].endpoint,
+        SocketAddr::from(([10, 77, 1, 9], 19000))
+    );
+    assert_eq!(collector.total(), 1);
+
+    // Once the single subnet-matching candidate budget is consumed, another
+    // outside-subnet announcement is ignored without a limit error.
+    let outside_again = announcement(
+        "mxcat-outside2._mxcat._tcp.local.",
+        "outside2-host.local.",
+        19000,
+        Some("1"),
+        &[Ipv4Addr::new(10, 77, 3, 4)],
+    );
+    assert!(
+        collector
+            .push_announcement(&outside_again)
+            .unwrap()
+            .is_empty()
+    );
 }

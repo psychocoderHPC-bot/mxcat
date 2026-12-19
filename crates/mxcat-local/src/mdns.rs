@@ -185,7 +185,43 @@ pub fn parse_candidates(announcement: &MdnsAnnouncement) -> Result<Vec<MdnsCandi
         .collect())
 }
 
-/// Bounded candidate collector: skips local instance/host and deduplicates
+/// IPv4 subnet filter applied before any mDNS candidate probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MdnsIpv4Subnet {
+    network: Ipv4Addr,
+    prefix_len: u8,
+}
+
+impl MdnsIpv4Subnet {
+    /// Build a masked IPv4 subnet filter. Prefix lengths above 32 are rejected.
+    pub fn new(network: Ipv4Addr, prefix_len: u8) -> Option<Self> {
+        if prefix_len > 32 {
+            return None;
+        }
+        let mask = if prefix_len == 0 {
+            0
+        } else {
+            u32::MAX << (32 - prefix_len)
+        };
+        Some(Self {
+            network: Ipv4Addr::from(u32::from(network) & mask),
+            prefix_len,
+        })
+    }
+
+    /// Whether the address is inside this subnet.
+    pub fn contains(&self, address: Ipv4Addr) -> bool {
+        let mask = if self.prefix_len == 0 {
+            0
+        } else {
+            u32::MAX << (32 - self.prefix_len)
+        };
+        (u32::from(address) & mask) == u32::from(self.network)
+    }
+}
+
+/// Bounded candidate collector: skips local instance/host, applies the
+/// configured IPv4 subnet filter before accounting, and deduplicates
 /// endpoints.
 #[derive(Debug)]
 pub struct DiscoveryCollector {
@@ -194,6 +230,7 @@ pub struct DiscoveryCollector {
     seen_endpoints: HashSet<SocketAddr>,
     total: usize,
     max_candidates: usize,
+    subnet: Option<MdnsIpv4Subnet>,
 }
 
 impl DiscoveryCollector {
@@ -209,7 +246,14 @@ impl DiscoveryCollector {
             seen_endpoints: HashSet::new(),
             total: 0,
             max_candidates: max_candidates.max(1),
+            subnet: None,
         }
+    }
+
+    /// Restrict collected candidates to one IPv4 lab subnet before probing.
+    pub fn with_subnet(mut self, subnet: MdnsIpv4Subnet) -> Self {
+        self.subnet = Some(subnet);
+        self
     }
 
     /// Fold one announcement and return newly discovered candidates.
@@ -235,6 +279,12 @@ impl DiscoveryCollector {
         let parsed = parse_candidates(announcement)?;
         let mut fresh = Vec::new();
         for candidate in parsed {
+            if let Some(subnet) = self.subnet {
+                match candidate.endpoint.ip() {
+                    std::net::IpAddr::V4(address) if subnet.contains(address) => {}
+                    _ => continue,
+                }
+            }
             if !self.seen_endpoints.insert(candidate.endpoint) {
                 continue;
             }
@@ -592,6 +642,15 @@ impl MdnsBrowser {
 /// mutual TLS before the exact service name is sent. Untrusted advertisements
 /// are ignored. Two distinct trusted matching listeners yield `Ambiguous`.
 pub async fn discover_mdns(config: &MdnsDiscoveryConfig) -> Result<MdnsMatch, MdnsError> {
+    discover_mdns_scoped(config, None).await
+}
+
+/// Discover one trusted matching listener, filtering resolved candidates to
+/// an optional IPv4 lab subnet before any TLS probe or service-name exchange.
+pub async fn discover_mdns_scoped(
+    config: &MdnsDiscoveryConfig,
+    subnet: Option<MdnsIpv4Subnet>,
+) -> Result<MdnsMatch, MdnsError> {
     let client = DirectClient::from_identity_dir(&config.identity_dir)?;
     let _ipv4 = interface_ipv4(&config.interface)?;
     let browser = MdnsBrowser::start(&config.interface)?;
@@ -600,6 +659,9 @@ pub async fn discover_mdns(config: &MdnsDiscoveryConfig) -> Result<MdnsMatch, Md
         config.local_hostname.clone(),
         config.max_candidates,
     );
+    if let Some(subnet) = subnet {
+        collector = collector.with_subnet(subnet);
+    }
     let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_MDNS_PROBES));
     let mut probes: JoinSet<Option<MdnsMatch>> = JoinSet::new();
     let mut matches: Vec<MdnsMatch> = Vec::new();

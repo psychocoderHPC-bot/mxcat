@@ -17,6 +17,7 @@ use mxcat_core::{
     self as core, CoreError, CoreResult, IdentityDir, IpFamily, MdnsSignalPort, PeerEndpoint,
     SignalBind, SignalingMode, SignalingRole, SignalingSpec, SourcePrefix, StunPolicy, TurnMode,
 };
+use mxcat_protocol::{MAX_HANDSHAKE_LIMIT_MS, MAX_HEARTBEAT_MS, MAX_LEASE_TIMEOUT_MS};
 use serde::{Deserialize, Serialize};
 
 use crate::ipc::{
@@ -34,10 +35,6 @@ pub const LOCAL_HANDSHAKE_TIMEOUT_MS: u64 = 30_000;
 pub const LOCAL_HEARTBEAT_MS: u64 = 20_000;
 /// Fixed local session lease timeout.
 pub const LOCAL_LEASE_TIMEOUT_MS: u64 = 120_000;
-
-fn is_false(value: &bool) -> bool {
-    !*value
-}
 
 /// Explicit signaling mode wire selector for local requests.
 ///
@@ -70,12 +67,6 @@ pub enum LocalSignalingSpecWire {
         /// Optional remote candidate subnets.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         remote_subnets: Vec<String>,
-        /// Explicit test-only loopback RTC policy.
-        #[serde(default, skip_serializing_if = "is_false")]
-        test_loopback: bool,
-        /// Explicit test-harness allowance for signaling port zero.
-        #[serde(default, skip_serializing_if = "is_false")]
-        test_harness: bool,
     },
     /// DNS-SD discovery plus authenticated direct signaling.
     Mdns {
@@ -101,12 +92,6 @@ pub enum LocalSignalingSpecWire {
         /// Optional remote candidate subnets.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         remote_subnets: Vec<String>,
-        /// Explicit test-only loopback RTC policy.
-        #[serde(default, skip_serializing_if = "is_false")]
-        test_loopback: bool,
-        /// Explicit test-harness allowance for signaling port zero.
-        #[serde(default, skip_serializing_if = "is_false")]
-        test_harness: bool,
     },
 }
 
@@ -285,11 +270,16 @@ impl LocalJobSpec {
         })
     }
 
-    /// Revalidate the entire local request.
+    /// Revalidate the entire local request with the production policy.
     pub fn validate(&self) -> Result<(), IpcError> {
+        self.validate_with_test_harness(false)
+    }
+
+    /// Revalidate with daemon-internal test-harness policy.
+    pub(crate) fn validate_with_test_harness(&self, test_harness: bool) -> Result<(), IpcError> {
         match self {
-            Self::Listen(request) => request.validate(),
-            Self::Connect(request) => request.validate(),
+            Self::Listen(request) => request.validate_with_test_harness(test_harness),
+            Self::Connect(request) => request.validate_with_test_harness(test_harness),
         }
     }
 }
@@ -396,11 +386,20 @@ fn parse_interface(value: &Option<String>) -> CoreResult<Option<InterfaceName>> 
     value.as_deref().map(InterfaceName::new).transpose()
 }
 
+fn parse_signal_bind(text: &str, test_harness: bool) -> CoreResult<SignalBind> {
+    if test_harness {
+        SignalBind::parse_for_test_harness(text)
+    } else {
+        SignalBind::parse(text)
+    }
+}
+
 #[cfg(feature = "local-signaling")]
 pub(crate) fn resolve_local_spec(
     signaling: &LocalSignalingSpecWire,
     role: SignalingRole,
     ice: &core::IcePolicy,
+    test_harness: bool,
 ) -> CoreResult<ResolvedLocalSpec> {
     match signaling {
         LocalSignalingSpecWire::Matrix => Err(CoreError::local_policy_unsupported(
@@ -414,15 +413,13 @@ pub(crate) fn resolve_local_spec(
             startup_timeout_ms,
             local_subnets,
             remote_subnets,
-            test_loopback,
-            test_harness,
         } => {
             validate_subnets(local_subnets)?;
             validate_subnets(remote_subnets)?;
             let identity_dir = parse_identity_dir(identity_dir)?;
             let ice_interface = parse_interface(ice_interface)?;
             let timeout = startup_timeout_ms.map(core::DurationMs::from_millis);
-            let spec = match role {
+            let (spec, bind) = match role {
                 SignalingRole::Listen => {
                     if peer.is_some() {
                         return Err(CoreError::invalid_spec(
@@ -437,16 +434,13 @@ pub(crate) fn resolve_local_spec(
                     let bind_text = signal_bind.as_deref().ok_or_else(|| {
                         CoreError::invalid_spec("--signal-bind is required for a direct listener")
                     })?;
-                    let bind = if *test_harness {
-                        SignalBind::parse_for_test_harness(bind_text)?
-                    } else {
-                        SignalBind::parse(bind_text)?
-                    };
-                    SignalingSpec::Direct(core::DirectSpec::listener(
-                        bind,
+                    let bind = parse_signal_bind(bind_text, test_harness)?;
+                    let spec = SignalingSpec::Direct(core::DirectSpec::listener(
+                        bind.clone(),
                         identity_dir.clone(),
                         ice_interface.clone(),
-                    )?)
+                    )?);
+                    (spec, Some(bind))
                 }
                 SignalingRole::Connect | SignalingRole::Discover => {
                     if signal_bind.is_some() {
@@ -460,20 +454,20 @@ pub(crate) fn resolve_local_spec(
                     let peer = PeerEndpoint::parse(peer_text)?;
                     let spec = if role == SignalingRole::Connect {
                         core::DirectSpec::connector(
-                            peer.clone(),
+                            peer,
                             identity_dir.clone(),
                             ice_interface.clone(),
                             timeout,
                         )?
                     } else {
                         core::DirectSpec::discover(
-                            peer.clone(),
+                            peer,
                             identity_dir.clone(),
                             ice_interface.clone(),
                             timeout,
                         )?
                     };
-                    SignalingSpec::Direct(spec)
+                    (SignalingSpec::Direct(spec), None)
                 }
             };
             Ok(ResolvedLocalSpec {
@@ -482,25 +476,14 @@ pub(crate) fn resolve_local_spec(
                 ice: ice.clone(),
                 identity_dir,
                 ice_interface,
-                bind: match signaling {
-                    LocalSignalingSpecWire::Direct {
-                        signal_bind: Some(text),
-                        test_harness,
-                        ..
-                    } => Some(if *test_harness {
-                        SignalBind::parse_for_test_harness(text)?
-                    } else {
-                        SignalBind::parse(text)?
-                    }),
-                    _ => None,
-                },
+                bind,
                 peer: peer.as_deref().map(PeerEndpoint::parse).transpose()?,
                 signal_interface: None,
                 signal_port: None,
                 lab_subnet: None,
                 local_subnets: local_subnets.clone(),
                 remote_subnets: remote_subnets.clone(),
-                test_loopback: *test_loopback,
+                test_loopback: test_harness,
             })
         }
         LocalSignalingSpecWire::Mdns {
@@ -512,8 +495,6 @@ pub(crate) fn resolve_local_spec(
             lab_subnet,
             local_subnets,
             remote_subnets,
-            test_loopback,
-            test_harness: _,
         } => {
             validate_subnets(local_subnets)?;
             validate_subnets(remote_subnets)?;
@@ -581,7 +562,7 @@ pub(crate) fn resolve_local_spec(
                 lab_subnet,
                 local_subnets: local_subnets.clone(),
                 remote_subnets: remote_subnets.clone(),
-                test_loopback: *test_loopback,
+                test_loopback: test_harness,
             })
         }
     }
@@ -591,11 +572,17 @@ pub(crate) fn resolve_local_spec(
 #[cfg(feature = "local-signaling")]
 pub(crate) fn resolve_local_listen(
     request: &LocalListenRequest,
+    test_harness: bool,
 ) -> Result<(ListenRequest, ResolvedLocalSpec), IpcError> {
     validate_local_listen_wire(request).map_err(core_ipc)?;
     let ice = local_ice_policy(&request.ice).map_err(core_ipc)?;
-    let mut resolved =
-        resolve_local_spec(&request.signaling, SignalingRole::Listen, &ice).map_err(core_ipc)?;
+    let mut resolved = resolve_local_spec(
+        &request.signaling,
+        SignalingRole::Listen,
+        &ice,
+        test_harness,
+    )
+    .map_err(core_ipc)?;
     // Local mode ignores inherited Matrix STUN defaults and rejects unsupported
     // policies through SignalingSpec::effective_ice_policy as a second guard.
     resolved.ice = resolved.spec.effective_ice_policy(&ice).map_err(core_ipc)?;
@@ -608,11 +595,17 @@ pub(crate) fn resolve_local_listen(
 #[cfg(feature = "local-signaling")]
 pub(crate) fn resolve_local_connect(
     request: &LocalConnectRequest,
+    test_harness: bool,
 ) -> Result<(ConnectRequest, ResolvedLocalSpec), IpcError> {
     validate_local_connect_wire(request).map_err(core_ipc)?;
     let ice = local_ice_policy(&request.ice).map_err(core_ipc)?;
-    let mut resolved =
-        resolve_local_spec(&request.signaling, SignalingRole::Connect, &ice).map_err(core_ipc)?;
+    let mut resolved = resolve_local_spec(
+        &request.signaling,
+        SignalingRole::Connect,
+        &ice,
+        test_harness,
+    )
+    .map_err(core_ipc)?;
     resolved.ice = resolved.spec.effective_ice_policy(&ice).map_err(core_ipc)?;
     resolved
         .spec
@@ -629,11 +622,12 @@ pub(crate) fn resolve_local_discover(
     name: &str,
     signaling: &LocalSignalingSpecWire,
     ice: &IcePolicyWire,
+    test_harness: bool,
 ) -> Result<ResolvedLocalSpec, IpcError> {
     core::ServiceName::new(name).map_err(core_ipc)?;
     let ice = local_ice_policy(ice).map_err(core_ipc)?;
-    let mut resolved =
-        resolve_local_spec(signaling, SignalingRole::Discover, &ice).map_err(core_ipc)?;
+    let mut resolved = resolve_local_spec(signaling, SignalingRole::Discover, &ice, test_harness)
+        .map_err(core_ipc)?;
     resolved.ice = resolved.spec.effective_ice_policy(&ice).map_err(core_ipc)?;
     Ok(resolved)
 }
@@ -668,6 +662,21 @@ fn base_connect_request(request: &LocalConnectRequest) -> ConnectRequest {
 fn validate_local_listen_wire(request: &LocalListenRequest) -> CoreResult<()> {
     validate_authorization_method(request.authorization_method.as_deref())?;
     local_ice_policy(&request.ice)?;
+    if request.heartbeat_ms > MAX_HEARTBEAT_MS {
+        return Err(CoreError::invalid_spec(
+            "heartbeat interval exceeds the local protocol maximum",
+        ));
+    }
+    if request.timeout_ms > MAX_LEASE_TIMEOUT_MS {
+        return Err(CoreError::invalid_spec(
+            "lease timeout exceeds the local protocol maximum",
+        ));
+    }
+    if request.handshake_timeout_ms > MAX_HANDSHAKE_LIMIT_MS {
+        return Err(CoreError::invalid_spec(
+            "handshake timeout exceeds the local protocol maximum",
+        ));
+    }
     // Validate base fields with a normalized host-only policy so service,
     // target, mode and timing checks still apply before signaling resolution.
     let base = base_listen_request(request);
@@ -691,32 +700,55 @@ fn validate_local_connect_wire(request: &LocalConnectRequest) -> CoreResult<()> 
 }
 
 impl LocalListenRequest {
-    /// Validate the local listener request.
+    /// Validate the local listener request with the production policy.
     pub fn validate(&self) -> Result<(), IpcError> {
+        self.validate_with_test_harness(false)
+    }
+
+    /// Validate the request with daemon-internal test-harness policy.
+    ///
+    /// The test-harness allowance is deliberately not part of the IPC wire;
+    /// only an explicitly configured test daemon can enable it.
+    pub(crate) fn validate_with_test_harness(&self, test_harness: bool) -> Result<(), IpcError> {
         validate_local_listen_wire(self).map_err(core_ipc)?;
         let ice = local_ice_policy(&self.ice).map_err(core_ipc)?;
         #[cfg(feature = "local-signaling")]
         {
-            resolve_local_spec(&self.signaling, SignalingRole::Listen, &ice).map_err(core_ipc)?;
+            resolve_local_spec(&self.signaling, SignalingRole::Listen, &ice, test_harness)
+                .map_err(core_ipc)?;
         }
         #[cfg(not(feature = "local-signaling"))]
         {
-            resolve_local_spec_validation_only(&self.signaling, SignalingRole::Listen, &ice)
-                .map_err(core_ipc)?;
+            resolve_local_spec_validation_only(
+                &self.signaling,
+                SignalingRole::Listen,
+                &ice,
+                test_harness,
+            )
+            .map_err(core_ipc)?;
         }
         Ok(())
     }
 }
 
 impl LocalConnectRequest {
-    /// Validate the local connect request.
+    /// Validate the local connect request with the production policy.
     pub fn validate(&self) -> Result<(), IpcError> {
+        self.validate_with_test_harness(false)
+    }
+
+    /// Validate the request with daemon-internal test-harness policy.
+    ///
+    /// The test-harness allowance is deliberately not part of the IPC wire;
+    /// only an explicitly configured test daemon can enable it.
+    pub(crate) fn validate_with_test_harness(&self, test_harness: bool) -> Result<(), IpcError> {
         validate_local_connect_wire(self).map_err(core_ipc)?;
         let ice = local_ice_policy(&self.ice).map_err(core_ipc)?;
         #[cfg(feature = "local-signaling")]
         {
-            let resolved = resolve_local_spec(&self.signaling, SignalingRole::Connect, &ice)
-                .map_err(core_ipc)?;
+            let resolved =
+                resolve_local_spec(&self.signaling, SignalingRole::Connect, &ice, test_harness)
+                    .map_err(core_ipc)?;
             resolved
                 .spec
                 .local_ice_interface_for_session()
@@ -724,9 +756,13 @@ impl LocalConnectRequest {
         }
         #[cfg(not(feature = "local-signaling"))]
         {
-            let resolved =
-                resolve_local_spec_validation_only(&self.signaling, SignalingRole::Connect, &ice)
-                    .map_err(core_ipc)?;
+            let resolved = resolve_local_spec_validation_only(
+                &self.signaling,
+                SignalingRole::Connect,
+                &ice,
+                test_harness,
+            )
+            .map_err(core_ipc)?;
             resolved
                 .spec
                 .local_ice_interface_for_session()
@@ -741,6 +777,14 @@ pub fn validate_local_discover(
     name: &str,
     signaling: &LocalSignalingSpecWire,
 ) -> Result<(), IpcError> {
+    validate_local_discover_with_test_harness(name, signaling, false)
+}
+
+pub(crate) fn validate_local_discover_with_test_harness(
+    name: &str,
+    signaling: &LocalSignalingSpecWire,
+    test_harness: bool,
+) -> Result<(), IpcError> {
     core::ServiceName::new(name).map_err(core_ipc)?;
     let ice = local_ice_policy(&IcePolicyWire {
         no_stun: true,
@@ -749,7 +793,7 @@ pub fn validate_local_discover(
         ..IcePolicyWire::default()
     })
     .map_err(core_ipc)?;
-    resolve_local_spec_validation_only(signaling, SignalingRole::Discover, &ice)
+    resolve_local_spec_validation_only(signaling, SignalingRole::Discover, &ice, test_harness)
         .map_err(core_ipc)?;
     Ok(())
 }
@@ -761,6 +805,7 @@ pub(crate) fn resolve_local_spec_validation_only(
     signaling: &LocalSignalingSpecWire,
     role: SignalingRole,
     ice: &core::IcePolicy,
+    test_harness: bool,
 ) -> CoreResult<crate::local_signaling::ResolvedLocalSpec> {
     match signaling {
         LocalSignalingSpecWire::Matrix => Err(CoreError::local_policy_unsupported(
@@ -774,15 +819,13 @@ pub(crate) fn resolve_local_spec_validation_only(
             startup_timeout_ms,
             local_subnets,
             remote_subnets,
-            test_loopback,
-            test_harness,
         } => {
             validate_subnets(local_subnets)?;
             validate_subnets(remote_subnets)?;
             let identity_dir = parse_identity_dir(identity_dir)?;
             let ice_interface = parse_interface(ice_interface)?;
             let timeout = startup_timeout_ms.map(core::DurationMs::from_millis);
-            let spec = match role {
+            let (spec, bind) = match role {
                 SignalingRole::Listen => {
                     if peer.is_some() {
                         return Err(CoreError::invalid_spec(
@@ -797,16 +840,13 @@ pub(crate) fn resolve_local_spec_validation_only(
                     let bind_text = signal_bind.as_deref().ok_or_else(|| {
                         CoreError::invalid_spec("--signal-bind is required for a direct listener")
                     })?;
-                    let bind = if *test_harness {
-                        SignalBind::parse_for_test_harness(bind_text)?
-                    } else {
-                        SignalBind::parse(bind_text)?
-                    };
-                    SignalingSpec::Direct(core::DirectSpec::listener(
-                        bind,
+                    let bind = parse_signal_bind(bind_text, test_harness)?;
+                    let spec = SignalingSpec::Direct(core::DirectSpec::listener(
+                        bind.clone(),
                         identity_dir.clone(),
                         ice_interface.clone(),
-                    )?)
+                    )?);
+                    (spec, Some(bind))
                 }
                 SignalingRole::Connect | SignalingRole::Discover => {
                     if signal_bind.is_some() {
@@ -820,20 +860,20 @@ pub(crate) fn resolve_local_spec_validation_only(
                     let peer = PeerEndpoint::parse(peer_text)?;
                     let spec = if role == SignalingRole::Connect {
                         core::DirectSpec::connector(
-                            peer.clone(),
+                            peer,
                             identity_dir.clone(),
                             ice_interface.clone(),
                             timeout,
                         )?
                     } else {
                         core::DirectSpec::discover(
-                            peer.clone(),
+                            peer,
                             identity_dir.clone(),
                             ice_interface.clone(),
                             timeout,
                         )?
                     };
-                    SignalingSpec::Direct(spec)
+                    (SignalingSpec::Direct(spec), None)
                 }
             };
             Ok(ResolvedLocalSpec {
@@ -842,23 +882,14 @@ pub(crate) fn resolve_local_spec_validation_only(
                 ice: ice.clone(),
                 identity_dir,
                 ice_interface,
-                bind: signal_bind
-                    .as_deref()
-                    .map(|text| {
-                        if *test_harness {
-                            SignalBind::parse_for_test_harness(text)
-                        } else {
-                            SignalBind::parse(text)
-                        }
-                    })
-                    .transpose()?,
+                bind,
                 peer: peer.as_deref().map(PeerEndpoint::parse).transpose()?,
                 signal_interface: None,
                 signal_port: None,
                 lab_subnet: None,
                 local_subnets: local_subnets.clone(),
                 remote_subnets: remote_subnets.clone(),
-                test_loopback: *test_loopback,
+                test_loopback: test_harness,
             })
         }
         LocalSignalingSpecWire::Mdns {
@@ -870,8 +901,6 @@ pub(crate) fn resolve_local_spec_validation_only(
             lab_subnet,
             local_subnets,
             remote_subnets,
-            test_loopback,
-            test_harness: _,
         } => {
             validate_subnets(local_subnets)?;
             validate_subnets(remote_subnets)?;
@@ -939,7 +968,7 @@ pub(crate) fn resolve_local_spec_validation_only(
                 lab_subnet,
                 local_subnets: local_subnets.clone(),
                 remote_subnets: remote_subnets.clone(),
-                test_loopback: *test_loopback,
+                test_loopback: test_harness,
             })
         }
     }
@@ -1025,8 +1054,6 @@ mod tests {
             startup_timeout_ms: (mode != SignalingRole::Listen).then_some(5_000),
             local_subnets: Vec::new(),
             remote_subnets: Vec::new(),
-            test_loopback: false,
-            test_harness: false,
         }
     }
 
@@ -1149,5 +1176,56 @@ mod tests {
             connect.validate().unwrap_err().code,
             "LOCAL_POLICY_UNSUPPORTED"
         );
+    }
+
+    #[test]
+    fn production_wire_has_no_test_harness_fields_and_rejects_unknown_ones() {
+        let mut signaling = direct(SignalingRole::Listen);
+        let serialized = serde_json::to_value(&signaling).expect("serialize local spec");
+        assert!(serialized.get("test_loopback").is_none());
+        assert!(serialized.get("test_harness").is_none());
+        let mut with_test_fields = serialized;
+        with_test_fields["test_loopback"] = serde_json::Value::Bool(true);
+        with_test_fields["test_harness"] = serde_json::Value::Bool(true);
+        assert!(
+            serde_json::from_value::<LocalSignalingSpecWire>(with_test_fields).is_err(),
+            "production wire must reject client test harness fields"
+        );
+        if let LocalSignalingSpecWire::Direct { signal_bind, .. } = &mut signaling {
+            *signal_bind = Some("127.0.0.1:0".into());
+        }
+        let port_zero = listen_request(signaling, host_only());
+        let error = port_zero.validate().unwrap_err();
+        assert_eq!(error.code, "INVALID_SPEC");
+        assert!(error.message.contains("port 0"));
+    }
+
+    #[test]
+    fn test_harness_policy_is_internal_and_allows_ephemeral_port() {
+        let mut signaling = direct(SignalingRole::Listen);
+        if let LocalSignalingSpecWire::Direct { signal_bind, .. } = &mut signaling {
+            *signal_bind = Some("127.0.0.1:0".into());
+        }
+        let request = listen_request(signaling, host_only());
+        request
+            .validate_with_test_harness(true)
+            .expect("daemon test harness allows ephemeral bind");
+        assert_eq!(request.validate().unwrap_err().code, "INVALID_SPEC");
+    }
+
+    #[test]
+    fn listener_timing_bounds_are_enforced_before_runtime() {
+        let mut heartbeat = listen_request(direct(SignalingRole::Listen), host_only());
+        heartbeat.heartbeat_ms = MAX_HEARTBEAT_MS + 1;
+        heartbeat.timeout_ms = MAX_LEASE_TIMEOUT_MS;
+        assert_eq!(heartbeat.validate().unwrap_err().code, "INVALID_SPEC");
+
+        let mut lease = listen_request(direct(SignalingRole::Listen), host_only());
+        lease.timeout_ms = MAX_LEASE_TIMEOUT_MS + 1;
+        assert_eq!(lease.validate().unwrap_err().code, "INVALID_SPEC");
+
+        let mut handshake = listen_request(direct(SignalingRole::Listen), host_only());
+        handshake.handshake_timeout_ms = MAX_HANDSHAKE_LIMIT_MS + 1;
+        assert_eq!(handshake.validate().unwrap_err().code, "INVALID_SPEC");
     }
 }

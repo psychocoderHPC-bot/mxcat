@@ -125,3 +125,48 @@ pub fn interface_ipv4(interface: &str) -> Result<Ipv4Addr, InterfaceError> {
         _ => Err(InterfaceError::Ambiguous),
     }
 }
+
+/// Resolve the single loopback IPv4 address of an interface for explicit test
+/// harnesses only.
+///
+/// Production local signaling must use [`interface_ipv4`] and therefore rejects
+/// loopback interfaces. This constructor validates that the selected interface
+/// actually exists, is up, and owns exactly one loopback IPv4 address.
+pub fn interface_loopback_ipv4_for_tests(interface: &str) -> Result<Ipv4Addr, InterfaceError> {
+    if interface.is_empty() || interface.len() > 64 || !interface.is_ascii() {
+        return Err(InterfaceError::NotFound);
+    }
+    let mut seen_interface = false;
+    let mut addresses = Vec::new();
+    let mut eligible_flag = false;
+    let iter = getifaddrs().map_err(|_| InterfaceError::LookupFailed)?;
+    for ifaddr in iter {
+        if ifaddr.interface_name != interface {
+            continue;
+        }
+        seen_interface = true;
+        if !ifaddr.flags.contains(InterfaceFlags::IFF_UP) {
+            continue;
+        }
+        eligible_flag = true;
+        if let Some(address) = ifaddr.address
+            && let Some(sin) = address.as_sockaddr_in()
+        {
+            let ip = sin.ip();
+            if ip.is_loopback() && !addresses.contains(&ip) {
+                addresses.push(ip);
+            }
+        }
+    }
+    if !seen_interface {
+        return Err(InterfaceError::NotFound);
+    }
+    if !eligible_flag {
+        return Err(InterfaceError::NotEligible);
+    }
+    match addresses.len() {
+        0 => Err(InterfaceError::NoAddress),
+        1 => Ok(addresses[0]),
+        _ => Err(InterfaceError::Ambiguous),
+    }
+}

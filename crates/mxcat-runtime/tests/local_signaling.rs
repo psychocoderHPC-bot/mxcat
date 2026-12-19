@@ -150,17 +150,19 @@ mod lab {
     }
 }
 
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use mxcat_runtime::{
-    DaemonConfig, IcePolicyWire, IpFamilyWire, IpcClient, IpcError, IpcEvent, IpcRequest,
-    IpcResult, JobInfo, ListenerModeWire, LocalConnectRequest, LocalListenRequest,
-    LocalSignalingSpecWire, RuntimeEngine, StopSelectorWire, TurnModeWire,
+    DaemonConfig, FEATURE_FORWARDING_V1, FEATURE_LOCAL_SIGNALING_V1, IcePolicyWire, IpFamilyWire,
+    IpcClient, IpcError, IpcEvent, IpcRequest, IpcResponse, IpcResult, JobInfo, ListenerModeWire,
+    LocalConnectRequest, LocalListenRequest, LocalSignalingSpecWire, ResponseFrame, RuntimeEngine,
+    ServerFrame, StopSelectorWire, TurnModeWire, write_frame_body,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UnixStream};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -181,7 +183,7 @@ fn direct_signal(
     peer: Option<String>,
     ice_interface: Option<&str>,
     identity_dir: &std::path::Path,
-    test_loopback: bool,
+    _test_loopback: bool,
 ) -> LocalSignalingSpecWire {
     LocalSignalingSpecWire::Direct {
         signal_bind: bind,
@@ -191,8 +193,6 @@ fn direct_signal(
         startup_timeout_ms: if listener { None } else { Some(5_000) },
         local_subnets: Vec::new(),
         remote_subnets: Vec::new(),
-        test_loopback,
-        test_harness: true,
     }
 }
 
@@ -213,6 +213,20 @@ fn local_listen(
         signaling,
         authorization_method: None,
     }
+}
+
+fn local_listen_with_timing(
+    signaling: LocalSignalingSpecWire,
+    target_port: u16,
+    heartbeat_ms: u64,
+    timeout_ms: u64,
+    handshake_timeout_ms: u64,
+) -> LocalListenRequest {
+    let mut request = local_listen(std::path::Path::new("."), signaling, target_port);
+    request.heartbeat_ms = heartbeat_ms;
+    request.timeout_ms = timeout_ms;
+    request.handshake_timeout_ms = handshake_timeout_ms;
+    request
 }
 
 fn local_connect(
@@ -239,6 +253,48 @@ fn local_connect(
 fn free_port() -> u16 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
     listener.local_addr().expect("addr").port()
+}
+
+static MDNS_TEST_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn mdns_test_interface() -> (String, Ipv4Addr) {
+    let mut interfaces: Vec<String> = std::fs::read_dir("/sys/class/net")
+        .expect("read interfaces")
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect();
+    interfaces.sort();
+    for name in interfaces {
+        if let Ok(ip) = mxcat_local::interface_ipv4(&name) {
+            return (name, ip);
+        }
+    }
+    panic!("no multicast-capable private IPv4 interface is available for mDNS fixture");
+}
+
+fn subnet24(ip: Ipv4Addr) -> String {
+    let octets = ip.octets();
+    format!("{}.{}.{}.0/24", octets[0], octets[1], octets[2])
+}
+
+fn mdns_spec(
+    interface: &str,
+    ice_interface: Option<&str>,
+    signaling_port: Option<u16>,
+    identity_dir: &std::path::Path,
+    startup_timeout_ms: Option<u64>,
+    lab_subnet: Option<String>,
+) -> LocalSignalingSpecWire {
+    LocalSignalingSpecWire::Mdns {
+        signal_interface: interface.to_owned(),
+        signal_port: signaling_port,
+        ice_interface: ice_interface.map(str::to_owned),
+        identity_dir: identity_dir.to_string_lossy().into_owned(),
+        startup_timeout_ms,
+        lab_subnet,
+        local_subnets: Vec::new(),
+        remote_subnets: Vec::new(),
+    }
 }
 
 async fn spawn_echo_target() -> (u16, CancellationToken, JoinHandle<()>) {
@@ -283,10 +339,20 @@ struct DaemonHandle {
 
 impl DaemonHandle {
     async fn start(env: &common::TestEnv, profile: &str) -> Self {
+        Self::start_with_harness(env, profile, true).await
+    }
+
+    async fn start_production(env: &common::TestEnv, profile: &str) -> Self {
+        Self::start_with_harness(env, profile, false).await
+    }
+
+    async fn start_with_harness(env: &common::TestEnv, profile: &str, harness: bool) -> Self {
         let paths = env.paths(profile);
         let store = env.store(&paths);
         let engine = Arc::new(RuntimeEngine::production());
-        let config = DaemonConfig::new(paths.clone()).expect("daemon config");
+        let config = DaemonConfig::new(paths.clone())
+            .expect("daemon config")
+            .with_local_test_harness(harness);
         let cancel = CancellationToken::new();
         let task = common::spawn_daemon(config, engine, store, cancel.clone()).await;
         let client = common::ready_client(&paths).await;
@@ -441,6 +507,15 @@ async fn local_direct_loopback_forwarding_status_redaction_and_reconnect() {
             assert_eq!(services[0].mode, "exclusive");
             assert_eq!(services[0].availability, "available");
             assert_eq!(services[0].device, lab.listener_san);
+            assert_eq!(services[0].principal_kind.as_deref(), Some("local"));
+            let expected_fingerprint = mxcat_local::Identity::load(&lab.listener_dir)
+                .expect("listener identity")
+                .fingerprint()
+                .to_hex();
+            assert_eq!(
+                services[0].principal_fingerprint.as_deref(),
+                Some(expected_fingerprint.as_str())
+            );
         }
         other => panic!("unexpected discover result: {other:?}"),
     }
@@ -745,8 +820,6 @@ async fn local_mdns_policy_error_and_stored_matrix_policy_rejection() {
         lab_subnet: None,
         local_subnets: Vec::new(),
         remote_subnets: Vec::new(),
-        test_loopback: false,
-        test_harness: false,
     };
     let error = daemon
         .call(IpcRequest::LocalDiscover {
@@ -862,7 +935,9 @@ async fn local_mode_runs_with_locked_store_and_no_matrix_credentials_access() {
     );
     assert!(locked_store.is_locked(), "seeded profile must be locked");
     let engine = Arc::new(RuntimeEngine::production());
-    let config = DaemonConfig::new(locked_paths.clone()).expect("config");
+    let config = DaemonConfig::new(locked_paths.clone())
+        .expect("config")
+        .with_local_test_harness(true);
     let cancel = CancellationToken::new();
     let daemon_task = common::spawn_daemon(config, engine, locked_store, cancel.clone()).await;
     let mut listener_client = common::ready_client(&locked_paths).await;
@@ -1005,6 +1080,7 @@ async fn local_remote_subnet_policy_violation_rejects_peer_and_listener_stays_av
         .await;
     assert_eq!(rejected.state, "listening");
     assert_eq!(rejected.sessions, Some(0));
+    assert_eq!(rejected.accepted, Some(0));
 
     listener_daemon
         .call(IpcRequest::Stop {
@@ -1016,4 +1092,901 @@ async fn local_remote_subnet_policy_violation_rejects_peer_and_listener_stays_av
     connector_daemon.shutdown().await;
     target_cancel.cancel();
     let _ = target_task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn production_daemon_rejects_test_harness_fields_loopback_policy_and_port_zero() {
+    let lab = lab::Lab::new();
+    let env = common::TestEnv::new();
+    let (target_port, target_cancel, target_task) = spawn_echo_target().await;
+    let mut daemon = DaemonHandle::start_production(&env, "local-production-policy").await;
+    let paths = env.paths("local-production-policy");
+
+    // A raw production IPC frame carrying client-controlled test harness fields
+    // is rejected as an unknown/malformed frame.
+    let mut job = local_listen(
+        &lab.listener_dir,
+        direct_signal(
+            true,
+            Some("127.0.0.1:0".into()),
+            None,
+            Some("lo"),
+            &lab.listener_dir,
+            false,
+        ),
+        target_port,
+    );
+    job.heartbeat_ms = 20_000;
+    let mut request = serde_json::to_value(IpcRequest::LocalListen { job }).expect("request json");
+    let signaling = request
+        .get_mut("job")
+        .and_then(|job| job.get_mut("signaling"))
+        .expect("signaling object");
+    signaling["test_loopback"] = serde_json::Value::Bool(true);
+    signaling["test_harness"] = serde_json::Value::Bool(true);
+    let frame = serde_json::json!({
+        "protocol": 1,
+        "id": "req-test-fields",
+        "required_features": [FEATURE_FORWARDING_V1, FEATURE_LOCAL_SIGNALING_V1],
+        "request": request,
+    });
+    let mut raw = UnixStream::connect(&paths.socket_path)
+        .await
+        .expect("raw connect");
+    write_frame_body(&mut raw, &serde_json::to_vec(&frame).expect("frame json"))
+        .await
+        .expect("write raw frame");
+    let mut raw_client = IpcClient::from_stream(raw);
+    match raw_client
+        .recv_server_frame()
+        .await
+        .expect("malformed response")
+    {
+        ServerFrame::Response(ResponseFrame {
+            response: IpcResponse::Error { error },
+            ..
+        }) => assert_eq!(error.code, "MALFORMED_FRAME"),
+        other => panic!("expected malformed frame error, got {other:?}"),
+    }
+
+    // Port zero is rejected by production validation (no client opt-in).
+    let port_zero = local_listen(
+        &lab.listener_dir,
+        direct_signal(
+            true,
+            Some("127.0.0.1:0".into()),
+            None,
+            Some("lo"),
+            &lab.listener_dir,
+            false,
+        ),
+        target_port,
+    );
+    let error = daemon
+        .call(IpcRequest::LocalListen { job: port_zero })
+        .await
+        .expect_err("production port zero must fail");
+    assert_eq!(error.code, "INVALID_SPEC");
+    assert!(error.message.contains("port 0"));
+
+    // A nonzero loopback bind is accepted by syntax validation, then the runtime
+    // rejects the loopback ICE interface without binding or testing loopback RTC.
+    let loopback = local_listen(
+        &lab.listener_dir,
+        direct_signal(
+            true,
+            Some("127.0.0.1:19000".into()),
+            None,
+            Some("lo"),
+            &lab.listener_dir,
+            false,
+        ),
+        target_port,
+    );
+    let job_id = accepted_job(daemon.call(IpcRequest::LocalListen { job: loopback }).await);
+    let error = wait_ended_error(&mut daemon.client, Duration::from_secs(5)).await;
+    assert_eq!(error.code, "LOCAL_POLICY_UNSUPPORTED");
+    assert!(error.message.contains("eligible private IPv4"));
+    daemon.wait_job_gone(&job_id).await;
+
+    daemon.shutdown().await;
+    target_cancel.cancel();
+    let _ = target_task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn discovery_only_listener_bounds_pending_connections_and_cleans_up() {
+    let lab = lab::Lab::new();
+    let env = common::TestEnv::new();
+    let (target_port, target_cancel, target_task) = spawn_echo_target().await;
+    let mut daemon = DaemonHandle::start(&env, "local-discovery-bounds").await;
+
+    let request = local_listen_with_timing(
+        direct_signal(
+            true,
+            Some("127.0.0.1:0".into()),
+            None,
+            None,
+            &lab.listener_dir,
+            true,
+        ),
+        target_port,
+        100,
+        300,
+        400,
+    );
+    let job_id = accepted_job(daemon.call(IpcRequest::LocalListen { job: request }).await);
+    let status = daemon
+        .wait_job(&job_id, |job| job.signaling_endpoint.is_some())
+        .await;
+    let addr: SocketAddr = status.signaling_endpoint.unwrap().parse().unwrap();
+
+    // Open more raw TCP connections than the pending TLS handshake cap without
+    // completing TLS. Excess connections must be dropped promptly.
+    let mut connections = Vec::new();
+    for _ in 0..24 {
+        connections.push(TcpStream::connect(addr).await.expect("raw connect"));
+    }
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let mut closed = 0usize;
+    for stream in &mut connections {
+        let mut byte = [0u8; 1];
+        match stream.try_read(&mut byte) {
+            Ok(0) => closed += 1,
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => closed += 1,
+            Ok(_) => {}
+            Err(_) => {}
+        }
+    }
+    assert!(
+        closed >= 1,
+        "excess pending connections must be rejected and closed"
+    );
+    let status = daemon
+        .wait_job(&job_id, |job| job.denied.unwrap_or(0) >= 1)
+        .await;
+    assert_eq!(status.state, "listening");
+
+    // Shutdown cancels pending TLS handshakes and releases the port promptly
+    // instead of detaching tasks after a fixed 2s wait.
+    let started = std::time::Instant::now();
+    daemon
+        .call(IpcRequest::Stop {
+            selector: StopSelectorWire::Job {
+                job: job_id.clone(),
+            },
+        })
+        .await
+        .expect("stop discovery-only listener");
+    daemon.wait_job_gone(&job_id).await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "discovery-only shutdown took {elapsed:?}"
+    );
+    drop(connections);
+
+    // Running a second cycle on the same address verifies bind release.
+    let follow_up = local_listen_with_timing(
+        direct_signal(
+            true,
+            Some(addr.to_string()),
+            None,
+            None,
+            &lab.listener_dir,
+            true,
+        ),
+        target_port,
+        100,
+        300,
+        400,
+    );
+    let follow_up_job = accepted_job(
+        daemon
+            .call(IpcRequest::LocalListen { job: follow_up })
+            .await,
+    );
+    let status = daemon
+        .wait_job(&follow_up_job, |job| job.signaling_endpoint.is_some())
+        .await;
+    assert_eq!(
+        status.signaling_endpoint.as_deref(),
+        Some(addr.to_string().as_str())
+    );
+    let started = std::time::Instant::now();
+    daemon
+        .call(IpcRequest::Stop {
+            selector: StopSelectorWire::Job {
+                job: follow_up_job.clone(),
+            },
+        })
+        .await
+        .expect("stop follow-up listener");
+    daemon.wait_job_gone(&follow_up_job).await;
+    assert!(started.elapsed() < Duration::from_secs(1));
+
+    daemon.shutdown().await;
+    target_cancel.cancel();
+    let _ = target_task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn configured_listener_timing_applies_to_grant_handshake_heartbeat_and_lease() {
+    let lab = lab::Lab::new();
+    let env = common::TestEnv::new();
+    let (target_port, target_cancel, target_task) = spawn_echo_target().await;
+    let mut listener_daemon = DaemonHandle::start(&env, "local-timing-listener").await;
+    let mut connector_daemon = DaemonHandle::start(&env, "local-timing-connector").await;
+
+    let listen = local_listen_with_timing(
+        direct_signal(
+            true,
+            Some("127.0.0.1:0".into()),
+            None,
+            Some("lo"),
+            &lab.listener_dir,
+            true,
+        ),
+        target_port,
+        50,
+        150,
+        500,
+    );
+    let listener_job = accepted_job(
+        listener_daemon
+            .call(IpcRequest::LocalListen { job: listen })
+            .await,
+    );
+    let status = listener_daemon
+        .wait_job(&listener_job, |job| job.signaling_endpoint.is_some())
+        .await;
+    let addr: SocketAddr = status.signaling_endpoint.unwrap().parse().unwrap();
+
+    // Raw direct client obtains a grant but never sends an RTC offer. The grant
+    // must advertise the configured timing and the listener must enforce the
+    // configured 500 ms handshake deadline rather than the 30 s constant.
+    let client = mxcat_local::direct::DirectClient::from_identity_dir(&lab.connector_dir)
+        .expect("raw direct client");
+    let service = mxcat_protocol::ServiceName::new("foo").expect("service name");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let raw_session = client
+        .connect(addr, &service, deadline)
+        .await
+        .expect("raw grant");
+    let timing = raw_session.timing();
+    assert_eq!(timing.handshake_limit_ms, 500);
+    assert_eq!(timing.heartbeat_ms, 50);
+    assert_eq!(timing.lease_timeout_ms, 150);
+    let started = std::time::Instant::now();
+    listener_daemon
+        .wait_job(&listener_job, |job| {
+            job.last_error_code.as_deref() == Some("NEGOTIATION_FAILED")
+        })
+        .await;
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "configured handshake timeout was not applied: {:?}",
+        started.elapsed()
+    );
+    drop(raw_session);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Establish a full session with the same short heartbeat/lease timing.
+    // Heartbeats must refresh the configured 150 ms lease; a fixed 20 s
+    // heartbeat with a 150 ms lease would expire immediately.
+    let downstream_port = free_port();
+    let connect = local_connect(
+        &lab.connector_dir,
+        direct_signal(
+            false,
+            None,
+            Some(addr.to_string()),
+            Some("lo"),
+            &lab.connector_dir,
+            true,
+        ),
+        Some(format!("127.0.0.1:{downstream_port}")),
+    );
+    let connector_job = accepted_job(
+        connector_daemon
+            .call(IpcRequest::LocalConnect { job: connect })
+            .await,
+    );
+    connector_daemon
+        .wait_job(&connector_job, |job| job.state == "active")
+        .await;
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    let connector_status = connector_daemon
+        .wait_job(&connector_job, |job| job.state == "active")
+        .await;
+    assert_eq!(connector_status.sessions, Some(1));
+    let listener_status = listener_daemon
+        .wait_job(&listener_job, |job| job.sessions == Some(1))
+        .await;
+    assert_eq!(listener_status.state, "active");
+    echo_roundtrip(downstream_port, b"configured-timing").await;
+
+    connector_daemon
+        .call(IpcRequest::Stop {
+            selector: StopSelectorWire::Job { job: connector_job },
+        })
+        .await
+        .expect("stop connector");
+    listener_daemon
+        .call(IpcRequest::Stop {
+            selector: StopSelectorWire::Name { name: "foo".into() },
+        })
+        .await
+        .expect("stop listener");
+    listener_daemon.shutdown().await;
+    connector_daemon.shutdown().await;
+    target_cancel.cancel();
+    let _ = target_task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ready_event_redacts_owner_bind_from_observer_attached_before_ready() {
+    let lab = lab::Lab::new();
+    let env = common::TestEnv::new();
+    let (target_port, target_cancel, target_task) = spawn_echo_target().await;
+    let mut listener_daemon = DaemonHandle::start(&env, "local-redact-listener").await;
+    let mut connector_one_daemon = DaemonHandle::start(&env, "local-redact-connector-one").await;
+    let mut connector_daemon = DaemonHandle::start(&env, "local-redact-connector-two").await;
+    let connector_paths = env.paths("local-redact-connector-two");
+
+    let listener_job = accepted_job(
+        listener_daemon
+            .call(IpcRequest::LocalListen {
+                job: local_listen(
+                    &lab.listener_dir,
+                    direct_signal(
+                        true,
+                        Some("127.0.0.1:0".into()),
+                        None,
+                        Some("lo"),
+                        &lab.listener_dir,
+                        true,
+                    ),
+                    target_port,
+                ),
+            })
+            .await,
+    );
+    let status = listener_daemon
+        .wait_job(&listener_job, |job| job.signaling_endpoint.is_some())
+        .await;
+    let listener_addr: SocketAddr = status.signaling_endpoint.unwrap().parse().unwrap();
+
+    // Occupy the exclusive listener so a second connector stays in busy-wait
+    // after JobAccepted, giving the observer a deterministic pre-READY attach.
+    let connector_one = accepted_job(
+        connector_one_daemon
+            .call(IpcRequest::LocalConnect {
+                job: local_connect(
+                    &lab.connector_dir,
+                    direct_signal(
+                        false,
+                        None,
+                        Some(listener_addr.to_string()),
+                        Some("lo"),
+                        &lab.connector_dir,
+                        true,
+                    ),
+                    Some(format!("127.0.0.1:{}", free_port())),
+                ),
+            })
+            .await,
+    );
+    connector_one_daemon
+        .wait_job(&connector_one, |job| job.state == "active")
+        .await;
+
+    let mut observer = IpcClient::connect(&connector_paths.socket_path)
+        .await
+        .expect("observer connect");
+    let second_port = free_port();
+    let mut second_request = local_connect(
+        &lab.connector_dir,
+        direct_signal(
+            false,
+            None,
+            Some(listener_addr.to_string()),
+            Some("lo"),
+            &lab.connector_dir,
+            true,
+        ),
+        Some(format!("127.0.0.1:{second_port}")),
+    );
+    second_request.wait_ms = 5_000;
+    let connector_two = accepted_job(
+        connector_daemon
+            .call(IpcRequest::LocalConnect {
+                job: second_request,
+            })
+            .await,
+    );
+    observer
+        .call(IpcRequest::Attach {
+            job: connector_two.clone(),
+        })
+        .await
+        .expect("attach before ready");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    connector_one_daemon
+        .call(IpcRequest::Stop {
+            selector: StopSelectorWire::Job {
+                job: connector_one.clone(),
+            },
+        })
+        .await
+        .expect("stop first connector");
+    connector_one_daemon.wait_job_gone(&connector_one).await;
+    connector_daemon
+        .wait_job(&connector_two, |job| job.state == "active")
+        .await;
+
+    let observer_local = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match observer.next_event().await.expect("observer event") {
+                IpcEvent::Ready { job, local, .. } if job == connector_two => break local,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("observer ready event");
+    assert!(
+        observer_local.is_none(),
+        "observer READY event must redact owner-only local bind address"
+    );
+
+    let owner_local = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match connector_daemon
+                .client
+                .next_event()
+                .await
+                .expect("owner event")
+            {
+                IpcEvent::Ready { job, local, .. } if job == connector_two => break local,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("owner ready event");
+    assert_eq!(
+        owner_local.as_deref(),
+        Some(format!("127.0.0.1:{second_port}").as_str())
+    );
+
+    connector_daemon
+        .call(IpcRequest::Stop {
+            selector: StopSelectorWire::Job { job: connector_two },
+        })
+        .await
+        .expect("stop second connector");
+    listener_daemon
+        .call(IpcRequest::Stop {
+            selector: StopSelectorWire::Name { name: "foo".into() },
+        })
+        .await
+        .expect("stop listener");
+    listener_daemon.shutdown().await;
+    connector_one_daemon.shutdown().await;
+    connector_daemon.shutdown().await;
+    target_cancel.cancel();
+    let _ = target_task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn daemon_without_local_feature_rejects_discover_and_listen_capabilities() {
+    let lab = lab::Lab::new();
+    let env = common::TestEnv::new();
+    let paths = env.paths("local-capability");
+    let store = env.store(&paths);
+    let engine = Arc::new(RuntimeEngine::production());
+    let config = DaemonConfig::new(paths.clone())
+        .expect("daemon config")
+        .with_supported_features(vec![FEATURE_FORWARDING_V1.to_owned()]);
+    let cancel = CancellationToken::new();
+    let daemon = common::spawn_daemon(config, engine, store, cancel.clone()).await;
+    let mut client = common::ready_client(&paths).await;
+
+    let discover_signaling = direct_signal(
+        false,
+        None,
+        Some("127.0.0.1:19000".into()),
+        None,
+        &lab.connector_dir,
+        false,
+    );
+    assert!(
+        IpcRequest::LocalDiscover {
+            name: "foo".into(),
+            signaling: discover_signaling.clone(),
+        }
+        .mandatory_features()
+        .iter()
+        .any(|feature| feature == FEATURE_LOCAL_SIGNALING_V1)
+    );
+    let error = client
+        .call(IpcRequest::LocalDiscover {
+            name: "foo".into(),
+            signaling: discover_signaling,
+        })
+        .await
+        .expect_err("discover must require local capability");
+    assert_eq!(error.code, "UNSUPPORTED_FEATURE");
+
+    // The protocol failure closes the connection after the error response.
+    let mut client = common::ready_client(&paths).await;
+    let listen = IpcRequest::LocalListen {
+        job: local_listen(
+            &lab.listener_dir,
+            direct_signal(
+                true,
+                Some("127.0.0.1:19000".into()),
+                None,
+                Some("lo"),
+                &lab.listener_dir,
+                false,
+            ),
+            18080,
+        ),
+    };
+    assert!(
+        listen
+            .mandatory_features()
+            .iter()
+            .any(|feature| feature == FEATURE_LOCAL_SIGNALING_V1)
+    );
+    let error = client
+        .call(listen)
+        .await
+        .expect_err("listen must require local capability");
+    assert_eq!(error.code, "UNSUPPORTED_FEATURE");
+
+    cancel.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(3), daemon).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a multicast-capable private IPv4 interface and working mDNS sockets"]
+async fn mdns_runtime_advertise_discover_auth_ambiguity_and_cleanup() {
+    let _serial = MDNS_TEST_SERIAL.lock().await;
+    let (interface, interface_ip) = mdns_test_interface();
+    let lab_subnet = subnet24(interface_ip);
+    let lab = lab::Lab::new();
+    let env = common::TestEnv::new();
+    let (target_port, target_cancel, target_task) = spawn_echo_target().await;
+    let mut listener_daemon = DaemonHandle::start_production(&env, "mdns-listener").await;
+    let mut listener_two_daemon = DaemonHandle::start_production(&env, "mdns-listener-two").await;
+    let mut connector_daemon = DaemonHandle::start_production(&env, "mdns-connector").await;
+
+    let listen_request = LocalListenRequest {
+        name: "foo".into(),
+        target: format!("127.0.0.1:{target_port}"),
+        mode: ListenerModeWire::Exclusive,
+        max_clients: None,
+        heartbeat_ms: 20_000,
+        timeout_ms: 120_000,
+        handshake_timeout_ms: 30_000,
+        ice: host_only(),
+        signaling: mdns_spec(
+            &interface,
+            Some(&interface),
+            Some(0),
+            &lab.listener_dir,
+            None,
+            Some(lab_subnet.clone()),
+        ),
+        authorization_method: None,
+    };
+    let listener_job = accepted_job(
+        listener_daemon
+            .call(IpcRequest::LocalListen {
+                job: listen_request.clone(),
+            })
+            .await,
+    );
+    let status = listener_daemon
+        .wait_job(&listener_job, |job| {
+            job.state == "listening" && job.signaling_port.is_some()
+        })
+        .await;
+    assert_eq!(status.signal_interface.as_deref(), Some(interface.as_str()));
+    let advertised_port = status.signaling_port.expect("mDNS signal port");
+    assert_ne!(advertised_port, 0);
+
+    let discover_request = IpcRequest::LocalDiscover {
+        name: "foo".into(),
+        signaling: mdns_spec(
+            &interface,
+            None,
+            None,
+            &lab.connector_dir,
+            Some(4_000),
+            Some(lab_subnet.clone()),
+        ),
+    };
+    let discovered = connector_daemon
+        .call(discover_request.clone())
+        .await
+        .expect("mDNS discovery");
+    match discovered {
+        IpcResult::Discovered { services } => {
+            assert_eq!(services.len(), 1);
+            assert_eq!(services[0].service, "foo");
+            assert_eq!(services[0].port, target_port);
+            assert_eq!(services[0].device, lab.listener_san);
+            assert_eq!(services[0].principal_kind.as_deref(), Some("local"));
+            let expected_fingerprint = mxcat_local::Identity::load(&lab.listener_dir)
+                .expect("listener identity")
+                .fingerprint()
+                .to_hex();
+            assert_eq!(
+                services[0].principal_fingerprint.as_deref(),
+                Some(expected_fingerprint.as_str())
+            );
+        }
+        other => panic!("unexpected mDNS discover result: {other:?}"),
+    }
+
+    // Full authenticated mDNS-scoped connection and forwarding.
+    let downstream_port = free_port();
+    let connect_request = local_connect(
+        &lab.connector_dir,
+        mdns_spec(
+            &interface,
+            Some(&interface),
+            None,
+            &lab.connector_dir,
+            Some(5_000),
+            Some(lab_subnet.clone()),
+        ),
+        Some(format!("127.0.0.1:{downstream_port}")),
+    );
+    let connector_job = accepted_job(
+        connector_daemon
+            .call(IpcRequest::LocalConnect {
+                job: connect_request,
+            })
+            .await,
+    );
+    loop {
+        match tokio::time::timeout(Duration::from_secs(8), connector_daemon.client.next_event())
+            .await
+        {
+            Ok(Ok(IpcEvent::Ready { job, .. })) if job == connector_job => break,
+            Ok(Ok(IpcEvent::JobEnded { job, error, .. })) if job == connector_job => {
+                panic!("mDNS connector failed: {error:?}");
+            }
+            Ok(Ok(_)) => continue,
+            Ok(Err(error)) => panic!("mDNS connector event error: {error:?}"),
+            Err(_) => panic!("timed out waiting for mDNS connector READY"),
+        }
+    }
+    echo_roundtrip(downstream_port, b"mdns-runtime-ok").await;
+    connector_daemon
+        .call(IpcRequest::Stop {
+            selector: StopSelectorWire::Job {
+                job: connector_job.clone(),
+            },
+        })
+        .await
+        .expect("stop mDNS connector");
+    connector_daemon.wait_job_gone(&connector_job).await;
+
+    // Two trusted matching listeners on the same interface are ambiguous.
+    let second_job = accepted_job(
+        listener_two_daemon
+            .call(IpcRequest::LocalListen {
+                job: listen_request,
+            })
+            .await,
+    );
+    listener_two_daemon
+        .wait_job(&second_job, |job| {
+            job.state == "listening" && job.signaling_port.is_some()
+        })
+        .await;
+    let error = connector_daemon
+        .call(discover_request.clone())
+        .await
+        .expect_err("two matching mDNS listeners must be ambiguous");
+    assert_eq!(error.code, "AMBIGUOUS");
+
+    listener_two_daemon
+        .call(IpcRequest::Stop {
+            selector: StopSelectorWire::Job {
+                job: second_job.clone(),
+            },
+        })
+        .await
+        .expect("stop second mDNS listener");
+    listener_two_daemon.wait_job_gone(&second_job).await;
+
+    // Cleanup: stopping the remaining listener withdraws the advertisement.
+    listener_daemon
+        .call(IpcRequest::Stop {
+            selector: StopSelectorWire::Name { name: "foo".into() },
+        })
+        .await
+        .expect("stop mDNS listener");
+    listener_daemon.wait_job_gone(&listener_job).await;
+    listener_daemon.shutdown().await;
+    listener_two_daemon.shutdown().await;
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut cleanup_request = discover_request;
+    if let IpcRequest::LocalDiscover {
+        ref mut signaling, ..
+    } = cleanup_request
+        && let LocalSignalingSpecWire::Mdns {
+            startup_timeout_ms, ..
+        } = signaling
+    {
+        *startup_timeout_ms = Some(1_200);
+    }
+    let error = connector_daemon
+        .call(cleanup_request)
+        .await
+        .expect_err("stopped mDNS listener must no longer be discovered");
+    assert_eq!(error.code, "NO_RESPONSE");
+
+    connector_daemon.shutdown().await;
+    target_cancel.cancel();
+    let _ = target_task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a multicast-capable private IPv4 interface and working mDNS sockets"]
+async fn mdns_lab_subnet_filters_candidates_before_probe_and_keeps_counters() {
+    let _serial = MDNS_TEST_SERIAL.lock().await;
+    let (interface, interface_ip) = mdns_test_interface();
+    let lab_subnet = subnet24(interface_ip);
+    let lab = lab::Lab::new();
+    let env = common::TestEnv::new();
+    let mut connector_daemon = DaemonHandle::start_production(&env, "mdns-subnet-connector").await;
+
+    // Fixture: a raw TCP listener that only counts accepted connections,
+    // advertised over mDNS on the real interface.
+    let dummy = TcpListener::bind((interface_ip, 0))
+        .await
+        .expect("bind dummy probe target");
+    let dummy_port = dummy.local_addr().expect("dummy addr").port();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accept_counter = accepts.clone();
+    let accept_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = dummy.accept().await else {
+                break;
+            };
+            accept_counter.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+    let advertiser = mxcat_local::mdns::MdnsAdvertiser::start(
+        &interface,
+        mxcat_protocol::Port::new(dummy_port).expect("fixture port"),
+    )
+    .expect("start mDNS fixture advertiser");
+
+    // A mismatched lab subnet must filter the resolved candidate before any
+    // TCP/TLS probe, so no service name is sent and the fixture accepts nothing.
+    let outside_subnet = "10.99.0.0/24".to_owned();
+    let error = connector_daemon
+        .call(IpcRequest::LocalDiscover {
+            name: "foo".into(),
+            signaling: mdns_spec(
+                &interface,
+                None,
+                None,
+                &lab.connector_dir,
+                Some(1_500),
+                Some(outside_subnet),
+            ),
+        })
+        .await
+        .expect_err("outside-subnet advertisement must not produce a trusted match");
+    assert_eq!(error.code, "NO_RESPONSE");
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        0,
+        "outside-subnet candidate must not be probed"
+    );
+
+    // The matching lab subnet allows the probe; TLS then fails against the raw
+    // fixture, proving the filter is applied before the probe path.
+    let error = connector_daemon
+        .call(IpcRequest::LocalDiscover {
+            name: "foo".into(),
+            signaling: mdns_spec(
+                &interface,
+                None,
+                None,
+                &lab.connector_dir,
+                Some(1_500),
+                Some(lab_subnet),
+            ),
+        })
+        .await
+        .expect_err("raw TCP fixture cannot complete mTLS authentication");
+    assert_eq!(error.code, "NO_RESPONSE");
+    assert!(
+        accepts.load(Ordering::SeqCst) >= 1,
+        "matching-subnet candidate should reach the probe path"
+    );
+
+    let _ = advertiser.shutdown().await;
+    accept_task.abort();
+    let _ = accept_task.await;
+    connector_daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_startup_timeout_and_bind_conflict_map_to_typed_errors() {
+    let lab = lab::Lab::new();
+    let env = common::TestEnv::new();
+    let mut daemon = DaemonHandle::start(&env, "local-timeout-bind").await;
+
+    // An endpoint that accepts and immediately closes yields transient connect
+    // failures until the configured short startup deadline expires.
+    let placeholder = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind placeholder");
+    let placeholder_addr = placeholder.local_addr().expect("placeholder addr");
+    let mut signaling = direct_signal(
+        false,
+        None,
+        Some(placeholder_addr.to_string()),
+        Some("lo"),
+        &lab.connector_dir,
+        true,
+    );
+    if let LocalSignalingSpecWire::Direct {
+        startup_timeout_ms, ..
+    } = &mut signaling
+    {
+        *startup_timeout_ms = Some(350);
+    }
+    let connect = local_connect(
+        &lab.connector_dir,
+        signaling,
+        Some(format!("127.0.0.1:{}", free_port())),
+    );
+    let _job = accepted_job(daemon.call(IpcRequest::LocalConnect { job: connect }).await);
+    let started = std::time::Instant::now();
+    let error = wait_ended_error(&mut daemon.client, Duration::from_secs(3)).await;
+    assert_eq!(error.code, "NO_RESPONSE");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    drop(placeholder);
+
+    // A bind conflict maps to LOCAL_SOCKET_FAILURE instead of retrying forever
+    // or leaking a job.
+    let occupied = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind occupied");
+    let occupied_port = occupied.local_addr().expect("occupied addr").port();
+    let listen = local_listen(
+        &lab.listener_dir,
+        direct_signal(
+            true,
+            Some(format!("127.0.0.1:{occupied_port}")),
+            None,
+            Some("lo"),
+            &lab.listener_dir,
+            true,
+        ),
+        18080,
+    );
+    let _job = accepted_job(daemon.call(IpcRequest::LocalListen { job: listen }).await);
+    let error = wait_ended_error(&mut daemon.client, Duration::from_secs(3)).await;
+    assert_eq!(error.code, "LOCAL_SOCKET_FAILURE");
+    assert!(error.message.contains("address already in use"));
+    drop(occupied);
+
+    daemon.shutdown().await;
 }

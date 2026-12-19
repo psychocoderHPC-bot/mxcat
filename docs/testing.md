@@ -263,6 +263,41 @@ Added deterministic coverage:
 
 Limits of this validation: no public network, STUN or TURN calls were made; tests use deterministic policy/snapshot inputs plus local loopback sockets. Private-IP network-namespace, Podman, multicast mDNS discovery and local signaling CLI/runtime integration are not executed here and remain pending. The documentation-only testing update does not change code or tests.
 
+## Local signaling runtime fixes (SIG-W4F)
+
+Branch `feat/local-signaling-runtime-fixes` on base `8af21b57bc5d11ea541357b5fa0b495722c080e7` (tree `1e4613f5ac025e4678aa3c08f1659a8f336a62d5`) addresses the independent review findings on the SIG-W4 runtime while preserving core/local/rtc APIs and existing invariants:
+
+- Production wire and resolver no longer accept client `test_loopback`/`test_harness`; the loopback/ephemeral test allowance is daemon-internal configuration only, and the loopback test path validates the selected loopback interface. Production IPC rejects unknown test fields, port zero and loopback ICE interface selection.
+- The discovery-only direct listener now uses bounded pending TLS handshake and active connection semaphores, configured handshake/idle deadlines and cancellation-aware task shutdown instead of detaching after 2 s.
+- Owner-only local bind addresses in `READY` events are redacted for non-owner subscribers while owner status/events retain them; an observer attached before `READY` sees the redacted event.
+- Validated `LocalListenRequest` heartbeat, lease and handshake timings drive the direct listener grant protocol and runtime heartbeat, lease and handshake guards; the connector applies the granted timings, and non-default bounds are rejected with typed errors.
+- mDNS `lab_subnet` filters resolved candidates before any TLS probe or service-name exchange while retaining final endpoint validation; the mDNS connect path reserves half its startup budget for the authenticated connection after bounded discovery (discovered by the runtime mDNS auth fixture test).
+- `signaling.local.v1` is mandatory for `LocalListen`, `LocalConnect` and `LocalDiscover`, and feature checks apply consistently to discovery and job starts. Local discovery offers include explicit `principal_kind` and `principal_fingerprint` fields while keeping the legacy `device` field as the authenticated listener SAN.
+
+Added coverage includes production IPC negative tests; discovery-only pending cap, close and shutdown/rebind cycles; observer-before-READY redaction; configured grant timings, handshake timeout, heartbeat refresh and lease expiry; feature-off capability assertions and feature-downgraded daemon tests; mDNS candidate subnet filtering before probe; direct startup timeout and bind conflict mapping; and runtime mDNS advertise/discover/auth/ambiguity/cleanup and subnet-fixture tests. The two runtime mDNS integration tests are `#[ignore]` because they require a multicast-capable private IPv4 interface; they passed on `hal` (`eth0`, `172.17.0.4`) with `cargo test -p mxcat-runtime --features local-signaling,webrtc-backend --locked --offline --test local_signaling -- --ignored --test-threads=1` (2 passed, 15.60 s).
+
+Validation on `hal` (Rust 1.100.1, isolated `/tmp/mxcat-sigw4f/repo` and `/tmp/mxcat-sigw4f/target`, offline, `CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_PROFILE_TEST_DEBUG=0`, `CARGO_INCREMENTAL=0`, detached `setsid -w` run; shared host):
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check` | passed; exit 0 (1.69 s) |
+| `cargo check --workspace --locked` | passed; exit 0 (43.43 s) |
+| `cargo check --workspace --all-features --locked` | passed; exit 0 (7.67 s) |
+| `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` | passed; exit 0 (43.15 s) |
+| `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked` | passed; exit 0 (3.01 s) |
+| `reuse lint` | passed; exit 0 (0.93 s) |
+| `cargo deny check` (root) | passed; exit 0 (1.39 s) |
+| `cargo deny check` (`fuzz/`) | passed; exit 0 (0.97 s) |
+| `bash scripts/check-docs.sh` | passed; exit 0 (0.14 s) |
+| `cargo +1.96.0 check -p mxcat-runtime --all-features --locked` | passed; exit 0 (64.91 s) |
+| `cargo test -p mxcat-runtime --locked` | passed; 214 passed, 0 failed, 1 ignored (16.12 s warm) |
+| `cargo test -p mxcat-runtime --features local-signaling,webrtc-backend --locked` | passed; 229 passed, 0 failed, 3 ignored (31.12 s) |
+| `cargo test -p mxcat-runtime --all-features --locked` | passed; 229 passed, 0 failed, 3 ignored (15.38 s) |
+| `cargo test -p mxcat-local --features mdns --locked` | passed; 42 passed, 0 failed, 0 ignored (9.69 s) |
+| ignored runtime mDNS fixture test, serialized | passed; 2 passed, 0 failed (15.60 s) |
+
+Limits: no live Matrix profiles or credentials were used; all local signaling tests use disposable test certificates and local sockets. mDNS runtime tests require a multicast-capable private IPv4 interface and are not part of default CI runs. The subnet fixture test proves a resolved outside-subnet candidate is not probed by a raw TCP accept counter; it does not capture packets.
+
 ## Live Matrix and TURN relay test evidence
 
 The live campaign used two fresh mxcat profiles on one disposable-style Matrix account on `matrix.org`, one on `hal` (listener side) and one on `fwk394` (connector side), with an existing Matrix-verified Element session as the verification peer. The host logs and profile stores stayed outside the repository; no real Matrix ID, passphrase, or device ID is reproduced here.

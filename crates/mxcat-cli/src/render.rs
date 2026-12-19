@@ -253,8 +253,19 @@ pub fn render_ipc_result(result: IpcResult) -> CommandOutcome {
                 services
                     .iter()
                     .map(|offer| {
+                        let principal = match (&offer.principal_kind, &offer.principal_fingerprint)
+                        {
+                            (Some(kind), Some(fingerprint)) => format!(
+                                " principal_kind={kind} principal_fingerprint={fingerprint}"
+                            ),
+                            (Some(kind), None) => format!(" principal_kind={kind}"),
+                            (None, Some(fingerprint)) => {
+                                format!(" principal_fingerprint={fingerprint}")
+                            }
+                            (None, None) => String::new(),
+                        };
                         format!(
-                            "{} availability={} device={} port={} mode={}",
+                            "{} availability={} device={} port={} mode={}{principal}",
                             offer.service, offer.availability, offer.device, offer.port, offer.mode,
                         )
                     })
