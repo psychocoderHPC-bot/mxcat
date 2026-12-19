@@ -109,6 +109,10 @@ pub enum ErrorCode {
     AuthDenied,
     /// Required authorization method or feature is unsupported.
     AuthUnsupported,
+    /// Local signaling policy cannot be enforced or is unsupported.
+    LocalPolicyUnsupported,
+    /// A local end-to-end session requires an ICE interface selector.
+    IceInterfaceRequired,
     /// Foreground operation interrupted.
     Interrupted,
 }
@@ -131,6 +135,8 @@ impl ErrorCode {
             Self::StorageFailure => "STORAGE_FAILURE",
             Self::AuthDenied => "AUTH_DENIED",
             Self::AuthUnsupported => "AUTH_UNSUPPORTED",
+            Self::LocalPolicyUnsupported => "LOCAL_POLICY_UNSUPPORTED",
+            Self::IceInterfaceRequired => "ICE_INTERFACE_REQUIRED",
             Self::Interrupted => "INTERRUPTED",
         }
     }
@@ -148,7 +154,10 @@ impl ErrorCode {
             }
             Self::LocalSocketFailure => ExitStatus::LocalSocket,
             Self::DaemonFailure | Self::StorageFailure => ExitStatus::DaemonOrStorage,
-            Self::AuthDenied | Self::AuthUnsupported => ExitStatus::AuthorizationDenied,
+            Self::AuthDenied | Self::AuthUnsupported | Self::LocalPolicyUnsupported => {
+                ExitStatus::AuthorizationDenied
+            }
+            Self::IceInterfaceRequired => ExitStatus::InvalidInput,
             Self::Interrupted => ExitStatus::Interrupted,
         }
     }
@@ -210,6 +219,14 @@ impl ErrorCode {
             },
             Self::AuthUnsupported => RecoveryAction {
                 action: "Use the supported `device-v1` method; reserved TOTP options do not work in v1.",
+                retryable: false,
+            },
+            Self::LocalPolicyUnsupported => RecoveryAction {
+                action: "Use a supported local policy; local modes reject Matrix STUN/TURN and Matrix authorization policy.",
+                retryable: false,
+            },
+            Self::IceInterfaceRequired => RecoveryAction {
+                action: "Pass --ice-interface IFNAME for a local end-to-end session.",
                 retryable: false,
             },
             Self::Interrupted => RecoveryAction {
@@ -313,6 +330,32 @@ impl CoreError {
     /// Unsupported authorization method or reserved feature.
     pub fn auth_unsupported(detail: impl Into<String>) -> Self {
         Self::new(ErrorCode::AuthUnsupported, detail)
+    }
+
+    /// Local signaling policy cannot be enforced or is unsupported.
+    pub fn local_policy_unsupported(detail: impl Into<String>) -> Self {
+        Self::new(ErrorCode::LocalPolicyUnsupported, detail)
+    }
+
+    /// Local full-session start requires an ICE interface selector.
+    pub fn ice_interface_required(detail: impl Into<String>) -> Self {
+        Self::new(ErrorCode::IceInterfaceRequired, detail)
+    }
+
+    /// Local discovery found several trusted matching listeners.
+    pub fn local_ambiguous(detail: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Ambiguous, detail).with_recovery(RecoveryAction {
+            action: "Select a known endpoint with explicit direct signaling mode.",
+            retryable: false,
+        })
+    }
+
+    /// Local discovery or startup deadline elapsed without a trusted peer.
+    pub fn local_discovery_timeout(detail: impl Into<String>) -> Self {
+        Self::new(ErrorCode::NoResponse, detail).with_recovery(RecoveryAction {
+            action: "Check the listener endpoint, interface and startup timeout, then retry.",
+            retryable: true,
+        })
     }
 }
 
