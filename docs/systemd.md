@@ -107,11 +107,14 @@ Stopping the daemon unit terminates all remaining profile jobs and sessions.
 ## Verification
 
 Unit syntax was checked with `systemd-analyze verify` (systemd 255, Ubuntu)
-on both `hal` and `fwk394`. Verifying the literal example units reports only
-`Command /usr/bin/mxcat is not executable: No such file or directory` because
-mxcat is not installed at `/usr/bin/mxcat` in those validation containers;
-verifying copies with that path substituted by `/bin/true` exits 0 with no
-diagnostics on both hosts. This is static syntax/unit verification only: the
-units were not booted under a live systemd user manager, so restart timing,
-user-manager linger behavior, and interactive unlock after a real daemon crash
-remain operator-side checks.
+on both `hal` and `fwk394`, and re-run during final I24 validation at main
+`e3a502501b97b4d4ba779aaa34e4b638cb9e0688` (tree
+`bfcb5e7e1099684400ba04c22e33b14562576aea`). Verifying the literal example
+units reports only `Command /usr/bin/mxcat is not executable: No such file or
+directory` because mxcat is not installed at `/usr/bin/mxcat` in those
+validation containers; verifying copies with that path substituted by
+`/bin/true` exits 0 with no diagnostics on both hosts. This is static
+syntax/unit verification only: the units were not booted under a live systemd
+user manager, so restart timing, user-manager linger behavior, and interactive
+unlock after a real daemon crash remain operator-side checks and are listed as
+pending external gates in [Testing](testing.md).

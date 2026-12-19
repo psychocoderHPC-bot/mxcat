@@ -4,16 +4,19 @@
 # Performance methodology and local loopback baseline
 
 This page records the reproducible local loopback performance baseline for the
-Linux v1 implementation at main commit
-`1d0be6849bf02ae2c3c160581e488fdab4b7b863` (tree
-`c02f1d6fd3723356ae8dfd42cacf63f43b1d75da`). The benchmark harness, example
-units, and documentation were added on branch
-`mxcat/final-docs-perf-systemd`; production crates are unchanged from that
-commit. Measurements were taken in containers on `hal` and `fwk394` on
-2026-12-18 UTC using the release test build of the harness. The recorded
-`metadata.txt` has `worktree_dirty=true` because the new harness test file was
-present as an untracked addition atop commit `1d0be68`; no production crate
-differs from that commit.
+Linux v1 implementation. The current final main is
+`e3a502501b97b4d4ba779aaa34e4b638cb9e0688` (tree
+`bfcb5e7e1099684400ba04c22e33b14562576aea`, I24). The benchmark harness,
+example systemd units, and documentation were added on branch
+`mxcat/final-docs-perf-systemd` and integrated into main; the measurements were
+taken on 2026-12-18 UTC on `hal` and `fwk394` using the release test build of
+the harness against the pre-I24 production source at the T27 base commit.
+Later T28/T29/T30 changes serialize runtime credential and refresh
+persistence paths and do not alter the measured loopback workload; the
+benchmark was not rerun in I24 (only compile/list, script `--help`, and
+dry-run checks passed). The recorded `metadata.txt` has `worktree_dirty=true`
+because the new harness test file was present as an untracked addition atop
+that T27 base commit; no production crate differed from that commit.
 
 **Scope.** This baseline exercises the runtime daemon, Unix IPC, deterministic
 engine state machine, TCP forwarding, and loopback RTC framing with the

@@ -471,8 +471,13 @@ explicit `rust-version` among the resolved packages is **1.96**:
 The minimum **1.96** recorded by T1 is consistent with these declarations, and
 the lockfile contains no package declaring a higher minimum. The current
 workspace declares `rust-version = "1.96"` and the CI `minimum-rust` job pins
-Rust 1.96.0; the measured evidence below is from T2b/T2c, and final T11
-revalidation of the combined snapshot is still pending. T2b installed
+Rust 1.96.0; final I24 validation at main
+`e3a502501b97b4d4ba779aaa34e4b638cb9e0688` (tree
+`bfcb5e7e1099684400ba04c22e33b14562576aea`) reran Rust 1.96.0
+`check --workspace` (exit 0), `test --workspace` (528 passed, 0 failed, 5
+ignored), `check --all-features` (exit 0), and `test --all-features` (529
+passed, 0 failed, 5 ignored). The measured T2b/T2c evidence below is retained as
+historical detail. T2b installed
 rustup toolchain 1.96.0 (`rustc 1.96.0 (ac68faa20 2026-05-25)`) and ran on the
 local host with target directory `target-local-196`:
 
@@ -646,8 +651,10 @@ feasibility link/run on both fwk394 and the local host. `cargo fmt`, clippy with
 passed locally in T2b. Rust 1.96.0 all-features check and default tests passed
 (the measured MSRV evidence). Later milestones changed the workspace and
 lockfile as recorded above; targeted tests for the implemented features are in
-[CHANGELOG.md](../CHANGELOG.md), while final combined-snapshot validation remains
-T11 work.
+[CHANGELOG.md](../CHANGELOG.md), while final combined-snapshot validation at
+main `e3a502501b97b4d4ba779aaa34e4b638cb9e0688` (tree
+`bfcb5e7e1099684400ba04c22e33b14562576aea`, I24) is recorded in
+[docs/testing.md](testing.md).
 The only T2b warnings were Cargo manifest warnings for unused scaffold
 dependencies and the four unused workspace dependencies (5 warning lines in
 the default release build, 31 in all-features build/test/clippy logs), plus the
@@ -656,7 +663,15 @@ noted above. T2c set the workspace MSRV to 1.96, extended CI with all-features,
 minimum-Rust, documentation, secret-scan and Android arm64 compile jobs, and
 verified the Android arm64 all-features compile probe locally with NDK r27c.
 The current workspace has implemented crates, filtered sync, TURN refresh,
-enrollment transport and other features covered by targeted mocked/loopback
-tests recorded in [CHANGELOG.md](../CHANGELOG.md); live Matrix homeserver,
-sync/enrollment, TURN/network and Android runtime/JNI/APK tests remain
-pending.
+OAuth refresh scheduling, suspend-aware timers, pre-gathering disclosure,
+credential/restore serialization, enrollment transport and other features
+covered by targeted mocked/loopback tests recorded in
+[CHANGELOG.md](../CHANGELOG.md) and [docs/testing.md](testing.md). Live
+device-code login, Element SAS verification, mutual trust, and TURN-relayed
+basics were verified on the earlier T12f/T13d live-test stack; T14 onward is
+covered by automated validation only, and final-binary live smoke is blocked by
+a locked local profile and deferred by the user. Live homeserver
+sync/enrollment, live TURN expiry/refresh and relay-only, live OAuth
+refresh/revocation, live interactive disclosure and systemd user-manager
+behavior, two-host/one-hour performance, release tag/publication, and Android
+runtime/JNI/APK tests remain pending.

@@ -3,7 +3,7 @@
 
 # Release packaging
 
-This page documents release preparation for the Linux v1 milestone. Packaging automation and the procedure are prepared here; no release tag, GitHub release, or published artifact has been created yet. The release controller creates the tag and publishes artifacts only after the release blocker fixes, final validation, and integration are complete.
+This page documents release preparation for the Linux v1 milestone. Packaging automation and the procedure are prepared here; no release tag, GitHub release, or published artifact has been created yet. Final automated validation at main commit `e3a502501b97b4d4ba779aaa34e4b638cb9e0688` (tree `bfcb5e7e1099684400ba04c22e33b14562576aea`, I24) is complete and recorded in [testing](testing.md); the release controller creates the tag, packages the tagged commit, and publishes artifacts after the documented pending external gates are recorded as limitations rather than claimed as passed.
 
 ## Scope and release requirements
 
@@ -29,7 +29,7 @@ cargo build --release --locked -p mxcat-cli --bin mxcat
 ./target/release/mxcat --version
 ```
 
-The default build enables the production Matrix SDK and WebRTC backends. The expected version line is `mxcat 0.1.0` for the current workspace version. The release binary is `target/release/mxcat` (or `target/<triple>/release/mxcat` when building with `--target`).
+The default build enables the production Matrix SDK and WebRTC backends. The expected version line is `mxcat 0.1.0` for the current workspace version. The release binary is `target/release/mxcat` (or `target/<triple>/release/mxcat` when building with `--target`). At final main `e3a502501b97b4d4ba779aaa34e4b638cb9e0688` (tree `bfcb5e7e1099684400ba04c22e33b14562576aea`), `hal` and `fwk394` produced the identical release binary SHA-256 `2c0206e64c0db1a6aca864ff549e75df77fea04c84ae0f9513921025a43ab999` (96,828,920 bytes) and passed the 24-check release smoke (`FAILURES=0`).
 
 ## Run the packaging script
 
@@ -117,19 +117,51 @@ The bundle also includes:
 
 Recheck `cargo deny check licenses`, `cargo deny check`, `reuse lint`, and dependency advisory status for every lockfile change or release. If a dependency update adds a new license identifier without available text or changes the NOTICE set, review the generated `THIRD-PARTY-NOTICES.md` and the package entries before release.
 
-## Final pending tag and publication steps (controller/I23)
+## Final pending tag and publication steps (controller/I25)
 
-The release tag and GitHub release remain pending until the controller completes integration and final validation:
+Final automated validation and integration are complete at main
+`e3a502501b97b4d4ba779aaa34e4b638cb9e0688` (tree
+`bfcb5e7e1099684400ba04c22e33b14562576aea`, I24). The release tag and GitHub
+release remain pending controller steps:
 
-1. Integrate the reviewed release-readiness branches and resolve all release blockers, including the approved Matrix event namespace, CI/MSRV, documentation, security/privacy, and packaging branches.
-2. On the final integrated commit, run the repository gates from [CONTRIBUTING.md](../CONTRIBUTING.md): formatting, check, clippy, tests, rustdoc, release build, `reuse lint`, `cargo deny check`, `bash scripts/check-docs.sh`, gitleaks, and `git diff --check`. Record live-path results and keep unavailable external gates labeled pending.
-3. Run release-binary smoke checks and confirm the binary version and behavior documented in [docs/cli.md](cli.md) and [docs/testing.md](testing.md).
-4. Create and verify a signed tag `v0.1.0` on the final integrated commit. Do not move or reuse a published tag.
-5. Check out the tag with a clean worktree and run `scripts/package-release.sh --version v0.1.0 --output-dir dist` (or supply the verified release binary with `--binary` and `--binary-sha256`).
-6. Verify `sha256sum -c SHA256SUMS`, archive membership and exclusions, man-page rendering, notices and license contents, commit/tag identity, and source-availability links.
-7. Publish the GitHub release from the controller side with the source archive, binary archive, license bundle, man page, `THIRD-PARTY-NOTICES.md`, and `SHA256SUMS`; include known limitations and pending external gates from [testing](testing.md) rather than claiming unverified paths work.
-8. Push the tag and release only after the controller approves publication; the packaging script itself never tags, pushes, or publishes.
+1. Confirm the integrated release commit is the final main commit (or a later
+   controller-approved commit whose docs re-pin it) and that no release blocker
+   is open.
+2. On the final integrated commit, the repository gates from
+   [CONTRIBUTING.md](../CONTRIBUTING.md) were run in I24: formatting, check,
+   clippy default/all-features, tests, rustdoc, release build, `reuse lint`
+   260/260, `cargo deny check` root and fuzz, `bash scripts/check-docs.sh`,
+   gitleaks 8.30.1 exact CI command (0 leaks), systemd-analyze verify,
+   benchmark dry-run, and `git diff --check`. Record live-path results and keep
+   unavailable external gates labeled pending.
+3. Release-binary automated smoke passed on both hosts; a live final-binary
+   smoke is blocked by a locked local profile and deferred by the user, so keep
+   that item pending and do not claim it passed.
+4. Create and verify a signed tag `v0.1.0` on the final integrated commit. Do
+   not move or reuse a published tag.
+5. Check out the tag with a clean worktree and run
+   `scripts/package-release.sh --version v0.1.0 --output-dir dist` (or supply
+   the verified release binary with `--binary` and `--binary-sha256`).
+6. Verify `sha256sum -c SHA256SUMS`, archive membership and exclusions, man-page
+   rendering, notices and license contents, commit/tag identity, and
+   source-availability links.
+7. Publish the GitHub release from the controller side with the source archive,
+   binary archive, license bundle, man page, `THIRD-PARTY-NOTICES.md`, and
+   `SHA256SUMS`; include known limitations and pending external gates from
+   [testing](testing.md) rather than claiming unverified paths work.
+8. Push the tag and release only after the controller approves publication; the
+   packaging script itself never tags, pushes, or publishes.
 
 ## Preparation validation note
 
-The packaging flow is validated during release-preparation work without publishing: script syntax/help/dry-run, packaging a committed preparation tree with the existing verified T16 Linux release binary, deterministic reruns, `sha256sum -c`, archive member inspection, man-page rendering through the CLI API, `bash scripts/check-docs.sh`, `reuse lint`, and `git diff --check`. Those checks validate the packaging automation; they do not create a release tag, publish artifacts, or replace final validation of the integrated release commit.
+The packaging flow was validated during release-preparation work without
+publishing: script syntax/help/dry-run, packaging a committed preparation tree
+with an earlier verified Linux release binary, deterministic reruns,
+`sha256sum -c`, archive member inspection, man-page rendering through the CLI
+API, `bash scripts/check-docs.sh`, `reuse lint`, and `git diff --check`. Final
+I24 validation at main `e3a5025` rebuilt and smoke-checked the final release
+binary (`2c0206e64c0db1a6aca864ff549e75df77fea04c84ae0f9513921025a43ab999`,
+96,828,920 bytes) and the man-page example; packaging the tagged final commit
+and publishing artifacts remain pending. These checks validate the packaging
+automation; they do not create a release tag, publish artifacts, or replace
+final validation of the tagged release commit.
