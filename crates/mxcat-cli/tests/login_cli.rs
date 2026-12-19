@@ -32,8 +32,8 @@ fn current_hostname_label() -> String {
     hostname.trim().trim_end_matches('.').to_owned()
 }
 
-fn expected_default_device_name(profile: &str) -> String {
-    format!("mxcat ({profile}) on {}", current_hostname_label())
+fn expected_default_device_name() -> String {
+    format!("mxcat on {}", current_hostname_label())
 }
 
 fn now_ms() -> u64 {
@@ -376,7 +376,7 @@ fn login_cli_polls_and_prints_only_safe_prompt_fields() {
     assert!(stdout.contains("login_completed:"));
     assert_no_login_secret(&stdout);
     let hostname = current_hostname_label();
-    let expected_default = expected_default_device_name("default");
+    let expected_default = expected_default_device_name();
     assert_eq!(
         state.lock().unwrap().device_name.as_deref(),
         Some(expected_default.as_str())
@@ -605,7 +605,7 @@ fn login_cli_device_name_default_env_and_cli_precedence() {
         "stderr: {}",
         output_text(&from_profile).1
     );
-    let expected_work = expected_default_device_name("work");
+    let expected_work = expected_default_device_name();
     assert_eq!(
         work_state.lock().unwrap().device_name.as_deref(),
         Some(expected_work.as_str())

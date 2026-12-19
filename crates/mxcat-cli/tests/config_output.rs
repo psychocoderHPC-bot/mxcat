@@ -116,8 +116,8 @@ fn current_hostname_label() -> String {
     hostname.trim().trim_end_matches('.').to_owned()
 }
 
-fn expected_default_device_name(profile: &str) -> String {
-    format!("mxcat ({profile}) on {}", current_hostname_label())
+fn expected_default_device_name() -> String {
+    format!("mxcat on {}", current_hostname_label())
 }
 
 fn stun_hosts(resolved: &ResolvedInvocation) -> Vec<String> {
@@ -141,10 +141,7 @@ fn built_in_defaults_apply_without_config_or_env() {
 
     assert_eq!(settings.profile, "default");
     let hostname = current_hostname_label();
-    assert_eq!(
-        settings.login.device_name,
-        format!("mxcat (default) on {hostname}")
-    );
+    assert_eq!(settings.login.device_name, format!("mxcat on {hostname}"));
     assert!(settings.login.device_name.contains(&hostname));
     assert_eq!(settings.config_path, None);
     assert!(!settings.config_explicit);
@@ -1150,7 +1147,7 @@ fn completions_man_and_help_are_offline() {
     assert!(man_text.contains("connect"));
     assert!(man_text.contains("completions"));
     assert!(man_text.replace("\\-", "-").contains("--device-name"));
-    assert!(man_text.contains("on HOSTNAME"));
+    assert!(man_text.contains("mxcat on HOSTNAME"));
     for script in [&bash, &zsh, &fish] {
         assert!(script.contains("device-name"));
     }
@@ -1420,7 +1417,7 @@ fn login_device_name_defaults_and_precedence_validation() {
         other => panic!("unexpected action {other:?}"),
     }
     let hostname = current_hostname_label();
-    let expected_default = expected_default_device_name("default");
+    let expected_default = expected_default_device_name();
     let default = resolve(&login, &[]);
     assert_eq!(default.settings.login.device_name, expected_default);
     assert!(
@@ -1436,11 +1433,13 @@ fn login_device_name_defaults_and_precedence_validation() {
 
     let work_login = parse(&["--profile", "work", "login", "--user", "@you:example.org"]);
     let work_default = resolve(&work_login, &[]);
-    let expected_work = expected_default_device_name("work");
-    assert_eq!(work_default.settings.login.device_name, expected_work);
+    assert_eq!(
+        work_default.settings.login.device_name, expected_default,
+        "profile name must not appear in the default device display name"
+    );
     match work_default.effective_action() {
         Action::Login(spec) => {
-            assert_eq!(spec.device_name.as_deref(), Some(expected_work.as_str()))
+            assert_eq!(spec.device_name.as_deref(), Some(expected_default.as_str()))
         }
         other => panic!("unexpected action {other:?}"),
     }

@@ -78,13 +78,12 @@ pub fn system_hostname_label() -> Option<String> {
         .and_then(|name| name.into_string().ok())
 }
 
-/// Builds the default Matrix device display name from the profile and the
-/// current OS hostname: `mxcat (<profile>) on <hostname>`.
-pub fn default_device_display_name(
-    profile: &str,
-) -> Result<DeviceDisplayName, mxcat_matrix::identity::IdentityError> {
+/// Builds the default Matrix device display name from the current OS
+/// hostname: `mxcat on <hostname>`, falling back to `mxcat`.
+pub fn default_device_display_name()
+-> Result<DeviceDisplayName, mxcat_matrix::identity::IdentityError> {
     let hostname = system_hostname_label();
-    mxcat_matrix::identity::default_device_display_name(profile, hostname.as_deref())
+    mxcat_matrix::identity::default_device_display_name(hostname.as_deref())
 }
 pub use shutdown::{
     DEFAULT_IDLE_EXIT, DEFAULT_SHUTDOWN_TIMEOUT, IdleTimer, LogError, LogLevel, LogOptions,

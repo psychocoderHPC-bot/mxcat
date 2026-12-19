@@ -3016,7 +3016,7 @@ async fn daemon_config_false_allows_normal_login_and_reports_standard_doctor() {
         assert_eq!(guard.start_requests.len(), 1);
         assert_eq!(guard.start_requests[0].user, "@alice:example.org");
         let hostname = current_hostname_label();
-        let expected = format!("mxcat (default) on {hostname}");
+        let expected = format!("mxcat on {hostname}");
         assert!(
             expected.contains(&hostname),
             "default device name must include the system hostname"

@@ -184,37 +184,36 @@ impl FromStr for DeviceDisplayName {
     }
 }
 
-/// Builds the default device display name `mxcat (<profile>) on <hostname>`.
+/// Builds the default device display name `mxcat on <hostname>`.
 ///
 /// `hostname` is an already-read OS hostname candidate. Whitespace and control
 /// characters, empty values, `@`/`:`/path/bracket separators and IP literals
 /// are rejected; the hostname is truncated to keep the complete display name
 /// within [`MAX_DEVICE_DISPLAY_NAME_CHARS`]. If no usable hostname remains, the
-/// result falls back to `mxcat (<profile>)`. The function only uses the
-/// profile and hostname, never an OS username or Matrix user ID.
+/// result falls back to `mxcat`. The function only uses the hostname, never an
+/// OS username, profile name or Matrix user ID.
 pub fn default_device_display_name(
-    profile: &str,
     hostname: Option<&str>,
 ) -> Result<DeviceDisplayName, IdentityError> {
-    let prefix = format!("mxcat ({profile})");
+    let fallback = "mxcat";
     let hostname = hostname.and_then(sanitize_hostname);
     let candidate = match hostname {
         Some(hostname) => {
-            let fixed = prefix.chars().count() + " on ".chars().count();
+            let fixed = fallback.chars().count() + " on ".chars().count();
             let remaining = MAX_DEVICE_DISPLAY_NAME_CHARS.saturating_sub(fixed);
             if remaining == 0 {
-                prefix
+                fallback.to_owned()
             } else {
                 let truncated: String = hostname.chars().take(remaining).collect();
                 let truncated = truncated.trim_end_matches(['.', '-', '_']);
                 if truncated.is_empty() {
-                    prefix
+                    fallback.to_owned()
                 } else {
-                    format!("{prefix} on {truncated}")
+                    format!("{fallback} on {truncated}")
                 }
             }
         }
-        None => prefix,
+        None => fallback.to_owned(),
     };
     DeviceDisplayName::parse(&candidate)
 }
@@ -1734,22 +1733,22 @@ mod tests {
             );
         }
         assert_eq!(
-            default_device_display_name("work", Some("laptop"))
+            default_device_display_name(Some("laptop"))
                 .unwrap()
                 .as_str(),
-            "mxcat (work) on laptop"
+            "mxcat on laptop"
         );
         assert_eq!(
-            default_device_display_name("default", Some("my-host"))
+            default_device_display_name(Some("my-host"))
                 .unwrap()
                 .as_str(),
-            "mxcat (default) on my-host"
+            "mxcat on my-host"
         );
         assert_eq!(
-            default_device_display_name("work", Some("laptop."))
+            default_device_display_name(Some("laptop."))
                 .unwrap()
                 .as_str(),
-            "mxcat (work) on laptop"
+            "mxcat on laptop"
         );
         for bad in [
             None,
@@ -1764,29 +1763,19 @@ mod tests {
             Some("host/path"),
         ] {
             assert_eq!(
-                default_device_display_name("work", bad).unwrap().as_str(),
-                "mxcat (work)",
+                default_device_display_name(bad).unwrap().as_str(),
+                "mxcat",
                 "hostname {bad:?}"
             );
         }
         let long = "a".repeat(MAX_DEVICE_DISPLAY_NAME_CHARS + 50);
-        let truncated = default_device_display_name("work", Some(&long)).unwrap();
+        let truncated = default_device_display_name(Some(&long)).unwrap();
         assert_eq!(
             truncated.as_str().chars().count(),
             MAX_DEVICE_DISPLAY_NAME_CHARS
         );
-        assert!(truncated.as_str().starts_with("mxcat (work) on aaaa"));
-        let long_profile = "p".repeat(63);
-        let bounded = default_device_display_name(&long_profile, Some(&long)).unwrap();
-        assert_eq!(
-            bounded.as_str().chars().count(),
-            MAX_DEVICE_DISPLAY_NAME_CHARS
-        );
-        assert!(
-            bounded
-                .as_str()
-                .starts_with(&format!("mxcat ({long_profile}) on "))
-        );
+        assert!(truncated.as_str().starts_with("mxcat on aaaa"));
+        assert!(!truncated.as_str().contains("profile"));
     }
 
     struct MemStore {

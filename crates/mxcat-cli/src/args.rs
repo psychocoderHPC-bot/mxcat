@@ -167,7 +167,7 @@ pub struct LoginArgs {
     #[arg(long = "strict-isolation", action = ArgAction::SetTrue)]
     pub strict_isolation: bool,
 
-    /// Matrix device display name shown in Element and device lists (default: mxcat (PROFILE) on HOSTNAME).
+    /// Matrix device display name shown in Element and device lists (default: mxcat on HOSTNAME).
     #[arg(long = "device-name", value_name = "NAME")]
     pub device_name: Option<String>,
 }

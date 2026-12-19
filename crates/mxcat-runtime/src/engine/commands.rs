@@ -316,7 +316,7 @@ async fn login(
     let device_name = match device_name {
         Some(raw) => DeviceDisplayName::parse(raw)
             .map_err(|err| EngineError::InvalidRequest(err.to_string()))?,
-        None => crate::default_device_display_name(&ctx.profile)
+        None => crate::default_device_display_name()
             .map_err(|err| EngineError::InvalidRequest(err.to_string()))?,
     };
     let server_name = matrix_server_name(user)?;

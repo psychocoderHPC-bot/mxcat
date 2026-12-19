@@ -62,15 +62,15 @@ strict_isolation = false
 [login]
 # Matrix device display name shown in Element and device lists after login.
 # Must be 1-100 characters with no leading/trailing whitespace or control
-# characters. When unset, the default is "mxcat (<profile>) on <hostname>"
+# characters. When unset, the default is "mxcat on <hostname>"
 # using the sanitized current OS hostname (for example
-# "mxcat (default) on my-laptop"), falling back to "mxcat (<profile>)" when
+# "mxcat on my-laptop"), falling back to "mxcat" when
 # no safe hostname is available. The default adds no local username, Matrix
 # ID or IP address. Explicit values are used exactly after validation.
 # Precedence is --device-name, then MXCAT_DEVICE_NAME, then this setting,
 # then the default. Existing devices are renamed in the Matrix client's
 # device manager.
-# device_name = "mxcat (default) on my-laptop"
+# device_name = "mxcat on my-laptop"
 
 [profiles.work]
 # Named profile selected with --profile work or MXCAT_PROFILE=work.
@@ -94,4 +94,4 @@ level = "info"
 strict_isolation = false
 
 [profiles.work.login]
-# device_name = "mxcat (work) on work-laptop"
+# device_name = "mxcat on work-laptop"
