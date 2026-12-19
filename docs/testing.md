@@ -688,6 +688,60 @@ Matrix provenance and results (artifacts under `/tmp/mxcat-2faw3h/artifacts` on 
 
 Residual gaps/SKIPs: F02/F05/F11/F12/F14 remain explicit SKIPs as above; `e15_local_bind_address_in_use_and_ipv6_only` is the documented `fwk394` IPv6-disabled environment skip; the anchor-write-failure and vault-root persistence-failure tests skip when run as root but executed on non-root `fwk394`; stale-anchor crash recovery is simulated by restoring an older anchor after a committed rotation rather than inducing real power loss; the keyring tests use the deterministic fake keyring backend/daemon rather than a live Secret Service daemon; live Matrix/TURN/OAuth/Android behavior is not re-exercised; no PR/main/release artifact was created.
 
+## 2FA I30 stacked signaling merge validation
+
+Code merge commit is `555edd06c5c197a39afbbdcc80a0318199f018dd` (tree `105bca4793297474ddca4fa2d5fa73c5d4ef2769`), merging `feat/local-signaling` `f9dab22ff7a6ca43def066610c06fc3f59141899` into `feat/local-signaling-2fa` `6ff5e32a705b9145a3094db2d70c4cb74ee39b9e`. The merge had no conflicts and introduced exactly the five files changed by `f9dab22` (293 insertions, 38 deletions: `engine.rs`, `engine/auth_refresh.rs`, `tests/auth_refresh.rs`, `tests/engine_common/mod.rs`, `tests/login_session.rs`). `engine/auth_refresh.rs` and `tests/login_session.rs` in the merge tree are identical to `f9dab22`. Both parent commits are ancestors of the merge commit. The merge-base with `feat/local-signaling` is `f9dab22`; `git diff --stat feat/local-signaling...HEAD` shows 104 files containing only the 2FA work already present at `6ff5e32`, with no extra signaling changes beyond the `f9dab22` fix. A following documentation-only commit updates `docs/testing.md`. The merge commit has human author and committer `René Widera <r.widera@hzdr.de>` and one last-line bot trailer.
+
+Validation ran on `fwk394` (Rust 1.100.1 and 1.96.0, 28 CPUs, isolated `/tmp/mxcat-i30*`, detached from a controlling terminal with stdin `/dev/null`, `CARGO_PROFILE_TEST_DEBUG=0`, `CARGO_PROFILE_DEV_DEBUG=0`, incremental off, IPv6-disabled host so workspace runs used the explicit `--skip e15_local_bind_address_in_use_and_ipv6_only`). The host user is non-root, so permission-injected tests executed. No test failures or flakes occurred.
+
+| Check | Result |
+|---|---|
+| `cargo test -p mxcat-runtime --test auth_refresh --all-features --locked` (3 warm repeats) | passed; 16 passed, 0 failed each (test time 0.16 s, 0.21 s, 0.14 s); includes the new `scheduler_skips_redundant_refresh_after_concurrent_refresh_installs_new_credentials` test |
+| `cargo test -p mxcat-runtime --locked` | passed; 220 passed, 0 failed, 1 ignored; 16 s |
+| `cargo test -p mxcat-runtime --features totp-v1 --locked` | passed; 252 passed, 0 failed, 1 ignored; 76 s |
+| `cargo test -p mxcat-runtime --features totp-v1,local-signaling,webrtc-backend --locked` | passed; 268 passed, 0 failed, 4 ignored; 52 s |
+| `cargo test -p mxcat-runtime --all-features --locked` | passed; 268 passed, 0 failed, 4 ignored; 33 s |
+| `cargo test -p mxcat-cli --features totp-v1 --locked` | passed; 81 passed, 0 failed; 86 s |
+| `cargo test -p mxcat-cli --all-features --locked` | passed; 85 passed, 0 failed; 69 s |
+| `cargo test -p mxcat-totp --all-features --locked` | passed; 48 passed, 0 failed; 17 s |
+| `cargo test --workspace --locked -- --skip e15...` | passed; 682 passed, 0 failed, 5 ignored; 114 s |
+| `cargo test --workspace --all-features --locked -- --skip e15...` | passed; 759 passed, 0 failed, 8 ignored; 117 s |
+
+The count changes match the added auth_refresh test: default workspace 681 to 682, runtime default 219 to 220, runtime `totp-v1` 251 to 252, combo and all-features runtime 267 to 268, workspace all-features 758 to 759. CLI and `mxcat-totp` counts are unchanged.
+
+Rebuilt debug binaries from the merge commit `555edd0` tree `105bca47` are stored under `/tmp/mxcat-i30/tools` on `fwk394`; no binaries are committed:
+
+| Binary | SHA-256 | Bytes |
+|---|---|---|
+| `mxcat-default` | `a9233a821f75f6364369b6d77e3807ac0e6ba22f4b877077504bf884491e2028` | 194,437,272 |
+| `mxcat-feature` (`local-signaling`) | `30fccee8312f8dd8222573634b0cbc32224d9b712180f9ec8d9d221b0dbc7a6a` | 202,104,992 |
+| `mxcat-totp` (`totp-v1`) | `ca42101bddcfb01a9a4ed4554497f87230ca3454f9a0775634dad56200938bf0` | 207,363,992 |
+| `mxcat-all` (`--all-features`) | `e14713b417308cc72c4e5376ea5d7b07495020664d093108d93a670cdee3fd48` | 215,039,368 |
+
+All four binaries changed relative to W3H because the merge brings in the `auth_refresh` runtime fix and the binaries were rebuilt from the merged head. Matrix provenance and results (artifacts under `/tmp/mxcat-i30/artifacts` on `fwk394`, copied under `/tmp/alpaka-orchestration/mxcat-run/I30/artifacts/fwk/mxcat-i30-artifacts.tar.gz`):
+
+- `matrix-on.json`: binary `mxcat-all` SHA `e14713b4...`, `binary_revision=555edd06c5c197a39afbbdcc80a0318199f018dd`, `binary_revision_tree=105bca4793297474ddca4fa2d5fa73c5d4ef2769`, `workspace_revision` and tree same, `binary_provenance.status=VERIFIED`; 14 total, 9 PASS (F01, F03, F04, F06, F07, F08, F09, F10, F13), 0 FAIL, 5 SKIP (F02 external manual Google Authenticator, F05 positive interactive echo-off/matrix path, F11 live Matrix/shell/panic capture, F12 runtime browser takeover harness, F14 Android; each with its recorded reason).
+- `matrix-off.json`: binary `mxcat-default` SHA `a9233a82...`, same explicit merged-head revision and tree, `binary_provenance.status=VERIFIED`; 14 total, 1 PASS (F01), 0 FAIL, 13 SKIP (feature-on runtime/CLI evidence not claimed for the default build).
+- `matrix-provenance-mismatch.json`: deliberate wrong SHA produced status `FAIL`, `binary_provenance.status=MISMATCH`, `sha256_matches=false`, exit 2, and did not run matrix evaluation.
+- `matrix-provenance-old-revision.json`: old revision `c5cafe4b...` and tree `caea200f...` with matching current binary SHA produced status `FAIL`, `binary_provenance.status=MISMATCH`, `sha256_matches=true`, `revision_matches_workspace=false`, `tree_matches_workspace=false`, both workspace mismatch reasons, exit 2, and did not run matrix evaluation.
+- The I30 binaries and artifacts are the current-head evidence; W3G, W3H and I29 hashes remain historical outside the repository.
+
+| Gate | Result |
+|---|---|
+| `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` | passed; 60 s (pre-existing manifest warnings only) |
+| `cargo fmt --all -- --check` and fuzz fmt | passed; 2.08 s and 0.13 s |
+| `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked` | passed; 55 s |
+| `reuse lint` | passed; 349/349 files MPL-2.0, 0.62 s |
+| `cargo deny check` (root and `fuzz/`) | passed; advisories/bans/licenses/sources ok (fuzz showed the existing unused Zlib allowance warning); 1.47 s and 0.84 s |
+| `bash scripts/check-docs.sh` | passed; 23 Markdown files, 33 metadata files, 0.21 s |
+| gitleaks 8.30.1 `dir --no-banner --redact --exit-code 1 .` | passed; 0 leaks, ~7.13 MB scanned, 999 ms |
+| `cargo +1.96.0 check --workspace --all-features --locked` | passed; 71 s fresh `/tmp/mxcat-i30/target-196` |
+| Android/default/host metadata | passed; Android all-features 448 packages, host default 488, host all-features 527; required TOTP packages present and `keyring`, `zbus`, `secret-service`, `zbus-secret-service-keyring-store`, `mdns-sd` absent on Android; default host metadata has no `keyring`; host all-features has `keyring`/`zbus`/`mdns-sd` |
+| fixtures and leak checks | passed; `totp_fixture_selftest.py` 81/81, `policy_fixture_selftest.py` 44/44, `runbook_fixture_selftest.py` 18/18, `provenance_selftest.py` 4/4, `private_input_harness.py` 19/19 with feature-on and default binary probes PASS, `leak-scan.py --self-test --repo-check` PASS 0 findings, generator dry-run/actual and cleanup PASS, artifact leak scan 24 files 0 findings, `features.py --check-default-off` PASS (`totp-v1` present/default-off, `device-v1` default, local-signaling and keyring features present) |
+| `git diff --check` / `git status --porcelain` | passed / clean; no flakes in the final validation run |
+
+Residual gaps/SKIPs: F02/F05/F11/F12/F14 remain explicit SKIPs as above; `e15_local_bind_address_in_use_and_ipv6_only` is the documented `fwk394` IPv6-disabled environment skip; the keyring tests use the deterministic fake keyring backend/daemon rather than a live Secret Service daemon; the anchor-write-failure and vault-root persistence-failure tests executed on non-root `fwk394`; stale-anchor crash recovery is simulated by restoring an older anchor after a committed rotation rather than inducing real power loss; live Matrix/TURN/OAuth/Android behavior is not re-exercised; no PR was created and `main` and `feat/local-signaling` were not modified.
+
 ## Live Matrix and TURN relay test evidence
 
 The live campaign used two fresh mxcat profiles on one disposable-style Matrix account on `matrix.org`, one on `hal` (listener side) and one on `fwk394` (connector side), with an existing Matrix-verified Element session as the verification peer. The host logs and profile stores stayed outside the repository; no real Matrix ID, passphrase, or device ID is reproduced here.
