@@ -467,30 +467,39 @@ pub enum RefusalReason {
 
 /// Required session authorization method.
 ///
-/// V1 supports only `device-v1`. Reserved TOTP identifiers and unknown methods
-/// are rejected.
+/// `device-v1` remains the default. `totp-v1` adds the TOTP factor challenge
+/// after the verified device/DTLS checks. Reserved TOTP flags and unknown
+/// methods are rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum AuthorizationMethod {
     /// Verified, explicitly approved Matrix device bound to DTLS.
     #[default]
     DeviceV1,
+    /// Matrix TOTP factor authorization (`totp-v1`).
+    TotpV1,
 }
 
 impl AuthorizationMethod {
     /// Parse an authorization method identifier.
     pub fn parse(value: &str) -> Result<Self, ProtocolError> {
-        validate_not_reserved_totp_identifier(value)?;
         match value {
             "device-v1" => Ok(Self::DeviceV1),
-            other => Err(ProtocolError::UnsupportedAuthorizationMethod(
-                other.to_owned(),
-            )),
+            "totp-v1" => Ok(Self::TotpV1),
+            _ => {
+                validate_not_reserved_totp_identifier(value)?;
+                Err(ProtocolError::UnsupportedAuthorizationMethod(
+                    value.to_owned(),
+                ))
+            }
         }
     }
 
     /// Canonical wire identifier.
     pub const fn as_str(self) -> &'static str {
-        "device-v1"
+        match self {
+            Self::DeviceV1 => "device-v1",
+            Self::TotpV1 => "totp-v1",
+        }
     }
 }
 
@@ -1011,7 +1020,10 @@ impl Message {
                 let method = self
                     .authorization_method
                     .ok_or(ProtocolError::MissingField("authorization_method"))?;
-                if method != AuthorizationMethod::DeviceV1 {
+                if !matches!(
+                    method,
+                    AuthorizationMethod::DeviceV1 | AuthorizationMethod::TotpV1
+                ) {
                     return Err(ProtocolError::UnsupportedAuthorizationMethod(
                         method.to_string(),
                     ));
@@ -1659,13 +1671,19 @@ mod tests {
 
     #[test]
     fn reserved_totp_is_rejected() {
+        assert_eq!(
+            AuthorizationMethod::parse("totp-v1"),
+            Ok(AuthorizationMethod::TotpV1)
+        );
         for value in RESERVED_TOTP_IDENTIFIERS {
             assert!(matches!(
-                AuthorizationMethod::parse(value),
+                ServiceName::new(value),
                 Err(ProtocolError::ReservedTotp(_))
             ));
+        }
+        for value in ["2fa", "--2fa", "--2fa-stdin"] {
             assert!(matches!(
-                ServiceName::new(value),
+                AuthorizationMethod::parse(value),
                 Err(ProtocolError::ReservedTotp(_))
             ));
         }

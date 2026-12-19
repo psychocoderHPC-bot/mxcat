@@ -11,6 +11,14 @@ use crate::ProtocolError;
 
 /// Control-plane payload ceiling before encryption (16 KiB).
 pub const MAX_CONTROL_PAYLOAD_BYTES: usize = 16 * 1024;
+/// Strict ceiling for one authorization control frame (1 KiB).
+pub const MAX_AUTH_CONTROL_FRAME_BYTES: usize = 1024;
+/// Alias for the authorization control frame ceiling.
+pub const MAX_AUTH_FRAME_BYTES: usize = MAX_AUTH_CONTROL_FRAME_BYTES;
+/// Maximum remaining authorisation deadline carried by `AUTH_CHALLENGE` (60 s).
+pub const MAX_TOTP_AUTHORIZATION_TIMEOUT_MS: u64 = 60_000;
+/// Number of ASCII digits in a TOTP response code.
+pub const TOTP_CODE_DIGITS: usize = 6;
 /// Total SDP ceiling after reassembly (64 KiB).
 pub const MAX_SDP_BYTES: usize = 64 * 1024;
 /// Raw SDP fragment ceiling (12 KiB).
@@ -81,6 +89,18 @@ pub fn validate_control_payload_len(len: usize) -> Result<(), ProtocolError> {
 /// Validate an enrollment control payload before encryption.
 pub fn validate_enrollment_payload_len(len: usize) -> Result<(), ProtocolError> {
     validate_len("enrollment payload", len, MAX_ENROLLMENT_PAYLOAD_BYTES)
+}
+
+/// Validate an authorization control frame before parsing or allocation.
+pub fn validate_auth_control_len(len: usize) -> Result<(), ProtocolError> {
+    if len == 0 {
+        return Err(ProtocolError::MalformedJson("empty auth message".into()));
+    }
+    validate_len(
+        "authorization control frame",
+        len,
+        MAX_AUTH_CONTROL_FRAME_BYTES,
+    )
 }
 
 /// Validate total SDP size before reassembly allocation.

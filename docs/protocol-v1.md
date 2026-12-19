@@ -38,8 +38,9 @@ local `LocalMessage` contract mirrors discovery, offer, reserve, busy/reject,
 grant, SDP offer/answer, ICE candidates/done, cancel, and close semantics
 without a Matrix recipient device identifier; unknown fields including a
 Matrix `to` field are rejected. Local grants use the `local-mtls-v1`
-authorization method, which is distinct from Matrix `device-v1`; reserved
-TOTP identifiers remain rejected. SDP fragmentation and candidate limits match
+authorization method, which is distinct from Matrix `device-v1`; required
+TOTP policy is rejected locally (`AUTH_UNSUPPORTED`/`LOCAL_POLICY_UNSUPPORTED`)
+rather than weakened, and no Matrix identity is created. SDP fragmentation and candidate limits match
 the protocol v1 limits, and incremental decoders handle partial reads while
 rejecting zero-length, oversized, truncated, malformed, and wrong-role frames.
 `mxcat-protocol` and `mxcat-local` implement and test this wire contract; the
@@ -71,7 +72,7 @@ List discovery omits only `service`. The listener generation is carried in `inst
 | `offer` | Requester only. Include request ID, listener instance, service name, configured service port, mode, and availability. This is a service response, separate from SDP |
 | `reserve` | One selected owner. Echo the listener instance and offer reference. Never supply a destination address or port |
 | `busy`, `reject` | Return a stable reason (`busy`, `no-such-service`, `denied`, `unsupported`, `stale-instance`, `capacity`, `protocol`, `cancelled`, `unavailable`) and optional retry delay. No sensitive network details |
-| `grant` | Selected requester. Generate a session ID and reserve capacity for the handshake deadline, default 30 seconds. Include required authorization method (`device-v1`), handshake limit, heartbeat and lease settings |
+| `grant` | Selected requester. Generate a session ID and reserve capacity for the handshake deadline, default 30 seconds. Include required authorization method (`device-v1` default or contract-layer `totp-v1`), handshake limit, heartbeat and lease settings. Never carry seeds, codes or challenge material |
 | `rtc_offer`, `rtc_answer` | Bound pair only. Carry local SDP or SDP fragments with DTLS fingerprints and the granted session ID |
 | `ice`, `ice_done` | Same pair and ICE generation. Batch small candidate updates, bound early arrivals, and discard after close |
 | `cancel`, `close` | Best-effort notification for the matching attempt or session. Always rely on local cleanup as well |
@@ -232,9 +233,9 @@ The v1 authorization boundary details:
 
 1. Resolve the service policy at listener startup from trusted local state keyed by profile and service. Persist a versioned policy record when a future feature imposes stronger requirements. Reject unknown schema versions, inaccessible stores, unrecognized mandatory requirements, and missing required keys. Check daemon and CLI versions/capability features so a new CLI never sends a protected job to an older daemon that could ignore security fields.
 2. Advertise the required method in the authenticated Matrix `grant`. The connector sends `HELLO` on the established encrypted control channel with supported method IDs, bound to protocol version, instance, session, and authenticated peer. Preserve the same required method. A missing, conflicting, or unknown method ends the attempt; never pick a weaker method on retry.
-3. In Authorizing, permit HELLO, matching authorization control messages, cancellation, and close only. Reserve `AUTH_CHALLENGE`, `AUTH_RESPONSE`, and `AUTH_DENIED` as critical message types. Unknown required messages fail closed. V1 rejects challenge messages it cannot execute. Ordinary device-only approval completes immediately after rechecking trust.
+3. In Authorizing, permit HELLO, matching authorization control messages, cancellation, and close only. The contract layer defines `AUTH_CHALLENGE`, `AUTH_RESPONSE`, and `AUTH_DENIED` on the control channel with strict unknown-field validation, a 1 KiB frame cap, session/challenge identifiers, `totp-v1`, remaining milliseconds, and a six-digit response echo. Unknown required messages fail closed. Ordinary device-only approval completes immediately after rechecking trust.
 4. Send `READY` only after approval. Recheck the live generation and authorization at each stream open. Reject early stream channels and close on attempted bypass. Start heartbeat accounting after authorization. On failure invalidate capabilities, cancel tasks, and release capacity exactly once. Active session loss requires fresh admission. One authorized session can carry multiple TCP connections.
-5. Keep the reducer deterministic. Inject policy decisions as events tagged with session, generation, and challenge ID; drop stale completions. V1 has no TOTP generator, secret, or code prompt. Reserve `2fa`, `--2fa`, `--2fa-stdin`, and `totp-v1` and reject them until implemented; never accept a security option as a no-op.
+5. Keep the reducer deterministic. Inject policy decisions as events tagged with session, generation, and challenge ID; drop stale completions. The core/protocol contract layer implements TOTP policy/generation metadata, a 128-bit challenge bound to peer key, service instance, session, policy generation and connection, a 60 s absolute monotonic deadline separate from the 30 s handshake, three attempts per session, consumed-challenge rejection, and post-consumption recheck hooks with a crypto-free verifier interface. Runtime store/actor/commands, CLI enrollment, `--2fa` input and `2fa` flags remain pending and fail closed; never accept a security option as a no-op.
 
 ## Data channel and WebRTC setup
 
@@ -312,8 +313,8 @@ Limits count application queues separately from stack buffering. At 32 streams, 
 
 ## Compatibility
 
-- `v` identifies the protocol major version. Reject unknown major versions and malformed or missing required fields. V1 carries only the `device-v1` authorization method; `2fa` and `totp-v1` are reserved and rejected until implemented.
-- Unknown required message types fail closed. `AUTH_CHALLENGE`, `AUTH_RESPONSE`, and `AUTH_DENIED` are reserved as critical types. Never downgrade methods or fall back to plaintext, rooms, or another crypto implementation.
+- `v` identifies the protocol major version. Reject unknown major versions and malformed or missing required fields. `device-v1` remains the default. The protocol/core contract layer accepts `totp-v1` and defines the AUTH frames above; runtime/CLI TOTP execution and `2fa` enrollment/flags remain pending and fail closed.
+- Unknown required message types fail closed. `AUTH_CHALLENGE`, `AUTH_RESPONSE`, and `AUTH_DENIED` are critical authorization control types with a 1 KiB cap. Never downgrade methods or fall back to plaintext, rooms, or another crypto implementation.
 - The service event namespace is the fixed application-owned reverse-DNS value `de.hzdr.mxcat.v1` (`de.hzdr.mxcat.v1.signal` and `de.hzdr.mxcat.v1.enrollment`). It is not user-configurable; changing it is wire-incompatible and requires a protocol major version bump or explicit compatibility handling.
 - CLI option spellings and ordering are a separate contract from the wire protocol. There is no compatibility alias required for the old two-positional CLI before release.
 - Local direct signaling is a separate transport and authorization method (`local-mtls-v1`, ALPN `mxcat-signal/1`) for explicit local modes. It does not change Matrix event schemas, the fixed Matrix event namespace, or Matrix approval rules. The feature-gated CLI/runtime integration implements these modes and requires the `signaling.local.v1` capability on local IPC requests.
