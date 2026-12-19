@@ -68,6 +68,9 @@ pub use local_signaling::{
     LocalEngineRequest, LocalJobSpec, LocalJobStatus, LocalListenRequest, LocalSignalingSpecWire,
     local_ice_policy, validate_local_discover,
 };
+pub use mxcat_matrix::identity::{
+    DeviceDisplayName, MAX_DEVICE_DISPLAY_NAME_CHARS, default_device_display_name,
+};
 pub use shutdown::{
     DEFAULT_IDLE_EXIT, DEFAULT_SHUTDOWN_TIMEOUT, IdleTimer, LogError, LogLevel, LogOptions,
     Shutdown, ShutdownReport, build_dispatch, exit_code_for_core, exit_code_for_ipc,

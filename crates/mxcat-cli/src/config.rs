@@ -12,9 +12,10 @@
 //! 4. explicit command-line options.
 //!
 //! The config path and profile are selected before the configuration file is
-//! read. The top-level `[ice]`, `[session]`, `[discovery]` and `[log]` tables
-//! define the `default` profile, matching `examples/config.toml`; named
-//! profiles live under `[profiles.<name>]` with the same nested tables.
+//! read. The top-level `[ice]`, `[session]`, `[discovery]`, `[log]`,
+//! `[privacy]` and `[login]` tables define the `default` profile, matching
+//! `examples/config.toml`; named profiles live under `[profiles.<name>]` with
+//! the same nested tables.
 //!
 //! The resolver never reads identity grants, OTPs, secrets, device pins or
 //! tokens from the environment and never exposes a serialization of the full
@@ -24,6 +25,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+use mxcat_runtime::{DeviceDisplayName, default_device_display_name};
 
 use crate::cli::{
     Action, DEFAULT_DISCOVERY_TIMEOUT_MS, DEFAULT_HANDSHAKE_TIMEOUT_MS, DEFAULT_HEARTBEAT_MS,
@@ -55,6 +58,8 @@ pub const ENV_DISCOVERY_TIMEOUT: &str = "MXCAT_DISCOVERY_TIMEOUT";
 pub const ENV_LOG_LEVEL: &str = "MXCAT_LOG_LEVEL";
 /// Environment variable disabling ANSI color output.
 pub const ENV_NO_COLOR: &str = "MXCAT_NO_COLOR";
+/// Environment variable selecting the Matrix device display name.
+pub const ENV_DEVICE_NAME: &str = "MXCAT_DEVICE_NAME";
 
 /// Default configuration path relative to the XDG config directory.
 pub const DEFAULT_CONFIG_RELATIVE_PATH: &str = "mxcat/config.toml";
@@ -145,6 +150,14 @@ pub struct ResolvedPrivacyConfig {
     pub strict_isolation: bool,
 }
 
+/// Effective Matrix login display-name policy selected from configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedLoginConfig {
+    /// Validated device display name applied after a new login is confirmed.
+    /// Built-in default is `mxcat@<profile>`.
+    pub device_name: String,
+}
+
 /// Effective settings for one invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedSettings {
@@ -171,6 +184,8 @@ pub struct ResolvedSettings {
     pub discovery_timeout: DurationMs,
     /// Effective privacy/isolation policy.
     pub privacy: ResolvedPrivacyConfig,
+    /// Effective Matrix login device display-name setting.
+    pub login: ResolvedLoginConfig,
     /// Effective logging and color configuration.
     pub log: ResolvedLogConfig,
 }
@@ -205,8 +220,11 @@ impl ResolvedInvocation {
             Action::Discover(spec) => {
                 spec.discovery_timeout = self.settings.discovery_timeout;
             }
-            Action::Login(spec) if self.settings.privacy.strict_isolation => {
-                spec.strict_isolation = true;
+            Action::Login(spec) => {
+                if self.settings.privacy.strict_isolation {
+                    spec.strict_isolation = true;
+                }
+                spec.device_name = Some(self.settings.login.device_name.clone());
             }
             _ => {}
         }
@@ -225,6 +243,7 @@ struct PartialSettings {
     discovery_timeout: Option<DurationMs>,
     log_level: Option<LogLevel>,
     strict_isolation: Option<bool>,
+    device_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -238,6 +257,7 @@ struct EnvSettings {
     discovery_timeout: Option<DurationMs>,
     log_level: Option<LogLevel>,
     no_color: Option<bool>,
+    device_name: Option<String>,
 }
 
 /// Resolve settings for one invocation using the process environment.
@@ -423,6 +443,27 @@ pub fn resolve_invocation_with_env(
     };
 
     let strict_isolation = toml_settings.strict_isolation.unwrap_or(false);
+    let cli_device_name = match &invocation.action {
+        Action::Login(spec) => spec.device_name.clone(),
+        _ => None,
+    };
+    let device_name = if let Some(device_name) = cli_device_name {
+        device_name
+    } else if let Some(device_name) = env_settings.device_name {
+        device_name
+    } else if let Some(device_name) = toml_settings.device_name {
+        device_name
+    } else {
+        default_device_display_name(&profile)
+            .map_err(|error| {
+                ConfigError::new(
+                    INVALID_SETTINGS,
+                    format!("default device name is invalid: {error}"),
+                )
+            })?
+            .as_str()
+            .to_owned()
+    };
     let settings = ResolvedSettings {
         profile,
         config_path,
@@ -435,6 +476,7 @@ pub fn resolve_invocation_with_env(
         wait,
         discovery_timeout,
         privacy: ResolvedPrivacyConfig { strict_isolation },
+        login: ResolvedLoginConfig { device_name },
         log: ResolvedLogConfig {
             verbose: invocation.log.verbose,
             quiet: invocation.log.quiet,
@@ -602,6 +644,10 @@ fn parse_config_table(table: &toml::Table, profile: &str) -> Result<PartialSetti
                 top_defined = true;
                 apply_privacy_table(require_table(value, "privacy")?, &mut top)?;
             }
+            "login" => {
+                top_defined = true;
+                apply_login_table(require_table(value, "login")?, &mut top)?;
+            }
             "profiles" => {
                 profiles_table = Some(require_table(value, "profiles")?);
             }
@@ -677,6 +723,12 @@ fn parse_profile_table(table: &toml::Table, profile: &str) -> Result<PartialSett
             "privacy" => {
                 apply_privacy_table(
                     require_table(value, &format!("profiles.{profile}.privacy"))?,
+                    &mut out,
+                )?;
+            }
+            "login" => {
+                apply_login_table(
+                    require_table(value, &format!("profiles.{profile}.login"))?,
                     &mut out,
                 )?;
             }
@@ -802,6 +854,28 @@ fn apply_privacy_table(table: &toml::Table, out: &mut PartialSettings) -> Result
     Ok(())
 }
 
+fn apply_login_table(table: &toml::Table, out: &mut PartialSettings) -> Result<(), ConfigError> {
+    for (key, value) in table {
+        match key.as_str() {
+            "device_name" => {
+                let raw = value
+                    .as_str()
+                    .ok_or_else(|| config_invalid("`login.device_name` must be a string"))?;
+                let parsed = DeviceDisplayName::parse(raw).map_err(|_| {
+                    config_invalid(
+                        "`login.device_name` must be 1-100 characters with no leading/trailing whitespace or control characters",
+                    )
+                })?;
+                out.device_name = Some(parsed.as_str().to_owned());
+            }
+            other => {
+                return Err(config_invalid(format!("unknown field `login.{other}`")));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn apply_log_table(table: &toml::Table, out: &mut PartialSettings) -> Result<(), ConfigError> {
     for (key, value) in table {
         match key.as_str() {
@@ -895,6 +969,22 @@ fn parse_env_settings(env: &BTreeMap<String, String>) -> Result<EnvSettings, Con
         })?),
         None => None,
     };
+    let device_name = match env.get(ENV_DEVICE_NAME) {
+        Some(raw) => Some(
+            DeviceDisplayName::parse(raw)
+                .map_err(|_| {
+                    ConfigError::new(
+                        ENV_INVALID,
+                        format!(
+                            "{ENV_DEVICE_NAME} must be 1-100 characters with no leading/trailing whitespace or control characters"
+                        ),
+                    )
+                })?
+                .as_str()
+                .to_owned(),
+        ),
+        None => None,
+    };
     Ok(EnvSettings {
         stun,
         turn,
@@ -905,6 +995,7 @@ fn parse_env_settings(env: &BTreeMap<String, String>) -> Result<EnvSettings, Con
         discovery_timeout,
         log_level,
         no_color,
+        device_name,
     })
 }
 
@@ -994,6 +1085,7 @@ fn is_relevant_env_key(key: &str) -> bool {
             | ENV_DISCOVERY_TIMEOUT
             | ENV_LOG_LEVEL
             | ENV_NO_COLOR
+            | ENV_DEVICE_NAME
             | "XDG_CONFIG_HOME"
             | "HOME"
     )

@@ -412,6 +412,7 @@ async fn run_client_action(
                 spec.user,
                 spec.homeserver,
                 spec.strict_isolation,
+                spec.device_name,
                 &output,
             )
             .await
@@ -1134,6 +1135,7 @@ async fn run_login(
     user: String,
     homeserver: Option<String>,
     strict_isolation: bool,
+    device_name: Option<String>,
     output: &Output,
 ) -> i32 {
     emit_privacy_warning(output);
@@ -1145,6 +1147,7 @@ async fn run_login(
         homeserver,
         passphrase,
         strict_isolation,
+        device_name,
     };
     let result = match client.call(request).await {
         Ok(result) => result,

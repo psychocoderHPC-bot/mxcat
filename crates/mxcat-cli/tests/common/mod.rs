@@ -187,6 +187,7 @@ impl EngineHandler for MockEngine {
                     homeserver,
                     passphrase: _,
                     strict_isolation: _,
+                    device_name: _,
                 } => {
                     if user == "@fail:example.org" {
                         return Err(ipc_error(

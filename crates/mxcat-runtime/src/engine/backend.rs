@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use mxcat_matrix::identity::{ResolvedHomeserver, ServerName};
+use mxcat_matrix::identity::{DeviceDisplayName, ResolvedHomeserver, ServerName};
 use mxcat_protocol::{EnrollmentMessage, Message};
 
 use super::EngineError;
@@ -95,6 +95,9 @@ pub struct LoginStartRequest {
     pub passphrase: Option<SecretText>,
     /// Private profile state directory for the encrypted SDK session store.
     pub state_dir: Option<PathBuf>,
+    /// Optional validated Matrix device display name set after login confirms
+    /// the new device; `None` leaves the server-assigned name unchanged.
+    pub device_name: Option<DeviceDisplayName>,
     /// Current wall time in milliseconds.
     pub now_ms: u64,
 }
@@ -106,6 +109,7 @@ impl std::fmt::Debug for LoginStartRequest {
             .field("homeserver", &self.homeserver)
             .field("passphrase", &self.passphrase)
             .field("state_dir", &self.state_dir)
+            .field("device_name", &self.device_name)
             .field("now_ms", &self.now_ms)
             .finish()
     }
@@ -1174,6 +1178,7 @@ mod production {
     use crate::engine::EngineError;
     use crate::engine::state::sanitize_approval_provenance;
     use crate::store::{ApprovalState, CREDENTIALS_SCHEMA_VERSION, SecretText, StoredCredentials};
+    use mxcat_matrix::identity::DeviceDisplayName;
 
     const BROWSER_PKCE_EXPIRY_MS: u64 = 600_000;
     const BROWSER_PKCE_POLL_MS: u64 = 1_000;
@@ -1503,6 +1508,7 @@ mod production {
         sdk: Arc<SdkMatrix>,
         expected_user: UserId,
         expected_device: Option<MatrixDeviceId>,
+        device_name: Option<DeviceDisplayName>,
         receiver: oneshot::Receiver<Result<SdkSessionInfo, SdkError>>,
         task: tokio::task::JoinHandle<()>,
         cancel: CancellationToken,
@@ -1783,6 +1789,13 @@ mod production {
                         }
                     }
                 };
+                let device_name = match request.device_name.as_ref() {
+                    Some(name) => Some(
+                        DeviceDisplayName::parse(name.as_str())
+                            .map_err(|err| EngineError::InvalidRequest(err.to_string()))?,
+                    ),
+                    None => None,
+                };
                 let mut config = SdkConfig::new(server_name, state_dir, &passphrase)
                     .map_err(|err| EngineError::Backend(err.to_string()))?;
                 if let Some(raw) = &request.homeserver {
@@ -1851,6 +1864,7 @@ mod production {
                             sdk,
                             expected_user: user_id,
                             expected_device,
+                            device_name: device_name.clone(),
                             receiver: rx,
                             task,
                             cancel,
@@ -1922,6 +1936,7 @@ mod production {
                             sdk,
                             expected_user: user_id,
                             expected_device: None,
+                            device_name,
                             receiver: rx,
                             task,
                             cancel,
@@ -1980,6 +1995,30 @@ mod production {
                         if !matches {
                             let _ = pending.sdk.logout().await;
                             return Ok(LoginPollOutcome::AccountMismatch);
+                        }
+                        if let Some(device_name) = &pending.device_name {
+                            match pending
+                                .sdk
+                                .set_own_device_display_name(&own_device, device_name)
+                                .await
+                            {
+                                Ok(()) => {
+                                    tracing::debug!(
+                                        device = %own_device,
+                                        "set Matrix device display name"
+                                    );
+                                }
+                                Err(error) => {
+                                    // A cosmetic device label must not discard a
+                                    // confirmed login; surface a redacted warning
+                                    // and keep the server-assigned name.
+                                    tracing::warn!(
+                                        device = %own_device,
+                                        error = %error,
+                                        "could not set Matrix device display name; login continues with the server-assigned name"
+                                    );
+                                }
+                            }
                         }
                         let credentials =
                             stored_from_sdk_session(&info, now_ms, &pending.homeserver)?;
@@ -3292,6 +3331,7 @@ mod production {
                     homeserver: Some("https://matrix.example.org".to_owned()),
                     passphrase: Some(SecretText::new("passphrase".to_owned())),
                     state_dir: Some(state_dir.clone()),
+                    device_name: None,
                     now_ms: 1,
                 })
                 .await

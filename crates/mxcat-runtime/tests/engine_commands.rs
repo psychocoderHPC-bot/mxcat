@@ -89,6 +89,7 @@ async fn command_dispatch_identity_devices_trust_approver_doctor_logout() {
             homeserver: Some("http://insecure.example.org".into()),
             passphrase: None,
             strict_isolation: false,
+            device_name: None,
         })
         .await
         .unwrap_err();
@@ -100,6 +101,7 @@ async fn command_dispatch_identity_devices_trust_approver_doctor_logout() {
             homeserver: None,
             passphrase: None,
             strict_isolation: false,
+            device_name: None,
         })
         .await
         .unwrap();
@@ -110,6 +112,7 @@ async fn command_dispatch_identity_devices_trust_approver_doctor_logout() {
             homeserver: None,
             passphrase: None,
             strict_isolation: false,
+            device_name: None,
         })
         .await
         .unwrap_err();

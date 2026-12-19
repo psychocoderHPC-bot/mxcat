@@ -413,6 +413,7 @@ fn privacy_doctor_and_approval_ipc_contract_fields() {
         homeserver: None,
         passphrase: None,
         strict_isolation: true,
+        device_name: Some("mxcat@laptop".into()),
     };
     let frame = RequestFrame::new(request_id("privacy-login"), login.clone());
     let encoded = encode_frame(&frame).expect("encode login");
@@ -430,9 +431,34 @@ fn privacy_doctor_and_approval_ipc_contract_fields() {
     let legacy_decoded: RequestFrame = decode_frame(&legacy_wire).expect("decode legacy");
     match legacy_decoded.request {
         IpcRequest::Login {
-            strict_isolation, ..
-        } => assert!(!strict_isolation),
+            strict_isolation,
+            device_name,
+            ..
+        } => {
+            assert!(!strict_isolation);
+            assert!(device_name.is_none());
+        }
         other => panic!("expected login, got {other:?}"),
+    }
+
+    // A valid bounded name passes validation; invalid names fail closed with
+    // the typed invalid-request error.
+    let mut valid_name = login.clone();
+    if let IpcRequest::Login { device_name, .. } = &mut valid_name {
+        *device_name = Some("mxcat@work laptop".into());
+    }
+    valid_name.validate().expect("valid device name");
+    let mut invalid_names = Vec::new();
+    for name in ["", " leading", "trailing ", "line\nbreak", &"x".repeat(101)] {
+        let mut request = login.clone();
+        if let IpcRequest::Login { device_name, .. } = &mut request {
+            *device_name = Some(name.to_owned());
+        }
+        invalid_names.push(request.validate().expect_err(name));
+    }
+    for error in invalid_names {
+        assert_eq!(error.code, "INVALID_REQUEST");
+        assert_eq!(error.exit_code(), 2);
     }
 
     let started = IpcResult::LoginStarted {

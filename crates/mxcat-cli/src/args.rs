@@ -166,6 +166,10 @@ pub struct LoginArgs {
     /// Request strict server-enforced isolation and refuse a general broad-scope token.
     #[arg(long = "strict-isolation", action = ArgAction::SetTrue)]
     pub strict_isolation: bool,
+
+    /// Matrix device display name shown in Element and device lists (default: mxcat@PROFILE).
+    #[arg(long = "device-name", value_name = "NAME")]
+    pub device_name: Option<String>,
 }
 
 /// Raw `--device` selector shared by management commands.

@@ -175,6 +175,7 @@ fn design_workflow_examples_parse() {
             user: "@rene:example.org".to_string(),
             homeserver: None,
             strict_isolation: false,
+            device_name: None,
         })
     );
     let invocation = parse(&[
@@ -190,6 +191,7 @@ fn design_workflow_examples_parse() {
             user: "@rene:example.org".to_string(),
             homeserver: Some("https://matrix.example.org".to_string()),
             strict_isolation: false,
+            device_name: None,
         })
     );
 
@@ -709,6 +711,7 @@ fn malformed_uris_and_identifiers_are_rejected() {
             user: "@rene:example.org".to_string(),
             homeserver: Some("https://matrix.example.org:8448/base/path".to_string()),
             strict_isolation: false,
+            device_name: None,
         })
     );
 
@@ -1594,4 +1597,66 @@ fn error_codes_are_stable_and_actionable() {
 
     let endpoint_error = parse_err(&["listen", "foo", "--target", "127.0.01:4096"]);
     assert_eq!(endpoint_error.validation_code(), Some(INVALID_ENDPOINT));
+}
+
+#[test]
+fn login_device_name_is_validated_and_bounded() {
+    let parsed = parse(&[
+        "login",
+        "-u",
+        "@rene:example.org",
+        "--device-name",
+        "mxcat@laptop",
+    ]);
+    match parsed.action {
+        Action::Login(spec) => {
+            assert_eq!(spec.device_name.as_deref(), Some("mxcat@laptop"));
+        }
+        other => panic!("unexpected action {other:?}"),
+    }
+    let equals = parse(&[
+        "login",
+        "-u",
+        "@rene:example.org",
+        "--device-name=mxcat @ workstation",
+    ]);
+    match equals.action {
+        Action::Login(spec) => {
+            assert_eq!(spec.device_name.as_deref(), Some("mxcat @ workstation"));
+        }
+        other => panic!("unexpected action {other:?}"),
+    }
+    let max = "é".repeat(100);
+    let max_args = [
+        "login",
+        "-u",
+        "@rene:example.org",
+        "--device-name",
+        max.as_str(),
+    ];
+    assert!(run(&max_args).is_ok());
+    let too_long = "é".repeat(101);
+    assert_invalid(
+        &[
+            "login",
+            "-u",
+            "@rene:example.org",
+            "--device-name",
+            too_long.as_str(),
+        ],
+        INVALID_ARGUMENT,
+    );
+    for invalid in [
+        "",
+        " leading",
+        "trailing ",
+        "line\nbreak",
+        "tab\tname",
+        "nul\0name",
+    ] {
+        assert_invalid(
+            &["login", "-u", "@rene:example.org", "--device-name", invalid],
+            INVALID_ARGUMENT,
+        );
+    }
 }
