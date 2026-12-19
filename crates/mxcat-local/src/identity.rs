@@ -1,0 +1,549 @@
+// SPDX-FileCopyrightText: 2026 mxcat contributors
+// SPDX-License-Identifier: MPL-2.0
+
+//! Validated identity directories and verified certificate principals.
+//!
+//! The identity directory contract is `0700` directory, `ca.pem`, `cert.pem`,
+//! `key.pem` and `peer-name` regular files owned by the effective user. The
+//! private key must be `0600`. Symlinks are rejected for the directory and
+//! every entry. Private key material is never formatted in `Debug` output or
+//! errors and is zeroed on drop.
+
+use std::fmt;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use sha2::{Digest, Sha256};
+use x509_parser::extensions::GeneralName;
+
+use crate::error::{IdentityError, LocalError, LocalResult};
+
+/// Trust root file name.
+pub const CA_FILE: &str = "ca.pem";
+/// Role certificate file name.
+pub const CERT_FILE: &str = "cert.pem";
+/// Role private key file name.
+pub const KEY_FILE: &str = "key.pem";
+/// Expected peer DNS SAN list file name.
+pub const PEER_NAME_FILE: &str = "peer-name";
+
+/// Maximum identity directory mode bits accepted (`0700`).
+pub const IDENTITY_DIR_MODE: u32 = 0o700;
+/// Exact private key mode bits required (`0600`).
+pub const PRIVATE_KEY_MODE: u32 = 0o600;
+/// Maximum bytes read from any identity file.
+pub const MAX_IDENTITY_FILE_BYTES: u64 = 64 * 1024;
+/// Maximum expected peer names accepted from `peer-name`.
+pub const MAX_PEER_NAMES: usize = 32;
+
+/// SHA-256 fingerprint of a verified certificate public key (SPKI DER).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Fingerprint([u8; 32]);
+
+impl Fingerprint {
+    /// Construct from raw digest bytes.
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// Raw digest bytes.
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// Lowercase hexadecimal rendering.
+    pub fn to_hex(self) -> String {
+        hex::encode(self.0)
+    }
+}
+
+impl fmt::Display for Fingerprint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&hex::encode(self.0))
+    }
+}
+
+impl fmt::Debug for Fingerprint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Fingerprint({})", self.to_hex())
+    }
+}
+
+/// Certificate role usage required for local mTLS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CertUsage {
+    /// TLS server (listener) certificate.
+    Server,
+    /// TLS client (connector) certificate.
+    Client,
+}
+
+impl CertUsage {
+    const fn extension_name(self) -> &'static str {
+        match self {
+            Self::Server => "serverAuth",
+            Self::Client => "clientAuth",
+        }
+    }
+}
+
+/// Inspected leaf certificate properties relevant to local authentication.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CertificateInfo {
+    /// SHA-256 of SubjectPublicKeyInfo DER.
+    pub fingerprint: Fingerprint,
+    /// DNS subject alternative names, lowercased.
+    pub dns_sans: Vec<String>,
+    /// Whether serverAuth EKU is present.
+    pub server_auth: bool,
+    /// Whether clientAuth EKU is present.
+    pub client_auth: bool,
+    /// Whether the certificate is currently within its validity window.
+    pub currently_valid: bool,
+    /// Whether the certificate is a CA certificate.
+    pub is_ca: bool,
+}
+
+/// A peer whose certificate chain was verified by rustls and whose leaf
+/// matched the explicitly configured DNS SAN and role EKU.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedPeer {
+    /// Matched configured DNS SAN (lowercase).
+    pub name: String,
+    /// SHA-256 fingerprint of the peer certificate public key.
+    pub fingerprint: Fingerprint,
+}
+
+impl VerifiedPeer {
+    /// Whether the verified peer matches a configured fingerprint.
+    pub fn matches_fingerprint(&self, fingerprint: &Fingerprint) -> bool {
+        self.fingerprint == *fingerprint
+    }
+}
+
+/// Inspect a DER certificate leaf without trusting it.
+pub fn inspect_certificate(der: &[u8]) -> Result<CertificateInfo, IdentityError> {
+    let (remainder, cert) = x509_parser::parse_x509_certificate(der)
+        .map_err(|_| IdentityError::InvalidCertificate(CERT_FILE))?;
+    if !remainder.is_empty() {
+        return Err(IdentityError::InvalidCertificate(CERT_FILE));
+    }
+    let mut dns_sans = Vec::new();
+    if let Some(san) = cert
+        .subject_alternative_name()
+        .map_err(|_| IdentityError::InvalidCertificate(CERT_FILE))?
+    {
+        for name in &san.value.general_names {
+            if let GeneralName::DNSName(name) = name {
+                let normalized = validate_dns_name(name)
+                    .map_err(|_| IdentityError::InvalidCertificate(CERT_FILE))?;
+                if !dns_sans.contains(&normalized) {
+                    dns_sans.push(normalized);
+                }
+            }
+        }
+    }
+    let eku = cert
+        .extended_key_usage()
+        .map_err(|_| IdentityError::InvalidCertificate(CERT_FILE))?;
+    let (server_auth, client_auth) = match eku {
+        Some(ext) => (ext.value.server_auth, ext.value.client_auth),
+        None => (false, false),
+    };
+    let spki = cert.public_key();
+    let digest = Sha256::digest(spki.raw);
+    let mut bytes = [0u8; 32];
+    bytes.copy_from_slice(&digest);
+    Ok(CertificateInfo {
+        fingerprint: Fingerprint::from_bytes(bytes),
+        dns_sans,
+        server_auth,
+        client_auth,
+        currently_valid: cert.validity().is_valid(),
+        is_ca: cert.is_ca(),
+    })
+}
+
+fn validate_dns_name(value: &str) -> Result<String, IdentityError> {
+    let value = value.trim_end_matches('.');
+    if value.is_empty() || value.len() > 253 || !value.is_ascii() {
+        return Err(IdentityError::InvalidPeerNames);
+    }
+    if value.parse::<std::net::IpAddr>().is_ok() {
+        return Err(IdentityError::InvalidPeerNames);
+    }
+    for label in value.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err(IdentityError::InvalidPeerNames);
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return Err(IdentityError::InvalidPeerNames);
+        }
+        if !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(IdentityError::InvalidPeerNames);
+        }
+    }
+    Ok(value.to_ascii_lowercase())
+}
+
+/// Check certificate role usage, validity, leaf status and SAN expectations.
+pub fn verify_certificate_info(
+    info: &CertificateInfo,
+    usage: CertUsage,
+    allowed_names: &[String],
+) -> LocalResult<VerifiedPeer> {
+    if info.is_ca {
+        return Err(LocalError::Identity(IdentityError::UnexpectedCa));
+    }
+    if !info.currently_valid {
+        return Err(LocalError::PeerRejected("certificate validity"));
+    }
+    let has_usage = match usage {
+        CertUsage::Server => info.server_auth,
+        CertUsage::Client => info.client_auth,
+    };
+    if !has_usage {
+        return Err(LocalError::Identity(IdentityError::WrongExtendedKeyUsage(
+            usage.extension_name(),
+        )));
+    }
+    if info.dns_sans.is_empty() {
+        return Err(LocalError::Identity(IdentityError::MissingSan));
+    }
+    let matched = info
+        .dns_sans
+        .iter()
+        .find(|san| allowed_names.iter().any(|allowed| allowed == *san))
+        .cloned()
+        .ok_or(LocalError::Identity(IdentityError::SanMismatch))?;
+    Ok(VerifiedPeer {
+        name: matched,
+        fingerprint: info.fingerprint,
+    })
+}
+
+/// Inspect a peer leaf certificate and bind it to an allowed configured name.
+pub fn verify_peer_certificate(
+    leaf: &CertificateDer<'_>,
+    usage: CertUsage,
+    allowed_names: &[String],
+) -> LocalResult<VerifiedPeer> {
+    let info = inspect_certificate(leaf.as_ref())?;
+    verify_certificate_info(&info, usage, allowed_names)
+}
+
+struct SecretKey {
+    kind: KeyKind,
+    bytes: Vec<u8>,
+}
+
+#[derive(Clone, Copy)]
+enum KeyKind {
+    Pkcs1,
+    Sec1,
+    Pkcs8,
+}
+
+impl SecretKey {
+    fn from_pem(pem: &[u8]) -> Result<Self, IdentityError> {
+        let key =
+            PrivateKeyDer::from_pem_slice(pem).map_err(|_| IdentityError::InvalidPem(KEY_FILE))?;
+        let kind = match &key {
+            PrivateKeyDer::Pkcs1(_) => KeyKind::Pkcs1,
+            PrivateKeyDer::Sec1(_) => KeyKind::Sec1,
+            PrivateKeyDer::Pkcs8(_) => KeyKind::Pkcs8,
+            _ => return Err(IdentityError::UnsupportedKey),
+        };
+        Ok(Self {
+            kind,
+            bytes: key.secret_der().to_vec(),
+        })
+    }
+
+    fn to_der(&self) -> PrivateKeyDer<'static> {
+        match self.kind {
+            KeyKind::Pkcs1 => rustls_pki_types::PrivatePkcs1KeyDer::from(self.bytes.clone()).into(),
+            KeyKind::Sec1 => rustls_pki_types::PrivateSec1KeyDer::from(self.bytes.clone()).into(),
+            KeyKind::Pkcs8 => rustls_pki_types::PrivatePkcs8KeyDer::from(self.bytes.clone()).into(),
+        }
+    }
+}
+
+impl fmt::Debug for SecretKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SecretKey([redacted])")
+    }
+}
+
+impl Drop for SecretKey {
+    fn drop(&mut self) {
+        self.bytes.fill(0);
+    }
+}
+
+/// Validated local identity loaded from an identity directory.
+pub struct Identity {
+    ca_certificates: Vec<CertificateDer<'static>>,
+    certificate_chain: Vec<CertificateDer<'static>>,
+    key: SecretKey,
+    peer_names: Vec<String>,
+    leaf: CertificateInfo,
+}
+
+impl fmt::Debug for Identity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Identity")
+            .field("peer_names", &self.peer_names)
+            .field("fingerprint", &self.leaf.fingerprint)
+            .field("key", &"[redacted]")
+            .finish()
+    }
+}
+
+impl Identity {
+    /// Load and validate an identity directory.
+    pub fn load(dir: impl AsRef<Path>) -> Result<Self, IdentityError> {
+        let dir = dir.as_ref();
+        let dir_meta = fs::symlink_metadata(dir).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                IdentityError::Missing("identity directory")
+            } else {
+                IdentityError::ReadFailed("identity directory")
+            }
+        })?;
+        if dir_meta.file_type().is_symlink() {
+            return Err(IdentityError::Symlink("identity directory"));
+        }
+        if !dir_meta.is_dir() {
+            return Err(IdentityError::NotDirectory);
+        }
+        check_owner(&dir_meta, "identity directory")?;
+        let dir_mode = dir_meta.mode() & 0o7777;
+        if dir_mode != IDENTITY_DIR_MODE {
+            return Err(IdentityError::UnsafePermissions {
+                file: "identity directory",
+                mode: dir_mode,
+            });
+        }
+
+        let ca_bytes = read_identity_file(dir, CA_FILE, false)?;
+        let cert_bytes = read_identity_file(dir, CERT_FILE, false)?;
+        let key_bytes = read_identity_file(dir, KEY_FILE, true)?;
+        let peer_bytes = read_identity_file(dir, PEER_NAME_FILE, false)?;
+
+        let ca_certificates = CertificateDer::pem_slice_iter(&ca_bytes)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| IdentityError::InvalidPem(CA_FILE))?
+            .into_iter()
+            .map(|cert| cert.into_owned())
+            .collect::<Vec<_>>();
+        if ca_certificates.is_empty() {
+            return Err(IdentityError::InvalidPem(CA_FILE));
+        }
+        let mut cert_iter = CertificateDer::pem_slice_iter(&cert_bytes)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| IdentityError::InvalidPem(CERT_FILE))?
+            .into_iter();
+        let leaf_der = cert_iter
+            .next()
+            .ok_or(IdentityError::InvalidPem(CERT_FILE))?
+            .into_owned();
+        let mut certificate_chain = vec![leaf_der.clone()];
+        certificate_chain.extend(cert_iter.map(|cert| cert.into_owned()));
+        let leaf = inspect_certificate(leaf_der.as_ref())?;
+        if !leaf.currently_valid {
+            return Err(IdentityError::Expired);
+        }
+        let key = SecretKey::from_pem(&key_bytes)?;
+        let peer_names = parse_peer_names(&peer_bytes)?;
+
+        Ok(Self {
+            ca_certificates,
+            certificate_chain,
+            key,
+            peer_names,
+            leaf,
+        })
+    }
+
+    /// Configured expected peer DNS SANs, lowercase.
+    pub fn peer_names(&self) -> &[String] {
+        &self.peer_names
+    }
+
+    /// Own leaf public-key fingerprint.
+    pub fn fingerprint(&self) -> Fingerprint {
+        self.leaf.fingerprint
+    }
+
+    /// Own leaf certificate metadata.
+    pub fn leaf_info(&self) -> &CertificateInfo {
+        &self.leaf
+    }
+
+    /// Own leaf certificate DER bytes.
+    pub fn leaf_certificate(&self) -> &CertificateDer<'static> {
+        &self.certificate_chain[0]
+    }
+
+    /// Expected listener name for a client identity.
+    pub fn expected_server_name(&self) -> Result<&str, IdentityError> {
+        if self.peer_names.len() == 1 {
+            Ok(&self.peer_names[0])
+        } else {
+            Err(IdentityError::PeerNameNotSingle)
+        }
+    }
+
+    pub(crate) fn ca_certificates(&self) -> &[CertificateDer<'static>] {
+        &self.ca_certificates
+    }
+
+    pub(crate) fn certificate_chain(&self) -> Vec<CertificateDer<'static>> {
+        self.certificate_chain.clone()
+    }
+
+    pub(crate) fn private_key(&self) -> PrivateKeyDer<'static> {
+        self.key.to_der()
+    }
+
+    /// Validate that the own certificate is usable for the requested role.
+    pub fn validate_for_usage(&self, usage: CertUsage) -> LocalResult<()> {
+        if self.leaf.is_ca {
+            return Err(LocalError::Identity(IdentityError::UnexpectedCa));
+        }
+        if !self.leaf.currently_valid {
+            return Err(LocalError::Identity(IdentityError::Expired));
+        }
+        let ok = match usage {
+            CertUsage::Server => self.leaf.server_auth,
+            CertUsage::Client => self.leaf.client_auth,
+        };
+        if !ok {
+            return Err(LocalError::Identity(IdentityError::WrongExtendedKeyUsage(
+                usage.extension_name(),
+            )));
+        }
+        if self.leaf.dns_sans.is_empty() {
+            return Err(LocalError::Identity(IdentityError::MissingSan));
+        }
+        if self.peer_names.is_empty() {
+            return Err(LocalError::Identity(IdentityError::NoPeerNames));
+        }
+        Ok(())
+    }
+}
+
+/// Parse the bounded `peer-name` file (one DNS name per non-empty line).
+pub fn parse_peer_names(bytes: &[u8]) -> Result<Vec<String>, IdentityError> {
+    if bytes.is_empty() {
+        return Err(IdentityError::NoPeerNames);
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| IdentityError::InvalidPeerNames)?;
+    let mut names = Vec::new();
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() || line.trim() != line {
+            return Err(IdentityError::InvalidPeerNames);
+        }
+        let name = validate_dns_name(line)?;
+        if names.contains(&name) {
+            return Err(IdentityError::InvalidPeerNames);
+        }
+        names.push(name);
+        if names.len() > MAX_PEER_NAMES {
+            return Err(IdentityError::TooManyPeerNames);
+        }
+    }
+    if names.is_empty() {
+        return Err(IdentityError::NoPeerNames);
+    }
+    Ok(names)
+}
+
+fn uid_matches(uid: u32, euid: u32) -> bool {
+    uid == euid
+}
+
+fn check_owner(meta: &fs::Metadata, file: &'static str) -> Result<(), IdentityError> {
+    let euid = nix::unistd::geteuid().as_raw();
+    if !uid_matches(meta.uid(), euid) {
+        return Err(IdentityError::UnsafeOwner(file));
+    }
+    Ok(())
+}
+
+fn read_identity_file(
+    dir: &Path,
+    name: &'static str,
+    is_key: bool,
+) -> Result<Vec<u8>, IdentityError> {
+    let path = dir.join(name);
+    let meta = fs::symlink_metadata(&path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            IdentityError::Missing(name)
+        } else {
+            IdentityError::ReadFailed(name)
+        }
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(IdentityError::Symlink(name));
+    }
+    if !meta.is_file() {
+        return Err(IdentityError::NotRegularFile(name));
+    }
+    check_owner(&meta, name)?;
+    if meta.len() > MAX_IDENTITY_FILE_BYTES {
+        return Err(IdentityError::FileTooLarge(name));
+    }
+    let mode = meta.mode() & 0o7777;
+    if is_key {
+        if mode != PRIVATE_KEY_MODE {
+            return Err(IdentityError::UnsafePermissions { file: name, mode });
+        }
+    } else if mode & 0o7000 != 0 || mode & 0o022 != 0 || mode & 0o111 != 0 {
+        return Err(IdentityError::UnsafePermissions { file: name, mode });
+    }
+    fs::read(&path).map_err(|_| IdentityError::ReadFailed(name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ownership_comparison_rejects_foreign_uid() {
+        assert!(uid_matches(1000, 1000));
+        assert!(!uid_matches(1000, 0));
+        assert!(!uid_matches(0, 1000));
+    }
+
+    #[test]
+    fn dns_name_validation_normalizes_and_rejects_bad_names() {
+        assert_eq!(
+            validate_dns_name("Listener.Mxcat.Test").unwrap(),
+            "listener.mxcat.test"
+        );
+        assert_eq!(
+            validate_dns_name("listener.mxcat.test.").unwrap(),
+            "listener.mxcat.test"
+        );
+        for bad in [
+            "",
+            "*.mxcat.test",
+            "-bad.test",
+            "bad-.test",
+            "127.0.0.1",
+            "a..b",
+            "a b",
+        ] {
+            assert!(validate_dns_name(bad).is_err(), "{bad:?}");
+        }
+    }
+}

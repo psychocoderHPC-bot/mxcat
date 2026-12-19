@@ -6,6 +6,7 @@ resolver = "3"
 members = [
     "crates/mxcat-cli",
     "crates/mxcat-core",
+    "crates/mxcat-local",
     "crates/mxcat-matrix",
     "crates/mxcat-protocol",
     "crates/mxcat-rtc",
@@ -48,3 +49,7 @@ rand = "0.10"
 getrandom = "0.4"
 sha2 = "0.11"
 hex = "0.4"
+rustls = { version = "=0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
+rustls-pki-types = { version = "=1.16.0", features = ["std"] }
+x509-parser = "=0.18.1"
