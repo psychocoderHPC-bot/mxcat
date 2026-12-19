@@ -411,10 +411,14 @@ through the feature-gated CLI commands and runtime IPC.
    window automatically.
 7. **Lost or revoked Matrix device.** Existing Matrix account recovery and
    device verification still apply; signing in does not verify a new Matrix
-   device, and an own-profile `verified=true` line is a local self-view. Verify
+   device, and an own-profile `verified=true` line is a local self-view. New
+   logins default to `mxcat (<profile>) on <hostname>` unless
+   `--device-name`, `MXCAT_DEVICE_NAME`, or `[login] device_name` overrides it;
+   rename existing devices in Element or the homeserver device manager. Verify
    one current Element session first when no verified device remains, verify
-   the new device in Element or with outgoing `mxcat verify --device`, approve
-   it on the peer and revoke the obsolete device; see
+   the new device in Element or with outgoing `mxcat verify --device` (Chrome
+   Element worked live; Android Element X stalled after request acceptance),
+   approve it on the peer and revoke the obsolete device; see
    [Authentication](authentication.md). TOTP is an additional factor and does
    not recover a Matrix account.
 

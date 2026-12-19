@@ -726,11 +726,14 @@ OAuth refresh scheduling, suspend-aware timers, pre-gathering disclosure,
 credential/restore serialization, enrollment transport and other features
 covered by targeted mocked/loopback tests recorded in
 [CHANGELOG.md](../CHANGELOG.md) and [docs/testing.md](testing.md). Live
-device-code login, Element SAS verification, mutual trust, and TURN-relayed
-basics were verified on the earlier T12f/T13d live-test stack; T14 onward is
-covered by automated validation only, and final-binary live smoke is blocked by
-a locked local profile and deferred by the user. Live homeserver
-sync/enrollment, live TURN expiry/refresh and relay-only, live OAuth
-refresh/revocation, live interactive disclosure and systemd user-manager
-behavior, two-host/one-hour performance, release tag/publication, and Android
-runtime/JNI/APK tests remain pending.
+matrix.org evidence includes fresh-profile device-code login, device display
+naming, Element SAS verification (Chrome Element worked; Android Element X
+stalled after request acceptance), `TRUST_REQUIRED` retry, mutual trust, live
+`request-access`/approver delivery (~8.3 s and ~20.8 s), TURN-relayed file/SSH
+transfers, and STUN-only direct failure with an independent NAT proof; a
+final-binary live smoke is blocked by a locked local profile and deferred by
+the user. Live filtered-sync room-marker checks, live deny/multi-device race,
+live TURN expiry/refresh and relay-only, live OAuth refresh/revocation, live
+interactive disclosure and systemd user-manager behavior, two-host/one-hour
+performance, release publication (annotated unsigned `v0.1.0` tag exists;
+asset upload blocked), and Android runtime/JNI/APK tests remain pending.
