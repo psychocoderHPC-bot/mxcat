@@ -76,6 +76,8 @@ pub fn exit_status_for_error_code(code: &str) -> i32 {
         | "INVALID_SELECTOR"
         | "INVALID_SPEC"
         | "ICE_INTERFACE_REQUIRED"
+        | "INVALID_REQUEST"
+        | "NOT_FOUND"
         | "PROTOCOL_ERROR"
         | "NETWORK_DISCLOSURE_REQUIRED"
         | "NETWORK_DISCLOSURE_DECLINED"
@@ -89,7 +91,9 @@ pub fn exit_status_for_error_code(code: &str) -> i32 {
         | "TRUST_REQUIRED"
         | "DEVICE_UNTRUSTED"
         | "VERIFICATION_REQUIRED"
-        | "ENROLLMENT_REQUIRED" => EXIT_LOGIN_OR_TRUST_REQUIRED,
+        | "ENROLLMENT_REQUIRED"
+        | "STORE_LOCKED"
+        | "STORE_UNLOCK_FAILED" => EXIT_LOGIN_OR_TRUST_REQUIRED,
         "NO_LIVE_RESPONSE" | "NO_RESPONSE" | "PEER_UNREACHABLE" => EXIT_NO_LIVE_RESPONSE,
         "AMBIGUOUS" | "AMBIGUOUS_SELECTION" | "AMBIGUOUS_SERVICE" | "AMBIGUOUS_JOB" => {
             EXIT_AMBIGUOUS_SELECTION
@@ -110,6 +114,8 @@ pub fn exit_status_for_error_code(code: &str) -> i32 {
         }
         "AUTHORIZATION_DENIED"
         | "SESSION_AUTHORIZATION_DENIED"
+        | "AUTH_DENIED"
+        | "AUTH_INPUT_REQUIRED"
         | "AUTHORIZATION_METHOD_UNSUPPORTED"
         | "UNSUPPORTED_AUTH_METHOD"
         | "AUTH_UNSUPPORTED"
@@ -154,6 +160,12 @@ pub fn recovery_for_error_code(code: &str) -> &'static str {
         }
         "UNIMPLEMENTED_AUTH_FLAG" | "INVALID_SELECTOR" => {
             "Check `mxcat --help` and use only supported options and selectors."
+        }
+        "INVALID_REQUEST" => {
+            "Correct the request or TOTP input (exactly six ASCII digits with LF, CRLF or EOF after the verified challenge) and retry."
+        }
+        "NOT_FOUND" => {
+            "List local TOTP profiles and bindings with `mxcat 2fa list` and use an existing profile or binding name."
         }
         "NETWORK_DISCLOSURE_REQUIRED" => {
             "Run `mxcat listen` or `mxcat connect` with a controlling terminal and confirm the STUN/TURN disclosure, or use `--no-stun --turn off` for host candidates only."
@@ -244,10 +256,22 @@ pub fn recovery_for_error_code(code: &str) -> &'static str {
             "Verify and approve the device locally and check that the peer approval was not revoked."
         }
         "AUTHORIZATION_METHOD_UNSUPPORTED" | "UNSUPPORTED_AUTH_METHOD" | "TOTP_UNSUPPORTED" => {
-            "Use the supported `device-v1` authorization method; v1 does not support TOTP or unknown required methods."
+            "Use a client and listener whose authorization methods match (`device-v1` or `totp-v1` with the `totp-v1` Cargo feature); never downgrade a protected service."
         }
         "AUTH_UNSUPPORTED" => {
-            "Use the supported `local-mtls-v1` local authorization method; reserved TOTP options are unsupported in v1."
+            "Rebuild mxcat with the `totp-v1` Cargo feature for TOTP commands and flags, or use Matrix signaling; local signaling only supports `local-mtls-v1` and never weakens required TOTP."
+        }
+        "AUTH_DENIED" => {
+            "Check the local confirmation, administrative reauthentication, TOTP code/replay/rate limits and local owner authorization; recovery requires OS or vault reauthentication."
+        }
+        "AUTH_INPUT_REQUIRED" => {
+            "Run with a controlling terminal, or for `mxcat connect` use `--2fa-stdin` with a protected pipe; never pass codes in arguments, environment variables, logs or shell history."
+        }
+        "STORE_LOCKED" => {
+            "Unlock the profile and TOTP vault with `mxcat unlock` or a command that prompts for the passphrase."
+        }
+        "STORE_UNLOCK_FAILED" => {
+            "Enter the correct profile/vault passphrase and retry; the store remains locked on failure."
         }
         "LOCAL_POLICY_UNSUPPORTED" => {
             "Local signaling modes use host ICE only: remove `--stun`, use `--turn off`, remove `--relay-only` and Matrix device/policy options."
@@ -1191,33 +1215,65 @@ pub fn write_completion<W: Write>(out: &mut W, shell: Shell) -> io::Result<()> {
 /// Generate the top-level man page from the shared command model.
 ///
 /// The page includes the top-level options and subcommands plus each visible
-/// subcommand's option section so local signaling flags appear in `mxcat.1`.
+/// subcommand and nested subcommand options section so local signaling and
+/// TOTP flags appear in `mxcat.1`.
 pub fn man_page() -> io::Result<Vec<u8>> {
     let cmd = Cli::command();
     let man = clap_mangen::Man::new(cmd.clone());
     let mut buffer = Vec::new();
     man.render(&mut buffer)?;
+    append_subcommand_sections(&cmd, "", &mut buffer)?;
+    Ok(buffer)
+}
+
+fn append_subcommand_sections(
+    cmd: &clap::Command,
+    prefix: &str,
+    buffer: &mut Vec<u8>,
+) -> io::Result<()> {
     for sub in cmd.get_subcommands().filter(|sub| !sub.is_hide_set()) {
+        let name = sub.get_name();
+        let full = if prefix.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{prefix} {name}")
+        };
+        let has_nested = sub.get_subcommands().any(|child| !child.is_hide_set());
+        if has_nested {
+            let mut rendered = Vec::new();
+            clap_mangen::Man::new(sub.clone()).render_subcommands_section(&mut rendered)?;
+            let text = String::from_utf8_lossy(&rendered).into_owned();
+            let body = text
+                .strip_prefix(".SH \"SUBCOMMANDS\"\n")
+                .or_else(|| text.strip_prefix(".SH SUBCOMMANDS\n"))
+                .unwrap_or(&text);
+            if !body.trim().is_empty() {
+                buffer.extend_from_slice(format!(".SS \"{full}\" subcommands\n").as_bytes());
+                buffer.extend_from_slice(body.as_bytes());
+                if !body.ends_with('\n') {
+                    buffer.push(b'\n');
+                }
+            }
+        }
         let mut options = Vec::new();
         clap_mangen::Man::new(sub.clone()).render_options_section(&mut options)?;
-        if options.is_empty() {
-            continue;
+        if !options.is_empty() {
+            let text = String::from_utf8_lossy(&options).into_owned();
+            let body = text
+                .strip_prefix(".SH \"OPTIONS\"\n")
+                .or_else(|| text.strip_prefix(".SH OPTIONS\n"))
+                .unwrap_or(&text);
+            if !body.trim().is_empty() {
+                buffer.extend_from_slice(format!(".SS \"{full}\" options\n").as_bytes());
+                buffer.extend_from_slice(body.as_bytes());
+                if !body.ends_with('\n') {
+                    buffer.push(b'\n');
+                }
+            }
         }
-        let text = String::from_utf8_lossy(&options).into_owned();
-        let body = text
-            .strip_prefix(".SH \"OPTIONS\"\n")
-            .or_else(|| text.strip_prefix(".SH OPTIONS\n"))
-            .unwrap_or(&text);
-        if body.trim().is_empty() {
-            continue;
-        }
-        buffer.extend_from_slice(format!(".SS \"{} options\"\n", sub.get_name()).as_bytes());
-        buffer.extend_from_slice(body.as_bytes());
-        if !body.ends_with('\n') {
-            buffer.push(b'\n');
-        }
+        append_subcommand_sections(sub, &full, buffer)?;
     }
-    Ok(buffer)
+    Ok(())
 }
 
 /// Write the top-level man page to a writer.

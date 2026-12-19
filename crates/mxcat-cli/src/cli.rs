@@ -19,7 +19,7 @@ use clap::Parser;
 
 use crate::args::{
     ActionCommand, ApproverCommand, Cli, ConnectArgs, DiscoverArgs, ListenArgs, LogLevelArg,
-    ShellArg, SignalingModeArg, StopArgs, TurnModeArg,
+    ShellArg, SignalingModeArg, StopArgs, TurnModeArg, TwofaArgs, TwofaCommand,
 };
 
 /// Stable error code for malformed endpoint, bind, CIDR or port syntax.
@@ -40,6 +40,8 @@ pub const LOCAL_POLICY_UNSUPPORTED: &str = "LOCAL_POLICY_UNSUPPORTED";
 pub const LOCAL_SIGNALING_UNSUPPORTED: &str = "LOCAL_SIGNALING_UNSUPPORTED";
 /// Stable error code when a local end-to-end session lacks an ICE interface.
 pub const ICE_INTERFACE_REQUIRED: &str = "ICE_INTERFACE_REQUIRED";
+/// Stable error code when TOTP/2FA support is unavailable or locally rejected.
+pub const AUTH_UNSUPPORTED: &str = "AUTH_UNSUPPORTED";
 
 /// Built-in profile name.
 pub const DEFAULT_PROFILE: &str = "default";
@@ -386,6 +388,8 @@ pub struct ListenerJob {
     pub handshake_timeout_explicit: bool,
     /// ICE and network policy.
     pub ice: IcePolicy,
+    /// Resolved TOTP factor name when `--2fa[=NAME]` was requested.
+    pub totp: Option<String>,
 }
 
 /// Normalized `connect` job specification.
@@ -409,6 +413,10 @@ pub struct ConnectJob {
     pub discovery_timeout_explicit: bool,
     /// ICE and network policy.
     pub ice: IcePolicy,
+    /// Resolved TOTP factor name when `--2fa[=NAME]` was requested.
+    pub totp: Option<String>,
+    /// Whether `--2fa-stdin` was requested.
+    pub totp_stdin: bool,
 }
 
 /// Normalized login arguments.
@@ -456,6 +464,55 @@ pub enum ApproverAction {
     Remove {
         /// Device ID.
         device: String,
+    },
+}
+
+/// Normalized `2fa` management action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TotpAction {
+    /// Create a fresh TOTP profile.
+    Init {
+        /// Factor/profile name.
+        name: String,
+        /// Optional issuer label.
+        issuer: Option<String>,
+        /// Optional account label.
+        account: Option<String>,
+    },
+    /// List profiles, bindings and vault state.
+    List,
+    /// Verify a profile with a current code.
+    Verify {
+        /// Factor/profile name.
+        name: String,
+    },
+    /// Rotate or recover a profile.
+    Rotate {
+        /// Factor/profile name.
+        name: String,
+        /// Optional issuer label.
+        issuer: Option<String>,
+        /// Optional account label.
+        account: Option<String>,
+        /// Whether explicit local recovery is requested.
+        recovery: bool,
+    },
+    /// Remove an unbound profile.
+    Remove {
+        /// Factor/profile name.
+        name: String,
+    },
+    /// Bind or replace a service binding.
+    Bind {
+        /// Service name.
+        service: ServiceName,
+        /// Factor/profile name.
+        factor: String,
+    },
+    /// Remove a service binding.
+    Unbind {
+        /// Service name.
+        service: ServiceName,
     },
 }
 
@@ -541,6 +598,12 @@ pub enum Action {
     Daemon,
     /// `logout`.
     Logout,
+    /// `2fa` management command.
+    Twofa(TotpAction),
+    /// `lock`.
+    Lock,
+    /// `unlock`.
+    Unlock,
     /// `doctor`.
     Doctor {
         /// Explicit network probe flag.
@@ -613,6 +676,16 @@ impl CliError {
     pub fn policy_unsupported(message: impl Into<String>) -> Self {
         Self {
             code: LOCAL_POLICY_UNSUPPORTED,
+            message: message.into(),
+            exit_status: 10,
+        }
+    }
+
+    /// Construct an unsupported-authorization rejection with exit status 10.
+    #[must_use]
+    pub fn auth_unsupported(message: impl Into<String>) -> Self {
+        Self {
+            code: AUTH_UNSUPPORTED,
             message: message.into(),
             exit_status: 10,
         }
@@ -737,6 +810,11 @@ pub fn normalize(cli: Cli) -> Result<ParsedInvocation, CliError> {
         no_color,
     } = cli;
 
+    if action_requires_totp(&action) && !cfg!(feature = "totp-v1") {
+        return Err(CliError::auth_unsupported(
+            "TOTP/2FA support is not enabled in this mxcat build; rebuild with the `totp-v1` Cargo feature",
+        ));
+    }
     if verbose > 3 {
         return Err(CliError::new(
             INVALID_ARGUMENT,
@@ -835,6 +913,12 @@ pub fn normalize(cli: Cli) -> Result<ParsedInvocation, CliError> {
         ),
         ActionCommand::Daemon => (Action::Daemon, SignalingConfig::matrix()),
         ActionCommand::Logout => (Action::Logout, SignalingConfig::matrix()),
+        ActionCommand::Twofa(args) => (
+            Action::Twofa(normalize_twofa(args)?),
+            SignalingConfig::matrix(),
+        ),
+        ActionCommand::Lock => (Action::Lock, SignalingConfig::matrix()),
+        ActionCommand::Unlock => (Action::Unlock, SignalingConfig::matrix()),
         ActionCommand::Doctor(args) => (
             Action::Doctor {
                 network: args.network,
@@ -982,11 +1066,21 @@ fn normalize_listen(args: ListenArgs) -> Result<(ListenerJob, SignalingConfig), 
         ice_interface,
         identity_dir,
         startup_timeout,
+        twofa,
     } = args;
     if legacy.is_some() {
         return Err(legacy_syntax_error("listen"));
     }
     let name = require_exactly_one_name(name_pos.as_deref(), name_opt.as_deref(), "listen")?;
+    let totp = resolve_twofa_flag(twofa, name.as_str())?;
+    if totp.is_some()
+        && matches!(
+            signaling,
+            Some(SignalingModeArg::Direct | SignalingModeArg::Mdns)
+        )
+    {
+        return Err(local_totp_rejected());
+    }
 
     let target = match (target.as_deref(), port.as_deref()) {
         (Some(_), Some(_)) => {
@@ -1060,6 +1154,9 @@ fn normalize_listen(args: ListenArgs) -> Result<(ListenerJob, SignalingConfig), 
         startup_timeout,
         SignalingRole::Listen,
     )?;
+    if totp.is_some() && signaling.is_local() {
+        return Err(local_totp_rejected());
+    }
     let ice = if signaling.is_local() {
         normalize_local_ice_policy(stun, no_stun, turn, relay_only, ipv4, ipv6)?
     } else {
@@ -1080,6 +1177,7 @@ fn normalize_listen(args: ListenArgs) -> Result<(ListenerJob, SignalingConfig), 
             handshake_timeout,
             handshake_timeout_explicit,
             ice,
+            totp,
         },
         signaling,
     ))
@@ -1112,11 +1210,28 @@ fn normalize_connect(args: ConnectArgs) -> Result<(ConnectJob, SignalingConfig),
         ice_interface,
         identity_dir,
         startup_timeout,
+        twofa,
+        twofa_stdin,
     } = args;
     if legacy.is_some() {
         return Err(legacy_syntax_error("connect"));
     }
     let name = require_exactly_one_name(name_pos.as_deref(), name_opt.as_deref(), "connect")?;
+    let totp = resolve_twofa_flag(twofa, name.as_str())?;
+    if twofa_stdin && totp.is_some() {
+        return Err(CliError::new(
+            INVALID_ARGUMENT,
+            "`--2fa` and `--2fa-stdin` cannot be used together; `--2fa-stdin` already selects TOTP input from stdin",
+        ));
+    }
+    if (totp.is_some() || twofa_stdin)
+        && matches!(
+            signaling,
+            Some(SignalingModeArg::Direct | SignalingModeArg::Mdns)
+        )
+    {
+        return Err(local_totp_rejected());
+    }
 
     if bind.is_some() && interface.is_some() {
         return Err(CliError::new(
@@ -1217,6 +1332,9 @@ fn normalize_connect(args: ConnectArgs) -> Result<(ConnectJob, SignalingConfig),
             "local signaling does not use Matrix device trust; remove `--device`",
         ));
     }
+    if (totp.is_some() || twofa_stdin) && signaling.is_local() {
+        return Err(local_totp_rejected());
+    }
     let ice = if signaling.is_local() {
         normalize_local_ice_policy(stun, no_stun, turn, relay_only, ipv4, ipv6)?
     } else {
@@ -1234,9 +1352,117 @@ fn normalize_connect(args: ConnectArgs) -> Result<(ConnectJob, SignalingConfig),
             discovery_timeout,
             discovery_timeout_explicit,
             ice,
+            totp,
+            totp_stdin: twofa_stdin,
         },
         signaling,
     ))
+}
+
+fn action_requires_totp(action: &ActionCommand) -> bool {
+    match action {
+        ActionCommand::Twofa(_) | ActionCommand::Lock | ActionCommand::Unlock => true,
+        ActionCommand::Listen(args) => args.twofa.is_some(),
+        ActionCommand::Connect(args) => args.twofa.is_some() || args.twofa_stdin,
+        _ => false,
+    }
+}
+
+fn local_totp_rejected() -> CliError {
+    CliError::auth_unsupported(
+        "local signaling does not support required TOTP; use Matrix signaling or remove `--2fa`/`--2fa-stdin`; local modes never weaken required TOTP to local-mtls-v1",
+    )
+}
+
+fn resolve_twofa_flag(
+    raw: Option<Option<String>>,
+    service_name: &str,
+) -> Result<Option<String>, CliError> {
+    match raw {
+        None => Ok(None),
+        Some(None) => Ok(Some(service_name.to_owned())),
+        Some(Some(value)) => {
+            if value.is_empty() {
+                return Err(CliError::new(
+                    INVALID_ARGUMENT,
+                    "`--2fa=` requires a non-empty factor name; omit the value to use the service name",
+                ));
+            }
+            Ok(Some(validate_factor_name(&value)?))
+        }
+    }
+}
+
+fn normalize_twofa(args: TwofaArgs) -> Result<TotpAction, CliError> {
+    match args.command {
+        TwofaCommand::Init(args) => Ok(TotpAction::Init {
+            name: validate_factor_name(&args.name)?,
+            issuer: validate_totp_label(args.issuer.as_deref(), "issuer", 128)?,
+            account: validate_totp_label(args.account.as_deref(), "account", 256)?,
+        }),
+        TwofaCommand::List => Ok(TotpAction::List),
+        TwofaCommand::Verify(args) => Ok(TotpAction::Verify {
+            name: validate_factor_name(&args.name)?,
+        }),
+        TwofaCommand::Rotate(args) => Ok(TotpAction::Rotate {
+            name: validate_factor_name(&args.name)?,
+            issuer: validate_totp_label(args.issuer.as_deref(), "issuer", 128)?,
+            account: validate_totp_label(args.account.as_deref(), "account", 256)?,
+            recovery: args.recovery,
+        }),
+        TwofaCommand::Remove(args) => Ok(TotpAction::Remove {
+            name: validate_factor_name(&args.name)?,
+        }),
+        TwofaCommand::Bind(args) => Ok(TotpAction::Bind {
+            service: ServiceName::new(&args.name)?,
+            factor: validate_factor_name(&args.factor)?,
+        }),
+        TwofaCommand::Unbind(args) => Ok(TotpAction::Unbind {
+            service: ServiceName::new(&args.name)?,
+        }),
+    }
+}
+
+fn validate_factor_name(raw: &str) -> Result<String, CliError> {
+    let bytes = raw.as_bytes();
+    let valid = !bytes.is_empty()
+        && bytes.len() <= 63
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes[1..]
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
+    if !valid {
+        return Err(CliError::new(
+            INVALID_ARGUMENT,
+            format!(
+                "factor name {raw:?} is invalid; use 1-63 ASCII characters matching ^[A-Za-z0-9][A-Za-z0-9._-]{{0,62}}$"
+            ),
+        ));
+    }
+    Ok(raw.to_owned())
+}
+
+fn validate_totp_label(
+    raw: Option<&str>,
+    field: &str,
+    max_bytes: usize,
+) -> Result<Option<String>, CliError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if raw.is_empty()
+        || raw.len() > max_bytes
+        || raw.contains(':')
+        || raw.chars().any(char::is_control)
+    {
+        return Err(CliError::new(
+            INVALID_ARGUMENT,
+            format!(
+                "TOTP {field} label must be non-empty, at most {max_bytes} bytes, and contain no ':' or control characters"
+            ),
+        ));
+    }
+    Ok(Some(raw.to_owned()))
 }
 
 fn normalize_local_ice_policy(
