@@ -1767,6 +1767,7 @@ mod feature_on {
         (state, task)
     }
 
+    #[allow(clippy::zombie_processes)]
     fn run_on_pty(env: &TestEnv, args: &[&str], input: &[u8]) -> (Option<i32>, String) {
         use std::io::Write;
         use std::os::fd::AsFd;
@@ -1814,10 +1815,8 @@ mod feature_on {
                 nix::poll::PollFlags::POLLIN,
             )];
             let timeout: u16 = if status.is_some() { 20 } else { 50 };
-            let ready = match nix::poll::poll(&mut fds, nix::poll::PollTimeout::from(timeout)) {
-                Ok(count) => count,
-                Err(_) => 0,
-            };
+            let ready = nix::poll::poll(&mut fds, nix::poll::PollTimeout::from(timeout))
+                .unwrap_or_default();
             if ready > 0 {
                 let mut buffer = [0u8; 4096];
                 match master.read(&mut buffer) {

@@ -1840,6 +1840,7 @@ fn rate_threshold_failures_deny_immediately_at_fifth_and_tenth() {
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn authorizer_denied_without_new_challenge(
     service: &TotpService,
     authorizer: &mut TotpAuthorizer,
