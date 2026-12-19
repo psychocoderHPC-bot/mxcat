@@ -1,0 +1,217 @@
+{
+  "schema": 1,
+  "synthetic_test_only": true,
+  "warning": "Synthetic shared-profile replay, rate and clock fixture data only. No real seeds, codes, passphrases or service names are used.",
+  "profile": {
+    "matrix_profile": "default",
+    "factor_name": "work",
+    "factor_generation": 1,
+    "policy_schema_version": 1,
+    "services": [
+      {
+        "service": "opencode",
+        "binding": "work",
+        "policy_generation": 1
+      },
+      {
+        "service": "jupyter",
+        "binding": "work",
+        "policy_generation": 2
+      }
+    ],
+    "unrelated_factor": "home"
+  },
+  "limits": {
+    "session_max_attempts": 3,
+    "peer_factor_max_failures": 5,
+    "factor_max_failures": 10,
+    "failure_window_secs": 300,
+    "cooldown_secs": 300,
+    "challenge_deadline_ms": 60000,
+    "max_attempts_per_session": 3,
+    "skew_steps": 1,
+    "step_secs": 30
+  },
+  "replay_scenarios": [
+    {
+      "id": "shared-two-services-same-step",
+      "factor": "work",
+      "generation": 1,
+      "initial_high_water": null,
+      "submissions": [
+        {"order": 1, "service": "opencode", "step": 41152263, "expected": "accept"},
+        {"order": 2, "service": "jupyter", "step": 41152263, "expected": "reject", "reason": "StepAlreadyConsumedOrOlder"}
+      ],
+      "final_high_water": 41152263,
+      "expectation": "at most one durable success across services sharing the factor"
+    },
+    {
+      "id": "shared-replay-after-restart",
+      "factor": "work",
+      "generation": 1,
+      "initial_high_water": null,
+      "submissions": [
+        {"order": 1, "service": "opencode", "step": 41152263, "expected": "accept"}
+      ],
+      "restart": true,
+      "post_restart_submissions": [
+        {"order": 2, "service": "jupyter", "step": 41152263, "expected": "reject", "reason": "StepAlreadyConsumedOrOlder"},
+        {"order": 3, "service": "opencode", "step": 41152264, "expected": "accept"}
+      ],
+      "final_high_water": 41152264,
+      "expectation": "persisted high-water survives daemon restart"
+    },
+    {
+      "id": "clock-rollback-rejects-older-step",
+      "factor": "work",
+      "generation": 1,
+      "initial_high_water": 66666666,
+      "submissions": [
+        {"order": 1, "service": "opencode", "step": 66666665, "expected": "reject", "reason": "StepAlreadyConsumedOrOlder"}
+      ],
+      "final_high_water": 66666666,
+      "expectation": "backward wall-clock changes never reuse an accepted step"
+    },
+    {
+      "id": "accepted-future-step-delays-next",
+      "factor": "work",
+      "generation": 1,
+      "initial_high_water": 98,
+      "submissions": [
+        {"order": 1, "service": "opencode", "step": 100, "expected": "accept"},
+        {"order": 2, "service": "jupyter", "step": 99, "expected": "reject", "reason": "StepAlreadyConsumedOrOlder"},
+        {"order": 3, "service": "jupyter", "step": 100, "expected": "reject", "reason": "StepAlreadyConsumedOrOlder"},
+        {"order": 4, "service": "jupyter", "step": 101, "expected": "accept"}
+      ],
+      "final_high_water": 101,
+      "expectation": "strictly newer steps only; equal or older steps rejected"
+    },
+    {
+      "id": "rotation-invalidates-old-generation",
+      "factor": "work",
+      "generation": 1,
+      "initial_high_water": 500,
+      "rotate_to_generation": 2,
+      "submissions": [
+        {"order": 1, "generation": 1, "service": "opencode", "step": 501, "expected": "reject", "reason": "StaleGeneration"},
+        {"order": 2, "generation": 2, "service": "opencode", "step": 1, "expected": "accept"}
+      ],
+      "final_high_water": 1,
+      "final_generation": 2,
+      "expectation": "rotation clears high-water and invalidates old generation"
+    }
+  ],
+  "rate_scenarios": [
+    {
+      "id": "session-three-attempt-limit",
+      "now_secs": 1000,
+      "initial_session_attempts": 0,
+      "failures": [
+        {"expected_remaining": 2},
+        {"expected_remaining": 1},
+        {"expected": "deny", "reason": "SessionLimit"}
+      ],
+      "expectation": "three attempts per session"
+    },
+    {
+      "id": "new-session-does-not-reset-durable-failures",
+      "now_secs": 1000,
+      "initial_peer_factor_failures": 2,
+      "initial_factor_failures": 2,
+      "initial_session_attempts": 0,
+      "failures": [
+        {"expected_remaining": 2},
+        {"expected_remaining": 1},
+        {"expected": "deny", "reason": "PeerFactorLimit"},
+        {"new_session": true, "expected": "deny", "reason": "Cooldown", "cooldown_until_secs": 1300}
+      ],
+      "expectation": "reconnects do not bypass durable limits"
+    },
+    {
+      "id": "cooldown-boundary",
+      "now_secs": 1000,
+      "cooldown_until_secs": 1300,
+      "checks": [
+        {"at_secs": 1299, "expected": "deny", "reason": "Cooldown"},
+        {"at_secs": 1300, "expected": "allow"}
+      ],
+      "expectation": "five-minute cooldown enforced until exact boundary"
+    },
+    {
+      "id": "factor-ten-failure-limit",
+      "now_secs": 1000,
+      "initial_factor_failures": 9,
+      "initial_peer_factor_failures": 4,
+      "initial_session_attempts": 0,
+      "failures": [
+        {"expected": "deny", "reason": "FactorLimit", "cooldown_until_secs": 1300}
+      ],
+      "expectation": "ten failures across the factor trigger cooldown"
+    },
+    {
+      "id": "unrelated-factor-isolated",
+      "now_secs": 1000,
+      "factors": {
+        "work": {"peer_factor_failures": 5, "factor_failures": 10, "cooldown_until_secs": 1300},
+        "home": {"peer_factor_failures": 0, "factor_failures": 0, "cooldown_until_secs": null}
+      },
+      "checks": [
+        {"factor": "work", "expected": "deny", "reason": "Cooldown"},
+        {"factor": "home", "expected": "allow"}
+      ],
+      "expectation": "rate state is scoped to requester and factor profile"
+    },
+    {
+      "id": "window-expiry-prunes-failures",
+      "now_secs": 400,
+      "window_start_secs": 100,
+      "failures_recorded": 5,
+      "checks": [
+        {"at_secs": 399, "active_failures": 5},
+        {"at_secs": 400, "active_failures": 0}
+      ],
+      "expectation": "failure window expires after 300 seconds"
+    }
+  ],
+  "clock_scenarios": [
+    {
+      "id": "wall-time-invalid-zero",
+      "time_unix_secs": 0,
+      "expected": "reject",
+      "reason": "InvalidWallTime"
+    },
+    {
+      "id": "wall-time-invalid-beyond-year-9999",
+      "time_unix_secs": 253402300800,
+      "expected": "reject",
+      "reason": "InvalidWallTime"
+    },
+    {
+      "id": "skew-plus-one-accepted",
+      "now_unix_secs": 59,
+      "code_time_unix_secs": 60,
+      "expected": "accept",
+      "matched_step": 2
+    },
+    {
+      "id": "skew-minus-one-accepted",
+      "now_unix_secs": 59,
+      "code_time_unix_secs": 29,
+      "expected": "accept",
+      "matched_step": 0
+    },
+    {
+      "id": "skew-plus-two-rejected",
+      "now_unix_secs": 59,
+      "code_time_unix_secs": 90,
+      "expected": "reject"
+    },
+    {
+      "id": "clock-jump-warning-without-window-widening",
+      "now_unix_secs": 29,
+      "code_time_unix_secs": 90,
+      "expected": "reject",
+      "note": "clock jumps are warned about locally; skew window stays one step"
+    }
+  ]
+}

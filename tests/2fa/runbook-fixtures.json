@@ -1,0 +1,183 @@
+{
+  "schema": 1,
+  "synthetic_test_only": true,
+  "warning": "Synthetic recovery, compatibility, downgrade and Android-lifecycle fixture expectations. Runtime, CLI and Android execution remain pending; these rows describe required behavior and review evidence.",
+  "compatibility": [
+    {
+      "id": "C-DEVICE-DEVICE",
+      "listener_policy": "device-v1",
+      "connector": "device-v1",
+      "backend": "matrix",
+      "expected": "accept",
+      "detail": "unprotected device-only remains the default"
+    },
+    {
+      "id": "C-TOTP-DEVICE",
+      "listener_policy": "totp-v1",
+      "connector": "device-v1",
+      "backend": "matrix",
+      "expected": "reject",
+      "error": "AUTH_UNSUPPORTED",
+      "detail": "unsupported-method error; never retry under device-v1"
+    },
+    {
+      "id": "C-DEVICE-TOTP",
+      "listener_policy": "device-v1",
+      "connector": "totp-capable",
+      "backend": "matrix",
+      "expected": "accept",
+      "detail": "listener policy is authoritative; no TOTP challenge when unprotected"
+    },
+    {
+      "id": "C-TOTP-TOTP",
+      "listener_policy": "totp-v1",
+      "connector": "totp-v1",
+      "backend": "matrix",
+      "expected": "challenge",
+      "detail": "encrypted grant announces totp-v1; AUTH_CHALLENGE/AUTH_RESPONSE on WebRTC control"
+    },
+    {
+      "id": "C-LOCAL-TOTP-REJECTED",
+      "listener_policy": "totp-v1",
+      "connector": "local-mtls-v1",
+      "backend": "direct-or-mdns",
+      "expected": "reject",
+      "error": "AUTH_UNSUPPORTED or LOCAL_POLICY_UNSUPPORTED",
+      "detail": "local modes never weaken required TOTP to local-mtls-v1"
+    },
+    {
+      "id": "C-OLD-SOFTWARE-UNKNOWN-POLICY",
+      "listener_policy": "unknown-mandatory-policy",
+      "connector": "previous-release",
+      "backend": "matrix",
+      "expected": "reject",
+      "detail": "old software rejects profiles containing unknown mandatory policy data"
+    },
+    {
+      "id": "C-NEW-SOFTWARE-OLD-DEVICE-ONLY",
+      "listener_policy": "device-v1",
+      "connector": "new-release",
+      "backend": "matrix",
+      "expected": "accept",
+      "detail": "device-only compatibility retained for unprotected services"
+    },
+    {
+      "id": "C-DOWNGRADE-PROTECTED",
+      "listener_policy": "totp-v1",
+      "connector": "previous-release",
+      "backend": "matrix",
+      "expected": "reject",
+      "detail": "downgrade fails closed; do not remove policy files to regain access"
+    }
+  ],
+  "recovery": [
+    {
+      "id": "R-BACKUP-ROLLBACK",
+      "trigger": "restore encrypted state or backup from an older generation",
+      "expected": "fail closed with rollback/inconsistency error; keep protected services disabled",
+      "action": "do not re-enable the service; re-enroll a new confirmed credential on the listener after local administrative authorization",
+      "evidence": "mxcat-totp vault tests: RollbackDetected and StoreInconsistent; runtime persistent rollback control pending"
+    },
+    {
+      "id": "R-LOST-AUTHENTICATOR",
+      "trigger": "user loses the phone/authenticator entry",
+      "expected": "no remote recovery path; local owner OS/vault reauthentication required with warning and new confirmed credential",
+      "action": "locally authorize recovery on the listener, rotate to a new generation, invalidate old sessions and challenges, then update the authenticator",
+      "evidence": "mxcat-core sticky policy and admin/recovery contract; runtime/CLI pending"
+    },
+    {
+      "id": "R-LOST-PASSPHRASE",
+      "trigger": "headless passphrase vault passphrase lost",
+      "expected": "no plaintext fallback; vault cannot be opened",
+      "action": "discard the TOTP vault/profile state on that listener installation, re-enroll a fresh credential locally, and re-approve peers",
+      "evidence": "mxcat-totp vault fail-closed unlock; runtime/CLI pending"
+    },
+    {
+      "id": "R-ROTATION-FAILURE",
+      "trigger": "new secret staging or confirmation fails",
+      "expected": "old working secret remains active; no partial state or overwritten working credential",
+      "action": "retry rotation with a fresh pending seed; enforce five-minute pending expiry and three failed confirmations",
+      "evidence": "mxcat-totp enrollment/policy limits; runtime transaction pending"
+    },
+    {
+      "id": "R-LOCKED-VAULT-OR-MISSING-SECRET",
+      "trigger": "restart with locked vault, missing bound secret, unreadable policy or incompatible daemon",
+      "expected": "no advertisement of protected service and no authorization bypass",
+      "action": "unlock locally or repair/re-enroll on the listener installation; fail closed until resolved",
+      "evidence": "mxcat-core sticky resolution contract; runtime/CLI pending"
+    },
+    {
+      "id": "R-BACKWARD-CLOCK-OR-RESTORE",
+      "trigger": "system clock moves backward or state restored from backup",
+      "expected": "previously accepted steps remain consumed; fail closed after rollback marker",
+      "action": "correct clock or re-enroll after restore; never automatically widen the skew window",
+      "evidence": "mxcat-totp replay and vault marker tests; runtime durable store pending"
+    }
+  ],
+  "downgrade": [
+    {
+      "id": "D-UPGRADE-PRECONDITION",
+      "expected": "upgrade listener and connector before enabling a protected service; retain device-only compatibility for unprotected services"
+    },
+    {
+      "id": "D-REMOVE-POLICY-FORBIDDEN",
+      "expected": "operators must not delete policy files to regain access; old binaries reject unknown mandatory policy data"
+    },
+    {
+      "id": "D-RESET-OR-OLD-BINARY-STATE",
+      "expected": "a full installation reset or an older binary with separate state is a new deployment requiring explicit local administrative checks"
+    }
+  ],
+  "android_lifecycle": {
+    "status": "pending",
+    "detail": "No Android app, UI, Keystore or lifecycle handler exists; only the workspace arm64 compile probe is present.",
+    "events": [
+      {
+        "id": "A-FOREGROUND-PROMPT",
+        "event": "verified TOTP challenge while app is foreground",
+        "expected": "prompt only attached to job owner; entered code transient and excluded from UI state snapshots"
+      },
+      {
+        "id": "A-BACKGROUND",
+        "event": "app backgrounded while prompt is pending",
+        "expected": "no persisted input; pending prompt is cancelled or requires explicit foreground review before the deadline"
+      },
+      {
+        "id": "A-ROTATION",
+        "event": "screen rotation or activity recreation while prompt is pending",
+        "expected": "no duplicate submission and no code in saved state; challenge binding remains single-use"
+      },
+      {
+        "id": "A-PROMPT-DISMISSAL",
+        "event": "user dismisses the prompt",
+        "expected": "challenge consumed/cancelled, no partial READY, explicit recovery requires a fresh challenge"
+      },
+      {
+        "id": "A-PROCESS-TERMINATION",
+        "event": "process killed while verification is pending",
+        "expected": "no persisted code or seed on the client; late completions discarded; explicit reconnection requires fresh verification"
+      },
+      {
+        "id": "A-SINGLE-USE-CALLBACK",
+        "event": "Android callback invoked more than once",
+        "expected": "single-use callback rejects duplicate response; no duplicate submission"
+      }
+    ]
+  },
+  "acceptance_ids": [
+    "F01",
+    "F02",
+    "F03",
+    "F04",
+    "F05",
+    "F06",
+    "F07",
+    "F08",
+    "F09",
+    "F10",
+    "F11",
+    "F12",
+    "F13",
+    "F14"
+  ]
+}

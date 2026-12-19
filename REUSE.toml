@@ -14,3 +14,9 @@ path = ["tests/local-signaling/*.json"]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2026 mxcat contributors"
 SPDX-License-Identifier = "MPL-2.0"
+
+[[annotations]]
+path = ["tests/2fa/**"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 mxcat contributors"
+SPDX-License-Identifier = "MPL-2.0"

@@ -469,6 +469,33 @@ Validation ran on `hal` (Rust 1.100.1, isolated `/tmp/mxcat-i28`, dev/test debug
 
 Ignored tests are the four live-gated `mxcat-matrix` stubs and the manual loopback performance baseline in default workspace runs; all-features adds the three runtime mDNS integration tests, and the targeted runtime run ignores those three mDNS tests plus the performance baseline. No test failures or flakes occurred. Initial validation attempts hit the shared `hal` root filesystem at 100% (`No space left on device`) after other tasks filled `/tmp`; those attempts failed only in build-directory creation and were rerun from clean targets with the passing counts and timings above. The four live-gated Matrix stubs, Android NDK compile probe, cross-host WebRTC, and live Matrix/TURN scope remain unchanged from the earlier evidence.
 
+## 2FA test fixtures, CI and documentation (W5)
+
+The 2FA test-documentation workstream adds `tests/2fa/` synthetic fixtures,
+self-checks, a leak scanner and the F01-F14 matrix runner; `docs/2fa.md` with
+the proposed CLI/policy lifecycle, recovery/downgrade runbooks and current
+contract/crypto vs pending runtime/CLI/Android status; and CI jobs
+`totp-v1-off`, `totp-v1-on` (feature-detected with explicit SKIP while the
+`totp-v1` Cargo feature is absent), `totp-v1-gates` and
+`totp-v1-leak-scan`. Existing CI jobs are preserved. Fixtures use the public
+RFC 6238 synthetic seed, clearly marked test-only passphrases and URI
+templates; generated fixture material is created only at runtime in private
+temporary directories and never committed.
+
+Local fixture validation uses no Rust builds and no live Matrix credentials:
+`totp_fixture_selftest.py`, `private_input_harness.py`,
+`policy_fixture_selftest.py`, `runbook_fixture_selftest.py`,
+`leak-scan.py --self-test --repo-check`, fixture generator/cleanup mode
+checks, `features.py` default-off detection, `scripts/2fa-matrix.sh`
+list/dry-run/fixture runs, `bash -n`, Python compilation, JSON/`yq` parsing,
+`scripts/check-docs.sh`, `reuse lint` and `git diff --check` are recorded in
+the workstream artifacts rather than duplicated here. Runtime/CLI TOTP
+execution, durable replay/rate persistence, live enrollment and Android
+lifecycle remain pending W3/W4 and future Android work; existing I28
+contract/crypto validation above remains the current crate-level evidence.
+See [2FA authentication](2fa.md), [2FA test infrastructure](../tests/2fa/README.md),
+and `tests/2fa/f01-f14-matrix.json`.
+
 ## Live Matrix and TURN relay test evidence
 
 The live campaign used two fresh mxcat profiles on one disposable-style Matrix account on `matrix.org`, one on `hal` (listener side) and one on `fwk394` (connector side), with an existing Matrix-verified Element session as the verification peer. The host logs and profile stores stayed outside the repository; no real Matrix ID, passphrase, or device ID is reproduced here.

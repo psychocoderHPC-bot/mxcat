@@ -132,6 +132,46 @@ In `mdns` mode, candidate filtering and default local/remote ICE subnets use the
 
 Local modes force host-only ICE (`--no-stun --turn off` semantics), ignore inherited TOML/environment Matrix STUN/TURN defaults and reject explicit `--stun`, `--turn matrix`, `--relay-only` and `--device` with `LOCAL_POLICY_UNSUPPORTED` (exit 10). Local requests map to `local_discover`, `local_listen` and `local_connect` IPC, declare the mandatory `signaling.local.v1` (and `forwarding.v1` for jobs) capabilities, ping the daemon and reconnect once if needed to verify `signaling.local.v1` before any local operation, skip Matrix login, store unlock, passphrase prompts and network-disclosure consent, and keep `--profile` config/state/runtime isolation. A daemon that lacks the capability closes the connection after `UNSUPPORTED_FEATURE`; the CLI rejects before sending a local request. A feature-off CLI rejects local commands before configuration resolution, daemon socket creation, store access, or Matrix credentials. No test harness or loopback flag is exposed on the public CLI; loopback end-to-end coverage uses runtime tests with the hidden daemon test harness, while same-host private-IP CLI end-to-end runs use explicit nonzero ports.
 
+## Optional TOTP 2FA commands (pending runtime/CLI wiring)
+
+The optional TOTP milestone specifies `2fa init/list/verify/rotate/remove/bind/unbind`,
+`listen`/`connect` `--2fa[=NAME]`, and `connect --2fa-stdin`. These commands and
+options are **not implemented in the current clap model**; the `2fa` subcommand
+and `--2fa`/`--2fa-stdin` flags are rejected by argument parsing, and reserved
+`2fa`, `totp-v1`, `--2fa` and `--2fa-stdin` identifiers are rejected by
+protocol/core validation. The core/protocol authorization contract and the
+`mxcat-totp` crypto/vault crate are implemented; runtime store/actor/commands,
+CLI enrollment, sticky listener enforcement and authenticated input handling
+remain pending and fail closed. `device-v1` remains the default. Local
+`direct`/`mdns` modes reject required TOTP rather than weakening it.
+
+Specified interface summary (text examples only until implemented):
+
+```text
+mxcat 2fa init -n NAME
+mxcat 2fa list
+mxcat 2fa verify -n NAME
+mxcat 2fa rotate -n NAME
+mxcat 2fa remove -n NAME
+mxcat 2fa bind --name SERVICE --factor NAME
+mxcat 2fa unbind --name SERVICE
+mxcat listen foo -p 4096 --2fa
+mxcat listen foo -p 4096 --2fa=work
+mxcat connect foo -p 8080
+mxcat connect foo --port 8080 --2fa-stdin
+```
+
+Parsing uses `-n/--name` for management selectors, global `--profile` for the
+Matrix installation, and clap `num_args(0..=1)` with `require_equals(true)` for
+`--2fa`. Bare `--2fa` means the service's own name; an explicit factor needs
+`=`. Reject empty, repeated and conflicting flags; there is no `--no-2fa`.
+Enrollment renders the QR only on a trusted controlling terminal, stdin input
+reads exactly one line after the verified challenge, and secrets never appear
+in arguments, environment variables, logs, status or history. Sticky policy,
+challenge/deadline/retry/rate/replay rules, vault/keyring headless fallback,
+compatibility/downgrade table, recovery runbook and the F01-F14 acceptance
+matrix are in [2FA authentication](2fa.md).
+
 ## Ordering, spelling, and validation rules
 
 - Exactly one action subcommand is required. Global options may precede or follow the action; action-specific options follow the action and may appear in any order around the service name. All of the design's listener permutations normalize to the same job.
@@ -330,7 +370,7 @@ Unlock and restore:
 - A wrong passphrase returns `STORE_UNLOCK_FAILED` (exit 3) and keeps the store locked; storage falls back to no plaintext. With no controlling terminal or an empty passphrase, non-interactive use fails closed rather than reading secrets from stdin, arguments, or environment.
 - Unlock verifies any existing encrypted credentials, then restores the live SDK session using the encrypted state directory and passphrase, without copying tokens manually. Unlock and startup restore are serialized, capture the credential/trust epoch and store snapshot before the backend restore await, revalidate them after it, and check the exact restored backend session generation; if concurrent logout, fail-closed clearing, another restore or a fresh login changed state, the stale result is discarded without installing credentials or identity and only that exact speculative backend session is cleared (never a newer same-device re-login or refresh). Live refresh persistence is serialized through the same restore section before the credential lock, so a refresh racing a live-profile unlock cannot persist new credentials against the generation the restore is replacing; the accepted state keeps matching credentials and live session. A successful login, unlock or restore resets a stale terminal/retry refresh status and wakes the scheduler. The daemon keeps the derived key in memory until it exits; `logout` removes local credentials and `lock` support exists in the key-provider layer.
 - Credential revocation recovery: cancellation of restore/login is not needed for stale markers. If `credentials.revoked` exists without `credentials.enc`, startup or unlock/login clears the marker and continues with no stored credentials; a fresh authenticated login then saves new credentials and never restores the revoked ones. If `credentials.enc` still exists, the marker stays fail-closed on startup/unlock/login until a successful delete/logout clears both. Marker writes are private, atomic, bounded to 512 bytes of error text, reject symlinks/unsafe modes, and contain no tokens or secrets.
-- No Linux Secret Service/keyring backend is implemented in the workspace. The passphrase-backed encrypted file store uses PBKDF2-HMAC-SHA256 (at least 100,000 production iterations), an HMAC-SHA256 counter-mode keystream, and encrypt-then-MAC with HMAC-SHA256, with per-entry salt and nonce. The store primitive is private-file only: directories `0700`, files `0600`, atomic replacement.
+- The Matrix profile store has no Linux Secret Service/keyring backend in the workspace. It uses a passphrase-backed encrypted file store with PBKDF2-HMAC-SHA256 (at least 100,000 production iterations), an HMAC-SHA256 counter-mode keystream, and encrypt-then-MAC with HMAC-SHA256, with per-entry salt and nonce. The store primitive is private-file only: directories `0700`, files `0600`, atomic replacement. The separate `mxcat-totp` crate provides an Argon2id/XChaCha20-Poly1305 TOTP vault and an optional Linux-only `keyring` Cargo feature with fail-closed passphrase-vault fallback; its runtime/CLI wiring is pending. See [2FA authentication](2fa.md).
 - Automatic OAuth access-token refresh scheduling is implemented in the daemon: one scheduler uses the injected clock/timer to refresh before modeled token expiry through the single-owner `refresh_session` primitive, persists refreshed credentials atomically, retries transient failures with bounded backoff, and fails closed on expiry, revocation, mismatch, or persistence failure. Mock-clock tests cover pre-expiry refresh, no overlapping concurrent refresh, persistence, failure/expiry/revocation, and shutdown. The SDK does not expose server token expiry, so optional stored expiry metadata and a bounded default lifetime are used; live OAuth refresh and terminal revocation propagation remain external pending checks. TURN credential refresh is separate and scheduled before expiry by the runtime.
 - Private state metadata includes `audit.json`: schema-versioned, atomically written, capped at 512 records, storing only timestamps, decision labels, and device/request/challenge identifiers; secrets, tokens, keys, SDP, and payloads are excluded by schema. `mxcat logout` deletes credentials but not the SDK crypto store; a privacy-poisoned store requires discarding the profile state and logging in fresh.
 
@@ -338,7 +378,7 @@ Unlock and restore:
 
 `mxcat daemon` runs the engine in the foreground for debugging or service management. It resolves the selected profile configuration and loads `[privacy] strict_isolation` as authoritative login policy, opens the profile store with a locked deferred passphrase provider, starts the daemon singleton lock/socket, restores approvals, policies, and (only after unlock) credentials, and exits on signal or after 60 seconds idle without jobs. It does not install systemd units; optional manually installed user units are in [examples/systemd](../examples/systemd/mxcat-daemon@.service) and described in [systemd user units](systemd.md).
 
-`mxcat doctor` sends offline checks to the daemon: valid profile name, private state directory, credentials status (locked store is reported as a failed check), safe automatic OAuth refresh status (`auth_refresh`: scheduled/healthy or a bounded failure/expired/revoked diagnostic; a successful fresh login, unlock or restore resets a stale terminal status and wakes the scheduler), approvals validity, authorization policy validity (`device-v1`; unknown/TOTP policy fails), explicit config path existence/private permissions when selected, effective account (account/device/homeserver when readable, locked or not logged in otherwise), privacy mode (`filtered_sync_only; plaintext_room_fallback_disabled=true; server_enforced_isolation=false; dedicated_account_recommended=true`), isolation mode (`standard` or `strict_isolation_refused` when the daemon loaded `[privacy] strict_isolation = true`; always with `strict_isolation=unsupported_refused; dedicated_account_recommended=true`), token mode (`broad_oauth_client_scope` for `urn:matrix:client:api:*`), and a network line. The same fields are returned as structured IPC fields (`effective_account`, `privacy_mode`, `isolation_mode`, `token_mode`) and appear in the human and JSON `doctor` result message. Without `--network`, the network check is marked skipped. With `--network`, the backend attempts an authenticated homeserver operation (`whoami`) through a live Matrix session; it does not probe STUN or TURN. Any failed check yields exit status 9 with a trailing `STORAGE_FAILURE` error event; all checks passing yields 0. A locked store fails `doctor` until the profile is unlocked by a command that prompts for the passphrase or by logging in.
+`mxcat doctor` sends offline checks to the daemon: valid profile name, private state directory, credentials status (locked store is reported as a failed check), safe automatic OAuth refresh status (`auth_refresh`: scheduled/healthy or a bounded failure/expired/revoked diagnostic; a successful fresh login, unlock or restore resets a stale terminal status and wakes the scheduler), approvals validity, authorization policy validity (`device-v1`; unknown/TOTP policy fails while runtime TOTP enforcement is pending), explicit config path existence/private permissions when selected, effective account (account/device/homeserver when readable, locked or not logged in otherwise), privacy mode (`filtered_sync_only; plaintext_room_fallback_disabled=true; server_enforced_isolation=false; dedicated_account_recommended=true`), isolation mode (`standard` or `strict_isolation_refused` when the daemon loaded `[privacy] strict_isolation = true`; always with `strict_isolation=unsupported_refused; dedicated_account_recommended=true`), token mode (`broad_oauth_client_scope` for `urn:matrix:client:api:*`), and a network line. The same fields are returned as structured IPC fields (`effective_account`, `privacy_mode`, `isolation_mode`, `token_mode`) and appear in the human and JSON `doctor` result message. Without `--network`, the network check is marked skipped. With `--network`, the backend attempts an authenticated homeserver operation (`whoami`) through a live Matrix session; it does not probe STUN or TURN. Any failed check yields exit status 9 with a trailing `STORAGE_FAILURE` error event; all checks passing yields 0. A locked store fails `doctor` until the profile is unlocked by a command that prompts for the passphrase or by logging in.
 
 After login, restore/unlock, or live start, the daemon runs one filtered classic sync owner: it installs protocol/enrollment and device-list subscriptions before the first sync, revalidates the canonical room/presence/account-data exclusion on every request, backs off transient failures, emits typed sync-failure/restored/trust events (new admissions stop for at most a bounded 120-second grace period), refreshes trust on restore and device updates, and stops sync/admissions on a privacy violation until a fresh store is used. Live homeserver request shape/enforcement is unverified.
 
