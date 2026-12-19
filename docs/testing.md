@@ -469,6 +469,36 @@ Validation ran on `hal` (Rust 1.100.1, isolated `/tmp/mxcat-i28`, dev/test debug
 
 Ignored tests are the four live-gated `mxcat-matrix` stubs and the manual loopback performance baseline in default workspace runs; all-features adds the three runtime mDNS integration tests, and the targeted runtime run ignores those three mDNS tests plus the performance baseline. No test failures or flakes occurred. Initial validation attempts hit the shared `hal` root filesystem at 100% (`No space left on device`) after other tasks filled `/tmp`; those attempts failed only in build-directory creation and were rerun from clean targets with the passing counts and timings above. The four live-gated Matrix stubs, Android NDK compile probe, cross-host WebRTC, and live Matrix/TURN scope remain unchanged from the earlier evidence.
 
+## Optional TOTP runtime fixes validation (2FA-W3F)
+
+Branch `feat/local-signaling-2fa-runtime-fixes` is stacked on `feat/local-signaling-2fa-runtime` commit `9201bf8b3bf436fc45946a90801fb79732106a54` (tree `6baec70622eec5b33e7749584acf6424382f6f8f`). It fixes the R8 runtime TOTP findings: metadata-first vault backend selection without silent passphrase/keyring fallback or mutation, feature-on test expectations, connector challenge/response tracking with forged READY rejection, current-code validation for normal rotation with distinct explicit recovery confirmation/warning, suspend-aware monotonic rate timestamps with local wall-clock jump warnings, an external rollback anchor outside the backed-up profile tree with full-profile replay detection, private non-JSON enrollment QR IPC delivery, and background pending-seed expiry plus connection-close purge. Deterministic loopback/runtime coverage adds timeout/late approval, three-attempt generic denial, delivery-failure consumption, mid-session rotation/lock/revoke invalidation, forged READY, concurrent shared-profile replay, keyring fallback, full backup rollback, clock-jump warning/rate window, pending timer/connection purge, and private frame wire tests.
+
+Validation ran on `fwk394` (Rust 1.100.1 and 1.96.0, isolated `/tmp/mxcat-2faw3f-repo` and `/tmp/mxcat-2faw3f-target`, no Matrix credentials or live services). `hal` was not used because its root overlay had about 1 GiB free and `/home/agent` was full, so a full target could not be built there.
+
+| Check | Result |
+|---|---|
+| `cargo test -p mxcat-runtime --locked` | passed; 219 passed, 0 failed, 1 ignored (performance baseline); 144 s including feature build |
+| `cargo test -p mxcat-runtime --features totp-v1 --locked` | passed; 243 passed, 0 failed, 1 ignored; 134 s |
+| `cargo test -p mxcat-runtime --features totp-v1,local-signaling,webrtc-backend --locked` | passed; 259 passed, 0 failed, 4 ignored (3 mDNS + performance baseline); 61 s |
+| `cargo test -p mxcat-runtime --all-features --locked` | passed; 259 passed, 0 failed, 4 ignored; 36 s |
+| `cargo test -p mxcat-core -p mxcat-protocol -p mxcat-totp --all-features --locked` | passed; 178 passed, 0 failed, 0 ignored; 19 s |
+| `cargo test -p mxcat-totp --locked` | passed; 47 passed, 0 failed, 0 ignored; 11 s |
+| `cargo test --workspace --locked` | stopped at known `fwk394` IPv6-disabled environment failure `e15_local_bind_address_in_use_and_ipv6_only` (`IPv6 loopback ::1 is required`); 576 passed before the stop, 5 ignored in prefix crates; 148 s |
+| `cargo test --workspace --all-features --locked` | stopped at the same `e15` IPv6 environment failure; 632 passed before the stop, 8 ignored in prefix crates; 158 s |
+| `cargo test --workspace --all-features --locked -- --skip e15_local_bind_address_in_use_and_ipv6_only` | passed; 728 passed, 0 failed, 8 ignored; 95 s |
+| `cargo test --workspace --locked -- --skip e15_local_bind_address_in_use_and_ipv6_only` | passed; 672 passed, 0 failed, 5 ignored; 79 s |
+| `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` | passed with 0 warnings after fixing new lints (initial run caught duplicated attribute, collapsible if, large enum variant, and bool assert comparison); warm rerun under 1 s |
+| `cargo fmt --all -- --check` | passed; 2 s |
+| `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked` | passed; 63 s |
+| `RUSTDOCFLAGS="-D warnings" cargo doc -p mxcat-runtime -p mxcat-totp --all-features --no-deps --locked` | passed; 12 s |
+| `reuse lint` | passed; 326/326 files MPL-2.0 (1 s) |
+| `cargo deny check` (root and `fuzz/`) | passed; advisories, bans, licenses, sources ok (1 s / 1 s) |
+| `bash scripts/check-docs.sh` | passed; 20 Markdown, 28 metadata (0 s) |
+| `cargo +1.96.0 check --workspace --all-features --locked` | passed; 73 s initial check, cached final rerun |
+| Android metadata gating | passed; `--filter-platform aarch64-linux-android --all-features` 485 packages without `keyring`, `zbus`, `secret-service`, `zbus-secret-service-keyring-store`, or `mdns-sd`, and with `mxcat-totp`, `totp-rs`, `qrcode`, `argon2`, `chacha20poly1305`, and `nix`; default metadata 530 packages without `keyring`; host `--all-features` 569 packages with `keyring`, `zbus`, `mdns-sd`, and TOTP dependencies. |
+
+No flakes occurred in the final validation runs. The `e15` failure is the documented `fwk394` IPv6-disabled environment limitation; all remaining workspace tests passed with the explicit skip. Live Matrix/TURN, Android runtime, and CLI presentation-layer TOTP integration (W4) remain outside this runtime workstream.
+
 ## Live Matrix and TURN relay test evidence
 
 The live campaign used two fresh mxcat profiles on one disposable-style Matrix account on `matrix.org`, one on `hal` (listener side) and one on `fwk394` (connector side), with an existing Matrix-verified Element session as the verification peer. The host logs and profile stores stayed outside the repository; no real Matrix ID, passphrase, or device ID is reproduced here.

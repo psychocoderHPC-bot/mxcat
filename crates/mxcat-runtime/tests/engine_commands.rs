@@ -821,9 +821,19 @@ async fn totp_policy_and_reserved_control_fail_closed() {
         audit_log: mxcat_runtime::store::AuditLog::empty(),
         device_trust: mxcat_runtime::DeviceTrustState::empty(),
     };
-    let error = engine.restore(state).await.unwrap_err();
-    assert_eq!(error.code, "AUTH_UNSUPPORTED");
-    assert_eq!(error.exit_code(), 10);
+    #[cfg(not(feature = "totp-v1"))]
+    {
+        let error = engine.restore(state).await.unwrap_err();
+        assert_eq!(error.code, "AUTH_UNSUPPORTED");
+        assert_eq!(error.exit_code(), 10);
+    }
+    #[cfg(feature = "totp-v1")]
+    {
+        engine
+            .restore(state)
+            .await
+            .expect("feature-on TOTP policy restores");
+    }
 
     assert_eq!(
         ControlMessage::decode(br#"{"type":"AUTH_CHALLENGE"}"#),

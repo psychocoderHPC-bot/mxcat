@@ -4,7 +4,7 @@
 //! Engine actor: owns the deterministic core `SessionMachine`, job bindings,
 //! session drivers and signaling event dispatch.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -43,7 +43,7 @@ use super::rtc::{
 };
 use super::state::{AuthState, PendingApproval};
 use super::verify::{VerificationDecision, run_verification_driver};
-use super::{EngineError, ipc_error_from_core_code, proto};
+use super::{EngineError, TotpClockMonitor, ipc_error_from_core_code, proto};
 use crate::clock::{MonotonicInstant, SuspendAwareClock, sleep_until_monotonic};
 use crate::daemon::{EngineContext, JobContext, JobEventSender, JobRole, JobSpec};
 use crate::ipc::{DiscoveryOffer as IpcDiscoveryOffer, IpcError, IpcResult, ObservedCandidateInfo};
@@ -510,6 +510,8 @@ pub struct Actor {
     totp_pending: BTreeMap<CoreSessionId, TotpPendingRuntime>,
     connector_prompts: BTreeMap<String, ConnectorPrompt>,
     connector_prompt_by_session: BTreeMap<CoreSessionId, String>,
+    totp_connector_responded: BTreeSet<CoreSessionId>,
+    totp_clock_monitor: Arc<TotpClockMonitor>,
 }
 
 fn totp_policy_record(service: &str) -> crate::store::ServicePolicyRecord {
@@ -592,6 +594,7 @@ impl Actor {
         enrollment_decision_fetches: Arc<AtomicU64>,
         enrollment_decision_processed: Arc<AtomicU64>,
         totp: Arc<Mutex<Option<Arc<totp::TotpService>>>>,
+        totp_clock_monitor: Arc<TotpClockMonitor>,
     ) -> Self {
         let monotonic_origin_ms = monotonic_clock.now_millis();
         Self {
@@ -623,6 +626,8 @@ impl Actor {
             totp_pending: BTreeMap::new(),
             connector_prompts: BTreeMap::new(),
             connector_prompt_by_session: BTreeMap::new(),
+            totp_connector_responded: BTreeSet::new(),
+            totp_clock_monitor,
         }
     }
 
@@ -978,6 +983,7 @@ impl Actor {
     ) {
         self.clear_connector_prompts_for_session(&session_id);
         self.totp_pending.remove(&session_id);
+        self.totp_connector_responded.remove(&session_id);
         let daemon_job_id = self
             .sessions
             .get(&session_id)
@@ -1172,6 +1178,7 @@ impl Actor {
             )));
             return;
         }
+        self.totp_connector_responded.insert(session_id);
         let _ = reply.send(Ok(()));
     }
 
@@ -1344,15 +1351,18 @@ impl Actor {
             );
             return;
         }
-        let now_unix_secs = self.clock.now_ms() / 1000;
+        let wall_ms = self.clock.now_ms();
         let now_mono_ms = self.monotonic_clock.now_millis();
+        self.totp_clock_monitor.observe(wall_ms, now_mono_ms);
+        let now_unix_secs = wall_ms / 1000;
+        let now_rate_secs = now_mono_ms / 1000;
         let now_tick = self.now_tick();
         let mono_now = core::lease::MonotonicMs::from_millis(now_tick.as_millis());
         let store = self.store.lock().ok().and_then(|slot| slot.clone());
         let mut verifier = RuntimeTotpVerifier {
             service: Arc::clone(&totp_service),
             now_unix_secs,
-            now_rate_secs: now_unix_secs,
+            now_rate_secs,
             now_mono_ms,
         };
         let mut recheck = RuntimeTotpRecheck {
@@ -1595,6 +1605,7 @@ impl Actor {
         let owner_connection_id = job.owner_connection_id;
         let events = job.events.clone();
         self.clear_connector_prompts_for_session(&session_id);
+        self.totp_connector_responded.remove(&session_id);
         let Ok(nonce) = proto::random_hex_16() else {
             self.fail_connector_session(
                 session_id,
@@ -1643,7 +1654,7 @@ impl Actor {
         self.fail_connector_session(
             session_id,
             generation,
-            EngineError::AuthDenied("TOTP authorization denied".into()),
+            EngineError::AuthDenied("TOTP authentication denied".into()),
         );
     }
 
@@ -1712,6 +1723,7 @@ impl Actor {
         }
         self.connector_prompts.clear();
         self.connector_prompt_by_session.clear();
+        self.totp_connector_responded.clear();
         self.totp_pending.clear();
         for (_, mut authorizer) in std::mem::take(&mut self.totp_authorizers) {
             authorizer.invalidate_all();
@@ -2323,6 +2335,7 @@ impl Actor {
                 {
                     authorizer.cancel(&session_id);
                 }
+                self.totp_connector_responded.remove(&session_id);
                 self.clear_connector_prompts_for_session(&session_id);
             }
             Effect::SendReady {
@@ -2387,6 +2400,7 @@ impl Actor {
                 session_id, peer, ..
             } => {
                 self.totp_pending.remove(&session_id);
+                self.totp_connector_responded.remove(&session_id);
                 self.clear_connector_prompts_for_session(&session_id);
                 if let Some(entry) = self.sessions.remove(&session_id) {
                     if let Some(tx) = entry.cmd_tx {
@@ -2407,6 +2421,7 @@ impl Actor {
                 generation: _,
             } => {
                 self.totp_pending.remove(&session_id);
+                self.totp_connector_responded.remove(&session_id);
                 self.clear_connector_prompts_for_session(&session_id);
                 if let Some(entry) = self.sessions.remove(&session_id) {
                     if let Some(tx) = entry.cmd_tx {
@@ -3719,6 +3734,15 @@ impl Actor {
         let Some(entry) = self.sessions.get(&session_id) else {
             return;
         };
+        if entry.totp_protected && !self.totp_connector_responded.contains(&session_id) {
+            self.fail_connector_session(
+                session_id,
+                generation,
+                EngineError::AuthDenied("TOTP authorization response was not sent".into()),
+            );
+            return;
+        }
+        self.totp_connector_responded.remove(&session_id);
         let peer = entry.peer.clone();
         let fingerprint = entry.peer_fingerprint.clone();
         let service_name = entry.service.as_str().to_owned();
@@ -6924,6 +6948,9 @@ async fn run_connector_driver(
     } else {
         deadline
     };
+    let mut totp_challenge: Option<String> = None;
+    let mut totp_response_sent = false;
+    let mut totp_seen_challenges = BTreeSet::new();
     let ready = loop {
         tokio::select! {
             biased;
@@ -6950,6 +6977,25 @@ async fn run_connector_driver(
                     // No heartbeat lease exists before READY.
                 }
                 Some(SessionCmd::TotpResponse { challenge, code }) => {
+                    if !init.authorization_method.is_totp_v1()
+                        || totp_response_sent
+                        || totp_challenge.as_deref() != Some(challenge.as_str())
+                    {
+                        tracing::debug!(
+                            session_id = %session_id,
+                            generation = generation.get(),
+                            reason = "out_of_order_totp_response",
+                            "rejected connector TOTP response"
+                        );
+                        fail(
+                            &tx,
+                            session_id.clone(),
+                            "out-of-order TOTP response before challenge".into(),
+                        )
+                        .await;
+                        let _ = peer.close().await;
+                        return;
+                    }
                     let response = match ControlMessage::auth_response(
                         &session_id,
                         &challenge,
@@ -6973,6 +7019,7 @@ async fn run_connector_driver(
                         let _ = peer.close().await;
                         return;
                     }
+                    totp_response_sent = true;
                 }
                 Some(SessionCmd::RemoteCandidates { candidates }) => {
                     if let Err(error) = apply_remote_candidates(
@@ -7014,6 +7061,25 @@ async fn run_connector_driver(
                         }
                         match message {
                             ControlMessage::Ready { .. } => {
+                                if init.authorization_method.is_totp_v1()
+                                    && (!totp_response_sent || totp_challenge.is_none())
+                                {
+                                    tracing::debug!(
+                                        session_id = %session_id,
+                                        generation = generation.get(),
+                                        peer_device = %init.peer_device,
+                                        reason = "ready_before_totp_response",
+                                        "rejected forged or out-of-order READY"
+                                    );
+                                    fail(
+                                        &tx,
+                                        session_id.clone(),
+                                        "READY received before completed TOTP authorization".into(),
+                                    )
+                                    .await;
+                                    let _ = peer.close().await;
+                                    return;
+                                }
                                 tracing::debug!(
                                     session_id = %session_id,
                                     generation = generation.get(),
@@ -7035,6 +7101,27 @@ async fn run_connector_driver(
                                     let _ = peer.close().await;
                                     return;
                                 }
+                                if (totp_challenge.is_some() && !totp_response_sent)
+                                    || !totp_seen_challenges.insert(challenge.clone())
+                                {
+                                    tracing::debug!(
+                                        session_id = %session_id,
+                                        generation = generation.get(),
+                                        peer_device = %init.peer_device,
+                                        reason = "out_of_order_or_duplicate_totp_challenge",
+                                        "rejected out-of-order TOTP challenge"
+                                    );
+                                    fail(
+                                        &tx,
+                                        session_id.clone(),
+                                        "out-of-order or duplicate TOTP challenge".into(),
+                                    )
+                                    .await;
+                                    let _ = peer.close().await;
+                                    return;
+                                }
+                                totp_challenge = Some(challenge.clone());
+                                totp_response_sent = false;
                                 let now_ms = monotonic_clock.now_millis();
                                 let cap = now_ms.saturating_add(remaining_ms);
                                 if cap < ready_deadline.as_millis() {

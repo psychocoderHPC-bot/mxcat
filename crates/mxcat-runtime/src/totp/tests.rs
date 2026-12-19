@@ -389,15 +389,82 @@ fn rotation_switches_generation_and_invalidates_binding() {
         _ => panic!("expected create"),
     };
     let good = SecretText::new(TEST_PASSPHRASE);
+    let now_normal_code = SecretText::new(code_for(old_seed, now + 30));
     assert_eq!(
         service
-            .rotate_begin("work", None, None, false, None, 4, 0)
+            .rotate_begin(
+                "work",
+                None,
+                None,
+                Some(&now_normal_code),
+                false,
+                false,
+                None,
+                4,
+                now + 30,
+                now + 30,
+                0,
+            )
             .unwrap_err(),
         TotpRuntimeError::AdminAuthRequired
     );
+    assert_eq!(
+        service
+            .rotate_begin(
+                "work",
+                None,
+                None,
+                None,
+                false,
+                false,
+                Some(&good),
+                4,
+                now + 30,
+                now + 30,
+                0
+            )
+            .unwrap_err(),
+        TotpRuntimeError::InvalidRequest
+    );
+    assert_eq!(
+        service
+            .rotate_begin(
+                "work",
+                None,
+                None,
+                None,
+                true,
+                false,
+                Some(&good),
+                4,
+                1,
+                now + 30,
+                0
+            )
+            .unwrap_err(),
+        TotpRuntimeError::InvalidRequest
+    );
     let started = service
-        .rotate_begin("work", None, None, true, Some(&good), 4, 0)
+        .rotate_begin(
+            "work",
+            None,
+            None,
+            None,
+            true,
+            true,
+            Some(&good),
+            4,
+            1,
+            now + 30,
+            0,
+        )
         .expect("rotate begin");
+    assert!(
+        started
+            .warning
+            .as_deref()
+            .is_some_and(|warning| warning.contains("recovery"))
+    );
     let new_seed = pending_seed(&service, &started.enrollment_id);
     assert_ne!(old_seed, new_seed);
     let new_code = SecretText::new(code_for(new_seed, now + 30));
@@ -582,8 +649,9 @@ fn backup_rollback_and_corruption_fail_closed() {
     // remains newer must fail closed.
     fs::write(&vault, &backup_vault).expect("restore vault");
     fs::write(&meta, &backup_meta).expect("restore meta");
+    let anchor_path = service.inner.lock().unwrap().anchor_path.clone();
     let installation_id = {
-        let bytes = fs::read(root.join("rollback.anchor")).expect("anchor");
+        let bytes = fs::read(&anchor_path).expect("anchor");
         let anchor: Anchor = serde_json::from_slice(&bytes).expect("anchor json");
         anchor.installation_id
     };
@@ -958,11 +1026,434 @@ fn native_binding_serialization_round_trip_and_schema_rejection() {
     assert_eq!(binding.schema_version(), TOTP_POLICY_SCHEMA_VERSION);
     assert_eq!(binding.factor_generation().get(), 1);
     // Corrupting the anchor schema fails closed.
-    let root = service.inner.lock().unwrap().root.clone();
-    let anchor_path = root.join("rollback.anchor");
+    let anchor_path = service.inner.lock().unwrap().anchor_path.clone();
     let mut anchor: Anchor = serde_json::from_slice(&fs::read(&anchor_path).unwrap()).unwrap();
     anchor.schema_version = 99;
     fs::write(&anchor_path, serde_json::to_vec(&anchor).unwrap()).unwrap();
     let listing = service.list(&ServicePolicyState::empty(), 0);
     assert_eq!(listing.vault_state, "corrupt");
+}
+
+fn snapshot_tree(root: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries {
+            let entry = entry.expect("entry");
+            let path = entry.path();
+            let metadata = fs::symlink_metadata(&path).expect("metadata");
+            if metadata.is_dir() {
+                stack.push(path);
+            } else {
+                out.push((
+                    path.strip_prefix(root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned(),
+                    fs::read(&path).expect("read"),
+                ));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+    let _ = fs::remove_dir_all(to);
+    fs::create_dir_all(to).expect("mkdir");
+    set_mode(to, 0o700);
+    let mut stack = vec![from.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).expect("read dir") {
+            let entry = entry.expect("entry");
+            let path = entry.path();
+            let metadata = fs::symlink_metadata(&path).expect("metadata");
+            let rel = path.strip_prefix(from).expect("rel");
+            let dest = to.join(rel);
+            if metadata.is_dir() {
+                fs::create_dir_all(&dest).expect("mkdir");
+                set_mode(&dest, 0o700);
+                stack.push(path);
+            } else {
+                fs::write(&dest, fs::read(&path).expect("read")).expect("write");
+                set_mode(&dest, 0o600);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct FakeKeyringState {
+    available: bool,
+    entries: std::collections::BTreeMap<(String, String), Vec<u8>>,
+}
+
+struct FakeKeyringBackend {
+    state: std::sync::Mutex<FakeKeyringState>,
+}
+
+impl FakeKeyringBackend {
+    fn new(available: bool) -> Arc<Self> {
+        Arc::new(Self {
+            state: std::sync::Mutex::new(FakeKeyringState {
+                available,
+                entries: std::collections::BTreeMap::new(),
+            }),
+        })
+    }
+    fn set_available(&self, available: bool) {
+        self.state.lock().unwrap().available = available;
+    }
+}
+
+impl mxcat_totp::VaultKeyStore for FakeKeyringBackend {
+    fn is_available(&self) -> bool {
+        self.state.lock().unwrap().available
+    }
+
+    fn load_key(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, mxcat_totp::VaultError> {
+        Ok(self
+            .state
+            .lock()
+            .unwrap()
+            .entries
+            .get(&(service.to_string(), account.to_string()))
+            .map(|bytes| zeroize::Zeroizing::new(bytes.clone())))
+    }
+
+    fn store_key(
+        &self,
+        service: &str,
+        account: &str,
+        key: &[u8],
+    ) -> Result<(), mxcat_totp::VaultError> {
+        self.state
+            .lock()
+            .unwrap()
+            .entries
+            .insert((service.to_string(), account.to_string()), key.to_vec());
+        Ok(())
+    }
+
+    fn delete_key(&self, service: &str, account: &str) -> Result<(), mxcat_totp::VaultError> {
+        self.state
+            .lock()
+            .unwrap()
+            .entries
+            .remove(&(service.to_string(), account.to_string()));
+        Ok(())
+    }
+}
+
+impl super::KeyringBackend for FakeKeyringBackend {
+    fn selected(&self) -> mxcat_totp::VaultBackend {
+        if self.state.lock().unwrap().available {
+            mxcat_totp::VaultBackend::SecretService
+        } else {
+            mxcat_totp::VaultBackend::PassphraseRequired
+        }
+    }
+
+    fn open_or_create(&self) -> Result<mxcat_totp::KeyringVault, mxcat_totp::VaultError> {
+        mxcat_totp::KeyringVault::open_or_create_with(
+            self,
+            mxcat_totp::KEYRING_SERVICE,
+            mxcat_totp::KEYRING_ACCOUNT,
+        )
+    }
+
+    fn open_existing(&self) -> Result<mxcat_totp::KeyringVault, mxcat_totp::VaultError> {
+        mxcat_totp::KeyringVault::open_existing_with(
+            self,
+            mxcat_totp::KEYRING_SERVICE,
+            mxcat_totp::KEYRING_ACCOUNT,
+        )
+    }
+}
+
+#[test]
+fn keyring_passphrase_fallback_refuses_and_never_mutates() {
+    let env = TestEnv::new("keyring-fallback");
+    let now = 1_700_000_010u64;
+    let backend = FakeKeyringBackend::new(true);
+    let keyring_service = TotpService::new_with_backend(env.paths.clone(), backend.clone());
+    keyring_service
+        .unlock("unused-passphrase")
+        .expect("keyring unlock");
+    let seed = confirm_new_profile(&keyring_service, "work", now, 1);
+    assert!(
+        !env.paths
+            .profile_state_dir
+            .join("totp/vault-key.vault")
+            .exists()
+    );
+    let snapshot = snapshot_tree(&env.paths.profile_state_dir);
+    let keyring_entries = backend.state.lock().unwrap().entries.len();
+
+    backend.set_available(false);
+    let fallback = TotpService::new_with_backend(env.paths.clone(), backend.clone());
+    assert_eq!(
+        fallback.unlock(TEST_PASSPHRASE).unwrap_err(),
+        TotpRuntimeError::Incompatible
+    );
+    assert_eq!(snapshot_tree(&env.paths.profile_state_dir), snapshot);
+    assert!(
+        !env.paths
+            .profile_state_dir
+            .join("totp/vault-key.vault")
+            .exists()
+    );
+    assert_eq!(backend.state.lock().unwrap().entries.len(), keyring_entries);
+
+    backend.set_available(true);
+    let restored = TotpService::new_with_backend(env.paths.clone(), backend.clone());
+    restored
+        .unlock("unused-passphrase")
+        .expect("keyring recover");
+    let code = SecretText::new(code_for(seed, now + 30));
+    restored
+        .verify_local("work", &code, now + 30, 60, 0)
+        .expect("profile still works");
+}
+
+#[test]
+fn passphrase_vault_refuses_keyring_takeover_and_uninitialized_creates_once() {
+    let env = TestEnv::new("passphrase-keyring");
+    let now = 1_700_000_010u64;
+    let backend = FakeKeyringBackend::new(false);
+    let service = TotpService::new_with_backend(env.paths.clone(), backend.clone());
+    service
+        .unlock(TEST_PASSPHRASE)
+        .expect("uninitialized create");
+    assert!(
+        env.paths
+            .profile_state_dir
+            .join("totp/vault-key.vault")
+            .is_file()
+    );
+    let seed = confirm_new_profile(&service, "work", now, 2);
+    let snapshot = snapshot_tree(&env.paths.profile_state_dir);
+    backend.set_available(true);
+    let takeover = TotpService::new_with_backend(env.paths.clone(), backend.clone());
+    assert_eq!(
+        takeover.unlock(TEST_PASSPHRASE).unwrap_err(),
+        TotpRuntimeError::Incompatible
+    );
+    assert_eq!(snapshot_tree(&env.paths.profile_state_dir), snapshot);
+    assert!(backend.state.lock().unwrap().entries.is_empty());
+    backend.set_available(false);
+    let restored = TotpService::new_with_backend(env.paths.clone(), backend);
+    restored
+        .unlock(TEST_PASSPHRASE)
+        .expect("passphrase recover");
+    assert!(matches!(
+        restored.verify_local(
+            "work",
+            &SecretText::new(code_for(seed, now + 30)),
+            now + 30,
+            60,
+            0
+        ),
+        Ok(())
+    ));
+}
+
+#[test]
+fn full_profile_backup_replay_detected_by_external_anchor() {
+    let env = TestEnv::new("full-backup");
+    let now = 1_700_000_010u64;
+    let service = env.service();
+    let seed = confirm_new_profile(&service, "work", now, 3);
+    let backup = env.base.join("profile-backup");
+    copy_tree(&env.paths.profile_state_dir, &backup);
+    assert!(matches!(
+        service.verify_local(
+            "work",
+            &SecretText::new(code_for(seed, now + 30)),
+            now + 30,
+            60,
+            0
+        ),
+        Ok(())
+    ));
+    // Restore the whole profile directory, including the old internal totp tree.
+    service.lock();
+    copy_tree(&backup, &env.paths.profile_state_dir);
+    let listed = service.list(&ServicePolicyState::empty(), 0);
+    assert_eq!(listed.vault_state, "rollback");
+    let replay = TotpService::new(env.paths.clone());
+    assert_eq!(
+        replay.unlock(TEST_PASSPHRASE).unwrap_err(),
+        TotpRuntimeError::Rollback
+    );
+}
+
+#[test]
+fn rate_clock_uses_injected_monotonic_seconds_not_wall_jumps() {
+    let env = TestEnv::new("rate-clock");
+    let now = 1_700_000_010u64;
+    let service = env.service();
+    let seed = confirm_new_profile(&service, "work", now, 4);
+    let wrong = {
+        let actual = code_for(seed, now + 30);
+        if actual == "000000" {
+            "999999"
+        } else {
+            "000000"
+        }
+        .to_owned()
+    };
+    let mono = 10_000u64;
+    for _ in 0..5 {
+        let _ = service.verify_and_consume("work", 1, "PEER1", &wrong, now + 30, mono, mono * 1000);
+    }
+    // Wall clock jumps forward ten minutes while monotonic advances one second.
+    assert_eq!(
+        service.verify_and_consume(
+            "work",
+            1,
+            "PEER1",
+            &code_for(seed, now + 630),
+            now + 630,
+            mono + 1,
+            (mono + 1) * 1000,
+        ),
+        FactorVerification::RateLimited
+    );
+}
+
+#[test]
+fn normal_rotation_requires_and_consumes_current_code() {
+    let env = TestEnv::new("normal-rotate");
+    let now = 1_700_000_010u64;
+    let service = env.service();
+    let old_seed = confirm_new_profile(&service, "work", now, 5);
+    let good = SecretText::new(TEST_PASSPHRASE);
+    let missing = service
+        .rotate_begin(
+            "work",
+            None,
+            None,
+            None,
+            false,
+            false,
+            Some(&good),
+            5,
+            now + 30,
+            60,
+            0,
+        )
+        .unwrap_err();
+    assert_eq!(missing, TotpRuntimeError::InvalidRequest);
+    let wrong_code = {
+        let actual = code_for(old_seed, now + 30);
+        if actual == "000000" {
+            "999999"
+        } else {
+            "000000"
+        }
+        .to_owned()
+    };
+    assert_eq!(
+        service
+            .rotate_begin(
+                "work",
+                None,
+                None,
+                Some(&SecretText::new(wrong_code)),
+                false,
+                false,
+                Some(&good),
+                5,
+                now + 30,
+                60,
+                0,
+            )
+            .unwrap_err(),
+        TotpRuntimeError::Denied
+    );
+    let started = service
+        .rotate_begin(
+            "work",
+            None,
+            None,
+            Some(&SecretText::new(code_for(old_seed, now + 30))),
+            false,
+            false,
+            Some(&good),
+            5,
+            now + 30,
+            60,
+            0,
+        )
+        .expect("normal rotation begin");
+    assert!(started.warning.is_none());
+    let new_seed = pending_seed(&service, &started.enrollment_id);
+    let outcome = service
+        .rotate_confirm(
+            &started.enrollment_id,
+            &started.nonce,
+            5,
+            &SecretText::new(code_for(new_seed, now + 60)),
+            now + 60,
+            0,
+        )
+        .expect("rotate confirm");
+    assert_eq!(outcome.generation, 2);
+    // The old generation and the consumed current step are no longer accepted.
+    assert_eq!(
+        service.verify_and_consume(
+            "work",
+            1,
+            "PEER1",
+            &code_for(old_seed, now + 60),
+            now + 60,
+            90,
+            0,
+        ),
+        FactorVerification::Unavailable
+    );
+}
+
+#[test]
+fn concurrent_shared_profile_service_instances_accept_one_replay() {
+    let env = TestEnv::new("concurrent-replay");
+    let now = 1_700_000_010u64;
+    let service = env.service();
+    let seed = confirm_new_profile(&service, "work", now, 6);
+    let paths = env.paths.clone();
+    let code = code_for(seed, now + 30);
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let paths = paths.clone();
+        let code = code.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            let service = TotpService::new(paths);
+            service.unlock(TEST_PASSPHRASE).expect("unlock");
+            barrier.wait();
+            service.verify_and_consume("work", 1, "PEER1", &code, now + 30, now + 30, 0)
+        }));
+    }
+    let results: Vec<FactorVerification> = handles
+        .into_iter()
+        .map(|handle| handle.join().expect("join"))
+        .collect();
+    assert_eq!(
+        results
+            .iter()
+            .filter(|outcome| matches!(outcome, FactorVerification::Approved { .. }))
+            .count(),
+        1,
+        "exactly one shared-profile instance accepts: {results:?}"
+    );
 }

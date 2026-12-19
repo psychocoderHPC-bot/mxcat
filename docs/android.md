@@ -12,7 +12,7 @@ Android support is a later milestone and is not implemented as an application in
 - Live Matrix device-code login, Element SAS verification, mutual trust, and TURN-relayed basics were verified on the earlier T12f/T13d live-test stack; T14 onward is covered by automated validation only, and final-binary live smoke is blocked by a locked local profile and deferred by the user. Public STUN direct traversal, live filtered-sync/enrollment delivery, live TURN expiry/refresh and relay-only, live systemd/OAuth/disclosure paths, two-host/one-hour performance, release tag/publication, and Android device behavior remain unverified in this environment. TURN pre-expiry refresh scheduling, filtered sync loop, login method selection, suspend-aware timers, and encrypted enrollment transport are wired and covered by Linux loopback/mock tests; loopback WebRTC/TCP and engine tests are verified on Linux.
 - Target architecture: Kotlin with Jetpack Compose and UniFFI, using a Rust library built for `arm64-v8a` plus `x86_64` emulator tests.
 - Priority: `connect` and device approval first. The app must reuse the same protocol fixtures and engine as Linux and interoperate with an unmodified released Linux listener; no such release exists yet.
-- v1 parity: the `device-v1` authorization boundary; TOTP remains deferred and reserved identifiers/flags are rejected until implemented.
+- v1 parity: the `device-v1` authorization boundary; optional runtime TOTP is feature-gated behind `totp-v1` and CLI/frontend integration remains pending, while default builds reject TOTP identifiers/flags until implemented.
 
 ## Architecture and library boundary
 

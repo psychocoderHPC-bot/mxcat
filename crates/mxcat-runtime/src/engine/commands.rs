@@ -97,10 +97,6 @@ pub async fn handle_command(
             issuer,
             account,
         } => totp_init(inner, ctx, &name, issuer.as_deref(), account.as_deref()).await,
-        EngineCommand::TotpEnrollmentQr {
-            enrollment_id,
-            nonce,
-        } => totp_enrollment_qr(inner, ctx, &enrollment_id, &nonce).await,
         EngineCommand::TotpInitCancel {
             enrollment_id,
             nonce,
@@ -116,7 +112,9 @@ pub async fn handle_command(
             name,
             issuer,
             account,
+            current_code,
             recovery,
+            confirm_recovery,
             reauth,
         } => {
             totp_rotate_begin(
@@ -125,7 +123,9 @@ pub async fn handle_command(
                 &name,
                 issuer.as_deref(),
                 account.as_deref(),
+                current_code.as_ref(),
                 recovery,
+                confirm_recovery,
                 reauth.as_ref(),
             )
             .await
@@ -2397,28 +2397,7 @@ async fn totp_init(
         nonce: started.nonce,
         name: started.name,
         expires_in_ms: started.expires_in_ms,
-    })
-}
-
-async fn totp_enrollment_qr(
-    inner: &Arc<EngineInner>,
-    ctx: &EngineContext,
-    enrollment_id: &str,
-    nonce: &str,
-) -> Result<IpcResult, EngineError> {
-    require_totp_enabled()?;
-    let service = inner.ensure_totp(&ctx.paths);
-    let qr = service
-        .enrollment_qr(
-            enrollment_id,
-            nonce,
-            ctx.connection_id,
-            inner.totp_now_mono_ms(),
-        )
-        .map_err(EngineError::Totp)?;
-    Ok(IpcResult::TotpEnrollmentQr {
-        enrollment_id: enrollment_id.to_owned(),
-        qr,
+        warning: started.warning,
     })
 }
 
@@ -2475,6 +2454,7 @@ async fn totp_list(
     require_totp_enabled()?;
     let policies = load_totp_policies(ctx)?;
     let service = inner.ensure_totp(&ctx.paths);
+    let clock_jump_warning = inner.totp_clock_jump_warning();
     let summary = service.list(&policies, inner.totp_now_mono_ms());
     Ok(IpcResult::TotpList {
         vault_state: summary.vault_state,
@@ -2482,6 +2462,7 @@ async fn totp_list(
         installation_id: summary.installation_id,
         profiles: summary.profiles,
         bindings: summary.bindings,
+        clock_jump_warning: clock_jump_warning.or(summary.clock_jump_warning),
     })
 }
 
@@ -2494,8 +2475,9 @@ async fn totp_verify(
     require_totp_enabled()?;
     let service = inner.ensure_totp(&ctx.paths);
     let now_unix = inner.totp_now_unix_secs()?;
+    let now_rate = inner.totp_now_rate_secs();
     let result = service
-        .verify_local(name, code, now_unix, now_unix, inner.totp_now_mono_ms())
+        .verify_local(name, code, now_unix, now_rate, inner.totp_now_mono_ms())
         .map_err(EngineError::Totp);
     audit_totp_action(inner, ctx, "verify", result.is_ok());
     result?;
@@ -2511,19 +2493,42 @@ async fn totp_rotate_begin(
     name: &str,
     issuer: Option<&str>,
     account: Option<&str>,
+    current_code: Option<&SecretText>,
     recovery: bool,
+    confirm_recovery: bool,
     reauth: Option<&SecretText>,
 ) -> Result<IpcResult, EngineError> {
     require_totp_enabled()?;
+    if recovery {
+        if current_code.is_some() || !confirm_recovery {
+            return Err(EngineError::InvalidRequest(
+                "recovery requires explicit confirmation and no current code".into(),
+            ));
+        }
+    } else if current_code.is_none() {
+        return Err(EngineError::InvalidRequest(
+            "normal rotation requires the current authenticator code".into(),
+        ));
+    }
     let service = inner.ensure_totp(&ctx.paths);
+    let now_unix = if recovery {
+        1
+    } else {
+        inner.totp_now_unix_secs()?
+    };
+    let now_rate = inner.totp_now_rate_secs();
     let result = service
         .rotate_begin(
             name,
             issuer,
             account,
+            current_code,
             recovery,
+            confirm_recovery,
             reauth,
             ctx.connection_id,
+            now_unix,
+            now_rate,
             inner.totp_now_mono_ms(),
         )
         .map_err(EngineError::Totp);
@@ -2543,6 +2548,7 @@ async fn totp_rotate_begin(
         nonce: started.nonce,
         name: started.name,
         expires_in_ms: started.expires_in_ms,
+        warning: started.warning,
     })
 }
 
@@ -2595,8 +2601,9 @@ async fn totp_remove(
         return Err(EngineError::Totp(TotpRuntimeError::Bound));
     }
     let now_unix = inner.totp_now_unix_secs()?;
+    let now_rate = inner.totp_now_rate_secs();
     let result = service
-        .remove(name, code, confirmed, now_unix, now_unix, now_mono)
+        .remove(name, code, confirmed, now_unix, now_rate, now_mono)
         .map_err(EngineError::Totp);
     audit_totp_action(inner, ctx, "remove", result.is_ok());
     result?;

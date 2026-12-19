@@ -74,8 +74,20 @@ impl TotpService {
                     state: "unsupported".to_owned(),
                 })
                 .collect(),
+            clock_jump_warning: None,
         }
     }
+
+    /// Feature-off pending enrollment count.
+    pub fn pending_count(&self) -> usize {
+        0
+    }
+
+    /// Feature-off timer purge is a no-op.
+    pub fn purge_expired(&self, _now_mono_ms: u64) {}
+
+    /// Feature-off connection cleanup is a no-op.
+    pub fn purge_connection(&self, _connection_id: u64) {}
 
     /// Feature-off enrollment fails closed.
     pub fn init_begin(
@@ -129,9 +141,13 @@ impl TotpService {
         _name: &str,
         _issuer: Option<&str>,
         _account: Option<&str>,
+        _current_code: Option<&SecretText>,
         _recovery: bool,
+        _confirm_recovery: bool,
         _reauth: Option<&SecretText>,
         _connection_id: u64,
+        _now_unix_secs: u64,
+        _now_rate_secs: u64,
         _now_mono_ms: u64,
     ) -> Result<TotpEnrollmentStarted, TotpRuntimeError> {
         Err(TotpRuntimeError::Unsupported)

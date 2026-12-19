@@ -220,17 +220,24 @@ async fn totp_loopback_challenge_retry_ready_replay_and_no_premature_tcp() {
         } => (enrollment_id, nonce),
         other => panic!("unexpected init: {other:?}"),
     };
-    let qr_text = match listener_client
-        .call(IpcRequest::TotpEnrollmentQr {
+    let (qr_result, qr_private) = listener_client
+        .call_with_private(IpcRequest::TotpEnrollmentQr {
             enrollment_id: started.0.clone(),
             nonce: started.1.clone(),
         })
         .await
-        .expect("qr")
-    {
-        IpcResult::TotpEnrollmentQr { qr, .. } => qr.expose().to_owned(),
-        other => panic!("unexpected qr: {other:?}"),
-    };
+        .expect("qr");
+    assert!(matches!(qr_result, IpcResult::TotpEnrollmentQr { .. }));
+    assert!(
+        !serde_json::to_string(&qr_result)
+            .expect("json")
+            .contains("otpauth://")
+    );
+    let qr_text = qr_private
+        .expect("private QR frame")
+        .payload()
+        .expose()
+        .to_owned();
     let seed = secret_from_uri(&decode_terminal_qr(&qr_text));
     listener_client
         .call(IpcRequest::TotpInitConfirm {
