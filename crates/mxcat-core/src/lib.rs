@@ -18,6 +18,7 @@ pub mod local;
 pub mod machine;
 pub mod model;
 pub mod signaling;
+pub mod totp;
 
 pub use auth::{
     Admission, AuthorizationMethod, AuthorizedSession, DenialCode, DeviceV1Authorizer,
@@ -63,4 +64,19 @@ pub use signaling::{
     MDNS_HOST_SUFFIX, MDNS_INSTANCE_LABEL_DEFAULT_LEN, MDNS_SERVICE_TYPE, MDNS_TXT_VERSION,
     MatrixSpec, MdnsSignalPort, MdnsSpec, PeerEndpoint, SIGNALING_ALPN, SignalBind, SignalingMode,
     SignalingRole, SignalingSpec, resolve_local_ice_policy,
+};
+pub use totp::{
+    FactorGeneration, PolicyGeneration, StickyTotpResolution, TOTP_AUTH_METHOD,
+    TOTP_AUTHORIZATION_TIMEOUT, TOTP_AUTHORIZATION_TIMEOUT_MS, TOTP_CAPABILITY_VERSION,
+    TOTP_CODE_DIGITS, TOTP_COOLDOWN_MS, TOTP_FACTOR_FAILURE_LIMIT, TOTP_MAX_ATTEMPTS_PER_SESSION,
+    TOTP_MAX_RATE_ENTRIES, TOTP_MAX_REPLAY_ENTRIES, TOTP_PEER_FACTOR_FAILURE_LIMIT,
+    TOTP_POLICY_SCHEMA_VERSION, TOTP_RATE_WINDOW_MS, TotpAdmissionRecheck,
+    TotpAuthorizationBinding, TotpAuthorizer, TotpBinding, TotpChallengePrompt, TotpCode,
+    TotpConnectionId, TotpConsumedStep, TotpDenialCause, TotpDurableReplay, TotpExpired,
+    TotpFactorName, TotpFactorRateKey, TotpInstallationId, TotpListenerPolicy, TotpRateCounters,
+    TotpRateLimitExceeded, TotpRateLimitPolicy, TotpRateLimiter, TotpRecheckFailure,
+    TotpRecheckOutcome, TotpRecheckRequest, TotpReplayCounter, TotpReplayError, TotpReplayKey,
+    TotpReplayState, TotpResponse, TotpResponseOutcome, TotpResponseRejection,
+    TotpVerificationOutcome, TotpVerificationRequest, TotpVerifier, peer_satisfies_totp_policy,
+    resolve_sticky_policy,
 };
