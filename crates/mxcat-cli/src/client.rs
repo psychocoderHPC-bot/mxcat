@@ -300,6 +300,14 @@ fn prompt_tty_confirmation(
     Ok(Some(parse_confirmation_answer(&answer)))
 }
 
+/// Prompt for an explicit local administrative confirmation on the
+/// controlling terminal with echo disabled. Returns `Ok(None)` when no
+/// controlling terminal is available.
+pub fn prompt_local_confirmation(prompt: &str) -> io::Result<Option<bool>> {
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    prompt_tty_confirmation(prompt, &cancel)
+}
+
 /// Display the SAS comparison preamble and read an explicit yes/no answer from
 /// the controlling terminal with echo disabled.
 ///
@@ -406,9 +414,20 @@ pub fn prompt_passphrase(prompt: &str) -> io::Result<Option<SecretText>> {
             return Ok(None);
         }
     };
-    let mut quiet = original.clone();
+    let restore_fd = match tty.as_fd().try_clone_to_owned() {
+        Ok(fd) => fd,
+        Err(_) => {
+            let _ = tty.write_all(b"\n");
+            return Ok(None);
+        }
+    };
+    let guard = TtyTermiosGuard {
+        fd: restore_fd,
+        original: original.clone(),
+    };
+    let mut quiet = original;
     quiet.local_flags.remove(LocalFlags::ECHO);
-    let _ = tcsetattr(tty.as_fd(), SetArg::TCSANOW, &quiet);
+    tcsetattr(tty.as_fd(), SetArg::TCSANOW, &quiet)?;
     let mut bytes = Vec::new();
     let mut buffer = [0u8; 1];
     let read_result = loop {
@@ -428,7 +447,7 @@ pub fn prompt_passphrase(prompt: &str) -> io::Result<Option<SecretText>> {
             Err(error) => break Err(error),
         }
     };
-    let _ = tcsetattr(tty.as_fd(), SetArg::TCSANOW, &original);
+    drop(guard);
     let _ = tty.write_all(b"\n");
     let _ = tty.flush();
     read_result?;

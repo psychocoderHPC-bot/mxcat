@@ -13,6 +13,7 @@ repository.workspace = true
 [features]
 default = []
 local-signaling = ["mxcat-runtime/local-signaling"]
+totp-v1 = ["mxcat-runtime/totp-v1"]
 
 [lib]
 name = "mxcat_cli"
