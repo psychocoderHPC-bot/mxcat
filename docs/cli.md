@@ -122,6 +122,8 @@ The `ApprovalPending` IPC event carries `request`, `account`, `device_label`, `d
 
 The retired two-positional syntax such as `mxcat listen foo 4096` or `mxcat connect foo 8080` is rejected by a hidden legacy positional with an actionable error and exit status 2. No compatibility alias is provided.
 
+Local signaling options (`--signaling direct|mdns`, signaling bind/peer/interface/port, `--identity-dir`, `--startup-timeout`, and the `local-signaling` Cargo feature) are specified separately and are pending final CLI/runtime integration. The current default binary rejects those commands clearly. See [Local signaling](local-signaling.md) for the option contract, identity directory, and test matrix; the Matrix command reference above remains the current release binary behavior.
+
 ## Ordering, spelling, and validation rules
 
 - Exactly one action subcommand is required. Global options may precede or follow the action; action-specific options follow the action and may appear in any order around the service name. All of the design's listener permutations normalize to the same job.

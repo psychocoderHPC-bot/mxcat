@@ -103,9 +103,41 @@ The default public STUN is `stun:stun.cloudflare.com:3478`, a third-party depend
 
 Residual risk: network observers and providers learn communication patterns even with encrypted payloads. Some NATs and UDP-blocking networks prevent direct connections or any relay path; STUN alone cannot solve every restriction. The default STUN provider can become unavailable or change policy. Live relay basics through matrix.org TURN are verified; public STUN direct traversal, live TURN expiry/refresh, live relay-only, and a controlled STUN/TURN lab remain pending.
 
+## Local signaling identity and exposure
+
+Matrix-free local signaling uses a disposable private CA and per-role
+certificate identities instead of Matrix accounts, device verification, or
+mxcat peer approval. Each peer reads `ca.pem`, `cert.pem`, `key.pem`, and
+`peer-name` from its own owner-only `0700` directory; `key.pem` must be
+`0600`, files must be regular and owned by the effective user, and symlinks,
+unsafe modes, foreign owners, expired certificates, missing files, wrong EKU,
+and wrong DNS SANs are rejected. The stream requires ALPN `mxcat-signal/1`,
+verifies the listener name (also as SNI when dialing a numeric address), and
+explicitly verifies the connector SAN against the listener's configured
+peer-name list. Local grants use `local-mtls-v1` and bind the verified
+certificate public-key fingerprint; they never manufacture Matrix device IDs
+or cross-grant with the Matrix `device-v1` authorizer. Identity directories
+and private keys are never placed in command arguments, advertisements,
+logs, generic IPC, or shared artifacts.
+
+The fixture CA is trusted only through a peer's `ca.pem`; never install it in
+the machine-wide trust store or use it for real services. Certificate
+lifetimes are one day, the CA private key is removed after issuance, and a
+new CA or peer identity starts a new test generation. Local modes ignore
+inherited Matrix STUN defaults, default to no STUN and TURN off, reject
+explicit STUN, Matrix TURN, and `--relay-only` with `LOCAL_POLICY_UNSUPPORTED`,
+and do no Matrix login, SDK sync, TURN lookup, or Matrix key-store access.
+Cross-machine direct or mDNS signaling necessarily opens a temporary LAN TCP
+socket, and mDNS exposes mxcat presence through local-link multicast on UDP
+5353 without service names in TXT; Avahi detection is read-only and scoped
+socket failure suggests explicit direct mode rather than changing system
+resolvers or daemons. Local signaling CLI/runtime wiring, live private-IP
+namespace and Podman labs, and mDNS CLI smoke remain pending; see
+[Local signaling](local-signaling.md).
+
 ## Local signaling RTC policy
 
-The RTC adapter can carry a strict local signaling policy separate from Matrix signaling. It requires host candidates only with STUN disabled and TURN off, rejects loopback in production mode (loopback is available only through an explicit test-only constructor and flag), binds only the selected interface address, disables stack mDNS, restricts UDP to the selected family, filters local and remote SDP and candidates to host types and allowed private subnets, and validates the selected local/remote pair and interface before fingerprint verification, READY, and streams. Violations tear down the session and return `LOCAL_POLICY_VIOLATION`. Requests that cannot be enforced preventively (non-strict mode, wildcard, multiple or mismatched bind overrides, inconsistent family filters) return `LOCAL_POLICY_UNSUPPORTED` before session creation. Preventive adapter controls cannot stop authenticated inbound STUN inside the pinned WebRTC stack from forming peer-reflexive candidates; PRFLX and unexpected selected pairs are rejected detectively at `Connected` and by a periodic selected-pair monitor. Interface selection and UDP binding do not by themselves guarantee physical locality or prevent routing outside the lab; use isolated namespaces without a default route for definitive offline tests. Local policies contact no external STUN or TURN service. Local signaling CLI/runtime integration and private-IP namespace and Podman lab validation remain pending.
+The RTC adapter can carry a strict local signaling policy separate from Matrix signaling. It requires host candidates only with STUN disabled and TURN off, rejects loopback in production mode (loopback is available only through an explicit test-only constructor and flag), binds only the selected interface address, disables stack mDNS, restricts UDP to the selected family, filters local and remote SDP and candidates to host types and allowed private subnets, and validates the selected local/remote pair and interface before fingerprint verification, READY, and streams. Violations tear down the session and return `LOCAL_POLICY_VIOLATION`. Requests that cannot be enforced preventively (non-strict mode, wildcard, multiple or mismatched bind overrides, inconsistent family filters) return `LOCAL_POLICY_UNSUPPORTED` before session creation. Preventive adapter controls cannot stop authenticated inbound STUN inside the pinned WebRTC stack from forming peer-reflexive candidates; PRFLX and unexpected selected pairs are rejected detectively at `Connected` and by a periodic selected-pair monitor. Interface selection and UDP binding do not by themselves guarantee physical locality or prevent routing outside the lab; use isolated namespaces without a default route for definitive offline tests. Local policies contact no external STUN or TURN service. `mxcat-local` implements the feature-gated direct transport and optional Linux mDNS adapter; CLI/runtime integration, live private-IP namespace and Podman lab validation, and mDNS CLI smoke remain pending.
 
 ## Consent prompts and logging
 
@@ -135,6 +167,7 @@ Residual risk: same-UID local processes can interact with that user's mxcat prof
 - **Availability and partition behavior.** Matrix, STUN, and TURN outages, NAT restrictions, blocked UDP, and TURN refresh failures can prevent discovery or traffic. A crashed client may hold an exclusive slot until the lease timeout (default 120 seconds) while the listener runs. Revocation propagation can wait up to the bounded sync grace period plus lease behavior when the network is partitioned; a privacy violation requires a fresh store.
 - **DNS and service identity.** IP pinning does not prevent IP reassignment; restarting a listener re-resolves DNS. Application TLS with verified hostname and certificate remains necessary for sensitive services.
 - **Local application leg.** Browser-to-connector and listener-to-service traffic is not protected by WebRTC. Plain HTTP is readable on those legs; browser Host/Origin and certificate assumptions can break across port forwarding.
+- **Local signaling labs.** Disposable mTLS fixture validation and loopback TCP preflight pass locally, but loopback cannot certify the real WebRTC path. `mxcat-cli` `--signaling`/runtime integration, private-IP namespace and Podman labs, and mDNS CLI discovery remain pending; `hal` and `fwk394` are not cross-routable, `fwk394` user namespaces are blocked, `hal` user namespaces expose only loopback, and Podman, iproute2, and Avahi are absent in the local container. Missing privileges, tooling, multicast support, or CLI integration are recorded as SKIPs with reasons; no Matrix-free pass substitutes for live Matrix verification.
 - **Tooling and packaging.** Dependency advisories, upstream behavior, and distribution notices must be rechecked for each lockfile update and release. No release package, tag, binary artifact, or notice bundle exists yet.
 
 ## Reporting a vulnerability

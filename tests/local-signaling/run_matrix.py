@@ -1,0 +1,1003 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 mxcat contributors
+# SPDX-License-Identifier: MPL-2.0
+"""Structured local-signaling test-matrix runner.
+
+Maps signaling.md A1/A2, L01-L24 and the B/C runbooks to PASS, FAIL or SKIP
+with explicit reasons. It records binary revision, feature set, OS and tool
+versions in sanitized JSON. Direct loopback CLI cases run when a feature-on
+mxcat binary is supplied; otherwise they SKIP until final CLI/runtime
+integration. Privileged Runbook B/C jobs remain isolated and SKIP with a
+reason unless explicitly enabled on a capable disposable runner.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parent.parent
+PLAN_PATH = HERE / "test-matrix.json"
+GENERATOR = HERE / "generate-fixture.sh"
+CLEANUP = HERE / "cleanup-fixture.sh"
+FIXTURE_SELFTEST = HERE / "fixture-selftest.py"
+A1_SCRIPT = HERE / "a1_tcp_preflight.py"
+FEATURE_OFF_SCRIPT = HERE / "feature-off-rejection.py"
+MDNS_PREFLIGHT = HERE / "mdns_preflight.py"
+
+SUITES: dict[str, list[str]] = {
+    "base": ["FIXTURE", "A1", "OFF1", "MDNS"],
+    "feature-off": ["FIXTURE", "A1", "OFF1"],
+    "direct": ["FIXTURE", "A1", "A2", "L01", "L04", "L07"],
+    "loopback": ["FIXTURE", "A1", "A2", "L01", "L02", "L03", "L04", "L05", "L06", "L07",
+                 "L08", "L09", "L10", "L11", "L12", "L13", "L14", "L15", "L16", "L17",
+                 "L18", "L19", "L20", "L21", "L22", "L23", "L24"],
+    "mdns": ["FIXTURE", "MDNS"],
+    "netns": ["B1", "B2", "B3", "B4", "B5", "B6", "B7"],
+    "podman": ["C1", "C2", "C3", "C4", "C5", "C6"],
+    "all": [],
+}
+
+
+def run_cmd(cmd: list[str], env: dict[str, str] | None = None, timeout: float = 20.0) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=timeout,
+        env=env,
+        check=False,
+    )
+
+
+def git_revision() -> str:
+    try:
+        result = run_cmd(["git", "-C", str(REPO), "rev-parse", "HEAD"], timeout=5.0)
+        if result.returncode == 0:
+            return result.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return "unknown"
+
+
+def tool_versions() -> dict[str, str]:
+    tools: dict[str, str] = {}
+    for name, cmd in (
+        ("python", [sys.executable, "--version"]),
+        ("openssl", ["openssl", "version"]),
+        ("git", ["git", "--version"]),
+        ("cargo", ["cargo", "--version"]),
+    ):
+        if shutil.which(cmd[0]) is None and cmd[0] != sys.executable:
+            tools[name] = "absent"
+            continue
+        try:
+            result = run_cmd(cmd, timeout=5.0)
+            text = (result.stdout or result.stderr).strip().splitlines()
+            tools[name] = text[0] if text else f"exit {result.returncode}"
+        except (OSError, subprocess.TimeoutExpired):
+            tools[name] = "unavailable"
+    return tools
+
+
+def make_profile_root(parent: Path, name: str) -> Path:
+    root = parent / name
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(root, 0o700)
+    for sub in ("run", "state", "config", "home", "tmp"):
+        path = root / sub
+        path.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(path, 0o700)
+    return root
+
+
+def cli_env(root: Path) -> dict[str, str]:
+    return {
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "HOME": str(root / "home"),
+        "XDG_RUNTIME_DIR": str(root / "run"),
+        "XDG_STATE_HOME": str(root / "state"),
+        "XDG_CONFIG_HOME": str(root / "config"),
+        "TMPDIR": str(root / "tmp"),
+        "LANG": "C",
+        "LC_ALL": "C",
+        "NO_COLOR": "1",
+    }
+
+
+def run_profile(
+    binary: Path,
+    root: Path,
+    profile: str,
+    args: list[str],
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    cmd = [str(binary), "--profile", profile, *args]
+    try:
+        completed = run_cmd(cmd, env=cli_env(root), timeout=timeout)
+        return {
+            "command": cmd,
+            "returncode": completed.returncode,
+            "stdout": completed.stdout,
+            "stderr": completed.stderr,
+            "timed_out": False,
+        }
+    except subprocess.TimeoutExpired as exc:
+        return {
+            "command": cmd,
+            "returncode": -1,
+            "stdout": (exc.stdout or "") if isinstance(exc.stdout, str) else "",
+            "stderr": (exc.stderr or "") if isinstance(exc.stderr, str) else "",
+            "timed_out": True,
+        }
+
+
+def first_line(text: str) -> str:
+    line = next((part.strip() for part in text.splitlines() if part.strip()), "")
+    return line[:240]
+
+
+def json_lines(text: str) -> list[Any]:
+    objs: list[Any] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("{"):
+            continue
+        try:
+            objs.append(json.loads(stripped))
+        except json.JSONDecodeError:
+            continue
+    return objs
+
+
+def detect_cli(binary: Path | None) -> tuple[bool, str]:
+    if binary is None:
+        return False, "no feature-on mxcat binary supplied (pass --bin PATH)"
+    binary = binary.resolve()
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        return False, f"binary is not executable: {binary}"
+    try:
+        result = run_cmd([str(binary), "listen", "--help"], timeout=8.0)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, f"cannot query binary help: {exc}"
+    if result.returncode == 0 and "--signaling" in result.stdout:
+        return True, ""
+    return False, "binary help lacks --signaling (local-signaling CLI/runtime integration pending)"
+
+
+def detect_mdns_cli(binary: Path | None) -> tuple[bool, str]:
+    ok, reason = detect_cli(binary)
+    if not ok:
+        return False, reason
+    assert binary is not None
+    try:
+        result = run_cmd([str(binary), "discover", "--help"], timeout=8.0)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, f"cannot query discover help: {exc}"
+    if result.returncode == 0 and "--signal-interface" in result.stdout:
+        return True, ""
+    return False, "discover help lacks --signal-interface (mDNS CLI integration pending)"
+
+
+def parse_signal_port(value: Any) -> int | None:
+    if isinstance(value, int) and value > 0:
+        return value
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped.isdigit() and int(stripped) > 0:
+            return int(stripped)
+        match = re.search(r"(?:^|\\]|:)(\\d{1,5})$", stripped)
+        if match and 0 < int(match.group(1)) < 65536:
+            return int(match.group(1))
+    if isinstance(value, dict):
+        for key in ("port", "endpoint", "address", "local", "bind", "listen"):
+            if key in value:
+                port = parse_signal_port(value[key])
+                if port:
+                    return port
+    return None
+
+
+def find_signal_port(obj: Any) -> int | None:
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            if "signal" in str(key).lower():
+                port = parse_signal_port(value)
+                if port:
+                    return port
+        for value in obj.values():
+            port = find_signal_port(value)
+            if port:
+                return port
+    elif isinstance(obj, list):
+        for item in obj:
+            port = find_signal_port(item)
+            if port:
+                return port
+    return None
+
+
+def find_credentials(roots: list[Path]) -> list[str]:
+    leaks: list[str] = []
+    for root in roots:
+        for path in root.rglob("*"):
+            if path.name in {"credentials.enc", "credentials.revoked", "approvals.json"}:
+                leaks.append(str(path.name))
+    return sorted(set(leaks))
+
+
+def free_loopback_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+class CountingServer:
+    """Loopback TCP target that counts accepted connections."""
+
+    def __init__(self) -> None:
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(8)
+        self.sock.settimeout(0.2)
+        self.port = self.sock.getsockname()[1]
+        self.count = 0
+        self.stop = False
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+
+    def _loop(self) -> None:
+        while not self.stop:
+            try:
+                conn, _ = self.sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            self.count += 1
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        self.stop = True
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+        self.thread.join(timeout=1.0)
+
+
+def start_listener(
+    binary: Path,
+    root: Path,
+    profile: str,
+    args: list[str],
+    log_dir: Path,
+) -> tuple[subprocess.Popen[str], Path, Path, Any, Any]:
+    log_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    out_path = log_dir / f"{profile}-listener.out"
+    err_path = log_dir / f"{profile}-listener.err"
+    out_handle = open(out_path, "w", encoding="utf-8")
+    err_handle = open(err_path, "w", encoding="utf-8")
+    proc = subprocess.Popen(
+        [str(binary), "--profile", profile, *args],
+        stdin=subprocess.DEVNULL,
+        stdout=out_handle,
+        stderr=err_handle,
+        text=True,
+        env=cli_env(root),
+        start_new_session=True,
+    )
+    return proc, out_path, err_path, out_handle, err_handle
+
+
+def stop_listener(binary: Path, root: Path, profile: str, service: str, proc: subprocess.Popen[str], handles: list[Any]) -> None:
+    try:
+        run_profile(binary, root, profile, ["stop", "-n", service], timeout=5.0)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        pass
+    try:
+        proc.wait(timeout=3.0)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            pass
+    for handle in handles:
+        try:
+            handle.close()
+        except OSError:
+            pass
+
+
+def wait_for_signal_port(
+    binary: Path,
+    root: Path,
+    profile: str,
+    proc: subprocess.Popen[str],
+    err_path: Path,
+    timeout: float = 12.0,
+) -> tuple[int | None, str]:
+    deadline = time.monotonic() + timeout
+    last_status = ""
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            try:
+                tail = first_line(err_path.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                tail = ""
+            return None, f"listener exited early with status {proc.returncode}: {tail}"
+        status = run_profile(binary, root, profile, ["status", "--json"], timeout=5.0)
+        if status["returncode"] == 0:
+            for obj in json_lines(status["stdout"]):
+                port = find_signal_port(obj)
+                if port:
+                    return port, ""
+        else:
+            last_status = first_line(status["stderr"])
+        time.sleep(0.2)
+    try:
+        tail = first_line(err_path.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        tail = ""
+    return None, f"listener did not publish a signaling endpoint in status --json within {timeout:.0f}s; stderr={tail or last_status}"
+
+
+def case_entry(plan: dict[str, Any], case_id: str) -> dict[str, Any]:
+    for case in plan["cases"]:
+        if case["id"] == case_id:
+            return case
+    raise KeyError(case_id)
+
+
+def result_for(case: dict[str, Any], status: str, reason: str, evidence: Any = None) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "case": case["id"],
+        "title": case["title"],
+        "spec": case["spec"],
+        "status": status,
+        "reason": reason,
+        "syntax": case.get("syntax", []),
+    }
+    if evidence is not None:
+        result["evidence"] = evidence
+    return result
+
+
+def run_fixture(binary: Path | None, fixture: Path | None, tmp: Path, require_cli: bool, args: argparse.Namespace) -> tuple[str, str, Any]:
+    out = tmp / "fixture-selftest.json"
+    result = run_cmd([sys.executable, str(FIXTURE_SELFTEST), "--out", str(out)], timeout=90.0)
+    if out.is_file():
+        try:
+            data = json.loads(out.read_text(encoding="utf-8"))
+            return data.get("status", "FAIL"), "fixture lifecycle, mTLS ALPN and negative identities", {"checks": data.get("checks", {})}
+        except json.JSONDecodeError:
+            pass
+    return "FAIL", f"fixture selftest failed: {first_line(result.stderr or result.stdout)}", None
+
+
+def run_a1(binary: Path | None, fixture: Path | None, tmp: Path, require_cli: bool, args: argparse.Namespace) -> tuple[str, str, Any]:
+    out = tmp / "a1.json"
+    result = run_cmd([sys.executable, str(A1_SCRIPT), "--out", str(out)], timeout=30.0)
+    if result.returncode == 0:
+        return "PASS", "fixed bind, collision, source selection, reverse data after EOF", {"python": sys.version.split()[0]}
+    return "FAIL", first_line(result.stderr or result.stdout), None
+
+
+def run_off1(binary: Path | None, fixture: Path | None, tmp: Path, require_cli: bool, args: argparse.Namespace) -> tuple[str, str, Any]:
+    if args.bin_off is None:
+        return "SKIP", "no feature-off binary supplied (pass --bin-off PATH; CI builds the default binary)", None
+    if not args.bin_off.is_file():
+        return "FAIL", f"feature-off binary not found: {args.bin_off}", None
+    out = tmp / "feature-off.json"
+    cmd = [sys.executable, str(FEATURE_OFF_SCRIPT), "--bin", str(args.bin_off), "--out", str(out)]
+    if fixture is not None:
+        cmd += ["--fixture", str(fixture)]
+    result = run_cmd(cmd, timeout=120.0)
+    if out.is_file():
+        try:
+            data = json.loads(out.read_text(encoding="utf-8"))
+            status = data.get("status", "FAIL")
+            if status == "PASS":
+                return "PASS", "feature-off commands rejected before socket, credentials or Matrix state", {"cases": len(data.get("results", []))}
+            failed = [item for item in data.get("results", []) if item.get("status") != "PASS"]
+            return "FAIL", "; ".join(f"{item.get('case')}: {item.get('failures')}" for item in failed)[:500], None
+        except json.JSONDecodeError:
+            pass
+    return "FAIL", first_line(result.stderr or result.stdout), None
+
+
+def run_direct_negative_loop(
+    binary: Path,
+    fixture: Path,
+    profiles_root: Path,
+    log_dir: Path,
+    target: CountingServer,
+    listener_port: int,
+    include_valid_first: bool,
+) -> list[str]:
+    failures: list[str] = []
+    lab_a = make_profile_root(profiles_root, "lab-a-neg")
+    lab_b = make_profile_root(profiles_root, "lab-b-neg")
+    valid = run_profile(
+        binary, lab_b, "lab-b",
+        ["discover", "foo", "--signaling", "direct", "--peer", f"127.0.0.1:{listener_port}",
+         "--identity-dir", str(fixture / "connector"), "--json"],
+        timeout=15.0,
+    )
+    if include_valid_first and valid["returncode"] != 0:
+        failures.append(f"valid discovery failed rc={valid['returncode']}: {first_line(valid['stderr'] or valid['stdout'])}")
+    if include_valid_first and (str(target.port) not in valid["stdout"] or "foo" not in valid["stdout"]):
+        failures.append("valid discovery output missing foo or configured port")
+    if target.count != 0:
+        failures.append(f"target received {target.count} connection(s) during discovery")
+    negatives = [
+        "negative/wrong-ca/connector",
+        "negative/wrong-role/server-as-client/connector",
+        "negative/wrong-san/connector",
+        "negative/expired/connector",
+        "negative/missing-cert/connector",
+    ]
+    for rel in negatives:
+        result = run_profile(
+            binary, lab_b, "lab-b",
+            ["discover", "foo", "--signaling", "direct", "--peer", f"127.0.0.1:{listener_port}",
+             "--identity-dir", str(fixture / rel), "--startup-timeout", "5s", "--json"],
+            timeout=12.0,
+        )
+        if result["timed_out"]:
+            failures.append(f"{rel}: timed out")
+            continue
+        if result["returncode"] == 0:
+            failures.append(f"{rel}: discovery unexpectedly succeeded")
+        if str(target.port) in result["stdout"]:
+            failures.append(f"{rel}: service port leaked before mutual authentication")
+        if target.count != 0:
+            failures.append(f"{rel}: target connection opened")
+    return failures
+
+
+def run_direct_a2(binary: Path | None, fixture: Path | None, tmp: Path, require_cli: bool, args: argparse.Namespace) -> tuple[str, str, Any]:
+    ok, reason = detect_cli(binary)
+    if not ok:
+        return ("FAIL" if require_cli else "SKIP"), reason, None
+    assert binary is not None and fixture is not None
+    profiles = tmp / "profiles-a2"
+    lab_a = make_profile_root(profiles, "lab-a")
+    lab_b = make_profile_root(profiles, "lab-b")
+    target = CountingServer()
+    proc = None
+    handles: list[Any] = []
+    failures: list[str] = []
+    try:
+        proc, out_path, err_path, out_h, err_h = start_listener(
+            binary, lab_a, "lab-a",
+            ["listen", "foo", "-p", str(target.port), "--signaling", "direct",
+             "--signal-bind", "127.0.0.1:0", "--identity-dir", str(fixture / "listener"), "--json"],
+            tmp / "logs-a2",
+        )
+        handles = [out_h, err_h]
+        port, wait_reason = wait_for_signal_port(binary, lab_a, "lab-a", proc, err_path)
+        if port is None:
+            return "FAIL", wait_reason, None
+        discovery = run_profile(
+            binary, lab_b, "lab-b",
+            ["discover", "foo", "--signaling", "direct", "--peer", f"127.0.0.1:{port}",
+             "--identity-dir", str(fixture / "connector"), "--json"],
+            timeout=15.0,
+        )
+        if discovery["returncode"] != 0:
+            failures.append(f"valid discovery failed rc={discovery['returncode']}: {first_line(discovery['stderr'] or discovery['stdout'])}")
+        if "foo" not in discovery["stdout"] or str(target.port) not in discovery["stdout"]:
+            failures.append("trusted discovery did not report foo and the configured service port")
+        if any(isinstance(obj, dict) and obj.get("event") == "error" for obj in json_lines(discovery["stdout"])):
+            failures.append("valid discovery emitted an error event")
+        if target.count != 0:
+            failures.append(f"discovery opened {target.count} target connection(s)")
+        failures.extend(run_direct_negative_loop(binary, fixture, profiles, tmp / "logs-a2", target, port, True))
+        reservation = run_profile(
+            binary, lab_b, "lab-b",
+            ["connect", "foo", "--bind", f"127.0.0.1:{free_loopback_port()}", "--signaling", "direct",
+             "--peer", f"127.0.0.1:{port}", "--identity-dir", str(fixture / "connector"),
+             "--startup-timeout", "5s", "--json"],
+            timeout=12.0,
+        )
+        combined = f"{reservation['stdout']}\n{reservation['stderr']}"
+        if reservation["returncode"] == 0:
+            failures.append("discovery-only listener accepted reservation without ICE interface")
+        if "ICE_INTERFACE_REQUIRED" not in combined:
+            failures.append("reservation rejection did not report ICE_INTERFACE_REQUIRED")
+        if target.count != 0:
+            failures.append(f"reservation attempt opened {target.count} target connection(s)")
+        follow_up = run_profile(
+            binary, lab_b, "lab-b",
+            ["discover", "foo", "--signaling", "direct", "--peer", f"127.0.0.1:{port}",
+             "--identity-dir", str(fixture / "connector"), "--json"],
+            timeout=15.0,
+        )
+        if follow_up["returncode"] != 0:
+            failures.append("discovery stopped working after a rejected reservation; exclusive slot may have been reserved")
+        leaks = find_credentials([lab_a, lab_b])
+        if leaks:
+            failures.append(f"Matrix credential/approval state created in local mode: {leaks}")
+        evidence = {
+            "signaling_port": port,
+            "target_connections": target.count,
+            "matrix_credentials": 0 if not leaks else len(leaks),
+            "discovery_port": port,
+        }
+        if failures:
+            return "FAIL", "; ".join(failures)[:800], evidence
+        return "PASS", "one trusted service foo advertising the configured port; no target connection; wrong identities rejected; no reservation without ICE interface", evidence
+    finally:
+        if proc is not None:
+            stop_listener(binary, lab_a, "lab-a", "foo", proc, handles)
+        target.close()
+
+
+def run_direct_l01(binary: Path | None, fixture: Path | None, tmp: Path, require_cli: bool, args: argparse.Namespace) -> tuple[str, str, Any]:
+    ok, reason = detect_cli(binary)
+    if not ok:
+        return ("FAIL" if require_cli else "SKIP"), reason, None
+    assert binary is not None and fixture is not None
+    listener = fixture / "listener"
+    connector = fixture / "connector"
+    profiles = tmp / "profiles-l01"
+    failures: list[str] = []
+    cases: list[tuple[str, list[str], list[str]]] = [
+        ("memory-mode", ["listen", "foo", "-p", "18080", "--signaling", "memory", "--identity-dir", str(listener)],
+         ["memory", "test-only", "invalid", "unrecognized", "unexpected"]),
+        ("missing-signal-bind", ["listen", "foo", "-p", "18080", "--signaling", "direct", "--identity-dir", str(listener)],
+         ["signal-bind", "required", "invalid", "unrecognized", "unexpected"]),
+        ("missing-peer", ["connect", "foo", "--signaling", "direct", "--identity-dir", str(connector)],
+         ["peer", "required", "invalid", "unrecognized", "unexpected"]),
+        ("wildcard-bind", ["listen", "foo", "-p", "18080", "--signaling", "direct",
+                           "--signal-bind", "0.0.0.0:19000", "--identity-dir", str(listener)],
+         ["wildcard", "unspecified", "loopback", "private", "invalid", "rejected", "endpoint"]),
+        ("multicast-peer", ["connect", "foo", "--signaling", "direct", "--peer", "224.0.0.251:19000",
+                            "--identity-dir", str(connector)],
+         ["multicast", "invalid", "rejected", "endpoint"]),
+        ("public-peer", ["connect", "foo", "--signaling", "direct", "--peer", "192.0.2.1:19000",
+                         "--identity-dir", str(connector)],
+         ["loopback", "private", "invalid", "rejected", "endpoint"]),
+        ("mdns-port-on-connector", ["connect", "foo", "--signaling", "mdns", "--signal-interface", "eth0",
+                                    "--signal-port", "19000", "--identity-dir", str(connector)],
+         ["signal-port", "only valid", "invalid", "listener"]),
+        ("explicit-stun", ["listen", "foo", "-p", "18080", "--signaling", "direct",
+                           "--signal-bind", "127.0.0.1:19000", "--identity-dir", str(listener),
+                           "--stun", "stun:127.0.0.1:3478"],
+         ["LOCAL_POLICY_UNSUPPORTED"]),
+        ("matrix-turn", ["listen", "foo", "-p", "18080", "--signaling", "direct",
+                         "--signal-bind", "127.0.0.1:19000", "--identity-dir", str(listener),
+                         "--turn", "matrix"],
+         ["LOCAL_POLICY_UNSUPPORTED"]),
+        ("relay-only", ["listen", "foo", "-p", "18080", "--signaling", "direct",
+                        "--signal-bind", "127.0.0.1:19000", "--identity-dir", str(listener),
+                        "--turn", "matrix", "--relay-only"],
+         ["LOCAL_POLICY_UNSUPPORTED"]),
+    ]
+    for name, cli_args, expected in cases:
+        root = make_profile_root(profiles, name)
+        result = run_profile(binary, root, "lab-invalid", cli_args, timeout=10.0)
+        combined = f"{result['stdout']}\n{result['stderr']}"
+        lower = combined.lower()
+        if result["timed_out"]:
+            failures.append(f"{name}: timed out")
+            continue
+        if result["returncode"] not in (2, 10):
+            failures.append(f"{name}: expected exit 2 or 10, got {result['returncode']}")
+        if not any(token.lower() in lower for token in expected):
+            failures.append(f"{name}: diagnostic did not match expected rejection ({expected}); got {first_line(combined)}")
+        leaks = [str(p.relative_to(root)) for p in root.rglob("*") if p.name in {"daemon.sock", "credentials.enc"}]
+        if leaks:
+            failures.append(f"{name}: created state before rejection: {leaks}")
+    help_root = make_profile_root(profiles, "help")
+    for label, cli_args in (("help", ["--help"]), ("listen-help", ["listen", "--help"])):
+        result = run_profile(binary, help_root, "default", cli_args, timeout=8.0)
+        if result["returncode"] != 0 or "listen" not in result["stdout"] or "connect" not in result["stdout"]:
+            failures.append(f"{label}: default Matrix help changed or failed")
+        leaks = [str(p.relative_to(help_root)) for p in help_root.rglob("*") if p.name in {"daemon.sock", "credentials.enc"}]
+        if leaks:
+            failures.append(f"{label}: help created runtime state: {leaks}")
+    if failures:
+        return "FAIL", "; ".join(failures)[:800], None
+    return "PASS", "default Matrix help unchanged; invalid local combinations rejected before socket or daemon state creation", {"invalid_cases": len(cases)}
+
+
+def run_direct_l04(binary: Path | None, fixture: Path | None, tmp: Path, require_cli: bool, args: argparse.Namespace) -> tuple[str, str, Any]:
+    ok, reason = detect_cli(binary)
+    if not ok:
+        return ("FAIL" if require_cli else "SKIP"), reason, None
+    assert binary is not None and fixture is not None
+    profiles = tmp / "profiles-l04"
+    lab_a = make_profile_root(profiles, "lab-a")
+    target = CountingServer()
+    proc = None
+    handles: list[Any] = []
+    try:
+        proc, _, err_path, out_h, err_h = start_listener(
+            binary, lab_a, "lab-a",
+            ["listen", "foo", "-p", str(target.port), "--signaling", "direct",
+             "--signal-bind", "127.0.0.1:0", "--identity-dir", str(fixture / "listener"), "--json"],
+            tmp / "logs-l04",
+        )
+        handles = [out_h, err_h]
+        port, wait_reason = wait_for_signal_port(binary, lab_a, "lab-a", proc, err_path)
+        if port is None:
+            return "FAIL", wait_reason, None
+        failures = run_direct_negative_loop(binary, fixture, profiles, tmp / "logs-l04", target, port, True)
+        if failures:
+            return "FAIL", "; ".join(failures)[:800], {"target_connections": target.count}
+        return "PASS", "wrong CA, wrong role, wrong SAN, expired and missing certificate rejected without service information or target connection", {"target_connections": target.count}
+    finally:
+        if proc is not None:
+            stop_listener(binary, lab_a, "lab-a", "foo", proc, handles)
+        target.close()
+
+
+def run_direct_l07(binary: Path | None, fixture: Path | None, tmp: Path, require_cli: bool, args: argparse.Namespace) -> tuple[str, str, Any]:
+    ok, reason = detect_cli(binary)
+    if not ok:
+        return ("FAIL" if require_cli else "SKIP"), reason, None
+    assert binary is not None and fixture is not None
+    profiles = tmp / "profiles-l07"
+    lab_a = make_profile_root(profiles, "lab-bind-zero")
+    failures: list[str] = []
+    proc = None
+    handles: list[Any] = []
+    target = CountingServer()
+    try:
+        proc, _, err_path, out_h, err_h = start_listener(
+            binary, lab_a, "lab-a",
+            ["listen", "foo", "-p", str(target.port), "--signaling", "direct",
+             "--signal-bind", "127.0.0.1:0", "--identity-dir", str(fixture / "listener"), "--json"],
+            tmp / "logs-l07",
+        )
+        handles = [out_h, err_h]
+        port, wait_reason = wait_for_signal_port(binary, lab_a, "lab-a", proc, err_path)
+        if port is None:
+            failures.append(wait_reason)
+        elif port == 0 or not (1 <= port < 65536):
+            failures.append(f"listener did not publish a valid OS-assigned port: {port}")
+        stop_listener(binary, lab_a, "lab-a", "foo", proc, handles)
+        proc = None
+        handles = []
+    finally:
+        if proc is not None:
+            stop_listener(binary, lab_a, "lab-a", "foo", proc, handles)
+        target.close()
+    occupied = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        occupied.bind(("127.0.0.1", 0))
+        occupied.listen(1)
+        occupied_port = occupied.getsockname()[1]
+        occupied_root = make_profile_root(profiles, "lab-occupied")
+        result = run_profile(
+            binary, occupied_root, "lab-a",
+            ["listen", "foo", "-p", str(free_loopback_port()), "--signaling", "direct",
+             "--signal-bind", f"127.0.0.1:{occupied_port}", "--identity-dir", str(fixture / "listener"), "--json"],
+            timeout=10.0,
+        )
+        combined = f"{result['stdout']}\n{result['stderr']}"
+        if result["timed_out"]:
+            failures.append("occupied signaling port caused a hang")
+        elif result["returncode"] == 0:
+            failures.append("occupied signaling port listen succeeded unexpectedly")
+        elif not re.search(r"(ADDRESS_IN_USE|LOCAL_SOCKET_FAILURE|in use|bind)", combined, re.IGNORECASE):
+            failures.append(f"occupied signaling port diagnostic unclear: {first_line(combined)}")
+    finally:
+        occupied.close()
+    if failures:
+        return "FAIL", "; ".join(failures)[:800], None
+    return "PASS", "port zero publishes the actual assigned port; occupied signaling port fails predictably", {"assigned_port": port, "occupied_port": occupied_port}
+
+
+def run_mdns(binary: Path | None, fixture: Path | None, tmp: Path, require_cli: bool, args: argparse.Namespace) -> tuple[str, str, Any]:
+    preflight_out = tmp / "mdns-preflight.json"
+    preflight_cmd = [sys.executable, str(MDNS_PREFLIGHT), "--out", str(preflight_out)]
+    if os.environ.get("MXCAT_MDNS_INTERFACE"):
+        preflight_cmd += ["--interface", os.environ["MXCAT_MDNS_INTERFACE"]]
+    run_cmd(preflight_cmd, timeout=15.0)
+    preflight: dict[str, Any] = {}
+    if preflight_out.is_file():
+        try:
+            preflight = json.loads(preflight_out.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            preflight = {}
+    ok, reason = detect_mdns_cli(binary)
+    if not ok:
+        return ("FAIL" if require_cli else "SKIP"), f"{reason}; preflight: {preflight.get('reason', 'unknown')}", preflight
+    if not preflight.get("available"):
+        return "SKIP", f"mDNS socket/interface unavailable: {preflight.get('reason', 'unknown')}", preflight
+    assert binary is not None and fixture is not None
+    selected = preflight.get("selected") or {}
+    interface = selected.get("interface")
+    if not interface:
+        return "SKIP", "mDNS preflight did not select an interface", preflight
+    profiles = tmp / "profiles-mdns"
+    lab_a = make_profile_root(profiles, "lab-a")
+    lab_b = make_profile_root(profiles, "lab-b")
+    target = CountingServer()
+    proc = None
+    handles: list[Any] = []
+    failures: list[str] = []
+    try:
+        proc, _, err_path, out_h, err_h = start_listener(
+            binary, lab_a, "lab-a",
+            ["listen", "foo", "-p", str(target.port), "--signaling", "mdns",
+             "--signal-interface", interface, "--signal-port", "0",
+             "--identity-dir", str(fixture / "listener"), "--json"],
+            tmp / "logs-mdns",
+        )
+        handles = [out_h, err_h]
+        time.sleep(0.5)
+        if proc.poll() is not None:
+            failures.append(f"mDNS listener exited early: {first_line(err_path.read_text(encoding='utf-8', errors='replace'))}")
+        else:
+            discovery = run_profile(
+                binary, lab_b, "lab-b",
+                ["discover", "foo", "--signaling", "mdns", "--signal-interface", interface,
+                 "--identity-dir", str(fixture / "connector"), "--startup-timeout", "10s", "--json"],
+                timeout=15.0,
+            )
+            combined = f"{discovery['stdout']}\n{discovery['stderr']}"
+            if discovery["returncode"] != 0:
+                failures.append(f"mDNS discovery failed rc={discovery['returncode']}: {first_line(combined)}")
+            if "foo" not in discovery["stdout"] or str(target.port) not in discovery["stdout"]:
+                failures.append("mDNS discovery did not report foo and the configured service port")
+            if target.count != 0:
+                failures.append(f"mDNS discovery opened {target.count} target connection(s)")
+        evidence = {"interface": interface, "interface_ipv4": selected.get("ipv4"), "target_connections": target.count}
+        if failures:
+            return "FAIL", "; ".join(failures)[:800], evidence
+        return "PASS", "interface-scoped mDNS discovery found one trusted service with no target connection", evidence
+    finally:
+        if proc is not None:
+            stop_listener(binary, lab_a, "lab-a", "foo", proc, handles)
+        target.close()
+
+
+def runbook_prereq_b(binary: Path | None) -> tuple[bool, str]:
+    missing: list[str] = []
+    for tool in ("ip", "sudo", "runuser", "curl", "openssl", "python3"):
+        if shutil.which(tool) is None:
+            missing.append(tool)
+    if missing:
+        return False, f"missing tools: {', '.join(missing)}"
+    can_root = os.geteuid() == 0
+    if not can_root:
+        try:
+            sudo = run_cmd(["sudo", "-n", "true"], timeout=5.0)
+            can_root = sudo.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            can_root = False
+    if not can_root:
+        return False, "no sudo/root network namespace privilege"
+    ok, reason = detect_cli(binary)
+    if not ok:
+        return False, reason
+    return True, ""
+
+
+def runbook_prereq_c(binary: Path | None) -> tuple[bool, str]:
+    if shutil.which("podman") is None:
+        return False, "Podman is not installed"
+    ok, reason = detect_cli(binary)
+    if not ok:
+        return False, reason
+    for name in ("MXCAT_LOCAL_SIGNALING_TEST_IMAGE", "MXCAT_LOCAL_SIGNALING_TARGET_IMAGE"):
+        value = os.environ.get(name, "")
+        if "@sha256:" not in value:
+            return False, f"{name} is unset or not pinned to an image digest"
+    return True, ""
+
+
+def run_runbook_b(binary: Path | None, fixture: Path | None, tmp: Path, require_cli: bool, args: argparse.Namespace) -> tuple[str, str, Any]:
+    enabled = args.enable_privileged or os.environ.get("MXCAT_RUN_LOCAL_SIGNALING_NETNS") == "1"
+    if not enabled:
+        return "SKIP", "isolated network-namespace runner not enabled; set MXCAT_RUN_LOCAL_SIGNALING_NETNS=1 on an approved disposable Linux VM/runner with sudo, iproute2 and util-linux", None
+    ok, reason = runbook_prereq_b(binary)
+    if not ok:
+        return "SKIP", f"Runbook B prerequisites unavailable: {reason}", None
+    existing: list[str] = []
+    try:
+        listed = run_cmd(["ip", "netns", "list"], timeout=5.0)
+        names = {line.split()[0] for line in listed.stdout.splitlines() if line.strip()}
+        existing = sorted(names & {"mx-l", "mx-c", "mx-t", "mx-d"})
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    if existing:
+        return "SKIP", f"reserved Runbook B namespaces already exist: {', '.join(existing)}", None
+    return "SKIP", "Runbook B operator lab sequence requires the exact commands in test-matrix.json on the isolated runner; this infrastructure commit preflights and records SKIP", None
+
+
+def run_runbook_c(binary: Path | None, fixture: Path | None, tmp: Path, require_cli: bool, args: argparse.Namespace) -> tuple[str, str, Any]:
+    enabled = args.enable_podman or os.environ.get("MXCAT_RUN_LOCAL_SIGNALING_PODMAN") == "1"
+    if not enabled:
+        return "SKIP", "rootless Podman container job not enabled; set MXCAT_RUN_LOCAL_SIGNALING_PODMAN=1 with preloaded pinned image digests on an isolated runner", None
+    ok, reason = runbook_prereq_c(binary)
+    if not ok:
+        return "SKIP", f"Runbook C prerequisites unavailable: {reason}", None
+    return "SKIP", "Runbook C operator lab sequence requires the exact commands in test-matrix.json on the isolated runner; this infrastructure commit preflights and records SKIP", None
+
+
+def dispatch(case: dict[str, Any], args: argparse.Namespace, fixture: Path | None, tmp: Path) -> dict[str, Any]:
+    runner = case.get("runner", "pending")
+    binary = args.bin.resolve() if args.bin else None
+    if runner == "pending":
+        reason = case.get("pending_reason", "not executed in this infrastructure run")
+        existing = case.get("existing_evidence")
+        evidence = {"existing_evidence": existing} if existing else None
+        return result_for(case, "SKIP", reason, evidence)
+    handlers: dict[str, Callable[[Path | None, Path | None, Path, bool, argparse.Namespace], tuple[str, str, Any]]] = {
+        "fixture": run_fixture,
+        "a1": run_a1,
+        "off1": run_off1,
+        "direct_a2": run_direct_a2,
+        "direct_l01": run_direct_l01,
+        "direct_l04": run_direct_l04,
+        "direct_l07": run_direct_l07,
+        "mdns": run_mdns,
+        "runbook_b": run_runbook_b,
+        "runbook_c": run_runbook_c,
+    }
+    handler = handlers.get(runner)
+    if handler is None:
+        return result_for(case, "SKIP", f"no runner implementation for {runner}", None)
+    try:
+        status, reason, evidence = handler(binary if runner != "off1" else binary, fixture, tmp, args.require_cli, args)
+    except Exception as exc:  # noqa: BLE001
+        return result_for(case, "FAIL", f"runner exception: {type(exc).__name__}: {exc}", None)
+    return result_for(case, status, reason, evidence)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bin", type=Path, help="feature-on mxcat binary for direct/mDNS checks")
+    parser.add_argument("--bin-off", type=Path, help="feature-off mxcat binary for OFF1 checks")
+    parser.add_argument("--fixture", type=Path, help="use an existing disposable fixture instead of generating one")
+    parser.add_argument("--suite", choices=sorted(SUITES), default="base", help="test suite to run")
+    parser.add_argument("--case", action="append", help="run one case id (repeatable; B or C selects the runbook cases)")
+    parser.add_argument("--out", type=Path, help="write sanitized JSON results")
+    parser.add_argument("--require-cli", action="store_true", help="treat missing local-signaling CLI flags as FAIL instead of SKIP")
+    parser.add_argument("--enable-privileged", action="store_true", help="enable Runbook B preflight on an approved isolated runner")
+    parser.add_argument("--enable-podman", action="store_true", help="enable Runbook C preflight on an approved isolated runner")
+    parser.add_argument("--feature-set", default="auto", help="recorded feature set label")
+    parser.add_argument("--keep-temp", action="store_true", help="keep the temporary working directory for inspection")
+    parser.add_argument("--list", action="store_true", help="list planned cases and exit")
+    parser.add_argument("--dry-run", action="store_true", help="print selected cases without executing them")
+    args = parser.parse_args()
+
+    plan = json.loads(PLAN_PATH.read_text(encoding="utf-8"))
+    all_ids = [case["id"] for case in plan["cases"]]
+    SUITES["all"] = list(all_ids)
+    if args.case:
+        selected_ids: list[str] = []
+        for raw in args.case:
+            if raw == "B":
+                selected_ids.extend([cid for cid in all_ids if cid.startswith("B")])
+            elif raw == "C":
+                selected_ids.extend([cid for cid in all_ids if cid.startswith("C")])
+            elif raw in all_ids:
+                selected_ids.append(raw)
+            else:
+                parser.error(f"unknown case id: {raw}")
+    else:
+        selected_ids = list(SUITES[args.suite])
+    selected_ids = [cid for cid in all_ids if cid in set(selected_ids)]
+    cases = [case_entry(plan, cid) for cid in selected_ids]
+
+    if args.list:
+        for case in cases:
+            print(f"{case['id']}\t{case.get('runner', 'pending')}\t{case['title']}")
+            for syntax in case.get("syntax", []):
+                print(f"  $ {syntax}")
+        return 0
+    if args.dry_run:
+        print(f"dry-run: suite={args.suite} cases={','.join(selected_ids)}")
+        for case in cases:
+            print(f"dry-run: {case['id']} runner={case.get('runner', 'pending')} spec={case['spec']}")
+        return 0
+
+    feature_set = args.feature_set
+    if feature_set == "auto":
+        ok, _ = detect_cli(args.bin)
+        feature_set = "local-signaling (probed)" if ok else "default-features or feature-on binary without --signaling"
+
+    tmp = Path(tempfile.mkdtemp(prefix="mxcat-local-matrix-"))
+    os.chmod(tmp, 0o700)
+    fixture: Path | None = None
+    generated_fixture: Path | None = None
+    results: list[dict[str, Any]] = []
+    cleanup_code = 0
+    try:
+        if args.fixture:
+            fixture = args.fixture.resolve()
+            if not fixture.is_dir():
+                print(f"error: fixture directory not found: {fixture}", file=sys.stderr)
+                return 2
+        else:
+            needs_fixture = any(case.get("id") in {
+                "A2", "L01", "L04", "L07", "MDNS", "OFF1"
+            } for case in cases)
+            if needs_fixture:
+                generated_fixture = tmp / "fixture"
+                generated = run_cmd(
+                    [str(GENERATOR), "--out", str(generated_fixture)],
+                    timeout=60.0,
+                )
+                if generated.returncode != 0:
+                    print(f"error: fixture generation failed: {first_line(generated.stderr or generated.stdout)}", file=sys.stderr)
+                    return 1
+                fixture = generated_fixture
+
+        for case in cases:
+            result = dispatch(case, args, fixture, tmp)
+            results.append(result)
+            if result["status"] == "PASS":
+                print(f"PASS: {result['case']} - {result['reason']}")
+            elif result["status"] == "FAIL":
+                print(f"FAIL: {result['case']} - {result['reason']}", file=sys.stderr)
+            else:
+                print(f"SKIP: {result['case']} - {result['reason']}")
+
+        counts = {status: sum(1 for item in results if item["status"] == status) for status in ("PASS", "FAIL", "SKIP")}
+        report = {
+            "schema": 1,
+            "suite": args.suite,
+            "selected_cases": selected_ids,
+            "summary": counts,
+            "binary_revision": git_revision(),
+            "feature_set": feature_set,
+            "os": platform.platform(),
+            "tool_versions": tool_versions(),
+            "host_capability_facts": plan.get("host_capability_facts", {}),
+            "results": results,
+        }
+        if args.out:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        print(f"SUMMARY: PASS={counts['PASS']} FAIL={counts['FAIL']} SKIP={counts['SKIP']}")
+        cleanup_code = 1 if counts["FAIL"] else 0
+        return cleanup_code
+    finally:
+        if generated_fixture is not None:
+            try:
+                run_cmd([str(CLEANUP), str(generated_fixture)], timeout=20.0)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        if args.keep_temp:
+            print(f"kept temporary directory: {tmp}", file=sys.stderr)
+        else:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

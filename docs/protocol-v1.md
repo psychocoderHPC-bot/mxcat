@@ -7,7 +7,7 @@ This document specifies the mxcat v1 control and TCP framing contract and record
 
 ## Implementation status
 
-The `mxcat-protocol` crate implements validated service message types, the separate enrollment message family, SDP inline/fragment validation and reassembly, DTLS fingerprint validation, the binary WebRTC DataChannel frame codec, credit accounting, bounded limits, and JSON/frame fixtures. `mxcat-core`, `mxcat-tcp`, `mxcat-rtc`, `mxcat-runtime`, and `mxcat-matrix` implement the deterministic state machine, stream/session forwarding with half-close and credit, the WebRTC adapter with loopback and negative-DTLS tests, runtime loopback E2E forwarding, the single filtered sync loop with fail-closed privacy guard and control-plane sync events, explicit homeserver override, automatic OAuth refresh scheduling, pre-expiry TURN refresh scheduling, unified encrypted enrollment transport with remote approver flow and `audit.json`, credential/restore serialization, strict-isolation and pre-gathering disclosure gates, suspend-aware timers, and authenticated Matrix signaling envelopes. Final I24 automated validation at main commit `e3a502501b97b4d4ba779aaa34e4b638cb9e0688` (tree `bfcb5e7e1099684400ba04c22e33b14562576aea`) recorded `hal` workspace default 528 passed/0 failed/5 ignored and all-features 529/0/5, runtime 206/0/1, matrix 59 passed/4 ignored, rtc 44, cli 54, tcp 64, core 52, and protocol 49; `fwk394` `--skip e15` recorded 527/0/5 and the full run 478/1/5 with only the known IPv6-disabled failure. See [Testing and verification](testing.md).
+The `mxcat-protocol` crate implements validated service message types, the separate enrollment message family, SDP inline/fragment validation and reassembly, DTLS fingerprint validation, the binary WebRTC DataChannel frame codec, credit accounting, bounded limits, JSON/frame fixtures, and the local direct signaling message/frame contract. `mxcat-core`, `mxcat-tcp`, `mxcat-rtc`, `mxcat-runtime`, and `mxcat-matrix` implement the deterministic state machine, stream/session forwarding with half-close and credit, the WebRTC adapter with loopback and negative-DTLS tests, runtime loopback E2E forwarding, the single filtered sync loop with fail-closed privacy guard and control-plane sync events, explicit homeserver override, automatic OAuth refresh scheduling, pre-expiry TURN refresh scheduling, unified encrypted enrollment transport with remote approver flow and `audit.json`, credential/restore serialization, strict-isolation and pre-gathering disclosure gates, suspend-aware timers, and authenticated Matrix signaling envelopes. `mxcat-local` implements feature-gated local direct mTLS transport and an optional Linux mDNS adapter; local CLI/runtime integration remains pending. Final I24 automated validation at main commit `e3a502501b97b4d4ba779aaa34e4b638cb9e0688` (tree `bfcb5e7e1099684400ba04c22e33b14562576aea`) recorded `hal` workspace default 528 passed/0 failed/5 ignored and all-features 529/0/5, runtime 206/0/1, matrix 59 passed/4 ignored, rtc 44, cli 54, tcp 64, core 52, and protocol 49; `fwk394` `--skip e15` recorded 527/0/5 and the full run 478/1/5 with only the known IPv6-disabled failure. See [Testing and verification](testing.md).
 
 Live device-code Matrix login, Element SAS verification, mutual trust, and TURN-relayed listen/connect transfers (small HTTP, 64 MiB, and concurrent 8 MiB downloads) were verified on the earlier T12f/T13d live-test stack; T14 onward is covered by automated validation only, and final-binary live smoke is blocked by a locked local profile and deferred by the user. Real-account filtered sync request shape and server enforcement, live encrypted enrollment delivery, live OAuth refresh/revocation, live TURN expiry/refresh and relay-only, public STUN direct traversal, controlled STUN/TURN lab, live interactive disclosure, live systemd user manager, two-host/one-hour performance, release tag/publication, and Android app behavior remain unverified in this environment. Known live gaps:
 
@@ -27,6 +27,25 @@ Protocol v1 uses the fixed application-owned reverse-DNS event namespace `de.hzd
 - Control payloads are limited to 16 KiB before encryption. SDP is limited to 64 KiB total. A larger-than-single-message SDP uses at most eight numbered fragments of at most 12 KiB raw each with a common transfer ID, part count, and SHA-256 digest. Verify limits before allocation, assemble once per session within the handshake deadline, and reject conflicting duplicates.
 - Cap candidate count at 64 per peer per generation and enforce a separate maximum on the final encrypted request. Report provider size errors. Never send TCP data through Matrix.
 - The runtime owns one filtered classic sync loop per live profile, installs protocol/enrollment and device-list subscriptions before the first sync, revalidates the canonical room/presence/account-data exclusion on every request (including restart and reconnect), backs off transient failures, refreshes trust on restore/device changes, and emits control-plane events that stop new admissions and bound the sync-failure grace period. The privacy guard poisons the session on room, presence, or account-data content; deterministic local harness tests verify that matrix-sdk 0.21 persists the sync token, room metadata, and `m.room.name` in SQLite before to-device callbacks and before the post-sync guard rejects and poisons, so hostile room content/metadata reaches SDK SQLite before it can be rejected; live server/store inspection and the restart timeline remain pending, and a dedicated account without rooms is recommended. This is data minimization, not a server permission boundary; live homeserver behavior remains unverified.
+
+## Local direct signaling wire (pending CLI integration)
+
+Matrix-free direct signaling uses one mutually authenticated TLS stream per
+connector attempt with ALPN `mxcat-signal/1` and four-byte big-endian
+length-prefixed UTF-8 JSON frames. The frame ceiling is 32 KiB and is checked
+before body allocation; the logical envelope ceiling remains 16 KiB. The
+local `LocalMessage` contract mirrors discovery, offer, reserve, busy/reject,
+grant, SDP offer/answer, ICE candidates/done, cancel, and close semantics
+without a Matrix recipient device identifier; unknown fields including a
+Matrix `to` field are rejected. Local grants use the `local-mtls-v1`
+authorization method, which is distinct from Matrix `device-v1`; reserved
+TOTP identifiers remain rejected. SDP fragmentation and candidate limits match
+the protocol v1 limits, and incremental decoders handle partial reads while
+rejecting zero-length, oversized, truncated, malformed, and wrong-role frames.
+`mxcat-protocol` and `mxcat-local` implement and test this wire contract; the
+`mxcat-cli` `--signaling` options and runtime wiring using it remain pending.
+See [Local signaling](local-signaling.md) for identity, ALPN, exposure, and
+runbook details.
 
 ## Common event fields
 
@@ -297,6 +316,7 @@ Limits count application queues separately from stack buffering. At 32 streams, 
 - Unknown required message types fail closed. `AUTH_CHALLENGE`, `AUTH_RESPONSE`, and `AUTH_DENIED` are reserved as critical types. Never downgrade methods or fall back to plaintext, rooms, or another crypto implementation.
 - The service event namespace is the fixed application-owned reverse-DNS value `de.hzdr.mxcat.v1` (`de.hzdr.mxcat.v1.signal` and `de.hzdr.mxcat.v1.enrollment`). It is not user-configurable; changing it is wire-incompatible and requires a protocol major version bump or explicit compatibility handling.
 - CLI option spellings and ordering are a separate contract from the wire protocol. There is no compatibility alias required for the old two-positional CLI before release.
+- Local direct signaling is a separate transport and authorization method (`local-mtls-v1`, ALPN `mxcat-signal/1`) for explicit local modes. It does not change Matrix event schemas, the fixed Matrix event namespace, or Matrix approval rules; local CLI/runtime integration remains pending.
 - Matrix SDK changes in the experimental custom to-device send API are adapter maintenance; a change must never trigger plaintext delivery, room fallback, or a second crypto implementation. Reject changing backend pins unless the lock, policy gates, and compatibility tests rerun.
 
 ## Synthetic traces

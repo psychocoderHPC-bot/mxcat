@@ -1,0 +1,87 @@
+<!--
+SPDX-FileCopyrightText: 2026 mxcat contributors
+SPDX-License-Identifier: MPL-2.0
+-->
+
+# Local signaling examples
+
+These examples describe the Matrix-free local signaling test modes from
+`signaling.md`. They use only synthetic identities,
+service names, and isolated lab addresses; never point them at real accounts,
+production keys, or a personal LAN.
+
+## Status
+
+`mxcat-core`, `mxcat-protocol`, `mxcat-local`, and `mxcat-rtc` implement the
+local signaling specification types, identities, mutual TLS transport,
+bounded framing, direct listener/client, optional mDNS adapter, and strict
+local ICE policy. The `mxcat-cli` `--signaling` options and runtime wiring are
+still pending separate integration. The commands below are the target syntax
+from the specification and are not available in the current default binary;
+the default build rejects them because the feature is absent. See
+[`docs/local-signaling.md`](../../docs/local-signaling.md) for the complete
+matrix, limitations, and certificate lifecycle.
+
+## Disposable identities
+
+Generate a one-day fixture outside the repository and keep the printed path in
+`LAB`:
+
+```bash
+tests/local-signaling/generate-fixture.sh --out /tmp/mxcat-local-example
+export LAB=/tmp/mxcat-local-example
+```
+
+Each identity directory is `0700`, `key.pem` is `0600`, and the CA private
+key is removed after issuance. Remove the fixture when done:
+
+```bash
+tests/local-signaling/cleanup-fixture.sh "$LAB"
+```
+
+## Direct loopback discovery (pending CLI integration)
+
+The listener below is discovery-only: it has no `--ice-interface`, so it can
+answer discovery but reserves no WebRTC session and returns
+`ICE_INTERFACE_REQUIRED` when a connector tries to reserve.
+
+```bash
+# Terminal A, feature-on test binary
+mxcat --profile lab-a listen foo -p 18080 \
+  --signaling direct --signal-bind 127.0.0.1:19000 \
+  --identity-dir "$LAB/listener"
+```
+
+```bash
+# Terminal B, feature-on test binary
+mxcat --profile lab-b discover foo \
+  --signaling direct --peer 127.0.0.1:19000 \
+  --identity-dir "$LAB/connector" --json
+```
+
+Use separate `--profile` names and separate `XDG_RUNTIME_DIR`/state roots per
+peer. Loopback direct discovery tests authentication, framing, and discovery;
+it does not certify a real WebRTC path because RFC 8445 excludes loopback ICE
+candidates.
+
+## mDNS (pending CLI integration)
+
+mDNS needs an eligible multicast-capable private IPv4 interface and a usable
+interface-scoped multicast socket:
+
+```bash
+mxcat --profile lab-a listen foo -p 18080 \
+  --signaling mdns --signal-interface eth0 --signal-port 0 \
+  --identity-dir "$LAB/listener"
+```
+
+```bash
+mxcat --profile lab-b discover foo \
+  --signaling mdns --signal-interface eth0 \
+  --identity-dir "$LAB/connector" --startup-timeout 15s --json
+```
+
+If interface-scoped socket sharing or Avahi coexistence cannot be guaranteed,
+use explicit direct mode with `--peer IP:PORT`. See
+[`docs/local-signaling.md`](../../docs/local-signaling.md) for exposure,
+trust-root, and troubleshooting notes.
