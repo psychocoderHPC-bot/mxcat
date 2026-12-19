@@ -207,7 +207,16 @@ pub enum EngineCommand {
         /// Discovery timeout in milliseconds.
         discovery_timeout_ms: Option<u64>,
     },
-    /// Perform remote logout attempt.
+    /// Clear and erase the profile session, credentials and remote session.
+    ///
+    /// Engine contract ([`EngineHandler::handle_command`]): the engine must
+    /// serialize credential clearing under its credential lock, clear the
+    /// local session and delete encrypted credentials fail-closed (writing the
+    /// durable revocation marker and poisoning approvals if deletion or marker
+    /// persistence fails), and only then attempt remote logout for the exact
+    /// cleared backend session so a concurrent fresh login is never logged
+    /// out. The daemon cancels jobs and delegates this command unchanged; it
+    /// must not delete credentials itself after the engine returns.
     Logout,
     /// Offline/network doctor checks.
     Doctor {
@@ -291,6 +300,18 @@ pub trait EngineHandler: Send + Sync + 'static {
     }
 
     /// Handle a non-job command.
+    ///
+    /// Credential/session mutation events are owned by the engine handler:
+    /// `EngineCommand::Logout` (and fail-closed credential clears triggered by
+    /// login/refresh/unlock) must clear the local session, delete stored
+    /// credentials fail-closed, persist a durable revocation marker when
+    /// deletion fails, and guard remote logout against concurrent credential
+    /// or backend-session replacement. The daemon cancels connection jobs for
+    /// `Logout` and then delegates this method without performing its own
+    /// credential deletion or marker writes. Custom or test [`EngineHandler`]
+    /// implementations must uphold the same fail-closed contract or explicitly
+    /// document their test-only behavior; the daemon does not enforce it on
+    /// their behalf.
     fn handle_command<'a>(
         &'a self,
         ctx: &'a EngineContext,

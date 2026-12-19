@@ -18,12 +18,12 @@ use mxcat_protocol::{EnrollmentMessage, Message};
 use mxcat_runtime::engine::backend::BackendFuture;
 use mxcat_runtime::{
     ApprovalState, CREDENTIALS_SCHEMA_VERSION, ConnectRequest, DaemonConfig, DirectoryDevice,
-    EngineCommand, EngineContext, EngineError, EngineHandler, IcePolicyWire, IpFamilyWire,
-    IpcClient, IpcRequest, IpcResult, ListenRequest, ListenerModeWire, LoginConfirmation,
-    LoginPollOutcome, LoginStart, LoginStartRequest, MatrixBackend, OwnIdentity, ProfilePaths,
-    ProfileStateStore, RefreshOutcome, RestoreSessionRequest, RuntimeEngine, SecretText,
-    SharedBackend, StateStore, StoreError, StoredCredentials, TurnModeWire, UnavailableRtcBackend,
-    UnlockablePassphraseKeyProvider, read_frame_bytes, write_frame_body,
+    EngineCommand, EngineContext, EngineError, EngineHandler, IcePolicyWire, InstalledSession,
+    IpFamilyWire, IpcClient, IpcRequest, IpcResult, ListenRequest, ListenerModeWire,
+    LoginConfirmation, LoginPollOutcome, LoginStart, LoginStartRequest, MatrixBackend, OwnIdentity,
+    ProfilePaths, ProfileStateStore, RefreshOutcome, RestoreSessionRequest, RuntimeEngine,
+    SecretText, SharedBackend, StateStore, StoreError, StoredCredentials, TurnModeWire,
+    UnavailableRtcBackend, UnlockablePassphraseKeyProvider, read_frame_bytes, write_frame_body,
 };
 use tokio::sync::Barrier;
 use tokio_util::sync::CancellationToken;
@@ -126,6 +126,9 @@ struct MockState {
     start_expires_ms: u64,
     refresh_delay_ms: u64,
     live_identity: Option<OwnIdentity>,
+    live_generation: u64,
+    next_generation: u64,
+    expected_device: String,
 }
 
 struct MockLoginBackend {
@@ -155,6 +158,9 @@ impl MockLoginBackend {
                 start_expires_ms: 60_000,
                 refresh_delay_ms: 0,
                 live_identity: None,
+                live_generation: 0,
+                next_generation: 0,
+                expected_device: "DEV-NEW".to_owned(),
             }),
         }
     }
@@ -189,6 +195,10 @@ impl MockLoginBackend {
 
     fn set_directory_devices(&self, devices: Vec<DirectoryDevice>) {
         self.state.lock().unwrap().directory_devices = devices;
+    }
+
+    fn set_expected_device(&self, device: &str) {
+        self.state.lock().unwrap().expected_device = device.to_owned();
     }
 
     fn fail_next_restore_login_required(&self, message: &str) {
@@ -233,6 +243,10 @@ impl MockLoginBackend {
         self.state.lock().unwrap().discard_calls
     }
 
+    fn logout_calls(&self) -> usize {
+        self.state.lock().unwrap().logout_calls
+    }
+
     fn approvals_synced(&self) -> Vec<ApprovalState> {
         self.state.lock().unwrap().synced_approvals.clone()
     }
@@ -270,7 +284,7 @@ impl MatrixBackend for MockLoginBackend {
                     user_code: Some("ABCD-1234".to_owned()),
                     interval_ms: Some(1_000),
                     expires_in_ms: Some(guard.start_expires_ms),
-                    expected_device: Some("DEV-NEW".to_owned()),
+                    expected_device: Some(guard.expected_device.clone()),
                     homeserver: Some(homeserver),
                 }),
                 MockStartMode::BrowserPkce => Ok(LoginStart {
@@ -298,14 +312,15 @@ impl MatrixBackend for MockLoginBackend {
         Box::pin(async move {
             let mut guard = self.state.lock().unwrap();
             guard.poll_calls += 1;
-            let outcome = guard
+            let mut outcome = guard
                 .outcomes
                 .pop_front()
                 .unwrap_or(LoginPollOutcome::Pending);
             if let LoginPollOutcome::Success {
                 confirmation,
                 credentials,
-            } = &outcome
+                session,
+            } = &mut outcome
                 && !confirmation.is_guest
                 && guard
                     .start_requests
@@ -313,11 +328,18 @@ impl MatrixBackend for MockLoginBackend {
                     .is_some_and(|start| start.user == confirmation.user_id)
                 && credentials.device_id == confirmation.device_id
             {
-                guard.live_identity = Some(OwnIdentity {
+                guard.next_generation += 1;
+                guard.live_generation = guard.next_generation;
+                let identity = OwnIdentity {
                     user_id: confirmation.user_id.clone(),
                     device_id: confirmation.device_id.clone(),
                     device_key: Some("curve-key-DEV-NEW".to_owned()),
-                });
+                };
+                guard.live_identity = Some(identity.clone());
+                *session = InstalledSession {
+                    identity,
+                    generation: guard.live_generation,
+                };
             }
             Ok(outcome)
         })
@@ -333,9 +355,9 @@ impl MatrixBackend for MockLoginBackend {
     fn restore_session<'a>(
         &'a self,
         request: RestoreSessionRequest,
-    ) -> BackendFuture<'a, Option<OwnIdentity>> {
+    ) -> BackendFuture<'a, Option<InstalledSession>> {
         Box::pin(async move {
-            let gate = {
+            let (gate, previous_generation) = {
                 let mut guard = self.state.lock().unwrap();
                 if let Some(message) = guard.restore_failures.pop_front() {
                     return Err(EngineError::LoginRequired(message));
@@ -348,18 +370,33 @@ impl MatrixBackend for MockLoginBackend {
                     passphrase_present: request.passphrase.is_some(),
                     state_dir_present: request.state_dir.is_some(),
                 });
-                guard.restore_gates.pop_front()
+                let previous = guard.live_identity.as_ref().map(|_| guard.live_generation);
+                (guard.restore_gates.pop_front(), previous)
             };
             if let Some(gate) = gate {
                 gate.block().await;
+            }
+            let mut guard = self.state.lock().unwrap();
+            let current = guard.live_identity.as_ref().map(|_| guard.live_generation);
+            if let Some(current) = current
+                && previous_generation != Some(current)
+            {
+                return Err(EngineError::Busy(
+                    "Matrix session changed during restore; retry".into(),
+                ));
             }
             let identity = OwnIdentity {
                 user_id: request.credentials.user_id.clone(),
                 device_id: request.credentials.device_id.clone(),
                 device_key: Some(format!("curve-key-{}", request.credentials.device_id)),
             };
-            self.state.lock().unwrap().live_identity = Some(identity.clone());
-            Ok(Some(identity))
+            guard.next_generation += 1;
+            guard.live_generation = guard.next_generation;
+            guard.live_identity = Some(identity.clone());
+            Ok(Some(InstalledSession {
+                identity,
+                generation: guard.live_generation,
+            }))
         })
     }
 
@@ -390,11 +427,16 @@ impl MatrixBackend for MockLoginBackend {
             let mut guard = self.state.lock().unwrap();
             match &outcome {
                 RefreshOutcome::Refreshed { confirmation, .. } => {
-                    guard.live_identity = Some(OwnIdentity {
-                        user_id: confirmation.user_id.clone(),
-                        device_id: confirmation.device_id.clone(),
-                        device_key: Some("curve-key-refreshed".to_owned()),
-                    });
+                    if guard.live_identity.as_ref().is_some_and(|identity| {
+                        identity.user_id == confirmation.user_id
+                            && identity.device_id == confirmation.device_id
+                    }) {
+                        guard.live_identity = Some(OwnIdentity {
+                            user_id: confirmation.user_id.clone(),
+                            device_id: confirmation.device_id.clone(),
+                            device_key: Some("curve-key-refreshed".to_owned()),
+                        });
+                    }
                 }
                 RefreshOutcome::Terminal { .. } => {
                     guard.live_identity = None;
@@ -451,12 +493,47 @@ impl MatrixBackend for MockLoginBackend {
         })
     }
 
-    fn discard_session<'a>(&'a self, identity: &'a OwnIdentity) -> BackendFuture<'a, ()> {
+    fn logout_session<'a>(&'a self, expected: &'a InstalledSession) -> BackendFuture<'a, bool> {
         Box::pin(async move {
             let mut guard = self.state.lock().unwrap();
-            if guard.live_identity.as_ref().is_some_and(|live| {
-                live.user_id == identity.user_id && live.device_id == identity.device_id
-            }) {
+            let matches = guard.live_identity.as_ref().is_some_and(|live| {
+                InstalledSession {
+                    identity: live.clone(),
+                    generation: guard.live_generation,
+                }
+                .matches(expected)
+            });
+            if !matches {
+                return Ok(false);
+            }
+            guard.logout_calls += 1;
+            guard.live_identity = None;
+            Ok(true)
+        })
+    }
+
+    fn live_session(&self) -> Option<InstalledSession> {
+        let guard = self.state.lock().unwrap();
+        guard
+            .live_identity
+            .clone()
+            .map(|identity| InstalledSession {
+                identity,
+                generation: guard.live_generation,
+            })
+    }
+
+    fn discard_session<'a>(&'a self, session: &'a InstalledSession) -> BackendFuture<'a, ()> {
+        Box::pin(async move {
+            let mut guard = self.state.lock().unwrap();
+            let matches = guard.live_identity.as_ref().is_some_and(|live| {
+                InstalledSession {
+                    identity: live.clone(),
+                    generation: guard.live_generation,
+                }
+                .matches(session)
+            });
+            if matches {
                 guard.live_identity = None;
                 guard.discard_calls += 1;
             }
@@ -530,6 +607,14 @@ fn success_outcome(user: &str, device: &str, homeserver: &str, token: &str) -> L
             )),
             access_token_expires_at_ms: None,
             saved_at_ms: 0,
+        },
+        session: InstalledSession {
+            identity: OwnIdentity {
+                user_id: user.to_owned(),
+                device_id: device.to_owned(),
+                device_key: Some(format!("curve-key-{device}")),
+            },
+            generation: 0,
         },
     }
 }
@@ -1324,6 +1409,14 @@ async fn device_code_denial_expiry_cancel_and_mismatch_leave_no_session() {
             oauth_session_json: Some(SecretText::new("{\"guest\":true}")),
             access_token_expires_at_ms: None,
             saved_at_ms: 0,
+        },
+        session: InstalledSession {
+            identity: OwnIdentity {
+                user_id: user.to_owned(),
+                device_id: "DEV-NEW".to_owned(),
+                device_key: Some("curve-key-DEV-NEW".to_owned()),
+            },
+            generation: 0,
         },
     });
     let guest_start = fixture
@@ -2410,6 +2503,7 @@ async fn browser_pkce_mismatch_expiry_and_unsupported_fail_closed() {
 struct SeededFixture {
     env: EngineEnv,
     paths: ProfilePaths,
+    clock: Arc<TestClock>,
     backend: Arc<MockLoginBackend>,
     store: Arc<dyn StateStore>,
     engine: Arc<RuntimeEngine>,
@@ -2469,7 +2563,7 @@ async fn start_seeded_fixture(
     let engine = Arc::new(RuntimeEngine::with_backends_and_clock(
         backend_trait,
         Arc::new(UnavailableRtcBackend),
-        clock,
+        clock.clone(),
     ));
     let cancel = CancellationToken::new();
     let handle = spawn_engine_daemon(
@@ -2483,6 +2577,7 @@ async fn start_seeded_fixture(
     SeededFixture {
         env,
         paths,
+        clock,
         backend,
         store,
         engine,
@@ -3086,4 +3181,286 @@ async fn restore_aborts_and_discards_session_after_concurrent_logout() {
     assert!(backend.own_identity().is_none());
     drop(engine);
     let _ = env;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_duplicate_unlocks_keep_accepted_session_and_reject_noop() {
+    let mut fx = start_seeded_fixture(
+        "duplicate-unlock-session",
+        ApprovalState::empty(),
+        Vec::new(),
+    )
+    .await;
+    let initial = fx.backend.live_session().expect("daemon startup session");
+    let restores_before = fx.backend.state.lock().unwrap().restore_requests.len();
+    let gate = fx.backend.block_next_restore_session();
+    let paths_a = fx.paths.clone();
+    let unlock_a = tokio::spawn(async move {
+        let mut client = ready_client(&paths_a).await;
+        client
+            .call(IpcRequest::Unlock {
+                passphrase: SecretText::new("passphrase"),
+            })
+            .await
+    });
+    assert!(
+        gate.wait_entered(Duration::from_secs(3)).await,
+        "first unlock restore must pause in the backend"
+    );
+    let paths_b = fx.paths.clone();
+    let unlock_b = tokio::spawn(async move {
+        let mut client = ready_client(&paths_b).await;
+        client
+            .call(IpcRequest::Unlock {
+                passphrase: SecretText::new("passphrase"),
+            })
+            .await
+    });
+    assert!(
+        fx.engine
+            .wait_for_session_restore_lock_waiter(Duration::from_secs(3))
+            .await,
+        "second unlock must reach the serialized restore section"
+    );
+    gate.release();
+    let first = unlock_a.await.expect("unlock a join").expect("unlock a");
+    assert!(matches!(first, IpcResult::Unlocked { user: Some(_), .. }));
+    let rejected = unlock_b
+        .await
+        .expect("unlock b join")
+        .expect_err("duplicate unlock must be rejected");
+    assert_eq!(rejected.code, "BUSY");
+    let live = fx
+        .backend
+        .live_session()
+        .expect("accepted unlock backend session must survive");
+    assert_eq!(live.identity.user_id, initial.identity.user_id);
+    assert_eq!(live.identity.device_id, initial.identity.device_id);
+    assert!(live.generation > initial.generation);
+    assert_eq!(
+        fx.backend.state.lock().unwrap().restore_requests.len(),
+        restores_before + 1,
+        "rejected duplicate unlock must not install another backend session"
+    );
+    assert_eq!(fx.backend.discard_calls(), 0);
+    assert_eq!(fx.backend.logout_calls(), 0);
+    match fx.client.call(IpcRequest::Devices).await.expect("devices") {
+        IpcResult::Devices { devices } => assert!(!devices.is_empty()),
+        other => panic!("expected devices, got {other:?}"),
+    }
+    fx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unlock_restore_does_not_overwrite_concurrent_same_device_login() {
+    let mut fx = start_policy_fixture("unlock-same-device-login", false, true).await;
+    assert!(fx.store.is_locked(), "fixture must start locked");
+    let gate = fx.backend.block_next_restore_session();
+    let paths = fx.paths.clone();
+    let unlock_task = tokio::spawn(async move {
+        let mut client = ready_client(&paths).await;
+        client
+            .call(IpcRequest::Unlock {
+                passphrase: SecretText::new("STORE-PASSPHRASE-SECRET-E"),
+            })
+            .await
+    });
+    assert!(
+        gate.wait_entered(Duration::from_secs(3)).await,
+        "unlock restore must pause in the backend"
+    );
+    let user = "@alice:example.org";
+    fx.backend.set_expected_device("DEV1");
+    fx.backend.push_outcome(success_outcome(
+        user,
+        "DEV1",
+        "https://matrix.example.org",
+        "RELOGIN-TOKEN",
+    ));
+    let started = fx
+        .client
+        .call(IpcRequest::Login {
+            user: user.to_owned(),
+            homeserver: None,
+            passphrase: None,
+            strict_isolation: false,
+        })
+        .await
+        .expect("fresh same-device login start");
+    let login_id = match started {
+        IpcResult::LoginStarted {
+            login_id: Some(id), ..
+        } => id,
+        other => panic!("expected LoginStarted, got {other:?}"),
+    };
+    fx.clock.advance(1_000);
+    let completed = fx
+        .client
+        .call(IpcRequest::LoginPoll { login_id })
+        .await
+        .expect("fresh same-device login completion");
+    assert!(matches!(completed, IpcResult::LoginCompleted { .. }));
+    let live_after_login = fx
+        .backend
+        .live_session()
+        .expect("fresh login must install a live backend session");
+    gate.release();
+    let unlock_error = unlock_task
+        .await
+        .expect("unlock join")
+        .expect_err("stale restore must not overwrite the newer same-device login");
+    assert_eq!(unlock_error.code, "BUSY");
+    let live = fx
+        .backend
+        .live_session()
+        .expect("newer same-device login session must survive");
+    assert_eq!(live, live_after_login);
+    assert_eq!(live.identity.device_id, "DEV1");
+    assert_eq!(
+        fx.store
+            .load_credentials()
+            .unwrap()
+            .expect("login credentials persist")
+            .access_token
+            .expose(),
+        "RELOGIN-TOKEN"
+    );
+    assert_eq!(fx.backend.discard_calls(), 0);
+    assert_eq!(fx.backend.logout_calls(), 0);
+    match fx.client.call(IpcRequest::Devices).await.expect("devices") {
+        IpcResult::Devices { devices } => assert!(!devices.is_empty()),
+        other => panic!("expected devices, got {other:?}"),
+    }
+    stop_fixture(fx).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_discard_cannot_kill_newer_same_device_login_or_refresh() {
+    let mut fx = start_seeded_fixture(
+        "stale-discard-same-device",
+        ApprovalState::empty(),
+        Vec::new(),
+    )
+    .await;
+    let initial = fx.backend.live_session().expect("startup live session");
+    let stale = InstalledSession {
+        identity: initial.identity.clone(),
+        generation: initial.generation.wrapping_sub(1),
+    };
+    assert!(
+        !fx.backend
+            .logout_session(&stale)
+            .await
+            .expect("stale guarded logout"),
+        "stale logout must skip a newer same-device session"
+    );
+    fx.backend
+        .discard_session(&stale)
+        .await
+        .expect("stale discard");
+    assert_eq!(fx.backend.live_session(), Some(initial.clone()));
+    assert_eq!(fx.backend.logout_calls(), 0);
+    assert_eq!(fx.backend.discard_calls(), 0);
+
+    fx.backend.push_refresh(RefreshOutcome::Refreshed {
+        confirmation: LoginConfirmation {
+            user_id: "@alice:example.org".into(),
+            device_id: "DEV1".into(),
+            is_guest: false,
+        },
+        credentials: refreshed_credentials("REFRESHED-TOKEN", 20),
+    });
+    let refreshed = fx
+        .engine
+        .refresh_session(&fx.context())
+        .await
+        .expect("same-session refresh");
+    assert_eq!(refreshed.access_token.expose(), "REFRESHED-TOKEN");
+    let after_refresh = fx
+        .backend
+        .live_session()
+        .expect("refresh must keep the live session");
+    assert_eq!(after_refresh.generation, initial.generation);
+    fx.backend
+        .discard_session(&stale)
+        .await
+        .expect("stale discard after refresh");
+    assert!(
+        !fx.backend
+            .logout_session(&stale)
+            .await
+            .expect("stale logout after refresh")
+    );
+    assert!(fx.backend.live_session().is_some());
+    assert_eq!(fx.backend.logout_calls(), 0);
+    assert_eq!(fx.backend.discard_calls(), 0);
+
+    let user = "@alice:example.org";
+    fx.backend.set_expected_device("DEV1");
+    fx.backend.push_outcome(success_outcome(
+        user,
+        "DEV1",
+        "https://matrix.example.org",
+        "RELOGIN-TOKEN",
+    ));
+    let started = fx
+        .client
+        .call(IpcRequest::Login {
+            user: user.to_owned(),
+            homeserver: None,
+            passphrase: None,
+            strict_isolation: false,
+        })
+        .await
+        .expect("same-device re-login start");
+    let login_id = match started {
+        IpcResult::LoginStarted {
+            login_id: Some(id), ..
+        } => id,
+        other => panic!("expected LoginStarted, got {other:?}"),
+    };
+    fx.clock.advance(1_000);
+    let completed = fx
+        .client
+        .call(IpcRequest::LoginPoll { login_id })
+        .await
+        .expect("same-device re-login completion");
+    assert!(matches!(completed, IpcResult::LoginCompleted { .. }));
+    let after_relogin = fx
+        .backend
+        .live_session()
+        .expect("same-device re-login must install a live session");
+    assert_eq!(after_relogin.identity.device_id, "DEV1");
+    assert!(after_relogin.generation > initial.generation);
+    let stale_after_relogin = InstalledSession {
+        identity: initial.identity.clone(),
+        generation: initial.generation,
+    };
+    assert!(
+        !fx.backend
+            .logout_session(&stale_after_relogin)
+            .await
+            .expect("stale logout after re-login")
+    );
+    fx.backend
+        .discard_session(&stale_after_relogin)
+        .await
+        .expect("stale discard after re-login");
+    assert_eq!(fx.backend.live_session(), Some(after_relogin));
+    assert_eq!(fx.backend.logout_calls(), 0);
+    assert_eq!(fx.backend.discard_calls(), 0);
+    assert_eq!(
+        fx.store
+            .load_credentials()
+            .unwrap()
+            .expect("re-login credentials persist")
+            .access_token
+            .expose(),
+        "RELOGIN-TOKEN"
+    );
+    match fx.client.call(IpcRequest::Devices).await.expect("devices") {
+        IpcResult::Devices { devices } => assert!(!devices.is_empty()),
+        other => panic!("expected devices, got {other:?}"),
+    }
+    fx.shutdown().await;
 }

@@ -12,7 +12,7 @@ use mxcat_matrix::identity::{
 };
 use sha2::{Digest, Sha256};
 
-use super::backend::{DirectoryDevice, OwnIdentity};
+use super::backend::{DirectoryDevice, OwnIdentity, SessionGeneration};
 use super::proto::random_hex_16;
 use super::{EngineError, proto::now_ms};
 use crate::ipc::ApprovalRequestInfo;
@@ -122,6 +122,8 @@ pub struct AuthState {
     pub boot_generation: u64,
     /// Live backend identity when available.
     pub own_identity: Option<OwnIdentity>,
+    /// Backend live-session install generation matching `own_identity`.
+    pub own_session_generation: Option<SessionGeneration>,
     /// Pending enrollment requests awaiting approval or decision.
     pub pending_requests: BTreeMap<String, PendingApproval>,
     /// Confirmation prompts received by a requester after a challenge.
@@ -166,6 +168,7 @@ impl AuthState {
             adapter: None,
             boot_generation: now_ms().max(1),
             own_identity: None,
+            own_session_generation: None,
             pending_requests: BTreeMap::new(),
             requester_prompts: BTreeMap::new(),
             closed_requests: BTreeMap::new(),
@@ -254,6 +257,7 @@ impl AuthState {
         self.outgoing_requests.clear();
         self.boot_generation = now_ms().max(1);
         self.own_identity = None;
+        self.own_session_generation = None;
         self.bump_trust_epoch();
         self.restore_complete = true;
         Ok(())
@@ -305,6 +309,7 @@ impl AuthState {
         let had_credentials = self.credentials.take().is_some();
         self.bump_credentials_epoch();
         self.own_identity = None;
+        self.own_session_generation = None;
         self.devices.clear();
         self.adapter = None;
         self.clear_transient_enrollment_state();
