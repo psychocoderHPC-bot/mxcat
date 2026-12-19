@@ -15,6 +15,7 @@ disposable runner.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import platform
@@ -75,6 +76,32 @@ def git_revision() -> str:
     except (OSError, subprocess.TimeoutExpired):
         pass
     return "unknown"
+
+
+def git_tree() -> str:
+    try:
+        result = run_cmd(["git", "-C", str(REPO), "rev-parse", "HEAD^{tree}"], timeout=5.0)
+        if result.returncode == 0:
+            return result.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return "unknown"
+
+
+def binary_sha256(path: Path | None) -> str | None:
+    if path is None:
+        return None
+    resolved = path.resolve()
+    if not resolved.is_file():
+        return None
+    digest = hashlib.sha256()
+    try:
+        with resolved.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+    except OSError:
+        return None
+    return digest.hexdigest()
 
 
 def tool_versions() -> dict[str, str]:
@@ -535,9 +562,13 @@ def run_direct_a2(binary: Path | None, fixture: Path | None, tmp: Path, require_
         )
         combined = f"{reservation['stdout']}\n{reservation['stderr']}"
         if reservation["returncode"] == 0:
-            failures.append("discovery-only listener accepted reservation without ICE interface")
+            failures.append(
+                "connector without --ice-interface connected; expected client validation rejection"
+            )
         if "ICE_INTERFACE_REQUIRED" not in combined:
-            failures.append("reservation rejection did not report ICE_INTERFACE_REQUIRED")
+            failures.append(
+                "connector missing --ice-interface did not report ICE_INTERFACE_REQUIRED in client validation"
+            )
         if target.count != 0:
             failures.append(f"reservation attempt opened {target.count} target connection(s)")
         follow_up = run_profile(
@@ -556,10 +587,12 @@ def run_direct_a2(binary: Path | None, fixture: Path | None, tmp: Path, require_
             "target_connections": target.count,
             "matrix_credentials": 0 if not leaks else len(leaks),
             "discovery_port": port,
+            "reservation_negative": "connector missing --ice-interface rejected with ICE_INTERFACE_REQUIRED by client validation before reservation",
+            "listener_side_reserve_rejection": "covered by crates/mxcat-runtime/tests/local_signaling.rs::local_direct_discovery_only_listener_and_ice_required",
         }
         if failures:
             return "FAIL", "; ".join(failures)[:800], evidence
-        return "PASS", "one trusted service foo advertising the configured port; no target connection; wrong identities rejected; no reservation without ICE interface", evidence
+        return "PASS", "one trusted service foo advertising the configured port; no target connection; wrong identities rejected; connector missing --ice-interface rejected by client validation with ICE_INTERFACE_REQUIRED; listener-side Reserve rejection covered by runtime test", evidence
     finally:
         if proc is not None:
             stop_listener(binary, lab_a, "lab-a", "foo", proc, handles)
@@ -1008,6 +1041,9 @@ def main() -> int:
             "selected_cases": selected_ids,
             "summary": counts,
             "binary_revision": git_revision(),
+            "binary_revision_tree": git_tree(),
+            "binary_sha256": binary_sha256(args.bin),
+            "binary_off_sha256": binary_sha256(args.bin_off),
             "feature_set": feature_set,
             "os": platform.platform(),
             "tool_versions": tool_versions(),

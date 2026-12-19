@@ -1927,21 +1927,121 @@ async fn mdns_lab_subnet_filters_candidates_before_probe_and_keeps_counters() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a multicast-capable private IPv4 interface and working mDNS sockets"]
+async fn mdns_connector_first_listener_appearing_after_half_startup_succeeds() {
+    let _serial = MDNS_TEST_SERIAL.lock().await;
+    let (interface, _interface_ip) = mdns_test_interface();
+    let lab = lab::Lab::new();
+    let env = common::TestEnv::new();
+    let (target_port, target_cancel, target_task) = spawn_echo_target().await;
+    let mut connector_daemon = DaemonHandle::start_production(&env, "mdns-late-connector").await;
+    let downstream_port = free_port();
+    let startup_ms = 2_500;
+    // Both peers omit lab_subnet; discovery must derive the interface subnet.
+    let connect = local_connect(
+        &lab.connector_dir,
+        mdns_spec(
+            &interface,
+            Some(&interface),
+            None,
+            &lab.connector_dir,
+            Some(startup_ms),
+            None,
+        ),
+        Some(format!("127.0.0.1:{downstream_port}")),
+    );
+    let connector_job = accepted_job(
+        connector_daemon
+            .call(IpcRequest::LocalConnect { job: connect })
+            .await,
+    );
+
+    // Listener appears after startup/2 but within the full startup window.
+    tokio::time::sleep(Duration::from_millis(1_600)).await;
+    let mut listener_daemon = DaemonHandle::start_production(&env, "mdns-late-listener").await;
+    let listen_request = LocalListenRequest {
+        name: "foo".into(),
+        target: format!("127.0.0.1:{target_port}"),
+        mode: ListenerModeWire::Exclusive,
+        max_clients: None,
+        heartbeat_ms: 20_000,
+        timeout_ms: 120_000,
+        handshake_timeout_ms: 30_000,
+        ice: host_only(),
+        signaling: mdns_spec(
+            &interface,
+            Some(&interface),
+            Some(0),
+            &lab.listener_dir,
+            None,
+            None,
+        ),
+        authorization_method: None,
+    };
+    let listener_job = accepted_job(
+        listener_daemon
+            .call(IpcRequest::LocalListen {
+                job: listen_request,
+            })
+            .await,
+    );
+    let status = listener_daemon
+        .wait_job(&listener_job, |job| {
+            job.state == "listening" && job.signaling_port.is_some()
+        })
+        .await;
+    assert_eq!(status.signal_interface.as_deref(), Some(interface.as_str()));
+
+    loop {
+        match tokio::time::timeout(Duration::from_secs(9), connector_daemon.client.next_event())
+            .await
+        {
+            Ok(Ok(IpcEvent::Ready { job, .. })) if job == connector_job => break,
+            Ok(Ok(IpcEvent::JobEnded { job, error, .. })) if job == connector_job => {
+                panic!("late-arriving mDNS listener was not reachable: {error:?}");
+            }
+            Ok(Ok(_)) => continue,
+            Ok(Err(error)) => panic!("mDNS connector event error: {error:?}"),
+            Err(_) => panic!("timed out waiting for mDNS connector READY"),
+        }
+    }
+    echo_roundtrip(downstream_port, b"mdns-late-ok").await;
+
+    connector_daemon
+        .call(IpcRequest::Stop {
+            selector: StopSelectorWire::Job {
+                job: connector_job.clone(),
+            },
+        })
+        .await
+        .expect("stop late mDNS connector");
+    connector_daemon.wait_job_gone(&connector_job).await;
+    listener_daemon
+        .call(IpcRequest::Stop {
+            selector: StopSelectorWire::Name { name: "foo".into() },
+        })
+        .await
+        .expect("stop late mDNS listener");
+    listener_daemon.wait_job_gone(&listener_job).await;
+    listener_daemon.shutdown().await;
+    connector_daemon.shutdown().await;
+    target_cancel.cancel();
+    let _ = target_task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn direct_startup_timeout_and_bind_conflict_map_to_typed_errors() {
     let lab = lab::Lab::new();
     let env = common::TestEnv::new();
     let mut daemon = DaemonHandle::start(&env, "local-timeout-bind").await;
 
-    // An endpoint that accepts and immediately closes yields transient connect
+    // An endpoint that is not listening yields transient connection-refused
     // failures until the configured short startup deadline expires.
-    let placeholder = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind placeholder");
-    let placeholder_addr = placeholder.local_addr().expect("placeholder addr");
+    let placeholder_addr = format!("127.0.0.1:{}", free_port());
     let mut signaling = direct_signal(
         false,
         None,
-        Some(placeholder_addr.to_string()),
+        Some(placeholder_addr),
         Some("lo"),
         &lab.connector_dir,
         true,
@@ -1962,7 +2062,6 @@ async fn direct_startup_timeout_and_bind_conflict_map_to_typed_errors() {
     let error = wait_ended_error(&mut daemon.client, Duration::from_secs(3)).await;
     assert_eq!(error.code, "NO_RESPONSE");
     assert!(started.elapsed() < Duration::from_secs(2));
-    drop(placeholder);
 
     // A bind conflict maps to LOCAL_SOCKET_FAILURE instead of retrying forever
     // or leaking a job.

@@ -23,7 +23,7 @@ and `mxcat-design.md` 2.2. The matrix and runbook identifiers used here
 | Core specifications and principals | Implemented | `mxcat-core::signaling` has typed `SignalingSpec`, `DirectSpec`, `MdnsSpec`, endpoint validation, retry/timeout constants, and local ICE-policy resolution. `mxcat-core::local` has validated identity directories, certificate fingerprints, channel proofs, `local-mtls-v1`, verified certificate principals, a local authorizer, and trusted local offers. |
 | Local wire protocol | Implemented | `mxcat-protocol::local` defines `LocalMessage`, `LocalAuthorizationMethod`, ALPN `mxcat-signal/1`, four-byte big-endian length-prefixed frames, and bounded incremental signal-frame decoding. |
 | Direct mTLS transport | Implemented | `mxcat-local` implements identity directory validation, rustls mutual TLS with client/server EKU and SAN checks, bounded frames, `DirectListener`, `DirectClient`, five-second TLS deadline, bounded retry backoff, sessions, revocation by fingerprint, and cleanup. |
-| mDNS adapter | Implemented behind `mdns` | Linux `mxcat-local::mdns` advertises `_mxcat._tcp.local.` with random instance/host labels, TXT `v=1`, actual SRV port, interface scoping, untrusted candidate collection, fresh mTLS probes, ambiguity handling, and read-only Avahi detection. |
+| mDNS adapter | Implemented behind `mdns` | Linux `mxcat-local::mdns` advertises `_mxcat._tcp.local.` with random instance/host labels, TXT `v=1`, actual SRV port, interface scoping, interface-subnet candidate filtering, untrusted candidate collection, fresh mTLS probes with independent handshake deadlines, ambiguity handling, and read-only Avahi/scope diagnostics. |
 | Strict local RTC policy | Implemented | `mxcat-rtc` has host-only, no-STUN/no-TURN/no-relay-only policy, selected-interface UDP binding, local/remote candidate filtering, selected-pair validation, PRFLX detection, and selected-pair evidence. |
 | CLI flags and runtime engine wiring | Implemented behind `local-signaling` | `mxcat-cli` exposes `--signaling`, local endpoint/identity/timeout flags, the `local-signaling` Cargo feature (off by default), local IPC requests, owner-only and observer status/output fields, completions, and man-page entries. `mxcat-runtime` implements local jobs, discovery, configured timings, bounded discovery-only admission, READY redaction, and mandatory `signaling.local.v1`. The default feature-off binary and daemon reject local commands before daemon state. |
 | Test infrastructure | Implemented | `tests/local-signaling/` contains the disposable OpenSSL fixture, mTLS/ALPN self-check, A1 preflight, feature-off rejection harness, mDNS preflight, and structured PASS/FAIL/SKIP runner. |
@@ -167,8 +167,10 @@ TLS uses standard rustls verification with the fixture CA only:
 - The listener verifies the client chain and explicitly checks the connector
   SAN against its `peer-name` list. The verified certificate public-key
   fingerprint (SHA-256 of the SPKI DER) is bound to grants and sessions.
-- Every connection has a five-second TLS handshake deadline within the local
-  startup budget.
+- Every connection has a five-second TLS/mTLS signaling handshake deadline
+  independent of the endpoint-appearance startup budget. `--startup-timeout`
+  bounds discovery/endpoint appearance; once an endpoint appears, its
+  authenticated signaling handshake has its own bounded deadline.
 - Service names, source IP addresses, multicast replies, and timestamps are
   never proof of identity. Authentication completes before a service name is
   sent in mDNS mode and before any service offer is returned.
@@ -280,7 +282,21 @@ a minimal TXT record containing only `v=1`. Service names are not published
 in announcements by default. Browsing is scoped to one selected interface by
 disabling all interfaces in the mDNS daemon and enabling only the chosen
 name. The selected interface must be up, multicast-capable, and carry exactly
-one private or link-local IPv4 address; loopback is not eligible.
+one private or link-local IPv4 address; loopback is not eligible. Production
+full-session RTC policy rejects link-local interface and candidate addresses
+(`mxcat-rtc::network`), so a link-local interface can be used only for
+discovery; full sessions require an RFC 1918 private ICE interface.
+
+The adapter derives the selected interface network and prefix from the
+interface IPv4 netmask (nix `getifaddrs`), never a hardcoded `/24`. When
+`lab_subnet` is configured, it must contain the selected interface address
+and is used for filtering; when `lab_subnet` is omitted, the interface
+network/prefix itself is the default filter. Resolved candidates outside the
+effective subnet are discarded before any TCP/TLS probe or service-name
+exchange. The same derived prefix (or the configured lab subnet) supplies the
+default local and remote RTC candidate subnets, so wider `/16` peers and
+narrower `/30` prefixes follow the actual interface prefix; explicit
+local/remote subnets remain validated against the interface and RTC policy.
 
 Resolved announcements are untrusted. The adapter requires TXT `v=1`, a
 nonzero SRV port, the service type suffix, a `.local.` host, and a permitted
@@ -288,18 +304,28 @@ private non-loopback IPv4 address. It skips local instance/host records,
 deduplicates endpoints, caps candidates at 32, and limits concurrent probes
 to four in the local adapter (core constants cap discovery candidates at 32,
 probes at 8, and trusted offers at 64). Every candidate is authenticated over
-fresh mutual TLS before the exact service name is queried. Untrusted or
-malformed advertisements are ignored; two distinct trusted listeners produce
-`AMBIGUOUS` and select no peer. A cached reply still requires fresh TLS and a
-current listener generation.
+fresh mutual TLS before the exact service name is queried. Discovery and
+endpoint appearance use the full `--startup-timeout` window; probes started
+for candidates announced within that window use an independent five-second
+handshake deadline, and the subsequent authenticated connection/handshake is
+also independent of the discovery deadline. A connector started first can
+therefore reach a listener that appears after half of the startup window.
+Untrusted or malformed advertisements are ignored; two distinct trusted
+listeners produce `AMBIGUOUS` and select no peer. A cached reply still requires
+fresh TLS and a current listener generation.
 
 Coexistence with Avahi is explicit and read-only. The adapter detects
-`/run/avahi-daemon/pid` and reports status diagnostics without stopping or
-reconfiguring Avahi. It verifies the interface scope, IPv4 socket bind, and
-multicast group membership; if the scope cannot be guaranteed it returns a
-diagnostic suggesting explicit direct mode. It never disables a system
-resolver or existing service. On a LAN, an observer can still see that mxcat
-is present even though service names stay out of announcements.
+`/run/avahi-daemon/pid` and reports `avahi_detected` in status diagnostics
+without stopping or reconfiguring Avahi. It checks IPv4/IPv6 socket bind
+state and bind errors, interface enablement, and IPv4 multicast join state
+and join error; `ScopeUnavailable` errors include this detail (including
+Avahi detection and bind/join errors) and suggest explicit direct mode with
+`--peer IP:PORT`. Avahi coexistence itself is not actively established or
+verified by the adapter; the mDNS smoke preflight treats a detected Avahi pid
+file as unverified scope and skips with that reason. The adapter never
+disables a system resolver or existing service. On a LAN, an observer can
+still see that mxcat is present even though service names stay out of
+announcements.
 
 ## ICE policy and network exposure
 
@@ -432,6 +458,10 @@ mxcat --profile lab-b discover foo \
 Expect one trusted service `foo` advertising the configured port with no
 target connection and no ICE traffic. A listener without `--ice-interface`
 answers discovery but rejects reservation with `ICE_INTERFACE_REQUIRED`.
+The CLI harness's direct negative check rejects a connector missing
+`--ice-interface` during client validation with `ICE_INTERFACE_REQUIRED`
+before any reservation; the listener-side Reserve rejection is covered by
+the runtime test `local_direct_discovery_only_listener_and_ice_required`.
 Successful discovery must not consume the exclusive slot. Replacing the
 connector identity with a second CA must fail authentication without service
 information. Quit both jobs before the next test.
@@ -510,9 +540,10 @@ scripts/local-signaling-matrix.sh --suite direct --bin ./target/debug/mxcat \
 
 Suites are `base`, `feature-off`, `direct`, `loopback`, `mdns`, `netns`,
 `podman`, and `all`. `--case` selects individual entries; `B` and `C` expand
-their runbook cases. Each invocation records the binary revision, feature
-set, OS, tool versions, host capability facts, and per-case `status`
-(`PASS`, `FAIL`, or `SKIP`) with a reason and sanitized evidence.
+their runbook cases. Each invocation records the binary revision and tree,
+feature set, binary SHA-256 for each supplied binary, OS, tool versions, host
+capability facts, and per-case `status` (`PASS`, `FAIL`, or `SKIP`) with a
+reason and sanitized evidence.
 
 | Case / group | Runner or existing evidence | Current behavior |
 |---|---|---|
@@ -563,7 +594,8 @@ error; admission assertions also check that denied sources increment the
 connector denial counter while OPEN attempts and target dials stay unchanged.
 An OS TCP handshake may complete before the connector rejects a source, so a
 handshake is not admission. Evidence must record PASS, FAIL, or SKIP with
-reason, binary revision, feature set, OS, and tool versions. Missing network
+reason, binary revision and tree, binary SHA-256, feature set, OS, and tool
+versions. Missing network
 privileges, tooling, or multicast support are SKIPs. An available runner that
 fails an assertion is a FAIL. Artifacts contain no private keys, raw SDP,
 credentials, or application traffic.
@@ -574,7 +606,8 @@ credentials, or application traffic.
 |---|---|
 | `LOCAL_POLICY_UNSUPPORTED` | Local mode received explicit STUN, Matrix TURN, relay-only, or another policy it cannot enforce. Remove `--stun`, use `--turn off`, remove `--relay-only`; local modes never contact STUN/TURN. |
 | `ICE_INTERFACE_REQUIRED` | A local full session started without `--ice-interface` on direct, or reservation reached a discovery-only listener. Pass an eligible private interface or keep discovery-only tests separate. |
-| mDNS `ScopeUnavailable` or scope diagnostic | Interface lookup, multicast socket bind/join, or Avahi coexistence could not be guaranteed. Select one multicast-capable private IPv4 interface, fix socket permissions, or use explicit direct mode with `--peer IP:PORT`. |
+| mDNS `ScopeUnavailable` or scope diagnostic | Interface lookup, multicast socket bind/join, or Avahi coexistence could not be guaranteed. The error includes interface, Avahi detection, bind and join diagnostics. Select one multicast-capable private IPv4 interface, fix socket permissions, or use explicit direct mode with `--peer IP:PORT`. |
+| Link-local mDNS interface | Discovery may select a private or link-local IPv4 interface, but production RTC rejects link-local interface and candidate addresses. Use an RFC 1918 private `--ice-interface` for full sessions. |
 | `NoTrustedListener` / `AMBIGUOUS` | No authenticated listener matched or two distinct trusted listeners match. Check peer-name/SAN, listener availability, and interface scope; select one endpoint with explicit direct mode. |
 | Identity `UnsafePermissions`, `UnsafeOwner`, `Symlink`, `Missing` | Regenerate the fixture with `generate-fixture.sh`; keep directories `0700`, keys `0600`, regular files owned by the effective user. Never loosen modes to bypass validation. |
 | `Expired`, `WrongExtendedKeyUsage`, `SanMismatch`, TLS handshake failure | Check wall clock, role EKU, peer-name list, DNS SAN, and that both peers trust the same disposable CA. Create a new fixture generation after changing CA or identities. |

@@ -31,7 +31,9 @@ use crate::envelope::{
 };
 use crate::error::{FrameError, IdentityError, LocalError, LocalResult};
 use crate::identity::{Fingerprint, Identity, VerifiedPeer};
-use crate::tls::{accept_tls, build_client_tls, build_server_tls, connect_tls};
+use crate::tls::{
+    TLS_HANDSHAKE_TIMEOUT, accept_tls, build_client_tls, build_server_tls, connect_tls,
+};
 
 /// Default maximum concurrent pending TLS handshakes.
 pub const DEFAULT_MAX_PENDING_HANDSHAKES: usize = 16;
@@ -1219,18 +1221,29 @@ impl DirectClient {
         self.own_fingerprint
     }
 
+    async fn connect_tcp(peer: SocketAddr, timeout_budget: Duration) -> LocalResult<TcpStream> {
+        tokio::time::timeout(timeout_budget, TcpStream::connect(peer))
+            .await
+            .map_err(|_| LocalError::Timeout("TCP connect"))?
+            .map_err(|err| LocalError::Connect(err.kind()))
+    }
+
+    async fn connect_authenticated(
+        &self,
+        tcp: TcpStream,
+    ) -> LocalResult<(SignalChannel, VerifiedPeer)> {
+        let (stream, verified) =
+            connect_tls(&self.connector, &self.server_name, &self.expected_name, tcp).await?;
+        Ok((SignalChannel::new(stream, verified.clone()), verified))
+    }
+
     async fn connect_channel_once(
         &self,
         peer: SocketAddr,
         timeout_budget: Duration,
     ) -> LocalResult<(SignalChannel, VerifiedPeer)> {
-        let tcp = tokio::time::timeout(timeout_budget, TcpStream::connect(peer))
-            .await
-            .map_err(|_| LocalError::Timeout("TCP connect"))?
-            .map_err(|err| LocalError::Connect(err.kind()))?;
-        let (stream, verified) =
-            connect_tls(&self.connector, &self.server_name, &self.expected_name, tcp).await?;
-        Ok((SignalChannel::new(stream, verified.clone()), verified))
+        let tcp = Self::connect_tcp(peer, timeout_budget).await?;
+        self.connect_authenticated(tcp).await
     }
 
     async fn discover_on_channel(
@@ -1267,12 +1280,18 @@ impl DirectClient {
         &self,
         peer: SocketAddr,
         service: &ServiceName,
-        timeout_budget: Duration,
+        tcp_budget: Duration,
     ) -> LocalResult<(DiscoveryOffer, VerifiedPeer)> {
-        let (mut channel, peer_info) = self.connect_channel_once(peer, timeout_budget).await?;
-        let offer = Self::discover_on_channel(&mut channel, service).await?;
-        let _ = channel.shutdown().await;
-        Ok((offer_fields(&offer)?, peer_info))
+        let tcp = Self::connect_tcp(peer, tcp_budget).await?;
+        let handshake = async {
+            let (mut channel, peer_info) = self.connect_authenticated(tcp).await?;
+            let offer = Self::discover_on_channel(&mut channel, service).await?;
+            let _ = channel.shutdown().await;
+            Ok((offer_fields(&offer)?, peer_info))
+        };
+        tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, handshake)
+            .await
+            .map_err(|_| LocalError::Timeout("signaling handshake"))?
     }
 
     /// Discover an exact service over one authenticated stream attempt and
@@ -1291,12 +1310,9 @@ impl DirectClient {
                 return Err(LocalError::Timeout("startup"));
             }
             let remaining = deadline.saturating_duration_since(now);
-            let attempt = tokio::time::timeout(
-                remaining,
-                self.discover_attempt_with_peer(peer, service, remaining),
-            )
-            .await
-            .unwrap_or(Err(LocalError::Timeout("startup")));
+            let attempt = self
+                .discover_attempt_with_peer(peer, service, remaining)
+                .await;
             match attempt {
                 Ok(offer) => return Ok(offer),
                 Err(error) if is_transient_transport_error(&error) => {
@@ -1323,72 +1339,79 @@ impl DirectClient {
         &self,
         peer: SocketAddr,
         service: &ServiceName,
-        timeout_budget: Duration,
+        tcp_budget: Duration,
     ) -> LocalResult<Session> {
-        let (mut channel, peer_info) = self.connect_channel_once(peer, timeout_budget).await?;
-        let offer = Self::discover_on_channel(&mut channel, service).await?;
-        let offer_instance = offer
-            .instance
-            .clone()
-            .ok_or(LocalError::UnexpectedEnvelope("offer instance"))?;
-        let offer_port = offer
-            .port
-            .ok_or(LocalError::UnexpectedEnvelope("offer port"))?;
-        let offer_mode = offer
-            .mode
-            .ok_or(LocalError::UnexpectedEnvelope("offer mode"))?;
-        let mut reserve = Envelope::new(EnvelopeKind::Reserve, service.clone())?;
-        reserve.request_id = Some(RequestId::from(offer.id.clone()));
-        reserve.instance = Some(offer_instance.clone());
-        let attempt = fresh_attempt_id()?;
-        reserve.attempt = Some(attempt.clone());
-        channel.send(&reserve).await?;
-        let response = channel.recv().await?;
-        match response.kind {
-            EnvelopeKind::Grant => {
-                if response.service != *service
-                    || response.request_id.as_ref() != Some(&RequestId::from(reserve.id.clone()))
-                    || response.instance.as_ref() != Some(&offer_instance)
-                    || response.attempt.as_ref() != Some(&attempt)
-                {
-                    return Err(LocalError::UnexpectedEnvelope("grant binding"));
+        let tcp = Self::connect_tcp(peer, tcp_budget).await?;
+        let handshake = async {
+            let (mut channel, peer_info) = self.connect_authenticated(tcp).await?;
+            let offer = Self::discover_on_channel(&mut channel, service).await?;
+            let offer_instance = offer
+                .instance
+                .clone()
+                .ok_or(LocalError::UnexpectedEnvelope("offer instance"))?;
+            let offer_port = offer
+                .port
+                .ok_or(LocalError::UnexpectedEnvelope("offer port"))?;
+            let offer_mode = offer
+                .mode
+                .ok_or(LocalError::UnexpectedEnvelope("offer mode"))?;
+            let mut reserve = Envelope::new(EnvelopeKind::Reserve, service.clone())?;
+            reserve.request_id = Some(RequestId::from(offer.id.clone()));
+            reserve.instance = Some(offer_instance.clone());
+            let attempt = fresh_attempt_id()?;
+            reserve.attempt = Some(attempt.clone());
+            channel.send(&reserve).await?;
+            let response = channel.recv().await?;
+            match response.kind {
+                EnvelopeKind::Grant => {
+                    if response.service != *service
+                        || response.request_id.as_ref()
+                            != Some(&RequestId::from(reserve.id.clone()))
+                        || response.instance.as_ref() != Some(&offer_instance)
+                        || response.attempt.as_ref() != Some(&attempt)
+                    {
+                        return Err(LocalError::UnexpectedEnvelope("grant binding"));
+                    }
+                    let session_id = response
+                        .session
+                        .clone()
+                        .ok_or(LocalError::UnexpectedEnvelope("grant session"))?;
+                    let timing = GrantTiming {
+                        handshake_limit_ms: response
+                            .handshake_limit_ms
+                            .map(|value| value.as_millis())
+                            .unwrap_or(DEFAULT_HANDSHAKE_LIMIT_MS),
+                        heartbeat_ms: response
+                            .heartbeat_ms
+                            .map(|value| value.as_millis())
+                            .unwrap_or(DEFAULT_HEARTBEAT_MS),
+                        lease_timeout_ms: response
+                            .lease_timeout_ms
+                            .map(|value| value.as_millis())
+                            .unwrap_or(DEFAULT_LEASE_TIMEOUT_MS),
+                    };
+                    Ok(Session::new_connector(
+                        channel,
+                        peer_info,
+                        service.clone(),
+                        offer_port,
+                        offer_mode,
+                        SessionIds {
+                            instance: offer_instance,
+                            session: session_id,
+                            attempt,
+                        },
+                        timing,
+                    ))
                 }
-                let session_id = response
-                    .session
-                    .clone()
-                    .ok_or(LocalError::UnexpectedEnvelope("grant session"))?;
-                let timing = GrantTiming {
-                    handshake_limit_ms: response
-                        .handshake_limit_ms
-                        .map(|value| value.as_millis())
-                        .unwrap_or(DEFAULT_HANDSHAKE_LIMIT_MS),
-                    heartbeat_ms: response
-                        .heartbeat_ms
-                        .map(|value| value.as_millis())
-                        .unwrap_or(DEFAULT_HEARTBEAT_MS),
-                    lease_timeout_ms: response
-                        .lease_timeout_ms
-                        .map(|value| value.as_millis())
-                        .unwrap_or(DEFAULT_LEASE_TIMEOUT_MS),
-                };
-                Ok(Session::new_connector(
-                    channel,
-                    peer_info,
-                    service.clone(),
-                    offer_port,
-                    offer_mode,
-                    SessionIds {
-                        instance: offer_instance,
-                        session: session_id,
-                        attempt,
-                    },
-                    timing,
-                ))
+                EnvelopeKind::Busy => Err(map_busy(&response)),
+                EnvelopeKind::Reject => Err(map_refusal(&response)),
+                _ => Err(LocalError::UnexpectedEnvelope("reserve response")),
             }
-            EnvelopeKind::Busy => Err(map_busy(&response)),
-            EnvelopeKind::Reject => Err(map_refusal(&response)),
-            _ => Err(LocalError::UnexpectedEnvelope("reserve response")),
-        }
+        };
+        tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, handshake)
+            .await
+            .map_err(|_| LocalError::Timeout("signaling handshake"))?
     }
 
     /// Authenticate, discover the exact service, reserve and return the granted
@@ -1407,10 +1430,7 @@ impl DirectClient {
                 return Err(LocalError::Timeout("startup"));
             }
             let remaining = deadline.saturating_duration_since(now);
-            let attempt =
-                tokio::time::timeout(remaining, self.connect_attempt(peer, service, remaining))
-                    .await
-                    .unwrap_or(Err(LocalError::Timeout("startup")));
+            let attempt = self.connect_attempt(peer, service, remaining).await;
             match attempt {
                 Ok(session) => return Ok(session),
                 Err(error) if is_transient_transport_error(&error) => {

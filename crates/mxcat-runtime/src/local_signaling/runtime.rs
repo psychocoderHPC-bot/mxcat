@@ -7,7 +7,7 @@
 //! existing TCP forwarding engine. No Matrix store, credentials, SDK, sync,
 //! account lookup or TURN access occurs on these paths.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -229,9 +229,9 @@ fn map_mdns_error(error: mxcat_local::mdns::MdnsError) -> EngineError {
         MdnsError::Unavailable(detail) => EngineError::LocalPolicyUnsupported(format!(
             "mDNS unavailable: {detail}; use explicit direct signaling mode"
         )),
-        MdnsError::ScopeUnavailable => EngineError::LocalPolicyUnsupported(
-            "mDNS interface scope or socket sharing is unavailable; use explicit direct signaling mode with --peer IP:PORT".into(),
-        ),
+        MdnsError::ScopeUnavailable(detail) => EngineError::LocalPolicyUnsupported(format!(
+            "mDNS interface scope or socket sharing is unavailable ({detail}); use explicit direct signaling mode with --peer IP:PORT"
+        )),
         MdnsError::InvalidMetadata => {
             EngineError::Protocol("invalid mDNS announcement metadata".into())
         }
@@ -365,9 +365,8 @@ fn authorize_local_session(
     }
 }
 
-fn derive_default_subnet(ip: std::net::Ipv4Addr) -> String {
-    let octets = ip.octets();
-    format!("{}.{}.{}.0/24", octets[0], octets[1], octets[2])
+fn default_subnet_text(prefix: &mxcat_local::InterfaceIpv4Prefix) -> String {
+    format!("{}/{}", prefix.network, prefix.prefix_len)
 }
 
 fn parse_subnet_list(
@@ -385,6 +384,34 @@ fn parse_subnet_list(
                 .map_err(|error| EngineError::LocalPolicyUnsupported(error.to_string()))
         })
         .collect()
+}
+
+fn resolve_effective_subnets(
+    interface_ip: Ipv4Addr,
+    interface_prefix: &mxcat_local::InterfaceIpv4Prefix,
+    lab_subnet: Option<core::SourcePrefix>,
+    local_subnets: &[String],
+    remote_subnets: &[String],
+) -> Result<(Vec<mxcat_rtc::IpSubnet>, Vec<mxcat_rtc::IpSubnet>), EngineError> {
+    if interface_prefix.address != interface_ip || !interface_prefix.contains(interface_ip) {
+        return Err(EngineError::LocalPolicyUnsupported(
+            "selected interface prefix does not contain its IPv4 address".into(),
+        ));
+    }
+    if let Some(subnet) = lab_subnet
+        && !subnet.contains(IpAddr::V4(interface_ip))
+    {
+        return Err(EngineError::LocalPolicyUnsupported(format!(
+            "configured mDNS lab subnet {} does not contain selected interface address",
+            subnet
+        )));
+    }
+    let default_local = lab_subnet
+        .map(|s| format!("{}/{}", s.network(), s.prefix_len()))
+        .unwrap_or_else(|| default_subnet_text(interface_prefix));
+    let local = parse_subnet_list(local_subnets, &default_local)?;
+    let remote = parse_subnet_list(remote_subnets, &default_local)?;
+    Ok((local, remote))
 }
 
 fn build_rtc_policy(
@@ -405,61 +432,57 @@ fn build_rtc_policy(
                 "local end-to-end session requires --ice-interface IFNAME".into(),
             )
         })?;
-    let (interface_ip, interface_name, default_subnet, loopback_policy) = if resolved.test_loopback
+    let (interface_ip, interface_prefix, interface_name, loopback_policy) = if resolved
+        .test_loopback
     {
         // Test harness injection is daemon-side only. Even then validate the
         // selected interface: loopback interfaces use the explicit loopback test
         // policy, while private interfaces still use the production policy.
-        match mxcat_local::interface_loopback_ipv4_for_tests(interface.as_str()) {
-            Ok(ip) => (
-                ip,
+        match mxcat_local::interface_loopback_ipv4_prefix_for_tests(interface.as_str()) {
+            Ok(prefix) => (
+                prefix.address,
+                prefix,
                 Some(interface.as_str().to_owned()),
-                "127.0.0.0/8".to_owned(),
                 true,
             ),
             Err(_) => {
-                let ip = mxcat_local::interface_ipv4(interface.as_str()).map_err(|error| {
-                    EngineError::LocalPolicyUnsupported(format!(
-                        "ICE interface `{}` is not an eligible private IPv4 or loopback interface: {error}",
-                        interface.as_str()
-                    ))
-                })?;
+                let prefix = mxcat_local::interface_ipv4_prefix(interface.as_str()).map_err(
+                    |error| {
+                        EngineError::LocalPolicyUnsupported(format!(
+                            "ICE interface `{}` is not an eligible private IPv4 or loopback interface: {error}",
+                            interface.as_str()
+                        ))
+                    },
+                )?;
                 (
-                    ip,
+                    prefix.address,
+                    prefix,
                     Some(interface.as_str().to_owned()),
-                    derive_default_subnet(ip),
                     false,
                 )
             }
         }
     } else {
-        let ip = mxcat_local::interface_ipv4(interface.as_str()).map_err(|error| {
+        let prefix = mxcat_local::interface_ipv4_prefix(interface.as_str()).map_err(|error| {
             EngineError::LocalPolicyUnsupported(format!(
                 "ICE interface `{}` is not an eligible private IPv4 interface: {error}",
                 interface.as_str()
             ))
         })?;
         (
-            ip,
+            prefix.address,
+            prefix,
             Some(interface.as_str().to_owned()),
-            derive_default_subnet(ip),
             false,
         )
     };
-    if let Some(subnet) = resolved.lab_subnet
-        && !subnet.contains(IpAddr::V4(interface_ip))
-    {
-        return Err(EngineError::LocalPolicyUnsupported(format!(
-            "configured mDNS lab subnet {} does not contain selected interface address",
-            subnet
-        )));
-    }
-    let default_local = resolved
-        .lab_subnet
-        .map(|s| format!("{}/{}", s.network(), s.prefix_len()))
-        .unwrap_or_else(|| default_subnet.clone());
-    let local_subnets = parse_subnet_list(&resolved.local_subnets, &default_local)?;
-    let remote_subnets = parse_subnet_list(&resolved.remote_subnets, &default_local)?;
+    let (local_subnets, remote_subnets) = resolve_effective_subnets(
+        interface_ip,
+        &interface_prefix,
+        resolved.lab_subnet,
+        &resolved.local_subnets,
+        &resolved.remote_subnets,
+    )?;
     let local = if loopback_policy {
         LocalRtcPolicy::loopback_for_tests(
             IpAddr::V4(interface_ip),
@@ -2248,32 +2271,33 @@ async fn mdns_discover_one(
             .map_err(|error| EngineError::Protocol(error.to_string()))?,
         deadline,
     );
-    let subnet_filter = match resolved.lab_subnet {
+    let effective_subnet = match resolved.lab_subnet {
         Some(subnet) => match subnet.network() {
-            IpAddr::V4(network) => Some(
+            IpAddr::V4(network) => {
                 MdnsIpv4Subnet::new(network, subnet.prefix_len()).ok_or_else(|| {
                     EngineError::LocalPolicyUnsupported(
                         "configured mDNS lab subnet prefix is invalid".into(),
                     )
-                })?,
-            ),
+                })?
+            }
             IpAddr::V6(_) => {
                 return Err(EngineError::LocalPolicyUnsupported(
                     "mDNS v1 lab subnet must be IPv4".into(),
                 ));
             }
         },
-        None => None,
+        None => MdnsIpv4Subnet::for_interface(interface.as_str()).map_err(map_mdns_error)?,
     };
-    let found = discover_mdns_scoped(&config, subnet_filter)
+    let found = discover_mdns_scoped(&config, Some(effective_subnet))
         .await
         .map_err(map_mdns_error)?;
-    if let Some(subnet) = resolved.lab_subnet
-        && !subnet.contains(found.endpoint.ip())
-    {
-        return Err(EngineError::LocalPolicyUnsupported(
-            "resolved mDNS endpoint is outside the configured lab subnet".into(),
-        ));
+    match found.endpoint.ip() {
+        IpAddr::V4(address) if effective_subnet.contains(address) => {}
+        _ => {
+            return Err(EngineError::LocalPolicyUnsupported(
+                "resolved mDNS endpoint is outside the selected interface subnet or configured lab subnet".into(),
+            ));
+        }
     }
     Ok(found)
 }
@@ -2406,19 +2430,23 @@ async fn run_connector_job(
         SignalingMode::Mdns => {
             #[cfg(target_os = "linux")]
             {
-                // mDNS discovery collects candidates until its deadline; keep
-                // half of the startup budget for the authenticated connection.
-                let discovery_deadline = tokio::time::Instant::now() + startup / 2;
+                // Discovery and endpoint appearance use the full configured
+                // startup deadline. The authenticated connection/handshake
+                // has an independent deadline so a listener appearing near the
+                // end of the discovery window can still be reached.
+                let discovery_deadline = startup_deadline;
                 let found = mdns_discover_one(&resolved, &core_service, discovery_deadline).await?;
                 status.update(|state| {
                     state.signaling_endpoint = Some(found.endpoint.to_string());
                     state.signaling_port = Some(found.endpoint.port());
                 });
+                let handshake_deadline = tokio::time::Instant::now()
+                    + Duration::from_millis(core::LOCAL_TLS_HANDSHAKE_TIMEOUT.as_millis());
                 let session = connect_with_busy_wait(
                     &client,
                     found.endpoint,
                     &proto_service,
-                    startup_deadline,
+                    handshake_deadline,
                     base.wait_ms,
                 )
                 .await?;
@@ -2654,10 +2682,16 @@ mod tests {
         #[cfg(target_os = "linux")]
         {
             use mxcat_local::mdns::MdnsError;
-            let scope = map_mdns_error(MdnsError::ScopeUnavailable);
+            let scope = map_mdns_error(MdnsError::ScopeUnavailable(
+                "avahi_detected=true ipv4_bind_error=address in use join_error=no such device"
+                    .into(),
+            ));
             let ipc = scope.to_ipc_error();
             assert_eq!(ipc.code, "LOCAL_POLICY_UNSUPPORTED");
             assert!(ipc.message.contains("direct"));
+            assert!(ipc.message.contains("avahi_detected=true"));
+            assert!(ipc.message.contains("address in use"));
+            assert!(ipc.message.contains("no such device"));
 
             let ambiguous = map_mdns_error(MdnsError::Ambiguous);
             let ipc = ambiguous.to_ipc_error();
@@ -2708,6 +2742,48 @@ mod tests {
             guard.expired(),
             "configured lease timeout must expire without another refresh"
         );
+    }
+
+    #[test]
+    fn default_subnets_use_interface_prefix_for_16_and_30() {
+        let wide_prefix = mxcat_local::InterfaceIpv4Prefix {
+            address: Ipv4Addr::new(10, 77, 0, 5),
+            network: Ipv4Addr::new(10, 77, 0, 0),
+            prefix_len: 16,
+        };
+        let (local, remote) =
+            resolve_effective_subnets(wide_prefix.address, &wide_prefix, None, &[], &[])
+                .expect("wide defaults");
+        assert_eq!(local.len(), 1);
+        assert_eq!(remote.len(), 1);
+        assert_eq!(local[0].to_string(), "10.77.0.0/16");
+        assert!(local[0].contains("10.77.200.9".parse().unwrap()));
+        assert!(!local[0].contains("10.78.0.1".parse().unwrap()));
+        assert!(remote[0].contains("10.77.200.9".parse().unwrap()));
+
+        let narrow_prefix = mxcat_local::InterfaceIpv4Prefix {
+            address: Ipv4Addr::new(10, 77, 1, 2),
+            network: Ipv4Addr::new(10, 77, 1, 0),
+            prefix_len: 30,
+        };
+        let (local, remote) =
+            resolve_effective_subnets(narrow_prefix.address, &narrow_prefix, None, &[], &[])
+                .expect("narrow defaults");
+        assert_eq!(local[0].to_string(), "10.77.1.0/30");
+        assert!(local[0].contains("10.77.1.1".parse().unwrap()));
+        assert!(!local[0].contains("10.77.1.4".parse().unwrap()));
+        assert!(remote[0].contains("10.77.1.1".parse().unwrap()));
+
+        let outside_lab = core::SourcePrefix::parse("10.99.0.0/24").expect("outside lab");
+        let error = resolve_effective_subnets(
+            narrow_prefix.address,
+            &narrow_prefix,
+            Some(outside_lab),
+            &[],
+            &[],
+        )
+        .expect_err("outside lab subnet must be rejected");
+        assert!(error.to_ipc_error().message.contains("does not contain"));
     }
 
     #[test]

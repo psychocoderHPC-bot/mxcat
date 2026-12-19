@@ -23,7 +23,7 @@ use tokio::time::Instant;
 use mxcat_protocol::{InstanceId, Port, ServiceName};
 
 use crate::direct::{DirectClient, DiscoveryOffer, probe_offer};
-use crate::endpoint::{InterfaceError, interface_ipv4, is_private_ipv4};
+use crate::endpoint::{InterfaceError, interface_ipv4, interface_ipv4_prefix, is_private_ipv4};
 use crate::error::LocalError;
 use crate::identity::{Fingerprint, VerifiedPeer};
 
@@ -47,9 +47,10 @@ pub enum MdnsError {
     /// Daemon or socket startup failed.
     #[error("mDNS unavailable: {0}")]
     Unavailable(&'static str),
-    /// Interface scope or socket sharing could not be guaranteed.
-    #[error("mDNS scope unavailable; use explicit direct signaling mode")]
-    ScopeUnavailable,
+    /// Interface scope or socket sharing could not be guaranteed, with
+    /// Avahi/bind/join diagnostic detail.
+    #[error("mDNS scope unavailable ({0}); use explicit direct signaling mode with --peer IP:PORT")]
+    ScopeUnavailable(String),
     /// A resolved announcement had invalid TXT, port or address metadata.
     #[error("invalid mDNS announcement metadata")]
     InvalidMetadata,
@@ -94,6 +95,41 @@ pub struct MdnsStatus {
     pub scoped_ok: bool,
     /// Explicit direct-mode suggestion when scope is unavailable.
     pub direct_mode_suggestion: Option<&'static str>,
+}
+
+impl MdnsStatus {
+    /// Human-readable scope diagnostics including Avahi detection, socket
+    /// bind errors, interface enablement and multicast join state.
+    pub fn diagnostic(&self) -> String {
+        let joined = match self.ipv4_joined {
+            Some(true) => "true",
+            Some(false) => "false",
+            None => "unknown",
+        };
+        format!(
+            "interface={} ipv4={} avahi_detected={} ipv4_socket_bound={} ipv6_socket_bound={} ipv4_bind_error={} ipv6_bind_error={} interface_enabled={} ipv4_joined={} join_error={}",
+            self.interface,
+            self.interface_ipv4,
+            self.avahi_detected,
+            self.ipv4_socket_bound,
+            self.ipv6_socket_bound,
+            self.ipv4_bind_error.as_deref().unwrap_or("none"),
+            self.ipv6_bind_error.as_deref().unwrap_or("none"),
+            self.interface_enabled,
+            joined,
+            self.join_error.as_deref().unwrap_or("none"),
+        )
+    }
+
+    /// Convert a failed scope check into a detailed diagnostic error.
+    pub fn scope_error(&self) -> MdnsError {
+        let avahi = if self.avahi_detected {
+            "; Avahi pid file detected, coexistence is unverified"
+        } else {
+            ""
+        };
+        MdnsError::ScopeUnavailable(format!("{}{}", self.diagnostic(), avahi))
+    }
 }
 
 /// Unescaped DNS-SD announcement fixture.
@@ -207,6 +243,13 @@ impl MdnsIpv4Subnet {
             network: Ipv4Addr::from(u32::from(network) & mask),
             prefix_len,
         })
+    }
+
+    /// Derive the masked IPv4 subnet of the selected interface.
+    pub fn for_interface(interface: &str) -> Result<Self, MdnsError> {
+        let prefix = interface_ipv4_prefix(interface)?;
+        Self::new(prefix.network, prefix.prefix_len)
+            .ok_or(MdnsError::Interface(InterfaceError::InvalidPrefix))
     }
 
     /// Whether the address is inside this subnet.
@@ -384,12 +427,14 @@ fn random_label() -> Result<String, MdnsError> {
 }
 
 fn configure_scope(daemon: &ServiceDaemon, interface: &str) -> Result<(), MdnsError> {
-    daemon
-        .disable_interface(IfKind::All)
-        .map_err(|_| MdnsError::ScopeUnavailable)?;
+    daemon.disable_interface(IfKind::All).map_err(|error| {
+        MdnsError::ScopeUnavailable(format!("disable all interfaces failed: {error}"))
+    })?;
     daemon
         .enable_interface(IfKind::Name(interface.to_owned()))
-        .map_err(|_| MdnsError::ScopeUnavailable)?;
+        .map_err(|error| {
+            MdnsError::ScopeUnavailable(format!("enable interface {interface} failed: {error}"))
+        })?;
     Ok(())
 }
 
@@ -515,7 +560,7 @@ impl MdnsAdvertiser {
         if !status.scoped_ok {
             let _ = daemon.unregister(&fullname);
             let _ = daemon.shutdown();
-            return Err(MdnsError::ScopeUnavailable);
+            return Err(status.scope_error());
         }
         Ok(Self {
             daemon: Some(daemon),
@@ -612,7 +657,7 @@ impl MdnsBrowser {
         let status = daemon_status(&daemon, interface, interface_ipv4)?;
         if !status.scoped_ok {
             let _ = daemon.shutdown();
-            return Err(MdnsError::ScopeUnavailable);
+            return Err(status.scope_error());
         }
         Ok(Self {
             daemon,
@@ -642,7 +687,8 @@ impl MdnsBrowser {
 /// mutual TLS before the exact service name is sent. Untrusted advertisements
 /// are ignored. Two distinct trusted matching listeners yield `Ambiguous`.
 pub async fn discover_mdns(config: &MdnsDiscoveryConfig) -> Result<MdnsMatch, MdnsError> {
-    discover_mdns_scoped(config, None).await
+    let subnet = MdnsIpv4Subnet::for_interface(&config.interface)?;
+    discover_mdns_scoped(config, Some(subnet)).await
 }
 
 /// Discover one trusted matching listener, filtering resolved candidates to
@@ -653,15 +699,17 @@ pub async fn discover_mdns_scoped(
 ) -> Result<MdnsMatch, MdnsError> {
     let client = DirectClient::from_identity_dir(&config.identity_dir)?;
     let _ipv4 = interface_ipv4(&config.interface)?;
+    let subnet = match subnet {
+        Some(subnet) => subnet,
+        None => MdnsIpv4Subnet::for_interface(&config.interface)?,
+    };
     let browser = MdnsBrowser::start(&config.interface)?;
     let mut collector = DiscoveryCollector::new(
         config.local_instance_label.clone(),
         config.local_hostname.clone(),
         config.max_candidates,
-    );
-    if let Some(subnet) = subnet {
-        collector = collector.with_subnet(subnet);
-    }
+    )
+    .with_subnet(subnet);
     let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_MDNS_PROBES));
     let mut probes: JoinSet<Option<MdnsMatch>> = JoinSet::new();
     let mut matches: Vec<MdnsMatch> = Vec::new();
@@ -690,11 +738,10 @@ pub async fn discover_mdns_scoped(
                                 let Ok(_permit) = semaphore.acquire_owned().await else {
                                     return None;
                                 };
-                                let remaining = deadline.saturating_duration_since(Instant::now());
-                                if remaining.is_zero() {
-                                    return None;
-                                }
-                                let timeout_budget = remaining.min(Duration::from_secs(5));
+                                // Probe authentication is a handshake step with
+                                // its own independent timeout; the startup
+                                // deadline bounds endpoint appearance only.
+                                let timeout_budget = crate::tls::TLS_HANDSHAKE_TIMEOUT;
                                 let (offer, peer) = probe_offer(
                                     &client,
                                     candidate.endpoint,
@@ -720,8 +767,23 @@ pub async fn discover_mdns_scoped(
             }
         }
     }
-    probes.abort_all();
-    while probes.join_next().await.is_some() {}
+    // Let probes already started for candidates announced before the startup
+    // deadline finish under their independent handshake timeout. New events
+    // are no longer accepted after the deadline; total drain time is bounded.
+    let drain_result = {
+        let drain = async {
+            while let Some(joined) = probes.join_next().await {
+                if let Ok(Some(found)) = joined {
+                    matches.push(found);
+                }
+            }
+        };
+        tokio::time::timeout(crate::tls::TLS_HANDSHAKE_TIMEOUT, drain).await
+    };
+    if drain_result.is_err() {
+        probes.abort_all();
+        while probes.join_next().await.is_some() {}
+    }
     browser.shutdown_internal().await;
     select_single_trusted(matches)
 }
@@ -750,5 +812,42 @@ mod tests {
     fn avahi_detection_is_read_only_boolean() {
         let _ = avahi_detected();
         assert!(!standard_path_exists("/definitely/not/a/real/avahi/pid"));
+    }
+
+    #[test]
+    fn scope_status_diagnostic_includes_avahi_bind_and_join_details() {
+        let status = MdnsStatus {
+            interface: "eth0".to_owned(),
+            interface_ipv4: Ipv4Addr::new(10, 77, 1, 2),
+            avahi_detected: true,
+            ipv4_socket_bound: false,
+            ipv6_socket_bound: false,
+            ipv4_bind_error: Some("address in use".to_owned()),
+            ipv6_bind_error: Some("permission denied".to_owned()),
+            interface_enabled: true,
+            ipv4_joined: Some(false),
+            join_error: Some("no such device".to_owned()),
+            scoped_ok: false,
+            direct_mode_suggestion: Some("use explicit direct signaling mode with --peer IP:PORT"),
+        };
+        let diagnostic = status.diagnostic();
+        assert!(diagnostic.contains("avahi_detected=true"));
+        assert!(diagnostic.contains("address in use"));
+        assert!(diagnostic.contains("permission denied"));
+        assert!(diagnostic.contains("no such device"));
+        let error = status.scope_error().to_string();
+        assert!(error.contains("Avahi"));
+        assert!(error.contains("address in use"));
+        assert!(error.contains("explicit direct signaling mode"));
+    }
+
+    #[test]
+    fn subnet_filter_handles_16_and_30_prefixes() {
+        let wide = MdnsIpv4Subnet::new(Ipv4Addr::new(10, 77, 0, 0), 16).unwrap();
+        assert!(wide.contains(Ipv4Addr::new(10, 77, 200, 9)));
+        assert!(!wide.contains(Ipv4Addr::new(10, 78, 0, 1)));
+        let narrow = MdnsIpv4Subnet::new(Ipv4Addr::new(10, 77, 1, 0), 30).unwrap();
+        assert!(narrow.contains(Ipv4Addr::new(10, 77, 1, 1)));
+        assert!(!narrow.contains(Ipv4Addr::new(10, 77, 1, 4)));
     }
 }

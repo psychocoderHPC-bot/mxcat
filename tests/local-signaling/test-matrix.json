@@ -7,7 +7,7 @@
     "SKIP": "not executed with explicit reason such as missing privilege, tooling, socket, or an unimplemented automated runner harness"
   },
   "reporting": {
-    "required_fields": ["case", "status", "reason", "binary_revision", "feature_set", "os", "tool_versions"],
+    "required_fields": ["case", "status", "reason", "binary_revision", "binary_revision_tree", "binary_sha256", "binary_off_sha256", "feature_set", "os", "tool_versions"],
     "artifact_policy": "sanitized JSON only; no private keys, raw SDP, credentials, or user traffic"
   },
   "host_capability_facts": {
@@ -78,7 +78,7 @@
       "runner": "direct_a2",
       "requirements": ["feature-on mxcat binary with --signaling flags", "fixture", "python3"],
       "skip_rules": ["skip only when the supplied binary lacks --signaling; fail when --require-cli is set"],
-      "evidence": "one trusted service foo advertising the configured port, zero target connections, no Matrix credentials; discovery does not reserve the exclusive slot; reservation without ICE interface returns ICE_INTERFACE_REQUIRED"
+      "evidence": "one trusted service foo advertising the configured port, zero target connections, no Matrix credentials; discovery does not reserve the exclusive slot; a connector missing --ice-interface is rejected by client validation with ICE_INTERFACE_REQUIRED before reservation; listener-side Reserve rejection is covered by crates/mxcat-runtime/tests/local_signaling.rs::local_direct_discovery_only_listener_and_ice_required"
     },
     {
       "id": "L01",
@@ -137,7 +137,8 @@
       "existing_evidence": [
         "crates/mxcat-local/tests/direct.rs::connector_started_before_listener_retries_until_granted",
         "crates/mxcat-local/tests/direct.rs::direct_backoff_is_bounded_between_100ms_and_1s",
-        "crates/mxcat-local/tests/direct.rs::tls_handshake_deadline_is_five_seconds"
+        "crates/mxcat-local/tests/direct.rs::tls_handshake_deadline_is_five_seconds",
+        "crates/mxcat-runtime/tests/local_signaling.rs::mdns_connector_first_listener_appearing_after_half_startup_succeeds"
       ]
     },
     {
@@ -483,6 +484,9 @@
       "existing_evidence": [
         "crates/mxcat-local/tests/mdns_fixture.rs::missing_interface_fails_with_interface_diagnostic_and_no_daemon_start",
         "crates/mxcat-local/tests/mdns_fixture.rs::scope_error_diagnostic_suggests_explicit_direct_mode",
+        "crates/mxcat-local/src/mdns.rs::tests::scope_status_diagnostic_includes_avahi_bind_and_join_details",
+        "crates/mxcat-local/src/endpoint.rs::tests::netmask_prefix_derivation_supports_16_24_and_30_and_rejects_non_contiguous",
+        "crates/mxcat-local/src/mdns.rs::tests::subnet_filter_handles_16_and_30_prefixes",
         "crates/mxcat-local/tests/mdns_fixture.rs::advertisement_metadata_has_only_v1_txt_and_no_service_name"
       ]
     },

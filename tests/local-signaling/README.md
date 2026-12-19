@@ -32,7 +32,7 @@ one-day certificates.
 | `a1_tcp_preflight.py` | Runbook A1 OS TCP preflight from signaling.md section 6. |
 | `feature-off-rejection.py` | Run local signaling commands against a default feature-off binary and assert rejection before daemon sockets, credentials, or Matrix state. |
 | `mdns_preflight.py` | Read-only mDNS socket/interface/Avahi availability preflight. |
-| `run_matrix.py` | Run the structured plan and emit PASS/FAIL/SKIP with binary revision, feature set, OS, and tool versions. |
+| `run_matrix.py` | Run the structured plan and emit PASS/FAIL/SKIP with binary revision/tree, binary SHA-256, feature set, OS, and tool versions. |
 | `test-matrix.json` | Structured mapping of A1/A2, L01-L24, B1-B7, C1-C6, and infrastructure checks with exact syntax and skip rules. |
 
 The wrapper [`scripts/local-signaling-matrix.sh`](../../scripts/local-signaling-matrix.sh)
@@ -100,9 +100,11 @@ scripts/local-signaling-matrix.sh --suite direct --bin ./target/debug/mxcat \
 The direct harness starts a counting loopback target, launches a discovery
 listener on an explicit nonzero `127.0.0.1:<port>`, verifies the published
 signaling port through `status --json`, runs authenticated discovery with a
-separate connector profile, checks negative identities, verifies that
-reservation without `--ice-interface` returns `ICE_INTERFACE_REQUIRED`, and
-verifies that discovery does not reserve the exclusive slot. It also checks
+separate connector profile, checks negative identities, verifies that a
+connector missing `--ice-interface` is rejected by client validation with
+`ICE_INTERFACE_REQUIRED` before reservation (listener-side Reserve rejection
+is covered by runtime test `local_direct_discovery_only_listener_and_ice_required`),
+and verifies that discovery does not reserve the exclusive slot. It also checks
 that public CLI signaling port zero is rejected with `INVALID_SPEC` before
 creating daemon state. It asserts zero target connections and zero Matrix
 credential files.
@@ -135,9 +137,10 @@ and `C` expand their runbook entries.
 scripts/local-signaling-matrix.sh --suite base --out /tmp/mxcat-matrix-base.json
 ```
 
-JSON output records `binary_revision`, `feature_set`, `os`, `tool_versions`,
-the host capability facts, and one entry per case with `status` (`PASS`,
-`FAIL`, or `SKIP`), reason, syntax, and sanitized evidence. The runner never
+JSON output records `binary_revision`, `binary_revision_tree`,
+`binary_sha256`/`binary_off_sha256` when supplied, `feature_set`, `os`,
+`tool_versions`, the host capability facts, and one entry per case with
+`status` (`PASS`, `FAIL`, or `SKIP`), reason, syntax, and sanitized evidence. The runner never
 records private keys, raw SDP, credentials, or application traffic.
 
 Runbook B (network namespaces) and Runbook C (rootless Podman) require

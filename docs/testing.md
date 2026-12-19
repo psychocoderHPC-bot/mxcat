@@ -271,7 +271,7 @@ Branch `feat/local-signaling-runtime-fixes` on base `8af21b57bc5d11ea541357b5fa0
 - The discovery-only direct listener now uses bounded pending TLS handshake and active connection semaphores, configured handshake/idle deadlines and cancellation-aware task shutdown instead of detaching after 2 s.
 - Owner-only local bind addresses in `READY` events are redacted for non-owner subscribers while owner status/events retain them; an observer attached before `READY` sees the redacted event.
 - Validated `LocalListenRequest` heartbeat, lease and handshake timings drive the direct listener grant protocol and runtime heartbeat, lease and handshake guards; the connector applies the granted timings, and non-default bounds are rejected with typed errors.
-- mDNS `lab_subnet` filters resolved candidates before any TLS probe or service-name exchange while retaining final endpoint validation; the mDNS connect path reserves half its startup budget for the authenticated connection after bounded discovery (discovered by the runtime mDNS auth fixture test).
+- mDNS `lab_subnet` filters resolved candidates before any TLS probe or service-name exchange while retaining final endpoint validation; the historical mDNS connect path reserved half its startup budget for the authenticated connection after bounded discovery. That half-budget split was superseded by the SIG-W7 review fix below, which uses the full startup window for discovery/endpoint appearance and an independent handshake deadline.
 - `signaling.local.v1` is mandatory for `LocalListen`, `LocalConnect` and `LocalDiscover`, and feature checks apply consistently to discovery and job starts. Local discovery offers include explicit `principal_kind` and `principal_fingerprint` fields while keeping the legacy `device` field as the authenticated listener SAN.
 
 Added coverage includes production IPC negative tests; discovery-only pending cap, close and shutdown/rebind cycles; observer-before-READY redaction; configured grant timings, handshake timeout, heartbeat refresh and lease expiry; feature-off capability assertions and feature-downgraded daemon tests; mDNS candidate subnet filtering before probe; direct startup timeout and bind conflict mapping; and runtime mDNS advertise/discover/auth/ambiguity/cleanup and subnet-fixture tests. The two runtime mDNS integration tests are `#[ignore]` because they require a multicast-capable private IPv4 interface; they passed on `hal` (`eth0`, `172.17.0.4`) with `cargo test -p mxcat-runtime --features local-signaling,webrtc-backend --locked --offline --test local_signaling -- --ignored --test-threads=1` (2 passed, 15.60 s).
@@ -337,8 +337,8 @@ test infrastructure.
 - **Structured matrix:** `test-matrix.json` maps A1/A2, L01-L24, B1-B7,
   C1-C6, fixture, feature-off, and mDNS cases with exact syntax, requirements,
   skip rules, and existing deterministic crate-test evidence. The runner
-  records binary revision, feature set, OS, tool versions, host capability
-  facts, and sanitized PASS/FAIL/SKIP results. It never records keys, raw SDP,
+  records binary revision and tree, binary SHA-256, feature set, OS, tool
+  versions, host capability facts, and sanitized PASS/FAIL/SKIP results. It never records keys, raw SDP,
   credentials, or traffic.
 - **CI jobs:** `.github/workflows/ci.yml` preserves every existing job and
   adds `local-signaling-off`, `local-signaling-on`, `local-signaling-mdns`,

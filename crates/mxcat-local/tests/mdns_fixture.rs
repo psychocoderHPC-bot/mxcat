@@ -262,8 +262,12 @@ fn missing_interface_fails_with_interface_diagnostic_and_no_daemon_start() {
 
 #[test]
 fn scope_error_diagnostic_suggests_explicit_direct_mode() {
-    let text = MdnsError::ScopeUnavailable.to_string();
+    let text =
+        MdnsError::ScopeUnavailable("avahi_detected=true ipv4_bind_error=address in use".into())
+            .to_string();
     assert!(text.contains("explicit direct signaling mode"));
+    assert!(text.contains("avahi_detected=true"));
+    assert!(text.contains("address in use"));
     let ambiguous = MdnsError::Ambiguous.to_string();
     assert!(ambiguous.contains("AMBIGUOUS"));
     assert!(ambiguous.contains("explicit direct mode"));

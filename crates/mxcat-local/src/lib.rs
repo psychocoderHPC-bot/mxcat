@@ -36,8 +36,10 @@ pub use direct::{
     Session, is_transient_transport_error,
 };
 pub use endpoint::{
-    InterfaceError, interface_ipv4, interface_loopback_ipv4_for_tests, is_permitted_local_ip,
-    is_private_ipv4, validate_bind_endpoint, validate_peer_endpoint,
+    InterfaceError, InterfaceIpv4Prefix, interface_ipv4, interface_ipv4_prefix,
+    interface_loopback_ipv4_for_tests, interface_loopback_ipv4_prefix_for_tests,
+    ipv4_netmask_prefix_len, ipv4_network, is_permitted_local_ip, is_private_ipv4,
+    validate_bind_endpoint, validate_peer_endpoint,
 };
 pub use envelope::{
     Envelope, EnvelopeKind, EnvelopeRole, IceTracker, LocalAuthMethod, fresh_attempt_id,
