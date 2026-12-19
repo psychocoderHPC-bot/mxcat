@@ -1188,6 +1188,13 @@ async fn run_login(
     device_name: Option<String>,
     output: &Output,
 ) -> i32 {
+    // Keep the foreground signal listener alive across the passphrase prompt
+    // and the Login IPC round trip. Tokio keeps its OS signal handler installed
+    // for the process lifetime, so any SIGINT/SIGTERM/SIGHUP arriving while no
+    // listener exists is dropped instead of terminating the process. Installing
+    // this before emitting the login start event also guarantees a signal sent
+    // in response to that event is observed by the polling loop below.
+    let mut signals = ForegroundSignals::install();
     emit_privacy_warning(output);
     let passphrase = match prompt_passphrase_signal("Matrix profile store passphrase: ").await {
         Ok(passphrase) => passphrase,
@@ -1228,7 +1235,6 @@ async fn run_login(
     let login_id = login_id.clone();
     let mut next_poll_ms = now_ms().saturating_add(interval_ms.unwrap_or(5_000));
     let mut expires_at_ms = expires_at_ms.unwrap_or_else(|| now_ms().saturating_add(600_000));
-    let mut signals = ForegroundSignals::install();
     loop {
         let now = now_ms();
         if now >= expires_at_ms {
