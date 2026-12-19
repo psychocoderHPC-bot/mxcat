@@ -523,6 +523,52 @@ live Matrix/TURN and Android lifecycle remain pending. See
 [2FA authentication](2fa.md), [2FA test infrastructure](../tests/2fa/README.md),
 and `tests/2fa/f01-f14-matrix.json`.
 
+## Optional TOTP runtime/CLI integration validation (I29)
+
+Branch `feat/local-signaling-2fa` integrates `feat/local-signaling-2fa-runtime-fixes` (`d4dc2eb17bf901c6735e666c916f78cf18468712`, containing W3 `9201bf8`), `feat/local-signaling-2fa-cli` (`79b86ee293f0a5f1c8955c77ef55a06280de49b7`) and `feat/local-signaling-2fa-tests` (`5ae4aecf9bef819942b93ada25c435460f142599`) onto base `64f7164320afb3a3e2fe296707b97a1366857976` (tree `1b3b235dbe4c234c2a5508599fb3cb7016230b75`). The CLI is adapted to the W3F runtime contract: enrollment QR is fetched with `IpcClient::call_with_private`, validated via `PrivateFrame::kind()`/`enrollment_id()`/request binding and rendered from `payload().expose()` only on a trusted controlling terminal; `TotpRotateBegin` sends `current_code` for normal rotation and `recovery=true` with `confirm_recovery=true` and no current code for explicit recovery; recovery `warning` and `TotpList.clock_jump_warning` are displayed locally without secret leakage. TTY/stdin/echo/no-leak protections and feature-off rejection are preserved.
+
+Validation ran on `fwk394` (Rust 1.100.1 and 1.96.0, isolated `/tmp/mxcat-i29-*`, real locked dependencies, no Matrix credentials, STUN/TURN or live network services; `CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_PROFILE_TEST_DEBUG=0`, incremental off). Tests were run detached from a controlling terminal with stdin `/dev/null`, matching the documented command style; an initial invocation attached to a PTY waited on `/dev/tty` password prompts and was rerun (harness artifact, no code failure). Final code commit was `bda8058718f205fb38f02173486886e2c47e638e` (tree `97ff8efc2d2870821dc210160f67be6b7f641333`); the following documentation commit changes no code or tests.
+
+| Check | Result |
+|---|---|
+| `cargo test -p mxcat-runtime --locked` | passed; 219 passed, 0 failed, 1 ignored (performance baseline); 102 s |
+| `cargo test -p mxcat-runtime --features totp-v1 --locked` | passed; 243 passed, 0 failed, 1 ignored; 115 s |
+| `cargo test -p mxcat-runtime --features totp-v1,local-signaling,webrtc-backend --locked` | passed; 259 passed, 0 failed, 4 ignored (3 mDNS + performance baseline); 102 s |
+| `cargo test -p mxcat-runtime --all-features --locked` | passed; 259 passed, 0 failed, 4 ignored; 32 s |
+| `cargo test -p mxcat-cli --locked` | passed; 68 passed, 0 failed; 84 s (feature-off rejection tests included) |
+| `cargo test -p mxcat-cli --features totp-v1 --locked` | passed; 79 passed, 0 failed; 4 s warm |
+| `cargo test -p mxcat-cli --features totp-v1,local-signaling --locked` | passed; 83 passed, 0 failed; 68 s |
+| `cargo test -p mxcat-cli --all-features --locked` | passed; 83 passed, 0 failed; 3 s warm |
+| `cargo test -p mxcat-totp --all-features --locked` | passed; 47 passed, 0 failed; 17 s |
+| `cargo test -p mxcat-core -p mxcat-protocol --locked` | passed; 131 passed, 0 failed; 5 s |
+| `cargo test -p mxcat-rtc --features webrtc-backend --locked` | passed; 58 passed, 0 failed; 24 s |
+| `cargo test -p mxcat-runtime --features local-signaling,webrtc-backend --locked --test local_signaling --test local_signaling_off` | passed; 11 passed, 0 failed, 3 ignored (mDNS); 63 s |
+| `cargo test -p mxcat-runtime --locked --test local_signaling_off` | passed; 1 passed, 0 failed; 1 s |
+| `cargo test -p mxcat-local --features mdns --locked` | passed; 46 passed, 0 failed; 8 s |
+| `cargo test --workspace --locked -- --skip e15_local_bind_address_in_use_and_ipv6_only` | passed; 680 passed, 0 failed, 5 ignored (4 live Matrix stubs + performance baseline); 112 s cold, 68 s warm recheck after clippy fix |
+| `cargo test --workspace --all-features --locked -- --skip e15_local_bind_address_in_use_and_ipv6_only` | passed; 747 passed, 0 failed, 8 ignored (adds 3 runtime mDNS integration tests); 113 s cold, 86 s warm recheck after clippy fix |
+| `cargo check --workspace --locked` / `--all-features --locked` | passed; 52 s / 65 s initial, warm 0 s |
+| `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` | passed after fixing three CLI adaptation lints (too_many_arguments, two bool_assert_comparison) and rerunning; 2 s warm |
+| `cargo fmt --all -- --check` | passed; 2 s |
+| `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked` | passed; 4 s warm |
+| `reuse lint` | passed; 357/357 files MPL-2.0 |
+| `cargo deny check` (root and `fuzz/`) | passed; advisories, bans, licenses, sources ok (2 s / 1 s) |
+| `bash scripts/check-docs.sh` | passed; 23 Markdown files, 33 metadata files (design-doc cross-check skipped as before) |
+| gitleaks 8.30.1 `dir --no-banner --redact --exit-code 1 .` | passed; 0 leaks (~7.10 MB scanned, 1.04 s) |
+| `cargo +1.96.0 check --workspace --all-features --locked` | passed; 71 s fresh `/tmp/mxcat-i29-target-196` |
+| Android metadata gating | passed; host all-features 569 packages/nodes, default 530 without `keyring`, Android-filtered all-features 485 without `keyring`, `zbus`, `secret-service`, `zbus-secret-service-keyring-store`, `mdns-sd` and with `mxcat-totp`, `totp-rs`, `qrcode`, `argon2`, `chacha20poly1305`, `nix`; max `rust_version` 1.96; `matrix-sdk` E2E/SQLite/bundled-sqlite/rustls-aws-lc-rs/send-custom-to-device features enabled without automatic-room-key-forwarding; direct `mxcat-totp` dependency versions match `Cargo.toml`. |
+| `git diff --check` / `git status --porcelain` | passed / clean after removing untracked `__pycache__`; no flakes or targeted reruns required after the clippy fix (workspace and CLI suites rerun clean). |
+
+The `e15_local_bind_address_in_use_and_ipv6_only` test remains the documented `fwk394` IPv6-disabled environment failure; it was excluded with the explicit skip, not worked around in code. Unfiltered workspace runs on this host are expected to fail only on that environment limitation as recorded in W3F.
+
+Fixture, matrix and metadata evidence (all generated under `/tmp/mxcat-i29/artifacts` outside the repository):
+
+- `tests/2fa/features.py --check-default-off`: PASS; `totp-v1` present on CLI and runtime, default-off, `device-v1` default, local-signaling CLI/runtime present, `mxcat-totp` keyring feature present and default-off.
+- Selftests: `totp_fixture_selftest.py` 81/81 PASS; `policy_fixture_selftest.py` 44/44 PASS; `runbook_fixture_selftest.py` 18/18 PASS; `private_input_harness.py` 19/19 fixture PASS with feature-on and feature-off binary surface probes PASS; `leak-scan.py --self-test --repo-check` PASS with 0 findings; `generate-fixtures.sh` dry-run/actual and `cleanup-fixtures.sh` PASS; Bash syntax, Python compilation and JSON parsing PASS; artifact leak scan PASS over 19 files with 0 findings.
+- `scripts/2fa-matrix.sh --suite all --crate-tests-passed --runtime-cli-tests-passed --require-cli --bin .../mxcat-all`: 14 total, 9 PASS, 0 FAIL, 5 SKIP. PASS: F01, F03, F04, F06, F07, F08, F09, F10, F13. SKIP with explicit reasons: F02 (manual external Google Authenticator entry not executed offline; runtime/CLI private-QR tests PASS), F05 (stdin/parser/no-read/no-TTY tests PASS; positive interactive controlling-terminal echo-off path not executed headlessly), F11 (synthetic-store/CLI/output/leak-scan checks PASS; live Matrix event, shell-history and panic-output capture not generated offline), F12 (runtime browser/multi-client takeover harness not implemented; core contract tests only), F14 (no Android app/Keystore/lifecycle). Feature-off matrix with the default binary reports F01 PASS and 13 SKIP (runtime/CLI feature-on test evidence is not claimed for the feature-off build), 0 FAIL.
+
+The CLI/runtime tests use synthetic fixtures only; no live Matrix, STUN/TURN, public network, real secrets, Android device or manual external authenticator was used.
+
 ## Live Matrix and TURN relay test evidence
 
 The live campaign used two fresh mxcat profiles on one disposable-style Matrix account on `matrix.org`, one on `hal` (listener side) and one on `fwk394` (connector side), with an existing Matrix-verified Element session as the verification peer. The host logs and profile stores stayed outside the repository; no real Matrix ID, passphrase, or device ID is reproduced here.
