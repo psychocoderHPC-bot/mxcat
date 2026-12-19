@@ -1,0 +1,38 @@
+# SPDX-FileCopyrightText: 2026 mxcat contributors
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "mxcat-totp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+keyring = ["dep:keyring"]
+
+[dependencies]
+argon2.workspace = true
+chacha20poly1305.workspace = true
+constant_time_eq.workspace = true
+data-encoding.workspace = true
+getrandom.workspace = true
+hkdf.workspace = true
+qrcode.workspace = true
+secrecy.workspace = true
+sha2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+totp-rs.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { workspace = true, optional = true }
+
+
+[dev-dependencies]
+rqrr = { version = "=0.11.0", default-features = false }

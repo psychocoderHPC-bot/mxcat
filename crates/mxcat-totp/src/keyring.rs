@@ -1,0 +1,252 @@
+// SPDX-FileCopyrightText: 2026 mxcat contributors
+// SPDX-License-Identifier: MPL-2.0
+
+//! Optional Linux Secret Service keyring integration.
+//!
+//! The keyring dependency is compiled only for Linux with the `keyring`
+//! feature. Headless systems and tests do not require D-Bus: a probe that
+//! cannot initialize the Secret Service reports [`KeyringStatus::Unavailable`]
+//! and [`select_vault_backend`] fails closed to
+//! [`VaultBackend::PassphraseRequired`], directing callers to the Argon2id
+//! passphrase vault.
+//!
+//! The OS keyring stores only the random 32-byte vault key. Data envelopes
+//! remain encrypted in the local store with namespace subkeys.
+
+use constant_time_eq::constant_time_eq;
+use zeroize::Zeroizing;
+
+use crate::error::VaultError;
+use crate::vault::{DataEnvelope, VAULT_KEY_LEN, VaultKey};
+
+/// Secret Service service name used for the mxcat vault key.
+pub const KEYRING_SERVICE: &str = "mxcat.vault";
+/// Secret Service account name used for the vault key v1 slot.
+pub const KEYRING_ACCOUNT: &str = "vault-key-v1";
+
+/// Availability of the OS-backed keyring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyringStatus {
+    /// Secret Service initialized and can be used.
+    Available,
+    /// Secret Service is supported but unavailable or refused access.
+    Unavailable,
+    /// This build/target does not include the keyring feature.
+    Unsupported,
+}
+
+/// Selected key management backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultBackend {
+    /// Linux Secret Service is available.
+    SecretService,
+    /// Callers must use the Argon2id passphrase vault.
+    PassphraseRequired,
+}
+
+/// Abstract storage slot for the vault key.
+///
+/// The trait exists so fallback behavior can be tested without D-Bus. Every
+/// implementation must return key bytes only through zeroizing memory.
+pub trait VaultKeyStore {
+    /// Whether the backing store is currently usable.
+    fn is_available(&self) -> bool;
+    /// Load a key, or `None` when no entry exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::KeyringUnavailable`] or a store error.
+    fn load_key(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, VaultError>;
+    /// Store a key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::KeyringUnavailable`] or a store error.
+    fn store_key(&self, service: &str, account: &str, key: &[u8]) -> Result<(), VaultError>;
+    /// Delete a key if present.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::KeyringUnavailable`] or a store error.
+    fn delete_key(&self, service: &str, account: &str) -> Result<(), VaultError>;
+}
+
+/// Probe the OS keyring without logging platform errors.
+pub fn keyring_status() -> KeyringStatus {
+    #[cfg(all(feature = "keyring", target_os = "linux"))]
+    {
+        match keyring::Entry::store_status() {
+            Ok(()) => KeyringStatus::Available,
+            Err(_) => KeyringStatus::Unavailable,
+        }
+    }
+    #[cfg(not(all(feature = "keyring", target_os = "linux")))]
+    {
+        KeyringStatus::Unsupported
+    }
+}
+
+/// Select a backend for an injected key store.
+pub fn select_backend_with(store: &dyn VaultKeyStore) -> VaultBackend {
+    if store.is_available() {
+        VaultBackend::SecretService
+    } else {
+        VaultBackend::PassphraseRequired
+    }
+}
+
+/// Select the real backend, failing closed to the passphrase vault.
+pub fn select_vault_backend() -> VaultBackend {
+    match keyring_status() {
+        KeyringStatus::Available => VaultBackend::SecretService,
+        KeyringStatus::Unavailable | KeyringStatus::Unsupported => VaultBackend::PassphraseRequired,
+    }
+}
+
+/// Vault unlocked from a key stored in the OS keyring.
+pub struct KeyringVault {
+    key: VaultKey,
+}
+
+impl KeyringVault {
+    /// Open an existing keyring key or create and verify a new random key.
+    ///
+    /// An unavailable store returns [`VaultError::KeyringUnavailable`] without
+    /// generating fallback material; callers must switch to the passphrase
+    /// vault explicitly. A malformed stored key fails closed instead of
+    /// replacing the key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::KeyringUnavailable`] when the store is
+    /// unavailable, [`VaultError::KeyringKeyInvalid`] when stored data is not a
+    /// 32-byte key and randomness errors when generating a new key fails.
+    pub fn open_or_create_with(
+        store: &dyn VaultKeyStore,
+        service: &str,
+        account: &str,
+    ) -> Result<Self, VaultError> {
+        if !store.is_available() {
+            return Err(VaultError::KeyringUnavailable);
+        }
+        match store
+            .load_key(service, account)
+            .map_err(|_| VaultError::KeyringUnavailable)?
+        {
+            Some(bytes) => {
+                if bytes.len() != VAULT_KEY_LEN {
+                    return Err(VaultError::KeyringKeyInvalid);
+                }
+                let mut key = [0u8; VAULT_KEY_LEN];
+                key.copy_from_slice(&bytes);
+                Ok(Self {
+                    key: VaultKey::from_bytes(key),
+                })
+            }
+            None => {
+                let key = VaultKey::generate()?;
+                store
+                    .store_key(service, account, &key.as_bytes()[..])
+                    .map_err(|_| VaultError::KeyringUnavailable)?;
+                match store
+                    .load_key(service, account)
+                    .map_err(|_| VaultError::KeyringUnavailable)?
+                {
+                    Some(stored)
+                        if stored.len() == VAULT_KEY_LEN
+                            && constant_time_eq(&stored[..], &key.as_bytes()[..]) =>
+                    {
+                        Ok(Self { key })
+                    }
+                    _ => Err(VaultError::KeyringKeyInvalid),
+                }
+            }
+        }
+    }
+
+    /// Open or create a key in the real Linux Secret Service when compiled in.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::KeyringUnavailable`] when the feature or platform
+    /// is absent or Secret Service cannot be reached.
+    pub fn open_or_create() -> Result<Self, VaultError> {
+        #[cfg(all(feature = "keyring", target_os = "linux"))]
+        {
+            let store = OsSecretStore;
+            Self::open_or_create_with(&store, KEYRING_SERVICE, KEYRING_ACCOUNT)
+        }
+        #[cfg(not(all(feature = "keyring", target_os = "linux")))]
+        {
+            Err(VaultError::KeyringUnavailable)
+        }
+    }
+
+    /// Seal plaintext using the unlocked vault key.
+    ///
+    /// # Errors
+    ///
+    /// Propagates sealing errors.
+    pub fn seal_data(
+        &self,
+        namespace: crate::vault::KeyNamespace,
+        generation: u64,
+        plaintext: &[u8],
+    ) -> Result<DataEnvelope, VaultError> {
+        self.key.seal(namespace, generation, plaintext)
+    }
+
+    /// Open a data envelope using the unlocked vault key.
+    ///
+    /// # Errors
+    ///
+    /// Propagates opening errors.
+    pub fn open_data(&self, envelope: &DataEnvelope) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+        self.key.open(envelope)
+    }
+}
+
+#[cfg(all(feature = "keyring", target_os = "linux"))]
+struct OsSecretStore;
+
+#[cfg(all(feature = "keyring", target_os = "linux"))]
+impl VaultKeyStore for OsSecretStore {
+    fn is_available(&self) -> bool {
+        matches!(keyring::Entry::store_status(), Ok(()))
+    }
+
+    fn load_key(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, VaultError> {
+        let entry =
+            keyring::Entry::new(service, account).map_err(|_| VaultError::KeyringUnavailable)?;
+        match entry.get_secret() {
+            Ok(secret) => Ok(Some(Zeroizing::new(secret))),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(_) => Err(VaultError::KeyringUnavailable),
+        }
+    }
+
+    fn store_key(&self, service: &str, account: &str, key: &[u8]) -> Result<(), VaultError> {
+        let entry =
+            keyring::Entry::new(service, account).map_err(|_| VaultError::KeyringUnavailable)?;
+        entry
+            .set_secret(key)
+            .map_err(|_| VaultError::KeyringUnavailable)
+    }
+
+    fn delete_key(&self, service: &str, account: &str) -> Result<(), VaultError> {
+        let entry =
+            keyring::Entry::new(service, account).map_err(|_| VaultError::KeyringUnavailable)?;
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(_) => Err(VaultError::KeyringUnavailable),
+        }
+    }
+}

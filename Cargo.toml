@@ -12,6 +12,7 @@ members = [
     "crates/mxcat-rtc",
     "crates/mxcat-runtime",
     "crates/mxcat-tcp",
+    "crates/mxcat-totp",
     "tools/feasibility",
 ]
 
@@ -49,6 +50,26 @@ rand = "0.10"
 getrandom = "0.4"
 sha2 = "0.11"
 hex = "0.4"
+zeroize = { version = "=1.9.2", features = ["derive"] }
+secrecy = "=0.10.3"
+totp-rs = { version = "=6.0.0", default-features = false, features = [
+    "std",
+    "otpauth",
+    "zeroize",
+] }
+qrcode = { version = "=0.15.0", default-features = false, features = ["std"] }
+chacha20poly1305 = { version = "=0.11.0", default-features = false, features = [
+    "alloc",
+    "zeroize",
+] }
+argon2 = { version = "=0.6.0", default-features = false, features = [
+    "alloc",
+    "zeroize",
+] }
+hkdf = "=0.13.0"
+data-encoding = "=2.11.1"
+constant_time_eq = "=0.4.2"
+keyring = { version = "=4.2.0", default-features = false, features = ["v1"] }
 rustls = { version = "=0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
 rustls-pki-types = { version = "=1.16.0", features = ["std"] }
