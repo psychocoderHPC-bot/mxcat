@@ -51,13 +51,13 @@ fn t19_serde_roundtrips_for_every_service_message_kind() {
 #[test]
 fn t19_list_discovery_omits_service_and_targeted_discovery_includes_it() {
     let list = discover_list();
+    assert_eq!(list.to.as_str(), "WORK_ID");
     let value: serde_json::Value = serde_json::to_value(&list).expect("json");
     assert!(value.get("service").is_none());
-    let targeted: serde_json::Value = serde_json::to_value(discover_service()).expect("json");
-    assert_eq!(
-        targeted.get("service").and_then(|v| v.as_str()),
-        Some("foo")
-    );
+    let targeted = discover_service();
+    assert_eq!(targeted.to.as_str(), "WORK_ID");
+    let value: serde_json::Value = serde_json::to_value(&targeted).expect("json");
+    assert_eq!(value.get("service").and_then(|v| v.as_str()), Some("foo"));
 }
 
 #[test]
@@ -486,6 +486,14 @@ fn c06_grant_accepts_device_v1_and_totp_v1_and_rejects_unknown_methods() {
 fn t19_rtc_fingerprints_and_sdp_field_requirements() {
     let base = rtc_offer_inline();
     base.validate().expect("valid rtc offer");
+    let sdp = base.sdp.as_ref().expect("sdp").as_str();
+    let dtls = base.dtls_fingerprints.as_ref().expect("fingerprints")[0]
+        .value()
+        .as_str();
+    assert!(
+        sdp.contains(&format!("a=fingerprint:sha-256 {dtls}")),
+        "SDP fingerprint must match DTLS fingerprint: {sdp}"
+    );
 
     let mut both = base.clone();
     both.sdp_fragment = Some(

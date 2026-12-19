@@ -31,6 +31,9 @@ fn t19_fixture_valid_service_messages_roundtrip() {
             assert_eq!(msg.kind, MessageKind::Discover);
             assert_eq!(msg.service.as_ref().map(|s| s.as_str()), Some("foo"));
         }
+        if fixture.json.contains("\"kind\": \"discover\"") {
+            assert_eq!(msg.to.as_str(), "WORK_ID", "{}", fixture.name);
+        }
     }
     kinds.sort_by_key(|kind| kind.as_str());
     kinds.dedup();
@@ -42,6 +45,13 @@ fn t19_fixture_invalid_service_messages_rejected() {
     for fixture in INVALID_MESSAGE_FIXTURES {
         let result = Message::from_json_str(fixture.json);
         assert!(result.is_err(), "{} unexpectedly valid", fixture.name);
+        if fixture.json.contains("\"kind\": \"discover\"") {
+            assert!(
+                fixture.json.contains("\"to\": \"WORK_ID\""),
+                "{} must address the listener",
+                fixture.name
+            );
+        }
         match fixture.name {
             "unknown_version_v2" => {
                 assert_eq!(result, Err(ProtocolError::UnsupportedVersion(2)));

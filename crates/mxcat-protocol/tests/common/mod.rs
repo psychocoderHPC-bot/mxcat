@@ -63,8 +63,11 @@ pub fn fingerprint() -> DtlsFingerprint {
 }
 
 pub fn sdp_text() -> SdpText {
-    SdpText::new("v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\na=fingerprint:sha-256 AB\r\n")
-        .expect("valid sdp")
+    let hash = fingerprint().value().as_str().to_owned();
+    SdpText::new(format!(
+        "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\na=fingerprint:sha-256 {hash}\r\n"
+    ))
+    .expect("valid sdp")
 }
 
 pub fn message(kind: MessageKind) -> Message {
@@ -100,7 +103,7 @@ pub fn message(kind: MessageKind) -> Message {
 
 pub fn discover_list() -> Message {
     let mut msg = message(MessageKind::Discover);
-    msg.to = device("HOME_ID");
+    msg.to = device("WORK_ID");
     msg
 }
 
