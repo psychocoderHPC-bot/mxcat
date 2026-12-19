@@ -3847,8 +3847,11 @@ mod tests {
         assert_eq!(decoded.request(), &base);
 
         let named = IpcRequest::Login {
+            user: "@alice:example.org".into(),
+            homeserver: None,
+            passphrase: Some(SecretText::new("SECRET-PASSPHRASE")),
+            strict_isolation: false,
             device_name: Some("mxcat on my-laptop".into()),
-            ..base
         };
         let body = PrivateRequestFrame::new(RequestId::new("named-login").unwrap(), named.clone())
             .unwrap()
