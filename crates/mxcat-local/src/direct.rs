@@ -1,0 +1,1437 @@
+// SPDX-FileCopyrightText: 2026 mxcat contributors
+// SPDX-License-Identifier: MPL-2.0
+
+//! Direct authenticated signaling listener, connector, retry policy and
+//! established session channel.
+
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use rustls::pki_types::ServerName;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+
+use mxcat_protocol::{
+    AttemptId, Availability, DurationMs, InstanceId, MAX_HANDSHAKE_LIMIT_MS, MAX_HEARTBEAT_MS,
+    MAX_LEASE_TIMEOUT_MS, MAX_RETRY_AFTER_MS, MessageId, Port, RefusalReason, RequestId,
+    ServiceMode, ServiceName, SessionId,
+};
+
+use crate::channel::SignalChannel;
+use crate::endpoint::{validate_bind_endpoint, validate_peer_endpoint};
+use crate::envelope::{
+    Envelope, EnvelopeKind, EnvelopeRole, IceTracker, LocalAuthMethod, fresh_attempt_id,
+    fresh_instance_id, fresh_session_id,
+};
+use crate::error::{FrameError, IdentityError, LocalError, LocalResult};
+use crate::identity::{Fingerprint, Identity, VerifiedPeer};
+use crate::tls::{accept_tls, build_client_tls, build_server_tls, connect_tls};
+
+/// Default maximum concurrent pending TLS handshakes.
+pub const DEFAULT_MAX_PENDING_HANDSHAKES: usize = 16;
+/// Default maximum established signaling sessions.
+pub const DEFAULT_MAX_SESSIONS: usize = 16;
+/// Default multi-client capacity.
+pub const DEFAULT_MULTI_MAX_CLIENTS: usize = 4;
+/// Default grant handshake limit.
+pub const DEFAULT_HANDSHAKE_LIMIT_MS: u64 = 30_000;
+/// Default heartbeat interval.
+pub const DEFAULT_HEARTBEAT_MS: u64 = 20_000;
+/// Default lease timeout.
+pub const DEFAULT_LEASE_TIMEOUT_MS: u64 = 120_000;
+/// Default busy retry delay advertised to connectors.
+pub const DEFAULT_BUSY_RETRY_MS: u64 = 5_000;
+/// Initial direct retry backoff.
+pub const DIRECT_RETRY_INITIAL: Duration = Duration::from_millis(100);
+/// Maximum direct retry backoff.
+pub const DIRECT_RETRY_MAX: Duration = Duration::from_secs(1);
+/// Maximum envelope ids remembered per connection/session.
+pub const MAX_REMEMBERED_IDS: usize = 512;
+
+/// Listener service registration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServiceConfig {
+    /// Exact service name.
+    pub name: ServiceName,
+    /// Configured service port advertised in offers (not a target address).
+    pub port: Port,
+    /// Exclusive or multi-client sharing mode.
+    pub mode: ServiceMode,
+    /// Capacity for multi-client mode.
+    pub max_clients: usize,
+}
+
+impl ServiceConfig {
+    /// Create a service registration with default multi capacity.
+    pub fn new(name: ServiceName, port: Port, mode: ServiceMode) -> Self {
+        Self {
+            name,
+            port,
+            mode,
+            max_clients: match mode {
+                ServiceMode::Exclusive => 1,
+                ServiceMode::Multi => DEFAULT_MULTI_MAX_CLIENTS,
+            },
+        }
+    }
+
+    /// Effective session capacity.
+    pub fn capacity(&self) -> usize {
+        match self.mode {
+            ServiceMode::Exclusive => 1,
+            ServiceMode::Multi => self.max_clients.max(1),
+        }
+    }
+}
+
+/// Listener configuration.
+#[derive(Clone, Debug)]
+pub struct ListenerConfig {
+    /// Identity directory path.
+    pub identity_dir: PathBuf,
+    /// Numeric loopback or private/link-local bind endpoint.
+    pub bind: SocketAddr,
+    /// Single registered service.
+    pub service: ServiceConfig,
+    /// Maximum concurrent pending TLS handshakes.
+    pub max_pending_handshakes: usize,
+    /// Maximum concurrent established sessions.
+    pub max_sessions: usize,
+    /// Grant handshake reservation deadline in milliseconds.
+    pub handshake_limit_ms: u64,
+    /// Grant heartbeat interval in milliseconds.
+    pub heartbeat_ms: u64,
+    /// Grant lease timeout in milliseconds.
+    pub lease_timeout_ms: u64,
+    /// Busy retry delay in milliseconds.
+    pub busy_retry_ms: u64,
+}
+
+impl ListenerConfig {
+    /// Create a listener configuration with protocol defaults.
+    pub fn new(identity_dir: impl Into<PathBuf>, bind: SocketAddr, service: ServiceConfig) -> Self {
+        Self {
+            identity_dir: identity_dir.into(),
+            bind,
+            service,
+            max_pending_handshakes: DEFAULT_MAX_PENDING_HANDSHAKES,
+            max_sessions: DEFAULT_MAX_SESSIONS,
+            handshake_limit_ms: DEFAULT_HANDSHAKE_LIMIT_MS,
+            heartbeat_ms: DEFAULT_HEARTBEAT_MS,
+            lease_timeout_ms: DEFAULT_LEASE_TIMEOUT_MS,
+            busy_retry_ms: DEFAULT_BUSY_RETRY_MS,
+        }
+    }
+
+    fn validate(&self) -> LocalResult<()> {
+        validate_bind_endpoint(self.bind)?;
+        if self.max_pending_handshakes == 0 {
+            return Err(LocalError::EndpointRejected(
+                "max_pending_handshakes must be positive",
+            ));
+        }
+        if self.max_sessions == 0 {
+            return Err(LocalError::EndpointRejected(
+                "max_sessions must be positive",
+            ));
+        }
+        if self.handshake_limit_ms == 0 || self.handshake_limit_ms > MAX_HANDSHAKE_LIMIT_MS {
+            return Err(LocalError::EndpointRejected("invalid handshake limit"));
+        }
+        if self.heartbeat_ms == 0 || self.heartbeat_ms > MAX_HEARTBEAT_MS {
+            return Err(LocalError::EndpointRejected("invalid heartbeat interval"));
+        }
+        if self.lease_timeout_ms == 0
+            || self.lease_timeout_ms > MAX_LEASE_TIMEOUT_MS
+            || self.heartbeat_ms >= self.lease_timeout_ms
+        {
+            return Err(LocalError::EndpointRejected("invalid lease timeout"));
+        }
+        if self.busy_retry_ms == 0 || self.busy_retry_ms > MAX_RETRY_AFTER_MS {
+            return Err(LocalError::EndpointRejected("invalid busy retry delay"));
+        }
+        if self.service.max_clients == 0 {
+            return Err(LocalError::EndpointRejected("invalid service capacity"));
+        }
+        Ok(())
+    }
+}
+
+struct SessionEntry {
+    fingerprint: Fingerprint,
+    attempt: AttemptId,
+    cancel: watch::Sender<bool>,
+}
+
+struct SessionRegistry {
+    sessions: StdMutex<HashMap<SessionId, SessionEntry>>,
+    capacity: usize,
+}
+
+impl SessionRegistry {
+    fn new(capacity: usize) -> Self {
+        Self {
+            sessions: StdMutex::new(HashMap::new()),
+            capacity: capacity.max(1),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<SessionId, SessionEntry>> {
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn count(&self) -> usize {
+        self.lock().len()
+    }
+
+    fn contains_attempt(&self, attempt: &AttemptId) -> bool {
+        self.lock().values().any(|entry| entry.attempt == *attempt)
+    }
+
+    fn try_reserve(
+        &self,
+        fingerprint: Fingerprint,
+        attempt: AttemptId,
+    ) -> LocalResult<(SessionId, watch::Receiver<bool>)> {
+        let mut sessions = self.lock();
+        if sessions.values().any(|entry| entry.attempt == attempt) {
+            return Err(LocalError::UnexpectedEnvelope("duplicate attempt id"));
+        }
+        if sessions.len() >= self.capacity {
+            return Err(LocalError::Busy { retry_after_ms: 0 });
+        }
+        let mut session_id = fresh_session_id()?;
+        while sessions.contains_key(&session_id) {
+            session_id = fresh_session_id()?;
+        }
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        sessions.insert(
+            session_id.clone(),
+            SessionEntry {
+                fingerprint,
+                attempt,
+                cancel: cancel_tx,
+            },
+        );
+        Ok((session_id, cancel_rx))
+    }
+
+    fn remove_if(&self, session_id: &SessionId, attempt: &AttemptId) {
+        let mut sessions = self.lock();
+        if sessions
+            .get(session_id)
+            .is_some_and(|entry| entry.attempt == *attempt)
+        {
+            sessions.remove(session_id);
+        }
+    }
+
+    fn cancel_fingerprint(&self, fingerprint: Fingerprint) {
+        let sessions = self.lock();
+        for entry in sessions.values() {
+            if entry.fingerprint == fingerprint {
+                let _ = entry.cancel.send(true);
+            }
+        }
+    }
+}
+
+struct SessionCleanup {
+    registry: Arc<SessionRegistry>,
+    session_id: SessionId,
+    attempt: AttemptId,
+}
+
+impl Drop for SessionCleanup {
+    fn drop(&mut self) {
+        self.registry.remove_if(&self.session_id, &self.attempt);
+    }
+}
+
+struct SharedState {
+    instance: InstanceId,
+    service: ServiceConfig,
+    acceptor: tokio_rustls::TlsAcceptor,
+    connector_names: Vec<String>,
+    semaphore: Arc<Semaphore>,
+    registry: Arc<SessionRegistry>,
+    revoked: StdMutex<HashSet<Fingerprint>>,
+    pending_rejections: AtomicU64,
+    pending_handshakes: AtomicU64,
+    shutdown_tx: watch::Sender<bool>,
+    session_tx: mpsc::Sender<Session>,
+    timers: TimerConfig,
+}
+
+#[derive(Clone, Copy)]
+struct TimerConfig {
+    handshake_limit_ms: u64,
+    heartbeat_ms: u64,
+    lease_timeout_ms: u64,
+    busy_retry_ms: u64,
+}
+
+impl SharedState {
+    fn is_revoked(&self, fingerprint: Fingerprint) -> bool {
+        self.revoked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&fingerprint)
+    }
+
+    fn revoke_fingerprint(&self, fingerprint: Fingerprint) {
+        self.revoked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(fingerprint);
+        self.registry.cancel_fingerprint(fingerprint);
+    }
+
+    fn begin_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    fn available(&self) -> bool {
+        self.registry.count() < self.registry.capacity
+    }
+}
+
+/// Listener status snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListenerStatus {
+    /// Actual bound local address.
+    pub local_addr: SocketAddr,
+    /// Fresh listener generation identifier.
+    pub instance_id: InstanceId,
+    /// Registered service name.
+    pub service: ServiceName,
+    /// Active established sessions.
+    pub active_sessions: usize,
+    /// Rejected connections due to the pending handshake cap.
+    pub pending_handshake_rejections: u64,
+    /// Connections currently performing a TLS handshake.
+    pub pending_handshakes: u64,
+    /// Number of revoked fingerprints.
+    pub revoked_fingerprints: usize,
+}
+
+/// Bound direct signaling listener.
+pub struct DirectListener {
+    local_addr: SocketAddr,
+    shared: Arc<SharedState>,
+    session_rx: mpsc::Receiver<Session>,
+    accept_task: Option<JoinHandle<()>>,
+    shutdown_rx: watch::Receiver<bool>,
+}
+
+impl std::fmt::Debug for DirectListener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirectListener")
+            .field("local_addr", &self.local_addr)
+            .field("instance", &self.shared.instance)
+            .field("service", &self.shared.service.name)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DirectListener {
+    /// Load the identity, bind the signaling socket and start accepting.
+    pub async fn bind(config: ListenerConfig) -> LocalResult<Self> {
+        config.validate()?;
+        let identity = Identity::load(&config.identity_dir)?;
+        let acceptor = build_server_tls(&identity)?;
+        let connector_names = identity.peer_names().to_vec();
+        if connector_names.is_empty() {
+            return Err(LocalError::Identity(IdentityError::NoPeerNames));
+        }
+        let listener = TcpListener::bind(config.bind)
+            .await
+            .map_err(|err| LocalError::Connect(err.kind()))?;
+        let local_addr = listener
+            .local_addr()
+            .map_err(|err| LocalError::Connect(err.kind()))?;
+        let instance = fresh_instance_id()?;
+        let capacity = config.service.capacity().min(config.max_sessions).max(1);
+        let registry = Arc::new(SessionRegistry::new(capacity));
+        let semaphore = Arc::new(Semaphore::new(config.max_pending_handshakes));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (session_tx, session_rx) = mpsc::channel(config.max_sessions.max(1));
+        let timers = TimerConfig {
+            handshake_limit_ms: config.handshake_limit_ms,
+            heartbeat_ms: config.heartbeat_ms,
+            lease_timeout_ms: config.lease_timeout_ms,
+            busy_retry_ms: config.busy_retry_ms,
+        };
+        let shared = Arc::new(SharedState {
+            instance: instance.clone(),
+            service: config.service.clone(),
+            acceptor,
+            connector_names,
+            semaphore,
+            registry,
+            revoked: StdMutex::new(HashSet::new()),
+            pending_rejections: AtomicU64::new(0),
+            pending_handshakes: AtomicU64::new(0),
+            shutdown_tx,
+            session_tx,
+            timers,
+        });
+        let loop_shared = shared.clone();
+        let loop_shutdown = shutdown_rx.clone();
+        let accept_task = tokio::spawn(async move {
+            accept_loop(listener, loop_shared, loop_shutdown).await;
+        });
+        Ok(Self {
+            local_addr,
+            shared,
+            session_rx,
+            accept_task: Some(accept_task),
+            shutdown_rx,
+        })
+    }
+
+    /// Actual bound local address (useful when binding port zero).
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Fresh listener generation identifier.
+    pub fn instance_id(&self) -> &InstanceId {
+        &self.shared.instance
+    }
+
+    /// Registered service name.
+    pub fn service(&self) -> &ServiceName {
+        &self.shared.service.name
+    }
+
+    /// Current status snapshot.
+    pub fn status(&self) -> ListenerStatus {
+        ListenerStatus {
+            local_addr: self.local_addr,
+            instance_id: self.shared.instance.clone(),
+            service: self.shared.service.name.clone(),
+            active_sessions: self.shared.registry.count(),
+            pending_handshake_rejections: self.shared.pending_rejections.load(Ordering::Relaxed),
+            pending_handshakes: self.shared.pending_handshakes.load(Ordering::Relaxed),
+            revoked_fingerprints: self
+                .shared
+                .revoked
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+        }
+    }
+
+    /// Revoke a verified certificate fingerprint, rejecting future handshakes
+    /// and cancelling active sessions bound to it.
+    pub fn revoke(&self, fingerprint: Fingerprint) {
+        self.shared.revoke_fingerprint(fingerprint);
+    }
+
+    /// Wait for the next admitted session.
+    pub async fn accept_session(&mut self) -> LocalResult<Session> {
+        if *self.shutdown_rx.borrow() {
+            return Err(LocalError::Shutdown);
+        }
+        tokio::select! {
+            biased;
+            _ = wait_true(&mut self.shutdown_rx) => Err(LocalError::Shutdown),
+            maybe = self.session_rx.recv() => match maybe {
+                Some(session) => Ok(session),
+                None => Err(LocalError::Shutdown),
+            },
+        }
+    }
+
+    /// Stop accepting, cancel active sessions and release the bind address.
+    pub async fn shutdown(mut self) {
+        self.shared.begin_shutdown();
+        if let Some(task) = self.accept_task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for DirectListener {
+    fn drop(&mut self) {
+        self.shared.begin_shutdown();
+        if let Some(task) = self.accept_task.take() {
+            task.abort();
+        }
+    }
+}
+
+async fn accept_loop(
+    listener: TcpListener,
+    shared: Arc<SharedState>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    loop {
+        tokio::select! {
+            biased;
+            _ = wait_true(&mut shutdown_rx) => break,
+            accepted = listener.accept() => {
+                let Ok((tcp, _peer_addr)) = accepted else { continue; };
+                let Ok(permit) = shared.semaphore.clone().try_acquire_owned() else {
+                    shared.pending_rejections.fetch_add(1, Ordering::Relaxed);
+                    drop(tcp);
+                    continue;
+                };
+                shared.pending_handshakes.fetch_add(1, Ordering::Relaxed);
+                let task_shared = shared.clone();
+                tokio::spawn(async move {
+                    handle_connection(tcp, permit, task_shared).await;
+                });
+            }
+        }
+    }
+}
+
+struct HandshakeGuard {
+    shared: Arc<SharedState>,
+    permit: Option<OwnedSemaphorePermit>,
+}
+
+impl Drop for HandshakeGuard {
+    fn drop(&mut self) {
+        self.permit.take();
+        self.shared
+            .pending_handshakes
+            .fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+async fn handle_connection(tcp: TcpStream, permit: OwnedSemaphorePermit, shared: Arc<SharedState>) {
+    let acceptor = shared.acceptor.clone();
+    let names = shared.connector_names.clone();
+    let accepted = accept_tls(&acceptor, tcp, &names).await;
+    drop(HandshakeGuard {
+        shared: shared.clone(),
+        permit: Some(permit),
+    });
+    let Ok((stream, peer)) = accepted else {
+        return;
+    };
+    if shared.is_revoked(peer.fingerprint) {
+        return;
+    }
+    let mut channel = SignalChannel::new(stream, peer.clone());
+    let mut shutdown_rx = shared.shutdown_tx.subscribe();
+    if *shutdown_rx.borrow() {
+        let _ = channel.shutdown().await;
+        return;
+    }
+    let mut seen_ids: HashSet<MessageId> = HashSet::new();
+    loop {
+        let envelope = tokio::select! {
+            biased;
+            _ = wait_true(&mut shutdown_rx) => {
+                let _ = channel.shutdown().await;
+                return;
+            }
+            result = channel.recv() => match result {
+                Ok(envelope) => envelope,
+                Err(_) => {
+                    let _ = channel.shutdown().await;
+                    return;
+                }
+            },
+        };
+        if envelope.validate_for_role(EnvelopeRole::Connector).is_err() {
+            let _ = channel.shutdown().await;
+            return;
+        }
+        if !seen_ids.insert(envelope.id.clone()) || seen_ids.len() > MAX_REMEMBERED_IDS {
+            let _ = channel.shutdown().await;
+            return;
+        }
+        if envelope.service != shared.service.name {
+            let _ = send_refusal(
+                &mut channel,
+                &shared,
+                RefusalReason::NoSuchService,
+                envelope.id,
+                None,
+            )
+            .await;
+            let _ = channel.shutdown().await;
+            return;
+        }
+        match envelope.kind {
+            EnvelopeKind::Discover => {
+                let availability = if shared.available() {
+                    Availability::Available
+                } else {
+                    Availability::Busy
+                };
+                let mut offer =
+                    match Envelope::new(EnvelopeKind::Offer, shared.service.name.clone()) {
+                        Ok(offer) => offer,
+                        Err(_) => return,
+                    };
+                offer.request_id = Some(RequestId::from(envelope.id.clone()));
+                offer.instance = Some(shared.instance.clone());
+                offer.port = Some(shared.service.port);
+                offer.mode = Some(shared.service.mode);
+                offer.availability = Some(availability);
+                if channel.send(&offer).await.is_err() {
+                    let _ = channel.shutdown().await;
+                    return;
+                }
+            }
+            EnvelopeKind::Reserve => {
+                if envelope.instance.as_ref() != Some(&shared.instance) {
+                    let _ = send_refusal(
+                        &mut channel,
+                        &shared,
+                        RefusalReason::StaleInstance,
+                        envelope.id,
+                        None,
+                    )
+                    .await;
+                    let _ = channel.shutdown().await;
+                    return;
+                }
+                let Some(attempt) = envelope.attempt.clone() else {
+                    let _ = channel.shutdown().await;
+                    return;
+                };
+                if shared.is_revoked(peer.fingerprint) {
+                    let _ = channel.shutdown().await;
+                    return;
+                }
+                if shared.registry.contains_attempt(&attempt) {
+                    let _ = send_refusal(
+                        &mut channel,
+                        &shared,
+                        RefusalReason::Protocol,
+                        envelope.id,
+                        None,
+                    )
+                    .await;
+                    let _ = channel.shutdown().await;
+                    return;
+                }
+                let (session_id, cancel_rx) = match shared
+                    .registry
+                    .try_reserve(peer.fingerprint, attempt.clone())
+                {
+                    Ok(result) => result,
+                    Err(LocalError::Busy { .. }) => {
+                        let _ = send_refusal(
+                            &mut channel,
+                            &shared,
+                            RefusalReason::Busy,
+                            envelope.id,
+                            Some(shared.timers.busy_retry_ms),
+                        )
+                        .await;
+                        continue;
+                    }
+                    Err(_) => {
+                        let _ = channel.shutdown().await;
+                        return;
+                    }
+                };
+                let mut grant =
+                    match Envelope::new(EnvelopeKind::Grant, shared.service.name.clone()) {
+                        Ok(grant) => grant,
+                        Err(_) => {
+                            shared.registry.remove_if(&session_id, &attempt);
+                            return;
+                        }
+                    };
+                grant.request_id = Some(RequestId::from(envelope.id.clone()));
+                grant.instance = Some(shared.instance.clone());
+                grant.attempt = Some(attempt.clone());
+                grant.session = Some(session_id.clone());
+                grant.auth_method = Some(LocalAuthMethod::CertificateV1);
+                grant.handshake_limit_ms =
+                    Some(DurationMs::from_millis(shared.timers.handshake_limit_ms));
+                grant.heartbeat_ms = Some(DurationMs::from_millis(shared.timers.heartbeat_ms));
+                grant.lease_timeout_ms =
+                    Some(DurationMs::from_millis(shared.timers.lease_timeout_ms));
+                if channel.send(&grant).await.is_err() {
+                    shared.registry.remove_if(&session_id, &attempt);
+                    let _ = channel.shutdown().await;
+                    return;
+                }
+                let session = Session::new_listener(
+                    channel,
+                    peer,
+                    shared.clone(),
+                    session_id.clone(),
+                    attempt.clone(),
+                    cancel_rx,
+                );
+                if shared.session_tx.try_send(session).is_err() {
+                    shared.registry.remove_if(&session_id, &attempt);
+                }
+                return;
+            }
+            _ => {
+                let _ = channel.shutdown().await;
+                return;
+            }
+        }
+    }
+}
+
+async fn send_refusal(
+    channel: &mut SignalChannel,
+    shared: &SharedState,
+    reason: RefusalReason,
+    request_id: MessageId,
+    retry_after_ms: Option<u64>,
+) -> LocalResult<()> {
+    let kind = if reason == RefusalReason::Busy {
+        EnvelopeKind::Busy
+    } else {
+        EnvelopeKind::Reject
+    };
+    let mut envelope = Envelope::new(kind, shared.service.name.clone())?;
+    envelope.request_id = Some(RequestId::from(request_id));
+    envelope.instance = Some(shared.instance.clone());
+    envelope.reason = Some(reason);
+    if let Some(retry) = retry_after_ms {
+        envelope.retry_after_ms = Some(DurationMs::from_millis(retry));
+    }
+    channel.send(&envelope).await
+}
+
+async fn wait_true(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+struct SessionIds {
+    instance: InstanceId,
+    session: SessionId,
+    attempt: AttemptId,
+}
+
+/// Bound client-side or listener-side established signaling session.
+pub struct Session {
+    channel: SignalChannel,
+    peer: VerifiedPeer,
+    service: ServiceName,
+    port: Option<Port>,
+    mode: Option<ServiceMode>,
+    instance: InstanceId,
+    session: SessionId,
+    attempt: AttemptId,
+    local_role: EnvelopeRole,
+    ice_in: IceTracker,
+    ice_out: IceTracker,
+    seen_in: HashSet<MessageId>,
+    closed: bool,
+    cancel_rx: Option<watch::Receiver<bool>>,
+    shutdown_rx: Option<watch::Receiver<bool>>,
+    cleanup: Option<SessionCleanup>,
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("peer", &self.peer)
+            .field("service", &self.service)
+            .field("instance", &self.instance)
+            .field("session", &self.session)
+            .field("attempt", &self.attempt)
+            .field("closed", &self.closed)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Session {
+    fn new_listener(
+        channel: SignalChannel,
+        peer: VerifiedPeer,
+        shared: Arc<SharedState>,
+        session_id: SessionId,
+        attempt: AttemptId,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> Self {
+        let shutdown_rx = shared.shutdown_tx.subscribe();
+        let cleanup = SessionCleanup {
+            registry: shared.registry.clone(),
+            session_id: session_id.clone(),
+            attempt: attempt.clone(),
+        };
+        Self {
+            channel,
+            peer,
+            service: shared.service.name.clone(),
+            port: Some(shared.service.port),
+            mode: Some(shared.service.mode),
+            instance: shared.instance.clone(),
+            session: session_id.clone(),
+            attempt: attempt.clone(),
+            local_role: EnvelopeRole::Listener,
+            ice_in: IceTracker::new(session_id.clone(), attempt.clone()),
+            ice_out: IceTracker::new(session_id, attempt),
+            seen_in: HashSet::new(),
+            closed: false,
+            cancel_rx: Some(cancel_rx),
+            shutdown_rx: Some(shutdown_rx),
+            cleanup: Some(cleanup),
+        }
+    }
+
+    fn new_connector(
+        channel: SignalChannel,
+        peer: VerifiedPeer,
+        service: ServiceName,
+        port: Port,
+        mode: ServiceMode,
+        ids: SessionIds,
+    ) -> Self {
+        Self {
+            channel,
+            peer,
+            service,
+            port: Some(port),
+            mode: Some(mode),
+            ice_in: IceTracker::new(ids.session.clone(), ids.attempt.clone()),
+            ice_out: IceTracker::new(ids.session.clone(), ids.attempt.clone()),
+            instance: ids.instance,
+            session: ids.session,
+            attempt: ids.attempt,
+            local_role: EnvelopeRole::Connector,
+            seen_in: HashSet::new(),
+            closed: false,
+            cancel_rx: None,
+            shutdown_rx: None,
+            cleanup: None,
+        }
+    }
+
+    /// Verified peer certificate principal.
+    pub fn peer(&self) -> &VerifiedPeer {
+        &self.peer
+    }
+
+    /// Verified peer public-key fingerprint.
+    pub fn peer_fingerprint(&self) -> Fingerprint {
+        self.peer.fingerprint
+    }
+
+    /// Exact service name.
+    pub fn service(&self) -> &ServiceName {
+        &self.service
+    }
+
+    /// Offered service port, if known.
+    pub fn port(&self) -> Option<Port> {
+        self.port
+    }
+
+    /// Service sharing mode, if known.
+    pub fn mode(&self) -> Option<ServiceMode> {
+        self.mode
+    }
+
+    /// Listener generation identifier.
+    pub fn instance_id(&self) -> &InstanceId {
+        &self.instance
+    }
+
+    /// Granted session identifier.
+    pub fn session_id(&self) -> &SessionId {
+        &self.session
+    }
+
+    /// Attempt identifier.
+    pub fn attempt_id(&self) -> &AttemptId {
+        &self.attempt
+    }
+
+    /// Whether the session is closed locally.
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    fn cleanup(&mut self) {
+        if let Some(cleanup) = self.cleanup.take() {
+            drop(cleanup);
+        }
+    }
+
+    fn fail_and_close(&mut self) {
+        self.cleanup();
+        self.closed = true;
+    }
+
+    fn validate_bound_incoming(&self, envelope: &Envelope) -> LocalResult<()> {
+        let required_role = match self.local_role {
+            EnvelopeRole::Connector => EnvelopeRole::Listener,
+            EnvelopeRole::Listener => EnvelopeRole::Connector,
+        };
+        validate_bound_envelope(
+            envelope,
+            required_role,
+            &self.service,
+            &self.session,
+            &self.attempt,
+        )
+    }
+
+    fn validate_bound_outgoing(&self, envelope: &Envelope) -> LocalResult<()> {
+        validate_bound_envelope(
+            envelope,
+            self.local_role,
+            &self.service,
+            &self.session,
+            &self.attempt,
+        )
+    }
+
+    /// Send one session-bound envelope. Signaling stays open after grant.
+    pub async fn send(&mut self, envelope: &Envelope) -> LocalResult<()> {
+        if self.closed {
+            return Err(LocalError::ConnectionClosed);
+        }
+        self.validate_bound_outgoing(envelope)?;
+        if matches!(envelope.kind, EnvelopeKind::Ice | EnvelopeKind::IceDone)
+            && let Err(err) = self.ice_out.accept(envelope)
+        {
+            return Err(LocalError::Protocol(err));
+        }
+        let result = self.channel.send(envelope).await;
+        if result.is_err() {
+            self.fail_and_close();
+        } else if envelope.kind == EnvelopeKind::Close {
+            self.closed = true;
+            self.cleanup();
+        }
+        result
+    }
+
+    /// Receive one session-bound envelope.
+    ///
+    /// Listener sessions also observe revocation and listener shutdown while
+    /// waiting. Receiving `close` or `cancel` releases listener capacity.
+    pub async fn recv(&mut self) -> LocalResult<Envelope> {
+        if self.closed {
+            return Err(LocalError::ConnectionClosed);
+        }
+        enum Wake {
+            Cancel,
+            Shutdown,
+            Envelope(Box<LocalResult<Envelope>>),
+        }
+        let wake = {
+            let channel = &mut self.channel;
+            match (&mut self.cancel_rx, &mut self.shutdown_rx) {
+                (Some(cancel), Some(shutdown)) => {
+                    tokio::select! {
+                        biased;
+                        _ = wait_true(cancel) => Wake::Cancel,
+                        _ = wait_true(shutdown) => Wake::Shutdown,
+                        result = channel.recv() => Wake::Envelope(Box::new(result)),
+                    }
+                }
+                (Some(cancel), None) => {
+                    tokio::select! {
+                        biased;
+                        _ = wait_true(cancel) => Wake::Cancel,
+                        result = channel.recv() => Wake::Envelope(Box::new(result)),
+                    }
+                }
+                (None, Some(shutdown)) => {
+                    tokio::select! {
+                        biased;
+                        _ = wait_true(shutdown) => Wake::Shutdown,
+                        result = channel.recv() => Wake::Envelope(Box::new(result)),
+                    }
+                }
+                (None, None) => Wake::Envelope(Box::new(channel.recv().await)),
+            }
+        };
+        let envelope = match wake {
+            Wake::Cancel => {
+                self.fail_and_close();
+                let _ = self.channel.shutdown().await;
+                return Err(LocalError::Revoked);
+            }
+            Wake::Shutdown => {
+                self.fail_and_close();
+                let _ = self.channel.shutdown().await;
+                return Err(LocalError::Shutdown);
+            }
+            Wake::Envelope(result) => match *result {
+                Ok(envelope) => envelope,
+                Err(err) => {
+                    self.fail_and_close();
+                    return Err(err);
+                }
+            },
+        };
+        if let Err(err) = self.validate_bound_incoming(&envelope) {
+            self.fail_and_close();
+            let _ = self.channel.shutdown().await;
+            return Err(err);
+        }
+        if !self.seen_in.insert(envelope.id.clone()) || self.seen_in.len() > MAX_REMEMBERED_IDS {
+            self.fail_and_close();
+            let _ = self.channel.shutdown().await;
+            return Err(LocalError::UnexpectedEnvelope(
+                "duplicate or excessive message id",
+            ));
+        }
+        if matches!(envelope.kind, EnvelopeKind::Ice | EnvelopeKind::IceDone)
+            && let Err(err) = self.ice_in.accept(&envelope)
+        {
+            self.fail_and_close();
+            let _ = self.channel.shutdown().await;
+            return Err(LocalError::Protocol(err));
+        }
+        if matches!(envelope.kind, EnvelopeKind::Close | EnvelopeKind::Cancel) {
+            self.closed = true;
+            self.cleanup();
+        }
+        Ok(envelope)
+    }
+
+    /// Send a best-effort close envelope, finish TLS and release resources.
+    pub async fn close(mut self) -> LocalResult<()> {
+        if !self.closed {
+            let envelope = Envelope::new(EnvelopeKind::Close, self.service.clone())?;
+            let mut envelope = envelope;
+            envelope.session = Some(self.session.clone());
+            let send_result = self.channel.send(&envelope).await;
+            let _ = self.channel.shutdown().await;
+            self.fail_and_close();
+            return send_result;
+        }
+        let _ = self.channel.shutdown().await;
+        self.fail_and_close();
+        Ok(())
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+fn validate_bound_envelope(
+    envelope: &Envelope,
+    role: EnvelopeRole,
+    service: &ServiceName,
+    session: &SessionId,
+    attempt: &AttemptId,
+) -> LocalResult<()> {
+    envelope.validate_for_role(role)?;
+    if envelope.service != *service {
+        return Err(LocalError::UnexpectedEnvelope("service binding"));
+    }
+    match envelope.kind {
+        EnvelopeKind::RtcOffer
+        | EnvelopeKind::RtcAnswer
+        | EnvelopeKind::Ice
+        | EnvelopeKind::IceDone => {
+            if envelope.session.as_ref() != Some(session)
+                || envelope.attempt.as_ref() != Some(attempt)
+            {
+                return Err(LocalError::UnexpectedEnvelope("session binding"));
+            }
+        }
+        EnvelopeKind::Close => {
+            if envelope.session.as_ref() != Some(session) {
+                return Err(LocalError::UnexpectedEnvelope("session binding"));
+            }
+        }
+        EnvelopeKind::Cancel => {
+            if envelope.attempt.as_ref() != Some(attempt) {
+                return Err(LocalError::UnexpectedEnvelope("attempt binding"));
+            }
+        }
+        _ => return Err(LocalError::UnexpectedEnvelope("session envelope kind")),
+    }
+    Ok(())
+}
+
+/// Response to a direct discovery request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveryOffer {
+    /// Exact matched service.
+    pub service: ServiceName,
+    /// Configured service port advertised by the listener.
+    pub port: Port,
+    /// Sharing mode.
+    pub mode: ServiceMode,
+    /// Current availability.
+    pub availability: Availability,
+    /// Listener generation identifier.
+    pub instance: InstanceId,
+}
+
+/// Direct retry backoff bounded to 100 ms ..= 1 s.
+#[derive(Clone, Debug)]
+pub struct DirectBackoff {
+    next: Duration,
+}
+
+impl DirectBackoff {
+    /// Start at 100 ms.
+    pub fn new() -> Self {
+        Self {
+            next: DIRECT_RETRY_INITIAL,
+        }
+    }
+
+    /// Return the current delay and advance by doubling up to 1 s.
+    pub fn next_delay(&mut self) -> Duration {
+        let delay = self.next;
+        self.next = (delay * 2).min(DIRECT_RETRY_MAX);
+        delay
+    }
+}
+
+impl Default for DirectBackoff {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Whether an error is a transient connect/reachability failure eligible for
+/// bounded direct retry.
+pub fn is_transient_transport_error(error: &LocalError) -> bool {
+    match error {
+        LocalError::Connect(kind) => matches!(
+            kind,
+            std::io::ErrorKind::ConnectionRefused
+                | std::io::ErrorKind::TimedOut
+                | std::io::ErrorKind::Interrupted
+                | std::io::ErrorKind::WouldBlock
+                | std::io::ErrorKind::HostUnreachable
+                | std::io::ErrorKind::NetworkUnreachable
+        ),
+        LocalError::Timeout(_) | LocalError::ConnectionClosed => true,
+        LocalError::Frame(FrameError::Io(kind)) => matches!(
+            kind,
+            std::io::ErrorKind::ConnectionRefused
+                | std::io::ErrorKind::TimedOut
+                | std::io::ErrorKind::Interrupted
+                | std::io::ErrorKind::WouldBlock
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::BrokenPipe
+        ),
+        _ => false,
+    }
+}
+
+async fn wait_backoff(backoff: &mut DirectBackoff, deadline: Instant) -> LocalResult<()> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(LocalError::Timeout("startup"));
+    }
+    let delay = backoff.next_delay();
+    let target = now + delay;
+    if target >= deadline {
+        tokio::time::sleep_until(deadline).await;
+        return Err(LocalError::Timeout("startup"));
+    }
+    tokio::time::sleep_until(target).await;
+    Ok(())
+}
+
+/// Direct mTLS signaling client.
+#[derive(Clone)]
+pub struct DirectClient {
+    connector: tokio_rustls::TlsConnector,
+    server_name: ServerName<'static>,
+    expected_name: String,
+    own_fingerprint: Fingerprint,
+}
+
+impl std::fmt::Debug for DirectClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirectClient")
+            .field("expected_name", &self.expected_name)
+            .field("own_fingerprint", &self.own_fingerprint)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DirectClient {
+    /// Load and validate a client identity directory immediately.
+    pub fn from_identity_dir(dir: impl AsRef<std::path::Path>) -> LocalResult<Self> {
+        let identity = Identity::load(dir)?;
+        Self::from_identity(&identity)
+    }
+
+    /// Build a client from an already validated identity.
+    pub fn from_identity(identity: &Identity) -> LocalResult<Self> {
+        let (connector, server_name, expected_name) = build_client_tls(identity)?;
+        let own_fingerprint = identity.fingerprint();
+        Ok(Self {
+            connector,
+            server_name,
+            expected_name,
+            own_fingerprint,
+        })
+    }
+
+    /// Own certificate fingerprint.
+    pub fn own_fingerprint(&self) -> Fingerprint {
+        self.own_fingerprint
+    }
+
+    async fn connect_channel_once(
+        &self,
+        peer: SocketAddr,
+        timeout_budget: Duration,
+    ) -> LocalResult<(SignalChannel, VerifiedPeer)> {
+        let tcp = tokio::time::timeout(timeout_budget, TcpStream::connect(peer))
+            .await
+            .map_err(|_| LocalError::Timeout("TCP connect"))?
+            .map_err(|err| LocalError::Connect(err.kind()))?;
+        let (stream, verified) =
+            connect_tls(&self.connector, &self.server_name, &self.expected_name, tcp).await?;
+        Ok((SignalChannel::new(stream, verified.clone()), verified))
+    }
+
+    async fn discover_on_channel(
+        channel: &mut SignalChannel,
+        service: &ServiceName,
+    ) -> LocalResult<Envelope> {
+        let discover = Envelope::discover(service.clone())?;
+        channel.send(&discover).await?;
+        let response = channel.recv().await?;
+        match response.kind {
+            EnvelopeKind::Offer => {
+                if response.service != *service {
+                    return Err(LocalError::UnexpectedEnvelope("offer service"));
+                }
+                if response.request_id.as_ref() != Some(&RequestId::from(discover.id.clone())) {
+                    return Err(LocalError::UnexpectedEnvelope("offer request id"));
+                }
+                if response.instance.is_none()
+                    || response.port.is_none()
+                    || response.mode.is_none()
+                    || response.availability.is_none()
+                {
+                    return Err(LocalError::UnexpectedEnvelope("offer fields"));
+                }
+                Ok(response)
+            }
+            EnvelopeKind::Busy => Err(map_busy(&response)),
+            EnvelopeKind::Reject => Err(map_refusal(&response)),
+            _ => Err(LocalError::UnexpectedEnvelope("discover response")),
+        }
+    }
+
+    async fn discover_attempt(
+        &self,
+        peer: SocketAddr,
+        service: &ServiceName,
+        timeout_budget: Duration,
+    ) -> LocalResult<DiscoveryOffer> {
+        let (mut channel, _peer) = self.connect_channel_once(peer, timeout_budget).await?;
+        let offer = Self::discover_on_channel(&mut channel, service).await?;
+        let _ = channel.shutdown().await;
+        offer_fields(&offer)
+    }
+
+    /// Discover an exact service over one authenticated stream attempt.
+    pub async fn discover(
+        &self,
+        peer: SocketAddr,
+        service: &ServiceName,
+        deadline: Instant,
+    ) -> LocalResult<DiscoveryOffer> {
+        validate_peer_endpoint(peer)?;
+        let mut backoff = DirectBackoff::new();
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(LocalError::Timeout("startup"));
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let attempt =
+                tokio::time::timeout(remaining, self.discover_attempt(peer, service, remaining))
+                    .await
+                    .unwrap_or(Err(LocalError::Timeout("startup")));
+            match attempt {
+                Ok(offer) => return Ok(offer),
+                Err(error) if is_transient_transport_error(&error) => {
+                    wait_backoff(&mut backoff, deadline).await?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    async fn connect_attempt(
+        &self,
+        peer: SocketAddr,
+        service: &ServiceName,
+        timeout_budget: Duration,
+    ) -> LocalResult<Session> {
+        let (mut channel, peer_info) = self.connect_channel_once(peer, timeout_budget).await?;
+        let offer = Self::discover_on_channel(&mut channel, service).await?;
+        let offer_instance = offer
+            .instance
+            .clone()
+            .ok_or(LocalError::UnexpectedEnvelope("offer instance"))?;
+        let offer_port = offer
+            .port
+            .ok_or(LocalError::UnexpectedEnvelope("offer port"))?;
+        let offer_mode = offer
+            .mode
+            .ok_or(LocalError::UnexpectedEnvelope("offer mode"))?;
+        let mut reserve = Envelope::new(EnvelopeKind::Reserve, service.clone())?;
+        reserve.request_id = Some(RequestId::from(offer.id.clone()));
+        reserve.instance = Some(offer_instance.clone());
+        let attempt = fresh_attempt_id()?;
+        reserve.attempt = Some(attempt.clone());
+        channel.send(&reserve).await?;
+        let response = channel.recv().await?;
+        match response.kind {
+            EnvelopeKind::Grant => {
+                if response.service != *service
+                    || response.request_id.as_ref() != Some(&RequestId::from(reserve.id.clone()))
+                    || response.instance.as_ref() != Some(&offer_instance)
+                    || response.attempt.as_ref() != Some(&attempt)
+                {
+                    return Err(LocalError::UnexpectedEnvelope("grant binding"));
+                }
+                let session_id = response
+                    .session
+                    .clone()
+                    .ok_or(LocalError::UnexpectedEnvelope("grant session"))?;
+                Ok(Session::new_connector(
+                    channel,
+                    peer_info,
+                    service.clone(),
+                    offer_port,
+                    offer_mode,
+                    SessionIds {
+                        instance: offer_instance,
+                        session: session_id,
+                        attempt,
+                    },
+                ))
+            }
+            EnvelopeKind::Busy => Err(map_busy(&response)),
+            EnvelopeKind::Reject => Err(map_refusal(&response)),
+            _ => Err(LocalError::UnexpectedEnvelope("reserve response")),
+        }
+    }
+
+    /// Authenticate, discover the exact service, reserve and return the granted
+    /// signaling session. Transient connect failures retry with bounded backoff.
+    pub async fn connect(
+        &self,
+        peer: SocketAddr,
+        service: &ServiceName,
+        deadline: Instant,
+    ) -> LocalResult<Session> {
+        validate_peer_endpoint(peer)?;
+        let mut backoff = DirectBackoff::new();
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(LocalError::Timeout("startup"));
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let attempt =
+                tokio::time::timeout(remaining, self.connect_attempt(peer, service, remaining))
+                    .await
+                    .unwrap_or(Err(LocalError::Timeout("startup")));
+            match attempt {
+                Ok(session) => return Ok(session),
+                Err(error) if is_transient_transport_error(&error) => {
+                    wait_backoff(&mut backoff, deadline).await?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+/// Probe one already discovered endpoint: perform fresh TLS authentication,
+/// verify the listener certificate and exact service offer, then close the
+/// discovery connection. Used by the mDNS adapter after authentication.
+#[cfg_attr(not(feature = "mdns"), allow(dead_code))]
+pub(crate) async fn probe_offer(
+    client: &DirectClient,
+    peer: SocketAddr,
+    service: &ServiceName,
+    timeout_budget: Duration,
+) -> LocalResult<(DiscoveryOffer, VerifiedPeer)> {
+    validate_peer_endpoint(peer)?;
+    let future = async {
+        let (mut channel, peer_info) = client.connect_channel_once(peer, timeout_budget).await?;
+        let offer = DirectClient::discover_on_channel(&mut channel, service).await?;
+        let parsed = offer_fields(&offer)?;
+        let _ = channel.shutdown().await;
+        Ok((parsed, peer_info))
+    };
+    tokio::time::timeout(timeout_budget, future)
+        .await
+        .map_err(|_| LocalError::Timeout("mDNS probe"))?
+}
+
+fn offer_fields(envelope: &Envelope) -> LocalResult<DiscoveryOffer> {
+    Ok(DiscoveryOffer {
+        service: envelope.service.clone(),
+        port: envelope
+            .port
+            .ok_or(LocalError::UnexpectedEnvelope("offer port"))?,
+        mode: envelope
+            .mode
+            .ok_or(LocalError::UnexpectedEnvelope("offer mode"))?,
+        availability: envelope
+            .availability
+            .ok_or(LocalError::UnexpectedEnvelope("offer availability"))?,
+        instance: envelope
+            .instance
+            .clone()
+            .ok_or(LocalError::UnexpectedEnvelope("offer instance"))?,
+    })
+}
+
+fn map_busy(envelope: &Envelope) -> LocalError {
+    let retry = envelope
+        .retry_after_ms
+        .map(|value| value.as_millis())
+        .unwrap_or(1)
+        .max(1);
+    LocalError::Busy {
+        retry_after_ms: retry,
+    }
+}
+
+fn map_refusal(envelope: &Envelope) -> LocalError {
+    let reason = envelope.reason.unwrap_or(RefusalReason::Denied);
+    let retry = envelope.retry_after_ms.map(|value| value.as_millis());
+    match reason {
+        RefusalReason::NoSuchService => LocalError::NoSuchService,
+        RefusalReason::StaleInstance => LocalError::StaleInstance,
+        RefusalReason::Busy => LocalError::Busy {
+            retry_after_ms: retry.unwrap_or(1).max(1),
+        },
+        other => LocalError::Refused {
+            reason: other,
+            retry_after_ms: retry,
+        },
+    }
+}

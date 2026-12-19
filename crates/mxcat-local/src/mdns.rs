@@ -1,0 +1,692 @@
+// SPDX-FileCopyrightText: 2026 mxcat contributors
+// SPDX-License-Identifier: MPL-2.0
+
+//! Linux mDNS/DNS-SD discovery adapter over authenticated direct signaling.
+//!
+//! Advertisements use `_mxcat._tcp.local.`, a unique random instance label and
+//! `.local.` host name, the actual signaling port and a minimal TXT record
+//! containing only `v=1`. Service names are never placed in announcements;
+//! browsers authenticate each candidate over mutual TLS and query the exact
+//! service name only after authentication.
+
+use std::collections::{HashMap, HashSet};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use mdns_sd::{DaemonStatus, IfKind, ResolvedService, ServiceDaemon, ServiceEvent, ServiceInfo};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+use tokio::time::Instant;
+
+use mxcat_protocol::{InstanceId, Port, ServiceName};
+
+use crate::direct::{DirectClient, DiscoveryOffer, probe_offer};
+use crate::endpoint::{InterfaceError, interface_ipv4, is_private_ipv4};
+use crate::error::LocalError;
+use crate::identity::{Fingerprint, VerifiedPeer};
+
+/// DNS-SD service type for local mxcat signaling discovery.
+pub const SERVICE_TYPE: &str = "_mxcat._tcp.local.";
+/// Minimal TXT version key.
+pub const TXT_VERSION_KEY: &str = "v";
+/// Minimal TXT version value.
+pub const TXT_VERSION_VALUE: &str = "1";
+/// Maximum resolved endpoint candidates collected per discovery.
+pub const MAX_MDNS_CANDIDATES: usize = 32;
+/// Maximum concurrent TLS/auth probes for candidate endpoints.
+pub const MAX_CONCURRENT_MDNS_PROBES: usize = 4;
+
+/// mDNS adapter error with diagnostic guidance.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum MdnsError {
+    /// Interface selection or lookup failed.
+    #[error("mDNS interface error: {0}")]
+    Interface(#[from] InterfaceError),
+    /// Daemon or socket startup failed.
+    #[error("mDNS unavailable: {0}")]
+    Unavailable(&'static str),
+    /// Interface scope or socket sharing could not be guaranteed.
+    #[error("mDNS scope unavailable; use explicit direct signaling mode")]
+    ScopeUnavailable,
+    /// A resolved announcement had invalid TXT, port or address metadata.
+    #[error("invalid mDNS announcement metadata")]
+    InvalidMetadata,
+    /// Candidate limit exceeded.
+    #[error("mDNS candidate limit exceeded")]
+    CandidateLimitExceeded,
+    /// No trusted listener matched.
+    #[error("no trusted listener matched")]
+    NoTrustedListener,
+    /// More than one trusted listener matched.
+    #[error("AMBIGUOUS: multiple trusted listeners matched; use explicit direct mode")]
+    Ambiguous,
+    /// Local transport/configuration error.
+    #[error(transparent)]
+    Local(#[from] LocalError),
+}
+
+/// Diagnostic snapshot for mDNS scope and Avahi coexistence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MdnsStatus {
+    /// Selected interface name.
+    pub interface: String,
+    /// Selected interface IPv4 address.
+    pub interface_ipv4: Ipv4Addr,
+    /// Whether an Avahi daemon pid file is present (never modified).
+    pub avahi_detected: bool,
+    /// Whether the IPv4 multicast socket is bound.
+    pub ipv4_socket_bound: bool,
+    /// Whether the IPv6 multicast socket is bound.
+    pub ipv6_socket_bound: bool,
+    /// IPv4 socket bind error, if any.
+    pub ipv4_bind_error: Option<String>,
+    /// IPv6 socket bind error, if any.
+    pub ipv6_bind_error: Option<String>,
+    /// Whether the selected interface is listed as enabled.
+    pub interface_enabled: bool,
+    /// Whether IPv4 multicast group membership joined on the interface.
+    pub ipv4_joined: Option<bool>,
+    /// IPv4 join error, if any.
+    pub join_error: Option<String>,
+    /// Whether the selected interface scope is usable.
+    pub scoped_ok: bool,
+    /// Explicit direct-mode suggestion when scope is unavailable.
+    pub direct_mode_suggestion: Option<&'static str>,
+}
+
+/// Unescaped DNS-SD announcement fixture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MdnsAnnouncement {
+    /// Service instance fullname.
+    pub fullname: String,
+    /// Service host name.
+    pub hostname: String,
+    /// SRV port.
+    pub port: u16,
+    /// TXT `v` property value.
+    pub txt_version: Option<String>,
+    /// Advertised IPv4 addresses.
+    pub addresses: Vec<Ipv4Addr>,
+}
+
+impl MdnsAnnouncement {
+    /// Convert a resolved DNS-SD service to the untrusted announcement fixture.
+    pub fn from_resolved(resolved: &ResolvedService) -> Self {
+        let mut addresses = resolved.get_addresses_v4().into_iter().collect::<Vec<_>>();
+        addresses.sort();
+        Self {
+            fullname: resolved.get_fullname().to_owned(),
+            hostname: resolved.get_hostname().to_owned(),
+            port: resolved.get_port(),
+            txt_version: resolved
+                .get_property_val_str(TXT_VERSION_KEY)
+                .map(str::to_owned),
+            addresses,
+        }
+    }
+}
+
+/// Deduplicated untrusted endpoint candidate.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MdnsCandidate {
+    /// Unescaped instance label.
+    pub instance_label: String,
+    /// Escaped fullname.
+    pub fullname: String,
+    /// Hostname.
+    pub hostname: String,
+    /// Candidate numeric endpoint.
+    pub endpoint: SocketAddr,
+}
+
+/// Parse a DNS-SD announcement into bounded untrusted endpoint candidates.
+///
+/// Requires TXT `v=1`, a nonzero service port, and at least one private or
+/// link-local non-loopback IPv4 address.
+pub fn parse_candidates(announcement: &MdnsAnnouncement) -> Result<Vec<MdnsCandidate>, MdnsError> {
+    if announcement.txt_version.as_deref() != Some(TXT_VERSION_VALUE) {
+        return Err(MdnsError::InvalidMetadata);
+    }
+    let port = Port::new(announcement.port).map_err(|_| MdnsError::InvalidMetadata)?;
+    if announcement.fullname.is_empty()
+        || !announcement.fullname.ends_with(SERVICE_TYPE)
+        || announcement.hostname.is_empty()
+        || !announcement.hostname.ends_with(".local.")
+    {
+        return Err(MdnsError::InvalidMetadata);
+    }
+    let instance_label = mdns_sd::instance_name_unescaped(&announcement.fullname);
+    if instance_label.is_empty() || instance_label.len() > 63 || instance_label.contains('.') {
+        return Err(MdnsError::InvalidMetadata);
+    }
+    let mut addresses = announcement
+        .addresses
+        .iter()
+        .copied()
+        .filter(|ip| {
+            is_private_ipv4(*ip) && !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast()
+        })
+        .collect::<Vec<_>>();
+    addresses.sort();
+    addresses.dedup();
+    if addresses.is_empty() {
+        return Err(MdnsError::InvalidMetadata);
+    }
+    Ok(addresses
+        .into_iter()
+        .map(|ip| MdnsCandidate {
+            instance_label: instance_label.clone(),
+            fullname: announcement.fullname.clone(),
+            hostname: announcement.hostname.clone(),
+            endpoint: SocketAddr::new(std::net::IpAddr::V4(ip), port.get()),
+        })
+        .collect())
+}
+
+/// Bounded candidate collector: skips local instance/host and deduplicates
+/// endpoints.
+#[derive(Debug)]
+pub struct DiscoveryCollector {
+    local_instance: Option<String>,
+    local_hostname: Option<String>,
+    seen_endpoints: HashSet<SocketAddr>,
+    total: usize,
+    max_candidates: usize,
+}
+
+impl DiscoveryCollector {
+    /// Create a collector with bounded candidate total.
+    pub fn new(
+        local_instance: Option<String>,
+        local_hostname: Option<String>,
+        max_candidates: usize,
+    ) -> Self {
+        Self {
+            local_instance,
+            local_hostname,
+            seen_endpoints: HashSet::new(),
+            total: 0,
+            max_candidates: max_candidates.max(1),
+        }
+    }
+
+    /// Fold one announcement and return newly discovered candidates.
+    pub fn push_announcement(
+        &mut self,
+        announcement: &MdnsAnnouncement,
+    ) -> Result<Vec<MdnsCandidate>, MdnsError> {
+        let instance_label = mdns_sd::instance_name_unescaped(&announcement.fullname);
+        if self
+            .local_instance
+            .as_deref()
+            .is_some_and(|local| local == instance_label)
+        {
+            return Ok(Vec::new());
+        }
+        if self.local_hostname.as_deref().is_some_and(|local| {
+            local
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case(announcement.hostname.trim_end_matches('.'))
+        }) {
+            return Ok(Vec::new());
+        }
+        let parsed = parse_candidates(announcement)?;
+        let mut fresh = Vec::new();
+        for candidate in parsed {
+            if !self.seen_endpoints.insert(candidate.endpoint) {
+                continue;
+            }
+            if self.total >= self.max_candidates {
+                return Err(MdnsError::CandidateLimitExceeded);
+            }
+            self.total += 1;
+            fresh.push(candidate);
+        }
+        Ok(fresh)
+    }
+
+    /// Number of collected candidates.
+    pub fn total(&self) -> usize {
+        self.total
+    }
+}
+
+/// Verified matching mDNS listener.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MdnsMatch {
+    /// Numeric endpoint that authenticated.
+    pub endpoint: SocketAddr,
+    /// Exact service offer returned after authentication.
+    pub offer: DiscoveryOffer,
+    /// Verified listener certificate principal.
+    pub peer: VerifiedPeer,
+}
+
+/// Deduplicate trusted matches by listener generation and certificate
+/// fingerprint, then require exactly one trusted listener.
+pub fn select_single_trusted(matches: Vec<MdnsMatch>) -> Result<MdnsMatch, MdnsError> {
+    let mut unique: HashMap<(InstanceId, Fingerprint), MdnsMatch> = HashMap::new();
+    for candidate in matches {
+        let key = (candidate.offer.instance.clone(), candidate.peer.fingerprint);
+        unique.entry(key).or_insert(candidate);
+    }
+    match unique.len() {
+        0 => Err(MdnsError::NoTrustedListener),
+        1 => Ok(unique.into_values().next().expect("one entry")),
+        _ => Err(MdnsError::Ambiguous),
+    }
+}
+
+/// Configuration for high-level mDNS discovery.
+#[derive(Clone, Debug)]
+pub struct MdnsDiscoveryConfig {
+    /// Selected local multicast-capable interface.
+    pub interface: String,
+    /// Identity directory validated before any multicast activity.
+    pub identity_dir: PathBuf,
+    /// Exact service name to query after authentication.
+    pub service: ServiceName,
+    /// Startup/discovery deadline.
+    pub deadline: Instant,
+    /// Local instance label to skip.
+    pub local_instance_label: Option<String>,
+    /// Local host name to skip.
+    pub local_hostname: Option<String>,
+    /// Candidate limit.
+    pub max_candidates: usize,
+}
+
+impl MdnsDiscoveryConfig {
+    /// Create a discovery configuration.
+    pub fn new(
+        interface: impl Into<String>,
+        identity_dir: impl Into<PathBuf>,
+        service: ServiceName,
+        deadline: Instant,
+    ) -> Self {
+        Self {
+            interface: interface.into(),
+            identity_dir: identity_dir.into(),
+            service,
+            deadline,
+            local_instance_label: None,
+            local_hostname: None,
+            max_candidates: MAX_MDNS_CANDIDATES,
+        }
+    }
+}
+
+fn avahi_detected() -> bool {
+    standard_path_exists("/run/avahi-daemon/pid")
+        || standard_path_exists("/var/run/avahi-daemon/pid")
+}
+
+fn standard_path_exists(path: &str) -> bool {
+    std::path::Path::new(path).exists()
+}
+
+fn random_label() -> Result<String, MdnsError> {
+    let mut bytes = [0u8; 8];
+    getrandom::fill(&mut bytes).map_err(|_| MdnsError::Unavailable("random label"))?;
+    Ok(format!("mxcat-{}", hex::encode(bytes)))
+}
+
+fn configure_scope(daemon: &ServiceDaemon, interface: &str) -> Result<(), MdnsError> {
+    daemon
+        .disable_interface(IfKind::All)
+        .map_err(|_| MdnsError::ScopeUnavailable)?;
+    daemon
+        .enable_interface(IfKind::Name(interface.to_owned()))
+        .map_err(|_| MdnsError::ScopeUnavailable)?;
+    Ok(())
+}
+
+fn daemon_status(
+    daemon: &ServiceDaemon,
+    interface: &str,
+    interface_ipv4: Ipv4Addr,
+) -> Result<MdnsStatus, MdnsError> {
+    let receiver = daemon
+        .status()
+        .map_err(|_| MdnsError::Unavailable("status query"))?;
+    let status = receiver
+        .recv_timeout(Duration::from_secs(2))
+        .map_err(|_| MdnsError::Unavailable("status timeout"))?;
+    let running = match status {
+        DaemonStatus::Running(running) => running,
+        _ => return Err(MdnsError::Unavailable("daemon shutdown")),
+    };
+    let ipv4_socket_bound = running.ipv4_socket().is_bound();
+    let ipv6_socket_bound = running.ipv6_socket().is_bound();
+    let ipv4_bind_error = running.ipv4_socket().bind_error().map(str::to_owned);
+    let ipv6_bind_error = running.ipv6_socket().bind_error().map(str::to_owned);
+    let enabled = running
+        .enabled_intfs()
+        .iter()
+        .find(|intf| intf.name() == interface);
+    let interface_enabled = enabled.is_some();
+    let (ipv4_joined, join_error) = match enabled.and_then(|intf| intf.ipv4()) {
+        Some(membership) => (
+            Some(membership.is_joined()),
+            membership.join_error().map(str::to_owned),
+        ),
+        None => (Some(false), Some("interface not joined".to_owned())),
+    };
+    let scoped_ok = ipv4_socket_bound && interface_enabled && ipv4_joined == Some(true);
+    Ok(MdnsStatus {
+        interface: interface.to_owned(),
+        interface_ipv4,
+        avahi_detected: avahi_detected(),
+        ipv4_socket_bound,
+        ipv6_socket_bound,
+        ipv4_bind_error,
+        ipv6_bind_error,
+        interface_enabled,
+        ipv4_joined,
+        join_error,
+        scoped_ok,
+        direct_mode_suggestion: if scoped_ok {
+            None
+        } else {
+            Some("use explicit direct signaling mode with --peer IP:PORT")
+        },
+    })
+}
+
+/// Build the minimal DNS-SD announcement fixture for one interface.
+pub fn build_service_info(
+    interface: &str,
+    interface_ipv4: Ipv4Addr,
+    service_port: Port,
+    instance_label: &str,
+    hostname: &str,
+) -> Result<ServiceInfo, MdnsError> {
+    if interface.is_empty()
+        || instance_label.is_empty()
+        || instance_label.len() > 63
+        || instance_label.contains('.')
+        || hostname.is_empty()
+        || !hostname.ends_with(".local.")
+    {
+        return Err(MdnsError::InvalidMetadata);
+    }
+    let properties = [(TXT_VERSION_KEY, TXT_VERSION_VALUE)];
+    let mut info = ServiceInfo::new(
+        SERVICE_TYPE,
+        instance_label,
+        hostname,
+        std::net::IpAddr::V4(interface_ipv4),
+        service_port.get(),
+        &properties[..],
+    )
+    .map_err(|_| MdnsError::InvalidMetadata)?;
+    info.set_interfaces(vec![IfKind::Name(interface.to_owned())]);
+    info.set_requires_probe(true);
+    Ok(info)
+}
+
+/// Active mDNS advertisement with a unique random instance and host name.
+pub struct MdnsAdvertiser {
+    daemon: Option<ServiceDaemon>,
+    fullname: String,
+    instance_label: String,
+    hostname: String,
+    interface: String,
+    interface_ipv4: Ipv4Addr,
+    service_port: Port,
+    shutdown_done: bool,
+}
+
+impl MdnsAdvertiser {
+    /// Bind the mDNS daemon scope and advertise the signaling port.
+    ///
+    /// No service name is accepted or published; TXT contains only `v=1`.
+    pub fn start(interface: &str, service_port: Port) -> Result<Self, MdnsError> {
+        let interface_ipv4 = interface_ipv4(interface)?;
+        let instance_label = random_label()?;
+        let hostname = format!("{}.local.", random_label()?);
+        let daemon =
+            ServiceDaemon::new().map_err(|_| MdnsError::Unavailable("daemon socket setup"))?;
+        configure_scope(&daemon, interface)?;
+        let info = build_service_info(
+            interface,
+            interface_ipv4,
+            service_port,
+            &instance_label,
+            &hostname,
+        )?;
+        let fullname = info.get_fullname().to_owned();
+        daemon
+            .register(info)
+            .map_err(|_| MdnsError::Unavailable("service registration"))?;
+        let status = daemon_status(&daemon, interface, interface_ipv4)?;
+        if !status.scoped_ok {
+            let _ = daemon.unregister(&fullname);
+            let _ = daemon.shutdown();
+            return Err(MdnsError::ScopeUnavailable);
+        }
+        Ok(Self {
+            daemon: Some(daemon),
+            fullname,
+            instance_label,
+            hostname,
+            interface: interface.to_owned(),
+            interface_ipv4,
+            service_port,
+            shutdown_done: false,
+        })
+    }
+
+    /// Service instance fullname.
+    pub fn fullname(&self) -> &str {
+        &self.fullname
+    }
+
+    /// Random instance label.
+    pub fn instance_label(&self) -> &str {
+        &self.instance_label
+    }
+
+    /// Random host name.
+    pub fn hostname(&self) -> &str {
+        &self.hostname
+    }
+
+    /// Selected interface.
+    pub fn interface(&self) -> &str {
+        &self.interface
+    }
+
+    /// Advertised signaling port.
+    pub fn service_port(&self) -> Port {
+        self.service_port
+    }
+
+    /// Current status and Avahi/scope diagnostics.
+    pub fn status(&self) -> Result<MdnsStatus, MdnsError> {
+        let daemon = self
+            .daemon
+            .as_ref()
+            .ok_or(MdnsError::Unavailable("advertiser shut down"))?;
+        daemon_status(daemon, &self.interface, self.interface_ipv4)
+    }
+
+    fn shutdown_internal(&mut self) {
+        if self.shutdown_done {
+            return;
+        }
+        self.shutdown_done = true;
+        if let Some(daemon) = self.daemon.take() {
+            if let Ok(receiver) = daemon.unregister(&self.fullname) {
+                let _ = receiver.recv_timeout(Duration::from_secs(2));
+            }
+            if let Ok(receiver) = daemon.shutdown() {
+                let _ = receiver.recv_timeout(Duration::from_secs(2));
+            }
+        }
+    }
+
+    /// Remove the advertisement and shut down the daemon.
+    pub async fn shutdown(mut self) -> Result<(), MdnsError> {
+        self.shutdown_internal();
+        Ok(())
+    }
+}
+
+impl Drop for MdnsAdvertiser {
+    fn drop(&mut self) {
+        self.shutdown_internal();
+    }
+}
+
+/// Interface-scoped mDNS browser.
+pub struct MdnsBrowser {
+    daemon: ServiceDaemon,
+    receiver: mdns_sd::Receiver<ServiceEvent>,
+    interface: String,
+    interface_ipv4: Ipv4Addr,
+}
+
+impl MdnsBrowser {
+    /// Start browsing `_mxcat._tcp.local.` on one selected interface only.
+    pub fn start(interface: &str) -> Result<Self, MdnsError> {
+        let interface_ipv4 = interface_ipv4(interface)?;
+        let daemon =
+            ServiceDaemon::new().map_err(|_| MdnsError::Unavailable("daemon socket setup"))?;
+        configure_scope(&daemon, interface)?;
+        let receiver = daemon
+            .browse(SERVICE_TYPE)
+            .map_err(|_| MdnsError::Unavailable("browse"))?;
+        let status = daemon_status(&daemon, interface, interface_ipv4)?;
+        if !status.scoped_ok {
+            let _ = daemon.shutdown();
+            return Err(MdnsError::ScopeUnavailable);
+        }
+        Ok(Self {
+            daemon,
+            receiver,
+            interface: interface.to_owned(),
+            interface_ipv4,
+        })
+    }
+
+    /// Current status and Avahi/scope diagnostics.
+    pub fn status(&self) -> Result<MdnsStatus, MdnsError> {
+        daemon_status(&self.daemon, &self.interface, self.interface_ipv4)
+    }
+
+    async fn shutdown_internal(self) {
+        let _ = self.daemon.stop_browse(SERVICE_TYPE);
+        if let Ok(receiver) = self.daemon.shutdown() {
+            let _ = receiver.recv_timeout(Duration::from_secs(2));
+        }
+    }
+}
+
+/// Discover one trusted matching listener over interface-scoped mDNS.
+///
+/// Identity is validated before any multicast socket is created. Resolved
+/// announcements are untrusted; each candidate is authenticated over fresh
+/// mutual TLS before the exact service name is sent. Untrusted advertisements
+/// are ignored. Two distinct trusted matching listeners yield `Ambiguous`.
+pub async fn discover_mdns(config: &MdnsDiscoveryConfig) -> Result<MdnsMatch, MdnsError> {
+    let client = DirectClient::from_identity_dir(&config.identity_dir)?;
+    let _ipv4 = interface_ipv4(&config.interface)?;
+    let browser = MdnsBrowser::start(&config.interface)?;
+    let mut collector = DiscoveryCollector::new(
+        config.local_instance_label.clone(),
+        config.local_hostname.clone(),
+        config.max_candidates,
+    );
+    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_MDNS_PROBES));
+    let mut probes: JoinSet<Option<MdnsMatch>> = JoinSet::new();
+    let mut matches: Vec<MdnsMatch> = Vec::new();
+    let deadline = config.deadline;
+    loop {
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(deadline) => break,
+            joined = probes.join_next(), if !probes.is_empty() => {
+                if let Some(Ok(Some(found))) = joined {
+                    matches.push(found);
+                }
+            }
+            event = browser.receiver.recv_async() => {
+                match event {
+                    Ok(ServiceEvent::ServiceResolved(resolved)) => {
+                        let announcement = MdnsAnnouncement::from_resolved(&resolved);
+                        let Ok(candidates) = collector.push_announcement(&announcement) else {
+                            continue;
+                        };
+                        for candidate in candidates {
+                            let client = client.clone();
+                            let service = config.service.clone();
+                            let semaphore = semaphore.clone();
+                            probes.spawn(async move {
+                                let Ok(_permit) = semaphore.acquire_owned().await else {
+                                    return None;
+                                };
+                                let remaining = deadline.saturating_duration_since(Instant::now());
+                                if remaining.is_zero() {
+                                    return None;
+                                }
+                                let timeout_budget = remaining.min(Duration::from_secs(5));
+                                let (offer, peer) = probe_offer(
+                                    &client,
+                                    candidate.endpoint,
+                                    &service,
+                                    timeout_budget,
+                                )
+                                .await
+                                .ok()?;
+                                if offer.service != service {
+                                    return None;
+                                }
+                                Some(MdnsMatch {
+                                    endpoint: candidate.endpoint,
+                                    offer,
+                                    peer,
+                                })
+                            });
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+    probes.abort_all();
+    while probes.join_next().await.is_some() {}
+    browser.shutdown_internal().await;
+    select_single_trusted(matches)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn random_labels_are_unique_bounded_and_ascii() {
+        let a = random_label().unwrap();
+        let b = random_label().unwrap();
+        assert_ne!(a, b);
+        assert!(a.starts_with("mxcat-"));
+        assert!(a.len() <= 63);
+        assert!(
+            a.bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        );
+        let host = format!("{}.local.", random_label().unwrap());
+        assert!(host.ends_with(".local."));
+        assert!(host.len() <= 255);
+    }
+
+    #[test]
+    fn avahi_detection_is_read_only_boolean() {
+        let _ = avahi_detected();
+        assert!(!standard_path_exists("/definitely/not/a/real/avahi/pid"));
+    }
+}
