@@ -518,14 +518,15 @@ pub struct FetchedDevice {
     pub cross_signed_by_owner: bool,
 }
 
-fn device_trust(
-    is_own: bool,
-    verified_with_cross_signing: bool,
-    is_verified: bool,
-    cross_signed_by_owner: bool,
-) -> (bool, bool) {
-    let verified =
-        (verified_with_cross_signing && cross_signed_by_owner) || (is_own && is_verified);
+/// Computes the directory `(verified, cross_signed_by_owner)` pair from
+/// cross-signing state only.
+///
+/// `matrix-sdk` marks the account's own device as `LocalTrust::Verified` when
+/// the account is created, so `Device::is_verified()` is true for an own
+/// device even before account cross-signing. Local self-trust is not
+/// account-wide verification and must never grant mxcat's `verified` flag.
+fn device_trust(verified_with_cross_signing: bool, cross_signed_by_owner: bool) -> (bool, bool) {
+    let verified = verified_with_cross_signing && cross_signed_by_owner;
     (verified, cross_signed_by_owner)
 }
 
@@ -1084,7 +1085,6 @@ impl SdkMatrix {
             .get_user_devices(&user)
             .await
             .map_err(map_sdk_error)?;
-        let own_device = self.client.device_id().map(|d| d.as_str().to_owned());
         let mut fetched = Vec::new();
         for device in devices.devices() {
             let device_id =
@@ -1094,12 +1094,13 @@ impl SdkMatrix {
                 .curve25519_key()
                 .map(|key| key.to_base64())
                 .and_then(|key| DeviceKey::parse(&key).ok());
-            let is_own = own_device.as_deref() == Some(device.device_id().as_str());
             let cross_signed_by_owner = device.is_cross_signed_by_owner();
+            // Deliberately ignore `device.is_verified()` here: it includes SDK
+            // local self-trust, which is true for the account's own device
+            // before cross-signing. Require actual cross-signing trust plus
+            // the owner signature.
             let (verified, cross_signed_by_owner) = device_trust(
-                is_own,
                 device.is_verified_with_cross_signing(),
-                device.is_verified(),
                 cross_signed_by_owner,
             );
             fetched.push(FetchedDevice {
@@ -1811,18 +1812,19 @@ mod tests {
     use matrix_sdk::{SessionMeta, SessionTokens};
 
     #[test]
-    fn device_trust_keeps_owner_cross_signing_separate_from_verified() {
-        // An owner-cross-signed device is exposed even when our own identity
-        // is not yet trusted and Matrix verification still reports false.
-        assert_eq!(device_trust(false, false, false, true), (false, true));
-        // Arbitrary unverified devices are not cross-signed by the owner.
-        assert_eq!(device_trust(false, false, false, false), (false, false));
-        // Full cross-signing trust still computes verified as before.
-        assert_eq!(device_trust(false, true, false, true), (true, true));
-        assert_eq!(device_trust(false, true, false, false), (false, false));
-        // The own-device compatibility rule is unchanged.
-        assert_eq!(device_trust(true, false, true, false), (true, false));
-        assert_eq!(device_trust(true, false, false, true), (false, true));
+    fn device_trust_ignores_local_self_trust_and_requires_cross_signing() {
+        // matrix-sdk marks the account's own device LocalTrust::Verified before
+        // cross-signing, so Device::is_verified() is true for the own device
+        // while both cross-signing flags are false. It must stay unverified.
+        assert_eq!(device_trust(false, false), (false, false));
+        // Owner-cross-signed device before our own identity trusts the owner:
+        // remains unverified for access, but stays eligible as a SAS target.
+        assert_eq!(device_trust(false, true), (false, true));
+        // After the owner cross-signed the device and our own identity is
+        // verified, the device becomes verified.
+        assert_eq!(device_trust(true, true), (true, true));
+        // Never report verified without the owner signature.
+        assert_eq!(device_trust(true, false), (false, false));
     }
 
     #[test]

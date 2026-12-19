@@ -926,12 +926,16 @@ impl MatrixAdapter {
     }
 
     /// Local trust operation (verification is separate and never bypassed).
+    /// The current device can never be locally trusted or approved.
     pub fn trust_device(
         &mut self,
         device_id: &DeviceId,
         key: &DeviceKey,
         now_ms: u64,
     ) -> Result<(), IdentityError> {
+        if device_id == self.enrollment.local_device() {
+            return Err(IdentityError::OwnDevice);
+        }
         self.directory.trust_device(device_id, key, now_ms)
     }
 
@@ -1369,6 +1373,49 @@ mod tests {
             Err(IdentityError::VerificationFailed)
         ));
         assert_eq!(adapter.enrollment.pending_count(), 0);
+    }
+
+    #[test]
+    fn local_device_cannot_be_trusted_approver_or_enrollment_endpoint() {
+        let user = UserId::parse("@alice:example.org").unwrap();
+        let local = DeviceId::parse("WORK").unwrap();
+        let peer = DeviceId::parse("PEER").unwrap();
+        let local_key = DeviceKey::parse("local-key").unwrap();
+        let peer_key = DeviceKey::parse("peer-key").unwrap();
+        let mut adapter = MatrixAdapter::new(
+            user,
+            local.clone(),
+            3,
+            EnrollmentConfig::default(),
+            Box::new(SequenceRandom::new(1)),
+        );
+        for (id, key, verified) in [(&local, &local_key, true), (&peer, &peer_key, true)] {
+            adapter.update_device(id.clone(), None, Some(key.clone()), verified, false);
+            adapter.directory.mark_verified(id, key, true).unwrap();
+        }
+        // Even a cross-signing-verified own device cannot be locally trusted.
+        assert_eq!(
+            adapter.trust_device(&local, &local_key, 10),
+            Err(IdentityError::OwnDevice)
+        );
+        assert!(!adapter.directory.is_approved_with_key(&local, &local_key));
+        // Local device is rejected as approver and as either enrollment role.
+        assert_eq!(
+            adapter.enrollment.add_approver(&adapter.directory, &local),
+            Err(EnrollmentError::InvalidRole)
+        );
+        assert_eq!(
+            adapter
+                .enrollment
+                .request_access(&adapter.directory, &local, &peer, 20),
+            Err(EnrollmentError::InvalidRole)
+        );
+        assert_eq!(
+            adapter
+                .enrollment
+                .request_access(&adapter.directory, &peer, &local, 20),
+            Err(EnrollmentError::InvalidRole)
+        );
     }
 
     #[test]

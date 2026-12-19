@@ -303,6 +303,8 @@ pub enum IdentityError {
     VerificationFailed,
     #[error("device is not verified and cannot be trusted")]
     NotVerified,
+    #[error("cannot trust the current device itself")]
+    OwnDevice,
     #[error("device key does not match the current directory key")]
     KeyMismatch,
     #[error("unknown device")]

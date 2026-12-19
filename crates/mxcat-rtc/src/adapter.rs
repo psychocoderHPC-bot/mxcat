@@ -880,6 +880,7 @@ mod backend {
         cancel: CancellationToken,
         closed: AtomicBool,
         pc: Mutex<Option<Arc<dyn PeerConnection>>>,
+        state_guard: Mutex<()>,
         state_tx: watch::Sender<RtcConnectionState>,
         fingerprint_tx: watch::Sender<FingerprintState>,
         verification_started: AtomicBool,
@@ -947,12 +948,22 @@ mod backend {
                 violation = %violation,
                 "strict local RTC policy violation"
             );
+            let _state_guard = self.state_guard.lock().expect("state mutex poisoned");
             let mut slot = self
                 .local_policy_error
                 .lock()
                 .expect("local policy mutex poisoned");
             if slot.is_none() {
                 *slot = Some(violation);
+            }
+            // Strict local violations are terminal. Publish Failed before the
+            // violation becomes observable so waiters that surface the typed
+            // policy error also observe the terminal connection state.
+            if !matches!(
+                *self.state_tx.borrow(),
+                RtcConnectionState::Failed | RtcConnectionState::Closed
+            ) {
+                self.state_tx.send_replace(RtcConnectionState::Failed);
             }
         }
 
@@ -961,6 +972,13 @@ mod backend {
                 .lock()
                 .expect("local policy mutex poisoned")
                 .clone()
+        }
+
+        fn local_policy_or(&self, fallback: RtcError) -> RtcError {
+            match self.local_policy_error() {
+                Some(violation) => RtcError::LocalPolicy(violation),
+                None => fallback,
+            }
         }
 
         async fn local_selected_violation(
@@ -997,11 +1015,14 @@ mod backend {
                     Ok(())
                 }
                 Ok(Some(violation)) => {
-                    self.record_local_violation(violation.clone());
+                    self.record_local_violation(violation);
+                    let violation = self
+                        .local_policy_error()
+                        .expect("local policy violation was just recorded");
                     let _ = self.shutdown_with_state(RtcConnectionState::Failed).await;
                     Err(RtcError::LocalPolicy(violation))
                 }
-                Err(err) => Err(err),
+                Err(err) => Err(self.local_policy_or(err)),
             }
         }
 
@@ -1079,7 +1100,10 @@ mod backend {
                 .lock()
                 .expect("early candidate mutex poisoned")
                 .clear();
-            self.state_tx.send_replace(state);
+            {
+                let _state_guard = self.state_guard.lock().expect("state mutex poisoned");
+                self.state_tx.send_replace(state);
+            }
             Ok(())
         }
 
@@ -1188,23 +1212,33 @@ mod backend {
         fn handle_connection_state(self: &Arc<Self>, state: RTCPeerConnectionState) {
             let mapped = map_connection_state(state);
             // Shutdown owns the terminal state; a late peer-connection Closed
-            // callback from pc.close() must not overwrite Failed.
-            if self.closed.load(Ordering::Acquire) {
+            // callback from pc.close() must not overwrite Failed. The guard
+            // and terminal check also stop a callback racing shutdown from
+            // resurrecting a non-terminal state after a local policy failure.
+            {
+                let _state_guard = self.state_guard.lock().expect("state mutex poisoned");
+                if self.closed.load(Ordering::Acquire)
+                    || matches!(
+                        *self.state_tx.borrow(),
+                        RtcConnectionState::Failed | RtcConnectionState::Closed
+                    )
+                {
+                    tracing::debug!(
+                        role = ?self.role,
+                        generation = self.generation.get(),
+                        state = ?mapped,
+                        "ignoring peer connection state change after shutdown"
+                    );
+                    return;
+                }
                 tracing::debug!(
                     role = ?self.role,
                     generation = self.generation.get(),
                     state = ?mapped,
-                    "ignoring peer connection state change after shutdown"
+                    "peer connection state changed"
                 );
-                return;
+                self.state_tx.send_replace(mapped);
             }
-            tracing::debug!(
-                role = ?self.role,
-                generation = self.generation.get(),
-                state = ?mapped,
-                "peer connection state changed"
-            );
-            self.state_tx.send_replace(mapped);
             match mapped {
                 RtcConnectionState::Connected => self.start_verification(),
                 RtcConnectionState::Failed => {
@@ -1783,6 +1817,7 @@ mod backend {
                 cancel: CancellationToken::new(),
                 closed: AtomicBool::new(false),
                 pc: Mutex::new(None),
+                state_guard: Mutex::new(()),
                 state_tx,
                 fingerprint_tx,
                 verification_started: AtomicBool::new(false),
@@ -2334,19 +2369,23 @@ mod backend {
                             "ICE connection failed before a verified path was selected".to_owned(),
                         ));
                     }
-                    RtcConnectionState::Closed => return Err(RtcError::Closed),
+                    RtcConnectionState::Closed => {
+                        return Err(self.inner.local_policy_or(RtcError::Closed));
+                    }
                     _ => {}
                 }
                 tokio::select! {
-                    _ = self.inner.cancel.cancelled() => return Err(RtcError::Closed),
+                    _ = self.inner.cancel.cancelled() => {
+                        return Err(self.inner.local_policy_or(RtcError::Closed));
+                    }
                     result = state_rx.changed() => {
                         if result.is_err() {
-                            return Err(RtcError::Closed);
+                            return Err(self.inner.local_policy_or(RtcError::Closed));
                         }
                     }
                     result = fp_rx.changed() => {
                         if result.is_err() {
-                            return Err(RtcError::Closed);
+                            return Err(self.inner.local_policy_or(RtcError::Closed));
                         }
                     }
                 }
@@ -2376,7 +2415,7 @@ mod backend {
                     }
                     FingerprintState::Pending => {
                         if self.inner.closed.load(Ordering::Acquire) {
-                            return Err(RtcError::Closed);
+                            return Err(self.inner.local_policy_or(RtcError::Closed));
                         }
                         if self.inner.state() == RtcConnectionState::Connected {
                             self.inner.start_verification();
@@ -2384,10 +2423,12 @@ mod backend {
                     }
                 }
                 tokio::select! {
-                    _ = self.inner.cancel.cancelled() => return Err(RtcError::Closed),
+                    _ = self.inner.cancel.cancelled() => {
+                        return Err(self.inner.local_policy_or(RtcError::Closed));
+                    }
                     result = fp_rx.changed() => {
                         if result.is_err() {
-                            return Err(RtcError::Closed);
+                            return Err(self.inner.local_policy_or(RtcError::Closed));
                         }
                     }
                 }

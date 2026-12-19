@@ -695,6 +695,20 @@ fn mock_daemon_commands_json_human_and_exit_mapping() {
     assert!(stderr.contains("error [TRUST_REQUIRED]"));
     assert!(stderr.contains("recovery:"));
 
+    let trust_own = env.run(&["--json", "trust", "--device", "OWN_ID"]);
+    let trust_own_error = assert_error_json_with_warning(&trust_own, "INVALID_REQUEST", 2);
+    assert!(
+        trust_own_error["message"]
+            .as_str()
+            .unwrap()
+            .contains("cannot trust the current device itself")
+    );
+    let trust_own_human = env.run(&["trust", "--device", "OWN_ID"]);
+    assert_eq!(trust_own_human.status.code(), Some(2));
+    let (stdout, stderr) = output_text(&trust_own_human);
+    assert!(stdout.contains("warning:"));
+    assert!(stderr.contains("error [INVALID_REQUEST]"));
+
     let revoke = env.run(&["--json", "revoke", "--device", "WORK_ID"]);
     let event = assert_result_json(&revoke, "revoke");
     assert!(event["message"].as_str().unwrap().contains("WORK_ID"));

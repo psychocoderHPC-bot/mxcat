@@ -238,6 +238,14 @@ impl EngineHandler for MockEngine {
                             "Verify the peer and retry `mxcat trust --device ID`.",
                         ));
                     }
+                    if device == "OWN_ID" {
+                        return Err(ipc_error(
+                            "INVALID_REQUEST",
+                            "cannot trust the current device itself",
+                            ExitStatus::InvalidInput,
+                            "Correct the request and retry.",
+                        ));
+                    }
                     Ok(IpcResult::Trusted { device })
                 }
                 EngineCommand::Revoke { device } => {
