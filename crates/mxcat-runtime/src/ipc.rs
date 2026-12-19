@@ -32,6 +32,7 @@ use crate::local_signaling::{
     validate_local_discover_with_test_harness,
 };
 use crate::store::{SecretText, StoreError};
+use crate::totp::{self, TotpBindingInfo, TotpProfileSummary};
 
 pub use mxcat_protocol::MAX_IPC_FRAME_BYTES;
 
@@ -707,6 +708,129 @@ pub enum IpcRequest {
         /// Request ID.
         request: String,
     },
+    /// Start a listener job that explicitly selects TOTP (`--2fa`).
+    ListenTotp {
+        /// Listener specification.
+        job: ListenRequest,
+        /// Requested factor/profile name; `None` preserves sticky resolution.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        factor: Option<String>,
+    },
+    /// Start a connector job with explicit `--2fa-stdin` policy.
+    ConnectTotp {
+        /// Connector specification.
+        job: ConnectRequest,
+        /// Whether the client reads one code from stdin after a challenge.
+        #[serde(default, skip_serializing_if = "is_false")]
+        stdin: bool,
+    },
+    /// Begin enrollment of a fresh listener TOTP profile.
+    TotpInit {
+        /// Profile/factor name.
+        name: String,
+        /// Optional authenticator issuer label.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        issuer: Option<String>,
+        /// Optional authenticator account label.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
+    },
+    /// Fetch the pending enrollment QR over a nonce-scoped private response.
+    TotpEnrollmentQr {
+        /// Opaque enrollment flow identifier.
+        enrollment_id: String,
+        /// Single-flow nonce from `TotpInit`.
+        nonce: String,
+    },
+    /// Cancel a pending TOTP enrollment or rotation.
+    TotpInitCancel {
+        /// Opaque enrollment flow identifier.
+        enrollment_id: String,
+        /// Single-flow nonce.
+        nonce: String,
+    },
+    /// Confirm a pending TOTP enrollment with one current code.
+    TotpInitConfirm {
+        /// Opaque enrollment flow identifier.
+        enrollment_id: String,
+        /// Single-flow nonce.
+        nonce: String,
+        /// Six-digit code from the trusted terminal input path.
+        code: SecretText,
+    },
+    /// List local TOTP profiles, bindings and vault state.
+    TotpList,
+    /// Perform a local verification test under replay and rate controls.
+    TotpVerify {
+        /// Profile/factor name.
+        name: String,
+        /// Six-digit code.
+        code: SecretText,
+    },
+    /// Stage a rotation or explicit local loss-of-authenticator recovery.
+    TotpRotateBegin {
+        /// Profile/factor name.
+        name: String,
+        /// Optional authenticator issuer label.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        issuer: Option<String>,
+        /// Optional authenticator account label.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
+        /// Whether this is explicit local recovery requiring reauthentication.
+        #[serde(default, skip_serializing_if = "is_false")]
+        recovery: bool,
+        /// Vault passphrase reauthentication for local administration.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reauth: Option<SecretText>,
+    },
+    /// Confirm a staged rotation with a code from the new credential.
+    TotpRotateConfirm {
+        /// Opaque enrollment flow identifier.
+        enrollment_id: String,
+        /// Single-flow nonce.
+        nonce: String,
+        /// Six-digit code from the new credential.
+        code: SecretText,
+    },
+    /// Remove an unbound profile with a current code and confirmation.
+    TotpRemove {
+        /// Profile/factor name.
+        name: String,
+        /// Current six-digit code.
+        code: SecretText,
+        /// Explicit local confirmation.
+        confirmed: bool,
+    },
+    /// Explicitly bind a service to a factor on a stopped service.
+    TotpBind {
+        /// Service name.
+        service: String,
+        /// Factor/profile name.
+        factor: String,
+        /// Vault passphrase reauthentication for local administration.
+        reauth: SecretText,
+    },
+    /// Explicitly unbind a service policy on a stopped service.
+    TotpUnbind {
+        /// Service name.
+        service: String,
+        /// Vault passphrase reauthentication for local administration.
+        reauth: SecretText,
+        /// Explicit local confirmation.
+        confirmed: bool,
+    },
+    /// Submit one connector TOTP code for the current nonce-scoped prompt.
+    TotpRespond {
+        /// Connector job ID.
+        job: String,
+        /// Single prompt nonce from the `totp_challenge` event.
+        nonce: String,
+        /// Six-digit code from TTY or explicit stdin.
+        code: SecretText,
+    },
+    /// Cancel all profile jobs and drop unlocked vault keys.
+    Lock,
     /// Attach the current connection to a job event stream.
     Attach {
         /// Job ID.
@@ -748,6 +872,23 @@ impl IpcRequest {
             | Self::VerifyPoll { .. }
             | Self::VerifyRespond { .. }
             | Self::VerifyCancel { .. } => vec![FEATURE_VERIFY_SAS_V1.to_owned()],
+            Self::ListenTotp { .. } | Self::ConnectTotp { .. } => vec![
+                FEATURE_FORWARDING_V1.to_owned(),
+                FEATURE_AUTHZ_DEVICE_V1.to_owned(),
+                totp::FEATURE_AUTHZ_TOTP_V1.to_owned(),
+            ],
+            Self::TotpInit { .. }
+            | Self::TotpEnrollmentQr { .. }
+            | Self::TotpInitCancel { .. }
+            | Self::TotpInitConfirm { .. }
+            | Self::TotpList
+            | Self::TotpVerify { .. }
+            | Self::TotpRotateBegin { .. }
+            | Self::TotpRotateConfirm { .. }
+            | Self::TotpRemove { .. }
+            | Self::TotpBind { .. }
+            | Self::TotpUnbind { .. }
+            | Self::TotpRespond { .. } => vec![totp::FEATURE_AUTHZ_TOTP_V1.to_owned()],
             _ => Vec::new(),
         }
     }
@@ -850,10 +991,133 @@ impl IpcRequest {
                 validate_short_text(request, 128, "request id")?;
             }
             Self::Attach { job } | Self::Detach { job } => validate_job_id(job)?,
+            Self::ListenTotp { job, factor } => {
+                job.validate()?;
+                if let Some(factor) = factor {
+                    totp::validate_factor_name(factor)
+                        .map_err(|_| IpcError::invalid_request("invalid TOTP factor name"))?;
+                }
+            }
+            Self::ConnectTotp { job, .. } => job.validate()?,
+            Self::TotpInit {
+                name,
+                issuer,
+                account,
+            } => {
+                totp::validate_factor_name(name)
+                    .map_err(|_| IpcError::invalid_request("invalid TOTP factor name"))?;
+                if let Some(issuer) = issuer {
+                    totp::validate_label(issuer, 128)
+                        .map_err(|_| IpcError::invalid_request("invalid TOTP issuer"))?;
+                }
+                if let Some(account) = account {
+                    totp::validate_label(account, 256)
+                        .map_err(|_| IpcError::invalid_request("invalid TOTP account label"))?;
+                }
+            }
+            Self::TotpEnrollmentQr {
+                enrollment_id,
+                nonce,
+            }
+            | Self::TotpInitCancel {
+                enrollment_id,
+                nonce,
+            } => {
+                totp::validate_hex_id(enrollment_id)
+                    .map_err(|_| IpcError::invalid_request("invalid enrollment id"))?;
+                totp::validate_hex_id(nonce)
+                    .map_err(|_| IpcError::invalid_request("invalid enrollment nonce"))?;
+            }
+            Self::TotpInitConfirm {
+                enrollment_id,
+                nonce,
+                code,
+            }
+            | Self::TotpRotateConfirm {
+                enrollment_id,
+                nonce,
+                code,
+            } => {
+                totp::validate_hex_id(enrollment_id)
+                    .map_err(|_| IpcError::invalid_request("invalid enrollment id"))?;
+                totp::validate_hex_id(nonce)
+                    .map_err(|_| IpcError::invalid_request("invalid enrollment nonce"))?;
+                totp::validate_code_secret(code)
+                    .map_err(|_| IpcError::invalid_request("invalid TOTP code"))?;
+            }
+            Self::TotpVerify { name, code } => {
+                totp::validate_factor_name(name)
+                    .map_err(|_| IpcError::invalid_request("invalid TOTP factor name"))?;
+                totp::validate_code_secret(code)
+                    .map_err(|_| IpcError::invalid_request("invalid TOTP code"))?;
+            }
+            Self::TotpRotateBegin {
+                name,
+                issuer,
+                account,
+                recovery: _,
+                reauth,
+            } => {
+                totp::validate_factor_name(name)
+                    .map_err(|_| IpcError::invalid_request("invalid TOTP factor name"))?;
+                if let Some(issuer) = issuer {
+                    totp::validate_label(issuer, 128)
+                        .map_err(|_| IpcError::invalid_request("invalid TOTP issuer"))?;
+                }
+                if let Some(account) = account {
+                    totp::validate_label(account, 256)
+                        .map_err(|_| IpcError::invalid_request("invalid TOTP account label"))?;
+                }
+                if let Some(reauth) = reauth {
+                    totp::validate_passphrase(reauth)
+                        .map_err(|_| IpcError::invalid_request("invalid passphrase"))?;
+                }
+            }
+            Self::TotpRemove {
+                name,
+                code,
+                confirmed: _,
+            } => {
+                totp::validate_factor_name(name)
+                    .map_err(|_| IpcError::invalid_request("invalid TOTP factor name"))?;
+                totp::validate_code_secret(code)
+                    .map_err(|_| IpcError::invalid_request("invalid TOTP code"))?;
+            }
+            Self::TotpBind {
+                service,
+                factor,
+                reauth,
+            } => {
+                totp::validate_service_name(service)
+                    .map_err(|_| IpcError::invalid_request("invalid service name"))?;
+                totp::validate_factor_name(factor)
+                    .map_err(|_| IpcError::invalid_request("invalid TOTP factor name"))?;
+                totp::validate_passphrase(reauth)
+                    .map_err(|_| IpcError::invalid_request("invalid passphrase"))?;
+            }
+            Self::TotpUnbind {
+                service,
+                reauth,
+                confirmed: _,
+            } => {
+                totp::validate_service_name(service)
+                    .map_err(|_| IpcError::invalid_request("invalid service name"))?;
+                totp::validate_passphrase(reauth)
+                    .map_err(|_| IpcError::invalid_request("invalid passphrase"))?;
+            }
+            Self::TotpRespond { job, nonce, code } => {
+                validate_job_id(job)?;
+                totp::validate_hex_id(nonce)
+                    .map_err(|_| IpcError::invalid_request("invalid prompt nonce"))?;
+                totp::validate_code_secret(code)
+                    .map_err(|_| IpcError::invalid_request("invalid TOTP code"))?;
+            }
             Self::Ping
             | Self::Devices
             | Self::Daemon
             | Self::Logout
+            | Self::Lock
+            | Self::TotpList
             | Self::ApproverList
             | Self::Approvals => {}
         }
@@ -1649,6 +1913,99 @@ pub enum IpcResult {
         /// Request ID.
         request: String,
     },
+    /// Pending TOTP enrollment or rotation started.
+    TotpEnrollmentStarted {
+        /// Opaque enrollment flow identifier.
+        enrollment_id: String,
+        /// Single-flow nonce required by private follow-up requests.
+        nonce: String,
+        /// Target profile/factor name.
+        name: String,
+        /// Remaining pending-seed lifetime in milliseconds.
+        expires_in_ms: u64,
+    },
+    /// Private nonce-scoped enrollment QR text; never logged or put in events.
+    TotpEnrollmentQr {
+        /// Opaque enrollment flow identifier.
+        enrollment_id: String,
+        /// Terminal QR text; redacted formatting, private IPC response only.
+        qr: SecretText,
+    },
+    /// Pending TOTP enrollment or rotation was cancelled.
+    TotpEnrollmentCancelled {
+        /// Opaque enrollment flow identifier.
+        enrollment_id: String,
+    },
+    /// Activated TOTP profile metadata.
+    TotpProfile {
+        /// Profile/factor name.
+        name: String,
+        /// Active secret generation.
+        generation: u64,
+        /// Services currently bound to this factor.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        bound_services: Vec<String>,
+        /// Safe state label.
+        state: String,
+    },
+    /// Local TOTP profiles, bindings and vault state.
+    TotpList {
+        /// Vault state label.
+        vault_state: String,
+        /// Selected backend label.
+        backend: String,
+        /// Listener installation identifier when readable.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        installation_id: Option<String>,
+        /// Profile summaries.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        profiles: Vec<TotpProfileSummary>,
+        /// Binding summaries.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        bindings: Vec<TotpBindingInfo>,
+    },
+    /// Local TOTP verification succeeded and consumed a step.
+    TotpVerified {
+        /// Profile/factor name.
+        name: String,
+    },
+    /// TOTP rotation switched to a new generation.
+    TotpRotated {
+        /// Profile/factor name.
+        name: String,
+        /// New secret generation.
+        generation: u64,
+        /// Services whose binding or active sessions were invalidated.
+        invalidated_services: Vec<String>,
+    },
+    /// TOTP profile removed.
+    TotpRemoved {
+        /// Profile/factor name.
+        name: String,
+    },
+    /// Service binding created or replaced.
+    TotpBound {
+        /// Bound service name.
+        service: String,
+        /// Bound factor/profile name.
+        factor: String,
+        /// Bound factor generation.
+        factor_generation: u64,
+        /// Bound policy generation.
+        policy_generation: u64,
+    },
+    /// Service binding removed.
+    TotpUnbound {
+        /// Service name.
+        service: String,
+    },
+    /// Connector prompt response accepted for one job nonce.
+    TotpResponded {
+        /// Job ID.
+        job: String,
+    },
+    /// All jobs cancelled and unlocked profile keys dropped.
+    Locked,
     /// Connection attached to a job.
     Attached {
         /// Job ID.
@@ -1746,6 +2103,19 @@ pub enum IpcEvent {
         /// Optional remaining lifetime.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expires_in_ms: Option<u64>,
+    },
+    /// TOTP input is required for one connector job (owner connection only).
+    TotpChallenge {
+        /// Job ID.
+        job: String,
+        /// Service name.
+        service: String,
+        /// Required method (`totp-v1`).
+        method: String,
+        /// Single prompt nonce required by `TotpRespond`.
+        nonce: String,
+        /// Remaining authorization milliseconds.
+        remaining_ms: u64,
     },
     /// Daemon is shutting down.
     DaemonShutdown,

@@ -984,20 +984,49 @@ impl AuthState {
             .iter()
             .find(|record| record.service == service)
         {
-            record.validate().map_err(|err| {
-                if matches!(err, crate::store::StoreError::UnsupportedPolicy) {
-                    EngineError::AuthUnsupported(
-                        "stored authorization policy uses an unsupported TOTP/unknown method"
-                            .into(),
-                    )
-                } else {
-                    EngineError::Storage(err)
-                }
-            })?;
+            record.validate().map_err(map_policy_error)?;
         }
         Ok(mxcat_core::ListenerPolicy::device_v1_with_peers(
             self.approved_peer_ids(),
         ))
+    }
+
+    /// Validate the stored policy record and return its required method.
+    pub fn listener_required_method(&self, service: &str) -> Result<Option<String>, EngineError> {
+        if let Some(record) = self
+            .policies
+            .policies
+            .iter()
+            .find(|record| record.service == service)
+        {
+            record.validate().map_err(map_policy_error)?;
+            Ok(Some(record.required_method.clone()))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Replace the in-memory service policy snapshot after a persisted change.
+    pub fn install_policies(&mut self, policies: ServicePolicyState) {
+        self.policies = policies;
+    }
+
+    /// Insert or replace one in-memory service policy record.
+    pub fn install_policy_record(&mut self, record: ServicePolicyRecord) {
+        self.policies
+            .policies
+            .retain(|existing| existing.service != record.service);
+        self.policies.policies.push(record);
+    }
+
+    /// Refresh the entire service policy snapshot from the durable store.
+    pub fn reload_policies(
+        &mut self,
+        store: &dyn crate::store::StateStore,
+    ) -> Result<(), EngineError> {
+        let policies = store.load_service_policies().map_err(map_policy_error)?;
+        self.policies = policies;
+        Ok(())
     }
 
     /// Remove expired pending approval requests and requester prompts.
@@ -1355,6 +1384,16 @@ fn confirmation_phrase(
 /// own approvals, and all grants derived from them are removed so approver
 /// authority can never be transitive. Returns every affected device id so
 /// callers can persist, sync and revoke the sanitized result.
+fn map_policy_error(err: crate::store::StoreError) -> EngineError {
+    if matches!(err, crate::store::StoreError::UnsupportedPolicy) {
+        EngineError::AuthUnsupported(
+            "stored authorization policy uses an unsupported TOTP/unknown method".into(),
+        )
+    } else {
+        EngineError::Storage(err)
+    }
+}
+
 pub(crate) fn sanitize_approval_provenance(
     approvals: &mut ApprovalState,
     mut device_ok: impl FnMut(&str, &str) -> bool,

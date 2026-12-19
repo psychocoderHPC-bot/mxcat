@@ -1,0 +1,968 @@
+// SPDX-FileCopyrightText: 2026 mxcat contributors
+// SPDX-License-Identifier: MPL-2.0
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use mxcat_core::model::{PeerApproval, PeerVerification};
+use mxcat_core::{
+    AuthorizationMethod, ChallengeId, DeviceId, FactorGeneration, Generation, PolicyGeneration,
+    ServiceName, SessionId, TotpAdmissionRecheck, TotpBinding, TotpCode, TotpConnectionId,
+    TotpFactorName, TotpInstallationId, TotpRecheckOutcome, TotpResponse, TotpResponseOutcome,
+    TotpVerifier, VerifiedPeer, VerifiedSessionContext,
+};
+use mxcat_totp::TotpSeed;
+use totp_rs::{Algorithm, Builder, Secret};
+
+use super::*;
+use crate::store::{PathEnv, SecretText};
+
+static NEXT_ENV: AtomicU64 = AtomicU64::new(0);
+
+struct TestEnv {
+    base: PathBuf,
+    paths: ProfilePaths,
+}
+
+impl TestEnv {
+    fn new(label: &str) -> Self {
+        let id = NEXT_ENV.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!(
+            "mxcat-totp-unit-{label}-{}-{id}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&base).expect("base");
+        set_mode(&base, 0o700);
+        for name in ["home", "config", "state", "runtime"] {
+            let path = base.join(name);
+            fs::create_dir_all(&path).expect("env dir");
+            set_mode(&path, 0o700);
+        }
+        let env = PathEnv {
+            home: Some(base.join("home")),
+            xdg_config_home: Some(base.join("config")),
+            xdg_state_home: Some(base.join("state")),
+            xdg_runtime_dir: Some(base.join("runtime")),
+        };
+        let paths = env.resolve("default").expect("paths");
+        fs::create_dir_all(&paths.state_root).expect("state root");
+        set_mode(&paths.state_root, 0o700);
+        fs::create_dir_all(&paths.profile_state_dir).expect("profile dir");
+        set_mode(&paths.profile_state_dir, 0o700);
+        Self { base, paths }
+    }
+
+    fn service(&self) -> TotpService {
+        let service = TotpService::new(self.paths.clone());
+        service.unlock(TEST_PASSPHRASE).expect("unlock");
+        service
+    }
+}
+
+impl Drop for TestEnv {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.base);
+    }
+}
+
+fn set_mode(path: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("mode");
+}
+
+const TEST_PASSPHRASE: &str = "unit-test-passphrase-not-a-secret";
+
+fn code_for(seed: [u8; 20], unix_secs: u64) -> String {
+    Builder::new()
+        .with_algorithm(Algorithm::SHA1)
+        .with_digits(6)
+        .with_step_duration(30)
+        .with_secret(Secret::new_stack(seed))
+        .build()
+        .expect("profile")
+        .generate(unix_secs)
+        .to_string()
+}
+
+fn pending_seed(service: &TotpService, enrollment_id: &str) -> [u8; 20] {
+    let inner = service.inner.lock().expect("inner");
+    *inner.pending.get(enrollment_id).expect("pending").seed
+}
+
+fn confirm_new_profile(service: &TotpService, name: &str, unix_secs: u64, conn: u64) -> [u8; 20] {
+    let started = service
+        .init_begin(name, None, None, conn, 0)
+        .expect("init begin");
+    let seed = pending_seed(service, &started.enrollment_id);
+    let code = SecretText::new(code_for(seed, unix_secs));
+    service
+        .init_confirm(
+            &started.enrollment_id,
+            &started.nonce,
+            conn,
+            &code,
+            unix_secs,
+            0,
+        )
+        .expect("confirm");
+    seed
+}
+
+#[test]
+fn enrollment_confirm_consumes_step_rejects_overwrite_and_private_access() {
+    let env = TestEnv::new("enroll");
+    let service = env.service();
+    let started = service
+        .init_begin("work", Some("mxcat"), Some("laptop-work"), 11, 0)
+        .expect("init begin");
+    assert_eq!(started.name, "work");
+    let wrong_nonce = "0".repeat(32);
+    assert_eq!(
+        service
+            .enrollment_qr(&started.enrollment_id, &wrong_nonce, 11, 0)
+            .unwrap_err(),
+        TotpRuntimeError::AdminAuthRequired
+    );
+    assert_eq!(
+        service
+            .enrollment_qr(&started.enrollment_id, &started.nonce, 12, 0)
+            .unwrap_err(),
+        TotpRuntimeError::AdminAuthRequired
+    );
+    let qr = service
+        .enrollment_qr(&started.enrollment_id, &started.nonce, 11, 0)
+        .expect("qr");
+    assert!(qr.expose().contains('█'));
+    assert_eq!(format!("{qr:?}"), "SecretText(<redacted>)");
+    let seed = pending_seed(&service, &started.enrollment_id);
+    let now = 1_700_000_010u64;
+    let code = SecretText::new(code_for(seed, now));
+    assert_eq!(
+        service
+            .init_confirm(&started.enrollment_id, &started.nonce, 99, &code, now, 0)
+            .unwrap_err(),
+        TotpRuntimeError::AdminAuthRequired
+    );
+    let profile = service
+        .init_confirm(&started.enrollment_id, &started.nonce, 11, &code, now, 0)
+        .expect("confirm");
+    assert_eq!(profile.generation, 1);
+    assert_eq!(
+        service
+            .init_confirm(&started.enrollment_id, &started.nonce, 11, &code, now, 0)
+            .unwrap_err(),
+        TotpRuntimeError::EnrollmentFailed
+    );
+    assert_eq!(
+        service.init_begin("work", None, None, 11, 0).unwrap_err(),
+        TotpRuntimeError::AlreadyExists
+    );
+    // Confirmation consumed its step.
+    assert_eq!(
+        service.verify_and_consume("work", 1, "PEER1", &code_for(seed, now), now, now, 0,),
+        FactorVerification::Rejected
+    );
+    assert_eq!(
+        service.verify_and_consume(
+            "work",
+            1,
+            "PEER1",
+            &code_for(seed, now + 30),
+            now + 30,
+            now + 30,
+            0,
+        ),
+        FactorVerification::Approved {
+            step: (now + 30) / 30
+        }
+    );
+    // Remove refuses without confirmation and succeeds with a newer code.
+    assert_eq!(
+        service
+            .remove("work", &code, false, now + 60, now + 60, 0)
+            .unwrap_err(),
+        TotpRuntimeError::InvalidRequest
+    );
+    let newer = SecretText::new(code_for(seed, now + 60));
+    service
+        .remove("work", &newer, true, now + 60, now + 60, 0)
+        .expect("remove");
+    assert_eq!(
+        service
+            .verify_local("work", &newer, now + 90, now + 90, 0)
+            .unwrap_err(),
+        TotpRuntimeError::NotFound
+    );
+}
+
+#[test]
+fn invalid_confirmations_discard_pending_and_lock_clears_pending() {
+    let env = TestEnv::new("pending");
+    let service = env.service();
+    let started = service.init_begin("work", None, None, 1, 0).expect("begin");
+    let wrong = SecretText::new("000000");
+    for index in 0..2 {
+        assert_eq!(
+            service
+                .init_confirm(
+                    &started.enrollment_id,
+                    &started.nonce,
+                    1,
+                    &wrong,
+                    1_700_000_010,
+                    0
+                )
+                .unwrap_err(),
+            TotpRuntimeError::Denied
+        );
+        assert!(
+            service
+                .inner
+                .lock()
+                .unwrap()
+                .pending
+                .contains_key(&started.enrollment_id),
+            "pending seed survives invalid confirmation {index}"
+        );
+    }
+    assert_eq!(
+        service
+            .init_confirm(
+                &started.enrollment_id,
+                &started.nonce,
+                1,
+                &wrong,
+                1_700_000_010,
+                0
+            )
+            .unwrap_err(),
+        TotpRuntimeError::Denied
+    );
+    assert!(
+        !service
+            .inner
+            .lock()
+            .unwrap()
+            .pending
+            .contains_key(&started.enrollment_id)
+    );
+    assert_eq!(
+        service
+            .init_confirm(
+                &started.enrollment_id,
+                &started.nonce,
+                1,
+                &wrong,
+                1_700_000_010,
+                0
+            )
+            .unwrap_err(),
+        TotpRuntimeError::EnrollmentFailed
+    );
+    // Lock discards pending seeds and key material.
+    let second = service
+        .init_begin("other", None, None, 1, 0)
+        .expect("begin");
+    service.lock();
+    assert!(!service.is_unlocked());
+    assert!(service.inner.lock().unwrap().pending.is_empty());
+    assert_eq!(
+        service
+            .enrollment_qr(&second.enrollment_id, &second.nonce, 1, 0)
+            .unwrap_err(),
+        TotpRuntimeError::EnrollmentFailed
+    );
+    assert_eq!(
+        service
+            .init_cancel(&second.enrollment_id, &second.nonce, 1)
+            .unwrap_err(),
+        TotpRuntimeError::NotFound
+    );
+}
+
+#[test]
+fn sticky_binding_device_default_and_admin_bind_unbind() {
+    let env = TestEnv::new("sticky");
+    let service = env.service();
+    let now = 1_700_000_010u64;
+    let _seed = confirm_new_profile(&service, "work", now, 3);
+    let service_name = ServiceName::new("opencode").expect("service");
+    // Creating a secret does not bind it.
+    assert_eq!(
+        service
+            .resolve_listener(&service_name, None, None, 0)
+            .expect("device only"),
+        ListenerTotpResolution::DeviceOnly
+    );
+    let ListenerTotpResolution::Create(binding, policy_generation) = service
+        .resolve_listener(&service_name, Some("work"), None, 0)
+        .expect("create binding")
+    else {
+        panic!("expected create");
+    };
+    assert_eq!(policy_generation, 1);
+    assert_eq!(binding.factor().as_str(), "work");
+    assert_eq!(
+        service
+            .resolve_listener(&service_name, None, Some("totp-v1"), 0)
+            .expect("sticky"),
+        ListenerTotpResolution::UseExisting(binding.clone(), 1)
+    );
+    let other_seed = confirm_new_profile(&service, "other", now, 3);
+    assert_eq!(
+        service
+            .resolve_listener(&service_name, Some("other"), Some("totp-v1"), 0)
+            .unwrap_err(),
+        TotpRuntimeError::Denied
+    );
+    service.check_binding(&binding, 0).expect("binding current");
+    service.lock();
+    assert_eq!(
+        service
+            .resolve_listener(&service_name, None, Some("totp-v1"), 0)
+            .unwrap_err(),
+        TotpRuntimeError::Locked
+    );
+    assert_eq!(
+        service.check_binding(&binding, 0).unwrap_err(),
+        TotpRuntimeError::Locked
+    );
+    service.unlock(TEST_PASSPHRASE).expect("unlock");
+    // Explicit admin replacement requires passphrase reauthentication.
+    let bad = SecretText::new("wrong-passphrase");
+    let good = SecretText::new(TEST_PASSPHRASE);
+    assert_eq!(
+        service
+            .bind_factor(&service_name, "other", Some(&bad), 0)
+            .unwrap_err(),
+        TotpRuntimeError::AdminAuthRequired
+    );
+    let (rebound, generation) = service
+        .bind_factor(&service_name, "other", Some(&good), 0)
+        .expect("rebind");
+    assert_eq!(rebound.factor().as_str(), "other");
+    assert_eq!(generation, 2);
+    // Bound profile cannot be removed.
+    let code = SecretText::new(code_for(other_seed, now + 30));
+    assert_eq!(
+        service
+            .remove("other", &code, true, now + 30, now + 30, 0)
+            .unwrap_err(),
+        TotpRuntimeError::Bound
+    );
+    assert_eq!(
+        service
+            .unbind_service(&service_name, Some(&good), false, 0)
+            .unwrap_err(),
+        TotpRuntimeError::InvalidRequest
+    );
+    service
+        .unbind_service(&service_name, Some(&good), true, 0)
+        .expect("unbind");
+    assert_eq!(
+        service
+            .unbind_service(&service_name, Some(&good), true, 0)
+            .unwrap_err(),
+        TotpRuntimeError::NotFound
+    );
+    assert_eq!(
+        service
+            .resolve_listener(&service_name, None, None, 0)
+            .expect("device default restored"),
+        ListenerTotpResolution::DeviceOnly
+    );
+}
+
+#[test]
+fn rotation_switches_generation_and_invalidates_binding() {
+    let env = TestEnv::new("rotate");
+    let service = env.service();
+    let now = 1_700_000_010u64;
+    let old_seed = confirm_new_profile(&service, "work", now, 4);
+    let service_name = ServiceName::new("opencode").expect("service");
+    let initial_binding = match service
+        .resolve_listener(&service_name, Some("work"), None, 0)
+        .expect("bind")
+    {
+        ListenerTotpResolution::Create(binding, _) => binding,
+        _ => panic!("expected create"),
+    };
+    let good = SecretText::new(TEST_PASSPHRASE);
+    assert_eq!(
+        service
+            .rotate_begin("work", None, None, false, None, 4, 0)
+            .unwrap_err(),
+        TotpRuntimeError::AdminAuthRequired
+    );
+    let started = service
+        .rotate_begin("work", None, None, true, Some(&good), 4, 0)
+        .expect("rotate begin");
+    let new_seed = pending_seed(&service, &started.enrollment_id);
+    assert_ne!(old_seed, new_seed);
+    let new_code = SecretText::new(code_for(new_seed, now + 30));
+    let outcome = service
+        .rotate_confirm(
+            &started.enrollment_id,
+            &started.nonce,
+            4,
+            &new_code,
+            now + 30,
+            0,
+        )
+        .expect("rotate confirm");
+    assert_eq!(outcome.generation, 2);
+    assert_eq!(outcome.invalidated_services, vec!["opencode".to_owned()]);
+    assert_eq!(
+        service.verify_and_consume(
+            "work",
+            1,
+            "PEER1",
+            &code_for(old_seed, now + 60),
+            now + 60,
+            now + 60,
+            0,
+        ),
+        FactorVerification::Unavailable
+    );
+    assert_eq!(
+        service.verify_and_consume(
+            "work",
+            2,
+            "PEER1",
+            &code_for(new_seed, now + 60),
+            now + 60,
+            now + 60,
+            0,
+        ),
+        FactorVerification::Approved {
+            step: (now + 60) / 30
+        }
+    );
+    assert_eq!(
+        service
+            .resolve_listener(&service_name, None, Some("totp-v1"), 0)
+            .expect("sticky"),
+        ListenerTotpResolution::UseExisting(
+            TotpBinding::new(
+                service_name.clone(),
+                initial_binding.factor().clone(),
+                initial_binding.installation().clone(),
+                FactorGeneration::new(2).unwrap(),
+                PolicyGeneration::new(2).unwrap(),
+            )
+            .unwrap(),
+            2
+        )
+    );
+}
+
+#[test]
+fn replay_rate_cooldown_shared_profile_restart_and_clock_rollback() {
+    let env = TestEnv::new("replay");
+    let now = 1_700_000_010u64;
+    let service = env.service();
+    let seed = confirm_new_profile(&service, "work", now, 5);
+    let second = TotpService::new(env.paths.clone());
+    second.unlock(TEST_PASSPHRASE).expect("unlock second");
+    // Two service instances share durable replay state.
+    assert_eq!(
+        service.verify_and_consume(
+            "work",
+            1,
+            "PEER1",
+            &code_for(seed, now + 30),
+            now + 30,
+            now + 30,
+            0,
+        ),
+        FactorVerification::Approved {
+            step: (now + 30) / 30
+        }
+    );
+    assert_eq!(
+        second.verify_and_consume(
+            "work",
+            1,
+            "PEER2",
+            &code_for(seed, now + 30),
+            now + 30,
+            now + 30,
+            0,
+        ),
+        FactorVerification::Rejected
+    );
+    // Clock rollback cannot reuse or go below the high-water mark.
+    assert_eq!(
+        second.verify_and_consume("work", 1, "PEER2", &code_for(seed, now), now, now, 0,),
+        FactorVerification::Rejected
+    );
+    // Restart preserves high-water and rate state.
+    drop(second);
+    let restarted = TotpService::new(env.paths.clone());
+    restarted.unlock(TEST_PASSPHRASE).expect("unlock restart");
+    assert_eq!(
+        restarted.verify_and_consume(
+            "work",
+            1,
+            "PEER1",
+            &code_for(seed, now + 30),
+            now + 30,
+            now + 30,
+            0,
+        ),
+        FactorVerification::Rejected
+    );
+    // Five failures for a peer start a durable cooldown.
+    let actual_next = code_for(seed, now + 60);
+    let wrong = if actual_next == "000000" {
+        "999999"
+    } else {
+        "000000"
+    };
+    for _ in 0..5 {
+        let outcome =
+            restarted.verify_and_consume("work", 1, "PEER-RATE", wrong, now + 60, now + 60, 0);
+        assert!(matches!(
+            outcome,
+            FactorVerification::Rejected | FactorVerification::RateLimited
+        ));
+    }
+    assert_eq!(
+        restarted.verify_and_consume("work", 1, "PEER-RATE", &actual_next, now + 60, now + 60, 0,),
+        FactorVerification::RateLimited
+    );
+    // A different peer is not blocked by the peer cooldown.
+    assert_eq!(
+        restarted.verify_and_consume("work", 1, "PEER-OTHER", &actual_next, now + 60, now + 60, 0,),
+        FactorVerification::Approved {
+            step: (now + 60) / 30
+        }
+    );
+    restarted.lock();
+    assert_eq!(
+        restarted.verify_and_consume(
+            "work",
+            1,
+            "PEER2",
+            &code_for(seed, now + 90),
+            now + 90,
+            now + 90,
+            0,
+        ),
+        FactorVerification::Unavailable
+    );
+}
+
+#[test]
+fn backup_rollback_and_corruption_fail_closed() {
+    let env = TestEnv::new("rollback");
+    let service = env.service();
+    let now = 1_700_000_010u64;
+    let seed = confirm_new_profile(&service, "work", now, 6);
+    let root = service.inner.lock().unwrap().root.clone();
+    let vault = root.join("totp.vault");
+    let meta = root.join("totp.vault.meta");
+    let backup_vault = fs::read(&vault).expect("vault");
+    let backup_meta = fs::read(&meta).expect("meta");
+    // Second commit advances the marker and anchor.
+    assert!(matches!(
+        service.verify_and_consume(
+            "work",
+            1,
+            "PEER1",
+            &code_for(seed, now + 30),
+            now + 30,
+            now + 30,
+            0,
+        ),
+        FactorVerification::Approved { .. }
+    ));
+    // Restoring older vault plus its marker while the separate rollback anchor
+    // remains newer must fail closed.
+    fs::write(&vault, &backup_vault).expect("restore vault");
+    fs::write(&meta, &backup_meta).expect("restore meta");
+    let installation_id = {
+        let bytes = fs::read(root.join("rollback.anchor")).expect("anchor");
+        let anchor: Anchor = serde_json::from_slice(&bytes).expect("anchor json");
+        anchor.installation_id
+    };
+    let binding = TotpBinding::new(
+        ServiceName::new("opencode").unwrap(),
+        TotpFactorName::new("work").unwrap(),
+        TotpInstallationId::new(&installation_id).unwrap(),
+        FactorGeneration::new(1).unwrap(),
+        PolicyGeneration::new(1).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        service.check_binding(&binding, 0).unwrap_err(),
+        TotpRuntimeError::Rollback
+    );
+    let listing = service.list(&ServicePolicyState::empty(), 0);
+    assert_eq!(listing.vault_state, "rollback");
+    // Direct corruption also fails closed.
+    let env2 = TestEnv::new("corrupt");
+    let service2 = env2.service();
+    let now2 = 1_700_000_010u64;
+    let _ = confirm_new_profile(&service2, "work", now2, 6);
+    let root2 = service2.inner.lock().unwrap().root.clone();
+    fs::write(root2.join("totp.vault"), b"not-an-envelope").expect("corrupt");
+    let listing2 = service2.list(&ServicePolicyState::empty(), 0);
+    assert_eq!(listing2.vault_state, "corrupt");
+    assert!(matches!(
+        service2.verify_and_consume("work", 1, "PEER1", "000000", now2 + 30, now2 + 30, 0,),
+        FactorVerification::Unavailable
+    ));
+}
+
+#[test]
+fn encrypted_store_permissions_and_secret_hygiene() {
+    let env = TestEnv::new("hygiene");
+    let service = env.service();
+    let now = 1_700_000_010u64;
+    let seed = confirm_new_profile(&service, "work", now, 7);
+    let qr = {
+        let started = service
+            .init_begin("second", None, None, 7, 0)
+            .expect("begin");
+        let qr = service
+            .enrollment_qr(&started.enrollment_id, &started.nonce, 7, 0)
+            .expect("qr");
+        service
+            .init_cancel(&started.enrollment_id, &started.nonce, 7)
+            .expect("cancel");
+        qr
+    };
+    let root = service.inner.lock().unwrap().root.clone();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&root).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+    let seed_hex = hex::encode(seed);
+    let seed_b32 = data_encoding::BASE32_NOPAD.encode(&seed);
+    let code = code_for(seed, now + 30);
+    let mut stack = vec![root.clone()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).expect("read dir") {
+            let entry = entry.expect("entry");
+            let path = entry.path();
+            let metadata = fs::symlink_metadata(&path).expect("metadata");
+            assert!(!metadata.file_type().is_symlink());
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(!name.contains(&seed_hex));
+            assert!(!name.contains(&seed_b32));
+            if metadata.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            use std::os::unix::fs::PermissionsExt;
+            let mode = metadata.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "file permissions for {name}");
+            let bytes = fs::read(&path).expect("read file");
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(!text.contains(&seed_hex), "seed hex leaked in {name}");
+            assert!(!text.contains(&seed_b32), "seed base32 leaked in {name}");
+            assert!(
+                !text.contains(TEST_PASSPHRASE),
+                "passphrase leaked in {name}"
+            );
+            assert!(!text.contains(&code), "code leaked in {name}");
+            assert!(!text.contains("otpauth://"), "URI leaked in {name}");
+        }
+    }
+    assert!(!format!("{service:?}").contains(&seed_hex));
+    assert!(!format!("{qr:?}").contains(&seed_b32));
+    assert!(!format!("{:?}", TotpSeed::from_bytes(seed)).contains(&seed_hex));
+}
+
+struct TestVerifier<'a> {
+    service: &'a TotpService,
+    now_unix: u64,
+}
+
+impl TotpVerifier for TestVerifier<'_> {
+    fn verify_and_consume(
+        &mut self,
+        request: &mxcat_core::TotpVerificationRequest<'_>,
+    ) -> mxcat_core::TotpVerificationOutcome {
+        let binding = request.policy_binding();
+        match self.service.verify_and_consume(
+            binding.factor().as_str(),
+            binding.factor_generation().get(),
+            request.binding().peer_device().as_str(),
+            request.code().expose(),
+            self.now_unix,
+            self.now_unix,
+            0,
+        ) {
+            FactorVerification::Approved { step } => {
+                mxcat_core::TotpVerificationOutcome::Approved {
+                    consumed: mxcat_core::TotpConsumedStep::new(step),
+                }
+            }
+            FactorVerification::Rejected => mxcat_core::TotpVerificationOutcome::Rejected,
+            FactorVerification::RateLimited => mxcat_core::TotpVerificationOutcome::RateLimited,
+            FactorVerification::Unavailable => mxcat_core::TotpVerificationOutcome::Unavailable,
+        }
+    }
+}
+
+struct AlwaysValidRecheck;
+
+impl TotpAdmissionRecheck for AlwaysValidRecheck {
+    fn recheck(&mut self, _request: &mxcat_core::TotpRecheckRequest<'_>) -> TotpRecheckOutcome {
+        TotpRecheckOutcome::Valid
+    }
+}
+
+fn verified_peer(device: &str) -> VerifiedPeer {
+    VerifiedPeer::from_adapter(
+        DeviceId::new(device).unwrap(),
+        "curve-key-test-peer",
+        PeerVerification::Verified,
+        PeerApproval::Approved,
+    )
+    .unwrap()
+}
+
+#[test]
+fn authorizer_attempts_retry_duplicates_replay_and_deadline() {
+    let env = TestEnv::new("authorizer");
+    let service = env.service();
+    let now = 1_700_000_010u64;
+    let seed = confirm_new_profile(&service, "work", now, 8);
+    let service_name = ServiceName::new("opencode").unwrap();
+    let _ = service
+        .resolve_listener(&service_name, Some("work"), None, 0)
+        .expect("bind");
+    let peer = verified_peer("PEER1");
+    let peer_id = peer.device_id().clone();
+    let mut authorizer = service
+        .authorizer_for(&service_name, None, vec![peer_id.clone()], 0)
+        .expect("authorizer");
+    let session = SessionId::from_bytes([1u8; 16]);
+    let generation = Generation::new(1).unwrap();
+    let context = VerifiedSessionContext::new(
+        session.clone(),
+        generation,
+        peer.clone(),
+        true,
+        AuthorizationMethod::TotpV1,
+    )
+    .unwrap();
+    let connection = TotpConnectionId::from_bytes([2u8; 16]);
+    let challenge = ChallengeId::from_bytes([3u8; 16]);
+    let prompt = authorizer
+        .begin(
+            context,
+            service_name.clone(),
+            connection.clone(),
+            challenge.clone(),
+            mxcat_core::lease::MonotonicMs::from_millis(0),
+        )
+        .expect("begin");
+    assert_eq!(prompt.remaining_ms().as_millis(), 60_000);
+    // Attempt 1: wrong code -> retry with a fresh challenge.
+    let wrong_code = {
+        let real = code_for(seed, now + 30);
+        if real == "000000" { "999999" } else { "000000" }.to_owned()
+    };
+    let response = TotpResponse::new(
+        session.clone(),
+        challenge.clone(),
+        TotpCode::parse(&wrong_code).unwrap(),
+    )
+    .unwrap();
+    let mut verifier = TestVerifier {
+        service: &service,
+        now_unix: now + 30,
+    };
+    let mut recheck = AlwaysValidRecheck;
+    let outcome = authorizer.respond(
+        &response,
+        mxcat_core::lease::MonotonicMs::from_millis(1_000),
+        &mut verifier,
+        &mut recheck,
+    );
+    let TotpResponseOutcome::Retry {
+        remaining_ms,
+        attempts_remaining,
+        ..
+    } = outcome
+    else {
+        panic!("expected retry, got {outcome:?}");
+    };
+    assert_eq!(attempts_remaining, 2);
+    assert!(remaining_ms.as_millis() > 0 && remaining_ms.as_millis() < 60_000);
+    // Duplicate of consumed challenge is rejected.
+    let duplicate = authorizer.respond(
+        &response,
+        mxcat_core::lease::MonotonicMs::from_millis(1_100),
+        &mut verifier,
+        &mut recheck,
+    );
+    assert_eq!(
+        duplicate,
+        TotpResponseOutcome::Rejected(mxcat_core::TotpResponseRejection::OutOfOrder)
+    );
+    let next_challenge = ChallengeId::from_bytes([4u8; 16]);
+    let next = authorizer
+        .issue_next_challenge(
+            &session,
+            next_challenge.clone(),
+            mxcat_core::lease::MonotonicMs::from_millis(1_200),
+        )
+        .expect("next challenge");
+    assert!(next.remaining_ms().as_millis() < 60_000);
+    // Attempt 2: valid code once -> approved.
+    let good_code = code_for(seed, now + 30);
+    let good = TotpResponse::new(
+        session.clone(),
+        next_challenge.clone(),
+        TotpCode::parse(&good_code).unwrap(),
+    )
+    .unwrap();
+    let approved = authorizer.respond(
+        &good,
+        mxcat_core::lease::MonotonicMs::from_millis(1_300),
+        &mut verifier,
+        &mut recheck,
+    );
+    assert!(matches!(approved, TotpResponseOutcome::Approved { .. }));
+    // Replay in a fresh session is rejected (durable consumption).
+    let session2 = SessionId::from_bytes([5u8; 16]);
+    let context2 = VerifiedSessionContext::new(
+        session2.clone(),
+        generation,
+        peer,
+        true,
+        AuthorizationMethod::TotpV1,
+    )
+    .unwrap();
+    let challenge2 = ChallengeId::from_bytes([6u8; 16]);
+    authorizer
+        .begin(
+            context2,
+            service_name.clone(),
+            connection,
+            challenge2.clone(),
+            mxcat_core::lease::MonotonicMs::from_millis(2_000),
+        )
+        .expect("begin2");
+    let replay = TotpResponse::new(
+        session2.clone(),
+        challenge2,
+        TotpCode::parse(&good_code).unwrap(),
+    )
+    .unwrap();
+    let denied = authorizer.respond(
+        &replay,
+        mxcat_core::lease::MonotonicMs::from_millis(2_100),
+        &mut verifier,
+        &mut recheck,
+    );
+    // One failed attempt remains in the session budget, so the response is a
+    // retry (replay is treated as an ordinary rejection), not approval.
+    assert!(matches!(denied, TotpResponseOutcome::Retry { .. }));
+    authorizer.cancel(&session2);
+    // Three total wrong attempts deny.
+    let session3 = SessionId::from_bytes([7u8; 16]);
+    let context3 = VerifiedSessionContext::new(
+        session3.clone(),
+        generation,
+        verified_peer("PEER1"),
+        true,
+        AuthorizationMethod::TotpV1,
+    )
+    .unwrap();
+    let challenge3 = ChallengeId::from_bytes([8u8; 16]);
+    authorizer
+        .begin(
+            context3,
+            service_name.clone(),
+            TotpConnectionId::from_bytes([9u8; 16]),
+            challenge3.clone(),
+            mxcat_core::lease::MonotonicMs::from_millis(3_000),
+        )
+        .expect("begin3");
+    let mut current = challenge3;
+    for attempt in 0..3 {
+        let response = TotpResponse::new(
+            session3.clone(),
+            current.clone(),
+            TotpCode::parse(&wrong_code).unwrap(),
+        )
+        .unwrap();
+        let outcome = authorizer.respond(
+            &response,
+            mxcat_core::lease::MonotonicMs::from_millis(3_100 + attempt * 100),
+            &mut verifier,
+            &mut recheck,
+        );
+        if attempt < 2 {
+            assert!(matches!(outcome, TotpResponseOutcome::Retry { .. }));
+            current = ChallengeId::from_bytes([10 + attempt as u8; 16]);
+            authorizer
+                .issue_next_challenge(
+                    &session3,
+                    current.clone(),
+                    mxcat_core::lease::MonotonicMs::from_millis(3_150 + attempt * 100),
+                )
+                .expect("next");
+        } else {
+            assert!(matches!(outcome, TotpResponseOutcome::Denied { .. }));
+        }
+    }
+    // Deadline expiry returns generic Denied with Expired cause.
+    let session4 = SessionId::from_bytes([12u8; 16]);
+    let context4 = VerifiedSessionContext::new(
+        session4.clone(),
+        generation,
+        verified_peer("PEER1"),
+        true,
+        AuthorizationMethod::TotpV1,
+    )
+    .unwrap();
+    authorizer
+        .begin(
+            context4,
+            service_name,
+            TotpConnectionId::from_bytes([13u8; 16]),
+            ChallengeId::from_bytes([14u8; 16]),
+            mxcat_core::lease::MonotonicMs::from_millis(4_000),
+        )
+        .expect("begin4");
+    let expired = authorizer.expire_due(mxcat_core::lease::MonotonicMs::from_millis(64_000));
+    assert_eq!(expired.len(), 1);
+    assert_eq!(expired[0].session_id(), &session4);
+}
+
+#[test]
+fn native_binding_serialization_round_trip_and_schema_rejection() {
+    let env = TestEnv::new("schema");
+    let service = env.service();
+    let _ = confirm_new_profile(&service, "work", 1_700_000_010, 9);
+    let installation_id = service
+        .read_data(0, |data| data.installation_id.clone())
+        .expect("data");
+    let binding = TotpBinding::new(
+        ServiceName::new("opencode").unwrap(),
+        TotpFactorName::new("work").unwrap(),
+        TotpInstallationId::new(&installation_id).unwrap(),
+        FactorGeneration::new(1).unwrap(),
+        PolicyGeneration::new(1).unwrap(),
+    )
+    .expect("binding");
+    assert_eq!(binding.schema_version(), TOTP_POLICY_SCHEMA_VERSION);
+    assert_eq!(binding.factor_generation().get(), 1);
+    // Corrupting the anchor schema fails closed.
+    let root = service.inner.lock().unwrap().root.clone();
+    let anchor_path = root.join("rollback.anchor");
+    let mut anchor: Anchor = serde_json::from_slice(&fs::read(&anchor_path).unwrap()).unwrap();
+    anchor.schema_version = 99;
+    fs::write(&anchor_path, serde_json::to_vec(&anchor).unwrap()).unwrap();
+    let listing = service.list(&ServicePolicyState::empty(), 0);
+    assert_eq!(listing.vault_state, "corrupt");
+}
