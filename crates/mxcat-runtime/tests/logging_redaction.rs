@@ -52,6 +52,22 @@ fn redaction_removes_secrets_sdp_private_addresses_and_long_tokens() {
     assert!(!redacted.contains(&long_token));
     assert!(redacted.contains("<redacted-token>"));
 
+    let uri_line = redact_log_line(
+        "TURN turn:alice:uri-secret@turn.example.org:3478?transport=udp HTTPS https://bob:other-secret@turn.example.org/path",
+    );
+    assert!(!uri_line.contains("alice"), "{uri_line}");
+    assert!(!uri_line.contains("uri-secret"), "{uri_line}");
+    assert!(!uri_line.contains("bob"), "{uri_line}");
+    assert!(!uri_line.contains("other-secret"), "{uri_line}");
+    assert!(
+        uri_line.contains("turn:<redacted>@turn.example.org:3478"),
+        "{uri_line}"
+    );
+    assert!(
+        uri_line.contains("https://<redacted>@turn.example.org/path"),
+        "{uri_line}"
+    );
+
     assert_eq!(
         redact_log_line("daemon started profile default"),
         "daemon started profile default"

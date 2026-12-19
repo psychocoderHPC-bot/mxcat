@@ -30,8 +30,8 @@ use super::{EngineError, EngineInner, proto};
 use crate::daemon::{EngineCommand, EngineContext};
 use crate::ipc::{DeviceInfo, DoctorCheck, IpcResult, SasEmojiInfo};
 use crate::store::{
-    ApprovalState, ApprovedDevice, ApproverRecord, AuditDecision, AuditLog, AuditRecord,
-    SecretText, ServicePolicyRecord, ServicePolicyState, StoreError, StoredCredentials,
+    ApprovalState, ApprovedDevice, ApproverRecord, AuditDecision, AuditRecord, SecretText,
+    ServicePolicyRecord, ServicePolicyState, StoreError, StoredCredentials,
 };
 use crate::totp::{self, TOTP_AUTH_METHOD, TotpRuntimeError};
 
@@ -2348,17 +2348,26 @@ fn update_auth_policy_record(inner: &Arc<EngineInner>, record: ServicePolicyReco
     }
 }
 
-fn audit_totp_action(
+async fn audit_totp_action(
     inner: &Arc<EngineInner>,
     ctx: &EngineContext,
     action: &'static str,
     approved: bool,
-) {
+) -> Result<(), EngineError> {
+    let _operation = inner
+        .approval_gate
+        .lock()
+        .await
+        .map_err(|error| report_approval_failure(inner, error))?;
     let now = proto::now_ms();
-    let mut log = ctx
-        .store
-        .load_audit_log()
-        .unwrap_or_else(|_| AuditLog::empty());
+    let mut log = match ctx.store.load_audit_log() {
+        Ok(log) => log,
+        Err(error) => {
+            let detail = format!("failed to load enrollment audit log: {error}");
+            let error = inner.approval_gate.fail(detail, Some(ctx.store.as_ref()));
+            return Err(report_approval_failure(inner, error));
+        }
+    };
     let record = AuditRecord {
         timestamp_ms: now,
         actor_device: "local-admin".to_owned(),
@@ -2375,11 +2384,11 @@ fn audit_totp_action(
         boot_generation: None,
     };
     log.push(record);
-    if ctx.store.save_audit_log(&log).is_ok()
-        && let Ok(mut auth) = inner.auth.lock()
-    {
+    save_audit(inner, ctx, &log)?;
+    if let Ok(mut auth) = inner.auth.lock() {
         auth.audit_log = log;
     }
+    Ok(())
 }
 
 async fn notify_totp_policy_changed(actor_tx: &mpsc::Sender<ActorMsg>, services: Vec<String>) {
@@ -2418,7 +2427,7 @@ async fn totp_init(
             inner.totp_now_mono_ms(),
         )
         .map_err(EngineError::Totp);
-    audit_totp_action(inner, ctx, "init", result.is_ok());
+    audit_totp_action(inner, ctx, "init", result.is_ok()).await?;
     let started = result?;
     Ok(IpcResult::TotpEnrollmentStarted {
         enrollment_id: started.enrollment_id,
@@ -2465,7 +2474,7 @@ async fn totp_init_confirm(
             inner.totp_now_mono_ms(),
         )
         .map_err(EngineError::Totp);
-    audit_totp_action(inner, ctx, "init_confirm", result.is_ok());
+    audit_totp_action(inner, ctx, "init_confirm", result.is_ok()).await?;
     let profile = result?;
     Ok(IpcResult::TotpProfile {
         name: profile.name,
@@ -2507,7 +2516,7 @@ async fn totp_verify(
     let result = service
         .verify_local(name, code, now_unix, now_rate, inner.totp_now_mono_ms())
         .map_err(EngineError::Totp);
-    audit_totp_action(inner, ctx, "verify", result.is_ok());
+    audit_totp_action(inner, ctx, "verify", result.is_ok()).await?;
     result?;
     Ok(IpcResult::TotpVerified {
         name: name.to_owned(),
@@ -2569,7 +2578,8 @@ async fn totp_rotate_begin(
             "rotate_begin"
         },
         result.is_ok(),
-    );
+    )
+    .await?;
     let started = result?;
     Ok(IpcResult::TotpEnrollmentStarted {
         enrollment_id: started.enrollment_id,
@@ -2607,7 +2617,7 @@ async fn totp_rotate_confirm(
             )
             .map_err(EngineError::Totp)
     };
-    audit_totp_action(inner, ctx, "rotate_confirm", result.is_ok());
+    audit_totp_action(inner, ctx, "rotate_confirm", result.is_ok()).await?;
     let outcome = result?;
     notify_totp_policy_changed(actor_tx, outcome.invalidated_services.clone()).await;
     Ok(IpcResult::TotpRotated {
@@ -2639,7 +2649,7 @@ async fn totp_remove(
     let result = service
         .remove(name, code, confirmed, now_unix, now_rate, now_mono)
         .map_err(EngineError::Totp);
-    audit_totp_action(inner, ctx, "remove", result.is_ok());
+    audit_totp_action(inner, ctx, "remove", result.is_ok()).await?;
     result?;
     Ok(IpcResult::TotpRemoved {
         name: name.to_owned(),
@@ -2685,7 +2695,7 @@ async fn totp_bind(
     service
         .reauthenticate_admin(reauth)
         .map_err(EngineError::Totp)?;
-    let (binding, policy_generation, record) = {
+    let (approved, outcome) = {
         let _policy_guard = inner
             .totp_policy_lock
             .lock()
@@ -2694,37 +2704,37 @@ async fn totp_bind(
         let previous = service
             .binding_snapshot(&service_name, now_mono)
             .map_err(EngineError::Totp)?;
-        let result = service
-            .bind_factor(&service_name, factor, reauth, now_mono)
-            .map_err(EngineError::Totp);
-        let (binding, policy_generation) = match result {
-            Ok(value) => value,
-            Err(error) => {
-                audit_totp_action(inner, ctx, "bind", false);
-                return Err(error);
+        match service.bind_factor(&service_name, factor, reauth, now_mono) {
+            Err(error) => (false, Err(EngineError::Totp(error))),
+            Ok((binding, policy_generation)) => {
+                let record = ServicePolicyRecord {
+                    schema_version: crate::store::STATE_SCHEMA_VERSION,
+                    service: service_name.as_str().to_owned(),
+                    required_method: TOTP_AUTH_METHOD.to_owned(),
+                    require_verified_device: true,
+                };
+                if let Err(error) = ctx.store.save_service_policy(&record) {
+                    let rollback = service.restore_service_binding(
+                        &service_name,
+                        previous,
+                        inner.totp_now_mono_ms(),
+                    );
+                    let error = if let Err(rollback) = rollback {
+                        tracing::error!(%rollback, "TOTP bind policy rollback failed");
+                        EngineError::Totp(TotpRuntimeError::Storage)
+                    } else {
+                        EngineError::Storage(error)
+                    };
+                    (false, Err(error))
+                } else {
+                    update_auth_policy_record(inner, record.clone());
+                    (true, Ok((binding, policy_generation)))
+                }
             }
-        };
-        let record = ServicePolicyRecord {
-            schema_version: crate::store::STATE_SCHEMA_VERSION,
-            service: service_name.as_str().to_owned(),
-            required_method: TOTP_AUTH_METHOD.to_owned(),
-            require_verified_device: true,
-        };
-        if let Err(error) = ctx.store.save_service_policy(&record) {
-            let rollback =
-                service.restore_service_binding(&service_name, previous, inner.totp_now_mono_ms());
-            audit_totp_action(inner, ctx, "bind", false);
-            if let Err(rollback) = rollback {
-                tracing::error!(%rollback, "TOTP bind policy rollback failed");
-                return Err(EngineError::Totp(TotpRuntimeError::Storage));
-            }
-            return Err(EngineError::Storage(error));
         }
-        update_auth_policy_record(inner, record.clone());
-        (binding, policy_generation, record)
     };
-    let _ = record;
-    audit_totp_action(inner, ctx, "bind", true);
+    audit_totp_action(inner, ctx, "bind", approved).await?;
+    let (binding, policy_generation) = outcome?;
     drop(_lifecycle);
     notify_totp_policy_changed(actor_tx, vec![service_name.as_str().to_owned()]).await;
     Ok(IpcResult::TotpBound {
@@ -2751,7 +2761,7 @@ async fn totp_unbind(
     service
         .reauthenticate_admin(reauth)
         .map_err(EngineError::Totp)?;
-    {
+    let (approved, outcome) = {
         let _policy_guard = inner
             .totp_policy_lock
             .lock()
@@ -2761,23 +2771,30 @@ async fn totp_unbind(
             .binding_snapshot(&service_name, now_mono)
             .map_err(EngineError::Totp)?;
         if let Err(error) = service.unbind_service(&service_name, reauth, confirmed, now_mono) {
-            audit_totp_action(inner, ctx, "unbind", false);
-            return Err(EngineError::Totp(error));
-        }
-        let record = AuthState::device_v1_policy(service_name.as_str());
-        if let Err(error) = ctx.store.save_service_policy(&record) {
-            let rollback =
-                service.restore_service_binding(&service_name, previous, inner.totp_now_mono_ms());
-            audit_totp_action(inner, ctx, "unbind", false);
-            if let Err(rollback) = rollback {
-                tracing::error!(%rollback, "TOTP unbind policy rollback failed");
-                return Err(EngineError::Totp(TotpRuntimeError::Storage));
+            (false, Err(EngineError::Totp(error)))
+        } else {
+            let record = AuthState::device_v1_policy(service_name.as_str());
+            if let Err(error) = ctx.store.save_service_policy(&record) {
+                let rollback = service.restore_service_binding(
+                    &service_name,
+                    previous,
+                    inner.totp_now_mono_ms(),
+                );
+                let error = if let Err(rollback) = rollback {
+                    tracing::error!(%rollback, "TOTP unbind policy rollback failed");
+                    EngineError::Totp(TotpRuntimeError::Storage)
+                } else {
+                    EngineError::Storage(error)
+                };
+                (false, Err(error))
+            } else {
+                update_auth_policy_record(inner, record);
+                (true, Ok(()))
             }
-            return Err(EngineError::Storage(error));
         }
-        update_auth_policy_record(inner, record);
-    }
-    audit_totp_action(inner, ctx, "unbind", true);
+    };
+    audit_totp_action(inner, ctx, "unbind", approved).await?;
+    outcome?;
     drop(_lifecycle);
     notify_totp_policy_changed(actor_tx, vec![service_name.as_str().to_owned()]).await;
     Ok(IpcResult::TotpUnbound {

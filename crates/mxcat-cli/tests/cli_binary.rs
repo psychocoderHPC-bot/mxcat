@@ -1011,19 +1011,23 @@ fn mock_foreground_listen_connect_sigint_and_status_stop() {
         ],
     );
     let line = lan.wait_line(Duration::from_secs(5));
+    let warning: Value = serde_json::from_str(&line).expect("lan warning json");
+    assert_eq!(warning["event"].as_str(), Some("result"));
+    assert_eq!(warning["action"].as_str(), Some("warning"));
+    let warning = warning["message"].as_str().unwrap();
+    assert!(warning.contains("LAN sharing warning"));
+    assert!(warning.contains("Effective bind: 192.168.50.10:8080"));
+    let line = lan.wait_line(Duration::from_secs(5));
     let ready: Value = serde_json::from_str(&line).expect("lan ready json");
     assert_eq!(ready["event"].as_str(), Some("ready"));
     assert_eq!(ready["local"].as_str(), Some("192.168.50.10:8080"));
     send_signal(lan.child.id(), "INT");
     let (status, stdout_rest, stderr) = lan.finish(Duration::from_secs(5));
     assert_eq!(status.code(), Some(130));
-    let warning_lines = json_lines(&stdout_rest);
-    assert_eq!(warning_lines.len(), 1, "warning stdout: {stdout_rest}");
-    assert_eq!(warning_lines[0]["event"].as_str(), Some("result"));
-    assert_eq!(warning_lines[0]["action"].as_str(), Some("warning"));
-    let warning = warning_lines[0]["message"].as_str().unwrap();
-    assert!(warning.contains("LAN sharing warning"));
-    assert!(warning.contains("Effective bind: 192.168.50.10:8080"));
+    assert!(
+        stdout_rest.trim().is_empty(),
+        "warning was already emitted before ready: {stdout_rest}"
+    );
     let errors = json_lines(&stderr);
     assert_eq!(errors.len(), 1, "lan stderr: {stderr}");
     assert_eq!(errors[0]["code"].as_str(), Some("INTERRUPTED"));

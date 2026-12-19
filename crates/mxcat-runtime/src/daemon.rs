@@ -24,7 +24,7 @@ use mxcat_core::{ExitStatus, JobId};
 use nix::fcntl::{OFlag, open};
 use nix::sys::stat::Mode;
 use thiserror::Error;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::clock::{MonotonicInstant, SystemSuspendClock};
@@ -558,6 +558,17 @@ impl JobEventSender {
         let mut registry = self.registry.lock().unwrap();
         registry.totp_challenge(&self.job_id, service, nonce, remaining_ms);
     }
+
+    /// Deliver one owner-only LAN-sharing warning and return a receiver that
+    /// resolves after the owning client acknowledges it.
+    pub fn lan_warning(
+        &self,
+        effective_bind: &str,
+        warning: &str,
+    ) -> Result<oneshot::Receiver<()>, String> {
+        let mut registry = self.registry.lock().unwrap();
+        registry.prepare_lan_warning(&self.job_id, effective_bind, warning)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -567,7 +578,7 @@ enum JobNamespace {
     Mdns,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct JobEntry {
     job_id: String,
     name: String,
@@ -587,6 +598,7 @@ struct JobEntry {
     bytes_out: u64,
     observed_candidates: Vec<ObservedCandidateInfo>,
     local: Option<LocalJobStatus>,
+    lan_warning_ack: Option<oneshot::Sender<()>>,
 }
 
 impl JobEntry {
@@ -821,6 +833,7 @@ impl JobRegistry {
                 bytes_out: 0,
                 observed_candidates: Vec::new(),
                 local: None,
+                lan_warning_ack: None,
             },
         );
         Ok((job_id, cancel))
@@ -892,6 +905,7 @@ impl JobRegistry {
                 bytes_out: 0,
                 observed_candidates: Vec::new(),
                 local: Some(initial_status),
+                lan_warning_ack: None,
             },
         );
         Ok((job_id, cancel))
@@ -1039,6 +1053,48 @@ impl JobRegistry {
         if let Some(sink) = entry.subscribers.get_mut(&owner) {
             let _ = sink.try_send(event);
         }
+    }
+
+    fn prepare_lan_warning(
+        &mut self,
+        job_id: &str,
+        effective_bind: &str,
+        warning: &str,
+    ) -> Result<oneshot::Receiver<()>, String> {
+        let Some(entry) = self.jobs.get_mut(job_id) else {
+            return Err("connector job is no longer active".to_owned());
+        };
+        let owner = entry.owner_connection_id;
+        let event = IpcEvent::LanWarning {
+            job: entry.job_id.clone(),
+            effective_bind: effective_bind.to_owned(),
+            warning: warning.to_owned(),
+        };
+        let Some(sink) = entry.subscribers.get_mut(&owner) else {
+            return Err("connector job owner event stream is unavailable".to_owned());
+        };
+        if !sink.try_send(event) {
+            return Err("failed to deliver LAN-sharing warning to the local client".to_owned());
+        }
+        let (sender, receiver) = oneshot::channel();
+        entry.lan_warning_ack = Some(sender);
+        Ok(receiver)
+    }
+
+    fn ack_lan_warning(&mut self, job_id: &str, connection_id: u64) -> Result<(), IpcError> {
+        let entry = self
+            .jobs
+            .get_mut(job_id)
+            .ok_or_else(|| IpcError::not_found("job not found"))?;
+        if entry.owner_connection_id != connection_id {
+            return Err(IpcError::from_core(&mxcat_core::CoreError::auth_denied(
+                "LAN warning acknowledgement is not scoped to this job owner",
+            )));
+        }
+        if let Some(sender) = entry.lan_warning_ack.take() {
+            let _ = sender.send(());
+        }
+        Ok(())
     }
 
     fn detach(&mut self, job_id: &str, connection_id: u64) -> Result<(), IpcError> {
@@ -1998,6 +2054,11 @@ impl IpcConnectionHandler for DaemonHandler {
                             .await
                     }
                 }
+                IpcRequest::LanWarningAck { job } => self
+                    .state
+                    .registry()
+                    .ack_lan_warning(&job, ctx.connection_id)
+                    .map(|()| IpcResult::LanWarningAcked { job }),
                 IpcRequest::Lock => {
                     self.state.registry().cancel_all("lock");
                     self.state.activity.touch();
@@ -2417,5 +2478,72 @@ mod tests {
             }
             other => panic!("unexpected observer event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn lan_warning_is_owner_only_and_requires_owner_ack() {
+        let mut registry = JobRegistry::new();
+        let (owner_tx, mut owner_rx) = mpsc::channel(4);
+        let (observer_tx, mut observer_rx) = mpsc::channel(4);
+        let mut subscribers = BTreeMap::new();
+        subscribers.insert(7, EventSink::new(owner_tx));
+        subscribers.insert(8, EventSink::new(observer_tx));
+        let spec = JobSpec::Connect(ConnectRequest {
+            name: "lan".into(),
+            bind: Some("192.168.50.10:8080".into()),
+            interface: None,
+            port: None,
+            allow_from: vec!["192.168.50.21/32".into()],
+            device: None,
+            wait_ms: 0,
+            discovery_timeout_ms: 300,
+            ice: crate::ipc::IcePolicyWire {
+                no_stun: true,
+                turn: crate::ipc::TurnModeWire::Off,
+                relay_only: false,
+                ..crate::ipc::IcePolicyWire::default()
+            },
+        });
+        let (job_id, _cancel) = registry
+            .insert_job(&spec, 7, subscribers)
+            .expect("insert connect job");
+        let mut ack = registry
+            .prepare_lan_warning(
+                &job_id,
+                "192.168.50.10:8080 (allowed sources: 192.168.50.21/32)",
+                "LAN sharing warning: test effective bind 192.168.50.10:8080",
+            )
+            .expect("prepare warning");
+        match owner_rx.try_recv().expect("owner warning event") {
+            IpcEvent::LanWarning {
+                job,
+                effective_bind,
+                warning,
+            } => {
+                assert_eq!(job, job_id);
+                assert!(effective_bind.contains("192.168.50.10:8080"));
+                assert!(warning.contains("LAN sharing warning"));
+            }
+            other => panic!("unexpected owner event: {other:?}"),
+        }
+        assert!(
+            observer_rx.try_recv().is_err(),
+            "observer connection must not receive the owner-only LAN warning"
+        );
+        assert!(
+            registry.ack_lan_warning(&job_id, 8).is_err(),
+            "non-owner acknowledgement must be rejected"
+        );
+        assert!(
+            matches!(
+                ack.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ),
+            "warning must stay pending until owner acknowledgement"
+        );
+        registry
+            .ack_lan_warning(&job_id, 7)
+            .expect("owner acknowledgement");
+        assert!(ack.try_recv().is_ok(), "owner acknowledgement must resolve");
     }
 }

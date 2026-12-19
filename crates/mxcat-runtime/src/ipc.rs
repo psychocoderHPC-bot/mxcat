@@ -854,6 +854,11 @@ pub enum IpcRequest {
     },
     /// Cancel all profile jobs and drop unlocked vault keys.
     Lock,
+    /// Acknowledge a pre-start LAN-sharing warning for a connector job.
+    LanWarningAck {
+        /// Connector job ID.
+        job: String,
+    },
     /// Attach the current connection to a job event stream.
     Attach {
         /// Job ID.
@@ -905,7 +910,9 @@ impl IpcRequest {
             | Self::Approvals
             | Self::Approve { .. }
             | Self::Deny { .. } => vec![FEATURE_ENROLLMENT_V1.to_owned()],
-            Self::Attach { .. } | Self::Detach { .. } => vec![FEATURE_ATTACH_V1.to_owned()],
+            Self::Attach { .. } | Self::Detach { .. } | Self::LanWarningAck { .. } => {
+                vec![FEATURE_ATTACH_V1.to_owned()]
+            }
             Self::Login { .. }
             | Self::LoginPoll { .. }
             | Self::LoginCancel { .. }
@@ -1037,7 +1044,9 @@ impl IpcRequest {
             Self::Approve { request } | Self::Deny { request } => {
                 validate_short_text(request, 128, "request id")?;
             }
-            Self::Attach { job } | Self::Detach { job } => validate_job_id(job)?,
+            Self::Attach { job } | Self::Detach { job } | Self::LanWarningAck { job } => {
+                validate_job_id(job)?
+            }
             Self::ListenTotp { job, factor } => {
                 job.validate()?;
                 if let Some(factor) = factor {
@@ -2493,6 +2502,11 @@ pub enum IpcResult {
         /// Job ID.
         job: String,
     },
+    /// Pre-start LAN-sharing warning acknowledged for one connector job.
+    LanWarningAcked {
+        /// Job ID.
+        job: String,
+    },
 }
 
 /// Event frame sent asynchronously by the daemon.
@@ -2580,6 +2594,15 @@ pub enum IpcEvent {
         /// Optional remaining lifetime.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expires_in_ms: Option<u64>,
+    },
+    /// Pre-start LAN-sharing warning for one connector job (owner only).
+    LanWarning {
+        /// Job ID.
+        job: String,
+        /// Effective local TCP bind description for local display.
+        effective_bind: String,
+        /// Safe LAN-sharing warning text for local display.
+        warning: String,
     },
     /// TOTP input is required for one connector job (owner connection only).
     TotpChallenge {

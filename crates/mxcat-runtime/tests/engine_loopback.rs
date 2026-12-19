@@ -4075,3 +4075,135 @@ async fn status_redacts_observed_candidates_for_non_owner_connection() {
     drop(target_listener);
     setup.shutdown().await;
 }
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn local_private_ipv4() -> Option<std::net::Ipv4Addr> {
+    for ifaddr in nix::ifaddrs::getifaddrs().ok()? {
+        let Some(address) = ifaddr.address else {
+            continue;
+        };
+        let Some(v4) = address.as_sockaddr_in() else {
+            continue;
+        };
+        let ip = v4.ip();
+        if ip.is_private() && !ip.is_loopback() && !ip.is_link_local() {
+            return Some(ip);
+        }
+    }
+    None
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn local_private_ipv4() -> Option<std::net::Ipv4Addr> {
+    None
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lan_warning_must_be_acknowledged_before_connector_binds_and_accepts() {
+    let Some(bind_ip) = local_private_ipv4() else {
+        eprintln!("SKIP: no local RFC1918 IPv4 interface available for LAN bind ordering test");
+        return;
+    };
+    let setup = PairSetup::new(true).await;
+    let mut listener_client = setup.listener_client().await;
+    let mut connector_client = setup.connector_client().await;
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    start_listen(&mut listener_client, target_addr.port(), 100, 500).await;
+    let _ = wait_for_job_state(&mut listener_client, "listening").await;
+    let probe = std::net::TcpListener::bind((bind_ip, 0)).expect("probe private bind port");
+    let bind_port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let request = ConnectRequest {
+        name: "foo".into(),
+        bind: Some(format!("{bind_ip}:{bind_port}")),
+        interface: None,
+        port: None,
+        allow_from: vec![format!("{bind_ip}/32")],
+        device: None,
+        wait_ms: 2_000,
+        discovery_timeout_ms: 300,
+        ice: mxcat_runtime::IcePolicyWire {
+            stun: Vec::new(),
+            no_stun: true,
+            turn: mxcat_runtime::TurnModeWire::Off,
+            relay_only: false,
+            ip_family: mxcat_runtime::IpFamilyWire::Auto,
+            network_consent: false,
+        },
+    };
+    let connect_job = match connector_client
+        .call(IpcRequest::Connect { job: request })
+        .await
+        .expect("connect accepted")
+    {
+        IpcResult::JobAccepted { job, .. } => job,
+        other => panic!("expected JobAccepted, got {other:?}"),
+    };
+    let (effective_bind, warning) = loop {
+        let event = tokio::time::timeout(Duration::from_secs(5), connector_client.next_event())
+            .await
+            .expect("LAN warning timeout")
+            .expect("event");
+        match event {
+            mxcat_runtime::IpcEvent::LanWarning {
+                job,
+                effective_bind,
+                warning,
+            } if job == connect_job => break (effective_bind, warning),
+            mxcat_runtime::IpcEvent::JobEnded { job, status, error } if job == connect_job => {
+                panic!("connect job ended before LAN warning: {status} {error:?}")
+            }
+            _ => {}
+        }
+    };
+    assert!(
+        effective_bind.contains(&format!("{bind_ip}:{bind_port}")),
+        "effective bind warning: {effective_bind}"
+    );
+    assert!(warning.contains("LAN sharing warning"), "{warning}");
+    assert!(
+        warning.contains(&format!("{bind_ip}:{bind_port}")),
+        "{warning}"
+    );
+
+    let before_ack = tokio::time::timeout(
+        Duration::from_millis(500),
+        tokio::net::TcpStream::connect((bind_ip, bind_port)),
+    )
+    .await;
+    assert!(
+        matches!(&before_ack, Ok(Err(_))),
+        "connector socket must not accept clients before LAN warning acknowledgement: {before_ack:?}"
+    );
+
+    match connector_client
+        .call(IpcRequest::LanWarningAck {
+            job: connect_job.clone(),
+        })
+        .await
+        .expect("LAN warning ack")
+    {
+        IpcResult::LanWarningAcked { job } => assert_eq!(job, connect_job),
+        other => panic!("unexpected ack result: {other:?}"),
+    }
+    let (ready_job, local, _, _) = wait_for_ready_event(&mut connector_client, "connect").await;
+    assert_eq!(ready_job, connect_job);
+    assert_eq!(
+        local.as_deref(),
+        Some(format!("{bind_ip}:{bind_port}").as_str())
+    );
+    let after_ack = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::net::TcpStream::connect((bind_ip, bind_port)),
+    )
+    .await
+    .expect("connect timeout after ack")
+    .expect("connector must accept after LAN warning acknowledgement");
+    drop(after_ack);
+
+    stop_named_job(&mut connector_client).await;
+    stop_named_job(&mut listener_client).await;
+    drop(target_listener);
+    setup.shutdown().await;
+}

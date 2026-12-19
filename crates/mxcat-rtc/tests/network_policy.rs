@@ -432,17 +432,50 @@ fn local_stun_policy_is_preserved_when_matrix_turn_refresh_fails() {
 
 #[test]
 fn credentials_debug_is_redacted() {
-    let creds = turn_credentials(&["turn:turn.example.org:3478?transport=udp"]);
+    let creds = TurnCredentials::new(
+        ["turn:uri-user:uri-pass@turn.example.org:3478?transport=udp"],
+        "turn-user",
+        "turn-secret",
+        Duration::from_secs(600),
+    );
     let text = format!("{creds:?}");
     assert!(text.contains("redacted"));
+    assert!(!text.contains("turn-user"));
     assert!(!text.contains("turn-secret"));
+    assert!(!text.contains("uri-user"));
+    assert!(!text.contains("uri-pass"));
+    assert!(text.contains("turn:<redacted>@turn.example.org"));
     let policy =
         NetworkPolicy::new(StunOption::Disabled, TurnMode::Matrix, false, IpFamily::Any).unwrap();
-    let validated = policy.validate_turn_credentials(&creds).unwrap();
+    let error = policy
+        .validate_turn_credentials(&creds)
+        .expect_err("URI userinfo must be rejected");
+    assert!(matches!(error, PolicyError::TurnCredentialsNotAllowed(_)));
+    let error_text = format!("{error} {error:?}");
+    assert!(!error_text.contains("uri-user"));
+    assert!(!error_text.contains("uri-pass"));
+    assert!(!error_text.contains("turn-secret"));
+    assert!(error_text.contains("<redacted>@turn.example.org"));
+
+    let valid = turn_credentials(&["turn:turn.example.org:3478?transport=udp"]);
+    let validated = policy.validate_turn_credentials(&valid).unwrap();
     let spec = validated.ice_server_spec();
     let text = format!("{validated:?} {spec:?}");
     assert!(text.contains("redacted"));
+    assert!(!text.contains("turn-user"));
     assert!(!text.contains("turn-secret"));
+
+    let stun_error = NetworkPolicy::new(
+        StunOption::replacement(["stun:stun-user:stun-pass@stun.example.org:3478"]),
+        TurnMode::Off,
+        false,
+        IpFamily::Any,
+    )
+    .expect_err("STUN userinfo must be rejected");
+    let stun_text = format!("{stun_error} {stun_error:?}");
+    assert!(!stun_text.contains("stun-user"));
+    assert!(!stun_text.contains("stun-pass"));
+    assert!(stun_text.contains("<redacted>@stun.example.org"));
 }
 
 #[test]

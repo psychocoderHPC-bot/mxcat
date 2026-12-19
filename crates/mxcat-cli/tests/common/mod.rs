@@ -503,6 +503,33 @@ impl EngineHandler for MockEngine {
                     } else {
                         format!("127.0.0.1:{}", request.port.unwrap_or(8080))
                     };
+                    if job.name == "lan" {
+                        let warning = format!(
+                            "LAN sharing warning: this connector socket is reachable from other devices on the local network. Those devices share this workstation's authorized mxcat session and are not individually authenticated by mxcat; rely on source filtering, host firewall rules, application authentication and application TLS. Effective bind: {local}."
+                        );
+                        let ack = events.lan_warning(&local, &warning).map_err(|detail| {
+                            ipc_error(
+                                "INVALID_REQUEST",
+                                &detail,
+                                ExitStatus::InvalidInput,
+                                "Correct the local bind configuration and retry.",
+                            )
+                        })?;
+                        tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => return Ok(()),
+                            result = ack => {
+                                if result.is_err() {
+                                    return Err(ipc_error(
+                                        "INVALID_REQUEST",
+                                        "LAN-sharing warning was not acknowledged",
+                                        ExitStatus::InvalidInput,
+                                        "Retry the connector job from a local client.",
+                                    ));
+                                }
+                            }
+                        }
+                    }
                     events.ready(Some(local), Some("WORK_ID".into()), Some("direct".into()));
                     events.state("active");
                     events.stats(1, 10, 20);
