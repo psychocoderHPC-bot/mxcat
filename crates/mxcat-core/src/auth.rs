@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::error::{CoreError, CoreResult};
+use crate::local::LocalSessionContext;
 use crate::model::{
     ChallengeHandle, DeviceId, DurationMs, Generation, PeerApproval, PeerVerification, SessionId,
     VerifiedSessionContext,
@@ -343,7 +344,7 @@ pub struct AuthorizedSession {
 }
 
 impl AuthorizedSession {
-    fn mint(session_id: SessionId, generation: Generation) -> Self {
+    pub(crate) fn mint(session_id: SessionId, generation: Generation) -> Self {
         Self {
             session_id,
             generation,
@@ -524,11 +525,20 @@ impl fmt::Display for DenialCode {
 /// Implementations are deterministic and are driven by reducer events tagged
 /// with the session, generation and challenge identifier.
 pub trait SessionAuthorizer {
-    /// Evaluate authorization for one authenticated session context.
+    /// Evaluate authorization for one authenticated Matrix session context.
     fn begin(&mut self, context: VerifiedSessionContext) -> Admission;
 
     /// Cancel and invalidate authorization for a session.
     fn cancel(&mut self, session_id: SessionId);
+
+    /// Evaluate authorization for one verified local session context.
+    ///
+    /// The default fails closed so a Matrix-only authorizer can never grant a
+    /// local session. [`LocalAuthorizer`](crate::local::LocalAuthorizer)
+    /// overrides this while keeping `begin` denied for Matrix contexts.
+    fn begin_local(&mut self, _context: LocalSessionContext) -> Admission {
+        Admission::Denied(DenialCode::UnsupportedMethod)
+    }
 }
 
 #[derive(Debug)]

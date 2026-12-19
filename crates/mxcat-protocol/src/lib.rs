@@ -13,6 +13,7 @@
 pub mod codec;
 pub mod fixtures;
 pub mod limits;
+pub mod local;
 pub mod messages;
 pub mod sdp;
 
@@ -21,6 +22,12 @@ pub use codec::{
     validate_window_update,
 };
 pub use limits::*;
+pub use local::{
+    LocalAuthorizationMethod as LocalWireAuthorizationMethod, LocalMessage,
+    MAX_PENDING_SIGNAL_HANDSHAKES, MAX_SIGNAL_FRAME_BYTES, SIGNAL_ALPN, SIGNAL_ALPN_BYTES,
+    SIGNAL_FRAME_LENGTH_BYTES, SignalFrameDecoder, decode_signal_frame, decode_signal_length,
+    encode_signal_frame,
+};
 pub use messages::{
     AttemptId, AuthorizationMethod, Availability, ChallengeId, ConfirmationPhrase, DeviceId,
     DurationMs, EnrollmentKind, EnrollmentMessage, IceBatchState, IceCandidate, IceGeneration,
@@ -199,6 +206,12 @@ pub enum ProtocolError {
     /// Message kind is not valid for the called operation.
     #[error("wrong message kind")]
     WrongMessageKind,
+    /// Signaling stream frame ended before its declared length.
+    #[error("incomplete signaling frame")]
+    IncompleteSignalFrame,
+    /// Signaling stream frame or length prefix is malformed.
+    #[error("invalid signaling frame: {0}")]
+    InvalidSignalFrame(&'static str),
 }
 
 #[cfg(test)]
