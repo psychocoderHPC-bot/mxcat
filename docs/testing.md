@@ -3,11 +3,69 @@
 
 # Testing and verification
 
-This page records the validation history of the workspace. The detailed baseline material recorded 2026-12-18 at code commit `2d62bb79b77b9588b47b18092150cfbfdbcfb285` (tree `b4c9c005aca852127325ebbab550f61fa5795aa0`) on `hal`, `fwk394`, and the local terok container is retained as historical detail below. Current final main validation at commit `e3a502501b97b4d4ba779aaa34e4b638cb9e0688` (tree `bfcb5e7e1099684400ba04c22e33b14562576aea`, I24) is summarized under [Final main e3a5025 validation](#final-main-e3a5025-validation-i24) below.
+This page records the validation history of the workspace. The detailed baseline material recorded 2026-12-18 at code commit `2d62bb79b77b9588b47b18092150cfbfdbcfb285` (tree `b4c9c005aca852127325ebbab550f61fa5795aa0`) on `hal`, `fwk394`, and the local terok container is retained as historical detail below. Historical final main validation at commit `e3a502501b97b4d4ba779aaa34e4b638cb9e0688` (tree `bfcb5e7e1099684400ba04c22e33b14562576aea`, I24) is summarized under [Final main e3a5025 validation](#final-main-e3a5025-validation-i24) below. PR #2 integration validation at code commit `11bc12feb5f10909511542555bb8d7a1aacadb10` (tree `5b728be15e05c3e20f4003934880afb8bed5b339`) is recorded under [I31 integrated signaling/2FA/security/refresh/device-name validation](#i31-integrated-signaling2fasecurityrefreshdevice-name-validation) below.
 
 Historical chain: earlier reports recorded `6a3bf85` (T10c documentation merge), `0593a6cce6b4956758b7c18b22c9e1b0ac77e26e` (T11b documentation update), `503e4757827fb7b628486c01ec326e217b920b5c` (`mxcat/t11-final`), and `5608c866a6558432a85d6f0bb6d3386edcbc1188` (I19 T14 validation). Their counts and live-gap statements are historical and superseded by this report. Final main `e3a502501b97b4d4ba779aaa34e4b638cb9e0688` includes the event namespace, CI/MSRV, T12d/T12e verification and device-revocation work, T12f owner-cross-signed verification-target support, T13b remote ICE candidate handling, T13d raw-frame payload ceiling, T14 approval persistence and pre-connect `NO_ICE_PATH` mapping, T15 trust-epoch revalidation, durable approval poison, and handshake/candidate regression tests, S1 synthetic fixture cleanup, AUTH-1 OAuth refresh scheduling, T23-1 suspend-aware clock, NET-1 pre-gathering disclosure, T25/T26 revocation-marker recovery, T27 documentation/performance/systemd work, T28/T29/T30 credential and refresh serialization fixes, and D1 discovery follow-up.
 
 Live device-code login, fresh-profile device display naming, Element SAS verification (Chrome Element worked; Android Element X stalled after request acceptance), `TRUST_REQUIRED` retry, mutual trust, live `request-access`/approver delivery (~8.3 s; fourth device ~20.8 s), TURN-relayed listen/connect with 0B–64 MiB/concurrent transfers and SSH/`scp -O`, and STUN-only direct failure with an independent NAT proof are recorded below from the live matrix.org campaign. A live final-binary smoke was blocked by a locked local profile and deferred by the user, the exact homeserver/Element client versions were not recorded (so A01 is PARTIAL), and the earlier CLI printed request-ID mismatch was fixed by SEC-FIX (the different live-run ID is retained as historical evidence). The remaining external gates are listed as `PARTIAL` or `PENDING-EXTERNAL` with the exact gate still required. No real Matrix ID, passphrase, device ID, request ID, or exact public IP is recorded here. CI-2/CI-3 Linux arm64 cross-build and protocol fuzz-harness validation on branch `mxcat/ci-arm64-fuzz` (base `2d62bb7`) is recorded in [Linux arm64 and protocol fuzzing CI validation](#linux-arm64-and-protocol-fuzzing-ci-validation) below as historical branch evidence; final validation is at `e3a5025` above.
+
+## I31 integrated signaling/2FA/security/refresh/device-name validation
+
+This section records integration task I31 on PR #2 branch `feat/local-signaling-2fa`, based on base head `02e4a6ba61ac2b565156ebe6562b4ef55423d065` (tree `76843553d71a67daebd4cf49f0fc84d4d0fcdefe`; base main `76a9ad50e93cdc7ebe131b9fb69c7a071dc23e67`). The merged remote branch tips were `feat/local-signaling-2fa-security` `99d6056232187547387ddea55efe7dbe6770f381`, `feat/auth-refresh-fix` `aadbb92aa6d4e92b5667a9f7807613d60db0ec2e`, `feat/device-display-name` `c10d44b247699666ce1b3ac87a042ba5ba0ebddf`, and `docs/device-onboarding-live` `4fa3e2f488bed265ad45b44008cb63221452ce05`. The final code commit is `11bc12feb5f10909511542555bb8d7a1aacadb10` (tree `5b728be15e05c3e20f4003934880afb8bed5b339`); the following documentation-only commit records this validation.
+
+Conflict resolution kept SEC-FIX private IPC/policy/anchor/keyring/TTY/policy-lock/duplicate-key/request-ID fixes, the OAuth refresh scheduling hint and refresh-before-fail-closed policy, the `mxcat on <hostname>` default device name with profile omitted, and the live matrix.org onboarding/request-access/relay-file/SSH/STUN-NAT evidence and `v0.1.0` tag/blocked-upload status. Integration commits also carried the optional device display name in the private `MXCATCV1` Login frame (`0e208ff`), accepted legacy frames omitting that trailing field, and added an IPC regression test (`11bc12f`). No real Matrix identifier, passphrase, device identifier, request identifier, token, or exact public IP is recorded.
+
+Validation ran on `fwk394` (Rust 1.100.1 and 1.96.0, 28 CPUs, non-root, detached with stdin `/dev/null`, IPv6 disabled so workspace runs used `--skip e15_local_bind_address_in_use_and_ipv6_only`, isolated `/tmp/mxcat-i31-repo`, `/tmp/mxcat-i31-target`, `/tmp/mxcat-i31-target-196`, `/tmp/mxcat-i31-logs`, `/tmp/mxcat-i31-bin`, `/tmp/mxcat-i31-artifacts`; `CARGO_PROFILE_TEST_DEBUG=0`, `CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_INCREMENTAL=0`, `CARGO_BUILD_JOBS=14`, `TMPDIR=/tmp`). The worktree was clean before and after the final gates.
+
+| Check | Result |
+|---|---|
+| `cargo test --workspace --locked -- --skip e15...` | passed; 703 passed, 0 failed, 5 ignored; 90 s |
+| `cargo test --workspace --all-features --locked -- --skip e15...` | passed; 789 passed, 0 failed, 8 ignored; 85 s |
+| `cargo test -p mxcat-runtime --locked` | passed; 232 passed, 0 failed, 1 ignored; 65 s |
+| `cargo test -p mxcat-runtime --features totp-v1 --locked` (clean rerun) | passed; 272 passed, 0 failed, 1 ignored; 34 s |
+| `cargo test -p mxcat-runtime --features totp-v1,local-signaling,webrtc-backend --locked` | passed; 288 passed, 0 failed, 4 ignored; 72 s |
+| `cargo test -p mxcat-runtime --all-features --locked` | passed; 288 passed, 0 failed, 4 ignored; 36 s |
+| `cargo test -p mxcat-cli --locked` / `--features totp-v1` / `--features local-signaling` / `--all-features` | passed; 72/0/0 (86 s), 86/0/0 (85 s), 76/0/0 (68 s), 90/0/0 (66 s) |
+| `cargo test -p mxcat-totp --all-features --locked` | passed; 48 passed, 0 failed; 17 s |
+| `cargo test -p mxcat-core --locked` / `-p mxcat-protocol --locked` | passed; 72/0 (0 s) / 60/0 (5 s) |
+| `cargo test -p mxcat-rtc --locked` / `--features webrtc-backend --locked` | passed; 39/0 (6 s) / 58/0 (24 s) |
+| `cargo test -p mxcat-matrix --features sdk --locked` | passed; 63 passed, 0 failed, 4 ignored; 102 s |
+| targeted runtime (`ipc_contract`, `totp_runtime_e2e`, `totp_handshake`, `engine_commands`, `auth_refresh`, `login_session`) | passed; 82 passed, 0 failed; 13 s |
+| runtime library tests (`--features totp-v1 --lib`) | passed; 76 passed, 0 failed; 10 s |
+| targeted CLI (`login_cli`, `totp_cli`, `config_output`, `cli_binary`, `args_contract`, `--lib`) | passed; 76 passed, 0 failed; 3 s |
+| `cargo test -p mxcat-runtime --test auth_refresh --all-features --locked` | passed; 19 passed, 0 failed; 1 s |
+| device-name tests (`login_cli`/`config_output`/`args_contract`, `login_session`/`ipc_contract`, matrix `device`) | passed; 41/0 (2 s), 43/0 (1 s), 10/0/1 (10 s) |
+| security-targeted tests (IPC/private/duplicate/control, TOTP anchor/policy/TOCTOU, CLI TTY signal, auth duplicate keys) | passed; 56 passed, 0 failed, 0 ignored; 14 s; includes `stale_or_forged_anchor_fails_closed_without_auto_rollback`, `concurrent_bind_and_listen_are_serialized_without_downgrade`, `active_listener_refuses_bind_and_unbind_without_downgrade`, `bind_and_unbind_policy_save_failure_roll_back_atomically`, `cli_prompts_restore_terminal_echo_on_signals`, duplicate-JSON-key and duplicate-request-ID tests, private-frame secret/zeroization tests, and `private_login_preserves_optional_device_name_and_accepts_legacy_frames` |
+| `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` | passed; 13 s |
+| `cargo fmt --all -- --check` | passed; 2 s |
+| `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked` | passed; 54 s |
+| `reuse lint` | passed; 350/350 files with copyright/license metadata; 1 s |
+| `cargo deny check` root and `fuzz/` | passed; advisories/bans/licenses/sources ok; existing fuzz unmatched-license-allowance warnings; 1 s each |
+| `bash scripts/check-docs.sh` | passed; 23 Markdown files, 33 metadata files |
+| gitleaks 8.30.1 `dir --no-banner --redact --exit-code 1 .` | passed; 0 leaks; 7.44 MB scanned in 2 s |
+| `cargo +1.96.0 check --workspace --all-features --locked` | passed; 72 s (`/tmp/mxcat-i31-target-196`) |
+| Android metadata (all features, filtered `aarch64-linux-android`) | passed; 448 packages; `mxcat-totp`/`mxcat-runtime`/`mxcat-cli` present; `keyring`, `zbus`, `secret-service`, `zbus-secret-service-keyring-store`, `mdns-sd` absent |
+| Host metadata (all features) | passed; 527 packages; required `keyring`, `zbus`, and TOTP packages present |
+| Fixtures/leak/private-input self-checks | passed; `totp_fixture_selftest.py` 81/81, `policy_fixture_selftest.py` 44/44, `runbook_fixture_selftest.py` 18/18, `provenance_selftest.py` 4/4, `features.py --check-default-off`, `leak-scan.py --self-test --repo-check`, private-input feature/default binary probes, and artifact leak scan 0 findings over 4 sanitized JSON files |
+| `git diff --check` / `git show --check HEAD` | passed; clean worktree |
+
+Flake note: the first `runtime_totp` invocation stopped after an `engine_loopback::half_close_reply_after_multiple_heartbeats_keeps_lease_active` failure with `ADDRESS_IN_USE: local bind address is already in use` (145 passed before the failing binary stopped the run). The clean `runtime_totp` rerun passed 272/0/1 in 34 s, five exact repeats of that test passed 5/0/0 in 8 s, and a clean workspace-default repeat passed 703/0/5 in 65 s. No persistent failure was reproduced.
+
+Rebuilt debug binaries from final code commit `11bc12feb5f10909511542555bb8d7a1aacadb10` (tree `5b728be15e05c3e20f4003934880afb8bed5b339`; stored under `/tmp/mxcat-i31-bin` on `fwk394`; no binaries are committed):
+
+| Binary | SHA-256 | Bytes |
+|---|---|---|
+| `mxcat-default` | `3c4481dc591a9da2700e0bd47a3db4fec3f5d672e507cf6f9855065e45e23d89` | 194,952,616 |
+| `mxcat-all` (`--all-features`) | `2b00e9a3092fb92b7f3a7e7add464e650f3cf5a9d2d75c1fbded300991222fe6` | 215,661,488 |
+
+Matrix and F01-F14 provenance at `11bc12f` tree `5b728be` (artifacts under `/tmp/mxcat-i31-artifacts` on `fwk394`):
+
+- `matrix-off.json`: default binary `mxcat-default` SHA-256 `3c4481dc...`, binary/workspace revision `11bc12fe...` and tree `5b728be1...`, `binary_provenance.status=VERIFIED`; 14 total, 1 PASS (F01), 0 FAIL, 13 SKIP (feature-on runtime/CLI evidence not claimed for the default build).
+- `matrix-on.json`: all-features binary `mxcat-all` SHA-256 `2b00e9a3...`, same verified revision/tree, `binary_provenance.status=VERIFIED`; 14 total, 9 PASS (F01, F03, F04, F06, F07, F08, F09, F10, F13), 0 FAIL, 5 explicit SKIPs (F02 external manual Google Authenticator entry, F05 positive interactive controlling-terminal echo-off path, F11 live Matrix/shell-history/panic capture, F12 runtime browser takeover harness, F14 Android lifecycle).
+- `private-input-feature.json` and `private-input-default.json`: PASS for feature-on and default binary-surface probes and private-input fixture cases.
+- `artifact-leak-scan.json`: PASS, 0 findings over 4 sanitized JSON files; repository gitleaks scan also reports 0 leaks.
+
+Residual gaps/SKIPs: F02/F05/F11/F12/F14 remain explicit SKIPs; `e15_local_bind_address_in_use_and_ipv6_only` is the documented IPv6-disabled `fwk394` skip; live OAuth refresh/revocation re-test, live SSH/file/TURN and local-signaling tests were not rerun in I31 and remain pending live validation; the preserved matrix.org live evidence and `v0.1.0` tag/blocked release-upload status are unchanged; `main`, `feat/local-signaling`, and remote sibling branches were not modified and PR #2 was not merged.
 
 ## OAuth refresh expiry policy fix validation (`feat/auth-refresh-fix`)
 
