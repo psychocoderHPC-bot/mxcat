@@ -701,6 +701,15 @@ impl EngineInner {
                         .await;
                 }
                 let persist = {
+                    // Serialize refresh persistence with speculative restore
+                    // installation and acceptance. Unlock/restore holds
+                    // `session_restore_lock` across the backend restore await,
+                    // so refresh cannot install new credentials while a restore
+                    // is about to replace or be judged against the live
+                    // generation. Lock order is session_restore_lock ->
+                    // credential_lock; the restore paths take credential_lock
+                    // only after this lock, so there is no inversion.
+                    let _restore = self.session_restore_lock.lock().await;
                     let _credential = self.credential_lock.lock().await;
                     let mut auth = self.auth.lock().expect("auth mutex poisoned");
                     let backend_session = self.backend.live_session();

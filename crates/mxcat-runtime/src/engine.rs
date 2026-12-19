@@ -526,7 +526,10 @@ pub struct EngineInner {
     pub(crate) credential_lock: CredentialLock,
     /// Serializes speculative restore attempts through backend installation,
     /// acceptance and rejection cleanup so a stale restore cannot overwrite a
-    /// newer accepted session.
+    /// newer accepted session, and serializes live refresh persistence with
+    /// restore installation so a refresh result cannot install credentials
+    /// against a session generation that a restore is replacing. Order this
+    /// lock before `credential_lock` when both are held (never the reverse).
     pub(crate) session_restore_lock: CredentialLock,
     pub(crate) refresh_wakeup: tokio::sync::Notify,
     pub(crate) verification_timeout_ms: u64,
@@ -1253,6 +1256,11 @@ impl EngineHandler for RuntimeEngine {
                             {
                                 auth.own_identity = Some(session.identity.clone());
                                 auth.own_session_generation = Some(session.generation);
+                                // Accepting the restored install advances the
+                                // credential epoch so a refresh that started
+                                // before this restore cannot persist credentials
+                                // obtained from the replaced session generation.
+                                auth.bump_credentials_epoch();
                                 (true, auth.credentials.is_some())
                             } else {
                                 if auth.credentials.is_none() {

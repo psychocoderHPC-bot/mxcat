@@ -3251,6 +3251,331 @@ async fn concurrent_duplicate_unlocks_keep_accepted_session_and_reject_noop() {
     fx.shutdown().await;
 }
 
+fn assert_live_session_and_credentials_coherent(fx: &SeededFixture) -> (String, InstalledSession) {
+    let stored = fx
+        .store
+        .load_credentials()
+        .expect("load credentials")
+        .expect("stored credentials");
+    let live = fx
+        .backend
+        .live_session()
+        .expect("stored credentials must have a live backend session");
+    assert_eq!(live.identity.user_id, stored.user_id);
+    assert_eq!(live.identity.device_id, stored.device_id);
+    assert_eq!(fx.backend.own_identity().as_ref(), Some(&live.identity));
+    (stored.access_token.expose().to_owned(), live)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_unlock_and_refresh_keep_credentials_and_backend_session_coherent() {
+    let mut fx =
+        start_seeded_fixture("unlock-refresh-live", ApprovalState::empty(), Vec::new()).await;
+    let initial = fx.backend.live_session().expect("startup live session");
+    assert_eq!(
+        assert_live_session_and_credentials_coherent(&fx).0,
+        "OLD-TOKEN"
+    );
+    let refresh_gate = fx.backend.block_next_refresh_session();
+    let restore_gate = fx.backend.block_next_restore_session();
+    fx.backend.push_refresh(RefreshOutcome::Refreshed {
+        confirmation: LoginConfirmation {
+            user_id: "@alice:example.org".into(),
+            device_id: "DEV1".into(),
+            is_guest: false,
+        },
+        credentials: refreshed_credentials("REFRESHED-TOKEN", 20),
+    });
+    let engine = fx.engine.clone();
+    let ctx = fx.context();
+    let refresh_task = tokio::spawn(async move { engine.refresh_session(&ctx).await });
+    assert!(
+        refresh_gate.wait_entered(Duration::from_secs(3)).await,
+        "refresh backend must pause"
+    );
+    let paths = fx.paths.clone();
+    let unlock_task = tokio::spawn(async move {
+        let mut client = ready_client(&paths).await;
+        client
+            .call(IpcRequest::Unlock {
+                passphrase: SecretText::new("passphrase"),
+            })
+            .await
+    });
+    assert!(
+        restore_gate.wait_entered(Duration::from_secs(3)).await,
+        "live unlock restore must pause while holding the restore section"
+    );
+
+    // Let the backend refresh finish and race its persistence against the
+    // restore awaiting in the backend. Persistence must queue behind the
+    // serialized restore section instead of installing C2 on live g1.
+    refresh_gate.release();
+    assert!(
+        fx.engine
+            .wait_for_session_restore_lock_waiter(Duration::from_secs(3))
+            .await,
+        "refresh persistence must wait for the in-flight restore section"
+    );
+    assert_eq!(
+        fx.store
+            .load_credentials()
+            .unwrap()
+            .expect("stored credentials")
+            .access_token
+            .expose(),
+        "OLD-TOKEN",
+        "refresh must not persist new credentials while restore is pending"
+    );
+    assert!(
+        !refresh_task.is_finished(),
+        "refresh must remain blocked until the restore section completes"
+    );
+
+    restore_gate.release();
+    let unlocked = unlock_task
+        .await
+        .expect("unlock join")
+        .expect("unlock accepted");
+    assert!(matches!(
+        unlocked,
+        IpcResult::Unlocked { user: Some(_), .. }
+    ));
+    let refreshed = refresh_task
+        .await
+        .expect("refresh join")
+        .expect("superseded refresh returns the current credentials");
+    assert_eq!(refreshed.access_token.expose(), "OLD-TOKEN");
+    let (token, live) = assert_live_session_and_credentials_coherent(&fx);
+    assert_eq!(token, "OLD-TOKEN");
+    assert!(live.generation > initial.generation);
+    assert_eq!(fx.backend.discard_calls(), 0);
+    assert_eq!(fx.backend.logout_calls(), 0);
+    assert!(!fx.engine.auth_refresh_status().is_terminal());
+    match fx
+        .client
+        .call(IpcRequest::Doctor {
+            network: false,
+            config_path: None,
+        })
+        .await
+        .expect("doctor")
+    {
+        IpcResult::Doctor { checks, .. } => {
+            let credentials = checks
+                .iter()
+                .find(|check| check.name == "credentials")
+                .expect("credentials check");
+            assert!(credentials.ok, "{credentials:?}");
+            let refresh = checks
+                .iter()
+                .find(|check| check.name == "auth_refresh")
+                .expect("auth_refresh check");
+            assert!(refresh.ok, "{refresh:?}");
+            let account = checks
+                .iter()
+                .find(|check| check.name == "account")
+                .expect("account check");
+            assert!(account.detail.contains("@alice:example.org"));
+        }
+        other => panic!("expected doctor, got {other:?}"),
+    }
+    match fx.client.call(IpcRequest::Devices).await.expect("devices") {
+        IpcResult::Devices { devices } => assert!(!devices.is_empty()),
+        other => panic!("expected devices, got {other:?}"),
+    }
+    fx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn persisted_refresh_before_live_unlock_keeps_new_credentials_with_session() {
+    let mut fx = start_seeded_fixture(
+        "refresh-then-live-unlock",
+        ApprovalState::empty(),
+        Vec::new(),
+    )
+    .await;
+    fx.backend.push_refresh(RefreshOutcome::Refreshed {
+        confirmation: LoginConfirmation {
+            user_id: "@alice:example.org".into(),
+            device_id: "DEV1".into(),
+            is_guest: false,
+        },
+        credentials: refreshed_credentials("REFRESHED-TOKEN", 20),
+    });
+    let refreshed = fx
+        .engine
+        .refresh_session(&fx.context())
+        .await
+        .expect("refresh persists on the live session");
+    assert_eq!(refreshed.access_token.expose(), "REFRESHED-TOKEN");
+    let live_before = fx
+        .backend
+        .live_session()
+        .expect("live session after refresh");
+    assert_eq!(
+        assert_live_session_and_credentials_coherent(&fx).0,
+        "REFRESHED-TOKEN"
+    );
+    let gate = fx.backend.block_next_restore_session();
+    let paths = fx.paths.clone();
+    let unlock_task = tokio::spawn(async move {
+        let mut client = ready_client(&paths).await;
+        client
+            .call(IpcRequest::Unlock {
+                passphrase: SecretText::new("passphrase"),
+            })
+            .await
+    });
+    assert!(gate.wait_entered(Duration::from_secs(3)).await);
+    gate.release();
+    let unlocked = unlock_task
+        .await
+        .expect("unlock join")
+        .expect("unlock accepted refreshed credentials");
+    assert!(matches!(
+        unlocked,
+        IpcResult::Unlocked { user: Some(_), .. }
+    ));
+    let (token, live) = assert_live_session_and_credentials_coherent(&fx);
+    assert_eq!(token, "REFRESHED-TOKEN");
+    assert!(live.generation > live_before.generation);
+    assert_eq!(fx.backend.discard_calls(), 0);
+    assert!(!fx.engine.auth_refresh_status().is_terminal());
+    match fx
+        .client
+        .call(IpcRequest::Doctor {
+            network: false,
+            config_path: None,
+        })
+        .await
+        .expect("doctor")
+    {
+        IpcResult::Doctor { checks, .. } => {
+            assert!(
+                checks
+                    .iter()
+                    .find(|check| check.name == "credentials")
+                    .is_some_and(|check| check.ok)
+            );
+            assert!(
+                checks
+                    .iter()
+                    .find(|check| check.name == "auth_refresh")
+                    .is_some_and(|check| check.ok)
+            );
+        }
+        other => panic!("expected doctor, got {other:?}"),
+    }
+    fx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blocked_refresh_persistence_and_live_unlock_logout_stay_fail_closed() {
+    let mut fx = start_seeded_fixture(
+        "unlock-refresh-logout-race",
+        ApprovalState::empty(),
+        Vec::new(),
+    )
+    .await;
+    assert_live_session_and_credentials_coherent(&fx);
+    let refresh_gate = fx.backend.block_next_refresh_session();
+    let restore_gate = fx.backend.block_next_restore_session();
+    fx.backend.push_refresh(RefreshOutcome::Refreshed {
+        confirmation: LoginConfirmation {
+            user_id: "@alice:example.org".into(),
+            device_id: "DEV1".into(),
+            is_guest: false,
+        },
+        credentials: refreshed_credentials("REFRESHED-TOKEN", 20),
+    });
+    let engine = fx.engine.clone();
+    let ctx = fx.context();
+    let refresh_task = tokio::spawn(async move { engine.refresh_session(&ctx).await });
+    assert!(refresh_gate.wait_entered(Duration::from_secs(3)).await);
+    let paths = fx.paths.clone();
+    let unlock_task = tokio::spawn(async move {
+        let mut client = ready_client(&paths).await;
+        client
+            .call(IpcRequest::Unlock {
+                passphrase: SecretText::new("passphrase"),
+            })
+            .await
+    });
+    assert!(restore_gate.wait_entered(Duration::from_secs(3)).await);
+    refresh_gate.release();
+    assert!(
+        fx.engine
+            .wait_for_session_restore_lock_waiter(Duration::from_secs(3))
+            .await,
+        "refresh persistence must wait for the in-flight restore section"
+    );
+
+    let logout = fx.client.call(IpcRequest::Logout).await.expect("logout");
+    assert!(matches!(logout, IpcResult::LoggedOut { .. }));
+    assert!(fx.store.load_credentials().unwrap().is_none());
+    restore_gate.release();
+    let unlock_error = unlock_task
+        .await
+        .expect("unlock join")
+        .expect_err("stale unlock must fail closed after logout");
+    assert_eq!(unlock_error.code, "LOGIN_REQUIRED");
+    let refresh_error = refresh_task
+        .await
+        .expect("refresh join")
+        .expect_err("blocked refresh must not persist after logout");
+    assert!(matches!(refresh_error, EngineError::LoginRequired(_)));
+    assert!(fx.store.load_credentials().unwrap().is_none());
+    assert!(
+        fx.store
+            .credentials_revoked_reason()
+            .expect("marker read")
+            .is_none()
+    );
+    assert!(fx.backend.live_session().is_none());
+    assert_eq!(
+        fx.backend.discard_calls(),
+        1,
+        "only the rejected speculative restore session is discarded"
+    );
+    assert_eq!(fx.backend.logout_calls(), 1);
+    assert!(
+        !fx.engine.auth_refresh_status().is_terminal(),
+        "logout leaves automatic refresh idle, not failed closed"
+    );
+    match fx
+        .client
+        .call(IpcRequest::Doctor {
+            network: false,
+            config_path: None,
+        })
+        .await
+        .expect("doctor")
+    {
+        IpcResult::Doctor { checks, .. } => {
+            let credentials = checks
+                .iter()
+                .find(|check| check.name == "credentials")
+                .expect("credentials check");
+            assert!(credentials.ok, "{credentials:?}");
+            assert!(credentials.detail.contains("not logged in"));
+            let refresh = checks
+                .iter()
+                .find(|check| check.name == "auth_refresh")
+                .expect("auth_refresh check");
+            assert!(refresh.ok, "{refresh:?}");
+        }
+        other => panic!("expected doctor, got {other:?}"),
+    }
+    let devices = fx
+        .client
+        .call(IpcRequest::Devices)
+        .await
+        .expect_err("session remains logged out");
+    assert_eq!(devices.code, "LOGIN_REQUIRED");
+    fx.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unlock_restore_does_not_overwrite_concurrent_same_device_login() {
     let mut fx = start_policy_fixture("unlock-same-device-login", false, true).await;
