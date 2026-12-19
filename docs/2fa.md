@@ -410,9 +410,13 @@ through the feature-gated CLI commands and runtime IPC.
    system clock or re-enroll after a rollback marker. Never widen the skew
    window automatically.
 7. **Lost or revoked Matrix device.** Existing Matrix account recovery and
-   device verification still apply; verify a new device in Element, approve it
-   on the peer and revoke the obsolete device. TOTP is an additional factor and
-   does not recover a Matrix account.
+   device verification still apply; signing in does not verify a new Matrix
+   device, and an own-profile `verified=true` line is a local self-view. Verify
+   one current Element session first when no verified device remains, verify
+   the new device in Element or with outgoing `mxcat verify --device`, approve
+   it on the peer and revoke the obsolete device; see
+   [Authentication](authentication.md). TOTP is an additional factor and does
+   not recover a Matrix account.
 
 Fixtures and expectation checks:
 `tests/2fa/runbook-fixtures.json` and

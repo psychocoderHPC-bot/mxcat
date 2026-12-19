@@ -51,6 +51,64 @@ curl --fail --silent --show-error http://127.0.0.1:8080/
 
 The expected body from the synthetic fixture is `mxcat-ok`. It serves one generated directory and is only for trying the forward; it is not a production service. Using `cargo run --release -- ...` instead of `./target/release/mxcat ...` is equivalent, for example `cargo run --release -- listen foo -p 4096`.
 
+## Adding a new device / Matrix verification
+
+`mxcat login` creates an independent Matrix device session for this installation. Login does not verify that device or the Matrix account. Verify the device through Matrix cross-signing before relying on it for `mxcat trust` or delegated approval.
+
+**Why `mxcat devices` can show your own device as `verified=true`:** the local profile applies an own-device compatibility rule. When the Matrix SDK marks the current session's own device as locally verified, mxcat records that own device as `verified=true` even if account cross-signing has not verified it. Other profiles and Element treat the device as a non-own device and require Matrix cross-signing verification, so they show it unverified (red in Element) until verification completes. Do not treat the own-profile line as account-wide verification. Only an existing verified Matrix client or cross-signed account state establishes that the device belongs to the account.
+
+See [Authentication and approval](docs/authentication.md) for the source-level explanation of `DeviceSummary.verified`, `cross_signed_by_owner`, and `verified_with_cross_signing`, and [Getting started](docs/getting-started.md) for the full walkthrough.
+
+### Before verifying: establish a verified Element session
+
+If the account is fresh or you deleted all old devices, no verified session may remain. Verify one current Element session first, then use that session to verify new mxcat devices:
+
+1. In Element, open **Device overview** (the client used in this workflow shows Device overview, not Settings -> Sessions) and open your current Element session details. Copy the **Device ID** from the current Element session, not the `mxcat` device entry.
+2. Complete verification for the current Element session using your security key, recovery phrase/key, or account password as offered by Element. If no verified device remains and these recovery steps cannot verify the session, reset cross-signing in Element, then verify the current session again. Do not verify mxcat devices while no verified active session exists.
+3. On each mxcat machine, run `./target/release/mxcat devices` and copy the new mxcat device ID and short fingerprint. Labels such as `mxcat@laptop` are display labels only; select devices by device ID.
+
+### Verify a new mxcat device
+
+Start verification from mxcat toward the verified Element session:
+
+```text
+./target/release/mxcat verify --device ELEMENT_DEVICE_ID
+```
+
+- `mxcat verify` starts an outgoing SAS request only. It does not accept verification requests initiated from Element. Start the request from mxcat and accept it in Element.
+- The target must be a verified device or an owner-cross-signed device of the same account. Find the target Device ID under Element's Device overview for the current Element session. The command rejects the current mxcat device and unknown devices, and denies unverified devices that are not owner-cross-signed with `VERIFICATION_DENIED`.
+- Run one SAS verification at a time. Starting parallel SAS requests cancels or replaces pending requests, which can close the Element popup. Let a cancelled or mismatched request finish before retrying.
+- When the symbols appear, compare the seven emoji and three decimal values on both clients. The CLI prints them to `/dev/tty` and asks `Matches the other device? [y/N]` with echo off. Only an explicit `y` or `yes` confirms. A missing controlling terminal fails closed with `VERIFICATION_INTERACTIVE_REQUIRED`; JSON output never contains SAS symbols or auto-confirms.
+- After verification succeeds, run `./target/release/mxcat devices` on each profile. Other profiles and Element should now report the device as Matrix-verified. Then approve peers with `mxcat trust --device DEVICE_ID` after comparing fingerprints locally.
+
+Device IDs identify devices, while labels are not authoritative. Profiles isolate local state, credentials, sockets, and jobs. Three profiles such as `listener`, `admin`, and `requester` are three separate Matrix devices on the same account, not three accounts. The encrypted profile store reads its passphrase from `/dev/tty` with echo off and requires the passphrase again after a daemon restart; an idle daemon exits after 60 seconds without jobs, so credentials and approvals persist while live sessions and jobs do not.
+
+### Delegated approval prerequisites (`request-access`)
+
+Delegated approval uses the same account and verified devices. Complete Matrix verification for every device first.
+
+- The requester must be Matrix-verified and must already trust the listener locally: run `mxcat trust --device LISTENER_ID` on the requester before `mxcat request-access --device LISTENER_ID`.
+- The listener does not need to pre-approve the requester. The enrollment event family accepts a verified same-account requester without prior mxcat approval, while the listener still requires an explicit approval decision before granting access.
+- To bootstrap a remote approver, on the listener designate a Matrix-verified admin device that the listener already trusts and directly approves: `mxcat trust --device ADMIN_ID` then `mxcat approver add --device ADMIN_ID`. Verify the admin is a directly approved local root; `approver add` rejects unverified or untrusted devices with `TRUST_REQUIRED`.
+- If no approver is configured on the listener, the listener itself becomes the approver and approves locally with `mxcat approvals` and `mxcat approve --request REQUEST_ID`. With configured approvers, a request sent to the listener is routed to a configured approver.
+- The requester must stay Matrix-verified through the decision. Approval rechecks the fresh requester listing, verification state, and key fingerprint; a reset or key change invalidates the request.
+- Requests expire after 120 seconds, allow one pending request per requester, cap pending requests at 16, and allow 5 requests per 60 seconds per requester. Requests are single-use.
+- Live enrollment delivery between real homeserver devices and a live `request-access`/approver run have not been recorded as passed. Keep the live-verified mutual local `mxcat trust --device DEVICE_ID` path on both peers while live delegated delivery remains unverified.
+
+### Device verification troubleshooting
+
+| Symptom | Cause | What to do |
+|---|---|---|
+| New device is red in Element or `verified=false` on another profile | Login did not verify the device; cross-signing verification is incomplete | Verify one existing Element session first, then run `mxcat verify --device ELEMENT_DEVICE_ID` from mxcat and compare symbols in Element. |
+| Own profile shows `verified=true`, Element or peers show `verified=false` | Own-profile self-view uses the own-device compatibility rule, not account-wide cross-signing | Ignore the own-profile `verified=true` line as proof of account verification; verify through Element/SAS and check another profile or Element. |
+| Element verification popup closes quickly, or requests cancel | Parallel SAS requests cancel or replace each other; a request also expires or was mismatched | Run one `mxcat verify` at a time, accept one request in Element, and retry only after the old request is cancelled or finished. |
+| `VERIFICATION_DENIED` | Target is unknown, the current mxcat device, unverified and not owner-cross-signed, or the peer denied/cancelled verification | Copy the current Element session Device ID from Device overview (not the mxcat entry), verify that Element session first, and start one outgoing request from mxcat. |
+| `TRUST_REQUIRED` | Device or approver is not Matrix-verified, not locally trusted, or the requester/listener approval prerequisite is missing | Verify the device, run `mxcat trust --device DEVICE_ID` on the local machine, and recheck approver/request-access prerequisites. Re-verify after a reset. |
+| Element shows Device overview only, with no Settings -> Sessions entry | The client exposes the current session under Device overview | Open Device overview, select the current Element session details, and copy its Device ID. |
+| Element-initiated verification never appears in mxcat | mxcat only starts outgoing SAS verification | Start from mxcat with `mxcat verify --device ELEMENT_DEVICE_ID` and accept in Element. |
+| Request expired or approvals list empty | Enrollment request lifetime is 120 seconds; rate limit is 5 per 60 seconds; only one pending request per requester | Retry with a fresh `mxcat request-access --device LISTENER_ID` after confirming verification and trust. |
+| Passphrase prompt repeats or command says `STORE_LOCKED` | The daemon exited after 60 idle seconds or the profile store is locked | Run a command with a controlling terminal and enter the profile passphrase on `/dev/tty`; credentials and approvals remain stored. |
+
 ## Current status and limitations
 
 **Implemented in this repository snapshot:**

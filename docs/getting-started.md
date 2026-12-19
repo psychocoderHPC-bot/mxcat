@@ -34,9 +34,17 @@ cargo build --release --locked -p mxcat-cli --bin mxcat
 
 The binary is `./target/release/mxcat`. You can copy it to a directory on your `PATH`, or invoke it by path. No published release binary, archive, package, or tag exists yet.
 
-## First login and device verification
+## Adding a new device / Matrix verification
 
-Complete these steps on both machines before trusting each other. Keep an existing verified Matrix client available from the same account. Device-code login and Element SAS verification were exercised live on matrix.org between `hal` and `fwk394`; browser PKCE and live auth-metadata fallback remain untested. See [Testing and verification](testing.md#live-matrix-and-turn-relay-test-evidence) for the recorded live evidence.
+Complete these steps on both machines before trusting each other. Logging in creates an unverified Matrix device session; login does not verify the device or the account. Keep an existing verified Matrix client available from the same account. Device-code login and Element SAS verification were exercised live on matrix.org between `hal` and `fwk394`; browser PKCE and live auth-metadata fallback remain untested. See [Testing and verification](testing.md#live-matrix-and-turn-relay-test-evidence) for the recorded live evidence.
+
+### Before verifying: establish a verified Element session
+
+If the account is fresh or all old devices were deleted, no verified session may remain. Verify one current Element session first:
+
+1. In Element, open **Device overview** (in the client used for this workflow, Device overview is the available view; Settings -> Sessions is not shown) and open the current Element session details. Copy the **Device ID** of that Element session, not the `mxcat` device entry. Element also lists new mxcat devices as unverified (red).
+2. Verify the current Element session using the security key, recovery phrase/key, or account password offered by Element. If no verified device remains and those steps cannot verify the session, reset cross-signing in Element and verify the current session again.
+3. Do not verify new mxcat devices until one existing Element session is verified. Do not treat a freshly logged-in session as verified.
 
 ### Sign in and select a login method
 
@@ -56,7 +64,11 @@ On success, the confirmed account, device ID, homeserver, and serialized SDK OAu
 
 ### Verify the new device
 
-Signing in creates a Matrix device session but does not mark it verified. Open an existing verified Matrix client such as Element and complete cross-signing device verification for the new mxcat device using the supported emoji/decimal SAS or QR flow. You can start the SAS request from mxcat with `./target/release/mxcat verify --device ELEMENT_DEVICE_ID` (the device ID of the existing verified client), then accept it in Element; compare both sets of verification symbols locally. The CLI never auto-confirms, and no SAS symbols are written to JSON output. Owner-cross-signed targets such as an Element session are allowed as SAS targets while trust and approval still require full verification. An unexpected request, mismatched code, cancellation, or expiry leaves the device unauthorized.
+Signing in creates a Matrix device session but does not mark it verified. Open an existing verified Matrix client such as Element and complete cross-signing device verification for the new mxcat device using the supported emoji/decimal SAS or QR flow. You can start one SAS request from mxcat with `./target/release/mxcat verify --device ELEMENT_DEVICE_ID` (the Device ID of the current verified Element session from Device overview), then accept it in Element and compare both sets of verification symbols locally. `mxcat verify` starts an outgoing request only; it does not accept Element-initiated verification requests. The target must be Matrix-verified or owner-cross-signed by the account owner; unknown, current, and unverified non-cross-signed targets are rejected (`VERIFICATION_DENIED` for the last case). Owner-cross-signed targets such as an Element session are allowed as SAS targets while trust and approval still require full verification.
+
+Run one SAS request at a time. Starting parallel SAS requests cancels or replaces pending requests and can close the Element popup; retry only after the cancelled or mismatched attempt ends. The CLI writes the seven emoji and three decimal values to `/dev/tty` (never JSON output), prompts `Matches the other device? [y/N]` with echo off, and never auto-confirms; only an explicit `y` or `yes` confirms. A missing controlling terminal fails closed with `VERIFICATION_INTERACTIVE_REQUIRED`. An unexpected request, mismatched code, cancellation, expiry, or timeout leaves the device unauthorized.
+
+**Why your own profile may show `verified=true`:** `mxcat` computes directory verification as `(verified_with_cross_signing && cross_signed_by_owner) || (is_own && is_verified)`. The Matrix SDK marks the current session's own device locally trusted, so its own profile can show `verified=true` even before account cross-signing verifies the device. Other profiles and Element see it as non-own and require full cross-signing trust, so they show `verified=false` and Element shows the device red until verification succeeds. Do not treat the own-profile `verified=true` line as account-wide verification; confirm with another profile or Element. `cross_signed_by_owner` is tracked separately and never grants trust or approval. See [Authentication](authentication.md#adding-a-new-device--matrix-verification) for the source-level explanation.
 
 Then inspect the local device ID, label, verification, approval, and short fingerprint:
 
@@ -64,7 +76,7 @@ Then inspect the local device ID, label, verification, approval, and short finge
 ./target/release/mxcat devices
 ```
 
-Run this on both machines. If the profile store was locked after a daemon restart, the command prompts for the passphrase on `/dev/tty`, unlocks the profile, and restores the stored Matrix session before listing devices. Copy the device ID from Machine B to use on Machine A, and the device ID from Machine A to use on Machine B. Display names such as `mxcat@laptop` are labels only and never select a peer.
+Run this on both machines. If the profile store was locked after a daemon restart, the command prompts for the passphrase on `/dev/tty`, unlocks the profile, and restores the stored Matrix session before listing devices. Copy the device ID from Machine B to use on Machine A, and the device ID from Machine A to use on Machine B. Display names such as `mxcat@laptop` are labels only and never select a peer. Profiles isolate local state and jobs; three profiles such as `listener`, `admin`, and `requester` on one account are three Matrix devices, not three accounts. An idle daemon exits after 60 seconds without jobs; credentials and approvals persist, while live sessions and jobs do not.
 
 Optional diagnostics before network use:
 
@@ -91,20 +103,31 @@ Compare the displayed fingerprint locally before confirming the device ID. `mxca
 
 ### Delegated approval from a trusted mxcat device
 
-The approver/request/approve/deny command model, enrollment state, bounded pending requests, rate limits, challenge/phrase generation, expiry, approve/deny logic, encrypted enrollment transport, and remote approver flow are implemented and covered by loopback/mock tests. The production backend sends and receives enrollment events over single-recipient encrypted to-device messages with authenticated sender user/key/verification, recipient, deduplication, and schema checks; a verified same-account device may send a rate-limited enrollment request without prior approval, while the engine enforces approver authority, challenge binding, expiry, single-use semantics, and decisions. It fails closed without an attached live session. Live delivery between real homeserver devices, SDK recipient-failure behavior, and live-gated tests remain unverified, so keep local `mxcat trust` on both peers until live behavior is validated. Enrollment, approval, denial, approver add/remove, revocation, expiry, and cancellation decisions append to private `audit.json` in the profile state directory (schema-versioned, atomically written, capped at 512 records, identifiers/timestamps/decision labels only; no secrets, tokens, keys, SDP, or payloads).
+The approver/request/approve/deny command model, enrollment state, bounded pending requests, rate limits, challenge/phrase generation, expiry, approve/deny logic, encrypted enrollment transport, and remote approver flow are implemented and covered by loopback/mock tests. The production backend sends and receives enrollment events over single-recipient encrypted to-device messages with authenticated sender user/key/verification, recipient, deduplication, and schema checks; a verified same-account device may send a rate-limited enrollment request without prior approval, while the engine enforces approver authority, challenge binding, expiry, single-use semantics, and decisions. It fails closed without an attached live session. All devices must be logged in to the same Matrix account and Matrix-verified; three profiles such as `listener`, `admin`, and `requester` are three devices on that account, not three accounts.
+
+Prerequisites and approval routing:
+
+- The requester must be Matrix-verified and must locally trust the listener (`mxcat trust --device LISTENER_ID` on the requester) before `mxcat request-access --device LISTENER_ID`. The listener does not need to pre-approve the requester; the verified same-account enrollment exception delivers the request, and access is granted only after explicit approval.
+- To bootstrap a remote approver, on the listener trust a Matrix-verified admin device locally and add it as approver: `mxcat trust --device ADMIN_ID` then `mxcat approver add --device ADMIN_ID`. `approver add` requires a verified, directly approved local root; unverified or untrusted admin devices fail with `TRUST_REQUIRED`.
+- If no approver is configured on the listener, the listener itself becomes the approver and approves locally (`mxcat approvals`, `mxcat approve --request REQUEST_ID`). If approvers are configured, a request sent to the listener is routed to a configured approver.
+- The requester must stay Matrix-verified through the approval decision; approval rechecks the fresh requester listing, verification state, and key fingerprint. Requests expire after 120 seconds, allow one pending request per requester, cap pending requests at 16, allow 5 requests per 60 seconds per requester, and are single-use.
+- Live delivery between real homeserver devices, SDK recipient-failure behavior, and live-gated tests remain unverified. A live `request-access`/approver run between real devices has not been recorded as passed, so keep the live-verified local `mxcat trust` path on both peers until live behavior is validated. Enrollment, approval, denial, approver add/remove, revocation, expiry, and cancellation decisions append to private `audit.json` in the profile state directory (schema-versioned, atomically written, capped at 512 records, identifiers/timestamps/decision labels only; no secrets, tokens, keys, SDP, or payloads).
 
 ```bash
-# On the listener or another admin machine: designate an already trusted,
-# Matrix-verified device as approver and inspect configured approvers.
+# On the listener: designate a Matrix-verified, locally trusted admin device
+# as approver and inspect configured approvers.
+./target/release/mxcat trust --device ADMIN_ID
 ./target/release/mxcat approver add --device ADMIN_ID
 ./target/release/mxcat approver list
 
-# Later on the new machine, after Matrix login and verification.
+# On the new machine, after Matrix login and verification: trust the listener
+# locally, then request delegated access from it.
 ./target/release/mxcat devices
-./target/release/mxcat trust --device WORK_ID
-./target/release/mxcat request-access --device WORK_ID
+./target/release/mxcat trust --device LISTENER_ID
+./target/release/mxcat request-access --device LISTENER_ID
 
-# On the trusted ADMIN device: list and decide pending requests.
+# On the configured ADMIN device, or on the listener when no approver is
+# configured: list and decide pending requests.
 ./target/release/mxcat approvals
 ./target/release/mxcat approve --request REQUEST_ID
 # Or decline.
@@ -206,11 +229,11 @@ Example user units are in `examples/systemd/` and documented in [systemd user un
 
 ## Switching and reusing machines
 
-- Reinstalling mxcat creates a new Matrix device ID and keys. Verify the new device in Element, approve it on the peer with `mxcat trust` or delegated approval over the wired encrypted transport (live delivery pending), then revoke the obsolete device with `mxcat revoke --device OLD_ID`.
+- Reinstalling mxcat creates a new Matrix device ID and keys. Verify the new device in Element (if no verified session remains, verify one current Element session from Device overview first), approve it on the peer with `mxcat trust` or delegated approval over the wired encrypted transport (live delivery pending), then revoke the obsolete device with `mxcat revoke --device OLD_ID`.
 - The old service name can then be reused without recovering a separate service secret; service names select forwarding rules and carry no authority.
 - When you switch client machines, expect a fresh handshake and reopen application sessions. Active TCP streams are not migrated.
 - If a Matrix verification reset or peer key change occurs, local approvals for that peer are removed and fresh verification and approval are required.
-- Keep one profile per account state; `--profile NAME` isolates sockets, storage, trust, and jobs. A running daemon owns its profile identity, and attaching another account or state directory to a live profile is rejected.
+- Keep one profile per account state; `--profile NAME` isolates sockets, storage, trust, and jobs. Multiple profiles on one Matrix account are separate Matrix devices, not separate accounts. A running daemon owns its profile identity, and attaching another account or state directory to a live profile is rejected.
 
 ## Recovery and revocation
 
@@ -219,7 +242,7 @@ Example user units are in `examples/systemd/` and documented in [systemd user un
 - `mxcat logout` erases local Matrix credentials for the profile, tries server logout, cancels jobs, and reports if remote invalidation was incomplete. It does not delete the SDK crypto store.
 - Unlocking a restarted profile requires the profile store passphrase on `/dev/tty`. A wrong passphrase fails with `STORE_UNLOCK_FAILED` (exit 3) and leaves the store locked; there is no plaintext fallback and no OS keyring backend. Run `mxcat doctor` to inspect store permissions and profile checks.
 - If the privacy guard poisons the session after a disallowed sync response, sync and new admissions stop and live operations fail until you discard the profile state (including the SDK store) and log in with a fresh store, preferably on a dedicated account without rooms.
-- If every verified session and recovery material are lost, recovery depends on the account provider's Matrix recovery procedure. Losing every approver leaves local approval possible on a machine you control, but a newly logged-in session alone cannot silently recover administrative access to an unattended listener.
+- If every verified session and recovery material are lost, recovery depends on the account provider's Matrix recovery procedure. When no verified device remains, verify one current Element session first (Device overview current session details with security key/recovery/password, or reset cross-signing), then verify new mxcat devices. Losing every approver leaves local approval possible on a machine you control, but a newly logged-in session alone cannot silently recover administrative access to an unattended listener.
 - If a machine was lost while holding an active session, revoke its Matrix device and mxcat approval. The listener also releases a dead session by the lease timeout (default 120 seconds) while running.
 
 ## Troubleshooting
@@ -228,7 +251,15 @@ Example user units are in `examples/systemd/` and documented in [systemd user un
 |---|---|---|
 | Unsupported login (`LOGIN_UNSUPPORTED`) | Homeserver advertises neither OAuth device authorization nor browser PKCE, advertises only legacy SSO, or the PKCE loopback callback could not bind | Read the diagnostic. Legacy SSO is unavailable in this build and the CLI does not scrape passwords, paste tokens, or copy an Element session token. Use a homeserver/account with device authorization or browser PKCE, or use a client that provides SSO. |
 | Homeserver URL error | `--homeserver` is not HTTPS, contains credentials/query/fragment, or its host is not the Matrix server-name host or a subdomain beneath it | Pass a clean HTTPS base URL whose host belongs to the account's server-name domain. A valid override skips well-known and is checked against the effective SDK homeserver. |
-| Missing trust or exit status 3 | Peer device is unverified, not approved for mxcat, or the approval was revoked after a key change | Run `mxcat devices` on both machines, verify the new device in Element, compare fingerprints, and run `mxcat trust --device ID` on each side. Re-approve after any reset. |
+| Missing trust or exit status 3 | Peer device is unverified, not approved for mxcat, or the approval was revoked after a key change | Run `mxcat devices` on both machines, verify the new device through the existing Element session or `mxcat verify --device ELEMENT_DEVICE_ID`, compare fingerprints, and run `mxcat trust --device ID` on each side. Re-approve after any reset. |
+| New device is red in Element or `verified=false` in another profile | Login created an unverified Matrix device; cross-signing verification is incomplete | Verify one current Element session first (Device overview, current session details, security key/recovery/password, or reset cross-signing if none), then verify the mxcat device with one outgoing SAS request. |
+| Own profile shows `verified=true` but Element or another profile shows `verified=false` | Own-profile self-view uses the own-device compatibility rule, not account-wide cross-signing | Treat the own-profile line as a local view only; complete Matrix verification and confirm in Element or another profile. |
+| Element verification popup closes quickly or requests cancel | Parallel SAS verification requests cancel or replace each other; a request also expires or was mismatched | Run one `mxcat verify --device ELEMENT_DEVICE_ID` at a time and accept one request in Element; retry only after the old attempt is cancelled or finished. |
+| `VERIFICATION_DENIED` | Target device is unknown, the current mxcat device, unverified and not owner-cross-signed, or the peer denied/cancelled verification | Copy the current Element session Device ID from Device overview (not the mxcat device details), verify that Element session first, and start one outgoing request from mxcat. `mxcat` does not accept Element-initiated verification requests. |
+| `TRUST_REQUIRED` | Device is not Matrix-verified, not locally trusted, or an approver/request-access prerequisite is missing | Verify the device, run `mxcat trust --device ID` on the local machine, and check the delegated approval prerequisites: requester verified and trusting the listener, approver verified and directly approved locally, requester still verified at decision time. |
+| Element shows Device overview but no Settings -> Sessions | The client exposes the current session under Device overview | Open Device overview, select current session details, and copy the Element session Device ID. |
+| Enrollment request expired or approvals list empty | Request expiry is 120 seconds; one pending request per requester; 5 per 60 seconds; pending cap 16 | Recheck verification and local trust, then send a fresh `mxcat request-access --device LISTENER_ID`. A live `request-access` run is not yet recorded as passed; local mutual `mxcat trust` remains the verified fallback. |
+| Repeated passphrase prompt or `STORE_LOCKED` | Daemon exited after 60 idle seconds without jobs, or the profile store is locked | Run a command with a controlling terminal and enter the profile passphrase on `/dev/tty`; credentials and approvals persist but live jobs and sessions do not. |
 | Ambiguous service name or exit status 5 | Several verified listeners advertise the name, or a client selection is missing | Run `mxcat discover foo` and read the device IDs, then use `mxcat connect foo --device WORK_ID`. Pin the device for sensitive services. Duplicate names on one daemon are rejected. |
 | Stale devices or old name conflict | Reinstall created a new device ID and keys, or a lost device is still approved | Verify and approve the new device, then `mxcat revoke --device OLD_ID`. Reuse the service name after the obsolete approval is gone. Display names are labels and require confirmation. |
 | Busy lease or exit status 6 | Exclusive listener already has an active or negotiating session, or the queue deadline expired | Wait with `mxcat connect foo --wait 150s`, enable `--multi --max-clients N` on the listener for independent clients, or stop the old job. A crashed owner releases after the lease timeout; forced takeover is not supported. |
@@ -239,7 +270,7 @@ Example user units are in `examples/systemd/` and documented in [systemd user un
 | Browser origin or Host failures | The application rejects `http://127.0.0.1:8080` because its redirects, origin allowlist, cookies, or certificate names assume another port or hostname | Try the same port on both ends, configure the application's supported origin or redirect settings, and use application TLS with a matching verified hostname for sensitive services. Do not disable browser protections or relax CORS globally. |
 | Locked store, wrong passphrase, or storage failure | The profile store is locked after restart, the passphrase was wrong, `/dev/tty` is unavailable, or private permissions are unsafe | Run a command that prompts for the passphrase on `/dev/tty`, enter the correct passphrase, and fix ownership/permissions: directories `0700`, files `0600`, no symlinks. There is no keyring or plaintext fallback. `mxcat doctor` reports a locked store as failed until unlocked; a wrong passphrase returns `STORE_UNLOCK_FAILED`. |
 | Login succeeds but discovery gets no reply | Peer is offline, untrusted, unreachable, or its listener stopped | Live Matrix discovery was verified between two approved hosts; a missing reply still does not prove which cause applies. Check both machines with `mxcat status`, verify trust, confirm the listener is running with the same profile and account, and retry. `mxcat doctor --network` only probes the homeserver through a live session; it does not probe STUN/TURN. |
-| Delegated approval request or approval fails | No attached live Matrix session, approver/requester not trusted or verified, request expired or rate-limited, sender/key rejected, or live homeserver delivery unverified | Confirm both machines are logged in with the same account, verification and local trust are current, and the request is still pending via `mxcat approvals`; check `mxcat approver list` and `audit.json`. Mutual local `mxcat trust --device ID` is the live-verified fallback while delegated enrollment delivery remains pending live verification. |
+| Delegated approval request or approval fails | No attached live Matrix session, requester not verified or not trusting the listener locally, approver not verified or not directly approved locally, request expired or rate-limited, sender/key rejected, or live homeserver delivery unverified | Confirm all profiles are logged in to the same account as separate devices, requester verification and local trust of the listener are current, the approver is verified and directly approved locally (or no approver is configured so the listener self-approves), and the request is still pending via `mxcat approvals`; check `mxcat approver list` and `audit.json`. Live `request-access` delivery has not been recorded as passed; mutual local `mxcat trust --device ID` is the live-verified fallback. |
 | Privacy violation or poisoned sync | Homeserver returned room, presence, or account-data content contrary to the filter, or the stored session contains room content | The session stops sync and admissions; discard the profile state including the SDK store and log in with a fresh store, preferably on a dedicated account without rooms. `mxcat logout` alone does not delete the SDK store. |
 | Service target fails after restart | Listener-side DNS name moved to a new container address, target is denied by address policy, or target is down | Inspect local-only diagnostics on the listener, fix the service, and restart the listener so DNS resolves and validates a new pinned generation. Remote clients see generic stream errors. |
 
