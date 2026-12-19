@@ -551,10 +551,10 @@ Validation ran on `fwk394` (Rust 1.100.1 and 1.96.0, isolated `/tmp/mxcat-i29-*`
 | `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` | passed after fixing three CLI adaptation lints (too_many_arguments, two bool_assert_comparison) and rerunning; 2 s warm |
 | `cargo fmt --all -- --check` | passed; 2 s |
 | `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked` | passed; 4 s warm |
-| `reuse lint` | passed; 357/357 files MPL-2.0 |
+| `reuse lint` | passed; 348/348 files MPL-2.0 |
 | `cargo deny check` (root and `fuzz/`) | passed; advisories, bans, licenses, sources ok (2 s / 1 s) |
 | `bash scripts/check-docs.sh` | passed; 23 Markdown files, 33 metadata files (design-doc cross-check skipped as before) |
-| gitleaks 8.30.1 `dir --no-banner --redact --exit-code 1 .` | passed; 0 leaks (~7.10 MB scanned, 1.04 s) |
+| gitleaks 8.30.1 `dir --no-banner --redact --exit-code 1 .` | passed; 0 leaks (~7.02 MB scanned, 1.0 s) |
 | `cargo +1.96.0 check --workspace --all-features --locked` | passed; 71 s fresh `/tmp/mxcat-i29-target-196` |
 | Android metadata gating | passed; host all-features 569 packages/nodes, default 530 without `keyring`, Android-filtered all-features 485 without `keyring`, `zbus`, `secret-service`, `zbus-secret-service-keyring-store`, `mdns-sd` and with `mxcat-totp`, `totp-rs`, `qrcode`, `argon2`, `chacha20poly1305`, `nix`; max `rust_version` 1.96; `matrix-sdk` E2E/SQLite/bundled-sqlite/rustls-aws-lc-rs/send-custom-to-device features enabled without automatic-room-key-forwarding; direct `mxcat-totp` dependency versions match `Cargo.toml`. |
 | `git diff --check` / `git status --porcelain` | passed / clean after removing untracked `__pycache__`; no flakes or targeted reruns required after the clippy fix (workspace and CLI suites rerun clean). |
