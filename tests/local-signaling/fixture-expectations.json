@@ -1,0 +1,83 @@
+{
+  "fixture_version": 1,
+  "ca": {
+    "common_name": "mxcat disposable test CA",
+    "rogue_common_name": "mxcat rogue test CA",
+    "validity_days": 1,
+    "directory_mode": "0700",
+    "key_mode": "0600",
+    "ca_key_must_be_absent": true
+  },
+  "roles": {
+    "listener": {
+      "san": "listener.mxcat.test",
+      "extended_key_usage": "serverAuth",
+      "peer_names": ["connector.mxcat.test"],
+      "identity_files": ["ca.pem", "cert.pem", "key.pem", "peer-name"]
+    },
+    "connector": {
+      "san": "connector.mxcat.test",
+      "extended_key_usage": "clientAuth",
+      "peer_names": ["listener.mxcat.test"],
+      "identity_files": ["ca.pem", "cert.pem", "key.pem", "peer-name"]
+    }
+  },
+  "additional_client_pattern": {
+    "role_directory": "connector<N>",
+    "san": "connector<N>.mxcat.test",
+    "extended_key_usage": "clientAuth",
+    "peer_names": ["listener.mxcat.test"],
+    "listener_peer_name_appended": true
+  },
+  "negative_cases": {
+    "wrong-ca": {
+      "identity": "negative/wrong-ca/connector",
+      "expected_openssl_failure": "untrusted issuer",
+      "expected_mtls_failure": true
+    },
+    "wrong-role-server-as-client": {
+      "identity": "negative/wrong-role/server-as-client/connector",
+      "expected_openssl_failure": "wrong extended key usage",
+      "expected_mtls_failure": true
+    },
+    "wrong-role-client-as-server": {
+      "identity": "negative/wrong-role/client-as-server/listener",
+      "expected_openssl_failure": "wrong extended key usage",
+      "expected_mtls_failure": true
+    },
+    "wrong-san": {
+      "identity": "negative/wrong-san/connector",
+      "san": "rogue.mxcat.test",
+      "expected_openssl_failure": "hostname mismatch",
+      "expected_mtls_failure": true
+    },
+    "expired": {
+      "identity": "negative/expired/connector",
+      "validity": "2024-01-01/2024-01-02",
+      "expected_openssl_failure": "expired certificate",
+      "expected_mtls_failure": true
+    },
+    "missing-cert": {
+      "identity": "negative/missing-cert/connector",
+      "missing_file": "cert.pem",
+      "expected_mtls_failure": true
+    }
+  },
+  "synthetic_service": {
+    "name": "foo",
+    "listener_target_port": 18080,
+    "listener_signal_bind": "127.0.0.1:19000",
+    "connector_bind": "127.0.0.1:28080"
+  },
+  "synthetic_lab": {
+    "listener_signal": "10.77.0.1:19000",
+    "connector_signal_peer": "10.77.0.1:19000",
+    "connector_signal_interface": "csig0",
+    "listener_signal_interface": "sig0",
+    "target": "10.77.1.2:18080",
+    "listener_target": "10.77.1.1",
+    "connector_bind": "10.77.2.1:28080",
+    "allowed_source": "10.77.2.2/32",
+    "denied_source": "10.77.2.3/29"
+  }
+}

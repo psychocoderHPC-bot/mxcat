@@ -1,0 +1,156 @@
+<!--
+SPDX-FileCopyrightText: 2026 mxcat contributors
+SPDX-License-Identifier: MPL-2.0
+-->
+
+# Local signaling test infrastructure
+
+This directory contains disposable fixtures, self-checks, and the structured
+test-matrix runner for the local (Matrix-free) signaling work described in
+`signaling.md` and
+[`docs/local-signaling.md`](../../docs/local-signaling.md). The production
+crates `mxcat-core`, `mxcat-protocol`, `mxcat-local`, and `mxcat-rtc` own the
+implemented transport, identity, framing, and RTC policy APIs. The `mxcat-cli`
+and `mxcat-runtime` local signaling integration is a separate workstream; CLI
+cases in the matrix report SKIP with an explicit reason until that integration
+lands.
+
+No private keys, certificates, or credentials are stored in this repository.
+The fixture generator creates everything at runtime under a private temporary
+directory outside the repository and removes the CA private key after issuing
+one-day certificates.
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `generate-fixture.sh` | Create the disposable CA, listener/connector identities, optional extra clients, and negative identities using OpenSSL 3. |
+| `cleanup-fixture.sh` | Remove only a directory carrying the generated disposable-fixture marker. |
+| `fixture-selftest.py` | Validate permissions, one-day certificate lifetime, SAN/EKU, peer-name files, CA key removal, loopback mTLS with ALPN `mxcat-signal/1`, negative identities, and cleanup. |
+| `fixture-expectations.json` | Sanitized role names, expected modes, synthetic service/lab addresses, and negative-case expectations. |
+| `a1_tcp_preflight.py` | Runbook A1 OS TCP preflight from signaling.md section 6. |
+| `feature-off-rejection.py` | Run local signaling commands against a default feature-off binary and assert rejection before daemon sockets, credentials, or Matrix state. |
+| `mdns_preflight.py` | Read-only mDNS socket/interface/Avahi availability preflight. |
+| `run_matrix.py` | Run the structured plan and emit PASS/FAIL/SKIP with binary revision, feature set, OS, and tool versions. |
+| `test-matrix.json` | Structured mapping of A1/A2, L01-L24, B1-B7, C1-C6, and infrastructure checks with exact syntax and skip rules. |
+
+The wrapper [`scripts/local-signaling-matrix.sh`](../../scripts/local-signaling-matrix.sh)
+invokes `run_matrix.py` from the repository root.
+
+## Fixture usage
+
+Create a disposable lab outside the repository:
+
+```bash
+tests/local-signaling/generate-fixture.sh --out /tmp/mxcat-local-lab
+export LAB=/tmp/mxcat-local-lab
+```
+
+The generated tree contains `listener/`, `connector/`, optionally
+`connector2/` with `--clients 2`, and `negative/` identities for wrong CA,
+wrong role, wrong SAN, expired certificate, and missing certificate. Direct
+signaling consumes the identity directory names `ca.pem`, `cert.pem`,
+`key.pem`, and `peer-name` (for example `listener/peer-name` contains
+`connector.mxcat.test`, and `connector/peer-name` contains
+`listener.mxcat.test`). Directory modes are `0700` and private keys are
+`0600`.
+
+Run the fixture self-check:
+
+```bash
+tests/local-signaling/fixture-selftest.py --out /tmp/mxcat-fixture-result.json
+tests/local-signaling/fixture-selftest.py --clients 2
+```
+
+Remove the fixture when finished:
+
+```bash
+tests/local-signaling/cleanup-fixture.sh "$LAB"
+```
+
+`cleanup-fixture.sh` refuses symlinks, the repository root, paths inside the
+repository, and directories without the disposable-fixture marker.
+
+## A1 and feature-off checks
+
+```bash
+python3 tests/local-signaling/a1_tcp_preflight.py
+python3 tests/local-signaling/feature-off-rejection.py \
+  --bin ./target/debug/mxcat \
+  --out /tmp/mxcat-feature-off.json
+```
+
+The A1 preflight needs only Python 3 and loopback aliases `127.0.0.2` and
+`127.0.0.3`. The feature-off harness creates a fresh private `HOME`,
+`XDG_RUNTIME_DIR`, `XDG_STATE_HOME`, and `XDG_CONFIG_HOME` per case and
+checks that no `daemon.sock`, `credentials.enc`, or approval file appears.
+
+## Direct loopback and mDNS checks
+
+After the local signaling CLI/runtime integration provides the
+`--signaling` options from signaling.md section 3, build a feature-on binary
+and run the direct loopback suite:
+
+```bash
+cargo build -p mxcat-cli --features local-signaling --locked --offline --bin mxcat
+scripts/local-signaling-matrix.sh --suite direct --bin ./target/debug/mxcat \
+  --bin-off ./target/debug/mxcat-default --require-cli
+```
+
+The direct harness starts a counting loopback target, launches a direct
+listener on `127.0.0.1:0`, reads the assigned signaling port from
+`status --json`, runs authenticated discovery with a separate connector
+profile, checks negative identities, verifies that reservation without
+`--ice-interface` returns `ICE_INTERFACE_REQUIRED`, and verifies that
+discovery does not reserve the exclusive slot. It asserts zero target
+connections and zero Matrix credential files.
+
+The mDNS job runs `mdns_preflight.py` first and executes the smoke only on a
+host with an eligible multicast-capable private IPv4 interface, a usable UDP
+5353 multicast socket, and no unverified Avahi scope conflict. Otherwise it
+reports SKIP with the preflight reason. Loopback socket multicast can be
+feasible while mxcat mDNS still requires an eligible private interface.
+
+Until the CLI/runtime work merges, direct and mDNS CLI cases return SKIP with
+the reason `local-signaling CLI/runtime integration pending`; fixture, A1, and
+feature-off checks still execute.
+
+## Test-matrix runner
+
+List or dry-run the plan:
+
+```bash
+scripts/local-signaling-matrix.sh --list --suite loopback
+scripts/local-signaling-matrix.sh --dry-run --suite all
+```
+
+Suites are `base`, `feature-off`, `direct`, `loopback`, `mdns`, `netns`,
+`podman`, and `all`. Select individual cases with repeated `--case ID`; `B`
+and `C` expand their runbook entries.
+
+```bash
+scripts/local-signaling-matrix.sh --suite base --out /tmp/mxcat-matrix-base.json
+```
+
+JSON output records `binary_revision`, `feature_set`, `os`, `tool_versions`,
+the host capability facts, and one entry per case with `status` (`PASS`,
+`FAIL`, or `SKIP`), reason, syntax, and sanitized evidence. The runner never
+records private keys, raw SDP, credentials, or application traffic.
+
+Runbook B (network namespaces) and Runbook C (rootless Podman) require
+isolated, disposable runners. By default their cases SKIP with an explicit
+reason. On a capable runner, set `MXCAT_RUN_LOCAL_SIGNALING_NETNS=1` or pass
+`--enable-privileged`, or set `MXCAT_RUN_LOCAL_SIGNALING_PODMAN=1` or pass
+`--enable-podman`; the runner still checks prerequisites and records explicit
+SKIP when privileges, tools, pinned image digests, or final CLI integration
+are missing. This infrastructure does not run privileged namespace or
+container provisioning on an ordinary shared runner.
+
+## Test cleanup
+
+The fixture generator refuses paths inside the repository and non-empty
+targets. Tests create per-peer profile directories under a private temporary
+root, terminate child process groups, stop jobs, and remove the fixture and
+temporary root on completion. Use `--keep-temp` only for local debugging and
+inspect the path before disposing of it. No generated material belongs in a
+commit or CI artifact.

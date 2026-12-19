@@ -1,0 +1,690 @@
+{
+  "schema": 1,
+  "source_spec": "signaling.md (companion to mxcat-design.md 2.2)",
+  "status_values": {
+    "PASS": "assertion executed and succeeded",
+    "FAIL": "assertion executed and failed; available runner with failing assertion",
+    "SKIP": "not executed with explicit reason such as missing privilege, tooling, socket, or pending CLI/runtime integration"
+  },
+  "reporting": {
+    "required_fields": ["case", "status", "reason", "binary_revision", "feature_set", "os", "tool_versions"],
+    "artifact_policy": "sanitized JSON only; no private keys, raw SDP, credentials, or user traffic"
+  },
+  "host_capability_facts": {
+    "hal_fwk_cross_routable": false,
+    "same_host_private_ip_rtc": "feasible on hal eth0",
+    "loopback_mdns_smoke": "socket-level feasible; mxcat mDNS requires an eligible multicast-capable private IPv4 interface",
+    "podman_iproute2_avahi_absent": true,
+    "fwk_userns": "blocked",
+    "hal_user_netns": "loopback only",
+    "consequence": "hal/fwk cross-host WebRTC tests are skipped; same-host private-IP tests are feasible; loopback cannot certify the real WebRTC path"
+  },
+  "cases": [
+    {
+      "id": "FIXTURE",
+      "title": "Disposable certificate fixture lifecycle, permissions, mTLS ALPN and negative identities",
+      "spec": "signaling.md §4 and §10",
+      "syntax": [
+        "tests/local-signaling/generate-fixture.sh --dry-run",
+        "tests/local-signaling/generate-fixture.sh --out \"$LAB\" [--clients N]",
+        "tests/local-signaling/fixture-selftest.py --out result.json",
+        "tests/local-signaling/cleanup-fixture.sh \"$LAB\""
+      ],
+      "runner": "fixture",
+      "requirements": ["python3", "openssl-3"],
+      "skip_rules": [],
+      "evidence": "one-day certificates, 0700 directories, 0600 keys, CA key removed after issuance, peer-name files, ALPN mxcat-signal/1 mTLS handshake, wrong-CA/role/SAN/expired/missing certificate rejection, safe cleanup"
+    },
+    {
+      "id": "A1",
+      "title": "OS TCP preflight: binding, source addresses, collisions and half-close",
+      "spec": "signaling.md §6 A1",
+      "syntax": [
+        "python3 tests/local-signaling/a1_tcp_preflight.py"
+      ],
+      "runner": "a1",
+      "requirements": ["python3", "loopback aliases 127.0.0.2 and 127.0.0.3"],
+      "skip_rules": ["skip only if loopback aliases are unavailable on the host"],
+      "evidence": "fixed bind, EADDRINUSE on duplicate bind, source selection, reverse data after client write EOF"
+    },
+    {
+      "id": "OFF1",
+      "title": "Feature-off binary rejects local signaling commands before socket or Matrix state creation",
+      "spec": "signaling.md §3 offline rules; §7 CI plan",
+      "syntax": [
+        "mxcat --profile lab-off listen foo -p 18080 --signaling direct --signal-bind 127.0.0.1:19000 --identity-dir \"$LAB/listener\"",
+        "mxcat --profile lab-off connect foo --bind 127.0.0.1:28080 --signaling direct --peer 127.0.0.1:19000 --identity-dir \"$LAB/connector\"",
+        "mxcat --profile lab-off discover foo --signaling direct --peer 127.0.0.1:19000 --identity-dir \"$LAB/connector\" --startup-timeout 1s",
+        "mxcat --profile lab-off discover foo --signaling mdns --signal-interface lo --identity-dir \"$LAB/connector\" --startup-timeout 1s"
+      ],
+      "runner": "off1",
+      "requirements": ["feature-off mxcat binary", "python3", "fixture"],
+      "skip_rules": ["skip when no feature-off binary was supplied"],
+      "evidence": "exit status 2 or 10, clear rejection diagnostic, no daemon socket, no credentials/approval state, default Matrix help remains offline"
+    },
+    {
+      "id": "A2",
+      "title": "Direct discovery over loopback without Matrix login or public infrastructure",
+      "spec": "signaling.md §6 A2",
+      "syntax": [
+        "mxcat --profile lab-a listen foo -p 18080 --signaling direct --signal-bind 127.0.0.1:19000 --identity-dir \"$LAB/listener\"",
+        "mxcat --profile lab-b discover foo --signaling direct --peer 127.0.0.1:19000 --identity-dir \"$LAB/connector\" --json"
+      ],
+      "harness_syntax": [
+        "mxcat --profile lab-a listen foo -p <target-port> --signaling direct --signal-bind 127.0.0.1:0 --identity-dir \"$LAB/listener\" --json",
+        "mxcat --profile lab-a status --json",
+        "mxcat --profile lab-b discover foo --signaling direct --peer 127.0.0.1:<assigned-port> --identity-dir \"$LAB/connector\" --json"
+      ],
+      "runner": "direct_a2",
+      "requirements": ["feature-on mxcat binary with --signaling flags", "fixture", "python3"],
+      "skip_rules": ["skip when the local-signaling CLI feature is not integrated; fail when --require-cli is set and the feature-on binary lacks the flags"],
+      "evidence": "one trusted service foo advertising the configured port, zero target connections, no Matrix credentials; discovery does not reserve the exclusive slot; reservation without ICE interface returns ICE_INTERFACE_REQUIRED"
+    },
+    {
+      "id": "L01",
+      "title": "Default, direct, mDNS and invalid combinations",
+      "spec": "signaling.md §9 L01",
+      "syntax": [
+        "mxcat --help",
+        "mxcat listen foo -p 18080 --signaling memory --identity-dir \"$LAB/listener\"",
+        "mxcat listen foo -p 18080 --signaling direct --identity-dir \"$LAB/listener\"",
+        "mxcat connect foo --signaling direct --identity-dir \"$LAB/connector\"",
+        "mxcat connect foo --signaling direct --peer 0.0.0.0:19000 --identity-dir \"$LAB/connector\"",
+        "mxcat listen foo -p 18080 --signaling direct --signal-bind 127.0.0.1:19000 --identity-dir \"$LAB/listener\" --stun stun:127.0.0.1:3478"
+      ],
+      "runner": "direct_l01",
+      "requirements": ["feature-on mxcat binary with --signaling flags", "fixture", "python3"],
+      "skip_rules": ["skip when the local-signaling CLI feature is not integrated"],
+      "existing_evidence": [
+        "crates/mxcat-core/tests/local_signaling.rs::matrix_is_default_and_local_modes_are_explicit",
+        "crates/mxcat-core/tests/local_signaling.rs::direct_spec_validation_enforces_bind_peer_interface_and_startup_semantics",
+        "crates/mxcat-core/tests/local_signaling.rs::mdns_spec_validation_defaults_ice_interface_and_signal_port",
+        "crates/mxcat-core/tests/local_signaling.rs::local_ice_policy_ignores_inherited_defaults_and_rejects_matrix_policy",
+        "crates/mxcat-cli/tests/args_contract.rs"
+      ],
+      "evidence": "default Matrix help unchanged; invalid combinations and LOCAL_POLICY_UNSUPPORTED rejections before socket or daemon state creation"
+    },
+    {
+      "id": "L02",
+      "title": "Direct discovery without Matrix login or public infrastructure",
+      "spec": "signaling.md §9 L02",
+      "syntax": [
+        "mxcat --profile lab-b discover foo --signaling direct --peer 127.0.0.1:19000 --identity-dir \"$LAB/connector\" --json"
+      ],
+      "runner": "pending",
+      "pending_reason": "network-request audit (zero SDK starts, token reads, external server requests) needs isolated no-network runner and final CLI/runtime integration",
+      "requirements": ["feature-on mxcat binary", "network namespace without default route or syscall/network audit"],
+      "skip_rules": ["skip until CLI/runtime integration and isolated network audit are available"],
+      "existing_evidence": [
+        "crates/mxcat-local/tests/direct.rs::direct_discovery_reserve_grant_signaling_after_ready_and_close",
+        "crates/mxcat-local/tests/direct.rs::unknown_service_is_refused_without_offer",
+        "runner A2 exercises offline direct discovery with fresh profiles"
+      ]
+    },
+    {
+      "id": "L03",
+      "title": "Start connector first, listener first and at the same time",
+      "spec": "signaling.md §9 L03",
+      "syntax": [
+        "mxcat --profile lab-b discover foo --signaling direct --peer 127.0.0.1:19000 --identity-dir \"$LAB/connector\" --startup-timeout 15s --json",
+        "mxcat --profile lab-a listen foo -p 18080 --signaling direct --signal-bind 127.0.0.1:19000 --identity-dir \"$LAB/listener\""
+      ],
+      "runner": "pending",
+      "pending_reason": "CLI/runtime integration pending; startup-order harness will run after local listener/discover CLI is wired",
+      "requirements": ["feature-on mxcat binary", "fixture"],
+      "skip_rules": ["skip until CLI/runtime integration"],
+      "existing_evidence": [
+        "crates/mxcat-local/tests/direct.rs::connector_started_before_listener_retries_until_granted",
+        "crates/mxcat-local/tests/direct.rs::direct_backoff_is_bounded_between_100ms_and_1s",
+        "crates/mxcat-local/tests/direct.rs::tls_handshake_deadline_is_five_seconds"
+      ]
+    },
+    {
+      "id": "L04",
+      "title": "Wrong CA, wrong role, same CA but wrong SAN, expired cert, missing cert",
+      "spec": "signaling.md §9 L04",
+      "syntax": [
+        "mxcat --profile lab-b discover foo --signaling direct --peer 127.0.0.1:<assigned-port> --identity-dir \"$LAB/negative/wrong-ca/connector\" --json",
+        "mxcat --profile lab-b discover foo --signaling direct --peer 127.0.0.1:<assigned-port> --identity-dir \"$LAB/negative/wrong-role/server-as-client/connector\" --json",
+        "mxcat --profile lab-b discover foo --signaling direct --peer 127.0.0.1:<assigned-port> --identity-dir \"$LAB/negative/wrong-san/connector\" --json",
+        "mxcat --profile lab-b discover foo --signaling direct --peer 127.0.0.1:<assigned-port> --identity-dir \"$LAB/negative/expired/connector\" --json",
+        "mxcat --profile lab-b discover foo --signaling direct --peer 127.0.0.1:<assigned-port> --identity-dir \"$LAB/negative/missing-cert/connector\" --json"
+      ],
+      "runner": "direct_l04",
+      "requirements": ["feature-on mxcat binary with --signaling flags", "fixture", "python3"],
+      "skip_rules": ["skip when the local-signaling CLI feature is not integrated"],
+      "existing_evidence": [
+        "crates/mxcat-local/tests/direct.rs::wrong_ca_wrong_san_wrong_name_and_wrong_role_fail_without_service_info",
+        "crates/mxcat-local/tests/identity.rs::rejects_expired_not_yet_valid_wrong_eku_and_bad_san",
+        "crates/mxcat-local/tests/identity.rs::rejects_missing_files_and_non_directory",
+        "crates/mxcat-local/tests/framing.rs::write_frame_rejects_empty_and_oversized_payload"
+      ],
+      "evidence": "no service information or target connection before mutual authentication; valid peer remains usable afterward"
+    },
+    {
+      "id": "L05",
+      "title": "Spoofed mDNS responder and stale SRV record",
+      "spec": "signaling.md §9 L05",
+      "syntax": [
+        "mxcat --profile lab-b discover foo --signaling mdns --signal-interface eth0 --identity-dir \"$LAB/connector\" --startup-timeout 15s --json"
+      ],
+      "runner": "pending",
+      "pending_reason": "requires mDNS CLI integration and a controlled spoofed responder fixture on an eligible multicast link",
+      "requirements": ["feature-on mxcat binary with mDNS", "eligible multicast private IPv4 interface", "fixture"],
+      "skip_rules": ["skip when multicast socket/interface is unavailable or CLI/runtime is not integrated"],
+      "existing_evidence": [
+        "crates/mxcat-local/tests/mdns_fixture.rs::announcement_requires_txt_v1_port_suffix_and_private_ipv4",
+        "crates/mxcat-local/tests/mdns_fixture.rs::trusted_match_selection_dedupes_same_listener_and_reports_ambiguity",
+        "crates/mxcat-local/src/mdns.rs discovery probes fresh TLS before sending the service name"
+      ]
+    },
+    {
+      "id": "L06",
+      "title": "Duplicate trusted service names, then select explicit endpoint",
+      "spec": "signaling.md §9 L06",
+      "syntax": [
+        "mxcat --profile lab-b discover foo --signaling mdns --signal-interface eth0 --identity-dir \"$LAB/connector\" --json",
+        "mxcat --profile lab-b connect foo --signaling direct --peer 10.77.0.1:19000 --identity-dir \"$LAB/connector\" --ice-interface sig0"
+      ],
+      "runner": "pending",
+      "pending_reason": "requires two trusted listeners and final CLI/runtime integration",
+      "requirements": ["feature-on mxcat binary with mDNS", "two fixture listeners", "eligible multicast link"],
+      "skip_rules": ["skip until CLI/runtime integration and multicast availability"],
+      "existing_evidence": [
+        "crates/mxcat-local/tests/mdns_fixture.rs::trusted_match_selection_dedupes_same_listener_and_reports_ambiguity",
+        "crates/mxcat-core/tests/local_signaling.rs::local_discovery_offers_resolve_ambiguity_without_matrix_identifiers"
+      ]
+    },
+    {
+      "id": "L07",
+      "title": "Bind port zero in test harness, concurrent jobs and duplicate signaling port",
+      "spec": "signaling.md §9 L07",
+      "syntax": [
+        "mxcat --profile lab-a listen foo -p 18080 --signaling direct --signal-bind 127.0.0.1:0 --identity-dir \"$LAB/listener\" --json",
+        "mxcat --profile lab-a status --json",
+        "mxcat --profile lab-a listen foo -p 18080 --signaling direct --signal-bind 127.0.0.1:<occupied-port> --identity-dir \"$LAB/listener\" --json"
+      ],
+      "runner": "direct_l07",
+      "requirements": ["feature-on mxcat binary with --signaling flags", "fixture", "python3"],
+      "skip_rules": ["skip when the local-signaling CLI feature is not integrated"],
+      "existing_evidence": [
+        "crates/mxcat-local/src/direct.rs DirectListener::local_addr publishes the assigned port",
+        "crates/mxcat-local/tests/direct.rs::listener_shutdown_cancels_sessions_and_releases_port",
+        "crates/mxcat-local/tests/direct.rs::pending_handshake_cap_rejects_excess_connections"
+      ],
+      "evidence": "actual OS-assigned port is published; occupied port fails predictably without a surviving listener or target connection"
+    },
+    {
+      "id": "L08",
+      "title": "Host ICE only, incorrect family, loopback-only machine, missing interface",
+      "spec": "signaling.md §9 L08",
+      "syntax": [
+        "mxcat --profile lab-a listen foo --target 127.0.0.1:18080 --signaling direct --signal-bind 127.0.0.1:19000 --ice-interface lo --identity-dir \"$LAB/listener\" --no-stun --turn off"
+      ],
+      "runner": "pending",
+      "pending_reason": "final runtime/CLI integration pending; loopback cannot certify the real WebRTC path",
+      "requirements": ["feature-on mxcat binary", "same-host private-IP interface or isolated namespace"],
+      "skip_rules": ["loopback-only hosts skip real WebRTC certification; hal/fwk cross-host ICE tests skip because those hosts are not cross-routable"],
+      "existing_evidence": [
+        "crates/mxcat-rtc/tests/network_policy.rs::local_policy_requires_host_only_and_exposes_configuration",
+        "crates/mxcat-rtc/tests/network_policy.rs::local_policy_rejects_loopback_in_production_and_bad_interfaces",
+        "crates/mxcat-rtc/tests/network_policy.rs::adapter_config_local_validation_and_unsupported_policy",
+        "crates/mxcat-rtc/tests/webrtc_loopback.rs::local_strict_loopback_pair_host_evidence_or_prflx_rejection"
+      ]
+    },
+    {
+      "id": "L09",
+      "title": "Negative DTLS fingerprint and unauthorized early OPEN",
+      "spec": "signaling.md §9 L09",
+      "syntax": [
+        "mxcat --profile lab-a listen foo --target 10.77.1.2:18080 --signaling direct --signal-bind 10.77.0.1:19000 --ice-interface sig0 --identity-dir \"$LAB/listener\" --no-stun --turn off"
+      ],
+      "runner": "pending",
+      "pending_reason": "local signaling runtime and WebRTC wiring pending",
+      "requirements": ["feature-on mxcat binary with WebRTC", "same-host private-IP lab or namespaces"],
+      "skip_rules": ["skip when CLI/runtime integration or permitted private ICE interface is unavailable"],
+      "existing_evidence": [
+        "crates/mxcat-rtc/tests/webrtc_loopback.rs::signaling_fingerprint_mismatch_rejected_before_remote_description",
+        "crates/mxcat-rtc/tests/webrtc_loopback.rs::negative_dtls_fingerprint_fails_handshake_before_any_stream",
+        "crates/mxcat-tcp/tests/dial.rs::pending_admission_cannot_dial_and_opens_nothing"
+      ]
+    },
+    {
+      "id": "L10",
+      "title": "Disconnect authenticated signaling, force peer death, expire handshake",
+      "spec": "signaling.md §9 L10",
+      "syntax": [
+        "mxcat --profile lab-a listen foo -p 18080 --signaling direct --signal-bind 127.0.0.1:19000 --identity-dir \"$LAB/listener\""
+      ],
+      "runner": "pending",
+      "pending_reason": "final runtime session teardown wiring pending",
+      "requirements": ["feature-on mxcat binary", "fixture"],
+      "skip_rules": ["skip until CLI/runtime integration"],
+      "existing_evidence": [
+        "crates/mxcat-local/tests/direct.rs::cancel_releases_attempt_and_capacity",
+        "crates/mxcat-local/tests/direct.rs::listener_shutdown_cancels_sessions_and_releases_port",
+        "crates/mxcat-local/tests/direct.rs::tls_handshake_deadline_is_five_seconds"
+      ]
+    },
+    {
+      "id": "L11",
+      "title": "TCP half-close, binary null bytes, multi-megabyte payload, 32 concurrent streams",
+      "spec": "signaling.md §9 L11",
+      "syntax": [
+        "mxcat --profile lab-c connect foo --bind 10.77.2.1:28080 --allow-from 10.77.2.2/32 --signaling direct --peer 10.77.0.1:19000 --ice-interface csig0 --identity-dir \"$LAB/connector\" --no-stun --turn off"
+      ],
+      "runner": "pending",
+      "pending_reason": "local runtime forwarding integration pending; deterministic TCP half-close/limits tests exist already",
+      "requirements": ["feature-on mxcat binary with WebRTC", "isolated namespace or permitted private-IP lab"],
+      "skip_rules": ["skip when CLI/runtime integration or permitted private ICE interface is unavailable"],
+      "existing_evidence": [
+        "crates/mxcat-tcp/tests/forward_tcp.rs::half_close_keeps_reverse_direction_open_for_delayed_response",
+        "crates/mxcat-tcp/tests/session_limits.rs",
+        "crates/mxcat-tcp/tests/stream_state.rs::half_close_queues_fin_after_data_and_keeps_reverse_active"
+      ]
+    },
+    {
+      "id": "L12",
+      "title": "Block one consumer while issuing heartbeats and a second stream",
+      "spec": "signaling.md §9 L12",
+      "syntax": [
+        "mxcat --profile lab-c connect foo --bind 10.77.2.1:28080 --allow-from 10.77.2.2/32 --signaling direct --peer 10.77.0.1:19000 --ice-interface csig0 --identity-dir \"$LAB/connector\" --no-stun --turn off"
+      ],
+      "runner": "pending",
+      "pending_reason": "local runtime flow-control integration pending",
+      "requirements": ["feature-on mxcat binary with WebRTC", "controlled slow consumer"],
+      "skip_rules": ["skip until CLI/runtime integration"],
+      "existing_evidence": [
+        "crates/mxcat-rtc/tests/webrtc_loopback.rs::slow_consumer_is_bounded_and_receives_every_frame_once_in_order",
+        "crates/mxcat-tcp/tests/forward_tcp.rs::sending_respects_window_until_window_update",
+        "crates/mxcat-tcp/tests/stream_state.rs"
+      ]
+    },
+    {
+      "id": "L13",
+      "title": "Bind default, explicit IPv4, bracketed IPv6, omitted local port",
+      "spec": "signaling.md §9 L13",
+      "syntax": [
+        "mxcat --profile lab-c connect foo --signaling direct --peer 10.77.0.1:19000 --identity-dir \"$LAB/connector\"",
+        "mxcat --profile lab-c connect foo --bind 10.77.2.1:28080 --allow-from 10.77.2.2/32 --signaling direct --peer 10.77.0.1:19000 --identity-dir \"$LAB/connector\""
+      ],
+      "runner": "pending",
+      "pending_reason": "local runtime/CLI integration pending; IPv6 fixture availability differs by host",
+      "requirements": ["feature-on mxcat binary", "IPv6-capable fixture for bracketed IPv6"],
+      "skip_rules": ["skip IPv6 cases on hosts with IPv6 disabled; skip until CLI/runtime integration"],
+      "existing_evidence": [
+        "crates/mxcat-tcp/tests/endpoint_policy.rs::e01_role_and_selector_canonicalization",
+        "crates/mxcat-tcp/tests/endpoint_policy.rs::e02_target_parsing_canonicalization_and_address_policy"
+      ]
+    },
+    {
+      "id": "L14",
+      "title": "Source /32 allowed, second address denied, then explicitly allow both",
+      "spec": "signaling.md §9 L14",
+      "syntax": [
+        "mxcat --profile lab-c connect foo --bind 10.77.2.1:28080 --allow-from 10.77.2.2/32 --signaling direct --peer 10.77.0.1:19000 --ice-interface csig0 --identity-dir \"$LAB/connector\" --no-stun --turn off",
+        "curl --noproxy '*' --fail --silent --show-error --max-time 5 --interface 10.77.2.2 http://10.77.2.1:28080/"
+      ],
+      "runner": "pending",
+      "pending_reason": "requires Runbook B namespaces or an approved private-IP lab plus final CLI/runtime integration; loopback source-list tests are intentionally invalid",
+      "requirements": ["feature-on mxcat binary with WebRTC", "Runbook B namespace lab"],
+      "skip_rules": ["skip on hosts without namespace privileges, iproute2, or permitted private-IP lab"],
+      "existing_evidence": [
+        "crates/mxcat-tcp/tests/endpoint_policy.rs::e05_source_policy_allow_from_and_lan_binding",
+        "crates/mxcat-tcp/tests/session_errors.rs::e05_source_denied_produces_no_stream_and_no_target_connection"
+      ]
+    },
+    {
+      "id": "L15",
+      "title": "Bind wrong machine's IP, wildcard, missing allowlist, interface absent or ambiguous",
+      "spec": "signaling.md §9 L15",
+      "syntax": [
+        "mxcat --profile lab-c connect foo --bind 10.77.2.5:28080 --allow-from 10.77.2.2/32 --signaling direct --peer 10.77.0.1:19000 --identity-dir \"$LAB/connector\"",
+        "mxcat --profile lab-c connect foo --bind 0.0.0.0:28080 --allow-from 10.77.2.2/32 --signaling direct --peer 10.77.0.1:19000 --identity-dir \"$LAB/connector\""
+      ],
+      "runner": "pending",
+      "pending_reason": "CLI/runtime integration pending; exact failure codes are implemented in base TCP policy tests",
+      "requirements": ["feature-on mxcat binary", "private bind fixture"],
+      "skip_rules": ["skip until CLI/runtime integration"],
+      "existing_evidence": [
+        "crates/mxcat-tcp/tests/endpoint_policy.rs",
+        "crates/mxcat-cli/tests/args_contract.rs::allow_from_policy_is_enforced",
+        "crates/mxcat-local/tests/direct.rs::endpoint_policy_rejects_wildcard_public_multicast_and_zero_port"
+      ]
+    },
+    {
+      "id": "L16",
+      "title": "Remove selected application address, collide with existing port, cancel job, reuse port",
+      "spec": "signaling.md §9 L16",
+      "syntax": [
+        "mxcat --profile lab-c connect foo --bind 10.77.2.1:28080 --allow-from 10.77.2.2/32 --signaling direct --peer 10.77.0.1:19000 --identity-dir \"$LAB/connector\""
+      ],
+      "runner": "pending",
+      "pending_reason": "requires real address removal in namespaces and final CLI/runtime integration",
+      "requirements": ["feature-on mxcat binary", "Runbook B namespace lab"],
+      "skip_rules": ["skip without namespace network privileges"],
+      "existing_evidence": [
+        "crates/mxcat-tcp/tests/session_forward.rs::bound_address_removal_stops_listener_and_streams",
+        "crates/mxcat-tcp/tests/endpoint_policy.rs::e06_interface_selection_and_address_removal"
+      ]
+    },
+    {
+      "id": "L17",
+      "title": "Three independent links and a real private target in a fourth role",
+      "spec": "signaling.md §9 L17; Runbook B4",
+      "syntax": [
+        "mxcat_lab_run mx-c ss -ltn",
+        "mxcat_lab_run mx-d curl --noproxy '*' --fail --silent --show-error --max-time 5 --interface 10.77.2.2 http://10.77.2.1:28080/ | cmp - \"$LAB/www/index.html\"",
+        "mxcat_lab_run mx-d curl --noproxy '*' --silent --show-error --max-time 5 --interface 10.77.2.3 http://10.77.2.1:28080/"
+      ],
+      "runner": "runbook_b",
+      "requirements": ["Linux VM with sudo, iproute2, util-linux, Python 3, curl, OpenSSL", "feature-on mxcat binary", "approved disposable network-capable runner"],
+      "skip_rules": ["skip on ordinary/shared CI when MXCAT_RUN_LOCAL_SIGNALING_NETNS is not enabled or privileges/tooling/binary are missing"],
+      "evidence": "permitted source matches bytes, denied source increments counter without new OPEN/target dial, target sees listener-side address 10.77.1.1"
+    },
+    {
+      "id": "L18",
+      "title": "Podman DNS name, changed address, negative resolution and host publish fallback",
+      "spec": "signaling.md §9 L18; Runbook C",
+      "syntax": [
+        "mxcat listen alpaka --target alpakaContainer:12345 --signaling direct --signal-bind \"${LISTENER_IP}:19000\" --ice-interface \"$LISTENER_IF\" --identity-dir /fixture/listener",
+        "mxcat connect alpaka --bind 127.0.0.1:28080 --signaling direct --peer \"${LISTENER_IP}:19000\" --ice-interface \"$CONNECTOR_IF\" --identity-dir /fixture/connector"
+      ],
+      "runner": "runbook_c",
+      "requirements": ["rootless Podman", "preloaded pinned test and target images", "DNS-enabled private network", "feature-on mxcat binary"],
+      "skip_rules": ["skip when Podman, preloaded pinned images, or rootless DNS networking is unavailable, or MXCAT_RUN_LOCAL_SIGNALING_PODMAN is not enabled"],
+      "evidence": "listener resolves alpakaContainer and pins per generation; connector has no target DNS/connectivity; host publish fallback uses loopback"
+    },
+    {
+      "id": "L19",
+      "title": "Blackhole media packets while signaling stays alive",
+      "spec": "signaling.md §9 L19",
+      "syntax": [
+        "mxcat --profile lab-a listen foo --target 10.77.1.2:18080 --signaling direct --signal-bind 10.77.0.1:19000 --ice-interface sig0 --identity-dir \"$LAB/listener\" --no-stun --turn off"
+      ],
+      "runner": "pending",
+      "pending_reason": "requires controlled lab fault injection and final local runtime virtual-clock wiring",
+      "requirements": ["feature-on mxcat binary", "isolated namespace lab with fault injection"],
+      "skip_rules": ["skip without privileged lab fault injection"],
+      "existing_evidence": [
+        "crates/mxcat-runtime/tests/engine_loopback.rs",
+        "crates/mxcat-core/tests/machine_lease.rs"
+      ]
+    },
+    {
+      "id": "L20",
+      "title": "Exclusive versus multi mode with different authenticated client identities",
+      "spec": "signaling.md §9 L20",
+      "syntax": [
+        "mxcat --profile lab-a listen foo -p 18080 --multi --max-clients 2 --signaling direct --signal-bind 127.0.0.1:19000 --identity-dir \"$LAB/listener\""
+      ],
+      "runner": "pending",
+      "pending_reason": "requires multi-connector fixture and final CLI/runtime integration",
+      "requirements": ["feature-on mxcat binary", "fixture generated with --clients 2"],
+      "skip_rules": ["skip until CLI/runtime integration"],
+      "existing_evidence": [
+        "crates/mxcat-local/tests/direct.rs::exclusive_busy_returns_retry_and_releases_after_close",
+        "crates/mxcat-local/tests/direct.rs::multi_capacity_busy_and_fingerprint_revocation",
+        "crates/mxcat-core/tests/local_signaling.rs::local_authorizer_capability_and_policy_boundaries"
+      ]
+    },
+    {
+      "id": "L21",
+      "title": "Existing Matrix or future stronger policy requested through local mode",
+      "spec": "signaling.md §9 L21",
+      "syntax": [
+        "mxcat --profile lab-a listen foo -p 18080 --signaling direct --signal-bind 127.0.0.1:19000 --identity-dir \"$LAB/listener\" --turn matrix",
+        "mxcat --profile lab-a listen foo -p 18080 --signaling direct --signal-bind 127.0.0.1:19000 --identity-dir \"$LAB/listener\" --turn matrix --relay-only"
+      ],
+      "runner": "pending",
+      "pending_reason": "policy-substitution core tests exist; final runtime/CLI rejection path pending",
+      "requirements": ["feature-on mxcat binary"],
+      "skip_rules": ["skip until CLI/runtime integration; runner L01 checks STUN/TURN/relay-only rejection with LOCAL_POLICY_UNSUPPORTED"],
+      "existing_evidence": [
+        "crates/mxcat-core/tests/local_signaling.rs::local_and_matrix_authorizers_cannot_cross_grant",
+        "crates/mxcat-core/tests/local_signaling.rs::policy_method_substitution_is_rejected_without_weakening_matrix",
+        "crates/mxcat-core/tests/local_signaling.rs::local_ice_policy_ignores_inherited_defaults_and_rejects_matrix_policy",
+        "crates/mxcat-protocol/tests/local_signal.rs::local_grant_accepts_only_local_method_and_matrix_rejects_it"
+      ]
+    },
+    {
+      "id": "L22",
+      "title": "Invalid frame lengths, partial reads, duplicate requests, reordered ICE, close during blocked write",
+      "spec": "signaling.md §9 L22",
+      "syntax": [
+        "mxcat --profile lab-a listen foo -p 18080 --signaling direct --signal-bind 127.0.0.1:19000 --identity-dir \"$LAB/listener\""
+      ],
+      "runner": "pending",
+      "pending_reason": "transport framing and direct duplicate/cancel tests exist; final runtime blocked-write integration pending",
+      "requirements": ["feature-on mxcat binary", "fixture", "direct harness"],
+      "skip_rules": ["skip until CLI/runtime integration"],
+      "existing_evidence": [
+        "crates/mxcat-protocol/tests/local_signal.rs::signal_frames_are_length_prefixed_bounded_and_reject_partial_or_malformed",
+        "crates/mxcat-protocol/tests/local_signal.rs::incremental_decoder_handles_chunks_multiple_frames_and_partial_end",
+        "crates/mxcat-local/tests/framing.rs::oversized_declared_length_is_rejected_before_body",
+        "crates/mxcat-local/tests/framing.rs::zero_length_and_truncated_frames_are_rejected",
+        "crates/mxcat-local/tests/direct.rs::wrong_session_binding_breaks_session_without_peer_switch"
+      ]
+    },
+    {
+      "id": "L23",
+      "title": "Missing multicast; compare explicit direct operation on the same link",
+      "spec": "signaling.md §9 L23",
+      "syntax": [
+        "mxcat --profile lab-a listen foo -p 18080 --signaling mdns --signal-interface eth0 --signal-port 0 --identity-dir \"$LAB/listener\""
+      ],
+      "runner": "pending",
+      "pending_reason": "requires multicast-capable link with deliberate multicast disablement plus final mDNS CLI integration",
+      "requirements": ["feature-on mxcat binary with mDNS", "eligible multicast private IPv4 interface"],
+      "skip_rules": ["skip when multicast interface/socket is unavailable or CLI/runtime integration is pending"],
+      "existing_evidence": [
+        "crates/mxcat-local/tests/mdns_fixture.rs::missing_interface_fails_with_interface_diagnostic_and_no_daemon_start",
+        "crates/mxcat-local/tests/mdns_fixture.rs::scope_error_diagnostic_suggests_explicit_direct_mode",
+        "crates/mxcat-local/tests/mdns_fixture.rs::advertisement_metadata_has_only_v1_txt_and_no_service_name"
+      ]
+    },
+    {
+      "id": "L24",
+      "title": "Repeated cleanup after 100 cycles, including deliberate failures",
+      "spec": "signaling.md §9 L24",
+      "syntax": [
+        "tests/local-signaling/cleanup-fixture.sh \"$LAB\"",
+        "mxcat --profile lab-a stop -n foo"
+      ],
+      "runner": "pending",
+      "pending_reason": "fixture cleanup is covered; 100-cycle runtime task/descriptor leak count requires final local runtime integration",
+      "requirements": ["feature-on mxcat binary", "fixture", "process/descriptor accounting"],
+      "skip_rules": ["skip until CLI/runtime integration"],
+      "existing_evidence": [
+        "runner FIXTURE cleanup removes only marked fixtures and restores a clean temporary root",
+        "crates/mxcat-local/tests/direct.rs::listener_shutdown_cancels_sessions_and_releases_port"
+      ]
+    },
+    {
+      "id": "MDNS",
+      "title": "mDNS smoke with socket and interface availability preflight",
+      "spec": "signaling.md §5 mDNS discovery; §7 CI plan",
+      "syntax": [
+        "python3 tests/local-signaling/mdns_preflight.py --out mdns-preflight.json",
+        "mxcat --profile lab-a listen foo -p 18080 --signaling mdns --signal-interface \"$IF\" --signal-port 0 --identity-dir \"$LAB/listener\"",
+        "mxcat --profile lab-b discover foo --signaling mdns --signal-interface \"$IF\" --identity-dir \"$LAB/connector\" --startup-timeout 10s --json"
+      ],
+      "runner": "mdns",
+      "requirements": ["feature-on mxcat binary with mDNS", "eligible multicast-capable private IPv4 interface", "UDP 5353 multicast socket", "no conflicting Avahi scope"],
+      "skip_rules": ["skip when CLI/runtime is not integrated, multicast socket/interface is unavailable, or Avahi scope coexistence is not guaranteed"],
+      "evidence": "preflight reports availability; when available, one trusted service is discovered over interface-scoped mDNS with no target connection"
+    },
+    {
+      "id": "B1",
+      "title": "Runbook B lab setup once (four namespaces, three veth pairs)",
+      "spec": "signaling.md §7 B1",
+      "syntax": [
+        "for n in mx-l mx-c mx-t mx-d; do sudo ip netns add \"$n\"; done",
+        "mxcat_lab_link mx-l sig0 10.77.0.1/30 mx-c csig0 10.77.0.2/30",
+        "mxcat_lab_link mx-l app0 10.77.1.1/30 mx-t target0 10.77.1.2/30",
+        "mxcat_lab_link mx-c lan0 10.77.2.1/29 mx-d client0 10.77.2.2/29",
+        "sudo ip -n mx-d addr add 10.77.2.3/29 dev client0"
+      ],
+      "runner": "runbook_b",
+      "requirements": ["Linux VM", "sudo", "iproute2", "util-linux", "no existing mx-l/mx-c/mx-t/mx-d namespaces"],
+      "skip_rules": ["skip on ordinary/shared CI and whenever sudo, iproute2, existing-namespace check, or MXCAT_RUN_LOCAL_SIGNALING_NETNS is unavailable"],
+      "evidence": "four isolated namespaces with explicit links, no default IPv4/IPv6 routes, synthetic target directory created; cleanup recorded in LAB/created"
+    },
+    {
+      "id": "B2",
+      "title": "Runbook B per-namespace environment helper",
+      "spec": "signaling.md §7 B2",
+      "syntax": [
+        "mxcat_lab_run() { local ns=\"$1\" root=\"$LAB/$1\"; shift; mkdir -p \"$root/run\" \"$root/state\" \"$root/config\"; chmod 700 \"$root/run\" \"$root/state\" \"$root/config\"; sudo ip netns exec \"$ns\" runuser -u \"$(id -un)\" -- env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=\"$root\" XDG_RUNTIME_DIR=\"$root/run\" XDG_STATE_HOME=\"$root/state\" XDG_CONFIG_HOME=\"$root/config\" \"$@\"; }"
+      ],
+      "runner": "runbook_b",
+      "requirements": ["Runbook B1 namespaces", "util-linux runuser"],
+      "skip_rules": ["skip when Runbook B privileges/tooling are unavailable or MXCAT_RUN_LOCAL_SIGNALING_NETNS is not enabled"],
+      "evidence": "each namespace has private HOME, runtime, state and config directories; host daemon is never reused"
+    },
+    {
+      "id": "B3",
+      "title": "Runbook B start target, listener and connector",
+      "spec": "signaling.md §7 B3",
+      "syntax": [
+        "mxcat_lab_run mx-t python3 -m http.server 18080 --bind 10.77.1.2 --directory \"$LAB/www\"",
+        "mxcat_lab_run mx-l \"$BIN\" --profile lab-l listen foo --target 10.77.1.2:18080 --signaling direct --signal-bind 10.77.0.1:19000 --ice-interface sig0 --identity-dir \"$LAB/listener\" --no-stun --turn off",
+        "mxcat_lab_run mx-c \"$BIN\" --profile lab-c connect foo --bind 10.77.2.1:28080 --allow-from 10.77.2.2/32 --signaling direct --peer 10.77.0.1:19000 --ice-interface csig0 --identity-dir \"$LAB/connector\" --no-stun --turn off"
+      ],
+      "runner": "runbook_b",
+      "requirements": ["Runbook B1/B2", "feature-on mxcat binary", "preloaded fixture"],
+      "skip_rules": ["skip when Runbook B privileges/tooling/CLI integration are unavailable or MXCAT_RUN_LOCAL_SIGNALING_NETNS is not enabled"],
+      "evidence": "target, named service listener and shared application socket connector start without default routes or external STUN/TURN"
+    },
+    {
+      "id": "B4",
+      "title": "Runbook B assert permitted and denied downstream sources",
+      "spec": "signaling.md §7 B4",
+      "syntax": [
+        "mxcat_lab_run mx-c \"$BIN\" --profile lab-c status --json",
+        "mxcat_lab_run mx-d curl --noproxy '*' --fail --silent --show-error --max-time 5 --interface 10.77.2.2 http://10.77.2.1:28080/ | cmp - \"$LAB/www/index.html\"",
+        "mxcat_lab_run mx-d curl --noproxy '*' --silent --show-error --max-time 5 --interface 10.77.2.3 http://10.77.2.1:28080/"
+      ],
+      "runner": "runbook_b",
+      "requirements": ["Runbook B3 running", "curl", "feature-on mxcat binary with local status counters"],
+      "skip_rules": ["skip when Runbook B privileges/tooling/CLI integration are unavailable or MXCAT_RUN_LOCAL_SIGNALING_NETNS is not enabled"],
+      "evidence": "permitted body matches byte for byte; denied source increments connector denial counter; OPEN attempts and target dials unchanged; no wildcard TCP listener"
+    },
+    {
+      "id": "B5",
+      "title": "Runbook B change independently controlled application settings",
+      "spec": "signaling.md §7 B5",
+      "syntax": [
+        "mxcat_lab_run mx-c \"$BIN\" --profile lab-c connect foo -p 28080 --signaling direct --peer 10.77.0.1:19000 --ice-interface csig0 --identity-dir \"$LAB/connector\"",
+        "mxcat_lab_run mx-c \"$BIN\" --profile lab-c connect foo --bind 10.77.2.1:28080 --allow-from 10.77.2.0/29 --signaling direct --peer 10.77.0.1:19000 --ice-interface csig0 --identity-dir \"$LAB/connector\""
+      ],
+      "runner": "runbook_b",
+      "requirements": ["Runbook B3/B4", "Runbook B1", "feature-on mxcat binary"],
+      "skip_rules": ["skip when Runbook B privileges/tooling/CLI integration are unavailable or MXCAT_RUN_LOCAL_SIGNALING_NETNS is not enabled"],
+      "evidence": "SOURCE_POLICY_REQUIRED, BIND_NOT_LOCAL, wildcard rejection, BIND_ADDRESS_REQUIRED, ADDRESS_IN_USE and restored /32 behavior recorded with exact codes"
+    },
+    {
+      "id": "B6",
+      "title": "Runbook B mDNS on the same veth topology",
+      "spec": "signaling.md §7 B6",
+      "syntax": [
+        "mxcat_lab_run mx-c \"$BIN\" --profile lab-c connect foo --signaling mdns --signal-interface csig0 --startup-timeout 30s --identity-dir \"$LAB/connector\" --bind 10.77.2.1:28080 --allow-from 10.77.2.2/32",
+        "mxcat_lab_run mx-l \"$BIN\" --profile lab-l listen foo --signaling mdns --signal-interface sig0 --signal-port 0 --identity-dir \"$LAB/listener\" --target 10.77.1.2:18080"
+      ],
+      "runner": "runbook_b",
+      "requirements": ["Runbook B namespaces", "multicast-capable veth link", "feature-on mxcat binary with mDNS"],
+      "skip_rules": ["skip when multicast interface/socket or Runbook B privileges/tooling are unavailable, or MXCAT_RUN_LOCAL_SIGNALING_NETNS is not enabled"],
+      "evidence": "connector starts before listener, discovers advertised port, repeats B4, stale SRV/generation test, multicast-disabled timeout, direct mode still independent"
+    },
+    {
+      "id": "B7",
+      "title": "Runbook B cleanup of test-owned resources",
+      "spec": "signaling.md §7 B7",
+      "syntax": [
+        "while read -r n; do case \"$n\" in mx-l|mx-c|mx-t|mx-d) ;; *) exit 1 ;; esac; if sudo ip netns list | awk '{print $1}' | grep -Fxq \"$n\"; then sudo ip netns del \"$n\"; fi; done < \"$LAB/created\""
+      ],
+      "runner": "runbook_b",
+      "requirements": ["Runbook B namespaces and LAB/created manifest", "sudo", "iproute2"],
+      "skip_rules": ["skip when Runbook B privileges/tooling are unavailable or MXCAT_RUN_LOCAL_SIGNALING_NETNS is not enabled"],
+      "evidence": "only recorded lab namespaces removed; no unknown processes killed; fixture retained for review then disposed"
+    },
+    {
+      "id": "C1",
+      "title": "Runbook C private DNS and signaling networks",
+      "spec": "signaling.md §8 step 1",
+      "syntax": [
+        "podman network create --subnet 10.88.1.0/24 mxcat-target-net",
+        "podman network create --subnet 10.88.2.0/24 mxcat-signal-net"
+      ],
+      "runner": "runbook_c",
+      "requirements": ["rootless Podman", "fresh private Podman store", "no image pulls during test"],
+      "skip_rules": ["skip when Podman is absent, rootless networking/DNS is unsupported, or MXCAT_RUN_LOCAL_SIGNALING_PODMAN is not enabled"],
+      "evidence": "two fresh private DNS-enabled networks with dedicated RFC 1918 subnets; actual interface names inspected"
+    },
+    {
+      "id": "C2",
+      "title": "Runbook C target and role containers with mounted private credentials",
+      "spec": "signaling.md §8 step 2",
+      "syntax": [
+        "podman run --detach --name alpakaContainer --network mxcat-target-net --image \"$TARGET_IMAGE_DIGEST\"",
+        "podman run --detach --network mxcat-target-net --network mxcat-signal-net --mount type=bind,src=\"$LAB/listener\",dst=/fixture/listener,ro --image \"$TEST_IMAGE_DIGEST\""
+      ],
+      "runner": "runbook_c",
+      "requirements": ["preloaded pinned test and target image digests", "Runbook C1 networks"],
+      "skip_rules": ["skip when Podman/preloaded pinned images or MXCAT_RUN_LOCAL_SIGNALING_PODMAN are unavailable"],
+      "evidence": "target exposes synthetic marker on TCP 12345 only on container-facing address; each role mounts only its own credential directory"
+    },
+    {
+      "id": "C3",
+      "title": "Runbook C listener and connector direct session inside containers",
+      "spec": "signaling.md §8 step 3",
+      "syntax": [
+        "mxcat listen alpaka --target alpakaContainer:12345 --signaling direct --signal-bind \"${LISTENER_IP}:19000\" --ice-interface \"$LISTENER_IF\" --identity-dir /fixture/listener",
+        "mxcat connect alpaka --bind 127.0.0.1:28080 --signaling direct --peer \"${LISTENER_IP}:19000\" --ice-interface \"$CONNECTOR_IF\" --identity-dir /fixture/connector",
+        "curl --noproxy '*' --fail --max-time 5 http://127.0.0.1:28080/"
+      ],
+      "runner": "runbook_c",
+      "requirements": ["Runbook C2 containers", "feature-on mxcat binary", "getent", "ip", "curl"],
+      "skip_rules": ["skip when Podman/preloaded pinned images, required container tools, or MXCAT_RUN_LOCAL_SIGNALING_PODMAN are unavailable"],
+      "evidence": "listener resolves alpakaContainer; connector has no target DNS/direct connectivity; marker matches and selected ICE path is verified"
+    },
+    {
+      "id": "C4",
+      "title": "Runbook C changed target address pinning and listener restart",
+      "spec": "signaling.md §8 step 4",
+      "syntax": [
+        "mxcat listen alpaka --target alpakaContainer:12345 --signaling direct --signal-bind \"${LISTENER_IP}:19000\" --ice-interface \"$LISTENER_IF\" --identity-dir /fixture/listener"
+      ],
+      "runner": "runbook_c",
+      "requirements": ["Runbook C3", "feature-on mxcat binary", "pinned target image digest"],
+      "skip_rules": ["skip when Podman/preloaded pinned images or MXCAT_RUN_LOCAL_SIGNALING_PODMAN are unavailable"],
+      "evidence": "fresh stream through old listener fails after target address change without dialing new address; listener restart creates new generation and resolves marker again"
+    },
+    {
+      "id": "C5",
+      "title": "Runbook C host loopback publish fallback",
+      "spec": "signaling.md §8 step 5",
+      "syntax": [
+        "podman run --detach --network mxcat-target-net -p 127.0.0.1:18080:12345 --image \"$TARGET_IMAGE_DIGEST\"",
+        "mxcat listen alpaka --target 127.0.0.1:18080 --signaling direct --signal-bind 127.0.0.1:19000 --identity-dir \"$LAB/listener\""
+      ],
+      "runner": "runbook_c",
+      "requirements": ["Runbook C2/C3", "feature-on mxcat binary"],
+      "skip_rules": ["skip when Podman/preloaded pinned images or MXCAT_RUN_LOCAL_SIGNALING_PODMAN are unavailable"],
+      "evidence": "host loopback access works with no public bind and an independent authenticated peer session"
+    },
+    {
+      "id": "C6",
+      "title": "Runbook C cleanup of test-created containers and networks",
+      "spec": "signaling.md §8 step 6",
+      "syntax": [
+        "podman rm --force alpakaContainer",
+        "podman network rm mxcat-target-net mxcat-signal-net"
+      ],
+      "runner": "runbook_c",
+      "requirements": ["Runbook C resources", "rootless Podman"],
+      "skip_rules": ["skip when Podman resources are absent or MXCAT_RUN_LOCAL_SIGNALING_PODMAN is not enabled"],
+      "evidence": "only test-created containers/networks removed; unsupported rootless networking or missing DNS recorded as SKIP with reason"
+    }
+  ]
+}

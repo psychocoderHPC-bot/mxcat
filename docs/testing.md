@@ -298,6 +298,77 @@ Validation on `hal` (Rust 1.100.1, isolated `/tmp/mxcat-sigw4f/repo` and `/tmp/m
 
 Limits: no live Matrix profiles or credentials were used; all local signaling tests use disposable test certificates and local sockets. mDNS runtime tests require a multicast-capable private IPv4 interface and are not part of default CI runs. The subnet fixture test proves a resolved outside-subnet candidate is not probed by a raw TCP accept counter; it does not capture packets.
 
+## Local signaling test infrastructure (SIG-W6)
+
+`tests/local-signaling/` provides disposable fixtures, harnesses, and a
+structured PASS/FAIL/SKIP runner for the Matrix-free local signaling work.
+The production crates stay unchanged by this test infrastructure; final
+`mxcat-cli`/`mxcat-runtime` local signaling integration is a separate
+workstream.
+
+- **Fixtures and self-check:** `generate-fixture.sh` creates one-day
+  listener/connector identities (optionally `--clients N`), removes the CA
+  private key after issuance, enforces `0700` directories and `0600` keys,
+  refuses repository-local output paths, and writes negative identities for
+  wrong CA, wrong role, wrong SAN, expired certificate, and missing
+  certificate. `cleanup-fixture.sh` removes only directories carrying the
+  disposable-fixture marker. `fixture-selftest.py` validates layout,
+  certificates, peer-name files, CA key removal, OpenSSL negative
+  verification, an independent Python loopback mTLS handshake with ALPN
+  `mxcat-signal/1`, and cleanup. No generated keys or certificates are
+  tracked in the repository.
+- **A1 and feature-off rejection:** `a1_tcp_preflight.py` runs the
+  signaling.md section 6 A1 OS preflight (fixed bind, `EADDRINUSE`, source
+  selection, reverse data after EOF). `feature-off-rejection.py` runs local
+  direct/mDNS commands against a default feature-off binary in fresh private
+  profiles and requires exit 2 or 10 with a clear diagnostic and no
+  `daemon.sock`, credentials, or approval state.
+- **Direct and mDNS harness:** `run_matrix.py` starts a counting loopback
+  target and a direct listener on `127.0.0.1:0`, reads the assigned signaling
+  port from `status --json`, exercises authenticated discovery, wrong-CA/role/
+  SAN/expired/missing identities, `ICE_INTERFACE_REQUIRED` on reservation
+  without `--ice-interface`, occupied-port failure, and no target connection.
+  CLI-dependent cases return SKIP with `local-signaling CLI/runtime
+  integration pending` until a feature-on binary exposes `--signaling`; the
+  feature-on CI job runs with `--require-cli` and treats missing flags as a
+  failure. `mdns_preflight.py` checks interface eligibility, UDP 5353
+  multicast bind/join, and read-only Avahi detection before any mDNS smoke.
+- **Structured matrix:** `test-matrix.json` maps A1/A2, L01-L24, B1-B7,
+  C1-C6, fixture, feature-off, and mDNS cases with exact syntax, requirements,
+  skip rules, and existing deterministic crate-test evidence. The runner
+  records binary revision, feature set, OS, tool versions, host capability
+  facts, and sanitized PASS/FAIL/SKIP results. It never records keys, raw SDP,
+  credentials, or traffic.
+- **CI jobs:** `.github/workflows/ci.yml` preserves every existing job and
+  adds `local-signaling-off`, `local-signaling-on`, `local-signaling-mdns`,
+  `local-signaling-netns`, and `local-signaling-podman`. Offline test commands
+  use `--locked --offline` after `cargo fetch --locked`. The namespace and
+  rootless Podman jobs are isolated and gated (`MXCAT_RUN_LOCAL_SIGNALING_NETNS=1`
+  or `MXCAT_RUN_LOCAL_SIGNALING_PODMAN=1`) with explicit SKIP reasons when
+  privileges, tooling, preloaded pinned images, or final CLI integration are
+  missing. mDNS smoke runs only when a multicast-capable private IPv4
+  interface and socket are available.
+- **Local validation facts:** the fixture self-check and A1 preflight passed
+  in the local container (OpenSSL 3.0.13, Python 3.12.3). The runner base
+  suite reported fixture/A1 PASS and feature-off/mDNS SKIP because no binary
+  was supplied locally. `mdns_preflight.py` reported iproute2 and Avahi
+  absent, no eligible private interface, and loopback socket multicast smoke
+  feasible. Shell syntax, Python compilation, JSON parsing, YAML parsing,
+  `scripts/check-docs.sh` (20 Markdown files, 28 metadata files), `reuse lint`
+  (294/294 files, MPL-2.0), `git diff --check`, and `git show --check` were
+  run; the full Rust feature-on build and GitHub Actions jobs were not
+  executed locally.
+- **Limits and SKIP rules:** loopback cannot certify the real WebRTC path
+  (RFC 8445 excludes loopback host candidates). `hal` and `fwk394` are not
+  cross-routable, so cross-host WebRTC tests are skipped; same-host private-IP
+  RTC on `hal` `eth0` is feasible. Podman, iproute2, and Avahi are absent in
+  the local container; `fwk394` user namespaces are blocked and `hal` user
+  namespaces expose only loopback. Missing network privileges, tooling,
+  multicast support, or CLI integration are SKIPs with reasons; an available
+  runner with a failing assertion is a FAIL. Runbooks B and C remain pending
+  execution on suitable isolated runners, and live Matrix verification remains
+  the required gate for the Matrix backend.
+
 ## Live Matrix and TURN relay test evidence
 
 The live campaign used two fresh mxcat profiles on one disposable-style Matrix account on `matrix.org`, one on `hal` (listener side) and one on `fwk394` (connector side), with an existing Matrix-verified Element session as the verification peer. The host logs and profile stores stayed outside the repository; no real Matrix ID, passphrase, or device ID is reproduced here.
@@ -554,3 +625,5 @@ report above remains the historical `5608c86` baseline.
 7. **Android, Linux arm64, fuzzing, and MSRV gates.** Rust 1.96.0 exactly passed the I24 checks/tests on `hal` (`check --workspace` 65.938 s; `test --workspace` 152.280 s, 528 passed/0 failed/5 ignored; `check --all-features` 0.786 s; `test --all-features` 64.387 s, 529 passed/0 failed/5 ignored), and the CI `minimum-rust` job is configured. The Android arm64 compile probe command is `cargo check --workspace --all-features --locked --target aarch64-linux-android` with NDK r27c and the environment variables from `.github/workflows/ci.yml`; it passed locally during T2c but was not rerun in I24, and Android runtime/JNI/APK tests remain outside this repository. Linux arm64 cross-build and protocol fuzz smokes have historical local validation in the section above, but the GitHub Actions `linux-arm64`/`fuzz` jobs themselves and extended fuzzing campaigns have not run in this environment.
 8. **Second-host IPv6 failure and transient flake.** `fwk394` reports `/proc/sys/net/ipv6/conf/all/disable_ipv6=1`; in I24 its `--skip` workspace run gave 527 passed, 0 failed, 5 ignored (all-features 528/0/5), and the full run gave 478 passed, 1 failed (`e15` IPv6 only), 5 ignored with no timing flake. Enable IPv6 loopback (or use a host such as `hal`) and run `cargo test -p mxcat-tcp --locked e15_local_bind_address_in_use_and_ipv6_only --exact`, or keep documenting the skip result. Do not report the skip variant as IPv6 verification.
 9. **Release packaging and publication.** Packaging automation, man-page example, notice/license generator, and procedure are prepared in `scripts/package-release.sh`, `crates/mxcat-cli/examples/mxcat-man.rs`, and [release](release.md). Final I24 automated validation at main `e3a5025` built the identical release binary `2c0206e64c0db1a6aca864ff549e75df77fea04c84ae0f9513921025a43ab999` (96,828,920 bytes) on both hosts and passed the release smoke; a live final-binary smoke was blocked by a locked local profile and deferred by the user and remains pending. No release tag, published source archive/checksum set, notice bundle, or published binary exists yet. After integration, the controller must create the final tag, run the packaging script on the clean tagged commit (or supply the verified release binary with its SHA-256), verify checksums, archive membership, man-page rendering, notices/license contents, commit attribution, and source-availability statements, then publish. The verified tracked source manifest used for two-host validation is not a published release artifact.
+
+10. **Local signaling CLI/runtime and isolated labs (SIG-W6).** `mxcat-core`, `mxcat-protocol`, `mxcat-local`, and `mxcat-rtc` implement local signaling specifications, identities, direct mTLS transport, optional Linux mDNS adapter, and strict local ICE policy. Still pending: `mxcat-cli` `--signaling`/`local-signaling` integration, runtime job/status counters and profile isolation wiring, feature-on direct loopback execution with a real binary, socket-gated mDNS CLI smoke, same-host private-IP WebRTC execution on `hal` `eth0`, Runbook B namespace execution on an approved disposable VM/runner (`hal`/`fwk394` are not cross-routable; `fwk394` user namespaces are blocked; `hal` user netns exposes only loopback), and Runbook C rootless Podman/Podman DNS execution (Podman, iproute2, and Avahi are absent locally). The fixture/A1/feature-off harness and CI job skeletons are in place; loopback results cannot certify WebRTC, and no Matrix-free pass substitutes for live Matrix verification.
