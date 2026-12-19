@@ -1445,10 +1445,14 @@ fn c06_device_only_success_unknown_method_future_daemon_and_no_totp() {
     assert!(admission.dtls_bound());
     assert!(machine.session(&session_id).is_some());
 
-    for value in ["2fa", "--2fa", "--2fa-stdin", "totp-v1"] {
-        let error = AuthorizationMethod::parse(value).expect_err("reserved TOTP method");
+    for value in ["2fa", "--2fa", "--2fa-stdin"] {
+        let error = AuthorizationMethod::parse(value).expect_err("reserved TOTP flag");
         assert_eq!(error.code(), ErrorCode::AuthUnsupported);
     }
+    assert_eq!(
+        AuthorizationMethod::parse("totp-v1").expect("totp contract method"),
+        AuthorizationMethod::TotpV1
+    );
     assert!(mxcat_core::auth::is_reserved_totp_identifier("totp-v1"));
     assert!(
         mxcat_core::auth::reject_reserved_auth_flag("--2fa-stdin")

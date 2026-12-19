@@ -58,6 +58,11 @@ impl LocalAuthorizationMethod {
     /// Reserved TOTP identifiers fail with the existing reserved-TOTP error.
     /// Matrix `device-v1` and unknown methods are unsupported for local mode.
     pub fn parse(value: &str) -> Result<Self, ProtocolError> {
+        if value == "totp-v1" {
+            return Err(ProtocolError::UnsupportedAuthorizationMethod(
+                value.to_owned(),
+            ));
+        }
         validate_not_reserved_totp_identifier(value)?;
         match value {
             Self::ID => Ok(Self::LocalMtlsV1),

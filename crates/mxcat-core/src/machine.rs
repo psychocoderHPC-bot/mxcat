@@ -26,6 +26,7 @@ use crate::model::{
     DeviceId, DurationMs, Generation, JobId, ListenSpec, Mode, Port, RequestId, ServiceName,
     SessionId, VerifiedPeer,
 };
+use crate::totp::{TOTP_AUTHORIZATION_TIMEOUT, TotpBinding};
 
 /// Retry delay advertised with a BUSY admission response.
 pub const BUSY_RETRY_DELAY: DurationMs = DurationMs::from_millis(5_000);
@@ -1004,6 +1005,8 @@ pub struct SessionAdmission {
     challenge: Option<ChallengeHandle>,
     authorization: Option<AuthorizedSession>,
     lease: Option<Lease>,
+    required_method: AuthorizationMethod,
+    totp_binding: Option<TotpBinding>,
     method: Option<AuthorizationMethod>,
     dtls_bound: bool,
     last_activity: Tick,
@@ -1067,6 +1070,16 @@ impl SessionAdmission {
     /// Authorization method confirmed in HELLO.
     pub const fn method(&self) -> Option<&AuthorizationMethod> {
         self.method.as_ref()
+    }
+
+    /// Authorization method required by the service grant/policy.
+    pub const fn required_method(&self) -> &AuthorizationMethod {
+        &self.required_method
+    }
+
+    /// Sticky TOTP binding metadata for this service, when required.
+    pub const fn totp_binding(&self) -> Option<&TotpBinding> {
+        self.totp_binding.as_ref()
     }
 
     /// Whether DTLS was bound when HELLO was confirmed.
@@ -2454,7 +2467,7 @@ impl SessionMachine {
         generation: Generation,
         peer: VerifiedPeer,
     ) -> Vec<Effect> {
-        let (handshake_limit, heartbeat, lease_timeout, max_clients) =
+        let (handshake_limit, heartbeat, lease_timeout, max_clients, required_method, totp_binding) =
             match self.services.get(&service) {
                 Some(record) => {
                     if record.generation != generation {
@@ -2468,6 +2481,8 @@ impl SessionMachine {
                         record.spec.heartbeat,
                         record.spec.timeout,
                         record.spec.mode.max_clients(),
+                        record.spec.authorization_method.clone(),
+                        record.spec.totp_binding.clone(),
                     )
                 }
                 None => {
@@ -2505,7 +2520,7 @@ impl SessionMachine {
                 generation,
                 session_id: admission.session_id.clone(),
                 peer: admission.peer.device_id().clone(),
-                authorization_method: AuthorizationMethod::DeviceV1,
+                authorization_method: admission.required_method.clone(),
                 handshake_limit,
                 heartbeat,
                 lease_timeout,
@@ -2541,6 +2556,8 @@ impl SessionMachine {
             challenge: None,
             authorization: None,
             lease: None,
+            required_method: required_method.clone(),
+            totp_binding,
             method: None,
             dtls_bound: false,
             last_activity: now,
@@ -2557,7 +2574,7 @@ impl SessionMachine {
             generation,
             session_id,
             peer: peer_id,
-            authorization_method: AuthorizationMethod::DeviceV1,
+            authorization_method: required_method,
             handshake_limit,
             heartbeat,
             lease_timeout,
@@ -2617,6 +2634,7 @@ impl SessionMachine {
         let state = admission.state;
         let service = admission.service.clone();
         let reserved_peer = admission.peer.clone();
+        let required_method = admission.required_method.clone();
         let handshake_deadline = admission.handshake_deadline;
         if state == AdmissionState::Authorizing || state == AdmissionState::Active {
             return Vec::new();
@@ -2678,7 +2696,7 @@ impl SessionMachine {
             ));
             return effects;
         }
-        if method != AuthorizationMethod::DeviceV1 || !method.is_supported() {
+        if !method.is_supported() || method != required_method {
             let mut effects = self.close_admission(
                 session_id,
                 CloseReason::AuthorizationUnsupported,
@@ -2687,12 +2705,18 @@ impl SessionMachine {
             effects.extend(error_effect_detail(
                 ErrorCode::AuthUnsupported,
                 format!(
-                    "authorization method `{}` is not executable in v1",
-                    method.as_str()
+                    "authorization method `{}` does not match required method `{}`",
+                    method.as_str(),
+                    required_method.as_str()
                 ),
             ));
             return effects;
         }
+        let decision_timeout = if method == AuthorizationMethod::TotpV1 {
+            TOTP_AUTHORIZATION_TIMEOUT
+        } else {
+            DEFAULT_PENDING_DECISION_TIMEOUT
+        };
         let mut effects = Vec::new();
         if let Some(admission) = self.admissions.get_mut(session_id) {
             admission.state = AdmissionState::Authorizing;
@@ -2700,8 +2724,7 @@ impl SessionMachine {
             admission.method = Some(method.clone());
             admission.dtls_bound = dtls_bound;
             admission.handshake_deadline = None;
-            admission.authorizing_deadline =
-                Some(now.saturating_add(DEFAULT_PENDING_DECISION_TIMEOUT));
+            admission.authorizing_deadline = Some(now.saturating_add(decision_timeout));
             admission.challenge = None;
             effects.push(Effect::BeginAuthorization {
                 session_id: session_id.clone(),
@@ -2710,7 +2733,7 @@ impl SessionMachine {
                 peer,
                 method,
                 dtls_bound,
-                decision_timeout: DEFAULT_PENDING_DECISION_TIMEOUT,
+                decision_timeout,
             });
         }
         effects
@@ -3210,6 +3233,7 @@ impl SessionMachine {
             return Vec::new();
         }
         let service = admission.service.clone();
+        let required_method = admission.required_method.clone();
         let pending_challenge = admission.challenge.clone();
         let authorizing_deadline = admission.authorizing_deadline;
         if !self.service_generation_live(&service, generation) {
@@ -3229,7 +3253,14 @@ impl SessionMachine {
         }
         match decision {
             AuthorizerDecision::Pending(handle) => {
-                if challenge_id.is_some() || pending_challenge.is_some() {
+                let replacing_totp_challenge = required_method == AuthorizationMethod::TotpV1
+                    && pending_challenge.as_ref().is_some_and(|existing| {
+                        challenge_id.as_ref() == Some(existing.challenge_id())
+                    });
+                if pending_challenge.is_some() && !replacing_totp_challenge {
+                    return Vec::new();
+                }
+                if challenge_id.is_some() && !replacing_totp_challenge {
                     return Vec::new();
                 }
                 if handle.session_id() != &session_id || handle.generation() != generation {
@@ -3239,12 +3270,27 @@ impl SessionMachine {
                     return Vec::new();
                 }
                 if let Some(admission) = self.admissions.get_mut(&session_id) {
-                    admission.authorizing_deadline = Some(now.saturating_add(handle.deadline()));
+                    if required_method != AuthorizationMethod::TotpV1 {
+                        admission.authorizing_deadline =
+                            Some(now.saturating_add(handle.deadline()));
+                    }
                     admission.challenge = Some(handle);
                 }
                 Vec::new()
             }
             AuthorizerDecision::Granted(capability) => {
+                if required_method == AuthorizationMethod::TotpV1 && pending_challenge.is_none() {
+                    let mut effects = self.close_admission(
+                        &session_id,
+                        CloseReason::AuthorizationDenied,
+                        CloseEmission::Normal,
+                    );
+                    effects.extend(error_effect_detail(
+                        ErrorCode::AuthDenied,
+                        "TOTP authorization grant is missing a bound challenge",
+                    ));
+                    return effects;
+                }
                 if let Some(handle) = &pending_challenge {
                     if challenge_id.as_ref() != Some(handle.challenge_id()) {
                         return Vec::new();

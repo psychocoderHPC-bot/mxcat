@@ -927,8 +927,20 @@ fn auth_device_v1_denies_untrusted_contexts_and_revocation() {
 }
 
 #[test]
-fn auth_totp_flags_and_reserved_messages_fail_closed() {
-    for identifier in ["2fa", "--2fa", "--2fa-stdin", "totp-v1"] {
+fn auth_totp_method_is_available_and_reserved_flags_fail_closed() {
+    assert_eq!(
+        AuthorizationMethod::parse("totp-v1").unwrap(),
+        AuthorizationMethod::TotpV1
+    );
+    assert_eq!(AuthorizationMethod::TotpV1.as_str(), "totp-v1");
+    assert!(AuthorizationMethod::TotpV1.is_supported());
+    assert!(AuthorizationMethod::TotpV1.is_totp_v1());
+    assert!(!AuthorizationMethod::TotpV1.is_device_v1());
+    assert_eq!(
+        AuthorizationMethod::from_identifier("totp-v1"),
+        AuthorizationMethod::TotpV1
+    );
+    for identifier in ["2fa", "--2fa", "--2fa-stdin"] {
         assert!(mxcat_core::auth::is_reserved_totp_identifier(identifier));
         let error = validate_not_reserved_totp_identifier(identifier).unwrap_err();
         assert_eq!(error.code(), ErrorCode::AuthUnsupported);
@@ -941,14 +953,21 @@ fn auth_totp_flags_and_reserved_messages_fail_closed() {
             AuthorizationMethod::parse(identifier).unwrap_err().code(),
             ErrorCode::AuthUnsupported
         );
-        assert_eq!(
-            ListenerPolicy::from_method_identifier(identifier)
-                .unwrap_err()
-                .code(),
-            ErrorCode::AuthUnsupported
-        );
         assert!(!AuthorizationMethod::from_identifier(identifier).is_supported());
     }
+    assert!(mxcat_core::auth::is_reserved_totp_identifier("totp-v1"));
+    assert_eq!(
+        ListenerPolicy::from_method_identifier("totp-v1")
+            .unwrap_err()
+            .code(),
+        ErrorCode::InvalidSpec
+    );
+    assert_eq!(
+        ListenerPolicy::new(AuthorizationMethod::TotpV1)
+            .unwrap_err()
+            .code(),
+        ErrorCode::InvalidSpec
+    );
     assert!(
         ListenerPolicy::new(AuthorizationMethod::Unsupported("device-v0".to_owned()))
             .unwrap_err()
@@ -956,7 +975,7 @@ fn auth_totp_flags_and_reserved_messages_fail_closed() {
             == ErrorCode::AuthUnsupported
     );
     assert!(
-        ListenerPolicy::new(AuthorizationMethod::Unsupported("totp-v1".to_owned()))
+        ListenerPolicy::new(AuthorizationMethod::Unsupported("other".to_owned()))
             .unwrap_err()
             .code()
             == ErrorCode::AuthUnsupported
@@ -964,6 +983,10 @@ fn auth_totp_flags_and_reserved_messages_fail_closed() {
     assert!(ListenerPolicy::from_method_identifier("device-v1").is_ok());
     assert_eq!(
         AuthorizationMethod::parse("device-v1").unwrap(),
+        AuthorizationMethod::DeviceV1
+    );
+    assert_eq!(
+        AuthorizationMethod::default(),
         AuthorizationMethod::DeviceV1
     );
     assert_eq!(
@@ -983,6 +1006,18 @@ fn auth_totp_flags_and_reserved_messages_fail_closed() {
         AuthorizingControl::Hello
     );
     assert_eq!(
+        classify_authorizing_control("AUTH_CHALLENGE").unwrap(),
+        AuthorizingControl::AuthChallenge
+    );
+    assert_eq!(
+        classify_authorizing_control("AUTH_RESPONSE").unwrap(),
+        AuthorizingControl::AuthResponse
+    );
+    assert_eq!(
+        classify_authorizing_control("AUTH_DENIED").unwrap(),
+        AuthorizingControl::AuthDenied
+    );
+    assert_eq!(
         classify_authorizing_control("cancel").unwrap(),
         AuthorizingControl::Cancel
     );
@@ -990,11 +1025,8 @@ fn auth_totp_flags_and_reserved_messages_fail_closed() {
         classify_authorizing_control("CLOSE").unwrap(),
         AuthorizingControl::Close
     );
-    for reserved in ["AUTH_CHALLENGE", "AUTH_RESPONSE", "AUTH_DENIED"] {
-        assert!(is_reserved_auth_control_type(reserved));
-        let error = classify_authorizing_control(reserved).unwrap_err();
-        assert_eq!(error.code(), ErrorCode::AuthUnsupported);
-        assert_eq!(error.exit_status(), ExitStatus::AuthorizationDenied);
+    for critical in ["AUTH_CHALLENGE", "AUTH_RESPONSE", "AUTH_DENIED"] {
+        assert!(is_reserved_auth_control_type(critical));
     }
     assert!(
         classify_authorizing_control("UNKNOWN_REQUIRED")
