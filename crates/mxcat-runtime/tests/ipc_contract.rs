@@ -413,6 +413,7 @@ fn privacy_doctor_and_approval_ipc_contract_fields() {
         homeserver: None,
         passphrase: None,
         strict_isolation: true,
+        device_name: Some("mxcat@laptop".into()),
     };
     let frame = RequestFrame::new(request_id("privacy-login"), login.clone());
     let encoded = encode_frame(&frame).expect("encode login");
@@ -430,9 +431,34 @@ fn privacy_doctor_and_approval_ipc_contract_fields() {
     let legacy_decoded: RequestFrame = decode_frame(&legacy_wire).expect("decode legacy");
     match legacy_decoded.request {
         IpcRequest::Login {
-            strict_isolation, ..
-        } => assert!(!strict_isolation),
+            strict_isolation,
+            device_name,
+            ..
+        } => {
+            assert!(!strict_isolation);
+            assert!(device_name.is_none());
+        }
         other => panic!("expected login, got {other:?}"),
+    }
+
+    // A valid bounded name passes validation; invalid names fail closed with
+    // the typed invalid-request error.
+    let mut valid_name = login.clone();
+    if let IpcRequest::Login { device_name, .. } = &mut valid_name {
+        *device_name = Some("mxcat@work laptop".into());
+    }
+    valid_name.validate().expect("valid device name");
+    let mut invalid_names = Vec::new();
+    for name in ["", " leading", "trailing ", "line\nbreak", &"x".repeat(101)] {
+        let mut request = login.clone();
+        if let IpcRequest::Login { device_name, .. } = &mut request {
+            *device_name = Some(name.to_owned());
+        }
+        invalid_names.push(request.validate().expect_err(name));
+    }
+    for error in invalid_names {
+        assert_eq!(error.code, "INVALID_REQUEST");
+        assert_eq!(error.exit_code(), 2);
     }
 
     let started = IpcResult::LoginStarted {
@@ -487,4 +513,50 @@ fn privacy_doctor_and_approval_ipc_contract_fields() {
     assert_eq!(doctor_json["privacy_mode"], "filtered_sync_only");
     assert_eq!(doctor_json["isolation_mode"], "standard");
     assert_eq!(doctor_json["token_mode"], "broad_oauth_client_scope");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn generic_json_secret_requests_are_rejected_by_the_daemon() {
+    let env = TestEnv::new();
+    let paths = env.paths("default");
+    let config = DaemonConfig::new(paths.clone())
+        .unwrap()
+        .with_peer_uid_source(std::sync::Arc::new(FixedPeerUid(
+            mxcat_runtime::current_uid().unwrap(),
+        )));
+    let engine = std::sync::Arc::new(MockEngine::new());
+    let store = env.store(&paths);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let handle = spawn_daemon(config, engine, store, cancel.clone()).await;
+    let _client = ready_client(&paths).await;
+
+    for (id, body) in [
+        (
+            "json-login-no-passphrase",
+            r#"{"protocol":1,"id":"json-login-no-passphrase","required_features":["login.device-code.v1"],"request":{"op":"login","user":"@you:example.org"}}"#,
+        ),
+        (
+            "json-login-inline-passphrase",
+            r#"{"protocol":1,"id":"json-login-inline-passphrase","required_features":["login.device-code.v1"],"request":{"op":"login","user":"@you:example.org","passphrase":"SYNTHETIC-PASSPHRASE"}}"#,
+        ),
+        (
+            "json-totp-code",
+            r#"{"protocol":1,"id":"json-totp-code","required_features":["authz.totp-v1"],"request":{"op":"totp_verify","name":"work","code":"012345"}}"#,
+        ),
+    ] {
+        let mut stream = UnixStream::connect(&paths.socket_path).await.unwrap();
+        write_frame_body(&mut stream, body.as_bytes())
+            .await
+            .unwrap();
+        let response_body = read_frame_bytes(&mut stream).await.unwrap();
+        let text = String::from_utf8_lossy(&response_body);
+        assert!(
+            text.contains("INVALID_REQUEST") || text.contains("MALFORMED_FRAME"),
+            "request {id} was not rejected: {text}"
+        );
+        assert!(!text.contains("SYNTHETIC-PASSPHRASE"));
+        assert!(!text.contains("012345"));
+    }
+    cancel.cancel();
+    let _ = handle.await;
 }

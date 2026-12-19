@@ -120,6 +120,30 @@ infrastructure lookup is needed. The default-off `mxcat-cli` `local-signaling` f
 `mxcat-runtime/local-signaling` and wires the local CLI/runtime tests and CI
 jobs documented in [Local signaling](local-signaling.md).
 
+### TOTP authentication adapter
+
+`mxcat-totp` is an original MPL-2.0 workspace crate with no default features,
+used only by the optional TOTP milestone. Its direct dependencies are pinned
+in the workspace manifest: `totp-rs = 6.0.0` (`std`, `otpauth`, `zeroize`),
+`qrcode = 0.15.0` (`std`), `chacha20poly1305 = 0.11.0`, `argon2 = 0.6.0`,
+`hkdf = 0.13.0`, `secrecy = 0.10.3`, `zeroize = 1.9.2`,
+`data-encoding = 2.11.1`, `constant_time_eq = 0.4.2`, plus existing workspace
+`getrandom`, `sha2`, `serde`, `serde_json` and `thiserror` declarations. Its
+optional Linux-only `keyring` feature resolves `keyring = 4.2.0` with `v1`
+(and its `zbus`/`secret-service` Linux stack) only when enabled on a Linux
+target; Android-filtered metadata must exclude those packages while including
+`mxcat-totp`. `rqrr = 0.11.0` is a dev-dependency for local QR decoding in
+crate tests. No Go component is added. `mxcat-totp` remains independent of
+`mxcat-core`, `mxcat-runtime`, Matrix, terminal I/O and network code; runtime
+and CLI wiring of the optional TOTP feature is gated behind the non-default
+`totp-v1` Cargo feature and fails closed when disabled. The crate is
+covered by the existing workspace `minimum-rust`, `reuse`, `deny` and
+`android-arm64` jobs, and by the added `totp-v1-off`, `totp-v1-on`,
+`totp-v1-gates` and `totp-v1-leak-scan` jobs in `.github/workflows/ci.yml`.
+Synthetic fixtures under `tests/2fa/` commit no generated seeds, passphrases,
+URIs, QR images or keys. See [2FA authentication](2fa.md) and
+[2FA test infrastructure](../tests/2fa/README.md).
+
 ### Matrix SDK
 
 `mxcat-matrix` is the only crate that depends on `matrix-sdk`. Its manifest
@@ -698,15 +722,10 @@ noted above. T2c set the workspace MSRV to 1.96, extended CI with all-features,
 minimum-Rust, documentation, secret-scan and Android arm64 compile jobs, and
 verified the Android arm64 all-features compile probe locally with NDK r27c.
 The current workspace has implemented crates, filtered sync, TURN refresh,
-OAuth refresh scheduling, suspend-aware timers, pre-gathering disclosure,
+OAuth refresh scheduling with modeled expiry as a scheduling hint and refresh
+attempted before fail-closed (including next unlock/startup after idle exit),
+suspend-aware timers, pre-gathering disclosure,
 credential/restore serialization, enrollment transport and other features
 covered by targeted mocked/loopback tests recorded in
 [CHANGELOG.md](../CHANGELOG.md) and [docs/testing.md](testing.md). Live
-device-code login, Element SAS verification, mutual trust, and TURN-relayed
-basics were verified on the earlier T12f/T13d live-test stack; T14 onward is
-covered by automated validation only, and final-binary live smoke is blocked by
-a locked local profile and deferred by the user. Live homeserver
-sync/enrollment, live TURN expiry/refresh and relay-only, live OAuth
-refresh/revocation, live interactive disclosure and systemd user-manager
-behavior, two-host/one-hour performance, release tag/publication, and Android
-runtime/JNI/APK tests remain pending.
+matrix.org evidence includes fresh-profile device-code login, default device display naming (`mxcat on <hostname>`), Element SAS verification (Chrome Element worked; Android Element X stalled after request acceptance), `TRUST_REQUIRED` retry, mutual trust, live `request-access`/approver delivery (~8.3 s and ~20.8 s), TURN-relayed file/SSH transfers, and STUN-only direct failure with an independent NAT proof; a final-binary live smoke is blocked by a locked local profile and deferred by the user. Live filtered-sync room-marker checks, live deny/multi-device race, live TURN expiry/refresh and relay-only, live OAuth refresh/revocation re-test after the expiry-policy fix, live interactive disclosure and systemd user-manager behavior, two-host/one-hour performance, release publication (annotated unsigned `v0.1.0` tag exists; asset upload blocked), and Android runtime/JNI/APK tests remain pending.

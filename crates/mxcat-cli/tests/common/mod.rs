@@ -15,7 +15,7 @@ use mxcat_runtime::{
     Daemon, DaemonConfig, DaemonError, DaemonExitReport, EngineCommand, EngineContext,
     EngineFuture, EngineHandler, IpcClient, IpcError, IpcRequest, IpcResponse, IpcResult,
     JobContext, JobEventSender, JobInfo, JobSpec, MemoryStateStore, PathEnv, ProfilePaths,
-    RequestFrame, ResponseFrame, StateStore, encode_frame, read_frame_bytes, wait_for_ready,
+    ResponseFrame, StateStore, encode_frame, read_frame_bytes, wait_for_ready,
 };
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -187,6 +187,7 @@ impl EngineHandler for MockEngine {
                     homeserver,
                     passphrase: _,
                     strict_isolation: _,
+                    device_name: _,
                 } => {
                     if user == "@fail:example.org" {
                         return Err(ipc_error(
@@ -438,6 +439,12 @@ impl EngineHandler for MockEngine {
                     device: None,
                     homeserver: None,
                 }),
+                _ => Err(ipc_error(
+                    "INVALID_REQUEST",
+                    "mock engine does not implement this command",
+                    ExitStatus::InvalidInput,
+                    "Correct the request and retry.",
+                )),
             }
         })
     }
@@ -494,6 +501,12 @@ impl EngineHandler for MockEngine {
                     cancel.cancelled().await;
                     Ok(())
                 }
+                JobSpec::ListenTotp { .. } | JobSpec::ConnectTotp { .. } => Err(ipc_error(
+                    "INVALID_REQUEST",
+                    "mock engine does not implement TOTP jobs",
+                    ExitStatus::InvalidInput,
+                    "Correct the request and retry.",
+                )),
             }
         })
     }
@@ -555,7 +568,7 @@ pub fn spawn_ambiguous_stop_server(
         use tokio::io::AsyncWriteExt;
         if let Ok((mut stream, _)) = listener.accept().await
             && let Ok(body) = read_frame_bytes(&mut stream).await
-            && let Ok(frame) = serde_json::from_slice::<RequestFrame>(&body)
+            && let Ok(frame) = mxcat_runtime::decode_client_request_frame(&body)
         {
             let response = ResponseFrame {
                 protocol: 1,

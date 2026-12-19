@@ -166,7 +166,7 @@ async fn start_listen_mode(
         target_port,
         heartbeat_ms,
         timeout_ms,
-        2_000,
+        30_000,
         mode,
         max_clients,
     )

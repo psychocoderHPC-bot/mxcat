@@ -972,8 +972,9 @@ impl AuthState {
         }
     }
 
-    /// Validate the service's stored policy (rejecting unsupported methods)
-    /// and build the local `device-v1` listener policy.
+    /// Validate the service's stored policy and build the local `device-v1`
+    /// listener policy. A stored TOTP record is rejected so `device-v1`
+    /// authorization can never be granted for a TOTP-protected service.
     pub fn listener_policy(
         &self,
         service: &str,
@@ -984,20 +985,60 @@ impl AuthState {
             .iter()
             .find(|record| record.service == service)
         {
-            record.validate().map_err(|err| {
-                if matches!(err, crate::store::StoreError::UnsupportedPolicy) {
-                    EngineError::AuthUnsupported(
-                        "stored authorization policy uses an unsupported TOTP/unknown method"
-                            .into(),
-                    )
-                } else {
-                    EngineError::Storage(err)
-                }
-            })?;
+            record.validate().map_err(map_policy_error)?;
+            if record.is_totp() {
+                return Err(EngineError::AuthUnsupported(
+                    "stored authorization policy requires TOTP; device-v1 authorization is rejected"
+                        .into(),
+                ));
+            }
+            if record.required_method != mxcat_core::AuthorizationMethod::DEVICE_V1_ID {
+                return Err(EngineError::AuthUnsupported(
+                    "stored authorization policy method is not device-v1".into(),
+                ));
+            }
         }
         Ok(mxcat_core::ListenerPolicy::device_v1_with_peers(
             self.approved_peer_ids(),
         ))
+    }
+
+    /// Validate the stored policy record and return its required method.
+    pub fn listener_required_method(&self, service: &str) -> Result<Option<String>, EngineError> {
+        if let Some(record) = self
+            .policies
+            .policies
+            .iter()
+            .find(|record| record.service == service)
+        {
+            record.validate().map_err(map_policy_error)?;
+            Ok(Some(record.required_method.clone()))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Replace the in-memory service policy snapshot after a persisted change.
+    pub fn install_policies(&mut self, policies: ServicePolicyState) {
+        self.policies = policies;
+    }
+
+    /// Insert or replace one in-memory service policy record.
+    pub fn install_policy_record(&mut self, record: ServicePolicyRecord) {
+        self.policies
+            .policies
+            .retain(|existing| existing.service != record.service);
+        self.policies.policies.push(record);
+    }
+
+    /// Refresh the entire service policy snapshot from the durable store.
+    pub fn reload_policies(
+        &mut self,
+        store: &dyn crate::store::StateStore,
+    ) -> Result<(), EngineError> {
+        let policies = store.load_service_policies().map_err(map_policy_error)?;
+        self.policies = policies;
+        Ok(())
     }
 
     /// Remove expired pending approval requests and requester prompts.
@@ -1152,10 +1193,39 @@ impl AuthState {
     /// Record a freshly generated pending enrollment request on a listener.
     pub fn insert_pending_request(
         &mut self,
-        mut request: PendingApproval,
+        request: PendingApproval,
         now: u64,
     ) -> Result<String, EngineError> {
         let request_id = random_hex_16()?;
+        self.insert_pending_request_with_id(request, request_id, now)
+    }
+
+    /// Record a pending enrollment request under the requester-visible
+    /// enrollment message ID so the CLI-printed ID and approver-visible request
+    /// ID are identical. Rejects malformed or replayed IDs.
+    pub fn insert_pending_request_with_id(
+        &mut self,
+        mut request: PendingApproval,
+        request_id: String,
+        now: u64,
+    ) -> Result<String, EngineError> {
+        if request_id.len() != 32
+            || !request_id
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(EngineError::AuthDenied(
+                "invalid enrollment request id".into(),
+            ));
+        }
+        if self.pending_requests.contains_key(&request_id)
+            || self.requester_prompts.contains_key(&request_id)
+            || self.closed_requests.contains_key(&request_id)
+        {
+            return Err(EngineError::AuthDenied(
+                "duplicate or replayed enrollment request id".into(),
+            ));
+        }
         let challenge = random_hex_16()?;
         let phrase = confirmation_phrase(
             &challenge,
@@ -1355,6 +1425,16 @@ fn confirmation_phrase(
 /// own approvals, and all grants derived from them are removed so approver
 /// authority can never be transitive. Returns every affected device id so
 /// callers can persist, sync and revoke the sanitized result.
+fn map_policy_error(err: crate::store::StoreError) -> EngineError {
+    if matches!(err, crate::store::StoreError::UnsupportedPolicy) {
+        EngineError::AuthUnsupported(
+            "stored authorization policy uses an unsupported TOTP/unknown method".into(),
+        )
+    } else {
+        EngineError::Storage(err)
+    }
+}
+
 pub(crate) fn sanitize_approval_provenance(
     approvals: &mut ApprovalState,
     mut device_ok: impl FnMut(&str, &str) -> bool,
@@ -2552,5 +2632,33 @@ mod tests {
         assert!(state.trust_epoch > epoch);
         assert!(!state.clear_session());
         assert!(state.trust_epoch > epoch + 1);
+    }
+
+    #[cfg(feature = "totp-v1")]
+    #[test]
+    fn listener_policy_rejects_stored_totp_records_for_device_v1() {
+        let mut state = state_with_own_identity();
+        state.policies = ServicePolicyState {
+            schema_version: 1,
+            policies: vec![ServicePolicyRecord {
+                schema_version: 1,
+                service: "opencode".into(),
+                required_method: crate::totp::TOTP_AUTH_METHOD.into(),
+                require_verified_device: true,
+            }],
+        };
+        assert!(matches!(
+            state.listener_policy("opencode"),
+            Err(EngineError::AuthUnsupported(_))
+        ));
+        assert_eq!(
+            state
+                .listener_required_method("opencode")
+                .unwrap()
+                .as_deref(),
+            Some(crate::totp::TOTP_AUTH_METHOD)
+        );
+        // Unprotected services still build the device-v1 policy.
+        assert!(state.listener_policy("unprotected").is_ok());
     }
 }

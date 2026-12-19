@@ -186,7 +186,7 @@ fn local_grant_accepts_only_local_method_and_matrix_rejects_it() {
     ));
     assert!(matches!(
         LocalAuthorizationMethod::parse("totp-v1"),
-        Err(ProtocolError::ReservedTotp(_))
+        Err(ProtocolError::UnsupportedAuthorizationMethod(_))
     ));
     assert!(matches!(
         AuthorizationMethod::parse("local-mtls-v1"),

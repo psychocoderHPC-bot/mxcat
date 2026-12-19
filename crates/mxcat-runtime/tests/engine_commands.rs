@@ -89,6 +89,7 @@ async fn command_dispatch_identity_devices_trust_approver_doctor_logout() {
             homeserver: Some("http://insecure.example.org".into()),
             passphrase: None,
             strict_isolation: false,
+            device_name: None,
         })
         .await
         .unwrap_err();
@@ -100,6 +101,7 @@ async fn command_dispatch_identity_devices_trust_approver_doctor_logout() {
             homeserver: None,
             passphrase: None,
             strict_isolation: false,
+            device_name: None,
         })
         .await
         .unwrap();
@@ -110,6 +112,7 @@ async fn command_dispatch_identity_devices_trust_approver_doctor_logout() {
             homeserver: None,
             passphrase: None,
             strict_isolation: false,
+            device_name: None,
         })
         .await
         .unwrap_err();
@@ -413,7 +416,9 @@ async fn delegated_enrollment_request_approve_deny() {
         })
         .await
         .unwrap();
-    assert!(matches!(requested, IpcResult::AccessRequested { .. }));
+    let IpcResult::AccessRequested { request, .. } = requested else {
+        panic!("expected AccessRequested");
+    };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     let first_request = loop {
         if let IpcResult::Approvals { requests } =
@@ -428,6 +433,7 @@ async fn delegated_enrollment_request_approve_deny() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
+    assert_eq!(first_request.request, request);
     assert_eq!(first_request.device, "CONNECTOR1");
     assert!(first_request.expires_in_ms.is_some());
     listener_client
@@ -821,9 +827,19 @@ async fn totp_policy_and_reserved_control_fail_closed() {
         audit_log: mxcat_runtime::store::AuditLog::empty(),
         device_trust: mxcat_runtime::DeviceTrustState::empty(),
     };
-    let error = engine.restore(state).await.unwrap_err();
-    assert_eq!(error.code, "AUTH_UNSUPPORTED");
-    assert_eq!(error.exit_code(), 10);
+    #[cfg(not(feature = "totp-v1"))]
+    {
+        let error = engine.restore(state).await.unwrap_err();
+        assert_eq!(error.code, "AUTH_UNSUPPORTED");
+        assert_eq!(error.exit_code(), 10);
+    }
+    #[cfg(feature = "totp-v1")]
+    {
+        engine
+            .restore(state)
+            .await
+            .expect("feature-on TOTP policy restores");
+    }
 
     assert_eq!(
         ControlMessage::decode(br#"{"type":"AUTH_CHALLENGE"}"#),

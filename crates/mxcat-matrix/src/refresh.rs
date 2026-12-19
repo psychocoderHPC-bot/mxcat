@@ -4,11 +4,14 @@
 //! Deterministic OAuth access-token refresh scheduling policy.
 //!
 //! The Matrix SDK session does not expose the server's access-token expiry, so
-//! credentials carry an optional modeled expiry. When it is absent, a bounded
-//! default lifetime anchors scheduling. This module is pure policy and clock
-//! arithmetic so the runtime scheduler and tests stay deterministic.
+//! credentials carry an optional modeled expiry used only as a scheduling hint.
+//! A modeled deadline never expires or deletes a session by itself: once the
+//! refresh deadline passes, the runtime attempts an OAuth refresh and only
+//! fails closed on a terminal server/auth result, a missing refresh token,
+//! identity mismatch, or persistence failure. This module is pure policy and
+//! clock arithmetic so the runtime scheduler and tests stay deterministic.
 
-/// Default modeled OAuth access-token lifetime when no explicit expiry exists.
+/// Default modeled OAuth access-token lifetime when no stored expiry exists.
 pub const DEFAULT_OAUTH_ACCESS_TOKEN_LIFETIME_MS: u64 = 3_600_000;
 /// Default refresh margin before the modeled expiry (5 minutes).
 pub const DEFAULT_OAUTH_REFRESH_MARGIN_MS: u64 = 300_000;
@@ -22,9 +25,9 @@ pub const MAX_OAUTH_REFRESH_WAIT_MS: u64 = 60_000;
 /// Bounds and retry cadence for automatic access-token refresh.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RefreshPolicy {
-    /// Modeled lifetime used when credentials omit an explicit expiry.
+    /// Modeled lifetime used when credentials omit a stored expiry.
     pub token_lifetime_ms: u64,
-    /// Refresh lead time before expiry.
+    /// Refresh lead time before the modeled expiry.
     pub refresh_margin_ms: u64,
     /// First retry delay after a transient failure.
     pub retry_initial_ms: u64,
@@ -60,10 +63,14 @@ impl RefreshPolicy {
     }
 }
 
-/// Expiry and pre-expiry refresh timestamps for one credential record.
+/// Modeled expiry and pre-expiry refresh timestamps for one credential record.
+///
+/// Both timestamps are scheduling hints. Neither is an authoritative
+/// server-provided expiry, and passing either one never requires deleting
+/// stored credentials without a refresh attempt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RefreshDeadline {
-    /// Modeled or explicit access-token expiry.
+    /// Modeled access-token expiry used to anchor the refresh schedule.
     pub expires_at_ms: u64,
     /// Time at which an automatic refresh should begin.
     pub refresh_at_ms: u64,
@@ -71,10 +78,13 @@ pub struct RefreshDeadline {
 
 /// Computes the refresh deadline for credentials.
 ///
-/// An explicit stored expiry is authoritative. Without one, a fresh
-/// `saved_at_ms` anchors the lifetime, while an already stale timestamp (for
-/// example a legacy fixture or a restored record without expiry metadata)
-/// anchors one bounded lifetime at `now_ms` instead of expiring immediately.
+/// A stored optional expiry is used as a scheduling hint when present. There is
+/// no authoritative server expiry in the current SDK session, so an explicit
+/// timestamp in the past schedules an immediate refresh attempt rather than a
+/// hard logout. Without a stored expiry, a fresh `saved_at_ms` anchors the
+/// modeled lifetime, while an already stale timestamp (for example a legacy
+/// fixture or a restored record without expiry metadata) anchors one bounded
+/// lifetime at `now_ms` instead of being treated as immediately due.
 #[must_use]
 pub fn refresh_deadline(
     saved_at_ms: u64,
@@ -121,34 +131,33 @@ pub enum RefreshAction {
         /// Delay until the next policy check.
         delay_ms: u64,
     },
-    /// The refresh deadline is due and no retry backoff blocks it.
+    /// The modeled refresh deadline is due (including after the modeled
+    /// expiry) and no retry backoff blocks it; attempt a refresh.
     Refresh,
-    /// The modeled token lifetime elapsed without a successful refresh.
-    Expired,
 }
 
-/// Decides whether to refresh, wait, or fail closed as expired.
+/// Decides whether to refresh now or wait for the next scheduling check.
+///
+/// A modeled expiry in the past still yields `Refresh`: the deadline is a
+/// scheduling hint and the runtime attempts refresh before any fail-closed
+/// decision. Retry backoff delays another attempt without changing the
+/// credentials.
 #[must_use]
 pub fn decide_refresh(
     now_ms: u64,
     deadline: RefreshDeadline,
     retry_at_ms: Option<u64>,
 ) -> RefreshAction {
-    if now_ms >= deadline.expires_at_ms {
-        return RefreshAction::Expired;
-    }
     if now_ms >= deadline.refresh_at_ms {
         if retry_at_ms.is_none_or(|retry| now_ms >= retry) {
             return RefreshAction::Refresh;
         }
-        let wake = retry_at_ms
-            .unwrap_or(deadline.expires_at_ms)
-            .min(deadline.expires_at_ms);
+        let wake = retry_at_ms.unwrap_or(deadline.refresh_at_ms);
         return RefreshAction::Wait {
             delay_ms: wake.saturating_sub(now_ms),
         };
     }
-    let mut wake = deadline.refresh_at_ms.min(deadline.expires_at_ms);
+    let mut wake = deadline.refresh_at_ms;
     if let Some(retry) = retry_at_ms
         && now_ms < retry
     {
@@ -187,9 +196,14 @@ mod tests {
             decide_refresh(10_800, deadline, None),
             RefreshAction::Refresh
         );
+        // The modeled expiry is a scheduling hint, not a hard logout boundary.
         assert_eq!(
             decide_refresh(11_000, deadline, None),
-            RefreshAction::Expired
+            RefreshAction::Refresh
+        );
+        assert_eq!(
+            decide_refresh(50_000, deadline, None),
+            RefreshAction::Refresh
         );
     }
 
@@ -217,7 +231,7 @@ mod tests {
     }
 
     #[test]
-    fn retry_and_expiry_order_controls_scheduler_action() {
+    fn retry_backoff_delays_refresh_past_modeled_expiry_without_expiring() {
         let policy = short_policy();
         let deadline = refresh_deadline(10_000, Some(11_000), 10_000, policy);
         assert_eq!(
@@ -228,15 +242,15 @@ mod tests {
             decide_refresh(10_950, deadline, Some(10_900)),
             RefreshAction::Refresh
         );
-        // Expiry wins even when a retry would otherwise be due.
+        // Past modeled expiry, retry backoff still gates the next attempt and
+        // expiry itself never yields a terminal action.
         assert_eq!(
-            decide_refresh(11_000, deadline, Some(10_900)),
-            RefreshAction::Expired
+            decide_refresh(11_000, deadline, Some(11_200)),
+            RefreshAction::Wait { delay_ms: 200 }
         );
-        // A retry past expiry waits only until expiry so fail-closed is timely.
         assert_eq!(
-            decide_refresh(10_900, deadline, Some(12_000)),
-            RefreshAction::Wait { delay_ms: 100 }
+            decide_refresh(11_200, deadline, Some(11_200)),
+            RefreshAction::Refresh
         );
     }
 }

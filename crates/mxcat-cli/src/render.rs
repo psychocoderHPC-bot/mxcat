@@ -200,15 +200,11 @@ pub fn render_ipc_result_with_signaling(
         }
         IpcResult::Unlocked {
             user,
-            device,
-            homeserver,
+            device: _,
+            homeserver: _,
         } => {
-            let message = if let Some(user) = user {
-                format!(
-                    "profile store unlocked; restored {user} device {} at {}",
-                    device.as_deref().unwrap_or("-"),
-                    homeserver.as_deref().unwrap_or("-")
-                )
+            let message = if user.is_some() {
+                "profile store unlocked; stored Matrix session restored".to_owned()
             } else {
                 "profile store unlocked; no stored Matrix session".to_owned()
             };
@@ -506,5 +502,125 @@ pub fn render_ipc_result_with_signaling(
         IpcResult::Detached { job } => {
             CommandOutcome::result("detach", format!("detached from job {job}"))
         }
+        IpcResult::TotpEnrollmentStarted {
+            enrollment_id,
+            name,
+            expires_in_ms,
+            ..
+        } => CommandOutcome::result(
+            "2fa",
+            format!(
+                "started TOTP enrollment for {name} (enrollment {enrollment_id}, expires_in_ms {expires_in_ms})"
+            ),
+        ),
+        IpcResult::TotpEnrollmentQr { enrollment_id, .. } => CommandOutcome::result(
+            "2fa",
+            format!(
+                "TOTP enrollment QR for {enrollment_id} is delivered only through the trusted terminal; no QR material is included in output"
+            ),
+        ),
+        IpcResult::TotpEnrollmentCancelled { enrollment_id } => {
+            CommandOutcome::result("2fa", format!("cancelled TOTP enrollment {enrollment_id}"))
+        }
+        IpcResult::TotpProfile {
+            name,
+            generation,
+            bound_services,
+            state,
+        } => {
+            let bound = if bound_services.is_empty() {
+                "none".to_owned()
+            } else {
+                bound_services.join(",")
+            };
+            CommandOutcome::result(
+                "2fa",
+                format!(
+                    "TOTP profile {name} generation {generation} state {state} bound_services {bound}"
+                ),
+            )
+        }
+        IpcResult::TotpList {
+            vault_state,
+            backend,
+            profiles,
+            bindings,
+            ..
+        } => {
+            let mut lines = vec![format!(
+                "TOTP vault {vault_state} backend {backend}; {} profiles; {} bindings",
+                profiles.len(),
+                bindings.len()
+            )];
+            for profile in profiles {
+                let bound = if profile.bound_services.is_empty() {
+                    "none".to_owned()
+                } else {
+                    profile.bound_services.join(",")
+                };
+                lines.push(format!(
+                    "profile {} generation {} state {} bound_services {}",
+                    profile.name, profile.generation, profile.state, bound
+                ));
+            }
+            for binding in bindings {
+                let factor = binding.factor.as_deref().unwrap_or("-");
+                let factor_generation = binding
+                    .factor_generation
+                    .map_or_else(|| "-".to_owned(), |value| value.to_string());
+                let policy_generation = binding
+                    .policy_generation
+                    .map_or_else(|| "-".to_owned(), |value| value.to_string());
+                lines.push(format!(
+                    "binding {} factor {} state {} factor_generation {} policy_generation {}",
+                    binding.service, factor, binding.state, factor_generation, policy_generation
+                ));
+            }
+            CommandOutcome::result("2fa", lines.join("\n"))
+        }
+        IpcResult::TotpVerified { name } => {
+            CommandOutcome::result("2fa", format!("verified TOTP profile {name}"))
+        }
+        IpcResult::TotpRotated {
+            name,
+            generation,
+            invalidated_services,
+        } => {
+            let invalidated = if invalidated_services.is_empty() {
+                "none".to_owned()
+            } else {
+                invalidated_services.join(",")
+            };
+            CommandOutcome::result(
+                "2fa",
+                format!(
+                    "rotated TOTP profile {name} to generation {generation}; invalidated_services {invalidated}"
+                ),
+            )
+        }
+        IpcResult::TotpRemoved { name } => {
+            CommandOutcome::result("2fa", format!("removed TOTP profile {name}"))
+        }
+        IpcResult::TotpBound {
+            service,
+            factor,
+            factor_generation,
+            policy_generation,
+        } => CommandOutcome::result(
+            "2fa",
+            format!(
+                "bound service {service} to TOTP factor {factor} (factor_generation {factor_generation}, policy_generation {policy_generation})"
+            ),
+        ),
+        IpcResult::TotpUnbound { service } => {
+            CommandOutcome::result("2fa", format!("unbound service {service}"))
+        }
+        IpcResult::TotpResponded { job } => {
+            CommandOutcome::result("2fa", format!("accepted TOTP response for job {job}"))
+        }
+        IpcResult::Locked => CommandOutcome::result(
+            "lock",
+            "profile locked; jobs cancelled and in-memory keys released",
+        ),
     }
 }

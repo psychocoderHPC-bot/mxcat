@@ -3,7 +3,7 @@
 
 # Release packaging
 
-This page documents release preparation for the Linux v1 milestone. Packaging automation and the procedure are prepared here; no release tag, GitHub release, or published artifact has been created yet. Final automated validation at main commit `e3a502501b97b4d4ba779aaa34e4b638cb9e0688` (tree `bfcb5e7e1099684400ba04c22e33b14562576aea`, I24) is complete and recorded in [testing](testing.md); the release controller creates the tag, packages the tagged commit, and publishes artifacts after the documented pending external gates are recorded as limitations rather than claimed as passed.
+This page documents release preparation for the Linux v1 milestone. Packaging automation and the procedure are prepared here. An annotated unsigned `v0.1.0` tag was created on main commit `43fda972bf0cb49a4664d08ba8f108854ddbedb6` (tree `ddba0ad35b36c621cb560d81bf09491c2dc892ad`), and deterministic local packaging plus checksum verification completed: source archive, Linux x86_64 binary archive, license bundle, man page, third-party notices, and `SHA256SUMS` were staged outside git. GitHub release publication is blocked at the asset-upload endpoint: the Terok vault forwards API requests to `api.github.com` regardless of Host, so `uploads.github.com` asset uploads return 404/401, the draft release was rolled back, and no published GitHub release or published artifact exists. Final automated validation at main commit `e3a502501b97b4d4ba779aaa34e4b638cb9e0688` (tree `bfcb5e7e1099684400ba04c22e33b14562576aea`, I24) is complete and recorded in [testing](testing.md); documented pending external gates remain limitations rather than claimed passes.
 
 ## Scope and release requirements
 
@@ -80,7 +80,7 @@ The output directory contains:
 | `THIRD-PARTY-NOTICES.md` | Generated third-party crate inventory, license file list, canonical texts, SQLite public-domain notice, and upstream NOTICE material. |
 | `SHA256SUMS` | SHA-256 checksums for the five files above in `sha256sum -c` format. |
 
-Archives are deterministic: members are sorted, ownership is `0:0`, names are empty, tar mtimes use the release commit timestamp, file modes normalize to `0644`/`0755`, and gzip headers use mtime zero and no file name. The script rejects archive paths under `.git`, `target`, `tmp`, or `dist` and rejects likely secret filenames. The tracked source archive also includes the local-signaling documentation, `tests/local-signaling/` fixture/harness scripts and sanitized JSON plan, `scripts/local-signaling-matrix.sh`, and `examples/local-signaling/`. Those files contain no private keys or generated certificates; fixture material is created only at runtime in temporary directories and none of it is packaged.
+Archives are deterministic: members are sorted, ownership is `0:0`, names are empty, tar mtimes use the release commit timestamp, file modes normalize to `0644`/`0755`, and gzip headers use mtime zero and no file name. The script rejects archive paths under `.git`, `target`, `tmp`, or `dist` and rejects likely secret filenames. The tracked source archive also includes the local-signaling documentation, `tests/local-signaling/` fixture/harness scripts and sanitized JSON plan, `scripts/local-signaling-matrix.sh`, and `examples/local-signaling/`. The tracked source archive likewise includes the 2FA documentation and synthetic `tests/2fa/` fixtures, matrix/harness scripts, `scripts/2fa-matrix.sh`, `scripts/2fa-leak-scan.sh`, and `examples/2fa/`; these contain only public synthetic RFC 6238 vectors, clearly marked test-only passphrases and URI templates, with no generated passphrases, seeds, codes, URIs, QR images, certificates or private keys. Runtime and CLI TOTP enrollment and enforcement are implemented behind the optional non-default `totp-v1` Cargo feature, so the default release build keeps TOTP unavailable and makes no claim that `2fa` commands or TOTP enforcement are enabled in that binary. Fixture material is created only at runtime in temporary directories and none of it is packaged.
 
 ## Verify and install
 
@@ -117,40 +117,44 @@ The bundle also includes:
 
 Recheck `cargo deny check licenses`, `cargo deny check`, `reuse lint`, and dependency advisory status for every lockfile change or release. If a dependency update adds a new license identifier without available text or changes the NOTICE set, review the generated `THIRD-PARTY-NOTICES.md` and the package entries before release.
 
-## Final pending tag and publication steps (controller/I25)
+## Final tag and publication status (controller/I25)
 
 Final automated validation and integration are complete at main
 `e3a502501b97b4d4ba779aaa34e4b638cb9e0688` (tree
-`bfcb5e7e1099684400ba04c22e33b14562576aea`, I24). The release tag and GitHub
-release remain pending controller steps:
+`bfcb5e7e1099684400ba04c22e33b14562576aea`, I24). The release tag and local
+packaging completed; GitHub release publication is blocked:
 
-1. Confirm the integrated release commit is the final main commit (or a later
-   controller-approved commit whose docs re-pin it) and that no release blocker
-   is open.
-2. On the final integrated commit, the repository gates from
-   [CONTRIBUTING.md](../CONTRIBUTING.md) were run in I24: formatting, check,
-   clippy default/all-features, tests, rustdoc, release build, `reuse lint`
-   260/260, `cargo deny check` root and fuzz, `bash scripts/check-docs.sh`,
-   gitleaks 8.30.1 exact CI command (0 leaks), systemd-analyze verify,
-   benchmark dry-run, and `git diff --check`. Record live-path results and keep
-   unavailable external gates labeled pending.
+1. The integrated release commit was confirmed and tagged: annotated unsigned
+   tag `v0.1.0` object `1fe554f11fd5c62087658a90b28e87dec5e19446` points to main
+   commit `43fda972bf0cb49a4664d08ba8f108854ddbedb6` (tree
+   `ddba0ad35b36c621cb560d81bf09491c2dc892ad`). The tag is unsigned because no
+   configured GPG/SSH signing key was available; do not move or reuse it.
+2. Repository gates from [CONTRIBUTING.md](../CONTRIBUTING.md) were run during
+   I24 and later validation: formatting, check, clippy default/all-features,
+   tests, rustdoc, release build, `reuse lint` 260/260, `cargo deny check` root
+   and fuzz, `bash scripts/check-docs.sh`, gitleaks 8.30.1 exact CI command
+   (0 leaks), systemd-analyze verify, benchmark dry-run, and `git diff --check`.
+   Live-path results are recorded in [testing](testing.md); unavailable external
+   gates remain labeled pending.
 3. Release-binary automated smoke passed on both hosts; a live final-binary
-   smoke is blocked by a locked local profile and deferred by the user, so keep
-   that item pending and do not claim it passed.
-4. Create and verify a signed tag `v0.1.0` on the final integrated commit. Do
-   not move or reuse a published tag.
-5. Check out the tag with a clean worktree and run
-   `scripts/package-release.sh --version v0.1.0 --output-dir dist` (or supply
-   the verified release binary with `--binary` and `--binary-sha256`).
-6. Verify `sha256sum -c SHA256SUMS`, archive membership and exclusions, man-page
+   smoke was blocked by a locked local profile and deferred by the user, so it
+   remains pending and is not claimed as passed.
+4. The tag was checked out with a clean worktree and
+   `scripts/package-release.sh --version v0.1.0 --source-ref v0.1.0 --output-dir dist`
+   built from the verified release binary (SHA-256
+   `2c0206e64c0db1a6aca864ff549e75df77fea04c84ae0f9513921025a43ab999`,
+   96,828,920 bytes). A deterministic rerun produced identical `SHA256SUMS`.
+5. `sha256sum -c SHA256SUMS`, archive membership and exclusions, man-page
    rendering, notices and license contents, commit/tag identity, and
-   source-availability links.
-7. Publish the GitHub release from the controller side with the source archive,
-   binary archive, license bundle, man page, `THIRD-PARTY-NOTICES.md`, and
-   `SHA256SUMS`; include known limitations and pending external gates from
-   [testing](testing.md) rather than claiming unverified paths work.
-8. Push the tag and release only after the controller approves publication; the
-   packaging script itself never tags, pushes, or publishes.
+   source-availability links were verified for the staged artifacts.
+6. GitHub release publication is blocked: creating a draft release worked, but
+   asset upload to `uploads.github.com` returned HTTP 404/401 because the vault
+   HTTP socket forwards all requests to `api.github.com` regardless of Host and
+   GraphQL has no asset-upload mutation. The draft was rolled back and API
+   readback confirms no `v0.1.0` release exists. The verified artifacts remain
+   staged outside git for a controller-side upload through an allowed route.
+7. The packaging script itself never tags, pushes, or publishes; publication
+   still requires controller approval and a working asset-upload route.
 
 ## Preparation validation note
 
@@ -161,7 +165,6 @@ with an earlier verified Linux release binary, deterministic reruns,
 API, `bash scripts/check-docs.sh`, `reuse lint`, and `git diff --check`. Final
 I24 validation at main `e3a5025` rebuilt and smoke-checked the final release
 binary (`2c0206e64c0db1a6aca864ff549e75df77fea04c84ae0f9513921025a43ab999`,
-96,828,920 bytes) and the man-page example; packaging the tagged final commit
-and publishing artifacts remain pending. These checks validate the packaging
-automation; they do not create a release tag, publish artifacts, or replace
-final validation of the tagged release commit.
+96,828,920 bytes) and the man-page example. Release packaging of the tagged
+`v0.1.0` commit completed locally and checksum verification passed; GitHub
+release asset publication remains blocked and no published release exists.

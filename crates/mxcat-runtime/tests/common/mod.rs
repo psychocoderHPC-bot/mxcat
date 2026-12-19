@@ -405,6 +405,9 @@ impl EngineHandler for MockEngine {
                     device: None,
                     homeserver: None,
                 }),
+                _ => Err(IpcError::invalid_request(
+                    "mock engine does not implement this command",
+                )),
             }
         })
     }

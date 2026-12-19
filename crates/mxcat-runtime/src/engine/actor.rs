@@ -4,17 +4,20 @@
 //! Engine actor: owns the deterministic core `SessionMachine`, job bindings,
 //! session drivers and signaling event dispatch.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use zeroize::Zeroize;
 
 use mxcat_core::{
-    self as core, AuthorizedSession, BindSpec, CancelReason, Command as CoreMachineCommand,
-    Completion, CompletionPayload, ConnectSpec, Effect, Event as CoreEvent,
-    Generation as CoreGeneration, Input, JobId as CoreJobId, ListenSpec, Mode as CoreMode,
-    SessionId as CoreSessionId, SessionMachine, StopTarget, Tick, TimerTick,
+    self as core, AuthorizedSession, BindSpec, CancelReason, ChallengeHandle, ChallengeId,
+    Command as CoreMachineCommand, Completion, CompletionPayload, ConnectSpec, Effect,
+    Event as CoreEvent, Generation as CoreGeneration, Input, JobId as CoreJobId, ListenSpec,
+    Mode as CoreMode, SessionId as CoreSessionId, SessionMachine, StopTarget, Tick, TimerTick,
+    TotpCode, TotpConnectionId, TotpConsumedStep, TotpRecheckFailure, TotpRecheckOutcome,
+    TotpResponse, TotpResponseOutcome,
 };
 use mxcat_protocol::sdp::SdpReassembler;
 use mxcat_protocol::{
@@ -41,11 +44,14 @@ use super::rtc::{
 };
 use super::state::{AuthState, PendingApproval};
 use super::verify::{VerificationDecision, run_verification_driver};
-use super::{EngineError, ipc_error_from_core_code, proto};
+use super::{EngineError, TotpClockMonitor, ipc_error_from_core_code, proto};
 use crate::clock::{MonotonicInstant, SuspendAwareClock, sleep_until_monotonic};
 use crate::daemon::{EngineContext, JobContext, JobEventSender, JobRole, JobSpec};
 use crate::ipc::{DiscoveryOffer as IpcDiscoveryOffer, IpcError, IpcResult, ObservedCandidateInfo};
-use crate::store::{ApprovalState, AuditDecision, AuditLog, StateStore};
+use crate::store::{ApprovalState, AuditDecision, AuditLog, SecretText, StateStore};
+use crate::totp::{
+    self, FactorVerification, ListenerTotpResolution, TOTP_AUTH_METHOD, TotpRuntimeError,
+};
 
 /// Core commands delivered from non-job engine commands.
 #[derive(Debug, Clone)]
@@ -67,6 +73,9 @@ pub enum ActorMsg {
         cancel: CancellationToken,
         events: JobEventSender,
         reply: oneshot::Sender<Result<(), IpcError>>,
+        /// Signalled when start resolution completes (listener inserted or
+        /// start rejected/failed), independent of the job lifetime reply.
+        start_ack: oneshot::Sender<()>,
     },
     JobCancelled {
         daemon_job_id: String,
@@ -139,6 +148,21 @@ pub enum ActorMsg {
     ConnectionClosed {
         connection_id: u64,
     },
+    TotpRespond {
+        connection_id: u64,
+        job: String,
+        nonce: String,
+        code: SecretText,
+        reply: oneshot::Sender<Result<(), EngineError>>,
+    },
+    TotpPolicyChanged {
+        services: Vec<core::ServiceName>,
+        reply: oneshot::Sender<()>,
+    },
+    ServiceActive {
+        service: core::ServiceName,
+        reply: oneshot::Sender<bool>,
+    },
     Tick,
     Shutdown {
         reply: oneshot::Sender<()>,
@@ -183,6 +207,23 @@ pub enum SessionMsg {
         session_id: CoreSessionId,
         generation: CoreGeneration,
         nonce: String,
+    },
+    AuthResponse {
+        session_id: CoreSessionId,
+        generation: CoreGeneration,
+        challenge: String,
+        code: TotpCode,
+    },
+    TotpChallenge {
+        session_id: CoreSessionId,
+        generation: CoreGeneration,
+        challenge: String,
+        remaining_ms: u64,
+    },
+    AuthDenied {
+        session_id: CoreSessionId,
+        generation: CoreGeneration,
+        challenge: String,
     },
     ControlClosed {
         session_id: CoreSessionId,
@@ -252,6 +293,20 @@ pub enum SessionCmd {
         listener: ConnectorListener,
         config: SessionConfig,
     },
+    /// Send one TOTP AUTH_CHALLENGE over the control channel.
+    TotpChallenge {
+        challenge: String,
+        remaining_ms: u64,
+    },
+    /// Send one TOTP AUTH_RESPONSE over the control channel.
+    TotpResponse {
+        challenge: String,
+        code: TotpCode,
+    },
+    /// Send one generic AUTH_DENIED over the control channel.
+    TotpDenied {
+        challenge: String,
+    },
     /// Refresh Matrix TURN credentials before future allocations.
     RefreshTurn {
         now_ms: u64,
@@ -270,6 +325,23 @@ enum JobSpecParse {
     Connect(ConnectSpec),
 }
 
+#[derive(Clone)]
+struct TotpPendingRuntime {
+    service: core::ServiceName,
+    challenge_id: ChallengeId,
+    connection_id: TotpConnectionId,
+    deadline_ms: u64,
+}
+
+struct ConnectorPrompt {
+    connection_id: u64,
+    job_id: String,
+    session_id: CoreSessionId,
+    generation: CoreGeneration,
+    challenge: String,
+    expires_ms: u64,
+}
+
 enum SendFailure {
     Grant {
         session_id: CoreSessionId,
@@ -283,11 +355,12 @@ struct JobEntry {
     role: JobRole,
     events: JobEventSender,
     cancel: CancellationToken,
-    store: Arc<dyn StateStore>,
     completion: Option<oneshot::Sender<Result<(), IpcError>>>,
     core_job_id: Option<CoreJobId>,
     cancel_requested: bool,
     network_consent: bool,
+    owner_connection_id: u64,
+    totp_stdin: bool,
 }
 
 struct ListenerService {
@@ -306,12 +379,14 @@ struct AttemptInfo {
     selected_device: Option<core::DeviceId>,
     spec: ConnectSpec,
     network_consent: bool,
+    totp_stdin: bool,
 }
 
 struct GrantParams {
     handshake_timeout: Duration,
     heartbeat: Duration,
     lease_timeout: Duration,
+    authorization_method: core::AuthorizationMethod,
 }
 
 struct SessionEntry {
@@ -321,6 +396,7 @@ struct SessionEntry {
     peer_fingerprint: String,
     daemon_job_id: String,
     role: SessionRoleKind,
+    totp_protected: bool,
     attempt_id: Option<core::AttemptId>,
     cmd_tx: Option<mpsc::Sender<SessionCmd>>,
     bind: Option<EffectiveBind>,
@@ -359,6 +435,7 @@ struct ConnectorInit {
     heartbeat: Duration,
     lease_timeout: Duration,
     peer_device: String,
+    authorization_method: core::AuthorizationMethod,
 }
 
 struct ListenerInit {
@@ -436,6 +513,23 @@ pub struct Actor {
     grant_params: BTreeMap<CoreSessionId, GrantParams>,
     pending_discoveries: BTreeMap<String, PendingDiscovery>,
     verifications: BTreeMap<u64, ActiveVerification>,
+    totp: Arc<Mutex<Option<Arc<totp::TotpService>>>>,
+    totp_authorizers: BTreeMap<core::ServiceName, core::TotpAuthorizer>,
+    totp_pending: BTreeMap<CoreSessionId, TotpPendingRuntime>,
+    connector_prompts: BTreeMap<String, ConnectorPrompt>,
+    connector_prompt_by_session: BTreeMap<CoreSessionId, String>,
+    totp_connector_responded: BTreeSet<CoreSessionId>,
+    totp_clock_monitor: Arc<TotpClockMonitor>,
+    totp_policy_lock: Arc<Mutex<()>>,
+}
+
+fn totp_policy_record(service: &str) -> crate::store::ServicePolicyRecord {
+    crate::store::ServicePolicyRecord {
+        schema_version: crate::store::STATE_SCHEMA_VERSION,
+        service: service.to_owned(),
+        required_method: TOTP_AUTH_METHOD.to_owned(),
+        require_verified_device: true,
+    }
 }
 
 fn session_config() -> SessionConfig {
@@ -508,6 +602,9 @@ impl Actor {
         machine: SessionMachine,
         enrollment_decision_fetches: Arc<AtomicU64>,
         enrollment_decision_processed: Arc<AtomicU64>,
+        totp: Arc<Mutex<Option<Arc<totp::TotpService>>>>,
+        totp_clock_monitor: Arc<TotpClockMonitor>,
+        totp_policy_lock: Arc<Mutex<()>>,
     ) -> Self {
         let monotonic_origin_ms = monotonic_clock.now_millis();
         Self {
@@ -534,6 +631,14 @@ impl Actor {
             grant_params: BTreeMap::new(),
             pending_discoveries: BTreeMap::new(),
             verifications: BTreeMap::new(),
+            totp,
+            totp_authorizers: BTreeMap::new(),
+            totp_pending: BTreeMap::new(),
+            connector_prompts: BTreeMap::new(),
+            connector_prompt_by_session: BTreeMap::new(),
+            totp_connector_responded: BTreeSet::new(),
+            totp_clock_monitor,
+            totp_policy_lock,
         }
     }
 
@@ -592,7 +697,11 @@ impl Actor {
                 cancel,
                 events,
                 reply,
-            } => self.handle_start_job(ctx, job, spec, cancel, events, reply),
+                start_ack,
+            } => {
+                self.handle_start_job(ctx, job, spec, cancel, events, reply);
+                let _ = start_ack.send(());
+            }
             ActorMsg::JobCancelled { daemon_job_id } => self.handle_job_cancelled(&daemon_job_id),
             ActorMsg::CoreCommand { command, reply } => {
                 let result = self.handle_core_command(command);
@@ -723,6 +832,38 @@ impl Actor {
                 if let Some(entry) = self.verifications.remove(&connection_id) {
                     entry.cancel.cancel();
                 }
+                let stale: Vec<String> = self
+                    .connector_prompts
+                    .iter()
+                    .filter(|(_, prompt)| prompt.connection_id == connection_id)
+                    .map(|(nonce, _)| nonce.clone())
+                    .collect();
+                for nonce in stale {
+                    if let Some(prompt) = self.connector_prompts.remove(&nonce) {
+                        self.remove_connector_prompt_index(&prompt.session_id, &nonce);
+                        self.fail_connector_session(
+                            prompt.session_id,
+                            prompt.generation,
+                            EngineError::AuthDenied("TOTP prompt input connection closed".into()),
+                        );
+                    }
+                }
+            }
+            ActorMsg::TotpRespond {
+                connection_id,
+                job,
+                nonce,
+                code,
+                reply,
+            } => self.handle_totp_respond(connection_id, &job, &nonce, &code, reply),
+            ActorMsg::TotpPolicyChanged { services, reply } => {
+                self.handle_totp_policy_changed(services);
+                let _ = reply.send(());
+            }
+            ActorMsg::ServiceActive { service, reply } => {
+                let active = self.listeners.contains_key(&service)
+                    || self.sessions.values().any(|entry| entry.service == service);
+                let _ = reply.send(active);
             }
             ActorMsg::Tick => self.on_tick(),
             ActorMsg::Shutdown { .. } => {}
@@ -823,9 +964,795 @@ impl Actor {
         });
     }
 
+    fn remove_connector_prompt_index(&mut self, session_id: &CoreSessionId, nonce: &str) {
+        if self
+            .connector_prompt_by_session
+            .get(session_id)
+            .is_some_and(|stored| stored == nonce)
+        {
+            self.connector_prompt_by_session.remove(session_id);
+        }
+    }
+
+    fn remove_connector_prompt(&mut self, nonce: &str) {
+        if let Some(prompt) = self.connector_prompts.remove(nonce) {
+            self.remove_connector_prompt_index(&prompt.session_id, nonce);
+        }
+    }
+
+    fn clear_connector_prompts_for_session(&mut self, session_id: &CoreSessionId) {
+        if let Some(nonce) = self.connector_prompt_by_session.remove(session_id) {
+            self.connector_prompts.remove(&nonce);
+        }
+        let stale: Vec<String> = self
+            .connector_prompts
+            .iter()
+            .filter(|(_, prompt)| &prompt.session_id == session_id)
+            .map(|(nonce, _)| nonce.clone())
+            .collect();
+        for nonce in stale {
+            self.connector_prompts.remove(&nonce);
+        }
+    }
+
+    fn fail_connector_session(
+        &mut self,
+        session_id: CoreSessionId,
+        generation: CoreGeneration,
+        error: EngineError,
+    ) {
+        self.clear_connector_prompts_for_session(&session_id);
+        self.totp_pending.remove(&session_id);
+        self.totp_connector_responded.remove(&session_id);
+        let daemon_job_id = self
+            .sessions
+            .get(&session_id)
+            .map(|entry| entry.daemon_job_id.clone());
+        let state = self.machine.admission_state(&session_id);
+        let event = if state == Some(core::AdmissionState::Active) {
+            CoreEvent::TerminalFailure {
+                session_id: session_id.clone(),
+                generation,
+            }
+        } else {
+            CoreEvent::NegotiationFailed {
+                session_id: session_id.clone(),
+                generation,
+            }
+        };
+        self.apply_input(Input::Event(event), None);
+        if let Some(entry) = self.sessions.remove(&session_id) {
+            if let Some(tx) = entry.cmd_tx {
+                let _ = tx.try_send(SessionCmd::Close);
+            }
+            if entry.totp_protected
+                && let Some(authorizer) = self.totp_authorizers.get_mut(&entry.service)
+            {
+                authorizer.cancel(&session_id);
+            }
+        }
+        if let Some(job_id) = daemon_job_id {
+            self.finish_job(&job_id, Err(error.to_ipc_error()));
+        }
+    }
+
+    fn deny_totp_session(
+        &mut self,
+        session_id: &CoreSessionId,
+        generation: CoreGeneration,
+        response_challenge: Option<String>,
+        code: core::DenialCode,
+        cancel_authorizer: bool,
+    ) {
+        let pending = self.totp_pending.remove(session_id);
+        let service = pending
+            .as_ref()
+            .map(|pending| pending.service.clone())
+            .or_else(|| {
+                self.sessions
+                    .get(session_id)
+                    .map(|entry| entry.service.clone())
+            });
+        let core_challenge = self.machine.admission(session_id).and_then(|admission| {
+            admission
+                .challenge()
+                .map(|handle| handle.challenge_id().clone())
+        });
+        let challenge_for_msg = response_challenge
+            .or_else(|| {
+                pending
+                    .as_ref()
+                    .map(|pending| pending.challenge_id.as_str().to_owned())
+            })
+            .or_else(|| {
+                core_challenge
+                    .as_ref()
+                    .map(|challenge| challenge.as_str().to_owned())
+            });
+        if cancel_authorizer
+            && let Some(service) = &service
+            && let Some(authorizer) = self.totp_authorizers.get_mut(service)
+        {
+            authorizer.cancel(session_id);
+        }
+        if let Some(challenge) = challenge_for_msg
+            && let Some(entry) = self.sessions.get(session_id)
+            && let Some(tx) = &entry.cmd_tx
+        {
+            let _ = tx.try_send(SessionCmd::TotpDenied { challenge });
+        }
+        match self.machine.admission_state(session_id) {
+            Some(core::AdmissionState::Authorizing) => {
+                if let Some(challenge_id) = core_challenge {
+                    self.apply_input(
+                        Input::Completion(Completion::new(
+                            session_id.clone(),
+                            generation,
+                            CompletionPayload::AuthorizationDecided {
+                                challenge_id: Some(challenge_id),
+                                decision: core::AuthorizerDecision::Denied(code),
+                            },
+                        )),
+                        None,
+                    );
+                } else {
+                    self.apply_input(
+                        Input::Event(CoreEvent::NegotiationFailed {
+                            session_id: session_id.clone(),
+                            generation,
+                        }),
+                        None,
+                    );
+                }
+            }
+            Some(_) => {
+                self.apply_input(
+                    Input::Event(CoreEvent::TerminalFailure {
+                        session_id: session_id.clone(),
+                        generation,
+                    }),
+                    None,
+                );
+            }
+            None => {}
+        }
+        self.clear_connector_prompts_for_session(session_id);
+    }
+
+    fn handle_totp_respond(
+        &mut self,
+        connection_id: u64,
+        job: &str,
+        nonce: &str,
+        code: &SecretText,
+        reply: oneshot::Sender<Result<(), EngineError>>,
+    ) {
+        if !totp::enabled() {
+            let _ = reply.send(Err(EngineError::Totp(TotpRuntimeError::Unsupported)));
+            return;
+        }
+        let Some(job_entry) = self.jobs.get(job) else {
+            let _ = reply.send(Err(EngineError::NotFound("job not found".into())));
+            return;
+        };
+        if job_entry.owner_connection_id != connection_id {
+            let _ = reply.send(Err(EngineError::AuthDenied(
+                "TOTP prompt response is not scoped to this job owner".into(),
+            )));
+            return;
+        }
+        let Some(prompt) = self.connector_prompts.get(nonce) else {
+            let _ = reply.send(Err(EngineError::AuthDenied(
+                "TOTP prompt is no longer pending".into(),
+            )));
+            return;
+        };
+        let prompt_job = prompt.job_id.clone();
+        let session_id = prompt.session_id.clone();
+        let generation = prompt.generation;
+        let challenge = prompt.challenge.clone();
+        let expires_ms = prompt.expires_ms;
+        if prompt_job != job {
+            let _ = reply.send(Err(EngineError::AuthDenied(
+                "TOTP prompt does not belong to this job".into(),
+            )));
+            return;
+        }
+        let parsed = match TotpCode::parse(code.expose()) {
+            Ok(code) => code,
+            Err(_) => {
+                let _ = reply.send(Err(EngineError::InvalidRequest("invalid TOTP code".into())));
+                return;
+            }
+        };
+        if self.monotonic_clock.now_millis() >= expires_ms {
+            self.remove_connector_prompt(nonce);
+            self.fail_connector_session(
+                session_id,
+                generation,
+                EngineError::AuthDenied("TOTP authorization timed out".into()),
+            );
+            let _ = reply.send(Err(EngineError::AuthDenied("TOTP prompt expired".into())));
+            return;
+        }
+        self.remove_connector_prompt(nonce);
+        let sent = self
+            .sessions
+            .get(&session_id)
+            .and_then(|entry| entry.cmd_tx.as_ref())
+            .is_some_and(|tx| {
+                tx.try_send(SessionCmd::TotpResponse {
+                    challenge,
+                    code: parsed,
+                })
+                .is_ok()
+            });
+        if !sent {
+            self.fail_connector_session(
+                session_id,
+                generation,
+                EngineError::AuthDenied("connector session is unavailable".into()),
+            );
+            let _ = reply.send(Err(EngineError::Daemon(
+                "connector session is unavailable".into(),
+            )));
+            return;
+        }
+        self.totp_connector_responded.insert(session_id);
+        let _ = reply.send(Ok(()));
+    }
+
+    fn handle_totp_policy_changed(&mut self, services: Vec<core::ServiceName>) {
+        let mut affected = Vec::new();
+        for service in &services {
+            if let Some(mut authorizer) = self.totp_authorizers.remove(service) {
+                authorizer.invalidate_all();
+            }
+            let sessions: Vec<(CoreSessionId, CoreGeneration, SessionRoleKind)> = self
+                .sessions
+                .iter()
+                .filter(|(_, entry)| &entry.service == service && entry.totp_protected)
+                .map(|(session_id, entry)| (session_id.clone(), entry.generation, entry.role))
+                .collect();
+            for (session_id, generation, role) in sessions {
+                affected.push((session_id, generation, role));
+            }
+        }
+        for (session_id, generation, role) in affected {
+            match role {
+                SessionRoleKind::Connector => {
+                    self.fail_connector_session(
+                        session_id,
+                        generation,
+                        EngineError::AuthDenied("TOTP policy changed; reconnect required".into()),
+                    );
+                }
+                SessionRoleKind::Listener => {
+                    if self.machine.admission_state(&session_id)
+                        == Some(core::AdmissionState::Authorizing)
+                    {
+                        let response_challenge = self
+                            .totp_pending
+                            .get(&session_id)
+                            .map(|pending| pending.challenge_id.as_str().to_owned());
+                        self.deny_totp_session(
+                            &session_id,
+                            generation,
+                            response_challenge,
+                            core::DenialCode::PolicyDenied,
+                            true,
+                        );
+                    } else {
+                        self.clear_connector_prompts_for_session(&session_id);
+                        self.totp_pending.remove(&session_id);
+                        self.apply_input(
+                            Input::Event(CoreEvent::TerminalFailure {
+                                session_id: session_id.clone(),
+                                generation,
+                            }),
+                            None,
+                        );
+                        if let Some(entry) = self.sessions.remove(&session_id) {
+                            if let Some(tx) = entry.cmd_tx {
+                                let _ = tx.try_send(SessionCmd::Close);
+                            }
+                            if entry.totp_protected
+                                && let Some(authorizer) =
+                                    self.totp_authorizers.get_mut(&entry.service)
+                            {
+                                authorizer.cancel(&session_id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_totp_auth_response(
+        &mut self,
+        session_id: CoreSessionId,
+        generation: CoreGeneration,
+        challenge: String,
+        code: TotpCode,
+    ) {
+        // Serialize consume/recheck/grant against rotation, revoke, lock and
+        // binding policy mutation. No await occurs while this lock is held.
+        let policy_lock = self.totp_policy_lock.clone();
+        let _policy_guard = policy_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(entry) = self.sessions.get(&session_id) else {
+            return;
+        };
+        if entry.role != SessionRoleKind::Listener || entry.generation != generation {
+            self.deny_totp_session(
+                &session_id,
+                generation,
+                Some(challenge),
+                core::DenialCode::PolicyDenied,
+                false,
+            );
+            return;
+        }
+        if !totp::enabled() {
+            self.deny_totp_session(
+                &session_id,
+                generation,
+                Some(challenge),
+                core::DenialCode::UnsupportedMethod,
+                false,
+            );
+            return;
+        }
+        let Some(pending) = self.totp_pending.get(&session_id).cloned() else {
+            self.deny_totp_session(
+                &session_id,
+                generation,
+                Some(challenge),
+                core::DenialCode::PolicyDenied,
+                false,
+            );
+            return;
+        };
+        let Ok(challenge_id) = ChallengeId::new(&challenge) else {
+            self.deny_totp_session(
+                &session_id,
+                generation,
+                Some(challenge),
+                core::DenialCode::PolicyDenied,
+                true,
+            );
+            return;
+        };
+        let response = match TotpResponse::new(session_id.clone(), challenge_id.clone(), code) {
+            Ok(response) => response,
+            Err(_) => {
+                self.deny_totp_session(
+                    &session_id,
+                    generation,
+                    Some(challenge),
+                    core::DenialCode::PolicyDenied,
+                    true,
+                );
+                return;
+            }
+        };
+        let Some(totp_service) = self.totp_service() else {
+            self.deny_totp_session(
+                &session_id,
+                generation,
+                Some(challenge),
+                core::DenialCode::PolicyDenied,
+                true,
+            );
+            return;
+        };
+        let session_ok = self
+            .machine
+            .admission(&session_id)
+            .is_some_and(|admission| {
+                admission.generation() == generation
+                    && admission.service() == &pending.service
+                    && admission.state() == core::AdmissionState::Authorizing
+                    && admission
+                        .challenge()
+                        .is_some_and(|handle| handle.challenge_id() == &pending.challenge_id)
+            });
+        let connection_ok = self
+            .sessions
+            .get(&session_id)
+            .is_some_and(|entry| entry.cmd_tx.is_some());
+        let generation_ok = self
+            .listeners
+            .get(&pending.service)
+            .is_some_and(|listener| listener.generation == generation);
+        if !session_ok || !connection_ok || !generation_ok {
+            self.deny_totp_session(
+                &session_id,
+                generation,
+                Some(challenge),
+                core::DenialCode::PolicyDenied,
+                true,
+            );
+            return;
+        }
+        let wall_ms = self.clock.now_ms();
+        let now_mono_ms = self.monotonic_clock.now_millis();
+        self.totp_clock_monitor.observe(wall_ms, now_mono_ms);
+        let now_unix_secs = wall_ms / 1000;
+        let now_rate_secs = now_mono_ms / 1000;
+        let now_tick = self.now_tick();
+        let mono_now = core::lease::MonotonicMs::from_millis(now_tick.as_millis());
+        let store = self.store.lock().ok().and_then(|slot| slot.clone());
+        let mut verifier = RuntimeTotpVerifier {
+            service: Arc::clone(&totp_service),
+            now_unix_secs,
+            now_rate_secs,
+            now_mono_ms,
+        };
+        let mut recheck = RuntimeTotpRecheck {
+            auth: Arc::clone(&self.auth),
+            store,
+            service: pending.service.clone(),
+            totp: Arc::clone(&totp_service),
+            session_ok,
+            connection_ok,
+            generation_ok,
+            expected_generation: generation,
+            now_mono_ms,
+        };
+        let outcome = match self.totp_authorizers.get_mut(&pending.service) {
+            Some(authorizer) => {
+                authorizer.respond(&response, mono_now, &mut verifier, &mut recheck)
+            }
+            None => {
+                self.deny_totp_session(
+                    &session_id,
+                    generation,
+                    Some(challenge),
+                    core::DenialCode::PolicyDenied,
+                    true,
+                );
+                return;
+            }
+        };
+        match outcome {
+            TotpResponseOutcome::Approved {
+                challenge_id,
+                consumed: _,
+                capability,
+            } => {
+                self.totp_pending.remove(&session_id);
+                self.apply_input(
+                    Input::Completion(Completion::new(
+                        session_id.clone(),
+                        generation,
+                        CompletionPayload::AuthorizationDecided {
+                            challenge_id: Some(challenge_id),
+                            decision: core::AuthorizerDecision::Granted(capability),
+                        },
+                    )),
+                    None,
+                );
+                tracing::debug!(
+                    session_id = %session_id,
+                    service = %pending.service,
+                    "TOTP authorization approved"
+                );
+            }
+            TotpResponseOutcome::Retry {
+                challenge_id: consumed,
+                attempts_remaining,
+                ..
+            } => {
+                let Ok(new_hex) = proto::random_hex_16() else {
+                    self.deny_totp_session(
+                        &session_id,
+                        generation,
+                        Some(challenge),
+                        core::DenialCode::PolicyDenied,
+                        true,
+                    );
+                    return;
+                };
+                let Ok(new_challenge) = ChallengeId::new(&new_hex) else {
+                    self.deny_totp_session(
+                        &session_id,
+                        generation,
+                        Some(challenge),
+                        core::DenialCode::PolicyDenied,
+                        true,
+                    );
+                    return;
+                };
+                let now_tick = self.now_tick();
+                let mono_now = core::lease::MonotonicMs::from_millis(now_tick.as_millis());
+                let prompt =
+                    match self
+                        .totp_authorizers
+                        .get_mut(&pending.service)
+                        .map(|authorizer| {
+                            authorizer.issue_next_challenge(
+                                &session_id,
+                                new_challenge.clone(),
+                                mono_now,
+                            )
+                        }) {
+                        Some(Ok(prompt)) => prompt,
+                        _ => {
+                            self.deny_totp_session(
+                                &session_id,
+                                generation,
+                                Some(challenge),
+                                core::DenialCode::PolicyDenied,
+                                true,
+                            );
+                            return;
+                        }
+                    };
+                let remaining = prompt.remaining_ms();
+                let handle = match ChallengeHandle::new(
+                    new_challenge.clone(),
+                    session_id.clone(),
+                    generation,
+                    remaining,
+                ) {
+                    Ok(handle) => handle,
+                    Err(_) => {
+                        self.deny_totp_session(
+                            &session_id,
+                            generation,
+                            Some(challenge),
+                            core::DenialCode::PolicyDenied,
+                            true,
+                        );
+                        return;
+                    }
+                };
+                self.apply_input(
+                    Input::Completion(Completion::new(
+                        session_id.clone(),
+                        generation,
+                        CompletionPayload::AuthorizationDecided {
+                            challenge_id: Some(consumed),
+                            decision: core::AuthorizerDecision::Pending(handle),
+                        },
+                    )),
+                    None,
+                );
+                let sent = self
+                    .sessions
+                    .get(&session_id)
+                    .and_then(|entry| entry.cmd_tx.as_ref())
+                    .is_some_and(|tx| {
+                        tx.try_send(SessionCmd::TotpChallenge {
+                            challenge: new_challenge.as_str().to_owned(),
+                            remaining_ms: remaining.as_millis(),
+                        })
+                        .is_ok()
+                    });
+                if !sent {
+                    self.deny_totp_session(
+                        &session_id,
+                        generation,
+                        Some(new_challenge.as_str().to_owned()),
+                        core::DenialCode::PolicyDenied,
+                        true,
+                    );
+                    return;
+                }
+                self.totp_pending.insert(
+                    session_id.clone(),
+                    TotpPendingRuntime {
+                        service: pending.service.clone(),
+                        challenge_id: new_challenge,
+                        connection_id: pending.connection_id.clone(),
+                        deadline_ms: self
+                            .monotonic_clock
+                            .now_millis()
+                            .saturating_add(remaining.as_millis()),
+                    },
+                );
+                tracing::debug!(
+                    session_id = %session_id,
+                    service = %pending.service,
+                    attempts_remaining,
+                    "TOTP response rejected; fresh challenge issued"
+                );
+            }
+            TotpResponseOutcome::Denied { cause, .. } => {
+                tracing::debug!(
+                    session_id = %session_id,
+                    service = %pending.service,
+                    ?cause,
+                    "TOTP authorization denied"
+                );
+                self.deny_totp_session(
+                    &session_id,
+                    generation,
+                    None,
+                    core::DenialCode::PolicyDenied,
+                    true,
+                );
+            }
+            TotpResponseOutcome::Rejected(rejection) => {
+                tracing::debug!(
+                    session_id = %session_id,
+                    service = %pending.service,
+                    ?rejection,
+                    "TOTP response rejected"
+                );
+                self.deny_totp_session(
+                    &session_id,
+                    generation,
+                    Some(challenge),
+                    core::DenialCode::PolicyDenied,
+                    true,
+                );
+            }
+        }
+    }
+
+    fn handle_totp_connector_challenge(
+        &mut self,
+        session_id: CoreSessionId,
+        generation: CoreGeneration,
+        challenge: String,
+        remaining_ms: u64,
+    ) {
+        if !totp::enabled() {
+            self.fail_connector_session(
+                session_id,
+                generation,
+                EngineError::Totp(TotpRuntimeError::Unsupported),
+            );
+            return;
+        }
+        let Some(entry) = self.sessions.get(&session_id) else {
+            return;
+        };
+        if entry.role != SessionRoleKind::Connector
+            || entry.generation != generation
+            || !entry.totp_protected
+        {
+            self.fail_connector_session(
+                session_id,
+                generation,
+                EngineError::AuthDenied("unexpected TOTP challenge for session".into()),
+            );
+            return;
+        }
+        let daemon_job_id = entry.daemon_job_id.clone();
+        let service = entry.service.as_str().to_owned();
+        let Some(job) = self.jobs.get(&daemon_job_id) else {
+            return;
+        };
+        let owner_connection_id = job.owner_connection_id;
+        let events = job.events.clone();
+        self.clear_connector_prompts_for_session(&session_id);
+        self.totp_connector_responded.remove(&session_id);
+        let Ok(nonce) = proto::random_hex_16() else {
+            self.fail_connector_session(
+                session_id,
+                generation,
+                EngineError::Daemon("randomness source failed".into()),
+            );
+            return;
+        };
+        let expires_ms = self
+            .monotonic_clock
+            .now_millis()
+            .saturating_add(remaining_ms);
+        self.connector_prompt_by_session
+            .insert(session_id.clone(), nonce.clone());
+        self.connector_prompts.insert(
+            nonce.clone(),
+            ConnectorPrompt {
+                connection_id: owner_connection_id,
+                job_id: daemon_job_id,
+                session_id: session_id.clone(),
+                generation,
+                challenge,
+                expires_ms,
+            },
+        );
+        events.totp_challenge(&service, &nonce, remaining_ms);
+        events.state("awaiting_totp");
+        tracing::debug!(
+            session_id = %session_id,
+            service = %service,
+            "TOTP connector prompt issued"
+        );
+    }
+
+    fn handle_totp_auth_denied(
+        &mut self,
+        session_id: CoreSessionId,
+        generation: CoreGeneration,
+        challenge: String,
+    ) {
+        tracing::debug!(
+            session_id = %session_id,
+            challenge = %challenge,
+            "TOTP authorization denied by peer"
+        );
+        self.fail_connector_session(
+            session_id,
+            generation,
+            EngineError::AuthDenied("TOTP authentication denied".into()),
+        );
+    }
+
+    fn expire_totp_deadlines(&mut self, now: Tick) {
+        let now_ms = self.monotonic_clock.now_millis();
+        let expired: Vec<CoreSessionId> = self
+            .totp_pending
+            .iter()
+            .filter(|(_, pending)| now_ms >= pending.deadline_ms)
+            .map(|(session_id, _)| session_id.clone())
+            .collect();
+        if expired.is_empty() {
+            return;
+        }
+        let now_mono = core::lease::MonotonicMs::from_millis(now.as_millis());
+        for authorizer in self.totp_authorizers.values_mut() {
+            let _ = authorizer.expire_due(now_mono);
+        }
+        for session_id in expired {
+            let generation = self
+                .sessions
+                .get(&session_id)
+                .map(|entry| entry.generation)
+                .or_else(|| {
+                    self.machine
+                        .admission(&session_id)
+                        .map(|admission| admission.generation())
+                });
+            if let Some(generation) = generation {
+                self.deny_totp_session(
+                    &session_id,
+                    generation,
+                    None,
+                    core::DenialCode::ChallengeExpired,
+                    true,
+                );
+            } else {
+                self.totp_pending.remove(&session_id);
+            }
+        }
+    }
+
+    fn expire_connector_prompts(&mut self) {
+        let now_ms = self.monotonic_clock.now_millis();
+        let expired: Vec<String> = self
+            .connector_prompts
+            .iter()
+            .filter(|(_, prompt)| now_ms >= prompt.expires_ms)
+            .map(|(nonce, _)| nonce.clone())
+            .collect();
+        for nonce in expired {
+            if let Some(prompt) = self.connector_prompts.remove(&nonce) {
+                self.remove_connector_prompt_index(&prompt.session_id, &nonce);
+                self.fail_connector_session(
+                    prompt.session_id,
+                    prompt.generation,
+                    EngineError::AuthDenied("TOTP authorization timed out".into()),
+                );
+            }
+        }
+    }
+
     fn cleanup_all(&mut self) {
         for (_, entry) in std::mem::take(&mut self.verifications) {
             entry.cancel.cancel();
+        }
+        self.connector_prompts.clear();
+        self.connector_prompt_by_session.clear();
+        self.totp_connector_responded.clear();
+        self.totp_pending.clear();
+        for (_, mut authorizer) in std::mem::take(&mut self.totp_authorizers) {
+            authorizer.invalidate_all();
         }
         let services: Vec<core::ServiceName> = self.listeners.keys().cloned().collect();
         for service in services {
@@ -870,6 +1797,134 @@ impl Actor {
         self.grant_params.clear();
     }
 
+    fn totp_service(&self) -> Option<Arc<totp::TotpService>> {
+        self.totp
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(Arc::clone))
+    }
+
+    fn resolve_listen_spec(
+        &self,
+        ctx: &EngineContext,
+        request: &crate::ipc::ListenRequest,
+        requested_factor: Option<&str>,
+    ) -> Result<ListenSpec, EngineError> {
+        let spec = proto::listen_request_to_spec(request)?;
+        let service_name = core::ServiceName::new(&request.name).map_err(EngineError::Core)?;
+        let policies = ctx.store.load_service_policies().map_err(|error| {
+            if matches!(error, crate::store::StoreError::UnsupportedPolicy) {
+                EngineError::AuthUnsupported(
+                    "stored authorization policy uses an unsupported TOTP/unknown method".into(),
+                )
+            } else {
+                EngineError::Storage(error)
+            }
+        })?;
+        let existing = policies
+            .policies
+            .iter()
+            .find(|record| record.service == request.name);
+        if let Some(record) = existing {
+            record.validate().map_err(|error| {
+                if matches!(error, crate::store::StoreError::UnsupportedPolicy) {
+                    EngineError::AuthUnsupported(
+                        "stored authorization policy uses an unsupported TOTP/unknown method"
+                            .into(),
+                    )
+                } else {
+                    EngineError::Storage(error)
+                }
+            })?;
+        }
+        let existing_method = existing.map(|record| record.required_method.clone());
+        if !totp::enabled() {
+            if requested_factor.is_some() || existing_method.as_deref() == Some(TOTP_AUTH_METHOD) {
+                return Err(EngineError::Totp(TotpRuntimeError::Unsupported));
+            }
+            if existing_method.as_deref() != Some(core::AuthorizationMethod::DEVICE_V1_ID) {
+                let record = AuthState::device_v1_policy(&request.name);
+                ctx.store
+                    .save_service_policy(&record)
+                    .map_err(EngineError::Storage)?;
+                if let Ok(mut auth) = self.auth.lock() {
+                    auth.install_policy_record(record);
+                }
+            }
+            return Ok(spec);
+        }
+        let totp = self
+            .totp_service()
+            .ok_or(EngineError::Totp(TotpRuntimeError::Storage))?;
+        // Serialize binding/policy resolution with TOTP authorization grants
+        // and administrative policy mutation. This is synchronous work only.
+        let policy_lock = self.totp_policy_lock.clone();
+        let _policy_guard = policy_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now_mono = self.monotonic_clock.now_millis();
+        let previous_snapshot = if requested_factor.is_some() {
+            totp.binding_snapshot(&service_name, now_mono)
+                .map_err(EngineError::Totp)?
+        } else {
+            None
+        };
+        let resolution = totp
+            .resolve_listener(
+                &service_name,
+                requested_factor,
+                existing_method.as_deref(),
+                now_mono,
+            )
+            .map_err(EngineError::Totp)?;
+        match resolution {
+            ListenerTotpResolution::DeviceOnly => {
+                if existing_method.as_deref() != Some(core::AuthorizationMethod::DEVICE_V1_ID) {
+                    let record = AuthState::device_v1_policy(&request.name);
+                    ctx.store
+                        .save_service_policy(&record)
+                        .map_err(EngineError::Storage)?;
+                    if let Ok(mut auth) = self.auth.lock() {
+                        auth.install_policy_record(record);
+                    }
+                }
+                Ok(spec)
+            }
+            ListenerTotpResolution::UseExisting(binding, _) => {
+                if existing_method.as_deref() != Some(TOTP_AUTH_METHOD) {
+                    let record = totp_policy_record(&request.name);
+                    ctx.store
+                        .save_service_policy(&record)
+                        .map_err(EngineError::Storage)?;
+                    if let Ok(mut auth) = self.auth.lock() {
+                        auth.install_policy_record(record);
+                    }
+                }
+                spec.with_totp_binding(binding).map_err(EngineError::Core)
+            }
+            ListenerTotpResolution::Create(binding, _) => {
+                if existing_method.as_deref() != Some(TOTP_AUTH_METHOD) {
+                    let record = totp_policy_record(&request.name);
+                    if let Err(error) = ctx.store.save_service_policy(&record) {
+                        if let Err(rollback) = totp.restore_service_binding(
+                            &service_name,
+                            previous_snapshot,
+                            self.monotonic_clock.now_millis(),
+                        ) {
+                            tracing::error!(%rollback, "TOTP binding rollback failed");
+                            return Err(EngineError::Totp(TotpRuntimeError::Storage));
+                        }
+                        return Err(EngineError::Storage(error));
+                    }
+                    if let Ok(mut auth) = self.auth.lock() {
+                        auth.install_policy_record(record);
+                    }
+                }
+                spec.with_totp_binding(binding).map_err(EngineError::Core)
+            }
+        }
+    }
+
     fn handle_start_job(
         &mut self,
         ctx: EngineContext,
@@ -897,10 +1952,12 @@ impl Actor {
             let _ = reply.send(Err(error.to_ipc_error()));
             return;
         }
+        let totp_stdin = matches!(&spec, JobSpec::ConnectTotp { stdin: true, .. });
         let (parsed, network_consent) = match &spec {
             JobSpec::Listen(request) => match ensure_network_disclosure(&request.ice) {
                 Ok(consent) => (
-                    proto::listen_request_to_spec(request).map(JobSpecParse::Listen),
+                    self.resolve_listen_spec(&ctx, request, None)
+                        .map(JobSpecParse::Listen),
                     consent,
                 ),
                 Err(error) => {
@@ -908,16 +1965,31 @@ impl Actor {
                     return;
                 }
             },
-            JobSpec::Connect(request) => match ensure_network_disclosure(&request.ice) {
-                Ok(consent) => (
-                    proto::connect_request_to_spec(request).map(JobSpecParse::Connect),
-                    consent,
-                ),
-                Err(error) => {
-                    let _ = reply.send(Err(error.to_ipc_error()));
-                    return;
+            JobSpec::ListenTotp { request, factor } => {
+                match ensure_network_disclosure(&request.ice) {
+                    Ok(consent) => (
+                        self.resolve_listen_spec(&ctx, request, factor.as_deref())
+                            .map(JobSpecParse::Listen),
+                        consent,
+                    ),
+                    Err(error) => {
+                        let _ = reply.send(Err(error.to_ipc_error()));
+                        return;
+                    }
                 }
-            },
+            }
+            JobSpec::Connect(request) | JobSpec::ConnectTotp { request, .. } => {
+                match ensure_network_disclosure(&request.ice) {
+                    Ok(consent) => (
+                        proto::connect_request_to_spec(request).map(JobSpecParse::Connect),
+                        consent,
+                    ),
+                    Err(error) => {
+                        let _ = reply.send(Err(error.to_ipc_error()));
+                        return;
+                    }
+                }
+            }
         };
         let parsed = match parsed {
             Ok(parsed) => parsed,
@@ -937,11 +2009,12 @@ impl Actor {
                 role,
                 events: events.clone(),
                 cancel: cancel.clone(),
-                store: ctx.store.clone(),
                 completion: Some(reply),
                 core_job_id: None,
                 cancel_requested: false,
                 network_consent,
+                owner_connection_id: ctx.connection_id,
+                totp_stdin,
             },
         );
         {
@@ -1028,6 +2101,9 @@ impl Actor {
     fn handle_core_command(&mut self, command: CoreCommand) -> Result<(), EngineError> {
         match command {
             CoreCommand::Revoke(device) => {
+                for authorizer in self.totp_authorizers.values_mut() {
+                    authorizer.revoke_peer(&device);
+                }
                 self.apply_input(
                     Input::Command(CoreMachineCommand::Revoke(device.clone())),
                     None,
@@ -1311,7 +2387,15 @@ impl Actor {
             } => self.effect_begin_authorization(
                 session_id, generation, service, peer, method, dtls_bound,
             ),
-            Effect::CancelAuthorization { .. } => {}
+            Effect::CancelAuthorization { session_id, .. } => {
+                if let Some(pending) = self.totp_pending.remove(&session_id)
+                    && let Some(authorizer) = self.totp_authorizers.get_mut(&pending.service)
+                {
+                    authorizer.cancel(&session_id);
+                }
+                self.totp_connector_responded.remove(&session_id);
+                self.clear_connector_prompts_for_session(&session_id);
+            }
             Effect::SendReady {
                 session_id,
                 generation,
@@ -1373,10 +2457,18 @@ impl Actor {
             Effect::TeardownPeer {
                 session_id, peer, ..
             } => {
-                if let Some(entry) = self.sessions.remove(&session_id)
-                    && let Some(tx) = entry.cmd_tx
-                {
-                    let _ = tx.try_send(SessionCmd::Close);
+                self.totp_pending.remove(&session_id);
+                self.totp_connector_responded.remove(&session_id);
+                self.clear_connector_prompts_for_session(&session_id);
+                if let Some(entry) = self.sessions.remove(&session_id) {
+                    if let Some(tx) = entry.cmd_tx {
+                        let _ = tx.try_send(SessionCmd::Close);
+                    }
+                    if entry.totp_protected
+                        && let Some(authorizer) = self.totp_authorizers.get_mut(&entry.service)
+                    {
+                        authorizer.cancel(&session_id);
+                    }
                 }
                 tracing::debug!(%session_id, %peer, "peer teardown");
             }
@@ -1386,9 +2478,17 @@ impl Actor {
                 peer: _,
                 generation: _,
             } => {
+                self.totp_pending.remove(&session_id);
+                self.totp_connector_responded.remove(&session_id);
+                self.clear_connector_prompts_for_session(&session_id);
                 if let Some(entry) = self.sessions.remove(&session_id) {
                     if let Some(tx) = entry.cmd_tx {
                         let _ = tx.try_send(SessionCmd::Close);
+                    }
+                    if entry.totp_protected
+                        && let Some(authorizer) = self.totp_authorizers.get_mut(&entry.service)
+                    {
+                        authorizer.cancel(&session_id);
                     }
                     if entry.role == SessionRoleKind::Listener {
                         self.update_listener_stats_after_remove(&entry.daemon_job_id);
@@ -1422,7 +2522,6 @@ impl Actor {
             return;
         };
         job.core_job_id = Some(core_job_id.clone());
-        let store = job.store.clone();
         let events = job.events.clone();
         let pin = match ListenerTargetPin::establish(
             spec.target.clone(),
@@ -1458,9 +2557,33 @@ impl Actor {
                 return;
             }
         };
+        let expected_method = spec.authorization_method().clone();
         {
             let auth = self.auth.lock().expect("auth mutex poisoned");
-            if let Err(error) = auth.listener_policy(service.as_str()) {
+            let required = match auth.listener_required_method(service.as_str()) {
+                Ok(required) => required,
+                Err(error) => {
+                    let ipc = error.to_ipc_error();
+                    drop(auth);
+                    self.finish_job(&daemon_job_id, Err(ipc));
+                    queue.push_back((
+                        Input::Command(CoreMachineCommand::Stop(StopTarget::Name(service))),
+                        None,
+                    ));
+                    return;
+                }
+            };
+            let ok = match expected_method {
+                core::AuthorizationMethod::DeviceV1 => {
+                    required.as_deref() != Some(TOTP_AUTH_METHOD)
+                }
+                core::AuthorizationMethod::TotpV1 => required.as_deref() == Some(TOTP_AUTH_METHOD),
+                core::AuthorizationMethod::Unsupported(_) => false,
+            };
+            if !ok {
+                let error = EngineError::AuthDenied(
+                    "listener authorization method does not match stored policy".into(),
+                );
                 let ipc = error.to_ipc_error();
                 drop(auth);
                 self.finish_job(&daemon_job_id, Err(ipc));
@@ -1471,16 +2594,34 @@ impl Actor {
                 return;
             }
         }
-        if let Err(error) =
-            super::commands::persist_listener_policy(store.as_ref(), service.as_str())
-        {
-            let ipc = error.to_ipc_error();
-            self.finish_job(&daemon_job_id, Err(ipc));
-            queue.push_back((
-                Input::Command(CoreMachineCommand::Stop(StopTarget::Name(service))),
-                None,
-            ));
-            return;
+        if let Some(binding) = spec.totp_binding() {
+            if !totp::enabled() {
+                let ipc = EngineError::Totp(TotpRuntimeError::Unsupported).to_ipc_error();
+                self.finish_job(&daemon_job_id, Err(ipc));
+                queue.push_back((
+                    Input::Command(CoreMachineCommand::Stop(StopTarget::Name(service))),
+                    None,
+                ));
+                return;
+            }
+            let Some(totp) = self.totp_service() else {
+                let ipc = EngineError::Totp(TotpRuntimeError::Storage).to_ipc_error();
+                self.finish_job(&daemon_job_id, Err(ipc));
+                queue.push_back((
+                    Input::Command(CoreMachineCommand::Stop(StopTarget::Name(service))),
+                    None,
+                ));
+                return;
+            };
+            if let Err(error) = totp.check_binding(binding, self.monotonic_clock.now_millis()) {
+                let ipc = EngineError::Totp(error).to_ipc_error();
+                self.finish_job(&daemon_job_id, Err(ipc));
+                queue.push_back((
+                    Input::Command(CoreMachineCommand::Stop(StopTarget::Name(service))),
+                    None,
+                ));
+                return;
+            }
         }
         let network_consent = self
             .jobs
@@ -1503,6 +2644,9 @@ impl Actor {
     }
 
     fn effect_stop_listener(&mut self, service: &core::ServiceName) {
+        if let Some(mut authorizer) = self.totp_authorizers.remove(service) {
+            authorizer.invalidate_all();
+        }
         if let Some(listener) = self.listeners.remove(service) {
             self.finish_job(&listener.daemon_job_id, Ok(()));
         }
@@ -1549,6 +2693,7 @@ impl Actor {
         let pin = listener.pin.pinned().clone();
         let handshake_timeout = Duration::from_millis(handshake_limit.as_millis());
         let peer_fingerprint = self.peer_fingerprint(&peer);
+        let totp_protected = listener.spec.authorization_method().is_totp_v1();
         self.sessions.insert(
             session_id.clone(),
             SessionEntry {
@@ -1558,6 +2703,7 @@ impl Actor {
                 peer_fingerprint,
                 daemon_job_id,
                 role: SessionRoleKind::Listener,
+                totp_protected,
                 attempt_id: None,
                 cmd_tx: None,
                 bind: Some(bind),
@@ -1609,6 +2755,10 @@ impl Actor {
             .get(&daemon_job_id)
             .map(|job| job.network_consent)
             .unwrap_or(false);
+        let totp_stdin = self
+            .jobs
+            .get(&daemon_job_id)
+            .is_some_and(|job| job.totp_stdin);
         self.attempts.insert(
             attempt_id.clone(),
             AttemptInfo {
@@ -1618,6 +2768,7 @@ impl Actor {
                 selected_device: selected_device.clone(),
                 spec,
                 network_consent,
+                totp_stdin,
             },
         );
         self.set_job_state(&daemon_job_id, "discovering");
@@ -1675,7 +2826,10 @@ impl Actor {
                 handshake_timeout: Duration::from_secs(30),
                 heartbeat: Duration::from_secs(20),
                 lease_timeout: Duration::from_secs(120),
+                authorization_method: core::AuthorizationMethod::DeviceV1,
             });
+        let totp_protected = params.authorization_method.is_totp_v1();
+        let authorization_method = params.authorization_method.clone();
         let (cmd_tx, cmd_rx) = mpsc::channel(16);
         self.sessions.insert(
             session_id.clone(),
@@ -1686,6 +2840,7 @@ impl Actor {
                 peer_fingerprint: self.peer_fingerprint(&peer),
                 daemon_job_id: attempt.daemon_job_id.clone(),
                 role: SessionRoleKind::Connector,
+                totp_protected,
                 attempt_id: Some(attempt_id.clone()),
                 cmd_tx: Some(cmd_tx),
                 bind: None,
@@ -1723,6 +2878,7 @@ impl Actor {
             heartbeat: params.heartbeat,
             lease_timeout: params.lease_timeout,
             peer_device: peer.to_string(),
+            authorization_method,
         };
         spawn_connector_driver(
             self.backend.clone(),
@@ -1737,6 +2893,218 @@ impl Actor {
         self.set_job_state(&attempt.daemon_job_id, "negotiating");
     }
 
+    fn apply_authorization_denied(
+        &mut self,
+        session_id: CoreSessionId,
+        generation: CoreGeneration,
+        code: core::DenialCode,
+    ) {
+        self.apply_input(
+            Input::Completion(Completion::new(
+                session_id,
+                generation,
+                CompletionPayload::AuthorizationDecided {
+                    challenge_id: None,
+                    decision: core::AuthorizerDecision::Denied(code),
+                },
+            )),
+            None,
+        );
+    }
+
+    fn effect_begin_totp_authorization(
+        &mut self,
+        session_id: CoreSessionId,
+        generation: CoreGeneration,
+        service: core::ServiceName,
+        peer: core::VerifiedPeer,
+        dtls_bound: bool,
+    ) {
+        if !totp::enabled() {
+            self.apply_authorization_denied(
+                session_id,
+                generation,
+                core::DenialCode::UnsupportedMethod,
+            );
+            return;
+        }
+        let policy_ok = {
+            let auth = self.auth.lock().expect("auth mutex poisoned");
+            matches!(
+                auth.listener_required_method(service.as_str()),
+                Ok(Some(method)) if method == TOTP_AUTH_METHOD
+            )
+        };
+        if !policy_ok {
+            self.apply_authorization_denied(session_id, generation, core::DenialCode::PolicyDenied);
+            return;
+        }
+        let Some(totp) = self.totp_service() else {
+            self.apply_authorization_denied(session_id, generation, core::DenialCode::PolicyDenied);
+            return;
+        };
+        let peers: Vec<core::DeviceId> = {
+            let auth = self.auth.lock().expect("auth mutex poisoned");
+            auth.approved_peer_ids()
+        };
+        let existing = self.totp_authorizers.remove(&service);
+        let mut authorizer =
+            match totp.authorizer_for(&service, existing, peers, self.monotonic_clock.now_millis())
+            {
+                Ok(authorizer) => authorizer,
+                Err(error) => {
+                    tracing::debug!(%error, "TOTP authorizer setup denied");
+                    self.apply_authorization_denied(
+                        session_id,
+                        generation,
+                        core::DenialCode::PolicyDenied,
+                    );
+                    return;
+                }
+            };
+        let challenge_hex = match proto::random_hex_16() {
+            Ok(value) => value,
+            Err(_) => {
+                self.apply_authorization_denied(
+                    session_id,
+                    generation,
+                    core::DenialCode::PolicyDenied,
+                );
+                return;
+            }
+        };
+        let Ok(challenge_id) = ChallengeId::new(&challenge_hex) else {
+            self.apply_authorization_denied(session_id, generation, core::DenialCode::PolicyDenied);
+            return;
+        };
+        let connection_hex = match proto::random_hex_16() {
+            Ok(value) => value,
+            Err(_) => {
+                self.apply_authorization_denied(
+                    session_id,
+                    generation,
+                    core::DenialCode::PolicyDenied,
+                );
+                return;
+            }
+        };
+        let Ok(connection_id) = TotpConnectionId::new(&connection_hex) else {
+            self.apply_authorization_denied(session_id, generation, core::DenialCode::PolicyDenied);
+            return;
+        };
+        let now_tick = self.now_tick();
+        let mono_now = core::lease::MonotonicMs::from_millis(now_tick.as_millis());
+        let context = match core::VerifiedSessionContext::new(
+            session_id.clone(),
+            generation,
+            peer,
+            dtls_bound,
+            core::AuthorizationMethod::TotpV1,
+        ) {
+            Ok(context) => context,
+            Err(_) => {
+                self.apply_authorization_denied(
+                    session_id,
+                    generation,
+                    core::DenialCode::PolicyDenied,
+                );
+                return;
+            }
+        };
+        let prompt = match authorizer.begin(
+            context,
+            service.clone(),
+            connection_id.clone(),
+            challenge_id.clone(),
+            mono_now,
+        ) {
+            Ok(prompt) => prompt,
+            Err(error) => {
+                tracing::debug!(%error, "TOTP authorization begin denied");
+                self.apply_authorization_denied(
+                    session_id,
+                    generation,
+                    core::DenialCode::PolicyDenied,
+                );
+                return;
+            }
+        };
+        let remaining = prompt.remaining_ms();
+        let handle = match ChallengeHandle::new(
+            challenge_id.clone(),
+            session_id.clone(),
+            generation,
+            remaining,
+        ) {
+            Ok(handle) => handle,
+            Err(_) => {
+                self.apply_authorization_denied(
+                    session_id,
+                    generation,
+                    core::DenialCode::PolicyDenied,
+                );
+                return;
+            }
+        };
+        self.totp_authorizers.insert(service.clone(), authorizer);
+        self.apply_input(
+            Input::Completion(Completion::new(
+                session_id.clone(),
+                generation,
+                CompletionPayload::AuthorizationDecided {
+                    challenge_id: None,
+                    decision: core::AuthorizerDecision::Pending(handle),
+                },
+            )),
+            None,
+        );
+        let deadline_ms = self
+            .monotonic_clock
+            .now_millis()
+            .saturating_add(remaining.as_millis());
+        let sent = self
+            .sessions
+            .get(&session_id)
+            .and_then(|entry| entry.cmd_tx.as_ref())
+            .is_some_and(|tx| {
+                tx.try_send(SessionCmd::TotpChallenge {
+                    challenge: challenge_id.as_str().to_owned(),
+                    remaining_ms: remaining.as_millis(),
+                })
+                .is_ok()
+            });
+        if !sent {
+            self.totp_authorizers.remove(&service);
+            self.totp_pending.remove(&session_id);
+            self.apply_input(
+                Input::Completion(Completion::new(
+                    session_id,
+                    generation,
+                    CompletionPayload::AuthorizationDecided {
+                        challenge_id: Some(challenge_id),
+                        decision: core::AuthorizerDecision::Denied(core::DenialCode::PolicyDenied),
+                    },
+                )),
+                None,
+            );
+            return;
+        }
+        self.totp_pending.insert(
+            session_id.clone(),
+            TotpPendingRuntime {
+                service: service.clone(),
+                challenge_id,
+                connection_id,
+                deadline_ms,
+            },
+        );
+        tracing::debug!(
+            session_id = %session_id,
+            service = %service,
+            "TOTP challenge issued"
+        );
+    }
+
     fn effect_begin_authorization(
         &mut self,
         session_id: CoreSessionId,
@@ -1746,6 +3114,10 @@ impl Actor {
         method: core::AuthorizationMethod,
         dtls_bound: bool,
     ) {
+        if method == core::AuthorizationMethod::TotpV1 {
+            self.effect_begin_totp_authorization(session_id, generation, service, peer, dtls_bound);
+            return;
+        }
         let policy = {
             let auth = self.auth.lock().expect("auth mutex poisoned");
             auth.listener_policy(service.as_str())
@@ -1906,6 +3278,15 @@ impl Actor {
     }
 
     fn finish_job(&mut self, daemon_job_id: &str, result: Result<(), IpcError>) {
+        let stale: Vec<String> = self
+            .connector_prompts
+            .iter()
+            .filter(|(_, prompt)| prompt.job_id == daemon_job_id)
+            .map(|(nonce, _)| nonce.clone())
+            .collect();
+        for nonce in stale {
+            self.remove_connector_prompt(&nonce);
+        }
         if let Some(mut job) = self.jobs.remove(daemon_job_id) {
             self.job_by_name.remove(&job.name);
             if let Some(reply) = job.completion.take() {
@@ -1955,13 +3336,24 @@ impl Actor {
             .pending_discoveries
             .values()
             .any(|pending| pending.deadline <= now);
-        if discovery_overdue || self.machine.has_overdue_timers(now) {
+        let now_ms = self.monotonic_clock.now_millis();
+        let totp_overdue = self
+            .totp_pending
+            .values()
+            .any(|pending| now_ms >= pending.deadline_ms)
+            || self
+                .connector_prompts
+                .values()
+                .any(|prompt| now_ms >= prompt.expires_ms);
+        if discovery_overdue || totp_overdue || self.machine.has_overdue_timers(now) {
             self.run_timers(now);
         }
     }
 
     fn run_timers(&mut self, now: Tick) {
         self.expire_pending_discoveries(now);
+        self.expire_totp_deadlines(now);
+        self.expire_connector_prompts();
         self.schedule_turn_refreshes();
         self.apply_input(Input::Timer(TimerTick::Tick), None);
     }
@@ -2175,6 +3567,28 @@ impl Actor {
                 generation,
                 path,
             } => self.handle_connector_ready(session_id, generation, path),
+            SessionMsg::AuthResponse {
+                session_id,
+                generation,
+                challenge,
+                code,
+            } => self.handle_totp_auth_response(session_id, generation, challenge, code),
+            SessionMsg::TotpChallenge {
+                session_id,
+                generation,
+                challenge,
+                remaining_ms,
+            } => self.handle_totp_connector_challenge(
+                session_id,
+                generation,
+                challenge,
+                remaining_ms,
+            ),
+            SessionMsg::AuthDenied {
+                session_id,
+                generation,
+                challenge,
+            } => self.handle_totp_auth_denied(session_id, generation, challenge),
             SessionMsg::Ping {
                 session_id,
                 generation,
@@ -2373,9 +3787,20 @@ impl Actor {
         generation: CoreGeneration,
         path: String,
     ) {
+        self.clear_connector_prompts_for_session(&session_id);
+        self.totp_pending.remove(&session_id);
         let Some(entry) = self.sessions.get(&session_id) else {
             return;
         };
+        if entry.totp_protected && !self.totp_connector_responded.contains(&session_id) {
+            self.fail_connector_session(
+                session_id,
+                generation,
+                EngineError::AuthDenied("TOTP authorization response was not sent".into()),
+            );
+            return;
+        }
+        self.totp_connector_responded.remove(&session_id);
         let peer = entry.peer.clone();
         let fingerprint = entry.peer_fingerprint.clone();
         let service_name = entry.service.as_str().to_owned();
@@ -2953,12 +4378,56 @@ impl Actor {
             .lease_timeout_ms
             .map(|value| Duration::from_millis(value.as_millis()))
             .unwrap_or(Duration::from_secs(120));
+        let authorization_method = message
+            .authorization_method
+            .map(|method| core::AuthorizationMethod::from_identifier(&method.to_string()))
+            .unwrap_or(core::AuthorizationMethod::DeviceV1);
+        if !authorization_method.is_supported()
+            || (authorization_method.is_totp_v1() && !totp::enabled())
+        {
+            if let Some(attempt_id) = self
+                .attempts
+                .iter()
+                .find(|(_, attempt)| attempt.request_id == request_id)
+                .map(|(id, _)| id.clone())
+            {
+                self.send_cancel_notice(peer.device_id(), &service, &attempt_id);
+                self.fail_attempt(attempt_id, EngineError::Totp(TotpRuntimeError::Unsupported));
+            }
+            log_inbound_protocol_drop(message, peer_device, "unsupported_grant_method");
+            return;
+        }
+        if authorization_method.is_device_v1()
+            && self
+                .attempts
+                .values()
+                .find(|attempt| attempt.request_id == request_id)
+                .is_some_and(|attempt| attempt.totp_stdin)
+        {
+            if let Some(attempt_id) = self
+                .attempts
+                .iter()
+                .find(|(_, attempt)| attempt.request_id == request_id)
+                .map(|(id, _)| id.clone())
+            {
+                self.send_cancel_notice(peer.device_id(), &service, &attempt_id);
+                self.fail_attempt(
+                    attempt_id,
+                    EngineError::InvalidRequest(
+                        "listener does not require TOTP; input was not consumed".into(),
+                    ),
+                );
+            }
+            log_inbound_protocol_drop(message, peer_device, "totp_input_not_required");
+            return;
+        }
         self.grant_params.insert(
             session_id.clone(),
             GrantParams {
                 handshake_timeout: handshake,
                 heartbeat,
                 lease_timeout,
+                authorization_method,
             },
         );
         self.apply_input(
@@ -3564,6 +5033,14 @@ impl Actor {
         now: u64,
     ) {
         let message = inbound.message;
+        let enrollment_request_id = message.id.as_str().to_owned();
+        if enrollment_request_id.len() != 32
+            || !enrollment_request_id
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return;
+        }
         let Some(requester_device) = message.requester_device.as_ref() else {
             return;
         };
@@ -3658,10 +5135,11 @@ impl Actor {
                 created_at_ms: now,
                 expires_at_ms: now,
             };
-            let request_id = match auth.insert_pending_request(pending, now) {
-                Ok(id) => id,
-                Err(_) => return,
-            };
+            let request_id =
+                match auth.insert_pending_request_with_id(pending, enrollment_request_id, now) {
+                    Ok(id) => id,
+                    Err(_) => return,
+                };
             let Some(stored) = auth.pending_requests.get(&request_id).cloned() else {
                 return;
             };
@@ -4856,6 +6334,123 @@ async fn apply_remote_candidates(
 }
 
 #[allow(clippy::too_many_arguments)]
+struct RuntimeTotpVerifier {
+    service: Arc<totp::TotpService>,
+    now_unix_secs: u64,
+    now_rate_secs: u64,
+    now_mono_ms: u64,
+}
+
+impl core::TotpVerifier for RuntimeTotpVerifier {
+    fn verify_and_consume(
+        &mut self,
+        request: &core::TotpVerificationRequest<'_>,
+    ) -> core::TotpVerificationOutcome {
+        let binding = request.policy_binding();
+        let outcome = self.service.verify_and_consume(
+            binding.factor().as_str(),
+            binding.factor_generation().get(),
+            request.binding().peer_device().as_str(),
+            request.code().expose(),
+            self.now_unix_secs,
+            self.now_rate_secs,
+            self.now_mono_ms,
+        );
+        match outcome {
+            FactorVerification::Approved { step } => core::TotpVerificationOutcome::Approved {
+                consumed: TotpConsumedStep::new(step),
+            },
+            FactorVerification::Rejected => core::TotpVerificationOutcome::Rejected,
+            FactorVerification::RateLimited => core::TotpVerificationOutcome::RateLimited,
+            FactorVerification::Unavailable => core::TotpVerificationOutcome::Unavailable,
+        }
+    }
+}
+
+struct RuntimeTotpRecheck {
+    auth: Arc<Mutex<AuthState>>,
+    store: Option<Arc<dyn StateStore>>,
+    service: core::ServiceName,
+    totp: Arc<totp::TotpService>,
+    session_ok: bool,
+    connection_ok: bool,
+    generation_ok: bool,
+    expected_generation: CoreGeneration,
+    now_mono_ms: u64,
+}
+
+impl core::TotpAdmissionRecheck for RuntimeTotpRecheck {
+    fn recheck(&mut self, request: &core::TotpRecheckRequest<'_>) -> core::TotpRecheckOutcome {
+        let binding = request.binding();
+        if !self.session_ok {
+            return TotpRecheckOutcome::Rejected(TotpRecheckFailure::OwnershipLost);
+        }
+        if !self.connection_ok {
+            return TotpRecheckOutcome::Rejected(TotpRecheckFailure::ConnectionLost);
+        }
+        if !self.generation_ok
+            || binding.service_instance() != self.expected_generation
+            || binding.service() != &self.service
+        {
+            return TotpRecheckOutcome::Rejected(TotpRecheckFailure::GenerationChanged);
+        }
+        {
+            let auth = self
+                .auth
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !auth.is_approved(binding.peer_device().as_str()) {
+                return TotpRecheckOutcome::Rejected(TotpRecheckFailure::PeerUntrusted);
+            }
+            if let Some(record) = auth.device_trust.get(binding.peer_device().as_str())
+                && (record.verification_reset || !record.verified)
+            {
+                return TotpRecheckOutcome::Rejected(TotpRecheckFailure::PeerUntrusted);
+            }
+            match auth.listener_required_method(self.service.as_str()) {
+                Ok(Some(method)) if method == TOTP_AUTH_METHOD => {}
+                _ => {
+                    return TotpRecheckOutcome::Rejected(TotpRecheckFailure::PolicyChanged);
+                }
+            }
+        }
+        let Some(store) = &self.store else {
+            return TotpRecheckOutcome::Rejected(TotpRecheckFailure::PolicyChanged);
+        };
+        match store.load_service_policies() {
+            Ok(policies) => {
+                let Some(record) = policies
+                    .policies
+                    .iter()
+                    .find(|record| record.service == self.service.as_str())
+                else {
+                    return TotpRecheckOutcome::Rejected(TotpRecheckFailure::PolicyChanged);
+                };
+                if !record.is_totp() {
+                    return TotpRecheckOutcome::Rejected(TotpRecheckFailure::PolicyChanged);
+                }
+            }
+            Err(_) => {
+                return TotpRecheckOutcome::Rejected(TotpRecheckFailure::PolicyChanged);
+            }
+        }
+        match self
+            .totp
+            .check_binding(request.policy_binding(), self.now_mono_ms)
+        {
+            Ok(()) => {}
+            Err(TotpRuntimeError::SecretMissing) => {
+                return TotpRecheckOutcome::Rejected(TotpRecheckFailure::FactorRotated);
+            }
+            Err(_) => {
+                return TotpRecheckOutcome::Rejected(TotpRecheckFailure::PolicyChanged);
+            }
+        }
+        TotpRecheckOutcome::Valid
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_connector_driver(
     backend: SharedBackend,
     rtc: SharedRtcBackend,
@@ -5040,68 +6635,69 @@ async fn run_connector_driver(
     );
     let answer = loop {
         tokio::select! {
-            biased;
-            () = cancel.cancelled() => {
-                tracing::debug!(
-                    session_id = %session_id,
-                    generation = generation.get(),
-                    "session cancelled while waiting for remote RTC answer"
-                );
-                let _ = peer.close().await;
-                return;
-            }
-            command = cmd_rx.recv() => match command {
-                Some(SessionCmd::RemoteAnswer { sdp, expected_fingerprint }) => {
-                    tracing::debug!(
-                        session_id = %session_id,
-                        generation = generation.get(),
-                        peer_device = %init.peer_device,
-                        "remote RTC answer received"
-                    );
-                    break (sdp, expected_fingerprint);
-                }
-                Some(SessionCmd::Close) | None => {
-                    tracing::debug!(
-                        session_id = %session_id,
-                        generation = generation.get(),
-                        "session closed before remote RTC answer"
-                    );
-                    let _ = peer.close().await;
-                    return;
-                }
-                Some(SessionCmd::RemoteCandidates { candidates }) => {
-                    if let Err(error) = apply_remote_candidates(
-                        &peer,
-                        &session_id,
-                        generation,
-                        &init.peer_device,
-                        candidates,
-                    )
-                    .await
-                    {
-                        send_session_failure(&tx, session_id.clone(), generation, error).await;
+                    biased;
+                    () = cancel.cancelled() => {
+                        tracing::debug!(
+                            session_id = %session_id,
+                            generation = generation.get(),
+                            "session cancelled while waiting for remote RTC answer"
+                        );
+                        let _ = peer.close().await;
+                        return;
+                    }
+                    command = cmd_rx.recv() => match command {
+                        Some(SessionCmd::RemoteAnswer { sdp, expected_fingerprint }) => {
+                            tracing::debug!(
+                                session_id = %session_id,
+                                generation = generation.get(),
+                                peer_device = %init.peer_device,
+                                "remote RTC answer received"
+                            );
+                            break (sdp, expected_fingerprint);
+                        }
+                        Some(SessionCmd::Close) | None => {
+                            tracing::debug!(
+                                session_id = %session_id,
+                                generation = generation.get(),
+                                "session closed before remote RTC answer"
+                            );
+                            let _ = peer.close().await;
+                            return;
+                        }
+                        Some(SessionCmd::RemoteCandidates { candidates }) => {
+                            if let Err(error) = apply_remote_candidates(
+                                &peer,
+                                &session_id,
+                                generation,
+                                &init.peer_device,
+                                candidates,
+                            )
+                            .await
+                            {
+                                send_session_failure(&tx, session_id.clone(), generation, error).await;
+                                let _ = peer.close().await;
+                                return;
+                            }
+                        }
+                        Some(SessionCmd::ListenerReady { .. })
+                        | Some(SessionCmd::ConnectorReady { .. })
+                        | Some(SessionCmd::SendPing { .. })
+                        | Some(SessionCmd::SendPong { .. })
+                        | Some(SessionCmd::RefreshTurn { .. }) => {}
+                                    Some(_) => {}
+        },
+                    _ = sleep_until_monotonic(monotonic_clock.clone(), deadline) => {
+                        tracing::debug!(
+                            session_id = %session_id,
+                            generation = generation.get(),
+                            peer_device = %init.peer_device,
+                            "handshake deadline reached waiting for remote RTC answer"
+                        );
+                        fail(&tx, session_id.clone(), "timed out waiting for RTC answer".into()).await;
                         let _ = peer.close().await;
                         return;
                     }
                 }
-                Some(SessionCmd::ListenerReady { .. })
-                | Some(SessionCmd::ConnectorReady { .. })
-                | Some(SessionCmd::SendPing { .. })
-                | Some(SessionCmd::SendPong { .. })
-                | Some(SessionCmd::RefreshTurn { .. }) => {}
-            },
-            _ = sleep_until_monotonic(monotonic_clock.clone(), deadline) => {
-                tracing::debug!(
-                    session_id = %session_id,
-                    generation = generation.get(),
-                    peer_device = %init.peer_device,
-                    "handshake deadline reached waiting for remote RTC answer"
-                );
-                fail(&tx, session_id.clone(), "timed out waiting for RTC answer".into()).await;
-                let _ = peer.close().await;
-                return;
-            }
-        }
     };
     let remote = mxcat_rtc::RemoteDescription {
         version: mxcat_rtc::SIGNAL_VERSION,
@@ -5135,56 +6731,57 @@ async fn run_connector_driver(
     );
     let connected = loop {
         tokio::select! {
-            biased;
-            () = cancel.cancelled() => {
-                tracing::debug!(
-                    session_id = %session_id,
-                    generation = generation.get(),
-                    "session cancelled while waiting for RTC transport connection"
-                );
-                break Err(EngineError::Negotiation("session cancelled".into()));
-            }
-            command = cmd_rx.recv() => match command {
-                Some(SessionCmd::RemoteCandidates { candidates }) => {
-                    if let Err(error) = apply_remote_candidates(
-                        &peer,
-                        &session_id,
-                        generation,
-                        &init.peer_device,
-                        candidates,
-                    )
-                    .await
-                    {
-                        break Err(error);
+                    biased;
+                    () = cancel.cancelled() => {
+                        tracing::debug!(
+                            session_id = %session_id,
+                            generation = generation.get(),
+                            "session cancelled while waiting for RTC transport connection"
+                        );
+                        break Err(EngineError::Negotiation("session cancelled".into()));
                     }
+                    command = cmd_rx.recv() => match command {
+                        Some(SessionCmd::RemoteCandidates { candidates }) => {
+                            if let Err(error) = apply_remote_candidates(
+                                &peer,
+                                &session_id,
+                                generation,
+                                &init.peer_device,
+                                candidates,
+                            )
+                            .await
+                            {
+                                break Err(error);
+                            }
+                        }
+                        Some(SessionCmd::Close) | None => {
+                            tracing::debug!(
+                                session_id = %session_id,
+                                generation = generation.get(),
+                                "session closed while waiting for RTC transport connection"
+                            );
+                            let _ = peer.close().await;
+                            return;
+                        }
+                        Some(SessionCmd::RemoteAnswer { .. })
+                        | Some(SessionCmd::ConnectorReady { .. })
+                        | Some(SessionCmd::ListenerReady { .. })
+                        | Some(SessionCmd::SendPing { .. })
+                        | Some(SessionCmd::SendPong { .. })
+                        | Some(SessionCmd::RefreshTurn { .. }) => {}
+                                    Some(_) => {}
+        },
+                    result = peer.wait_connected() => break result,
+                    _ = sleep_until_monotonic(monotonic_clock.clone(), deadline) => {
+                        tracing::debug!(
+                            session_id = %session_id,
+                            generation = generation.get(),
+                            peer_device = %init.peer_device,
+                            "handshake deadline reached waiting for RTC transport connection"
+                        );
+                        break Err(EngineError::Negotiation("handshake timed out".into()));
+                    },
                 }
-                Some(SessionCmd::Close) | None => {
-                    tracing::debug!(
-                        session_id = %session_id,
-                        generation = generation.get(),
-                        "session closed while waiting for RTC transport connection"
-                    );
-                    let _ = peer.close().await;
-                    return;
-                }
-                Some(SessionCmd::RemoteAnswer { .. })
-                | Some(SessionCmd::ConnectorReady { .. })
-                | Some(SessionCmd::ListenerReady { .. })
-                | Some(SessionCmd::SendPing { .. })
-                | Some(SessionCmd::SendPong { .. })
-                | Some(SessionCmd::RefreshTurn { .. }) => {}
-            },
-            result = peer.wait_connected() => break result,
-            _ = sleep_until_monotonic(monotonic_clock.clone(), deadline) => {
-                tracing::debug!(
-                    session_id = %session_id,
-                    generation = generation.get(),
-                    peer_device = %init.peer_device,
-                    "handshake deadline reached waiting for RTC transport connection"
-                );
-                break Err(EngineError::Negotiation("handshake timed out".into()));
-            },
-        }
     };
     match &connected {
         Ok(()) => tracing::debug!(
@@ -5283,57 +6880,58 @@ async fn run_connector_driver(
     );
     let control = loop {
         tokio::select! {
-            biased;
-            () = cancel.cancelled() => {
-                tracing::debug!(
-                    session_id = %session_id,
-                    generation = generation.get(),
-                    "session cancelled while waiting for control channel"
-                );
-                let _ = peer.close().await;
-                return;
-            }
-            command = cmd_rx.recv() => match command {
-                Some(SessionCmd::RemoteCandidates { candidates }) => {
-                    if let Err(error) = apply_remote_candidates(
-                        &peer,
-                        &session_id,
-                        generation,
-                        &init.peer_device,
-                        candidates,
-                    )
-                    .await
-                    {
-                        break Err(error);
+                    biased;
+                    () = cancel.cancelled() => {
+                        tracing::debug!(
+                            session_id = %session_id,
+                            generation = generation.get(),
+                            "session cancelled while waiting for control channel"
+                        );
+                        let _ = peer.close().await;
+                        return;
                     }
+                    command = cmd_rx.recv() => match command {
+                        Some(SessionCmd::RemoteCandidates { candidates }) => {
+                            if let Err(error) = apply_remote_candidates(
+                                &peer,
+                                &session_id,
+                                generation,
+                                &init.peer_device,
+                                candidates,
+                            )
+                            .await
+                            {
+                                break Err(error);
+                            }
+                        }
+                        Some(SessionCmd::Close) | None => {
+                            tracing::debug!(
+                                session_id = %session_id,
+                                generation = generation.get(),
+                                "session closed while waiting for control channel"
+                            );
+                            let _ = peer.close().await;
+                            return;
+                        }
+                        Some(SessionCmd::RemoteAnswer { .. })
+                        | Some(SessionCmd::ConnectorReady { .. })
+                        | Some(SessionCmd::ListenerReady { .. })
+                        | Some(SessionCmd::SendPing { .. })
+                        | Some(SessionCmd::SendPong { .. })
+                        | Some(SessionCmd::RefreshTurn { .. }) => {}
+                                    Some(_) => {}
+        },
+                    result = peer.control_channel() => break result,
+                    _ = sleep_until_monotonic(monotonic_clock.clone(), deadline) => {
+                        tracing::debug!(
+                            session_id = %session_id,
+                            generation = generation.get(),
+                            peer_device = %init.peer_device,
+                            "handshake deadline reached waiting for control channel"
+                        );
+                        break Err(EngineError::Negotiation("control channel timed out".into()));
+                    },
                 }
-                Some(SessionCmd::Close) | None => {
-                    tracing::debug!(
-                        session_id = %session_id,
-                        generation = generation.get(),
-                        "session closed while waiting for control channel"
-                    );
-                    let _ = peer.close().await;
-                    return;
-                }
-                Some(SessionCmd::RemoteAnswer { .. })
-                | Some(SessionCmd::ConnectorReady { .. })
-                | Some(SessionCmd::ListenerReady { .. })
-                | Some(SessionCmd::SendPing { .. })
-                | Some(SessionCmd::SendPong { .. })
-                | Some(SessionCmd::RefreshTurn { .. }) => {}
-            },
-            result = peer.control_channel() => break result,
-            _ = sleep_until_monotonic(monotonic_clock.clone(), deadline) => {
-                tracing::debug!(
-                    session_id = %session_id,
-                    generation = generation.get(),
-                    peer_device = %init.peer_device,
-                    "handshake deadline reached waiting for control channel"
-                );
-                break Err(EngineError::Negotiation("control channel timed out".into()));
-            },
-        }
     };
     let control = match control {
         Ok(control) => {
@@ -5361,7 +6959,7 @@ async fn run_connector_driver(
     let hello = match ControlMessage::hello(
         &init.session_id,
         generation,
-        core::AuthorizationMethod::DEVICE_V1_ID,
+        init.authorization_method.as_str(),
         mxcat_core::MAX_STREAMS_PER_SESSION as u32,
         mxcat_core::INITIAL_RECEIVE_CREDIT_BYTES,
     ) {
@@ -5409,6 +7007,17 @@ async fn run_connector_driver(
         peer_device = %init.peer_device,
         "waiting for READY"
     );
+    let mut ready_deadline = if init.authorization_method.is_totp_v1() {
+        MonotonicInstant::after(
+            monotonic_clock.as_ref(),
+            Duration::from_millis(core::TOTP_AUTHORIZATION_TIMEOUT_MS),
+        )
+    } else {
+        deadline
+    };
+    let mut totp_challenge: Option<String> = None;
+    let mut totp_response_sent = false;
+    let mut totp_seen_challenges = BTreeSet::new();
     let ready = loop {
         tokio::select! {
             biased;
@@ -5431,10 +7040,53 @@ async fn run_connector_driver(
                     let _ = peer.close().await;
                     return;
                 }
-                Some(SessionCmd::SendPong { nonce }) => {
-                    if let Ok(message) = ControlMessage::heartbeat(true, &session_id, generation, &nonce) {
-                        let _ = send_control(&control, &message).await;
+                Some(SessionCmd::SendPong { .. }) => {
+                    // No heartbeat lease exists before READY.
+                }
+                Some(SessionCmd::TotpResponse { challenge, code }) => {
+                    if !init.authorization_method.is_totp_v1()
+                        || totp_response_sent
+                        || totp_challenge.as_deref() != Some(challenge.as_str())
+                    {
+                        tracing::debug!(
+                            session_id = %session_id,
+                            generation = generation.get(),
+                            reason = "out_of_order_totp_response",
+                            "rejected connector TOTP response"
+                        );
+                        fail(
+                            &tx,
+                            session_id.clone(),
+                            "out-of-order TOTP response before challenge".into(),
+                        )
+                        .await;
+                        let _ = peer.close().await;
+                        return;
                     }
+                    let response = match ControlMessage::auth_response(
+                        &session_id,
+                        &challenge,
+                        code.expose(),
+                    ) {
+                        Ok(response) => response,
+                        Err(error) => {
+                            fail(&tx, session_id.clone(), error.to_string()).await;
+                            let _ = peer.close().await;
+                            return;
+                        }
+                    };
+                    if let Err(error) = send_control(&control, &response).await {
+                        tracing::debug!(
+                            session_id = %session_id,
+                            generation = generation.get(),
+                            %error,
+                            "AUTH_RESPONSE send failed"
+                        );
+                        fail(&tx, session_id.clone(), "AUTH_RESPONSE send failed".into()).await;
+                        let _ = peer.close().await;
+                        return;
+                    }
+                    totp_response_sent = true;
                 }
                 Some(SessionCmd::RemoteCandidates { candidates }) => {
                     if let Err(error) = apply_remote_candidates(
@@ -5454,6 +7106,8 @@ async fn run_connector_driver(
                 Some(SessionCmd::RemoteAnswer { .. })
                 | Some(SessionCmd::ConnectorReady { .. })
                 | Some(SessionCmd::ListenerReady { .. })
+                | Some(SessionCmd::TotpChallenge { .. })
+                | Some(SessionCmd::TotpDenied { .. })
                 | Some(SessionCmd::SendPing { .. })
                 | Some(SessionCmd::RefreshTurn { .. }) => {}
             },
@@ -5474,6 +7128,25 @@ async fn run_connector_driver(
                         }
                         match message {
                             ControlMessage::Ready { .. } => {
+                                if init.authorization_method.is_totp_v1()
+                                    && (!totp_response_sent || totp_challenge.is_none())
+                                {
+                                    tracing::debug!(
+                                        session_id = %session_id,
+                                        generation = generation.get(),
+                                        peer_device = %init.peer_device,
+                                        reason = "ready_before_totp_response",
+                                        "rejected forged or out-of-order READY"
+                                    );
+                                    fail(
+                                        &tx,
+                                        session_id.clone(),
+                                        "READY received before completed TOTP authorization".into(),
+                                    )
+                                    .await;
+                                    let _ = peer.close().await;
+                                    return;
+                                }
                                 tracing::debug!(
                                     session_id = %session_id,
                                     generation = generation.get(),
@@ -5482,10 +7155,64 @@ async fn run_connector_driver(
                                 );
                                 break message;
                             }
-                            ControlMessage::Ping { nonce, .. } => {
-                                if let Ok(reply) = ControlMessage::heartbeat(true, &session_id, generation, &nonce) {
-                                    let _ = send_control(&control, &reply).await;
+                            ControlMessage::Ping { .. } => {
+                                // No heartbeat lease before READY; ignore without replying.
+                            }
+                            ControlMessage::AuthChallenge {
+                                challenge,
+                                remaining_ms,
+                                ..
+                            } => {
+                                if !init.authorization_method.is_totp_v1() {
+                                    fail(&tx, session_id.clone(), "unexpected TOTP challenge".into()).await;
+                                    let _ = peer.close().await;
+                                    return;
                                 }
+                                if (totp_challenge.is_some() && !totp_response_sent)
+                                    || !totp_seen_challenges.insert(challenge.clone())
+                                {
+                                    tracing::debug!(
+                                        session_id = %session_id,
+                                        generation = generation.get(),
+                                        peer_device = %init.peer_device,
+                                        reason = "out_of_order_or_duplicate_totp_challenge",
+                                        "rejected out-of-order TOTP challenge"
+                                    );
+                                    fail(
+                                        &tx,
+                                        session_id.clone(),
+                                        "out-of-order or duplicate TOTP challenge".into(),
+                                    )
+                                    .await;
+                                    let _ = peer.close().await;
+                                    return;
+                                }
+                                totp_challenge = Some(challenge.clone());
+                                totp_response_sent = false;
+                                let now_ms = monotonic_clock.now_millis();
+                                let cap = now_ms.saturating_add(remaining_ms);
+                                if cap < ready_deadline.as_millis() {
+                                    ready_deadline = MonotonicInstant::from_millis(cap);
+                                }
+                                let _ = tx
+                                    .send(SessionMsg::TotpChallenge {
+                                        session_id: session_id.clone(),
+                                        generation,
+                                        challenge,
+                                        remaining_ms,
+                                    })
+                                    .await;
+                            }
+                            ControlMessage::AuthDenied { challenge, .. } => {
+                                let _ = tx
+                                    .send(SessionMsg::AuthDenied {
+                                        session_id: session_id.clone(),
+                                        generation,
+                                        challenge,
+                                    })
+                                    .await;
+                                let _ = peer.close().await;
+                                return;
                             }
                             _ => {
                                 tracing::debug!(
@@ -5537,12 +7264,12 @@ async fn run_connector_driver(
                     return;
                 }
             },
-            _ = sleep_until_monotonic(monotonic_clock.clone(), deadline) => {
+            _ = sleep_until_monotonic(monotonic_clock.clone(), ready_deadline) => {
                 tracing::debug!(
                     session_id = %session_id,
                     generation = generation.get(),
                     peer_device = %init.peer_device,
-                    "handshake deadline reached waiting for READY"
+                    "authorization or handshake deadline reached waiting for READY"
                 );
                 fail(&tx, session_id.clone(), "timed out waiting for READY".into()).await;
                 let _ = peer.close().await;
@@ -5603,199 +7330,200 @@ async fn run_connector_driver(
     stats_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
-            biased;
-            () = cancel.cancelled() => break,
-            command = cmd_rx.recv() => match command {
-                Some(SessionCmd::ConnectorReady { auth, listener, config }) => {
-                    let transport: Arc<dyn mxcat_tcp::StreamTransport> =
-                        Arc::new(RtcStreamTransport::new(peer.clone(), stats.clone()));
-                    let options = ConnectorOptions::new(config).with_expiry_guard(
-                        Arc::clone(&expiry) as Arc<dyn mxcat_tcp::SessionExpiry>,
-                    );
-                    match ConnectorSession::new(
-                        transport,
-                        listener,
-                        auth,
-                        generation,
-                        options,
-                    ) {
-                        Ok(session) => {
-                            let local_addr = session.local_addr();
-                            let session = Arc::new(session);
-                            tcp_session = Some(session.clone());
-                            let _ = tx
-                                .send(SessionMsg::TcpStarted {
-                                    session_id: session_id.clone(),
-                                    generation,
-                                    local_addr: Some(local_addr),
-                                })
-                                .await;
-                            let watcher_tx = tx.clone();
-                            let watcher_session_id = session_id.clone();
-                            session_watcher = Some(tokio::spawn(async move {
-                                let reason = session.wait_stopped().await;
-                                let _ = watcher_tx
-                                    .send(SessionMsg::TcpStopped {
-                                        session_id: watcher_session_id,
-                                        generation,
-                                        reason: format!("{reason:?}"),
-                                    })
-                                    .await;
-                            }));
-                        }
-                        Err(error) => {
-                            tracing::debug!(
-                                session_id = %session_id,
-                                generation = generation.get(),
-                                %error,
-                                "connector TCP session setup failed"
+                    biased;
+                    () = cancel.cancelled() => break,
+                    command = cmd_rx.recv() => match command {
+                        Some(SessionCmd::ConnectorReady { auth, listener, config }) => {
+                            let transport: Arc<dyn mxcat_tcp::StreamTransport> =
+                                Arc::new(RtcStreamTransport::new(peer.clone(), stats.clone()));
+                            let options = ConnectorOptions::new(config).with_expiry_guard(
+                                Arc::clone(&expiry) as Arc<dyn mxcat_tcp::SessionExpiry>,
                             );
-                            fail(&tx, session_id.clone(), error.to_string()).await;
-                            break;
-                        }
-                    }
-                }
-                Some(SessionCmd::Close) | None => break,
-                Some(SessionCmd::SendPong { nonce }) => {
-                    if let Ok(message) = ControlMessage::heartbeat(true, &session_id, generation, &nonce) {
-                        let _ = send_control(&control, &message).await;
-                    }
-                }
-                Some(SessionCmd::RefreshTurn { now_ms }) => {
-                    if let Some(detail) = handle_refresh_turn_command(
-                        &backend,
-                        &peer,
-                        &mut turn_state,
-                        &session_id,
-                        generation,
-                        now_ms,
-                        &tx,
-                    )
-                    .await
-                    {
-                        fail(&tx, session_id.clone(), detail).await;
-                        break;
-                    }
-                }
-                Some(SessionCmd::RemoteCandidates { candidates }) => {
-                    if let Err(error) = apply_remote_candidates(
-                        &peer,
-                        &session_id,
-                        generation,
-                        &init.peer_device,
-                        candidates,
-                    )
-                    .await
-                    {
-                        send_session_failure(&tx, session_id.clone(), generation, error).await;
-                        break;
-                    }
-                }
-                Some(SessionCmd::RemoteAnswer { .. })
-                | Some(SessionCmd::ListenerReady { .. })
-                | Some(SessionCmd::SendPing { .. }) => {}
-            },
-            received = control.recv() => match received {
-                Ok(Some(bytes)) => match ControlMessage::decode(&bytes) {
-                    Ok(message) => {
-                        if validate_binding(&message, &session_id, generation).is_err() {
-                            tracing::debug!(
-                                session_id = %session_id,
-                                generation = generation.get(),
-                                reason = "control_message_binding_mismatch",
-                                "rejected control message"
-                            );
-                            fail(&tx, session_id.clone(), "control message binding mismatch".into()).await;
-                            break;
-                        }
-                        match message {
-                            ControlMessage::Ping { nonce, .. } => {
-                                expiry.refresh(
-                                    monotonic_clock
-                                        .now_millis()
-                                        .saturating_add(lease_timeout_ms),
-                                );
-                                if let Ok(reply) = ControlMessage::heartbeat(true, &session_id, generation, &nonce) {
-                                    let _ = send_control(&control, &reply).await;
+                            match ConnectorSession::new(
+                                transport,
+                                listener,
+                                auth,
+                                generation,
+                                options,
+                            ) {
+                                Ok(session) => {
+                                    let local_addr = session.local_addr();
+                                    let session = Arc::new(session);
+                                    tcp_session = Some(session.clone());
+                                    let _ = tx
+                                        .send(SessionMsg::TcpStarted {
+                                            session_id: session_id.clone(),
+                                            generation,
+                                            local_addr: Some(local_addr),
+                                        })
+                                        .await;
+                                    let watcher_tx = tx.clone();
+                                    let watcher_session_id = session_id.clone();
+                                    session_watcher = Some(tokio::spawn(async move {
+                                        let reason = session.wait_stopped().await;
+                                        let _ = watcher_tx
+                                            .send(SessionMsg::TcpStopped {
+                                                session_id: watcher_session_id,
+                                                generation,
+                                                reason: format!("{reason:?}"),
+                                            })
+                                            .await;
+                                    }));
+                                }
+                                Err(error) => {
+                                    tracing::debug!(
+                                        session_id = %session_id,
+                                        generation = generation.get(),
+                                        %error,
+                                        "connector TCP session setup failed"
+                                    );
+                                    fail(&tx, session_id.clone(), error.to_string()).await;
+                                    break;
                                 }
                             }
-                            ControlMessage::Pong { .. } => {
-                                expiry.refresh(
-                                    monotonic_clock
-                                        .now_millis()
-                                        .saturating_add(lease_timeout_ms),
-                                );
+                        }
+                        Some(SessionCmd::Close) | None => break,
+                        Some(SessionCmd::SendPong { nonce }) => {
+                            if let Ok(message) = ControlMessage::heartbeat(true, &session_id, generation, &nonce) {
+                                let _ = send_control(&control, &message).await;
                             }
-                            ControlMessage::Close { .. } => {
-                                tracing::debug!(
-                                    session_id = %session_id,
-                                    generation = generation.get(),
-                                    "control close received"
-                                );
-                                let _ = tx.send(SessionMsg::ControlClosed { session_id: session_id.clone(), generation, explicit: true }).await;
+                        }
+                        Some(SessionCmd::RefreshTurn { now_ms }) => {
+                            if let Some(detail) = handle_refresh_turn_command(
+                                &backend,
+                                &peer,
+                                &mut turn_state,
+                                &session_id,
+                                generation,
+                                now_ms,
+                                &tx,
+                            )
+                            .await
+                            {
+                                fail(&tx, session_id.clone(), detail).await;
                                 break;
                             }
-                            _ => {
+                        }
+                        Some(SessionCmd::RemoteCandidates { candidates }) => {
+                            if let Err(error) = apply_remote_candidates(
+                                &peer,
+                                &session_id,
+                                generation,
+                                &init.peer_device,
+                                candidates,
+                            )
+                            .await
+                            {
+                                send_session_failure(&tx, session_id.clone(), generation, error).await;
+                                break;
+                            }
+                        }
+                        Some(SessionCmd::RemoteAnswer { .. })
+                        | Some(SessionCmd::ListenerReady { .. })
+                        | Some(SessionCmd::SendPing { .. }) => {}
+                                    Some(_) => {}
+        },
+                    received = control.recv() => match received {
+                        Ok(Some(bytes)) => match ControlMessage::decode(&bytes) {
+                            Ok(message) => {
+                                if validate_binding(&message, &session_id, generation).is_err() {
+                                    tracing::debug!(
+                                        session_id = %session_id,
+                                        generation = generation.get(),
+                                        reason = "control_message_binding_mismatch",
+                                        "rejected control message"
+                                    );
+                                    fail(&tx, session_id.clone(), "control message binding mismatch".into()).await;
+                                    break;
+                                }
+                                match message {
+                                    ControlMessage::Ping { nonce, .. } => {
+                                        expiry.refresh(
+                                            monotonic_clock
+                                                .now_millis()
+                                                .saturating_add(lease_timeout_ms),
+                                        );
+                                        if let Ok(reply) = ControlMessage::heartbeat(true, &session_id, generation, &nonce) {
+                                            let _ = send_control(&control, &reply).await;
+                                        }
+                                    }
+                                    ControlMessage::Pong { .. } => {
+                                        expiry.refresh(
+                                            monotonic_clock
+                                                .now_millis()
+                                                .saturating_add(lease_timeout_ms),
+                                        );
+                                    }
+                                    ControlMessage::Close { .. } => {
+                                        tracing::debug!(
+                                            session_id = %session_id,
+                                            generation = generation.get(),
+                                            "control close received"
+                                        );
+                                        let _ = tx.send(SessionMsg::ControlClosed { session_id: session_id.clone(), generation, explicit: true }).await;
+                                        break;
+                                    }
+                                    _ => {
+                                        tracing::debug!(
+                                            session_id = %session_id,
+                                            generation = generation.get(),
+                                            reason = "unexpected_control_message",
+                                            "rejected control message"
+                                        );
+                                        fail(&tx, session_id.clone(), "unexpected control message".into()).await;
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(error) => {
                                 tracing::debug!(
                                     session_id = %session_id,
                                     generation = generation.get(),
-                                    reason = "unexpected_control_message",
+                                    %error,
+                                    reason = "control_message_decode_failed",
                                     "rejected control message"
                                 );
-                                fail(&tx, session_id.clone(), "unexpected control message".into()).await;
+                                fail(&tx, session_id.clone(), error.to_string()).await;
+                                break;
+                            }
+                        },
+                        Ok(None) => {
+                            let _ = tx.send(SessionMsg::ControlClosed { session_id: session_id.clone(), generation, explicit: false }).await;
+                            break;
+                        }
+                        Err(error) => {
+                            send_session_failure(&tx, session_id.clone(), generation, error).await;
+                            break;
+                        }
+                    },
+                    _ = heartbeat_interval.tick() => {
+                        if tcp_session.is_some() {
+                            let nonce = match proto::random_hex_16() {
+                                Ok(nonce) => nonce,
+                                Err(_) => continue,
+                            };
+                            if let Ok(message) = ControlMessage::heartbeat(false, &session_id, generation, &nonce)
+                                && let Err(error) = send_control(&control, &message).await
+                            {
+                                tracing::debug!(%error, "connector heartbeat send failed");
                                 break;
                             }
                         }
                     }
-                    Err(error) => {
-                        tracing::debug!(
-                            session_id = %session_id,
-                            generation = generation.get(),
-                            %error,
-                            reason = "control_message_decode_failed",
-                            "rejected control message"
-                        );
-                        fail(&tx, session_id.clone(), error.to_string()).await;
-                        break;
-                    }
-                },
-                Ok(None) => {
-                    let _ = tx.send(SessionMsg::ControlClosed { session_id: session_id.clone(), generation, explicit: false }).await;
-                    break;
-                }
-                Err(error) => {
-                    send_session_failure(&tx, session_id.clone(), generation, error).await;
-                    break;
-                }
-            },
-            _ = heartbeat_interval.tick() => {
-                if tcp_session.is_some() {
-                    let nonce = match proto::random_hex_16() {
-                        Ok(nonce) => nonce,
-                        Err(_) => continue,
-                    };
-                    if let Ok(message) = ControlMessage::heartbeat(false, &session_id, generation, &nonce)
-                        && let Err(error) = send_control(&control, &message).await
-                    {
-                        tracing::debug!(%error, "connector heartbeat send failed");
-                        break;
+                    _ = stats_interval.tick() => {
+                        if let Some(session) = &tcp_session {
+                            let _ = tx
+                                .send(SessionMsg::Stats {
+                                    session_id: session_id.clone(),
+                                    generation,
+                                    streams: session.active_streams() as u32,
+                                    bytes_in: stats.bytes_in(),
+                                    bytes_out: stats.bytes_out(),
+                                })
+                                .await;
+                        }
                     }
                 }
-            }
-            _ = stats_interval.tick() => {
-                if let Some(session) = &tcp_session {
-                    let _ = tx
-                        .send(SessionMsg::Stats {
-                            session_id: session_id.clone(),
-                            generation,
-                            streams: session.active_streams() as u32,
-                            bytes_in: stats.bytes_in(),
-                            bytes_out: stats.bytes_out(),
-                        })
-                        .await;
-                }
-            }
-        }
     }
     if let Some(session) = tcp_session {
         session.shutdown().await;
@@ -6034,56 +7762,57 @@ async fn run_listener_driver(
     );
     let connected = loop {
         tokio::select! {
-            biased;
-            () = cancel.cancelled() => {
-                tracing::debug!(
-                    session_id = %session_id,
-                    generation = generation.get(),
-                    "session cancelled while waiting for RTC transport connection"
-                );
-                break Err(EngineError::Negotiation("session cancelled".into()));
-            }
-            command = cmd_rx.recv() => match command {
-                Some(SessionCmd::RemoteCandidates { candidates }) => {
-                    if let Err(error) = apply_remote_candidates(
-                        &peer,
-                        &session_id,
-                        generation,
-                        &init.peer,
-                        candidates,
-                    )
-                    .await
-                    {
-                        break Err(error);
+                    biased;
+                    () = cancel.cancelled() => {
+                        tracing::debug!(
+                            session_id = %session_id,
+                            generation = generation.get(),
+                            "session cancelled while waiting for RTC transport connection"
+                        );
+                        break Err(EngineError::Negotiation("session cancelled".into()));
                     }
+                    command = cmd_rx.recv() => match command {
+                        Some(SessionCmd::RemoteCandidates { candidates }) => {
+                            if let Err(error) = apply_remote_candidates(
+                                &peer,
+                                &session_id,
+                                generation,
+                                &init.peer,
+                                candidates,
+                            )
+                            .await
+                            {
+                                break Err(error);
+                            }
+                        }
+                        Some(SessionCmd::Close) | None => {
+                            tracing::debug!(
+                                session_id = %session_id,
+                                generation = generation.get(),
+                                "session closed while waiting for RTC transport connection"
+                            );
+                            let _ = peer.close().await;
+                            return;
+                        }
+                        Some(SessionCmd::RemoteAnswer { .. })
+                        | Some(SessionCmd::ConnectorReady { .. })
+                        | Some(SessionCmd::ListenerReady { .. })
+                        | Some(SessionCmd::SendPing { .. })
+                        | Some(SessionCmd::SendPong { .. })
+                        | Some(SessionCmd::RefreshTurn { .. }) => {}
+                                    Some(_) => {}
+        },
+                    result = peer.wait_connected() => break result,
+                    _ = sleep_until_monotonic(monotonic_clock.clone(), deadline) => {
+                        tracing::debug!(
+                            session_id = %session_id,
+                            generation = generation.get(),
+                            peer_device = %init.peer,
+                            "handshake deadline reached waiting for RTC transport connection"
+                        );
+                        break Err(EngineError::Negotiation("handshake timed out".into()));
+                    },
                 }
-                Some(SessionCmd::Close) | None => {
-                    tracing::debug!(
-                        session_id = %session_id,
-                        generation = generation.get(),
-                        "session closed while waiting for RTC transport connection"
-                    );
-                    let _ = peer.close().await;
-                    return;
-                }
-                Some(SessionCmd::RemoteAnswer { .. })
-                | Some(SessionCmd::ConnectorReady { .. })
-                | Some(SessionCmd::ListenerReady { .. })
-                | Some(SessionCmd::SendPing { .. })
-                | Some(SessionCmd::SendPong { .. })
-                | Some(SessionCmd::RefreshTurn { .. }) => {}
-            },
-            result = peer.wait_connected() => break result,
-            _ = sleep_until_monotonic(monotonic_clock.clone(), deadline) => {
-                tracing::debug!(
-                    session_id = %session_id,
-                    generation = generation.get(),
-                    peer_device = %init.peer,
-                    "handshake deadline reached waiting for RTC transport connection"
-                );
-                break Err(EngineError::Negotiation("handshake timed out".into()));
-            },
-        }
     };
     match &connected {
         Ok(()) => tracing::debug!(
@@ -6182,57 +7911,58 @@ async fn run_listener_driver(
     );
     let control = loop {
         tokio::select! {
-            biased;
-            () = cancel.cancelled() => {
-                tracing::debug!(
-                    session_id = %session_id,
-                    generation = generation.get(),
-                    "session cancelled while waiting for control channel"
-                );
-                let _ = peer.close().await;
-                return;
-            }
-            command = cmd_rx.recv() => match command {
-                Some(SessionCmd::RemoteCandidates { candidates }) => {
-                    if let Err(error) = apply_remote_candidates(
-                        &peer,
-                        &session_id,
-                        generation,
-                        &init.peer,
-                        candidates,
-                    )
-                    .await
-                    {
-                        break Err(error);
+                    biased;
+                    () = cancel.cancelled() => {
+                        tracing::debug!(
+                            session_id = %session_id,
+                            generation = generation.get(),
+                            "session cancelled while waiting for control channel"
+                        );
+                        let _ = peer.close().await;
+                        return;
                     }
+                    command = cmd_rx.recv() => match command {
+                        Some(SessionCmd::RemoteCandidates { candidates }) => {
+                            if let Err(error) = apply_remote_candidates(
+                                &peer,
+                                &session_id,
+                                generation,
+                                &init.peer,
+                                candidates,
+                            )
+                            .await
+                            {
+                                break Err(error);
+                            }
+                        }
+                        Some(SessionCmd::Close) | None => {
+                            tracing::debug!(
+                                session_id = %session_id,
+                                generation = generation.get(),
+                                "session closed while waiting for control channel"
+                            );
+                            let _ = peer.close().await;
+                            return;
+                        }
+                        Some(SessionCmd::RemoteAnswer { .. })
+                        | Some(SessionCmd::ConnectorReady { .. })
+                        | Some(SessionCmd::ListenerReady { .. })
+                        | Some(SessionCmd::SendPing { .. })
+                        | Some(SessionCmd::SendPong { .. })
+                        | Some(SessionCmd::RefreshTurn { .. }) => {}
+                                    Some(_) => {}
+        },
+                    result = peer.control_channel() => break result,
+                    _ = sleep_until_monotonic(monotonic_clock.clone(), deadline) => {
+                        tracing::debug!(
+                            session_id = %session_id,
+                            generation = generation.get(),
+                            peer_device = %init.peer,
+                            "handshake deadline reached waiting for control channel"
+                        );
+                        break Err(EngineError::Negotiation("control channel timed out".into()));
+                    },
                 }
-                Some(SessionCmd::Close) | None => {
-                    tracing::debug!(
-                        session_id = %session_id,
-                        generation = generation.get(),
-                        "session closed while waiting for control channel"
-                    );
-                    let _ = peer.close().await;
-                    return;
-                }
-                Some(SessionCmd::RemoteAnswer { .. })
-                | Some(SessionCmd::ConnectorReady { .. })
-                | Some(SessionCmd::ListenerReady { .. })
-                | Some(SessionCmd::SendPing { .. })
-                | Some(SessionCmd::SendPong { .. })
-                | Some(SessionCmd::RefreshTurn { .. }) => {}
-            },
-            result = peer.control_channel() => break result,
-            _ = sleep_until_monotonic(monotonic_clock.clone(), deadline) => {
-                tracing::debug!(
-                    session_id = %session_id,
-                    generation = generation.get(),
-                    peer_device = %init.peer,
-                    "handshake deadline reached waiting for control channel"
-                );
-                break Err(EngineError::Negotiation("control channel timed out".into()));
-            },
-        }
     };
     let control = match control {
         Ok(control) => {
@@ -6265,148 +7995,149 @@ async fn run_listener_driver(
     );
     let hello = loop {
         tokio::select! {
-            biased;
-            () = cancel.cancelled() => {
-                tracing::debug!(
-                    session_id = %session_id,
-                    generation = generation.get(),
-                    "session cancelled while waiting for HELLO"
-                );
-                let _ = peer.close().await;
-                return;
-            }
-            command = cmd_rx.recv() => match command {
-                Some(SessionCmd::Close) | None => {
-                    tracing::debug!(
-                        session_id = %session_id,
-                        generation = generation.get(),
-                        "session closed while waiting for HELLO"
-                    );
-                    let _ = peer.close().await;
-                    return;
-                }
-                Some(SessionCmd::RemoteCandidates { candidates }) => {
-                    if let Err(error) = apply_remote_candidates(
-                        &peer,
-                        &session_id,
-                        generation,
-                        &init.peer,
-                        candidates,
-                    )
-                    .await
-                    {
-                        send_session_failure(&tx, session_id.clone(), generation, error).await;
+                    biased;
+                    () = cancel.cancelled() => {
+                        tracing::debug!(
+                            session_id = %session_id,
+                            generation = generation.get(),
+                            "session cancelled while waiting for HELLO"
+                        );
                         let _ = peer.close().await;
                         return;
                     }
-                }
-                Some(SessionCmd::RemoteAnswer { .. })
-                | Some(SessionCmd::ConnectorReady { .. })
-                | Some(SessionCmd::ListenerReady { .. })
-                | Some(SessionCmd::SendPing { .. })
-                | Some(SessionCmd::SendPong { .. })
-                | Some(SessionCmd::RefreshTurn { .. }) => {}
-            },
-            received = control.recv() => match received {
-                Ok(Some(bytes)) => match ControlMessage::decode(&bytes) {
-                    Ok(message) => {
-                        if validate_binding(&message, &session_id, generation).is_err() {
+                    command = cmd_rx.recv() => match command {
+                        Some(SessionCmd::Close) | None => {
                             tracing::debug!(
                                 session_id = %session_id,
                                 generation = generation.get(),
-                                peer_device = %init.peer,
-                                reason = "control_message_binding_mismatch",
-                                "rejected control message while waiting for HELLO"
+                                "session closed while waiting for HELLO"
                             );
-                            fail(&tx, session_id.clone(), "control message binding mismatch".into()).await;
                             let _ = peer.close().await;
                             return;
                         }
-                        match message {
-                            ControlMessage::Hello { method, max_streams, initial_receive_credit, .. } => {
-                                tracing::debug!(
-                                    session_id = %session_id,
-                                    generation = generation.get(),
-                                    peer_device = %init.peer,
-                                    method = %method,
-                                    "HELLO received"
-                                );
-                                break (method, max_streams, initial_receive_credit);
-                            }
-                            ControlMessage::Close { .. } => {
-                                tracing::debug!(
-                                    session_id = %session_id,
-                                    generation = generation.get(),
-                                    peer_device = %init.peer,
-                                    reason = "control_close_before_hello",
-                                    "rejected control message while waiting for HELLO"
-                                );
-                                let _ = tx.send(SessionMsg::ControlClosed { session_id: session_id.clone(), generation, explicit: true }).await;
-                                let _ = peer.close().await;
-                                return;
-                            }
-                            _ => {
-                                tracing::debug!(
-                                    session_id = %session_id,
-                                    generation = generation.get(),
-                                    peer_device = %init.peer,
-                                    reason = "expected_hello",
-                                    "rejected control message while waiting for HELLO"
-                                );
-                                fail(&tx, session_id.clone(), "expected HELLO on control channel".into()).await;
+                        Some(SessionCmd::RemoteCandidates { candidates }) => {
+                            if let Err(error) = apply_remote_candidates(
+                                &peer,
+                                &session_id,
+                                generation,
+                                &init.peer,
+                                candidates,
+                            )
+                            .await
+                            {
+                                send_session_failure(&tx, session_id.clone(), generation, error).await;
                                 let _ = peer.close().await;
                                 return;
                             }
                         }
-                    }
-                    Err(error) => {
+                        Some(SessionCmd::RemoteAnswer { .. })
+                        | Some(SessionCmd::ConnectorReady { .. })
+                        | Some(SessionCmd::ListenerReady { .. })
+                        | Some(SessionCmd::SendPing { .. })
+                        | Some(SessionCmd::SendPong { .. })
+                        | Some(SessionCmd::RefreshTurn { .. }) => {}
+                                    Some(_) => {}
+        },
+                    received = control.recv() => match received {
+                        Ok(Some(bytes)) => match ControlMessage::decode(&bytes) {
+                            Ok(message) => {
+                                if validate_binding(&message, &session_id, generation).is_err() {
+                                    tracing::debug!(
+                                        session_id = %session_id,
+                                        generation = generation.get(),
+                                        peer_device = %init.peer,
+                                        reason = "control_message_binding_mismatch",
+                                        "rejected control message while waiting for HELLO"
+                                    );
+                                    fail(&tx, session_id.clone(), "control message binding mismatch".into()).await;
+                                    let _ = peer.close().await;
+                                    return;
+                                }
+                                match message {
+                                    ControlMessage::Hello { method, max_streams, initial_receive_credit, .. } => {
+                                        tracing::debug!(
+                                            session_id = %session_id,
+                                            generation = generation.get(),
+                                            peer_device = %init.peer,
+                                            method = %method,
+                                            "HELLO received"
+                                        );
+                                        break (method, max_streams, initial_receive_credit);
+                                    }
+                                    ControlMessage::Close { .. } => {
+                                        tracing::debug!(
+                                            session_id = %session_id,
+                                            generation = generation.get(),
+                                            peer_device = %init.peer,
+                                            reason = "control_close_before_hello",
+                                            "rejected control message while waiting for HELLO"
+                                        );
+                                        let _ = tx.send(SessionMsg::ControlClosed { session_id: session_id.clone(), generation, explicit: true }).await;
+                                        let _ = peer.close().await;
+                                        return;
+                                    }
+                                    _ => {
+                                        tracing::debug!(
+                                            session_id = %session_id,
+                                            generation = generation.get(),
+                                            peer_device = %init.peer,
+                                            reason = "expected_hello",
+                                            "rejected control message while waiting for HELLO"
+                                        );
+                                        fail(&tx, session_id.clone(), "expected HELLO on control channel".into()).await;
+                                        let _ = peer.close().await;
+                                        return;
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                tracing::debug!(
+                                    session_id = %session_id,
+                                    generation = generation.get(),
+                                    peer_device = %init.peer,
+                                    %error,
+                                    reason = "control_message_decode_failed",
+                                    "rejected control message while waiting for HELLO"
+                                );
+                                fail(&tx, session_id.clone(), error.to_string()).await;
+                                let _ = peer.close().await;
+                                return;
+                            }
+                        },
+                        Ok(None) => {
+                            tracing::debug!(
+                                session_id = %session_id,
+                                generation = generation.get(),
+                                "control channel closed while waiting for HELLO"
+                            );
+                            let _ = tx.send(SessionMsg::ControlClosed { session_id: session_id.clone(), generation, explicit: false }).await;
+                            let _ = peer.close().await;
+                            return;
+                        }
+                        Err(error) => {
+                            tracing::debug!(
+                                session_id = %session_id,
+                                generation = generation.get(),
+                                %error,
+                                "control receive failed while waiting for HELLO"
+                            );
+                            send_session_failure(&tx, session_id.clone(), generation, error).await;
+                            let _ = peer.close().await;
+                            return;
+                        }
+                    },
+                    _ = sleep_until_monotonic(monotonic_clock.clone(), deadline) => {
                         tracing::debug!(
                             session_id = %session_id,
                             generation = generation.get(),
                             peer_device = %init.peer,
-                            %error,
-                            reason = "control_message_decode_failed",
-                            "rejected control message while waiting for HELLO"
+                            "handshake deadline reached waiting for HELLO"
                         );
-                        fail(&tx, session_id.clone(), error.to_string()).await;
+                        fail(&tx, session_id.clone(), "timed out waiting for HELLO".into()).await;
                         let _ = peer.close().await;
                         return;
                     }
-                },
-                Ok(None) => {
-                    tracing::debug!(
-                        session_id = %session_id,
-                        generation = generation.get(),
-                        "control channel closed while waiting for HELLO"
-                    );
-                    let _ = tx.send(SessionMsg::ControlClosed { session_id: session_id.clone(), generation, explicit: false }).await;
-                    let _ = peer.close().await;
-                    return;
                 }
-                Err(error) => {
-                    tracing::debug!(
-                        session_id = %session_id,
-                        generation = generation.get(),
-                        %error,
-                        "control receive failed while waiting for HELLO"
-                    );
-                    send_session_failure(&tx, session_id.clone(), generation, error).await;
-                    let _ = peer.close().await;
-                    return;
-                }
-            },
-            _ = sleep_until_monotonic(monotonic_clock.clone(), deadline) => {
-                tracing::debug!(
-                    session_id = %session_id,
-                    generation = generation.get(),
-                    peer_device = %init.peer,
-                    "handshake deadline reached waiting for HELLO"
-                );
-                fail(&tx, session_id.clone(), "timed out waiting for HELLO".into()).await;
-                let _ = peer.close().await;
-                return;
-            }
-        }
     };
     let _ = (hello.1, hello.2);
     let dtls_bound = peer.fingerprint_verified();
@@ -6474,6 +8205,44 @@ async fn run_listener_driver(
                     let _ = peer.close().await;
                     return;
                 }
+                Some(SessionCmd::TotpChallenge {
+                    challenge,
+                    remaining_ms,
+                }) => {
+                    let message = match ControlMessage::auth_challenge(
+                        &session_id,
+                        &challenge,
+                        remaining_ms,
+                    ) {
+                        Ok(message) => message,
+                        Err(error) => {
+                            fail(&tx, session_id.clone(), error.to_string()).await;
+                            let _ = peer.close().await;
+                            return;
+                        }
+                    };
+                    if let Err(error) = send_control(&control, &message).await {
+                        tracing::debug!(
+                            session_id = %session_id,
+                            generation = generation.get(),
+                            %error,
+                            "AUTH_CHALLENGE send failed"
+                        );
+                        fail(&tx, session_id.clone(), "AUTH_CHALLENGE send failed".into()).await;
+                        let _ = peer.close().await;
+                        return;
+                    }
+                }
+                Some(SessionCmd::TotpDenied { challenge }) => {
+                    if let Ok(message) =
+                        ControlMessage::auth_denied(&session_id, &challenge)
+                    {
+                        let _ = send_control(&control, &message).await;
+                    }
+                    let _ = peer.close().await;
+                    return;
+                }
+                Some(SessionCmd::TotpResponse { .. }) => {}
                 Some(SessionCmd::SendPing { nonce }) => {
                     if let Ok(message) = ControlMessage::heartbeat(false, &session_id, generation, &nonce) {
                         let _ = send_control(&control, &message).await;
@@ -6530,6 +8299,30 @@ async fn run_listener_driver(
                                 let _ = tx.send(SessionMsg::ControlClosed { session_id: session_id.clone(), generation, explicit: true }).await;
                                 let _ = peer.close().await;
                                 return;
+                            }
+                            ControlMessage::AuthResponse {
+                                challenge,
+                                mut code,
+                                ..
+                            } => {
+                                let parsed = match TotpCode::parse(&code) {
+                                    Ok(code) => code,
+                                    Err(_) => {
+                                        code.zeroize();
+                                        fail(&tx, session_id.clone(), "invalid AUTH_RESPONSE code".into()).await;
+                                        let _ = peer.close().await;
+                                        return;
+                                    }
+                                };
+                                code.zeroize();
+                                let _ = tx
+                                    .send(SessionMsg::AuthResponse {
+                                        session_id: session_id.clone(),
+                                        generation,
+                                        challenge,
+                                        code: parsed,
+                                    })
+                                    .await;
                             }
                             _ => {
                                 tracing::debug!(
@@ -6696,152 +8489,153 @@ async fn run_listener_driver(
     stats_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
-            biased;
-            () = cancel.cancelled() => break,
-            command = cmd_rx.recv() => match command {
-                Some(SessionCmd::SendPing { nonce }) => {
-                    if let Ok(message) = ControlMessage::heartbeat(false, &session_id, generation, &nonce) {
-                        let _ = send_control(&control, &message).await;
-                    }
-                }
-                Some(SessionCmd::SendPong { nonce }) => {
-                    if let Ok(message) = ControlMessage::heartbeat(true, &session_id, generation, &nonce) {
-                        let _ = send_control(&control, &message).await;
-                    }
-                }
-                Some(SessionCmd::Close) | None => break,
-                Some(SessionCmd::RefreshTurn { now_ms }) => {
-                    if let Some(detail) = handle_refresh_turn_command(
-                        &backend,
-                        &peer,
-                        &mut turn_state,
-                        &session_id,
-                        generation,
-                        now_ms,
-                        &tx,
-                    )
-                    .await
-                    {
-                        fail(&tx, session_id.clone(), detail).await;
-                        break;
-                    }
-                }
-                Some(SessionCmd::RemoteCandidates { candidates }) => {
-                    if let Err(error) = apply_remote_candidates(
-                        &peer,
-                        &session_id,
-                        generation,
-                        &init.peer,
-                        candidates,
-                    )
-                    .await
-                    {
-                        send_session_failure(&tx, session_id.clone(), generation, error).await;
-                        break;
-                    }
-                }
-                Some(SessionCmd::RemoteAnswer { .. })
-                | Some(SessionCmd::ConnectorReady { .. })
-                | Some(SessionCmd::ListenerReady { .. }) => {}
-            },
-            received = control.recv() => match received {
-                Ok(Some(bytes)) => match ControlMessage::decode(&bytes) {
-                    Ok(message) => {
-                        if validate_binding(&message, &session_id, generation).is_err() {
-                            tracing::debug!(
-                                session_id = %session_id,
-                                generation = generation.get(),
-                                reason = "control_message_binding_mismatch",
-                                "rejected control message"
-                            );
-                            fail(&tx, session_id.clone(), "control message binding mismatch".into()).await;
-                            break;
+                    biased;
+                    () = cancel.cancelled() => break,
+                    command = cmd_rx.recv() => match command {
+                        Some(SessionCmd::SendPing { nonce }) => {
+                            if let Ok(message) = ControlMessage::heartbeat(false, &session_id, generation, &nonce) {
+                                let _ = send_control(&control, &message).await;
+                            }
                         }
-                        match message {
-                            ControlMessage::Ping { nonce, .. } => {
-                                let _ = tx
-                                    .send(SessionMsg::Ping {
-                                        session_id: session_id.clone(),
-                                        generation,
-                                        nonce,
-                                    })
-                                    .await;
+                        Some(SessionCmd::SendPong { nonce }) => {
+                            if let Ok(message) = ControlMessage::heartbeat(true, &session_id, generation, &nonce) {
+                                let _ = send_control(&control, &message).await;
                             }
-                            ControlMessage::Pong { nonce, .. } => {
-                                let _ = tx
-                                    .send(SessionMsg::Pong {
-                                        session_id: session_id.clone(),
-                                        generation,
-                                        nonce,
-                                    })
-                                    .await;
-                            }
-                            ControlMessage::Close { .. } => {
-                                tracing::debug!(
-                                    session_id = %session_id,
-                                    generation = generation.get(),
-                                    "control close received"
-                                );
-                                let _ = tx
-                                    .send(SessionMsg::ControlClosed {
-                                        session_id: session_id.clone(),
-                                        generation,
-                                        explicit: true,
-                                    })
-                                    .await;
+                        }
+                        Some(SessionCmd::Close) | None => break,
+                        Some(SessionCmd::RefreshTurn { now_ms }) => {
+                            if let Some(detail) = handle_refresh_turn_command(
+                                &backend,
+                                &peer,
+                                &mut turn_state,
+                                &session_id,
+                                generation,
+                                now_ms,
+                                &tx,
+                            )
+                            .await
+                            {
+                                fail(&tx, session_id.clone(), detail).await;
                                 break;
                             }
-                            _ => {
+                        }
+                        Some(SessionCmd::RemoteCandidates { candidates }) => {
+                            if let Err(error) = apply_remote_candidates(
+                                &peer,
+                                &session_id,
+                                generation,
+                                &init.peer,
+                                candidates,
+                            )
+                            .await
+                            {
+                                send_session_failure(&tx, session_id.clone(), generation, error).await;
+                                break;
+                            }
+                        }
+                        Some(SessionCmd::RemoteAnswer { .. })
+                        | Some(SessionCmd::ConnectorReady { .. })
+                        | Some(SessionCmd::ListenerReady { .. }) => {}
+                                    Some(_) => {}
+        },
+                    received = control.recv() => match received {
+                        Ok(Some(bytes)) => match ControlMessage::decode(&bytes) {
+                            Ok(message) => {
+                                if validate_binding(&message, &session_id, generation).is_err() {
+                                    tracing::debug!(
+                                        session_id = %session_id,
+                                        generation = generation.get(),
+                                        reason = "control_message_binding_mismatch",
+                                        "rejected control message"
+                                    );
+                                    fail(&tx, session_id.clone(), "control message binding mismatch".into()).await;
+                                    break;
+                                }
+                                match message {
+                                    ControlMessage::Ping { nonce, .. } => {
+                                        let _ = tx
+                                            .send(SessionMsg::Ping {
+                                                session_id: session_id.clone(),
+                                                generation,
+                                                nonce,
+                                            })
+                                            .await;
+                                    }
+                                    ControlMessage::Pong { nonce, .. } => {
+                                        let _ = tx
+                                            .send(SessionMsg::Pong {
+                                                session_id: session_id.clone(),
+                                                generation,
+                                                nonce,
+                                            })
+                                            .await;
+                                    }
+                                    ControlMessage::Close { .. } => {
+                                        tracing::debug!(
+                                            session_id = %session_id,
+                                            generation = generation.get(),
+                                            "control close received"
+                                        );
+                                        let _ = tx
+                                            .send(SessionMsg::ControlClosed {
+                                                session_id: session_id.clone(),
+                                                generation,
+                                                explicit: true,
+                                            })
+                                            .await;
+                                        break;
+                                    }
+                                    _ => {
+                                        tracing::debug!(
+                                            session_id = %session_id,
+                                            generation = generation.get(),
+                                            reason = "unexpected_control_message",
+                                            "rejected control message"
+                                        );
+                                        fail(&tx, session_id.clone(), "unexpected control message after READY".into()).await;
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(error) => {
                                 tracing::debug!(
                                     session_id = %session_id,
                                     generation = generation.get(),
-                                    reason = "unexpected_control_message",
+                                    %error,
+                                    reason = "control_message_decode_failed",
                                     "rejected control message"
                                 );
-                                fail(&tx, session_id.clone(), "unexpected control message after READY".into()).await;
+                                fail(&tx, session_id.clone(), error.to_string()).await;
                                 break;
                             }
+                        },
+                        Ok(None) => {
+                            let _ = tx
+                                .send(SessionMsg::ControlClosed {
+                                    session_id: session_id.clone(),
+                                    generation,
+                                    explicit: false,
+                                })
+                                .await;
+                            break;
                         }
+                        Err(error) => {
+                            send_session_failure(&tx, session_id.clone(), generation, error).await;
+                            break;
+                        }
+                    },
+                    _ = stats_interval.tick() => {
+                        let _ = tx
+                            .send(SessionMsg::Stats {
+                                session_id: session_id.clone(),
+                                generation,
+                                streams: session.active_streams() as u32,
+                                bytes_in: stats.bytes_in(),
+                                bytes_out: stats.bytes_out(),
+                            })
+                            .await;
                     }
-                    Err(error) => {
-                        tracing::debug!(
-                            session_id = %session_id,
-                            generation = generation.get(),
-                            %error,
-                            reason = "control_message_decode_failed",
-                            "rejected control message"
-                        );
-                        fail(&tx, session_id.clone(), error.to_string()).await;
-                        break;
-                    }
-                },
-                Ok(None) => {
-                    let _ = tx
-                        .send(SessionMsg::ControlClosed {
-                            session_id: session_id.clone(),
-                            generation,
-                            explicit: false,
-                        })
-                        .await;
-                    break;
                 }
-                Err(error) => {
-                    send_session_failure(&tx, session_id.clone(), generation, error).await;
-                    break;
-                }
-            },
-            _ = stats_interval.tick() => {
-                let _ = tx
-                    .send(SessionMsg::Stats {
-                        session_id: session_id.clone(),
-                        generation,
-                        streams: session.active_streams() as u32,
-                        bytes_in: stats.bytes_in(),
-                        bytes_out: stats.bytes_out(),
-                    })
-                    .await;
-            }
-        }
     }
     session.shutdown().await;
     session_watcher.abort();

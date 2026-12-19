@@ -129,6 +129,13 @@ pub enum ActionCommand {
     Daemon,
     /// Cancel profile jobs and erase local Matrix credentials.
     Logout,
+    /// Manage local TOTP two-factor authentication profiles and bindings.
+    #[command(name = "2fa")]
+    Twofa(TwofaArgs),
+    /// Cancel profile jobs and drop unlocked Matrix and TOTP vault keys.
+    Lock,
+    /// Unlock a passphrase-backed profile and TOTP vault.
+    Unlock,
     /// Run offline configuration, store and permission checks.
     Doctor(DoctorArgs),
     /// Generate shell completions to stdout.
@@ -159,6 +166,10 @@ pub struct LoginArgs {
     /// Request strict server-enforced isolation and refuse a general broad-scope token.
     #[arg(long = "strict-isolation", action = ArgAction::SetTrue)]
     pub strict_isolation: bool,
+
+    /// Matrix device display name shown in Element and device lists (default: mxcat on HOSTNAME).
+    #[arg(long = "device-name", value_name = "NAME")]
+    pub device_name: Option<String>,
 }
 
 /// Raw `--device` selector shared by management commands.
@@ -332,6 +343,17 @@ pub struct ListenArgs {
     /// Local connect or discover startup deadline (default: 15s).
     #[arg(long = "startup-timeout", value_name = "DURATION")]
     pub startup_timeout: Option<String>,
+
+    /// Require TOTP for this listener. Bare `--2fa` selects the service name;
+    /// an explicit factor requires the equals form such as `--2fa=work`.
+    #[arg(
+        long = "2fa",
+        value_name = "NAME",
+        num_args = 0..=1,
+        require_equals = true,
+        action = ArgAction::Set
+    )]
+    pub twofa: Option<Option<String>>,
 }
 
 /// Raw arguments for `connect`.
@@ -446,6 +468,23 @@ pub struct ConnectArgs {
     /// Local connect or discover startup deadline (default: 15s).
     #[arg(long = "startup-timeout", value_name = "DURATION")]
     pub startup_timeout: Option<String>,
+
+    /// Require TOTP verification. Bare `--2fa` uses the service name; an
+    /// explicit factor requires the equals form such as `--2fa=work`.
+    #[arg(
+        long = "2fa",
+        value_name = "NAME",
+        num_args = 0..=1,
+        require_equals = true,
+        action = ArgAction::Set,
+        conflicts_with = "twofa_stdin"
+    )]
+    pub twofa: Option<Option<String>>,
+
+    /// Read one authenticator code from stdin only after a verified TOTP
+    /// challenge; never reads stdin when the listener requires no code.
+    #[arg(long = "2fa-stdin", action = ArgAction::SetTrue)]
+    pub twofa_stdin: bool,
 }
 
 /// Raw selector for `stop`; the ArgGroup requires exactly one member.
@@ -493,6 +532,89 @@ pub enum ApproverCommand {
     List,
     /// Remove a configured approver.
     Remove(DeviceSelectorArgs),
+}
+
+/// Raw arguments for the `2fa` management group.
+#[derive(Debug, Clone, Args)]
+pub struct TwofaArgs {
+    /// TOTP management subcommand.
+    #[command(subcommand)]
+    pub command: TwofaCommand,
+}
+
+/// Raw `2fa` subcommands.
+#[derive(Debug, Clone, Subcommand)]
+pub enum TwofaCommand {
+    /// Create a fresh random TOTP profile and enroll it on a trusted terminal.
+    Init(TotpInitArgs),
+    /// List local TOTP profiles, bindings and vault state without secrets.
+    List,
+    /// Verify a local TOTP profile under replay and rate controls.
+    Verify(TotpNameArgs),
+    /// Rotate a TOTP profile to a new secret generation.
+    Rotate(TotpRotateArgs),
+    /// Remove an unbound TOTP profile after confirmation and a current code.
+    Remove(TotpNameArgs),
+    /// Bind a stopped service to a TOTP factor using local reauthentication.
+    Bind(TotpBindArgs),
+    /// Unbind a stopped service from its TOTP factor after confirmation.
+    Unbind(TotpNameArgs),
+}
+
+/// Raw arguments for `2fa init`.
+#[derive(Debug, Clone, Args)]
+pub struct TotpInitArgs {
+    /// TOTP profile/factor name.
+    #[arg(short = 'n', long = "name", value_name = "NAME")]
+    pub name: String,
+
+    /// Optional authenticator issuer label.
+    #[arg(long = "issuer", value_name = "LABEL")]
+    pub issuer: Option<String>,
+
+    /// Optional authenticator account label.
+    #[arg(long = "account", value_name = "LABEL")]
+    pub account: Option<String>,
+}
+
+/// Raw profile/factor selector for `2fa verify` and `2fa remove`.
+#[derive(Debug, Clone, Args)]
+pub struct TotpNameArgs {
+    /// TOTP profile/factor name.
+    #[arg(short = 'n', long = "name", value_name = "NAME")]
+    pub name: String,
+}
+
+/// Raw arguments for `2fa rotate`.
+#[derive(Debug, Clone, Args)]
+pub struct TotpRotateArgs {
+    /// TOTP profile/factor name.
+    #[arg(short = 'n', long = "name", value_name = "NAME")]
+    pub name: String,
+
+    /// Optional authenticator issuer label for the new credential.
+    #[arg(long = "issuer", value_name = "LABEL")]
+    pub issuer: Option<String>,
+
+    /// Optional authenticator account label for the new credential.
+    #[arg(long = "account", value_name = "LABEL")]
+    pub account: Option<String>,
+
+    /// Explicit local loss-of-authenticator recovery with reauthentication.
+    #[arg(long = "recovery", action = ArgAction::SetTrue)]
+    pub recovery: bool,
+}
+
+/// Raw arguments for `2fa bind`.
+#[derive(Debug, Clone, Args)]
+pub struct TotpBindArgs {
+    /// Service name to bind (must be stopped).
+    #[arg(short = 'n', long = "name", value_name = "SERVICE")]
+    pub name: String,
+
+    /// TOTP factor/profile name.
+    #[arg(long = "factor", value_name = "NAME")]
+    pub factor: String,
 }
 
 /// Raw log-level option value.

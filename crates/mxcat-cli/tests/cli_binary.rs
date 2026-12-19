@@ -186,6 +186,12 @@ fn help_version_and_completions_are_offline() {
         assert!(stderr.is_empty());
         assert!(stdout.contains("Usage"));
     }
+    let login_help = env.run(&["login", "--help"]);
+    assert_eq!(login_help.status.code(), Some(0));
+    let (stdout, stderr) = output_text(&login_help);
+    assert!(stderr.is_empty());
+    assert!(stdout.contains("--device-name"));
+    assert!(stdout.contains("mxcat on HOSTNAME"));
 
     let mut scripts = Vec::new();
     for shell in ["bash", "zsh", "fish"] {
@@ -412,22 +418,28 @@ fn daemon_privacy_config_strict_isolation_is_authoritative_for_legacy_ipc_and_do
 
     let raw_paths = paths.clone();
     let error = rt.block_on(async move {
-        let legacy = serde_json::json!({
-            "protocol": 1,
-            "id": "legacy-config-strict-login",
-            "required_features": ["login.device-code.v1"],
-            "request": {"op": "login", "user": "@you:example.org"},
-        });
-        let body = serde_json::to_vec(&legacy).expect("encode legacy frame");
+        // Login secrets use the private non-JSON frame; configured daemon
+        // strict isolation remains authoritative when the request field is
+        // false.
+        let request_id = mxcat_runtime::RequestId::new("config-strict-login").expect("id");
+        let login = IpcRequest::Login {
+            user: "@you:example.org".into(),
+            homeserver: None,
+            passphrase: None,
+            strict_isolation: false,
+            device_name: None,
+        };
+        let private = mxcat_runtime::PrivateRequestFrame::new(request_id, login).expect("frame");
+        let body = private.encode_body().expect("encode private frame");
         let mut stream = tokio::net::UnixStream::connect(&raw_paths.socket_path)
             .await
             .expect("connect raw IPC");
         write_frame_body(&mut stream, &body)
             .await
-            .expect("write legacy frame");
+            .expect("write private frame");
         let response_body = read_frame_bytes(&mut stream)
             .await
-            .expect("read legacy response");
+            .expect("read login response");
         let response: ResponseFrame =
             serde_json::from_slice(&response_body).expect("decode response frame");
         match response {

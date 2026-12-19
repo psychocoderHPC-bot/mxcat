@@ -13,7 +13,7 @@ Required tools for the workspace:
 - A C/C++ compiler, CMake, `pkg-config`, and `perl` for native crates: `aws-lc-sys`, `ring`, and the bundled SQLite build.
 - SQLite is compiled statically from the bundled `libsqlite3-sys` 0.40.0 source (SQLite 3.54.1) through `cc`; no system SQLite development package is required for normal builds. Leave `LIBSQLITE3_SYS_USE_PKG_CONFIG` unset to keep the bundled path; setting it restores a system SQLite 3.45.3 header/library requirement.
 - Optional tools from CI: `reuse` 6.3.0 for license metadata and `cargo-deny` 0.22.3 for advisories, licenses, bans, and sources.
-- No Linux Secret Service/keyring backend is implemented in the workspace; the encryption/crypto crates are already in the lockfile. Do not add a keyring dependency casually; update the dependency policy and records in [docs/dependencies.md](docs/dependencies.md) first.
+- The Matrix profile store has no Linux Secret Service/keyring backend; it remains passphrase-encrypted. The optional `mxcat-totp` crate provides a Linux-only, default-off `keyring` feature for the TOTP vault and is gated out of Android builds; default builds and Android metadata keep `keyring` absent. Do not add another keyring dependency casually; update the dependency policy and records in [docs/dependencies.md](docs/dependencies.md) first.
 
 Clone and explore:
 

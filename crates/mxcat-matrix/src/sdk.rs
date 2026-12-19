@@ -52,6 +52,7 @@ use matrix_sdk::encryption::verification::{
 };
 use matrix_sdk::encryption::{BackupDownloadStrategy, EncryptionSettings};
 use matrix_sdk::reqwest;
+use matrix_sdk::ruma::api::client::device::get_device;
 use matrix_sdk::ruma::api::client::discovery::get_authorization_server_metadata;
 use matrix_sdk::ruma::api::client::filter::{Filter as EventFilter, FilterDefinition, RoomFilter};
 use matrix_sdk::ruma::api::client::sync::sync_events;
@@ -72,8 +73,8 @@ use thiserror::Error;
 use crate::adapter::MatrixAdapter;
 use crate::event_namespace::{EVENT_TYPE_ENROLLMENT, EVENT_TYPE_SIGNAL};
 use crate::identity::{
-    self, AuthMetadata, Credentials, DeviceDirectory, DeviceId, DeviceKey, DeviceUpdate,
-    IdentityError, ResolvedHomeserver, ServerName, UserId, WhoAmI,
+    self, AuthMetadata, Credentials, DeviceDirectory, DeviceDisplayName, DeviceId, DeviceKey,
+    DeviceUpdate, IdentityError, ResolvedHomeserver, ServerName, UserId, WhoAmI,
 };
 use crate::privacy::{AllowedSyncSummary, PrivacyGuard, PrivacyViolation, SyncSettingsPlan};
 use crate::secure_store::{
@@ -119,6 +120,8 @@ pub enum SdkError {
     LoginFailed,
     #[error("account or device mismatch; session cancelled")]
     AccountMismatch,
+    #[error("matrix device display name was not applied")]
+    DeviceDisplayNameUnverified,
     #[error("no active Matrix session")]
     NotLoggedIn,
     #[error("session credentials are malformed")]
@@ -752,6 +755,39 @@ impl SdkMatrix {
         })
     }
 
+    /// Sets this session's own device display name through the authenticated
+    /// Matrix client API (`PUT /_matrix/client/v3/devices/{deviceId}`) and
+    /// verifies the stored value with `GET /_matrix/client/v3/devices/{deviceId}`.
+    ///
+    /// Only the currently confirmed own device may be renamed. The SDK login
+    /// APIs support no initial device display name for OAuth device-code or
+    /// browser PKCE flows, so the production login path calls this after
+    /// `whoami` confirmed the newly created device.
+    pub async fn set_own_device_display_name(
+        &self,
+        device_id: &DeviceId,
+        display_name: &DeviceDisplayName,
+    ) -> Result<(), SdkError> {
+        let current = self.client.device_id().ok_or(SdkError::NotLoggedIn)?;
+        if current.as_str() != device_id.as_str() {
+            return Err(SdkError::AccountMismatch);
+        }
+        let owned = OwnedDeviceId::from(device_id.as_str());
+        self.client
+            .rename_device(&owned, display_name.as_str())
+            .await
+            .map_err(map_http_error)?;
+        let response = self
+            .client
+            .send(get_device::v3::Request::new(owned))
+            .await
+            .map_err(map_http_error)?;
+        if response.device.display_name.as_deref() != Some(display_name.as_str()) {
+            return Err(SdkError::DeviceDisplayNameUnverified);
+        }
+        Ok(())
+    }
+
     /// Restores an OAuth session from credentials and refuses to continue if
     /// the store already contains room content.
     pub async fn restore_oauth_session(&self, credentials: &Credentials) -> Result<(), SdkError> {
@@ -779,7 +815,26 @@ impl SdkMatrix {
             let _ = self.client.logout().await;
             return Err(SdkError::PrivacyRoomContentInStore);
         }
-        let whoami = self.whoami().await?;
+        let whoami = match self.whoami().await {
+            Ok(whoami) => whoami,
+            Err(SdkError::AuthenticationRequired) => {
+                // An access token whose modeled lifetime elapsed may be
+                // rejected by the homeserver while the OAuth refresh token is
+                // still valid. Attempt refresh before treating restore as a
+                // terminal login failure; transient refresh errors stay
+                // transient so stored credentials are not deleted.
+                match self.client.oauth().refresh_access_token().await {
+                    Ok(()) => self.whoami().await?,
+                    Err(error) => {
+                        return Err(match classify_refresh_error(&error) {
+                            RefreshClass::Terminal(_) => SdkError::RefreshTerminal,
+                            RefreshClass::Transient(_) => SdkError::Network,
+                        });
+                    }
+                }
+            }
+            Err(error) => return Err(error),
+        };
         if whoami.user_id != credentials.user_id
             || whoami.device_id.as_ref() != Some(&credentials.device_id)
             || whoami.is_guest
@@ -2187,14 +2242,23 @@ mod tests {
         stored_room_name_json: Option<String>,
     }
 
+    #[derive(Clone, Debug)]
+    struct MockRequest {
+        method: String,
+        path: String,
+        headers: String,
+        body: String,
+    }
+
     struct MockHomeserver {
         addr: std::net::SocketAddr,
         stop: Arc<AtomicBool>,
         handle: Option<std::thread::JoinHandle<()>>,
+        requests: Arc<Mutex<Vec<MockRequest>>>,
     }
 
     impl MockHomeserver {
-        fn start(sync_body: Value) -> Self {
+        fn start_with_ignored_device_name_update(sync_body: Value, ignore_update: bool) -> Self {
             let listener =
                 std::net::TcpListener::bind("127.0.0.1:0").expect("bind local mock homeserver");
             listener
@@ -2204,10 +2268,20 @@ mod tests {
             let body = sync_body.to_string();
             let stop = Arc::new(AtomicBool::new(false));
             let thread_stop = Arc::clone(&stop);
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let thread_requests = Arc::clone(&requests);
+            let display_name = Arc::new(Mutex::new(None::<String>));
+            let thread_display_name = Arc::clone(&display_name);
             let handle = std::thread::spawn(move || {
                 while !thread_stop.load(Ordering::SeqCst) {
                     match listener.accept() {
-                        Ok((stream, _)) => serve_mock_request(stream, &body),
+                        Ok((stream, _)) => serve_mock_request(
+                            stream,
+                            &body,
+                            &thread_requests,
+                            &thread_display_name,
+                            ignore_update,
+                        ),
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(2));
                         }
@@ -2219,7 +2293,12 @@ mod tests {
                 addr,
                 stop,
                 handle: Some(handle),
+                requests,
             }
+        }
+
+        fn requests(&self) -> Vec<MockRequest> {
+            self.requests.lock().unwrap().clone()
         }
     }
 
@@ -2232,7 +2311,13 @@ mod tests {
         }
     }
 
-    fn serve_mock_request(mut stream: std::net::TcpStream, sync_body: &str) {
+    fn serve_mock_request(
+        mut stream: std::net::TcpStream,
+        sync_body: &str,
+        requests: &Mutex<Vec<MockRequest>>,
+        display_name: &Mutex<Option<String>>,
+        ignore_display_name_update: bool,
+    ) {
         use std::io::Read;
 
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -2256,11 +2341,9 @@ mod tests {
             }
         };
         let headers = String::from_utf8_lossy(&request[..header_end]).into_owned();
-        let path = headers
-            .lines()
-            .next()
-            .and_then(|line| line.split_whitespace().nth(1))
-            .unwrap_or("/");
+        let first_line = headers.lines().next().unwrap_or("");
+        let method = first_line.split_whitespace().next().unwrap_or("");
+        let path = first_line.split_whitespace().nth(1).unwrap_or("/");
         let path = path.split('?').next().unwrap_or("/");
         let content_length = headers
             .lines()
@@ -2277,6 +2360,16 @@ mod tests {
                 Ok(read) => request.extend_from_slice(&buffer[..read]),
             }
         }
+        let request_body = String::from_utf8_lossy(
+            &request[header_end..request.len().min(header_end + content_length)],
+        )
+        .into_owned();
+        requests.lock().unwrap().push(MockRequest {
+            method: method.to_owned(),
+            path: path.to_owned(),
+            headers: headers.clone(),
+            body: request_body.clone(),
+        });
         let body = if path.ends_with("/sync") {
             sync_body.to_owned()
         } else if path.ends_with("/versions") {
@@ -2289,6 +2382,24 @@ mod tests {
             r#"{"one_time_keys":{},"failures":{}}"#.to_owned()
         } else if path.ends_with("/whoami") {
             r#"{"user_id":"@alice:example.org","device_id":"LOCAL","is_guest":false}"#.to_owned()
+        } else if method == "PUT" && path.contains("/devices/") {
+            if !ignore_display_name_update
+                && let Ok(value) = serde_json::from_str::<Value>(&request_body)
+                && let Some(name) = value.get("display_name").and_then(Value::as_str)
+            {
+                *display_name.lock().unwrap() = Some(name.to_owned());
+            }
+            "{}".to_owned()
+        } else if method == "GET" && path.contains("/devices/") {
+            let device_id = path.rsplit('/').next().unwrap_or("LOCAL");
+            let name = display_name.lock().unwrap().clone();
+            serde_json::json!({
+                "device_id": device_id,
+                "display_name": name,
+                "last_seen_ip": null,
+                "last_seen_ts": null
+            })
+            .to_string()
         } else {
             "{}".to_owned()
         };
@@ -2311,7 +2422,7 @@ mod tests {
 
     struct LocalSdkHarness {
         sdk: SdkMatrix,
-        _server: MockHomeserver,
+        server: MockHomeserver,
         temp: SdkTestDir,
     }
 
@@ -2363,7 +2474,17 @@ mod tests {
     }
 
     async fn local_sdk_harness(sync_response: Value) -> LocalSdkHarness {
-        let server = MockHomeserver::start(sync_response);
+        local_sdk_harness_with_options(sync_response, false).await
+    }
+
+    async fn local_sdk_harness_with_options(
+        sync_response: Value,
+        ignore_device_name_update: bool,
+    ) -> LocalSdkHarness {
+        let server = MockHomeserver::start_with_ignored_device_name_update(
+            sync_response,
+            ignore_device_name_update,
+        );
         let state_dir = std::env::temp_dir().join(format!(
             "mxcat-sdk-order-test-{}-{}",
             std::process::id(),
@@ -2418,7 +2539,7 @@ mod tests {
         };
         LocalSdkHarness {
             sdk,
-            _server: server,
+            server,
             temp: SdkTestDir(state_dir),
         }
     }
@@ -2562,6 +2683,99 @@ mod tests {
             map_to_device_message(message, &DeviceId::parse("LOCAL").expect("test device id"))
                 .expect("mapped signal message");
         assert_eq!(mapped.event_type, EVENT_TYPE_SIGNAL);
+    }
+
+    #[tokio::test]
+    async fn sdk_sets_and_verifies_own_device_display_name_through_authenticated_api() {
+        let harness = local_sdk_harness(sync_response_with_event("batch-rename", false)).await;
+        let own = DeviceId::parse("LOCAL").unwrap();
+        let other = DeviceId::parse("OTHER").unwrap();
+        let name = DeviceDisplayName::parse("mxcat@laptop").unwrap();
+
+        // Only the confirmed own device may be renamed; wrong device sends no request.
+        assert!(matches!(
+            harness.sdk.set_own_device_display_name(&other, &name).await,
+            Err(SdkError::AccountMismatch)
+        ));
+        assert!(
+            harness
+                .server
+                .requests()
+                .into_iter()
+                .all(|request| !request.path.contains("/devices/"))
+        );
+
+        harness
+            .sdk
+            .set_own_device_display_name(&own, &name)
+            .await
+            .expect("rename own device");
+        let requests: Vec<_> = harness
+            .server
+            .requests()
+            .into_iter()
+            .filter(|request| request.path.contains("/devices/"))
+            .collect();
+        assert_eq!(requests.len(), 2, "requests: {requests:?}");
+        assert_eq!(requests[0].method, "PUT");
+        assert_eq!(requests[0].path, "/_matrix/client/v3/devices/LOCAL");
+        assert!(
+            requests[0]
+                .headers
+                .to_ascii_lowercase()
+                .contains("authorization: bearer test-fixture-token")
+        );
+        let body: Value = serde_json::from_str(&requests[0].body).unwrap();
+        assert_eq!(body, serde_json::json!({"display_name": "mxcat@laptop"}));
+        assert_eq!(requests[1].method, "GET");
+        assert_eq!(requests[1].path, "/_matrix/client/v3/devices/LOCAL");
+    }
+
+    #[tokio::test]
+    async fn sdk_rejects_device_display_name_when_readback_does_not_match() {
+        let harness =
+            local_sdk_harness_with_options(sync_response_with_event("batch-stale", false), true)
+                .await;
+        let own = DeviceId::parse("LOCAL").unwrap();
+        let name = DeviceDisplayName::parse("mxcat@laptop").unwrap();
+        let error = harness
+            .sdk
+            .set_own_device_display_name(&own, &name)
+            .await
+            .expect_err("stale server display name must fail verification");
+        assert!(matches!(error, SdkError::DeviceDisplayNameUnverified));
+        let requests: Vec<_> = harness
+            .server
+            .requests()
+            .into_iter()
+            .filter(|request| request.path.contains("/devices/"))
+            .collect();
+        assert_eq!(requests.len(), 2, "requests: {requests:?}");
+        assert_eq!(requests[0].method, "PUT");
+        assert_eq!(requests[1].method, "GET");
+    }
+
+    #[tokio::test]
+    async fn sdk_device_display_name_requires_a_logged_in_session() {
+        let base = std::env::temp_dir().join(format!(
+            "mxcat-sdk-rename-login-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        ensure_private_directory(&base).unwrap();
+        let sdk = connect_offline(&base).await.expect("offline connect");
+        let own = DeviceId::parse("LOCAL").unwrap();
+        let name = DeviceDisplayName::parse("mxcat@laptop").unwrap();
+        let error = sdk
+            .set_own_device_display_name(&own, &name)
+            .await
+            .expect_err("unauthenticated client must not rename");
+        assert!(matches!(error, SdkError::NotLoggedIn));
+        drop(sdk);
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

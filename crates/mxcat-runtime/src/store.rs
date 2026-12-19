@@ -625,13 +625,24 @@ pub fn open_private_log_file(path: &Path) -> Result<File, StoreError> {
 
 /// A secret UTF-8 string with redacted formatting and best-effort byte
 /// clearing on drop.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct SecretText(Vec<u8>);
 
 impl SecretText {
     /// Wrap a secret string.
     pub fn new(value: impl Into<String>) -> Self {
         Self(value.into().into_bytes())
+    }
+
+    /// Construct from validated UTF-8 secret bytes without an intermediate
+    /// unprotected string copy.
+    ///
+    /// # Errors
+    ///
+    /// Returns `None` when the bytes are not valid UTF-8.
+    pub fn from_bytes(bytes: Vec<u8>) -> Option<Self> {
+        std::str::from_utf8(&bytes).ok()?;
+        Some(Self(bytes))
     }
 
     /// Borrow the secret text for a trusted consumer.
@@ -663,16 +674,63 @@ impl Drop for SecretText {
     }
 }
 
-impl Serialize for SecretText {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.expose())
-    }
-}
+// `SecretText` intentionally has no `Serialize` or `Deserialize` implementation
+// so serializing an IPC request, event, status or diagnostic cannot emit a
+// secret in JSON. The only persisted form is inside the encrypted credential
+// store, which uses the explicit private helpers below instead of a general
+// serde implementation.
+mod stored_secret_serde {
+    use super::SecretText;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-impl<'de> Deserialize<'de> for SecretText {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = String::deserialize(deserializer)?;
-        Ok(Self::new(value))
+    pub(super) fn serialize<S: Serializer>(
+        value: &SecretText,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(value.expose())
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<SecretText, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = SecretText;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a secret string")
+            }
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(SecretText::new(value))
+            }
+            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+                Ok(SecretText::new(value))
+            }
+        }
+        deserializer.deserialize_str(Visitor)
+    }
+
+    pub(super) fn serialize_option<S: Serializer>(
+        value: &Option<SecretText>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(secret) => serializer.serialize_some(&StoredSecretRef(secret)),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub(super) fn deserialize_option<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<SecretText>, D::Error> {
+        let option = Option::<String>::deserialize(deserializer)?;
+        Ok(option.map(SecretText::new))
+    }
+
+    struct StoredSecretRef<'a>(&'a SecretText);
+    impl Serialize for StoredSecretRef<'_> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serialize(self.0, serializer)
+        }
     }
 }
 
@@ -689,17 +747,35 @@ pub struct StoredCredentials {
     pub device_id: String,
     /// Approved homeserver base URL.
     pub homeserver: String,
-    /// Access token (secret).
+    /// Access token (secret). Only the encrypted store serializes this field.
+    #[serde(
+        serialize_with = "stored_secret_serde::serialize",
+        deserialize_with = "stored_secret_serde::deserialize"
+    )]
     pub access_token: SecretText,
     /// Optional refresh token (secret).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "stored_secret_serde::serialize_option",
+        deserialize_with = "stored_secret_serde::deserialize_option"
+    )]
     pub refresh_token: Option<SecretText>,
     /// Serialized Matrix SDK OAuth session (contains tokens; secret).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "stored_secret_serde::serialize_option",
+        deserialize_with = "stored_secret_serde::deserialize_option"
+    )]
     pub oauth_session_json: Option<SecretText>,
-    /// Optional modeled access-token expiry in wall milliseconds. Records
-    /// written before this field existed remain readable; the runtime anchors
-    /// their refresh schedule from `saved_at_ms` or first observation.
+    /// Optional modeled access-token expiry in wall milliseconds used only as
+    /// a refresh scheduling hint. The Matrix SDK does not currently expose an
+    /// authoritative server-provided expiry, so this value never acts as a
+    /// hard logout: a past deadline triggers a refresh attempt before any
+    /// fail-closed decision. Records written before this field existed remain
+    /// readable; the runtime anchors their refresh schedule from `saved_at_ms`
+    /// or first observation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_token_expires_at_ms: Option<u64>,
     /// Saved wall time in milliseconds.
@@ -1022,21 +1098,32 @@ pub struct ServicePolicyRecord {
     pub schema_version: u32,
     /// Service name this policy applies to.
     pub service: String,
-    /// Required authorization method identifier (`device-v1`).
+    /// Required authorization method identifier (`device-v1` or `totp-v1`).
     pub required_method: String,
     /// Whether verified device approval is mandatory.
     pub require_verified_device: bool,
 }
 
 impl ServicePolicyRecord {
+    /// Whether the record selects the optional TOTP authorization method.
+    pub fn is_totp(&self) -> bool {
+        self.required_method == mxcat_core::TOTP_AUTH_METHOD
+    }
+
     /// Validate schema, service name and supported authorization method.
+    ///
+    /// `totp-v1` is accepted only when this build enables the `totp-v1`
+    /// feature. A feature-off runtime therefore rejects stored TOTP policy
+    /// records fail-closed instead of treating them as `device-v1`.
     pub fn validate(&self) -> Result<(), StoreError> {
         if self.schema_version != STATE_SCHEMA_VERSION {
             return Err(StoreError::UnsupportedSchema(self.schema_version));
         }
         mxcat_core::ServiceName::new(&self.service)
             .map_err(|_| StoreError::InvalidMetadata("service policy name"))?;
-        if self.required_method != mxcat_core::AuthorizationMethod::DEVICE_V1_ID {
+        let supported = self.required_method == mxcat_core::AuthorizationMethod::DEVICE_V1_ID
+            || (self.required_method == mxcat_core::TOTP_AUTH_METHOD && cfg!(feature = "totp-v1"));
+        if !supported {
             return Err(StoreError::UnsupportedPolicy);
         }
         if !self.require_verified_device {
@@ -1528,11 +1615,12 @@ impl ProfileStateStore {
     }
 
     fn read_credentials_raw(&self) -> Result<Option<StoredCredentials>, StoreError> {
-        let Some(bytes) = self.secrets.load(CREDENTIALS_ENTRY)? else {
+        let Some(mut bytes) = self.secrets.load(CREDENTIALS_ENTRY)? else {
             return Ok(None);
         };
-        let credentials: StoredCredentials =
-            serde_json::from_slice(&bytes).map_err(|_| StoreError::Corrupt)?;
+        let parsed = serde_json::from_slice::<StoredCredentials>(&bytes);
+        bytes.fill(0);
+        let credentials = parsed.map_err(|_| StoreError::Corrupt)?;
         credentials.validate()?;
         Ok(Some(credentials))
     }
@@ -1617,8 +1705,10 @@ impl StateStore for ProfileStateStore {
     fn save_credentials(&self, credentials: &StoredCredentials) -> Result<(), StoreError> {
         let credentials = credentials.normalized();
         credentials.validate()?;
-        let bytes = serde_json::to_vec(&credentials).map_err(|_| StoreError::Corrupt)?;
-        self.secrets.save(CREDENTIALS_ENTRY, &bytes)?;
+        let mut bytes = serde_json::to_vec(&credentials).map_err(|_| StoreError::Corrupt)?;
+        let result = self.secrets.save(CREDENTIALS_ENTRY, &bytes);
+        bytes.fill(0);
+        result?;
         self.clear_credentials_revoked()?;
         Ok(())
     }

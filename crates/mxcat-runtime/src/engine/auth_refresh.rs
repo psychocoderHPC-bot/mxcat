@@ -5,9 +5,16 @@
 //!
 //! One background task per live engine wakes from an injected timer, compares
 //! the injected wall clock with the modeled credential deadline, and refreshes
-//! through the single-owner credential primitive. No shared lock is held across
-//! the SDK/backend await: coordination uses an owner token, credential epoch and
-//! a watch channel that shares the owner result or wakes waiters after logout,
+//! through the single-owner credential primitive. The modeled deadline is a
+//! scheduling hint, never a hard logout: once it passes the scheduler attempts
+//! a refresh first and only fails closed after a terminal server/auth result,
+//! a missing refresh token, an identity mismatch, or a persistence failure.
+//! Transient failures keep stored credentials and retry with bounded
+//! exponential backoff. Unlock, startup restore and fresh login reset stale
+//! status and wake the scheduler so a pending refresh is attempted even after
+//! the daemon previously exited while idle. No shared lock is held across the
+//! SDK/backend await: coordination uses an owner token, credential epoch and a
+//! watch channel that shares the owner result or wakes waiters after logout,
 //! fail-closed handling or a new login. Refreshed credentials are persisted
 //! only if the observed credential generation is still current; tokens are
 //! never logged or included in status/diagnostic text.
@@ -92,11 +99,6 @@ pub enum AuthRefreshStatus {
         /// Consecutive failure count.
         attempts: u32,
     },
-    /// The modeled token lifetime elapsed without a successful refresh.
-    Expired {
-        /// Timestamp when fail-closed handling ran.
-        at_ms: u64,
-    },
     /// The backend reported terminal revocation or identity mismatch.
     Revoked {
         /// Timestamp when fail-closed handling ran.
@@ -115,10 +117,7 @@ impl AuthRefreshStatus {
     /// Whether this status is a terminal fail-closed state.
     #[must_use]
     pub fn is_terminal(&self) -> bool {
-        matches!(
-            self,
-            Self::Expired { .. } | Self::Revoked { .. } | Self::FailedClosed { .. }
-        )
+        matches!(self, Self::Revoked { .. } | Self::FailedClosed { .. })
     }
 
     /// Doctor check pass flag and safe detail text.
@@ -139,7 +138,6 @@ impl AuthRefreshStatus {
                 false,
                 format!("automatic refresh failed; retry scheduled after {attempts} attempts"),
             ),
-            Self::Expired { .. } => (false, "session expired; login required".to_owned()),
             Self::Revoked { .. } => (false, "session revoked; login required".to_owned()),
             Self::FailedClosed { reason, .. } => {
                 (false, format!("automatic refresh failed closed: {reason}"))
@@ -870,16 +868,30 @@ impl EngineInner {
             }
             RefreshOutcome::Terminal { message } => {
                 let at_ms = self.now_ms();
-                self.fail_refresh_closed(
-                    store,
-                    observed,
-                    AuthRefreshStatus::Revoked { at_ms },
-                    "session_revoked",
-                    EngineError::LoginRequired(format!(
-                        "terminal session revocation: {message}; run mxcat login"
-                    )),
-                )
-                .await
+                if message.contains("missing refresh token") {
+                    self.fail_refresh_closed(
+                        store,
+                        observed,
+                        AuthRefreshStatus::FailedClosed {
+                            at_ms,
+                            reason: "refresh token missing; login required".to_owned(),
+                        },
+                        "refresh_token_missing",
+                        EngineError::LoginRequired("refresh token missing; login required".into()),
+                    )
+                    .await
+                } else {
+                    self.fail_refresh_closed(
+                        store,
+                        observed,
+                        AuthRefreshStatus::Revoked { at_ms },
+                        "session_revoked",
+                        EngineError::LoginRequired(format!(
+                            "terminal session revocation: {message}; run mxcat login"
+                        )),
+                    )
+                    .await
+                }
             }
             RefreshOutcome::Transient { message } => {
                 if let Some(result) = self.check_refresh_superseded(observed)? {
@@ -998,18 +1010,6 @@ async fn scheduler_tick(
     };
     let now_ms = inner.now_ms();
     match decide_refresh(now_ms, deadline, tracker.retry_at_ms) {
-        RefreshAction::Expired => {
-            fail_closed(
-                inner,
-                Some(&store),
-                AuthRefreshStatus::Expired { at_ms: now_ms },
-                "session_expired",
-                Some(snapshot),
-            )
-            .await;
-            tracker.clear();
-            max_wait
-        }
         RefreshAction::Wait { delay_ms } => {
             let status = match tracker.retry_at_ms {
                 Some(retry_at_ms) if now_ms < retry_at_ms => AuthRefreshStatus::Retrying {
@@ -1017,9 +1017,24 @@ async fn scheduler_tick(
                     expires_at_ms: deadline.expires_at_ms,
                     attempts: tracker.attempts,
                 },
-                _ => AuthRefreshStatus::Scheduled {
-                    refresh_at_ms: deadline.refresh_at_ms,
-                    expires_at_ms: deadline.expires_at_ms,
+                _ => match inner.auth_refresh_status() {
+                    AuthRefreshStatus::Healthy {
+                        refreshed_at_ms,
+                        refresh_at_ms,
+                        expires_at_ms,
+                    } if refresh_at_ms == deadline.refresh_at_ms
+                        && expires_at_ms == deadline.expires_at_ms =>
+                    {
+                        AuthRefreshStatus::Healthy {
+                            refreshed_at_ms,
+                            refresh_at_ms,
+                            expires_at_ms,
+                        }
+                    }
+                    _ => AuthRefreshStatus::Scheduled {
+                        refresh_at_ms: deadline.refresh_at_ms,
+                        expires_at_ms: deadline.expires_at_ms,
+                    },
                 },
             };
             inner.set_auth_refresh_status(status);
@@ -1057,27 +1072,13 @@ async fn scheduler_tick(
                     tracker.deadline = Some(new_deadline);
                     tracker.attempts = 0;
                     tracker.retry_at_ms = None;
+                    inner.set_auth_refresh_status(AuthRefreshStatus::Healthy {
+                        refreshed_at_ms: completed_at,
+                        refresh_at_ms: new_deadline.refresh_at_ms,
+                        expires_at_ms: new_deadline.expires_at_ms,
+                    });
                     match decide_refresh(completed_at, new_deadline, None) {
-                        RefreshAction::Expired => {
-                            fail_closed(
-                                inner,
-                                Some(&store),
-                                AuthRefreshStatus::Expired {
-                                    at_ms: completed_at,
-                                },
-                                "refreshed_credential_expired",
-                                Some(new_snapshot),
-                            )
-                            .await;
-                            tracker.clear();
-                            max_wait
-                        }
                         RefreshAction::Wait { delay_ms } => {
-                            inner.set_auth_refresh_status(AuthRefreshStatus::Healthy {
-                                refreshed_at_ms: completed_at,
-                                refresh_at_ms: new_deadline.refresh_at_ms,
-                                expires_at_ms: new_deadline.expires_at_ms,
-                            });
                             tracing::info!(
                                 expires_at_ms = new_deadline.expires_at_ms,
                                 refresh_at_ms = new_deadline.refresh_at_ms,
@@ -1086,14 +1087,18 @@ async fn scheduler_tick(
                             Duration::from_millis(bounded_wait_ms(delay_ms, policy))
                         }
                         RefreshAction::Refresh => {
-                            // A zero-length lifetime or clock jump left the new
-                            // deadline immediately due; re-check on the next tick.
-                            inner.set_auth_refresh_status(AuthRefreshStatus::Healthy {
-                                refreshed_at_ms: completed_at,
-                                refresh_at_ms: new_deadline.refresh_at_ms,
-                                expires_at_ms: new_deadline.expires_at_ms,
-                            });
-                            Duration::from_millis(1)
+                            // Refreshed credentials whose modeled deadline is
+                            // already due (for example an explicit past
+                            // timestamp) must not create a tight refresh loop.
+                            // Back off before retrying and keep credentials.
+                            let delay_ms = bounded_wait_ms(policy.retry_initial_ms, policy);
+                            tracing::warn!(
+                                expires_at_ms = new_deadline.expires_at_ms,
+                                refresh_at_ms = new_deadline.refresh_at_ms,
+                                retry_after_ms = delay_ms,
+                                "refreshed credentials are already past modeled refresh deadline; backing off"
+                            );
+                            Duration::from_millis(delay_ms)
                         }
                     }
                 }
@@ -1154,18 +1159,9 @@ async fn handle_refresh_error(
         | EngineError::Backend(_)
         | EngineError::BackendUnavailable(_)
         | EngineError::Daemon(_) => {
-            if now_ms >= deadline.expires_at_ms {
-                fail_closed(
-                    inner,
-                    Some(store),
-                    AuthRefreshStatus::Expired { at_ms: now_ms },
-                    "session_expired",
-                    tracker.snapshot,
-                )
-                .await;
-                tracker.clear();
-                return max_wait;
-            }
+            // A transient network/server failure never deletes credentials,
+            // even when the modeled refresh deadline has already passed.
+            // Retry with bounded exponential backoff instead.
             tracker.attempts = tracker.attempts.saturating_add(1);
             let retry_at_ms = now_ms.saturating_add(retry_delay_ms(tracker.attempts, policy));
             tracker.retry_at_ms = Some(retry_at_ms);
@@ -1182,7 +1178,7 @@ async fn handle_refresh_error(
             );
             let delay_ms = match decide_refresh(now_ms, deadline, Some(retry_at_ms)) {
                 RefreshAction::Wait { delay_ms } => delay_ms,
-                RefreshAction::Refresh | RefreshAction::Expired => 1,
+                RefreshAction::Refresh => 1,
             };
             Duration::from_millis(bounded_wait_ms(delay_ms, policy))
         }

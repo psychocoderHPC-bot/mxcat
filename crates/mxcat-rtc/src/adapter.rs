@@ -1187,6 +1187,17 @@ mod backend {
 
         fn handle_connection_state(self: &Arc<Self>, state: RTCPeerConnectionState) {
             let mapped = map_connection_state(state);
+            // Shutdown owns the terminal state; a late peer-connection Closed
+            // callback from pc.close() must not overwrite Failed.
+            if self.closed.load(Ordering::Acquire) {
+                tracing::debug!(
+                    role = ?self.role,
+                    generation = self.generation.get(),
+                    state = ?mapped,
+                    "ignoring peer connection state change after shutdown"
+                );
+                return;
+            }
             tracing::debug!(
                 role = ?self.role,
                 generation = self.generation.get(),

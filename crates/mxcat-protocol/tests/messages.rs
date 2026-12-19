@@ -374,12 +374,17 @@ fn t19_busy_and_reject_reasons_and_retry_delay() {
 }
 
 #[test]
-fn c06_grant_accepts_only_device_v1_and_rejects_unknown_methods() {
+fn c06_grant_accepts_device_v1_and_totp_v1_and_rejects_unknown_methods() {
     grant().validate().expect("valid grant");
     assert_eq!(
         AuthorizationMethod::parse("device-v1"),
         Ok(AuthorizationMethod::DeviceV1)
     );
+    assert_eq!(
+        AuthorizationMethod::parse("totp-v1"),
+        Ok(AuthorizationMethod::TotpV1)
+    );
+    assert_eq!(AuthorizationMethod::TotpV1.as_str(), "totp-v1");
     assert_eq!(
         AuthorizationMethod::parse("device-v9"),
         Err(ProtocolError::UnsupportedAuthorizationMethod(
@@ -392,12 +397,18 @@ fn c06_grant_accepts_only_device_v1_and_rejects_unknown_methods() {
             mxcat_protocol::validate_not_reserved_totp_identifier(reserved),
             Err(ProtocolError::ReservedTotp(_))
         ));
+        assert!(ServiceName::new(reserved).is_err());
+    }
+    for reserved in ["2fa", "--2fa", "--2fa-stdin"] {
         assert!(matches!(
             AuthorizationMethod::parse(reserved),
             Err(ProtocolError::ReservedTotp(_))
         ));
-        assert!(ServiceName::new(reserved).is_err());
     }
+    assert_eq!(
+        AuthorizationMethod::parse("totp-v1"),
+        Ok(AuthorizationMethod::TotpV1)
+    );
     assert!(!mxcat_protocol::is_reserved_totp_identifier("foo"));
     assert_eq!(
         mxcat_protocol::RESERVED_TOTP_IDENTIFIERS,
@@ -453,7 +464,20 @@ fn c06_grant_accepts_only_device_v1_and_rejects_unknown_methods() {
 
     let mut json = serde_json::to_value(grant()).expect("json");
     json["authorization_method"] = serde_json::json!("totp-v1");
-    assert!(Message::from_json_str(&json.to_string()).is_err());
+    let totp_grant = Message::from_json_str(&json.to_string()).expect("totp grant");
+    totp_grant.validate().expect("valid totp grant");
+    assert_eq!(
+        totp_grant.authorization_method,
+        Some(AuthorizationMethod::TotpV1)
+    );
+    for forbidden in ["seed", "code", "challenge", "secret", "otp"] {
+        let mut with_secret = json.clone();
+        with_secret[forbidden] = serde_json::json!("must-not-travel-in-grant");
+        assert!(
+            Message::from_json_str(&with_secret.to_string()).is_err(),
+            "grant must reject {forbidden}"
+        );
+    }
     json["authorization_method"] = serde_json::json!("device-v9");
     assert!(Message::from_json_str(&json.to_string()).is_err());
 }

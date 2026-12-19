@@ -26,7 +26,9 @@ use crate::daemon::{
     EngineCommand, EngineContext, EngineFuture, EngineHandler, JobContext, JobEventSender, JobSpec,
 };
 use crate::ipc::{IpcError, IpcResult};
-use crate::store::{RestoredState, StateStore, StoreError, StoredCredentials};
+use crate::store::{
+    ProfilePaths, RestoredState, SecretText, StateStore, StoreError, StoredCredentials,
+};
 
 pub mod actor;
 mod approval;
@@ -193,6 +195,9 @@ pub enum EngineError {
     /// SAS verification deadline elapsed without completion.
     #[error("verification timed out: {0}")]
     VerificationTimeout(String),
+    /// Runtime TOTP storage, policy or verification failure.
+    #[error(transparent)]
+    Totp(crate::totp::TotpRuntimeError),
     /// Internal daemon/engine failure.
     #[error("daemon failure: {0}")]
     Daemon(String),
@@ -450,6 +455,7 @@ impl EngineError {
                 true,
                 "Check that the other device is online and retry `mxcat verify --device DEVICE_ID`.",
             ),
+            Self::Totp(error) => error.to_ipc_error(),
             Self::Daemon(message) => ipc(
                 "DAEMON_FAILURE",
                 message,
@@ -540,6 +546,47 @@ impl CredentialLock {
     }
 }
 
+const TOTP_CLOCK_JUMP_THRESHOLD_MS: u64 = 5_000;
+const TOTP_CLOCK_JUMP_WARNING: &str =
+    "local wall-clock jump detected; the TOTP verification window was not widened";
+
+/// Tracks wall-clock versus suspend-aware monotonic clock deltas for TOTP
+/// step calculation and records a local warning when they diverge.
+#[derive(Default)]
+pub(crate) struct TotpClockMonitor {
+    last: Mutex<Option<(u64, u64)>>,
+    warning: Mutex<Option<String>>,
+}
+
+impl TotpClockMonitor {
+    pub(crate) fn observe(&self, wall_ms: u64, mono_ms: u64) {
+        let mut last = self
+            .last
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((previous_wall, previous_mono)) = *last {
+            let wall_delta = i128::from(wall_ms) - i128::from(previous_wall);
+            let mono_delta = i128::from(mono_ms) - i128::from(previous_mono);
+            if (wall_delta - mono_delta).unsigned_abs() > u128::from(TOTP_CLOCK_JUMP_THRESHOLD_MS) {
+                tracing::warn!("{}", TOTP_CLOCK_JUMP_WARNING);
+                let mut warning = self
+                    .warning
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                *warning = Some(TOTP_CLOCK_JUMP_WARNING.to_owned());
+            }
+        }
+        *last = Some((wall_ms, mono_ms));
+    }
+
+    pub(crate) fn warning(&self) -> Option<String> {
+        self.warning
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
 /// Shared engine internals used by commands and the actor.
 pub struct EngineInner {
     pub(crate) backend: SharedBackend,
@@ -551,6 +598,14 @@ pub struct EngineInner {
     actor_tx: Mutex<Option<mpsc::Sender<actor::ActorMsg>>>,
     actor_task: Mutex<Option<JoinHandle<()>>>,
     start_lock: tokio::sync::Mutex<()>,
+    /// Serializes binding/policy/lifecycle changes (bind, unbind, implicit
+    /// listener binding, listener start) so an active service cannot be
+    /// rebound or unbound while a listener is starting or running.
+    pub(crate) lifecycle_lock: tokio::sync::Mutex<()>,
+    /// Synchronous serialization between TOTP authorization verify/recheck/
+    /// grant and rotation/revoke/lock administrative mutations. Always acquire
+    /// before the TOTP service/auth/store locks and never across awaits.
+    pub(crate) totp_policy_lock: Arc<Mutex<()>>,
     refresh_coordinator: Mutex<auth_refresh::RefreshCoordinator>,
     refresh_notice: tokio::sync::watch::Sender<Option<auth_refresh::RefreshNotice>>,
     refresh_waiter_notify: tokio::sync::Notify,
@@ -575,6 +630,9 @@ pub struct EngineInner {
     pub(crate) session_restore_lock: CredentialLock,
     pub(crate) refresh_wakeup: tokio::sync::Notify,
     pub(crate) verification_timeout_ms: u64,
+    pub(crate) totp: Arc<Mutex<Option<Arc<crate::totp::TotpService>>>>,
+    pub(crate) totp_clock_monitor: Arc<TotpClockMonitor>,
+    totp_purge_task: Mutex<Option<JoinHandle<()>>>,
     enrollment_decision_fetches: Arc<AtomicU64>,
     enrollment_decision_processed: Arc<AtomicU64>,
 }
@@ -641,6 +699,57 @@ pub(crate) fn credential_snapshot_unchanged(
 impl EngineInner {
     pub(crate) fn now_ms(&self) -> u64 {
         self.clock.now_ms()
+    }
+
+    pub(crate) fn totp_now_mono_ms(&self) -> u64 {
+        self.monotonic_clock.now_millis()
+    }
+
+    pub(crate) fn totp_now_rate_secs(&self) -> u64 {
+        self.monotonic_clock.now_millis() / 1000
+    }
+
+    pub(crate) fn totp_observe_clock(&self) -> u64 {
+        let wall_ms = self.clock.now_ms();
+        let mono_ms = self.monotonic_clock.now_millis();
+        self.totp_clock_monitor.observe(wall_ms, mono_ms);
+        wall_ms
+    }
+
+    pub(crate) fn totp_clock_jump_warning(&self) -> Option<String> {
+        self.totp_clock_monitor.warning()
+    }
+
+    pub(crate) fn totp_now_unix_secs(&self) -> Result<u64, EngineError> {
+        let secs = self.totp_observe_clock() / 1000;
+        crate::totp::validate_wall_time(secs)
+            .map(|()| secs)
+            .map_err(EngineError::Totp)
+    }
+
+    pub(crate) fn ensure_totp(&self, paths: &ProfilePaths) -> Arc<crate::totp::TotpService> {
+        let mut slot = self.totp.lock().expect("totp slot mutex poisoned");
+        if let Some(service) = slot.as_ref() {
+            return Arc::clone(service);
+        }
+        let service = Arc::new(crate::totp::TotpService::new(paths.clone()));
+        *slot = Some(Arc::clone(&service));
+        service
+    }
+
+    pub(crate) fn totp_service(&self) -> Option<Arc<crate::totp::TotpService>> {
+        self.totp
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(Arc::clone))
+    }
+
+    /// Test/diagnostic hook: number of pending enrollment seeds currently held.
+    #[doc(hidden)]
+    pub fn pending_totp_enrollments(&self) -> usize {
+        self.totp_service()
+            .map(|service| service.pending_count())
+            .unwrap_or(0)
     }
 
     pub(crate) fn install_store(&self, store: Arc<dyn crate::store::StateStore>) {
@@ -839,6 +948,9 @@ impl EngineInner {
             mxcat_core::SessionMachine::with_request_namespace(namespace),
             self.enrollment_decision_fetches.clone(),
             self.enrollment_decision_processed.clone(),
+            self.totp.clone(),
+            self.totp_clock_monitor.clone(),
+            self.totp_policy_lock.clone(),
         );
         let handle = tokio::spawn(async move {
             actor.run(rx).await;
@@ -857,6 +969,30 @@ impl EngineInner {
                 auth_refresh::run_auth_refresh_scheduler(inner, timer, cancel).await;
             });
             *refresh_task = Some(handle);
+        }
+        let mut purge_task = self
+            .totp_purge_task
+            .lock()
+            .expect("totp purge task mutex poisoned");
+        if purge_task.is_none() {
+            let inner = self.clone();
+            let cancel = self.shutdown_token.clone();
+            let handle = tokio::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_millis(500));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        () = cancel.cancelled() => break,
+                        _ = interval.tick() => {
+                            let now = inner.monotonic_clock.now_millis();
+                            if let Some(service) = inner.totp_service() {
+                                service.purge_expired(now);
+                            }
+                        }
+                    }
+                }
+            });
+            *purge_task = Some(handle);
         }
         Ok(tx)
     }
@@ -1024,6 +1160,8 @@ impl RuntimeEngine {
                 actor_tx: Mutex::new(None),
                 actor_task: Mutex::new(None),
                 start_lock: tokio::sync::Mutex::new(()),
+                lifecycle_lock: tokio::sync::Mutex::new(()),
+                totp_policy_lock: Arc::new(Mutex::new(())),
                 refresh_coordinator: Mutex::new(auth_refresh::RefreshCoordinator::default()),
                 refresh_notice: tokio::sync::watch::channel(None).0,
                 refresh_waiter_notify: tokio::sync::Notify::new(),
@@ -1043,6 +1181,9 @@ impl RuntimeEngine {
                 verification_timeout_ms: u64::try_from(verification_timeout.as_millis())
                     .unwrap_or(u64::MAX)
                     .max(1),
+                totp: Arc::new(Mutex::new(None)),
+                totp_clock_monitor: Arc::new(TotpClockMonitor::default()),
+                totp_purge_task: Mutex::new(None),
                 enrollment_decision_fetches: Arc::new(AtomicU64::new(0)),
                 enrollment_decision_processed: Arc::new(AtomicU64::new(0)),
             }),
@@ -1068,6 +1209,12 @@ impl RuntimeEngine {
     /// embedding control.
     pub fn from_inner(inner: Arc<EngineInner>) -> Self {
         Self { inner }
+    }
+
+    /// Test/diagnostic hook: number of pending TOTP enrollment seeds.
+    #[doc(hidden)]
+    pub fn pending_totp_enrollments(&self) -> usize {
+        self.inner.pending_totp_enrollments()
     }
 
     /// Test hook: number of operations currently queued on the approval gate.
@@ -1356,6 +1503,28 @@ impl EngineHandler for RuntimeEngine {
         })
     }
 
+    fn totp_enrollment_qr<'a>(
+        &'a self,
+        ctx: &'a EngineContext,
+        enrollment_id: String,
+        nonce: String,
+    ) -> EngineFuture<'a, Result<SecretText, IpcError>> {
+        Box::pin(async move {
+            if !crate::totp::enabled() {
+                return Err(crate::totp::TotpRuntimeError::Unsupported.to_ipc_error());
+            }
+            let service = self.inner.ensure_totp(&ctx.paths);
+            service
+                .enrollment_qr(
+                    &enrollment_id,
+                    &nonce,
+                    ctx.connection_id,
+                    self.inner.totp_now_mono_ms(),
+                )
+                .map_err(|error| EngineError::Totp(error).to_ipc_error())
+        })
+    }
+
     fn handle_command<'a>(
         &'a self,
         ctx: &'a EngineContext,
@@ -1363,6 +1532,7 @@ impl EngineHandler for RuntimeEngine {
     ) -> EngineFuture<'a, Result<IpcResult, IpcError>> {
         Box::pin(async move {
             self.inner.install_store(ctx.store.clone());
+            let _ = self.inner.ensure_totp(&ctx.paths);
             let tx = self
                 .inner
                 .ensure_started()
@@ -1384,12 +1554,19 @@ impl EngineHandler for RuntimeEngine {
     ) -> EngineFuture<'a, Result<(), IpcError>> {
         Box::pin(async move {
             self.inner.install_store(ctx.store.clone());
+            let _ = self.inner.ensure_totp(&ctx.paths);
             let tx = self
                 .inner
                 .ensure_started()
                 .await
                 .map_err(|err| err.to_ipc_error())?;
             let (reply_tx, reply_rx) = oneshot::channel();
+            let (start_tx, start_rx) = oneshot::channel();
+            // Hold the lifecycle lock only through start resolution (listener
+            // inserted or rejected), then release before the job lifetime
+            // reply so bind/unbind serialize with startup without blocking
+            // concurrent jobs for the listener lifetime.
+            let lifecycle = self.inner.lifecycle_lock.lock().await;
             tx.send(actor::ActorMsg::StartJob {
                 ctx: ctx.clone(),
                 job,
@@ -1397,9 +1574,12 @@ impl EngineHandler for RuntimeEngine {
                 cancel,
                 events,
                 reply: reply_tx,
+                start_ack: start_tx,
             })
             .await
             .map_err(|_| IpcError::daemon_failure("engine actor stopped"))?;
+            let _ = start_rx.await;
+            drop(lifecycle);
             match reply_rx.await {
                 Ok(Ok(())) => Ok(()),
                 Ok(Err(error)) => Err(error),
@@ -1451,6 +1631,9 @@ impl EngineHandler for RuntimeEngine {
 
     fn connection_closed<'a>(&'a self, connection_id: u64) -> EngineFuture<'a, ()> {
         Box::pin(async move {
+            if let Some(service) = self.inner.totp_service() {
+                service.purge_connection(connection_id);
+            }
             let tx = self.inner.actor_tx.lock().expect("actor tx mutex").clone();
             if let Some(tx) = tx {
                 let _ = tx

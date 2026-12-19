@@ -15,6 +15,7 @@ use std::str::FromStr;
 
 use crate::auth::{AuthorizationMethod, is_reserved_totp_identifier};
 use crate::error::{CoreError, CoreResult, ErrorCode};
+use crate::totp::TotpBinding;
 
 /// Validated duration stored as integer milliseconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -1753,6 +1754,13 @@ impl VerifiedPeer {
         self.approval
     }
 
+    /// Bound verified peer key fingerprint used for authorization bindings.
+    ///
+    /// The value is printable token text and is redacted from `Debug` output.
+    pub fn key_fingerprint(&self) -> &str {
+        &self.key_fingerprint
+    }
+
     /// Whether the peer key is verified.
     pub const fn is_verified(&self) -> bool {
         matches!(self.verification, PeerVerification::Verified)
@@ -1980,6 +1988,10 @@ pub struct ListenSpec {
     pub timeout: DurationMs,
     /// Handshake deadline from grant through validated HELLO.
     pub handshake_timeout: DurationMs,
+    /// Required authorization method (defaults to `device-v1`).
+    pub authorization_method: AuthorizationMethod,
+    /// Sticky TOTP binding metadata when `authorization_method` is `totp-v1`.
+    pub totp_binding: Option<TotpBinding>,
     /// ICE policy.
     pub ice: IcePolicy,
 }
@@ -1994,6 +2006,8 @@ impl ListenSpec {
             heartbeat: DEFAULT_HEARTBEAT,
             timeout: DEFAULT_TIMEOUT,
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+            authorization_method: AuthorizationMethod::DeviceV1,
+            totp_binding: None,
             ice: IcePolicy::default_policy(),
         };
         spec.validate()?;
@@ -2008,6 +2022,33 @@ impl ListenSpec {
         validate_positive("heartbeat", self.heartbeat)?;
         validate_positive("timeout", self.timeout)?;
         validate_positive("handshake timeout", self.handshake_timeout)?;
+        match self.authorization_method {
+            AuthorizationMethod::DeviceV1 => {
+                if self.totp_binding.is_some() {
+                    return Err(CoreError::invalid_spec(
+                        "device-v1 listener policy cannot carry TOTP binding metadata",
+                    ));
+                }
+            }
+            AuthorizationMethod::TotpV1 => {
+                let binding = self.totp_binding.as_ref().ok_or_else(|| {
+                    CoreError::invalid_spec(
+                        "totp-v1 listener policy requires sticky binding metadata",
+                    )
+                })?;
+                binding.validate()?;
+                if binding.service() != &self.name {
+                    return Err(CoreError::invalid_spec(
+                        "TOTP binding service does not match the listener service",
+                    ));
+                }
+            }
+            AuthorizationMethod::Unsupported(_) => {
+                return Err(CoreError::auth_unsupported(
+                    "listener authorization method is unsupported",
+                ));
+            }
+        }
         let minimum_timeout = self.heartbeat.checked_mul(MIN_TIMEOUT_HEARTBEATS)?;
         if self.timeout < minimum_timeout {
             return Err(CoreError::invalid_spec(
@@ -2058,6 +2099,24 @@ impl ListenSpec {
         self.ice = ice;
         self.validate()?;
         Ok(self)
+    }
+
+    /// Require TOTP authorization with sticky binding metadata.
+    pub fn with_totp_binding(mut self, binding: TotpBinding) -> CoreResult<Self> {
+        self.authorization_method = AuthorizationMethod::TotpV1;
+        self.totp_binding = Some(binding);
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Required authorization method advertised in grants.
+    pub const fn authorization_method(&self) -> &AuthorizationMethod {
+        &self.authorization_method
+    }
+
+    /// Sticky TOTP binding metadata when TOTP is required.
+    pub const fn totp_binding(&self) -> Option<&TotpBinding> {
+        self.totp_binding.as_ref()
     }
 }
 

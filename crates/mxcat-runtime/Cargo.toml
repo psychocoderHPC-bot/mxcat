@@ -15,6 +15,12 @@ default = ["matrix-sdk", "webrtc-backend"]
 matrix-sdk = ["mxcat-matrix/sdk"]
 webrtc-backend = ["mxcat-rtc/webrtc-backend"]
 local-signaling = ["dep:mxcat-local", "mxcat-local/mdns"]
+totp-v1 = [
+    "dep:mxcat-totp",
+    "mxcat-totp/keyring",
+    "dep:secrecy",
+    "dep:getrandom",
+]
 
 [dependencies]
 mxcat-core = { path = "../mxcat-core" }
@@ -23,9 +29,12 @@ mxcat-matrix = { path = "../mxcat-matrix" }
 mxcat-protocol = { path = "../mxcat-protocol" }
 mxcat-rtc = { path = "../mxcat-rtc" }
 mxcat-tcp = { path = "../mxcat-tcp" }
+mxcat-totp = { path = "../mxcat-totp", optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+getrandom = { workspace = true, optional = true }
 hex.workspace = true
-nix = { version = "=0.31.4", features = ["fs", "net", "time", "user"] }
+nix = { version = "=0.31.4", features = ["fs", "hostname", "net", "time", "user"] }
+secrecy = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -34,7 +43,11 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-mu
 tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 rcgen = { version = "=0.14.12", default-features = false, features = ["crypto", "pem", "ring"] }
+rqrr = { version = "=0.11.0", default-features = false }
+totp-rs = { workspace = true }
+data-encoding.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "test-util", "time"] }

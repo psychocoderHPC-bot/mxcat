@@ -140,6 +140,101 @@ impl FromStr for DeviceId {
     }
 }
 
+/// Maximum Matrix device display name length in Unicode scalar values.
+pub const MAX_DEVICE_DISPLAY_NAME_CHARS: usize = 100;
+
+/// Human-readable Matrix device display name. Labels only, never authority.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct DeviceDisplayName(String);
+
+impl DeviceDisplayName {
+    /// Validates a device display name: non-empty, 1..=100 characters, no
+    /// leading/trailing whitespace and no control characters.
+    pub fn parse(value: &str) -> Result<Self, IdentityError> {
+        let chars = value.chars().count();
+        if chars == 0
+            || chars > MAX_DEVICE_DISPLAY_NAME_CHARS
+            || value.trim() != value
+            || value.chars().any(char::is_control)
+        {
+            return Err(IdentityError::InvalidDeviceDisplayName);
+        }
+        Ok(Self(value.to_owned()))
+    }
+
+    /// Returns the display name text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for DeviceDisplayName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for DeviceDisplayName {
+    type Err = IdentityError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+/// Builds the default device display name `mxcat on <hostname>`.
+///
+/// `hostname` is an already-read OS hostname candidate. Whitespace and control
+/// characters, empty values, `@`/`:`/path/bracket separators and IP literals
+/// are rejected; the hostname is truncated to keep the complete display name
+/// within [`MAX_DEVICE_DISPLAY_NAME_CHARS`]. If no usable hostname remains, the
+/// result falls back to `mxcat`. The function only uses the hostname, never an
+/// OS username, profile name or Matrix user ID.
+pub fn default_device_display_name(
+    hostname: Option<&str>,
+) -> Result<DeviceDisplayName, IdentityError> {
+    let fallback = "mxcat";
+    let hostname = hostname.and_then(sanitize_hostname);
+    let candidate = match hostname {
+        Some(hostname) => {
+            let fixed = fallback.chars().count() + " on ".chars().count();
+            let remaining = MAX_DEVICE_DISPLAY_NAME_CHARS.saturating_sub(fixed);
+            if remaining == 0 {
+                fallback.to_owned()
+            } else {
+                let truncated: String = hostname.chars().take(remaining).collect();
+                let truncated = truncated.trim_end_matches(['.', '-', '_']);
+                if truncated.is_empty() {
+                    fallback.to_owned()
+                } else {
+                    format!("{fallback} on {truncated}")
+                }
+            }
+        }
+        None => fallback.to_owned(),
+    };
+    DeviceDisplayName::parse(&candidate)
+}
+
+fn sanitize_hostname(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('.');
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        || trimmed.chars().any(|c| {
+            matches!(
+                c,
+                '@' | ':' | '/' | '\\' | '[' | ']' | '(' | ')' | '<' | '>' | '"' | '\''
+            )
+        })
+        || trimmed.parse::<std::net::IpAddr>().is_ok()
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
 /// Opaque pinned device key material (for example the Curve25519 key from the
 /// authenticated Olm encryption metadata). Never displayed in full in logs.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -188,6 +283,8 @@ pub enum IdentityError {
     InvalidUserId,
     #[error("invalid Matrix device identifier")]
     InvalidDeviceId,
+    #[error("invalid Matrix device display name")]
+    InvalidDeviceDisplayName,
     #[error("invalid device key")]
     InvalidDeviceKey,
     #[error("homeserver URL must use HTTPS without credentials, query or fragment")]
@@ -1605,6 +1702,81 @@ impl DeviceDirectory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_display_name_validates_bounds_whitespace_and_controls() {
+        let valid = DeviceDisplayName::parse("mxcat@laptop").unwrap();
+        assert_eq!(valid.as_str(), "mxcat@laptop");
+        assert_eq!(valid.to_string(), "mxcat@laptop");
+        assert_eq!(
+            "mxcat@work".parse::<DeviceDisplayName>().unwrap().as_str(),
+            "mxcat@work"
+        );
+        let max = "é".repeat(MAX_DEVICE_DISPLAY_NAME_CHARS);
+        assert!(DeviceDisplayName::parse(&max).is_ok());
+        let mut invalid_names = vec![
+            String::new(),
+            " ".to_owned(),
+            " mxcat".to_owned(),
+            "mxcat ".to_owned(),
+            "mx\ncat".to_owned(),
+            "mxcat\tname".to_owned(),
+            "mxcat\0name".to_owned(),
+            "x".repeat(MAX_DEVICE_DISPLAY_NAME_CHARS + 1),
+            format!("{}x", "é".repeat(MAX_DEVICE_DISPLAY_NAME_CHARS)),
+        ];
+        for invalid in invalid_names.drain(..) {
+            assert_eq!(
+                DeviceDisplayName::parse(&invalid),
+                Err(IdentityError::InvalidDeviceDisplayName),
+                "input {invalid:?}"
+            );
+        }
+        assert_eq!(
+            default_device_display_name(Some("laptop"))
+                .unwrap()
+                .as_str(),
+            "mxcat on laptop"
+        );
+        assert_eq!(
+            default_device_display_name(Some("my-host"))
+                .unwrap()
+                .as_str(),
+            "mxcat on my-host"
+        );
+        assert_eq!(
+            default_device_display_name(Some("laptop."))
+                .unwrap()
+                .as_str(),
+            "mxcat on laptop"
+        );
+        for bad in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("host name"),
+            Some("host\nname"),
+            Some("user@host"),
+            Some("host:8448"),
+            Some("192.0.2.10"),
+            Some("2001:db8::1"),
+            Some("host/path"),
+        ] {
+            assert_eq!(
+                default_device_display_name(bad).unwrap().as_str(),
+                "mxcat",
+                "hostname {bad:?}"
+            );
+        }
+        let long = "a".repeat(MAX_DEVICE_DISPLAY_NAME_CHARS + 50);
+        let truncated = default_device_display_name(Some(&long)).unwrap();
+        assert_eq!(
+            truncated.as_str().chars().count(),
+            MAX_DEVICE_DISPLAY_NAME_CHARS
+        );
+        assert!(truncated.as_str().starts_with("mxcat on aaaa"));
+        assert!(!truncated.as_str().contains("profile"));
+    }
 
     struct MemStore {
         inner: Mutex<BTreeMap<String, Vec<u8>>>,

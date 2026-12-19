@@ -43,6 +43,15 @@ unavailable.
 - `--signaling matrix` is the default for `listen`, `connect`, and `discover`.
   Existing Matrix login, verification, approval, filtered sync, default STUN,
   and optional Matrix TURN behavior stay unchanged.
+- The Matrix device onboarding rules in [Authentication](authentication.md)
+  and [Getting started](getting-started.md) apply only to Matrix signaling.
+  Matrix login creates an unverified device, own-profile `verified=true` is a
+  local self-view, Element verification and outgoing `mxcat verify --device`
+  SAS apply before `mxcat trust` or delegated approval, and live
+  `request-access` delivery remains unverified. Local `direct` and `mdns`
+  modes use disposable `local-mtls-v1` identities instead: they have no Matrix
+  login, device ID, Matrix verification, Element Device overview step,
+  `mxcat devices` verification state, or delegated request-access flow.
 - Local modes are explicit. mxcat never switches from Matrix to direct or
   mDNS because login, discovery, or verification failed, and never selects
   local signaling implicitly.
@@ -55,7 +64,12 @@ unavailable.
 - Local modes do not authenticate a Matrix user and do not create Matrix
   device identifiers. A local grant uses `local-mtls-v1`, separate from
   Matrix `device-v1`. Stronger or future policy such as required TOTP is
-  rejected rather than weakened; `--2fa` remains reserved and unimplemented.
+  rejected rather than weakened: runtime local validation rejects a
+  `totp-v1` request with `AUTH_UNSUPPORTED`/`LOCAL_POLICY_UNSUPPORTED`. The
+  optional TOTP core/protocol contract, `mxcat-totp` crypto crate, and
+  feature-gated runtime/CLI TOTP commands plus `--2fa` flags exist, and
+  local modes never fall back to TOTP; `--2fa`/`--2fa-stdin` with local
+  signaling fail before daemon IPC. See [2FA authentication](2fa.md).
 
 ## Feature gating and builds
 
@@ -589,7 +603,7 @@ The validation environment has known constraints that determine SKIP outcomes:
   No public STUN or TURN service is contacted, no public DNS infrastructure
   lookup is allowed, and no Matrix-free result is claimed as live Matrix
   verification.
-- Android, TOTP, and the original Matrix release gates remain unchanged.
+- Android and the original Matrix release gates remain pending or unchanged. The optional TOTP core/protocol contract, `mxcat-totp` crypto crate, feature-gated runtime/CLI TOTP commands and synthetic fixtures under `tests/2fa/` are present; local modes continue to reject required TOTP; see [2FA authentication](2fa.md).
 
 ## Status fields and evidence rules
 

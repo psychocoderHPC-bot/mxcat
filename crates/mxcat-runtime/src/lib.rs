@@ -21,6 +21,8 @@ pub mod ipc;
 pub mod local_signaling;
 pub mod shutdown;
 pub mod store;
+mod strict_json;
+pub mod totp;
 
 pub use clock::{
     MonotonicInstant, SUSPEND_WAKE_SLICE, SuspendAwareClock, SystemSuspendClock,
@@ -54,18 +56,37 @@ pub use ipc::{
     DEFAULT_SUPPORTED_FEATURES, DeviceInfo, DiscoveryOffer, DoctorCheck, EventFrame, EventSink,
     FEATURE_ATTACH_V1, FEATURE_AUTHZ_DEVICE_V1, FEATURE_ENROLLMENT_V1, FEATURE_FORWARDING_V1,
     FEATURE_LOGIN_DEVICE_CODE_V1, FEATURE_VERIFY_SAS_V1, FixedPeerUid, FrameReadError,
-    IPC_PROTOCOL_VERSION, IcePolicyWire, IpFamilyWire, IpcClient, IpcConnectionConfig,
-    IpcConnectionHandler, IpcError, IpcEvent, IpcRequest, IpcResponse, IpcResult, IpcServer,
-    IpcServerError, JobInfo, LinuxPeerUid, ListenRequest, ListenerModeWire, MAX_IPC_FRAME_BYTES,
-    NetworkDisclosureInfo, ObservedCandidateInfo, PeerUidSource, RequestFrame, RequestId,
-    ResponseFrame, SCOPE_WARNING, SasEmojiInfo, ServerFrame, StopSelectorWire, TurnModeWire,
-    WirePath, decode_frame, encode_frame, read_frame_bytes, validate_feature_id, write_frame_body,
+    HandlerReply, IPC_PROTOCOL_VERSION, IcePolicyWire, IpFamilyWire, IpcClient,
+    IpcConnectionConfig, IpcConnectionHandler, IpcError, IpcEvent, IpcRequest, IpcResponse,
+    IpcResult, IpcServer, IpcServerError, JobInfo, LinuxPeerUid, ListenRequest, ListenerModeWire,
+    MAX_IPC_FRAME_BYTES, NetworkDisclosureInfo, ObservedCandidateInfo, PRIVATE_FRAME_MAGIC,
+    PRIVATE_REQUEST_MAGIC, PeerUidSource, PrivateFrame, PrivateRequestFrame, RequestFrame,
+    RequestId, ResponseFrame, SCOPE_WARNING, SasEmojiInfo, ServerFrame, StopSelectorWire,
+    TurnModeWire, WirePath, decode_client_request_frame, decode_frame, encode_frame,
+    read_frame_bytes, validate_feature_id, write_frame_body,
 };
 pub use local_signaling::{
     FEATURE_LOCAL_SIGNALING_V1, LOCAL_SIGNALING_UNSUPPORTED_CODE, LocalConnectRequest,
     LocalEngineRequest, LocalJobSpec, LocalJobStatus, LocalListenRequest, LocalSignalingSpecWire,
     local_ice_policy, validate_local_discover,
 };
+pub use mxcat_matrix::identity::{DeviceDisplayName, MAX_DEVICE_DISPLAY_NAME_CHARS};
+
+/// Current OS hostname as a raw UTF-8 label candidate when available.
+#[must_use]
+pub fn system_hostname_label() -> Option<String> {
+    nix::unistd::gethostname()
+        .ok()
+        .and_then(|name| name.into_string().ok())
+}
+
+/// Builds the default Matrix device display name from the current OS
+/// hostname: `mxcat on <hostname>`, falling back to `mxcat`.
+pub fn default_device_display_name()
+-> Result<DeviceDisplayName, mxcat_matrix::identity::IdentityError> {
+    let hostname = system_hostname_label();
+    mxcat_matrix::identity::default_device_display_name(hostname.as_deref())
+}
 pub use shutdown::{
     DEFAULT_IDLE_EXIT, DEFAULT_SHUTDOWN_TIMEOUT, IdleTimer, LogError, LogLevel, LogOptions,
     Shutdown, ShutdownReport, build_dispatch, exit_code_for_core, exit_code_for_ipc,
@@ -80,4 +101,9 @@ pub use store::{
     ServicePolicyRecord, ServicePolicyState, StateStore, StoreError, StoredCredentials,
     UnlockablePassphraseKeyProvider, atomic_write_private, current_uid, ensure_private_dir,
     open_private_log_file, resolve_paths, validate_private_file, validate_profile_name,
+};
+pub use totp::{
+    FEATURE_AUTHZ_TOTP_V1, TOTP_AUTH_METHOD, TOTP_POLICY_SCHEMA_VERSION, TotpBindingInfo,
+    TotpEnrollmentStarted, TotpListSummary, TotpProfileSummary, TotpRotateOutcome,
+    TotpRuntimeError, TotpService,
 };
