@@ -9,8 +9,10 @@
 
 use mxcat_runtime::{IpcError, IpcResult, SasEmojiInfo};
 
+use crate::cli::SignalingConfig;
 use crate::output::{
-    ErrorEvent, ReadyEvent, ResultEvent, StatusEvent, StatusJob, recovery_for_error_code,
+    ErrorEvent, LocalJobFields, ReadyEvent, ResultEvent, StatusEvent, StatusJob,
+    recovery_for_error_code,
 };
 
 /// Rendered event ready to be written through [`crate::output::Output`].
@@ -87,6 +89,22 @@ pub fn error_event_from_ipc(error: &IpcError) -> ErrorEvent {
 /// Render one typed IPC result into output events and exit status.
 #[must_use]
 pub fn render_ipc_result(result: IpcResult) -> CommandOutcome {
+    render_ipc_result_with_signaling(result, None)
+}
+
+/// Render one typed IPC result with optional local signaling context.
+///
+/// Matrix invocations pass `None`; local invocations add optional local
+/// signaling metadata to discover and job results without changing Matrix
+/// output shapes.
+#[must_use]
+pub fn render_ipc_result_with_signaling(
+    result: IpcResult,
+    signaling: Option<&SignalingConfig>,
+) -> CommandOutcome {
+    let local_backend = signaling
+        .filter(|config| config.is_local())
+        .map(|config| config.mode.as_str());
     match result {
         IpcResult::Pong {
             server_version,
@@ -253,27 +271,53 @@ pub fn render_ipc_result(result: IpcResult) -> CommandOutcome {
                 services
                     .iter()
                     .map(|offer| {
-                        format!(
+                        let mut line = format!(
                             "{} availability={} device={} port={} mode={}",
                             offer.service, offer.availability, offer.device, offer.port, offer.mode,
-                        )
+                        );
+                        if let Some(backend) = local_backend {
+                            line.push_str(&format!(" backend={backend} principal_kind=local"));
+                        }
+                        line
                     })
                     .collect::<Vec<_>>()
                     .join("\n")
             };
-            CommandOutcome::result("discover", message)
+            let mut event = ResultEvent::new("discover", message);
+            if let Some(backend) = local_backend {
+                event = event.with_local(backend, "local");
+            }
+            CommandOutcome {
+                event: Some(OutputEvent::Result(event)),
+                exit_status: 0,
+                trailing_error: None,
+            }
         }
         IpcResult::JobAccepted { job, name, role } => {
-            CommandOutcome::result("job", format!("accepted job {job} name {name} role {role}"))
+            let mut message = format!("accepted job {job} name {name} role {role}");
+            let event = match local_backend {
+                Some(backend) => {
+                    message.push_str(&format!(" backend={backend} principal_kind=local"));
+                    ResultEvent::new("job", message).with_local(backend, "local")
+                }
+                None => ResultEvent::new("job", message),
+            };
+            CommandOutcome {
+                event: Some(OutputEvent::Result(event)),
+                exit_status: 0,
+                trailing_error: None,
+            }
         }
         IpcResult::NetworkDisclosureRequired { disclosure } => CommandOutcome::result(
             "network_disclosure",
             disclosure.render_text().trim_end().to_owned(),
         ),
         IpcResult::Status { jobs } => {
-            let jobs = jobs
-                .into_iter()
-                .map(|job| StatusJob {
+            let mut status_jobs = Vec::with_capacity(jobs.len());
+            let mut local_fields = Vec::with_capacity(jobs.len());
+            for job in jobs {
+                local_fields.push(LocalJobFields::from_job_info(&job));
+                status_jobs.push(StatusJob {
                     job: job.job,
                     role: job.role,
                     name: job.name,
@@ -287,10 +331,13 @@ pub fn render_ipc_result(result: IpcResult) -> CommandOutcome {
                     bytes_in: job.bytes_in,
                     bytes_out: job.bytes_out,
                     observed_candidates: job.observed_candidates,
-                })
-                .collect();
+                });
+            }
             CommandOutcome {
-                event: Some(OutputEvent::Status(StatusEvent::new(jobs))),
+                event: Some(OutputEvent::Status(StatusEvent::with_local(
+                    status_jobs,
+                    local_fields,
+                ))),
                 exit_status: 0,
                 trailing_error: None,
             }

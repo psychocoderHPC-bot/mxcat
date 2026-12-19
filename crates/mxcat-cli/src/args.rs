@@ -191,6 +191,38 @@ pub struct DiscoverArgs {
     /// Discovery round timeout (default: 3s).
     #[arg(long = "discovery-timeout", value_name = "DURATION")]
     pub discovery_timeout: Option<String>,
+
+    /// Signaling backend: matrix (default), direct or mdns.
+    #[arg(long = "signaling", value_name = "MODE", value_enum)]
+    pub signaling: Option<SignalingModeArg>,
+
+    /// Explicit direct listener signaling bind IP:PORT.
+    #[arg(long = "signal-bind", value_name = "IP:PORT")]
+    pub signal_bind: Option<String>,
+
+    /// Explicit direct connector or discover peer IP:PORT.
+    #[arg(long = "peer", value_name = "IP:PORT")]
+    pub peer: Option<String>,
+
+    /// Local multicast interface for mDNS signaling.
+    #[arg(long = "signal-interface", value_name = "IFNAME")]
+    pub signal_interface: Option<String>,
+
+    /// mDNS listener signaling port (0 requests an ephemeral port).
+    #[arg(long = "signal-port", value_name = "PORT")]
+    pub signal_port: Option<String>,
+
+    /// Restrict local ICE gathering and path selection to one interface.
+    #[arg(long = "ice-interface", value_name = "IFNAME")]
+    pub ice_interface: Option<String>,
+
+    /// Private local identity directory (ca.pem, cert.pem, key.pem, peer-name).
+    #[arg(long = "identity-dir", value_name = "DIR")]
+    pub identity_dir: Option<String>,
+
+    /// Local connect or discover startup deadline (default: 15s).
+    #[arg(long = "startup-timeout", value_name = "DURATION")]
+    pub startup_timeout: Option<String>,
 }
 
 /// Raw arguments for `listen`.
@@ -268,6 +300,38 @@ pub struct ListenArgs {
     /// Restrict ICE transport to IPv6.
     #[arg(short = '6', long = "ipv6", action = ArgAction::SetTrue)]
     pub ipv6: bool,
+
+    /// Signaling backend: matrix (default), direct or mdns.
+    #[arg(long = "signaling", value_name = "MODE", value_enum)]
+    pub signaling: Option<SignalingModeArg>,
+
+    /// Explicit direct listener signaling bind IP:PORT.
+    #[arg(long = "signal-bind", value_name = "IP:PORT")]
+    pub signal_bind: Option<String>,
+
+    /// Explicit direct connector or discover peer IP:PORT.
+    #[arg(long = "peer", value_name = "IP:PORT")]
+    pub peer: Option<String>,
+
+    /// Local multicast interface for mDNS signaling.
+    #[arg(long = "signal-interface", value_name = "IFNAME")]
+    pub signal_interface: Option<String>,
+
+    /// mDNS listener signaling port (0 requests an ephemeral port).
+    #[arg(long = "signal-port", value_name = "PORT")]
+    pub signal_port: Option<String>,
+
+    /// Restrict local ICE gathering and path selection to one interface.
+    #[arg(long = "ice-interface", value_name = "IFNAME")]
+    pub ice_interface: Option<String>,
+
+    /// Private local identity directory (ca.pem, cert.pem, key.pem, peer-name).
+    #[arg(long = "identity-dir", value_name = "DIR")]
+    pub identity_dir: Option<String>,
+
+    /// Local connect or discover startup deadline (default: 15s).
+    #[arg(long = "startup-timeout", value_name = "DURATION")]
+    pub startup_timeout: Option<String>,
 }
 
 /// Raw arguments for `connect`.
@@ -350,6 +414,38 @@ pub struct ConnectArgs {
     /// Restrict ICE transport to IPv6.
     #[arg(short = '6', long = "ipv6", action = ArgAction::SetTrue)]
     pub ipv6: bool,
+
+    /// Signaling backend: matrix (default), direct or mdns.
+    #[arg(long = "signaling", value_name = "MODE", value_enum)]
+    pub signaling: Option<SignalingModeArg>,
+
+    /// Explicit direct listener signaling bind IP:PORT.
+    #[arg(long = "signal-bind", value_name = "IP:PORT")]
+    pub signal_bind: Option<String>,
+
+    /// Explicit direct connector or discover peer IP:PORT.
+    #[arg(long = "peer", value_name = "IP:PORT")]
+    pub peer: Option<String>,
+
+    /// Local multicast interface for mDNS signaling.
+    #[arg(long = "signal-interface", value_name = "IFNAME")]
+    pub signal_interface: Option<String>,
+
+    /// mDNS listener signaling port (0 requests an ephemeral port).
+    #[arg(long = "signal-port", value_name = "PORT")]
+    pub signal_port: Option<String>,
+
+    /// Restrict local ICE gathering and path selection to one interface.
+    #[arg(long = "ice-interface", value_name = "IFNAME")]
+    pub ice_interface: Option<String>,
+
+    /// Private local identity directory (ca.pem, cert.pem, key.pem, peer-name).
+    #[arg(long = "identity-dir", value_name = "DIR")]
+    pub identity_dir: Option<String>,
+
+    /// Local connect or discover startup deadline (default: 15s).
+    #[arg(long = "startup-timeout", value_name = "DURATION")]
+    pub startup_timeout: Option<String>,
 }
 
 /// Raw selector for `stop`; the ArgGroup requires exactly one member.
@@ -407,6 +503,17 @@ pub enum LogLevelArg {
     Info,
     Debug,
     Trace,
+}
+
+/// Raw signaling backend option value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SignalingModeArg {
+    /// Existing Matrix signaling backend (default).
+    Matrix,
+    /// Explicit authenticated direct local signaling.
+    Direct,
+    /// Interface-scoped mDNS discovery plus authenticated direct signaling.
+    Mdns,
 }
 
 /// Raw TURN mode option value.
