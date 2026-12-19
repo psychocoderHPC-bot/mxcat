@@ -16,7 +16,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::channels::{ConfigError, SessionLimits};
-use crate::network::{NetworkPolicy, PolicyError, TurnCredentialProvider};
+use crate::network::{
+    LocalPolicyViolation, LocalRtcPolicy, NetworkPolicy, PolicyError, TurnCredentialProvider,
+};
 use crate::stats::{CandidateKind, RelayProtocol};
 
 /// Signaling SDP/candidate envelope version understood by this adapter.
@@ -413,6 +415,12 @@ pub enum RtcError {
     /// STUN/TURN gathering was requested without the required pre-use disclosure confirmation.
     #[error("STUN/TURN network disclosure confirmation is required before gathering candidates")]
     NetworkDisclosureRequired,
+    /// Strict local signaling policy violation.
+    #[error("LOCAL_POLICY_VIOLATION: {0}")]
+    LocalPolicy(#[from] LocalPolicyViolation),
+    /// Strict local enforcement cannot be guaranteed preventively by the backend.
+    #[error("LOCAL_POLICY_UNSUPPORTED: {0}")]
+    LocalPolicyUnsupported(String),
     /// Transport/session closed.
     #[error("remote transport closed")]
     Closed,
@@ -520,6 +528,33 @@ impl AdapterConfig {
         self
     }
 
+    /// Attach a strict local signaling RTC policy.
+    ///
+    /// The policy must be host-only with STUN disabled and TURN off; the
+    /// selected interface address, allowed subnets, families, loopback test
+    /// mode and strict flag travel with [`NetworkPolicy`].
+    pub fn with_local_policy(mut self, local: LocalRtcPolicy) -> Result<Self, RtcError> {
+        self.policy = self.policy.clone().with_local_policy(local)?;
+        Ok(self)
+    }
+
+    /// Strict local signaling RTC policy, if configured.
+    pub fn local_policy(&self) -> Option<&LocalRtcPolicy> {
+        self.policy.local_policy()
+    }
+
+    /// Selected local signaling interface IP address, if configured.
+    pub fn selected_interface_ip(&self) -> Option<std::net::IpAddr> {
+        self.policy.local_policy().map(LocalRtcPolicy::interface_ip)
+    }
+
+    /// Selected local signaling interface name, if configured.
+    pub fn selected_interface_name(&self) -> Option<&str> {
+        self.policy
+            .local_policy()
+            .and_then(LocalRtcPolicy::interface_name)
+    }
+
     /// Enable loopback host candidates.
     pub fn with_allow_loopback_candidate(mut self, allow: bool) -> Self {
         self.allow_loopback_candidate = allow;
@@ -551,14 +586,70 @@ impl AdapterConfig {
             return Err(RtcError::NetworkDisclosureRequired);
         }
         self.limits.validate()?;
+        let mut parsed_bind_addrs = Vec::new();
         if let Some(addrs) = &self.udp_bind_addrs {
             if addrs.is_empty() {
                 return Err(RtcError::Config(ConfigError::ZeroOutboundQueueBytes));
             }
             for addr in addrs {
-                if addr.parse::<std::net::SocketAddr>().is_err() {
-                    return Err(RtcError::InvalidSdp(format!(
-                        "invalid UDP bind address {addr:?}"
+                match addr.parse::<std::net::SocketAddr>() {
+                    Ok(socket) => parsed_bind_addrs.push(socket),
+                    Err(_) => {
+                        return Err(RtcError::InvalidSdp(format!(
+                            "invalid UDP bind address {addr:?}"
+                        )));
+                    }
+                }
+            }
+        }
+        if let Some(local) = self.policy.local_policy() {
+            if !self.policy.host_candidates_only() {
+                return Err(RtcError::Policy(PolicyError::LocalRequiresHostOnly));
+            }
+            if !local.strict() {
+                return Err(RtcError::LocalPolicyUnsupported(
+                    "strict local RTC policy requires strict enforcement mode".to_owned(),
+                ));
+            }
+            if local.interface_ip().is_loopback() && !local.is_loopback_test() {
+                return Err(RtcError::Policy(
+                    PolicyError::LocalLoopbackRequiresTestMode(local.interface_ip()),
+                ));
+            }
+            if !local.is_loopback_test() && self.allow_loopback_candidate {
+                return Err(RtcError::Policy(
+                    PolicyError::LocalLoopbackCandidateNotAllowed,
+                ));
+            }
+            if local.allowed_local_family() != local.interface_family()
+                || local.allowed_remote_family() != local.interface_family()
+            {
+                return Err(RtcError::LocalPolicyUnsupported(
+                    "strict local RTC policy requires local and remote family filters to match the selected interface family".to_owned(),
+                ));
+            }
+            if let Some(addrs) = &self.udp_bind_addrs {
+                if addrs.len() != 1 {
+                    return Err(RtcError::LocalPolicyUnsupported(
+                        "strict local RTC policy requires exactly one selected-interface UDP bind address".to_owned(),
+                    ));
+                }
+                let Some(socket) = parsed_bind_addrs.first() else {
+                    return Err(RtcError::LocalPolicyUnsupported(
+                        "missing local UDP bind address".to_owned(),
+                    ));
+                };
+                let bind_ip = match socket.ip() {
+                    std::net::IpAddr::V6(value) => value
+                        .to_ipv4_mapped()
+                        .map(std::net::IpAddr::V4)
+                        .unwrap_or(std::net::IpAddr::V6(value)),
+                    other => other,
+                };
+                if bind_ip != local.interface_ip() || bind_ip.is_unspecified() {
+                    return Err(RtcError::LocalPolicyUnsupported(format!(
+                        "local UDP bind {socket} must equal selected interface address {}",
+                        local.interface_ip()
                     )));
                 }
             }
@@ -612,6 +703,26 @@ fn validate_data_only_sdp(sdp: &str) -> Result<(), RtcError> {
     Ok(())
 }
 
+fn parse_candidate_line(candidate: &str) -> Option<(&str, &str)> {
+    let value = candidate.strip_prefix("candidate:").unwrap_or(candidate);
+    let fields: Vec<&str> = value.split_whitespace().collect();
+    if fields.len() < 8 || fields[6] != "typ" {
+        return None;
+    }
+    Some((fields[4], fields[7]))
+}
+
+#[cfg(feature = "webrtc-backend")]
+fn candidate_kind_from_ice_type(candidate_type: &str) -> CandidateKind {
+    match candidate_type.to_ascii_lowercase().as_str() {
+        "host" => CandidateKind::Host,
+        "srflx" => CandidateKind::ServerReflexive,
+        "prflx" => CandidateKind::PeerReflexive,
+        "relay" => CandidateKind::Relay,
+        _ => CandidateKind::Unknown,
+    }
+}
+
 #[cfg(feature = "webrtc-backend")]
 fn sanitize_sdp(sdp: &str, policy: &NetworkPolicy, local: bool) -> Result<String, RtcError> {
     validate_data_only_sdp(sdp)?;
@@ -629,6 +740,17 @@ fn sanitize_sdp(sdp: &str, policy: &NetworkPolicy, local: bool) -> Result<String
         if local {
             continue;
         }
+        if policy.is_local_only() {
+            let Some((address, candidate_type)) = parse_candidate_line(rest) else {
+                return Err(RtcError::LocalPolicy(
+                    LocalPolicyViolation::MalformedCandidateLine,
+                ));
+            };
+            let kind = candidate_kind_from_ice_type(candidate_type);
+            policy.check_remote_candidate(kind, Some(address))?;
+            out.push_str(line);
+            continue;
+        }
         let fields: Vec<&str> = rest.split_whitespace().collect();
         let parsed = if fields.len() >= 8 && fields[6] == "typ" {
             Some((fields[4], fields[7]))
@@ -636,20 +758,8 @@ fn sanitize_sdp(sdp: &str, policy: &NetworkPolicy, local: bool) -> Result<String
             None
         };
         let allowed = match parsed {
-            Some((address, candidate_type)) => {
-                if local {
-                    policy.allows_local_candidate(candidate_type == "relay", Some(address))
-                } else {
-                    policy.allows_address_family(Some(address))
-                }
-            }
-            None => {
-                if local {
-                    !policy.relay_only() && policy.ip_family() == crate::network::IpFamily::Any
-                } else {
-                    policy.ip_family() == crate::network::IpFamily::Any
-                }
-            }
+            Some((address, _candidate_type)) => policy.allows_address_family(Some(address)),
+            None => policy.ip_family() == crate::network::IpFamily::Any,
         };
         if allowed {
             out.push_str(line);
@@ -658,14 +768,8 @@ fn sanitize_sdp(sdp: &str, policy: &NetworkPolicy, local: bool) -> Result<String
     Ok(out)
 }
 
-#[cfg(feature = "webrtc-backend")]
 fn candidate_address(candidate: &str) -> Option<&str> {
-    let value = candidate.strip_prefix("candidate:").unwrap_or(candidate);
-    let fields: Vec<&str> = value.split_whitespace().collect();
-    if fields.len() < 8 || fields[6] != "typ" {
-        return None;
-    }
-    Some(fields[4])
+    parse_candidate_line(candidate).map(|(address, _)| address)
 }
 
 impl FromStr for SessionRole {
@@ -689,6 +793,8 @@ mod backend {
     use std::sync::{Arc, Mutex, Weak};
     use std::time::{Duration, Instant};
 
+    use rtc::ice::mdns::MulticastDnsMode;
+    use rtc::ice::network_type::NetworkType;
     use tokio::sync::{Notify, mpsc, watch};
     use tokio_util::sync::CancellationToken;
     use webrtc::data_channel::{DataChannel, RTCDataChannelInit};
@@ -703,10 +809,13 @@ mod backend {
         AdapterConfig, CandidateInit, CandidateOutcome, DtlsFingerprint, FingerprintState,
         Generation, LocalCandidateEvent, LocalDescriptionSignal, RemoteCandidate,
         RemoteDescription, RtcConnectionState, RtcError, SIGNAL_VERSION, SdpType, SessionRole,
-        SignalingEvent, candidate_address, sanitize_sdp, validate_data_only_sdp,
+        SignalingEvent, candidate_address, candidate_kind_from_ice_type, parse_candidate_line,
+        sanitize_sdp, validate_data_only_sdp,
     };
     use crate::channels::{CONTROL_LABEL, Channel, ChannelKind, parse_channel_label, stream_label};
-    use crate::network::{IpFamily, NetworkPolicy, ResolvedIceServers, TurnMode};
+    use crate::network::{
+        IpFamily, LocalPolicyViolation, LocalRtcPolicy, NetworkPolicy, ResolvedIceServers, TurnMode,
+    };
     use crate::stats::{
         CandidateKind, PathStats, RelayOnlyViolation, RelayProtocol, SelectedPairSnapshot,
         path_stats_from_report_with_selected, remote_certificate_fingerprint,
@@ -789,7 +898,11 @@ mod backend {
         budget: Arc<Mutex<BudgetState>>,
         early_candidates: Mutex<Vec<CandidateInit>>,
         local_relay_candidates: AtomicUsize,
+        local_allowed_candidates: AtomicUsize,
         gathering_complete_sent: AtomicBool,
+        local_policy_error: Mutex<Option<LocalPolicyViolation>>,
+        local_path_validated: AtomicBool,
+        local_monitor_started: AtomicBool,
     }
 
     impl RtcSessionInner {
@@ -821,6 +934,110 @@ mod backend {
                 .lock()
                 .expect("budget mutex poisoned")
                 .queued_bytes
+        }
+
+        fn local_policy(&self) -> Option<&LocalRtcPolicy> {
+            self.policy.local_policy()
+        }
+
+        fn record_local_violation(&self, violation: LocalPolicyViolation) {
+            tracing::error!(
+                role = ?self.role,
+                generation = self.generation.get(),
+                violation = %violation,
+                "strict local RTC policy violation"
+            );
+            let mut slot = self
+                .local_policy_error
+                .lock()
+                .expect("local policy mutex poisoned");
+            if slot.is_none() {
+                *slot = Some(violation);
+            }
+        }
+
+        fn local_policy_error(&self) -> Option<LocalPolicyViolation> {
+            self.local_policy_error
+                .lock()
+                .expect("local policy mutex poisoned")
+                .clone()
+        }
+
+        async fn local_selected_violation(
+            self: &Arc<Self>,
+        ) -> Result<Option<LocalPolicyViolation>, RtcError> {
+            if self.local_policy().is_none() {
+                return Ok(None);
+            }
+            let pc = self.pc()?;
+            let Some(selected) = transport_selected_pair(&pc, &self.policy).await else {
+                return Ok(Some(LocalPolicyViolation::MissingSelectedPair));
+            };
+            match self.policy.validate_selected_pair(
+                selected.local_candidate_type,
+                selected.local_address.as_deref(),
+                selected.local_protocol.as_deref(),
+                selected.remote_candidate_type,
+                selected.remote_address.as_deref(),
+                selected.remote_protocol.as_deref(),
+            ) {
+                Ok(()) => Ok(None),
+                Err(violation) => Ok(Some(violation)),
+            }
+        }
+
+        async fn enforce_local_path(self: &Arc<Self>) -> Result<(), RtcError> {
+            if self.local_policy().is_none() {
+                return Ok(());
+            }
+            match self.local_selected_violation().await {
+                Ok(None) => {
+                    self.local_path_validated.store(true, Ordering::Release);
+                    self.start_local_monitor();
+                    Ok(())
+                }
+                Ok(Some(violation)) => {
+                    self.record_local_violation(violation.clone());
+                    let _ = self.shutdown_with_state(RtcConnectionState::Failed).await;
+                    Err(RtcError::LocalPolicy(violation))
+                }
+                Err(err) => Err(err),
+            }
+        }
+
+        fn start_local_monitor(self: &Arc<Self>) {
+            if self.local_policy().is_none()
+                || self.local_monitor_started.swap(true, Ordering::AcqRel)
+            {
+                return;
+            }
+            let inner = Arc::clone(self);
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_millis(50));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        _ = inner.cancel.cancelled() => return,
+                        _ = interval.tick() => {}
+                    }
+                    if inner.closed.load(Ordering::Acquire) {
+                        return;
+                    }
+                    match inner.local_selected_violation().await {
+                        Ok(None) => {}
+                        Ok(Some(violation)) => {
+                            inner.record_local_violation(violation);
+                            let _ = inner.shutdown_with_state(RtcConnectionState::Failed).await;
+                            return;
+                        }
+                        Err(RtcError::Closed) => return,
+                        Err(err) => {
+                            tracing::debug!("strict local RTC policy monitor ended: {err}");
+                            return;
+                        }
+                    }
+                }
+            });
         }
 
         fn fail_closed(self: &Arc<Self>, reason: &'static str) {
@@ -895,6 +1112,13 @@ mod backend {
                 Ok(pc) => pc,
                 Err(err) => return Err(err),
             };
+            if self.local_policy().is_some()
+                && let Err(err) = self.enforce_local_path().await
+            {
+                self.fingerprint_tx
+                    .send_replace(FingerprintState::Failed(err.to_string()));
+                return Err(err);
+            }
             let deadline = Instant::now() + self.fingerprint_verify_timeout;
             loop {
                 if self.closed.load(Ordering::Acquire) {
@@ -915,6 +1139,13 @@ mod backend {
                         }
                     };
                     if actual == expected {
+                        if self.local_policy().is_some()
+                            && let Err(err) = self.enforce_local_path().await
+                        {
+                            self.fingerprint_tx
+                                .send_replace(FingerprintState::Failed(err.to_string()));
+                            return Err(err);
+                        }
                         tracing::debug!(
                             role = ?self.role,
                             generation = self.generation.get(),
@@ -1009,6 +1240,15 @@ mod backend {
                 );
                 return;
             }
+            if self.local_policy().is_some()
+                && self.local_allowed_candidates.load(Ordering::Acquire) == 0
+            {
+                self.record_local_violation(LocalPolicyViolation::NoAllowedLocalCandidate);
+                self.fail_closed(
+                    "strict local policy gathered no allowed local host candidate; failing closed",
+                );
+                return;
+            }
             self.emit_signaling(SignalingEvent::IceGatheringComplete {
                 generation: self.generation,
             });
@@ -1021,13 +1261,24 @@ mod backend {
             let candidate = &event.candidate;
             let kind = map_candidate_kind(candidate.typ);
             let is_relay = kind.is_relay();
-            if !self
+            if let Some(local_policy) = self.local_policy() {
+                if let Err(violation) =
+                    local_policy.check_local_candidate(kind, Some(&candidate.address))
+                {
+                    self.record_local_violation(violation);
+                    self.fail_closed(
+                        "strict local policy rejected a local ICE candidate; failing closed",
+                    );
+                    return;
+                }
+            } else if !self
                 .policy
                 .allows_local_candidate(is_relay, Some(&candidate.address))
             {
                 tracing::debug!("dropping local ICE candidate rejected by local policy");
                 return;
             }
+            self.local_allowed_candidates.fetch_add(1, Ordering::AcqRel);
             let relay_candidates = if is_relay {
                 self.local_relay_candidates.fetch_add(1, Ordering::AcqRel) + 1
             } else {
@@ -1142,7 +1393,10 @@ mod backend {
                     }
                 }
                 ChannelKind::Stream { id } => {
+                    let local_path_unvalidated = self.local_policy().is_some()
+                        && !self.local_path_validated.load(Ordering::Acquire);
                     if !self.streams_admitted.load(Ordering::Acquire)
+                        || local_path_unvalidated
                         || !matches!(self.fingerprint_state(), FingerprintState::Verified)
                     {
                         tracing::warn!(
@@ -1361,6 +1615,12 @@ mod backend {
     }
 
     fn bind_addresses(config: &AdapterConfig) -> Vec<String> {
+        if let Some(local) = config.policy.local_policy() {
+            if let Some(addresses) = &config.udp_bind_addrs {
+                return addresses.clone();
+            }
+            return vec![std::net::SocketAddr::new(local.interface_ip(), 0).to_string()];
+        }
         if let Some(addresses) = &config.udp_bind_addrs {
             return addresses.clone();
         }
@@ -1407,7 +1667,20 @@ mod backend {
         }
     }
 
-    async fn transport_selected_pair(pc: &Arc<dyn PeerConnection>) -> Option<SelectedPairSnapshot> {
+    fn normalize_selected_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
+        match ip {
+            std::net::IpAddr::V6(value) => value
+                .to_ipv4_mapped()
+                .map(std::net::IpAddr::V4)
+                .unwrap_or(std::net::IpAddr::V6(value)),
+            other => other,
+        }
+    }
+
+    async fn transport_selected_pair(
+        pc: &Arc<dyn PeerConnection>,
+        policy: &NetworkPolicy,
+    ) -> Option<SelectedPairSnapshot> {
         let sctp = pc.sctp().await?;
         let dtls = sctp.transport();
         let ice = dtls.ice_transport();
@@ -1423,12 +1696,37 @@ mod backend {
         } else {
             None
         };
+        let local_address = local.address.clone();
+        let remote_address = remote.address.clone();
+        let (local_interface, local_interface_address) = match policy.local_policy() {
+            Some(local_policy)
+                if local_address
+                    .parse::<std::net::IpAddr>()
+                    .ok()
+                    .map(normalize_selected_ip)
+                    == Some(local_policy.interface_ip()) =>
+            {
+                (
+                    local_policy.interface_name().map(str::to_owned),
+                    Some(local_policy.interface_ip().to_string()),
+                )
+            }
+            _ => (None, None),
+        };
         Some(SelectedPairSnapshot {
             local_candidate_id: local.id.clone(),
             remote_candidate_id: remote.id.clone(),
             local_candidate_type: local_type,
             remote_candidate_type: remote_type,
             relay_protocol,
+            local_address: Some(local_address),
+            local_port: Some(local.port),
+            local_protocol: Some(local.protocol.to_string()),
+            remote_address: Some(remote_address),
+            remote_port: Some(remote.port),
+            remote_protocol: Some(remote.protocol.to_string()),
+            local_interface,
+            local_interface_address,
         })
     }
 
@@ -1495,22 +1793,42 @@ mod backend {
                 })),
                 early_candidates: Mutex::new(Vec::new()),
                 local_relay_candidates: AtomicUsize::new(0),
+                local_allowed_candidates: AtomicUsize::new(0),
                 gathering_complete_sent: AtomicBool::new(false),
+                local_policy_error: Mutex::new(None),
+                local_path_validated: AtomicBool::new(false),
+                local_monitor_started: AtomicBool::new(false),
             });
 
             let handler = Arc::new(SessionHandler {
                 weak: Arc::downgrade(&inner),
             });
-            let setting_engine = SettingEngineBuilder::new()
+            let local_policy = config.policy.local_policy().cloned();
+            let mut setting_engine_builder = SettingEngineBuilder::new()
                 .with_disable_certificate_fingerprint_verification(false)
-                .with_include_loopback_candidate(config.allow_loopback_candidate)
+                .with_include_loopback_candidate(
+                    config.allow_loopback_candidate
+                        || local_policy
+                            .as_ref()
+                            .is_some_and(LocalRtcPolicy::is_loopback_test),
+                )
                 .with_sctp_max_receive_buffer_size(config.limits.sctp_receive_buffer_bytes)
                 .with_ice_timeouts(
                     config.ice_disconnected_timeout,
                     config.ice_failed_timeout,
                     config.ice_keepalive_interval,
-                )
-                .build();
+                );
+            if let Some(local) = &local_policy {
+                let network_type = match local.interface_family() {
+                    IpFamily::V4 => NetworkType::Udp4,
+                    IpFamily::V6 => NetworkType::Udp6,
+                    IpFamily::Any => NetworkType::Udp4,
+                };
+                setting_engine_builder = setting_engine_builder
+                    .with_network_types(vec![network_type])
+                    .with_multicast_dns_mode(MulticastDnsMode::Disabled);
+            }
+            let setting_engine = setting_engine_builder.build();
             let pc = PeerConnectionBuilder::new()
                 .with_configuration(rtc_configuration(&config.policy, &resolved))
                 .with_setting_engine(setting_engine)
@@ -1676,11 +1994,22 @@ mod backend {
                     .expect("early candidate mutex poisoned"),
             );
             for candidate in early {
-                if !self
-                    .inner
-                    .policy
-                    .allows_address_family(candidate_address(&candidate.candidate))
-                {
+                let allowed = if self.inner.policy.is_local_only() {
+                    match parse_candidate_line(&candidate.candidate) {
+                        Some((address, candidate_type)) => {
+                            self.inner.policy.allows_remote_candidate_kind(
+                                candidate_kind_from_ice_type(candidate_type),
+                                Some(address),
+                            )
+                        }
+                        None => false,
+                    }
+                } else {
+                    self.inner
+                        .policy
+                        .allows_address_family(candidate_address(&candidate.candidate))
+                };
+                if !allowed {
                     continue;
                 }
                 if let Err(err) = pc.add_ice_candidate(to_webrtc_candidate(&candidate)).await {
@@ -1741,11 +2070,22 @@ mod backend {
             if self.inner.closed.load(Ordering::Acquire) {
                 return Err(RtcError::Closed);
             }
-            if !self
-                .inner
-                .policy
-                .allows_address_family(candidate_address(&candidate.candidate.candidate))
-            {
+            let allowed = if self.inner.policy.is_local_only() {
+                match parse_candidate_line(&candidate.candidate.candidate) {
+                    Some((address, candidate_type)) => {
+                        self.inner.policy.allows_remote_candidate_kind(
+                            candidate_kind_from_ice_type(candidate_type),
+                            Some(address),
+                        )
+                    }
+                    None => false,
+                }
+            } else {
+                self.inner
+                    .policy
+                    .allows_address_family(candidate_address(&candidate.candidate.candidate))
+            };
+            if !allowed {
                 tracing::debug!(
                     role = ?self.inner.role,
                     generation = self.inner.generation.get(),
@@ -1840,6 +2180,12 @@ mod backend {
             if self.inner.closed.load(Ordering::Acquire) {
                 return Err(RtcError::Closed);
             }
+            if let Some(violation) = self.inner.local_policy_error() {
+                return Err(RtcError::LocalPolicy(violation));
+            }
+            if self.inner.local_policy().is_some() {
+                self.inner.enforce_local_path().await?;
+            }
             match self.inner.fingerprint_state() {
                 FingerprintState::Verified => {
                     self.inner.streams_admitted.store(true, Ordering::Release);
@@ -1862,6 +2208,12 @@ mod backend {
             }
             if id == 0 {
                 return Err(RtcError::InvalidStreamId(id));
+            }
+            if let Some(violation) = self.inner.local_policy_error() {
+                return Err(RtcError::LocalPolicy(violation));
+            }
+            if self.inner.local_policy().is_some() {
+                self.inner.enforce_local_path().await?;
             }
             if !self.inner.streams_admitted.load(Ordering::Acquire) {
                 return Err(RtcError::StreamsNotAdmitted);
@@ -1935,18 +2287,38 @@ mod backend {
             let mut state_rx = self.inner.state_tx.subscribe();
             let mut fp_rx = self.inner.fingerprint_tx.subscribe();
             loop {
+                if let Some(violation) = self.inner.local_policy_error() {
+                    return Err(RtcError::LocalPolicy(violation));
+                }
                 let state = *state_rx.borrow_and_update();
                 match state {
-                    RtcConnectionState::Connected => match fp_rx.borrow_and_update().clone() {
-                        FingerprintState::Verified => return Ok(()),
-                        FingerprintState::Failed(message) => {
-                            return Err(RtcError::FingerprintVerificationFailed(message));
+                    RtcConnectionState::Connected => {
+                        if self.inner.local_policy().is_some() {
+                            self.inner.enforce_local_path().await?;
                         }
-                        FingerprintState::Pending => {
-                            self.inner.start_verification();
+                        let fp_state = fp_rx.borrow_and_update().clone();
+                        match fp_state {
+                            FingerprintState::Verified => {
+                                if self.inner.local_policy().is_some() {
+                                    self.inner.enforce_local_path().await?;
+                                }
+                                return Ok(());
+                            }
+                            FingerprintState::Failed(message) => {
+                                if let Some(violation) = self.inner.local_policy_error() {
+                                    return Err(RtcError::LocalPolicy(violation));
+                                }
+                                return Err(RtcError::FingerprintVerificationFailed(message));
+                            }
+                            FingerprintState::Pending => {
+                                self.inner.start_verification();
+                            }
                         }
-                    },
+                    }
                     RtcConnectionState::Failed => {
+                        if let Some(violation) = self.inner.local_policy_error() {
+                            return Err(RtcError::LocalPolicy(violation));
+                        }
                         return Err(RtcError::NoIcePath(
                             "ICE connection failed before a verified path was selected".to_owned(),
                         ));
@@ -1974,9 +2346,21 @@ mod backend {
         pub async fn wait_fingerprint_verified(&self) -> Result<(), RtcError> {
             let mut fp_rx = self.inner.fingerprint_tx.subscribe();
             loop {
-                match fp_rx.borrow_and_update().clone() {
-                    FingerprintState::Verified => return Ok(()),
+                if let Some(violation) = self.inner.local_policy_error() {
+                    return Err(RtcError::LocalPolicy(violation));
+                }
+                let fp_state = fp_rx.borrow_and_update().clone();
+                match fp_state {
+                    FingerprintState::Verified => {
+                        if self.inner.local_policy().is_some() {
+                            self.inner.enforce_local_path().await?;
+                        }
+                        return Ok(());
+                    }
                     FingerprintState::Failed(message) => {
+                        if let Some(violation) = self.inner.local_policy_error() {
+                            return Err(RtcError::LocalPolicy(violation));
+                        }
                         return Err(RtcError::FingerprintVerificationFailed(message));
                     }
                     FingerprintState::Pending => {
@@ -2005,9 +2389,12 @@ mod backend {
         /// [`RtcError::NoIcePath`], and a verified non-relay selected path fails
         /// closed with [`RtcError::RelayPropertyLost`].
         pub async fn path_stats(&self) -> Result<PathStats, RtcError> {
+            if let Some(violation) = self.inner.local_policy_error() {
+                return Err(RtcError::LocalPolicy(violation));
+            }
             let pc = self.inner.pc()?;
             let report = pc.get_stats(Instant::now(), StatsSelector::None).await;
-            let selected = transport_selected_pair(&pc).await;
+            let selected = transport_selected_pair(&pc, &self.inner.policy).await;
             let stats = path_stats_from_report_with_selected(&report, selected.as_ref());
             tracing::debug!(
                 role = ?self.inner.role,
@@ -2019,6 +2406,25 @@ mod backend {
                 relay_protocol = ?stats.relay_protocol,
                 "selected RTC path"
             );
+            if self.inner.local_policy().is_some() {
+                if let Some(violation) = self.inner.local_selected_violation().await? {
+                    self.inner.record_local_violation(violation.clone());
+                    let _ = self
+                        .inner
+                        .shutdown_with_state(RtcConnectionState::Failed)
+                        .await;
+                    return Err(RtcError::LocalPolicy(violation));
+                }
+                if !stats.verified || stats.path != crate::stats::PathKind::Direct {
+                    let violation = LocalPolicyViolation::UnverifiedSelectedPair;
+                    self.inner.record_local_violation(violation.clone());
+                    let _ = self
+                        .inner
+                        .shutdown_with_state(RtcConnectionState::Failed)
+                        .await;
+                    return Err(RtcError::LocalPolicy(violation));
+                }
+            }
             if self.inner.policy.relay_only()
                 && let Err(violation) = stats.enforce_relay_only()
             {

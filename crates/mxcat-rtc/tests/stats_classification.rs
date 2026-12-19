@@ -233,6 +233,14 @@ fn transport_selected_pair_completes_missing_stats_candidate_only_on_exact_pair(
         local_candidate_type: CandidateKind::Host,
         remote_candidate_type: CandidateKind::PeerReflexive,
         relay_protocol: None,
+        local_address: None,
+        local_port: None,
+        local_protocol: None,
+        remote_address: None,
+        remote_port: None,
+        remote_protocol: None,
+        local_interface: None,
+        local_interface_address: None,
     };
     let stats = PathStats::from_snapshot_with_selected(&snap, Some(&selected));
     assert!(stats.verified);
@@ -261,6 +269,14 @@ fn transport_selected_pair_completes_missing_stats_candidate_only_on_exact_pair(
         local_candidate_type: CandidateKind::Host,
         remote_candidate_type: CandidateKind::Relay,
         relay_protocol: Some(RelayProtocol::Udp),
+        local_address: None,
+        local_port: None,
+        local_protocol: None,
+        remote_address: None,
+        remote_port: None,
+        remote_protocol: None,
+        local_interface: None,
+        local_interface_address: None,
     };
     let stats = PathStats::from_snapshot_with_selected(&snap2, Some(&selected2));
     assert!(!stats.verified);
@@ -297,4 +313,70 @@ fn relay_only_requires_verified_relayed_selected_pair() {
     assert!(relayed.verified);
     assert_eq!(relayed.path, PathKind::Relayed);
     assert_eq!(relayed.enforce_relay_only(), Ok(()));
+}
+
+#[test]
+fn selected_pair_evidence_is_reported_and_mismatch_fails_closed() {
+    let mut local = candidate("L", CandidateKind::Host, None);
+    local.address = Some("10.77.0.1".to_owned());
+    local.port = Some(40000);
+    let mut remote = candidate("R", CandidateKind::Host, None);
+    remote.address = Some("10.77.0.2".to_owned());
+    remote.port = Some(40001);
+    let snap = snapshot(
+        Some("P"),
+        local,
+        remote,
+        pair("P", "L", "R", PairState::Succeeded),
+    );
+    let selected = SelectedPairSnapshot {
+        local_candidate_id: "L".to_owned(),
+        remote_candidate_id: "R".to_owned(),
+        local_candidate_type: CandidateKind::Host,
+        remote_candidate_type: CandidateKind::Host,
+        relay_protocol: None,
+        local_address: Some("10.77.0.1".to_owned()),
+        local_port: Some(40000),
+        local_protocol: Some("udp".to_owned()),
+        remote_address: Some("10.77.0.2".to_owned()),
+        remote_port: Some(40001),
+        remote_protocol: Some("udp".to_owned()),
+        local_interface: Some("sig0".to_owned()),
+        local_interface_address: Some("10.77.0.1".to_owned()),
+    };
+    let stats = PathStats::from_snapshot_with_selected(&snap, Some(&selected));
+    assert!(stats.verified);
+    assert_eq!(stats.path, PathKind::Direct);
+    assert_eq!(stats.local_address.as_deref(), Some("10.77.0.1"));
+    assert_eq!(stats.local_port, Some(40000));
+    assert_eq!(stats.local_protocol.as_deref(), Some("udp"));
+    assert_eq!(stats.remote_address.as_deref(), Some("10.77.0.2"));
+    assert_eq!(stats.remote_port, Some(40001));
+    assert_eq!(stats.remote_protocol.as_deref(), Some("udp"));
+    assert_eq!(stats.local_interface.as_deref(), Some("sig0"));
+    assert_eq!(stats.local_interface_address.as_deref(), Some("10.77.0.1"));
+
+    // A selected pair whose observed address disagrees with statistics fails closed.
+    let mismatched = SelectedPairSnapshot {
+        remote_address: Some("10.77.0.9".to_owned()),
+        ..selected.clone()
+    };
+    let stats = PathStats::from_snapshot_with_selected(&snap, Some(&mismatched));
+    assert!(!stats.verified);
+    assert_eq!(stats.path, PathKind::Unknown);
+    assert!(stats.local_address.is_none());
+
+    // Missing statistics fields are completed from the exact selected pair.
+    let mut sparse = snap;
+    sparse.local_candidates[0].address = None;
+    sparse.local_candidates[0].port = None;
+    sparse.remote_candidates[0].address = None;
+    sparse.remote_candidates[0].port = None;
+    let stats = PathStats::from_snapshot_with_selected(&sparse, Some(&selected));
+    assert!(stats.verified);
+    assert_eq!(stats.local_address.as_deref(), Some("10.77.0.1"));
+    assert_eq!(stats.local_port, Some(40000));
+    assert_eq!(stats.remote_address.as_deref(), Some("10.77.0.2"));
+    assert_eq!(stats.remote_port, Some(40001));
+    assert_eq!(stats.local_interface.as_deref(), Some("sig0"));
 }
