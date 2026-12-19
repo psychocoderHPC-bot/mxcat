@@ -523,11 +523,11 @@ live Matrix/TURN and Android lifecycle remain pending. See
 [2FA authentication](2fa.md), [2FA test infrastructure](../tests/2fa/README.md),
 and `tests/2fa/f01-f14-matrix.json`.
 
-## Optional TOTP runtime/CLI integration validation (I29)
+## Optional TOTP runtime/CLI integration validation (I29, historical)
 
-Branch `feat/local-signaling-2fa` integrates `feat/local-signaling-2fa-runtime-fixes` (`d4dc2eb17bf901c6735e666c916f78cf18468712`, containing W3 `9201bf8`), `feat/local-signaling-2fa-cli` (`79b86ee293f0a5f1c8955c77ef55a06280de49b7`) and `feat/local-signaling-2fa-tests` (`5ae4aecf9bef819942b93ada25c435460f142599`) onto base `64f7164320afb3a3e2fe296707b97a1366857976` (tree `1b3b235dbe4c234c2a5508599fb3cb7016230b75`). The CLI is adapted to the W3F runtime contract: enrollment QR is fetched with `IpcClient::call_with_private`, validated via `PrivateFrame::kind()`/`enrollment_id()`/request binding and rendered from `payload().expose()` only on a trusted controlling terminal; `TotpRotateBegin` sends `current_code` for normal rotation and `recovery=true` with `confirm_recovery=true` and no current code for explicit recovery; recovery `warning` and `TotpList.clock_jump_warning` are displayed locally without secret leakage. TTY/stdin/echo/no-leak protections and feature-off rejection are preserved.
+This I29 evidence is retained as historical detail; later W3G and W3H sections record subsequent fixes and current-head validation. Branch `feat/local-signaling-2fa` integrates `feat/local-signaling-2fa-runtime-fixes` (`d4dc2eb17bf901c6735e666c916f78cf18468712`, containing W3 `9201bf8`), `feat/local-signaling-2fa-cli` (`79b86ee293f0a5f1c8955c77ef55a06280de49b7`) and `feat/local-signaling-2fa-tests` (`5ae4aecf9bef819942b93ada25c435460f142599`) onto base `64f7164320afb3a3e2fe296707b97a1366857976` (tree `1b3b235dbe4c234c2a5508599fb3cb7016230b75`). The CLI is adapted to the W3F runtime contract: enrollment QR is fetched with `IpcClient::call_with_private`, validated via `PrivateFrame::kind()`/`enrollment_id()`/request binding and rendered from `payload().expose()` only on a trusted controlling terminal; `TotpRotateBegin` sends `current_code` for normal rotation and `recovery=true` with `confirm_recovery=true` and no current code for explicit recovery; recovery `warning` and `TotpList.clock_jump_warning` are displayed locally without secret leakage. TTY/stdin/echo/no-leak protections and feature-off rejection are preserved.
 
-Validation ran on `fwk394` (Rust 1.100.1 and 1.96.0, isolated `/tmp/mxcat-i29-*`, real locked dependencies, no Matrix credentials, STUN/TURN or live network services; `CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_PROFILE_TEST_DEBUG=0`, incremental off). Tests were run detached from a controlling terminal with stdin `/dev/null`, matching the documented command style; an initial invocation attached to a PTY waited on `/dev/tty` password prompts and was rerun (harness artifact, no code failure). Final code commit was `bda8058718f205fb38f02173486886e2c47e638e` (tree `97ff8efc2d2870821dc210160f67be6b7f641333`); the following documentation commit changes no code or tests.
+Validation ran on `fwk394` (Rust 1.100.1 and 1.96.0, isolated `/tmp/mxcat-i29-*`, real locked dependencies, no Matrix credentials, STUN/TURN or live network services; `CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_PROFILE_TEST_DEBUG=0`, incremental off). Tests were run detached from a controlling terminal with stdin `/dev/null`, matching the documented command style; an initial invocation attached to a PTY waited on `/dev/tty` password prompts and was rerun (harness artifact, no code failure). The I29 code commit was `bda8058718f205fb38f02173486886e2c47e638e` (tree `97ff8efc2d2870821dc210160f67be6b7f641333`); the I29 documentation commit changed no code or tests.
 
 | Check | Result |
 |---|---|
@@ -569,9 +569,9 @@ Fixture, matrix and metadata evidence (all generated under `/tmp/mxcat-i29/artif
 
 The CLI/runtime tests use synthetic fixtures only; no live Matrix, STUN/TURN, public network, real secrets, Android device or manual external authenticator was used.
 
-## 2FA W3G fixes validation (R9 follow-up)
+## 2FA W3G fixes validation (R9 follow-up, historical)
 
-Final code commit is `3a2648380d033945c60864777ebc6e0fc17c97a7` (tree `241082b289d74fe016291b982170a7bd40c239ee`, parent `33f2e54c2155685a72be6d557987467f5729b002`, base `1cc8e9aee1ba2f05dea8b74c408e8c6a969cdbe2` tree `dd6c9b999b1ca8fc309505c549d3ed73e047a3a8`). The following documentation-only commit changes only `docs/testing.md`; the code, tests, matrix JSON, CI and runtime-facing docs are in the code commits above. Validation ran on `fwk394` (Rust 1.100.1 and 1.96.0, 28 CPUs, isolated `/tmp/mxcat-2faw3g*`, detached from a controlling terminal with stdin `/dev/null`, `CARGO_PROFILE_TEST_DEBUG=0`, `CARGO_PROFILE_DEV_DEBUG=0`, incremental off, IPv6-disabled host so workspace runs used the explicit `--skip e15_local_bind_address_in_use_and_ipv6_only`).
+The W3G code commit is `3a2648380d033945c60864777ebc6e0fc17c97a7` (tree `241082b289d74fe016291b982170a7bd40c239ee`, parent `33f2e54c2155685a72be6d557987467f5729b002`, base `1cc8e9aee1ba2f05dea8b74c408e8c6a969cdbe2` tree `dd6c9b999b1ca8fc309505c549d3ed73e047a3a8`). This W3G evidence is retained as historical detail and is superseded by the 2FA-W3H final validation below; its binaries and matrix artifacts were built from `3a26483` tree `241082b2` and are not current-head artifacts. The W3G documentation-only commit changed only `docs/testing.md`; the code, tests, matrix JSON, CI and runtime-facing docs are in the W3G code commits above. W3G validation ran on `fwk394` (Rust 1.100.1 and 1.96.0, 28 CPUs, isolated `/tmp/mxcat-2faw3g*`, detached from a controlling terminal with stdin `/dev/null`, `CARGO_PROFILE_TEST_DEBUG=0`, `CARGO_PROFILE_DEV_DEBUG=0`, incremental off, IPv6-disabled host so workspace runs used the explicit `--skip e15_local_bind_address_in_use_and_ipv6_only`).
 
 Findings fixed in this workstream:
 
@@ -611,7 +611,7 @@ Findings fixed in this workstream:
 
 The new feature-gated tests explain the count changes: runtime `totp-v1` added 6 tests (243→249), CLI `totp-v1` added 2 (79→81), and workspace all-features added 8 (747→755). Default workspace/runtime/CLI counts (680/219/68) are unchanged because the new tests live in `totp-v1`-gated modules; no default-gate tests were added artificially. An initial WIP run during implementation failed a new challenge-freshness test because the test reused a challenge ID across a retry loop; the test was fixed before the final code commit, and the final validation above is clean.
 
-Rebuilt binaries from commit `3a26483` tree `241082b2` (debug, stored under `/tmp/mxcat-2faw3g/tools` on `fwk394`; no binaries are committed):
+W3G rebuilt binaries from commit `3a26483` tree `241082b2` (historical debug binaries stored under `/tmp/mxcat-2faw3g/tools` on `fwk394`; no binaries are committed):
 
 | Binary | SHA-256 | Bytes |
 |---|---|---|
@@ -620,14 +620,73 @@ Rebuilt binaries from commit `3a26483` tree `241082b2` (debug, stored under `/tm
 | `mxcat-totp` (`totp-v1`) | `003c68963d570b072a55cad1ad91cdb8cc7d09eed038037d531a93d8437d4997` | 207,347,592 |
 | `mxcat-all` (`--all-features`) | `ab5ede57b306ec85eeb0dec77703d39eaf9d248f831427180712fab2aa79c3c7` | 215,022,768 |
 
-Matrix provenance and results (artifacts under `/tmp/mxcat-2faw3g/artifacts` on `fwk394` and copied under `/tmp/alpaka-orchestration/mxcat-run/2FAW3G/artifacts/fwk/`):
+W3G matrix provenance and results (historical artifacts under `/tmp/mxcat-2faw3g/artifacts` on `fwk394` and copied under `/tmp/alpaka-orchestration/mxcat-run/2FAW3G/artifacts/fwk/`; not current-head artifacts):
 
 - `matrix-on.json`: binary `mxcat-all` SHA `ab5ede57...`, `binary_revision=3a2648380d033945c60864777ebc6e0fc17c97a7`, `binary_revision_tree=241082b289d74fe016291b982170a7bd40c239ee`, `workspace_revision` same, `binary_provenance.status=VERIFIED`; 14 total, 9 PASS (F01, F03, F04, F06, F07, F08, F09, F10, F13), 0 FAIL, 5 SKIP (F02 external manual Google Authenticator, F05 positive interactive echo-off/matrix path, F11 live Matrix/shell/panic capture, F12 runtime browser takeover harness, F14 Android; each with its recorded reason).
 - `matrix-off.json`: binary `mxcat-default` SHA `1c240b9e...`, same explicit revision/tree, `binary_provenance.status=VERIFIED`; 14 total, 1 PASS (F01), 0 FAIL, 13 SKIP (feature-on runtime/CLI evidence not claimed for the default build).
 - `matrix-provenance-mismatch.json`: deliberate wrong SHA produced status `FAIL`, `binary_provenance.status=MISMATCH`, `sha256_matches=false`, exit 2, and did not run matrix evaluation.
-- No stale `1cc8e9a`/`514513...` binary provenance is claimed: those earlier I29 artifacts remain outside the repository as historical evidence only.
+- No stale `1cc8e9a`/`514513...` binary provenance is claimed: those earlier I29 artifacts remain outside the repository as historical evidence only; current-head validation is recorded in the 2FA-W3H section below.
 
 Residual gaps/SKIPs: F02/F05/F11/F12/F14 remain explicit SKIPs as above; `e15_local_bind_address_in_use_and_ipv6_only` is the documented `fwk394` IPv6-disabled environment skip; the keyring tests use the deterministic fake keyring backend/daemon rather than a live Secret Service daemon; the persistence-failure rotation test is skipped when run as root; live Matrix/TURN/OAuth/Android behavior is not re-exercised.
+
+## 2FA W3H fixes validation (R9b follow-up)
+
+Final code commit is `ffb2f5a6a8411aff138453db3fb5e7a2bc93e44a` (tree `4e26255dfdf97261bef9c6a4f643ee4e9c2495e3`, parent `c5cafe4b1834ca37c5dfe850eb9582b31a13e3d2` tree `caea200fcf751c3dd3489f42d0cf336995f941b1`). The following documentation-only commit changes only `docs/testing.md`; the code, tests, matrix runner, CI, matrix JSON and runtime-facing docs are in the final code commit. Validation ran on `fwk394` (Rust 1.100.1 and 1.96.0, 28 CPUs, isolated `/tmp/mxcat-2faw3h*`, detached from a controlling terminal with stdin `/dev/null`, `CARGO_PROFILE_TEST_DEBUG=0`, `CARGO_PROFILE_DEV_DEBUG=0`, incremental off, IPv6-disabled host so workspace runs used the explicit `--skip e15_local_bind_address_in_use_and_ipv6_only`). The host user is non-root, so the permission-injected failure tests executed; no test failures or flakes occurred. An initial WIP targeted invocation used a stale module path and matched zero tests; it was corrected and the full final validation above includes the targeted and package runs.
+
+Findings fixed in this workstream:
+
+- **Transactional vault and external anchor commit (R9b MEDIUM):** `VaultStore::rollback_data_generation` restores the previous encrypted envelope and marker (or removes a generation-1 artifact and marker when no prior data existed), `commit_data_locked` reads the wrapped-key generation before storing data and rolls back the vault artifact when the external anchor write fails, and `load_data_locked` recovers a one-generation stale anchor left by an interrupted commit by rolling back the unanchored generation while keeping other anchor mismatches fail-closed. New tests: `rollback_data_generation_restores_previous_or_removes_first` (vault unit/integration), `anchor_write_failed_rotate_confirm_rolls_back_and_preserves_old_generation` (permission-injected anchor-directory write failure after the vault commit; asserts `Storage` error, unchanged anchor bytes, preserved pending seed, old code accepted, staged new seed rejected, binding and policy generation unchanged, profile generation 1), and `stale_anchor_recovery_rolls_back_unanchored_generation` (restores the older anchor after a successful rotation, unlocks a fresh service, and asserts old generation/binding recovered with new seed rejected). F03 scope in `docs/2fa.md` and `tests/2fa/f01-f14-matrix.json` now records these tests and the permission-injected non-root scope.
+- **Matrix binary provenance (R9b LOW):** `tests/2fa/run_matrix.py` now appends explicit reasons and returns `MISMATCH`/exit 2 when the supplied binary revision or tree differs from the workspace revision/tree, in addition to SHA and revision/tree consistency checks. `tests/2fa/provenance_selftest.py` exercises four cases (matching verification, old revision/tree with matching SHA rejected, workspace tree mismatch rejected, workspace revision mismatch rejected) and is wired into the `totp-v1-leak-scan` CI job. Validation also reproduced the old-revision case end-to-end with revision `c5cafe4b...`/tree `caea200f...` and the current binary SHA, producing `FAIL`/`MISMATCH`, `sha256_matches=true`, `revision_matches_workspace=false`, `tree_matches_workspace=false`, and both workspace mismatch reasons; the deliberate wrong-SHA case remains exit 2 `MISMATCH`.
+- **Documentation scope (R9b LOW):** `docs/release.md` now states that runtime/CLI TOTP enrollment and enforcement are implemented behind the optional non-default `totp-v1` feature and are not enabled in the default release binary; `CONTRIBUTING.md` scopes the absent keyring backend to the Matrix profile store and documents the optional Linux-only default-off `mxcat-totp` keyring feature gated out of Android; `docs/authentication.md` includes anchor-write failure and stale-anchor recovery in rotation failure preservation.
+
+`fwk394` validation results (all rc=0, no flakes in the final run):
+
+| Check | Result |
+|---|---|
+| `cargo test --workspace --locked -- --skip e15...` | passed; 681 passed, 0 failed, 5 ignored; 113 s |
+| `cargo test --workspace --all-features --locked -- --skip e15...` | passed; 758 passed, 0 failed, 8 ignored; 117 s |
+| `cargo test -p mxcat-runtime --locked` | passed; 219 passed, 0 failed, 1 ignored; 101 s |
+| `cargo test -p mxcat-runtime --features totp-v1 --locked` | passed; 251 passed, 0 failed, 1 ignored; 50 s |
+| `cargo test -p mxcat-runtime --features totp-v1,local-signaling,webrtc-backend --locked` | passed; 267 passed, 0 failed, 4 ignored; 106 s |
+| `cargo test -p mxcat-runtime --all-features --locked` | passed; 267 passed, 0 failed, 4 ignored; 33 s |
+| `cargo test -p mxcat-cli --features totp-v1 --locked` | passed; 81 passed, 0 failed; 86 s |
+| `cargo test -p mxcat-cli --all-features --locked` | passed; 85 passed, 0 failed; 68 s |
+| `cargo test -p mxcat-totp --all-features --locked` | passed; 48 passed, 0 failed; 15 s |
+| Targeted runtime unit/integration tests | passed; `totp::manager::tests::` 23 passed; `totp_ipc`/`totp_handshake`/`totp_runtime_e2e`/`totp_off` 11 passed; new anchor-failure and stale-recovery tests 1 passed each; vault rollback test 1 passed |
+| `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` | passed; 20 s warm (pre-existing manifest warning only) |
+| `cargo fmt --all -- --check` | passed; 2 s |
+| `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked` | passed; 54 s |
+| `reuse lint` | passed; 349/349 files MPL-2.0, 0 read errors |
+| `cargo deny check` (root and `fuzz/`) | passed; advisories/bans/licenses/sources ok (fuzz showed the existing unused Zlib allowance warning); 1 s / 1 s |
+| `bash scripts/check-docs.sh` | passed; 23 Markdown files, 33 metadata files |
+| gitleaks 8.30.1 `dir --no-banner --redact --exit-code 1 .` | passed; 0 leaks, ~7.11 MB scanned, 1 s |
+| `cargo +1.96.0 check --workspace --all-features --locked` | passed; 72 s fresh `/tmp/mxcat-2faw3h/target-196` |
+| Android/default/host metadata | passed; metadata gates PASS at 448/488/527 unique-name package counts (Android all-features, host default, host all-features); required TOTP dependencies present and `keyring`, `zbus`, `secret-service`, `zbus-secret-service-keyring-store`, `mdns-sd` absent on Android; default host metadata has no `keyring`; host all-features has `keyring`/`zbus`/`mdns-sd` |
+| fixtures and leak checks | passed; `totp_fixture_selftest.py` 81/81, `policy_fixture_selftest.py` 44/44, `runbook_fixture_selftest.py` 18/18, `provenance_selftest.py` 4/4, `private_input_harness.py` 19/19 with feature-on and default binary probes PASS, `leak-scan.py --self-test --repo-check` PASS 0 findings, generator dry-run/actual and cleanup PASS, artifact leak scan 0 findings, `features.py --check-default-off` PASS (`totp-v1` present/default-off, `device-v1` default, local-signaling and keyring features present) |
+| `git diff --check` / `git status --porcelain` | passed / clean; no flakes in the final validation run |
+
+The count changes match the new tests: default workspace 680→681 and `mxcat-totp` all-features 47→48 from the new vault rollback test; runtime `totp-v1` 249→251, combo/all 265→267 from the two feature-gated runtime tests; workspace all-features 755→758. Default runtime (219) and CLI counts are unchanged; CLI default tests are included in the workspace default run. All R8/R9/R9b invariants (vault fallback, forged READY rejection, rotation recovery, monotonic clocks, external anchor, private QR IPC, pending purge, feature-off/local rejection, cooldown thresholds, local-signaling features, T13-T30) passed via the suites above.
+
+Rebuilt binaries from final code commit `ffb2f5a` tree `4e26255` (debug, stored under `/tmp/mxcat-2faw3h/tools` on `fwk394`; no binaries are committed):
+
+| Binary | SHA-256 | Bytes |
+|---|---|---|
+| `mxcat-default` | `1c240b9ed1f5f12ca61ccdf67f939a51070ec115bd145dc4d9bcd3551cb43933` | 194,432,424 |
+| `mxcat-feature` (`local-signaling`) | `aa8df0407b2e4a1b080ee6ee539d4d25baf4e144143cb354d74bd1211bfdf1dd` | 202,099,296 |
+| `mxcat-totp` (`totp-v1`) | `e4b2d18f244a30ebcde8a13af86946e7278a705ff8219e9328bb1ab1990b0c0a` | 207,358,752 |
+| `mxcat-all` (`--all-features`) | `1f1ee85f09f2ff7a87f4c00eb055aae03d12853348d3de7ba40f32a0c54122f3` | 215,034,032 |
+
+The default and `local-signaling` binaries keep the same SHA-256 as W3G because the changed TOTP code is feature-gated out of those builds; both were rebuilt from the W3H final code head and their provenance records the W3H revision/tree. The `totp-v1` and all-features binaries changed from the W3G hashes as expected.
+
+Matrix provenance and results (artifacts under `/tmp/mxcat-2faw3h/artifacts` on `fwk394` and copied under `/tmp/alpaka-orchestration/mxcat-run/2FAW3H/artifacts/fwk/`):
+
+- `matrix-on.json`: binary `mxcat-all` SHA `1f1ee85f...`, `binary_revision=ffb2f5a6a8411aff138453db3fb5e7a2bc93e44a`, `binary_revision_tree=4e26255dfdf97261bef9c6a4f643ee4e9c2495e3`, `workspace_revision`/tree same, `binary_provenance.status=VERIFIED`; 14 total, 9 PASS (F01, F03, F04, F06, F07, F08, F09, F10, F13), 0 FAIL, 5 SKIP (F02 external manual Google Authenticator, F05 positive interactive echo-off/matrix path, F11 live Matrix/shell/panic capture, F12 runtime browser takeover harness, F14 Android; each with its recorded reason).
+- `matrix-off.json`: binary `mxcat-default` SHA `1c240b9e...`, same explicit W3H revision/tree, `binary_provenance.status=VERIFIED`; 14 total, 1 PASS (F01), 0 FAIL, 13 SKIP (feature-on runtime/CLI evidence not claimed for the default build).
+- `matrix-provenance-mismatch.json`: deliberate wrong SHA produced status `FAIL`, `binary_provenance.status=MISMATCH`, `sha256_matches=false`, exit 2, and did not run matrix evaluation.
+- `matrix-provenance-old-revision.json`: old revision `c5cafe4b...`/tree `caea200f...` with matching current binary SHA produced status `FAIL`, `binary_provenance.status=MISMATCH`, `sha256_matches=true`, `revision_matches_workspace=false`, `tree_matches_workspace=false`, explicit revision/tree workspace mismatch reasons, exit 2, and did not run matrix evaluation.
+- No stale W3G/I29 hashes are claimed as current: W3G and earlier artifacts remain historical outside the repository; W3H artifacts were regenerated from the final head.
+
+Residual gaps/SKIPs: F02/F05/F11/F12/F14 remain explicit SKIPs as above; `e15_local_bind_address_in_use_and_ipv6_only` is the documented `fwk394` IPv6-disabled environment skip; the anchor-write-failure and vault-root persistence-failure tests skip when run as root but executed on non-root `fwk394`; stale-anchor crash recovery is simulated by restoring an older anchor after a committed rotation rather than inducing real power loss; the keyring tests use the deterministic fake keyring backend/daemon rather than a live Secret Service daemon; live Matrix/TURN/OAuth/Android behavior is not re-exercised; no PR/main/release artifact was created.
 
 ## Live Matrix and TURN relay test evidence
 
