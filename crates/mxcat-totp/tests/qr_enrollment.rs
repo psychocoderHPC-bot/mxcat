@@ -1,0 +1,148 @@
+// SPDX-FileCopyrightText: 2026 mxcat contributors
+// SPDX-License-Identifier: MPL-2.0
+
+//! Synthetic enrollment URI and in-memory QR decode tests.
+//!
+//! The fixed seed is a clearly synthetic test-only value.
+
+use mxcat_totp::{DEFAULT_ISSUER, OtpAuthUri, TerminalQr, TotpError, TotpSeed};
+
+const TEST_SEED: [u8; 20] = *b"12345678901234567890";
+
+fn dark_char(ch: char, top: bool) -> bool {
+    match (ch, top) {
+        (' ', _) => false,
+        ('█', _) => true,
+        ('▀', true) => true,
+        ('▀', false) => false,
+        ('▄', true) => false,
+        ('▄', false) => true,
+        _ => panic!("unexpected QR character"),
+    }
+}
+
+fn decode_terminal_qr(qr: &TerminalQr) -> String {
+    let lines: Vec<&str> = qr.as_str().lines().collect();
+    assert!(!lines.is_empty(), "QR rendering has lines");
+    let width = lines[0].chars().count();
+    assert!(width > 0, "QR rendering has width");
+    for line in &lines {
+        assert_eq!(line.chars().count(), width, "QR lines are rectangular");
+    }
+    let height = lines.len() * 2;
+    let scale = 4usize;
+    let mut image =
+        rqrr::PreparedImage::prepare_from_greyscale(width * scale, height * scale, |x, y| {
+            let module_x = x / scale;
+            let pixel_y = y / scale;
+            let line_index = pixel_y / 2;
+            let top = pixel_y.is_multiple_of(2);
+            let ch = lines[line_index]
+                .chars()
+                .nth(module_x)
+                .expect("module inside line");
+            if dark_char(ch, top) { 0 } else { 255 }
+        });
+    let grids = image.detect_grids();
+    assert_eq!(grids.len(), 1, "one QR grid detected");
+    let (_meta, content) = grids[0].decode().expect("synthetic QR decodes");
+    content
+}
+
+#[test]
+fn synthetic_qr_decodes_to_expected_uri() {
+    let seed = TotpSeed::from_bytes(TEST_SEED);
+    let uri = seed
+        .otpauth_uri(DEFAULT_ISSUER, "WORK-opencode")
+        .expect("synthetic URI");
+    let qr = uri.render_terminal_qr().expect("synthetic QR");
+
+    let secret_b32 = data_encoding::BASE32_NOPAD.encode(&TEST_SEED);
+    let expected = format!(
+        "otpauth://totp/mxcat:WORK-opencode?secret={secret_b32}&issuer=mxcat&algorithm=SHA1&digits=6&period=30"
+    );
+    let decoded = decode_terminal_qr(&qr);
+    assert!(
+        decoded == expected,
+        "decoded QR payload does not match canonical otpauth URI"
+    );
+    assert!(qr.as_str().contains('█'), "terminal QR uses block glyphs");
+    assert!(qr.as_str().lines().count() > 10, "terminal QR has rows");
+}
+
+#[test]
+fn synthetic_qr_special_label_percent_encoding() {
+    let seed = TotpSeed::from_bytes(TEST_SEED);
+    let uri = seed
+        .otpauth_uri("mx cat", "WORK op/é%")
+        .expect("special label URI");
+    let qr = uri.render_terminal_qr().expect("QR");
+    let decoded = decode_terminal_qr(&qr);
+    let secret_b32 = data_encoding::BASE32_NOPAD.encode(&TEST_SEED);
+    let expected = format!(
+        "otpauth://totp/mx%20cat:WORK%20op%2F%C3%A9%25?secret={secret_b32}&issuer=mx%20cat&algorithm=SHA1&digits=6&period=30"
+    );
+    assert!(
+        decoded == expected,
+        "label components are percent-encoded separately"
+    );
+}
+
+#[test]
+fn invalid_labels_are_rejected() {
+    let seed = TotpSeed::from_bytes(TEST_SEED);
+    for (issuer, account) in [
+        ("", "label"),
+        ("mxcat", ""),
+        ("mx:cat", "label"),
+        ("mxcat", "account:name"),
+        ("mxcat", "bad\nlabel"),
+        ("mxcat\n", "label"),
+    ] {
+        assert!(
+            seed.otpauth_uri(issuer, account).is_err(),
+            "label should be rejected"
+        );
+    }
+    let long_account = "a".repeat(257);
+    assert!(seed.otpauth_uri("mxcat", &long_account).is_err());
+    let long_issuer = "i".repeat(129);
+    assert!(seed.otpauth_uri(&long_issuer, "label").is_err());
+}
+
+#[test]
+fn secret_bearing_types_redact_debug() {
+    let seed = TotpSeed::from_bytes(TEST_SEED);
+    let uri: OtpAuthUri = seed.otpauth_uri("mxcat", "WORK-opencode").expect("URI");
+    let qr = uri.render_terminal_qr().expect("QR");
+    let secret_b32 = data_encoding::BASE32_NOPAD.encode(&TEST_SEED);
+    for text in [format!("{seed:?}"), format!("{uri:?}"), format!("{qr:?}")] {
+        assert!(!text.contains(&secret_b32));
+        assert!(!text.contains("otpauth"));
+        assert!(text.contains("REDACTED"));
+    }
+}
+
+#[test]
+fn malformed_inputs_do_not_panic() {
+    assert_eq!(
+        TotpSeed::from_bytes(TEST_SEED).verify_str("000000", 0),
+        Err(TotpError::InvalidWallTime)
+    );
+    assert!(
+        TotpSeed::from_bytes(TEST_SEED)
+            .verify_str("000000", 59)
+            .is_err()
+    );
+}
+
+#[test]
+fn terminal_qr_write_to_matches_text() {
+    let seed = TotpSeed::from_bytes(TEST_SEED);
+    let qr = seed
+        .enrollment_terminal_qr("mxcat", "WORK-opencode")
+        .expect("QR");
+    let mut output = Vec::new();
+    qr.write_to(&mut output).expect("write QR");
+    assert_eq!(output, qr.as_str().as_bytes());
+}
