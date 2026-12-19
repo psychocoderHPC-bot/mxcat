@@ -262,18 +262,27 @@ impl fmt::Debug for TotpConnectionId {
 ///
 /// Leading zeros are preserved and `Debug`/`Display` never reveal the value.
 #[derive(Clone, PartialEq, Eq, Hash)]
-pub struct TotpCode(String);
+pub struct TotpCode([u8; TOTP_CODE_DIGITS]);
+
+impl Drop for TotpCode {
+    fn drop(&mut self) {
+        self.0.fill(0);
+    }
+}
 
 impl TotpCode {
     /// Parse exactly six ASCII digits. Spaces, signs, Unicode digits, extra
     /// bytes and short input are rejected.
     pub fn parse(value: &str) -> CoreResult<Self> {
-        if value.len() != TOTP_CODE_DIGITS || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        let bytes = value.as_bytes();
+        if bytes.len() != TOTP_CODE_DIGITS || !bytes.iter().all(|byte| byte.is_ascii_digit()) {
             return Err(CoreError::invalid_spec(
                 "TOTP code must be exactly six ASCII digits",
             ));
         }
-        Ok(Self(value.to_owned()))
+        let mut digits = [0u8; TOTP_CODE_DIGITS];
+        digits.copy_from_slice(bytes);
+        Ok(Self(digits))
     }
 
     /// Alias for [`Self::parse`].
@@ -283,7 +292,7 @@ impl TotpCode {
 
     /// Revalidate the stored code.
     pub fn validate(&self) -> CoreResult<()> {
-        if self.0.len() != TOTP_CODE_DIGITS || !self.0.bytes().all(|b| b.is_ascii_digit()) {
+        if !self.0.iter().all(|byte| byte.is_ascii_digit()) {
             return Err(CoreError::invalid_spec(
                 "TOTP code must be exactly six ASCII digits",
             ));
@@ -296,7 +305,7 @@ impl TotpCode {
     /// Callers must not log, persist in diagnostics, or include this value in
     /// peer-facing messages.
     pub fn expose(&self) -> &str {
-        &self.0
+        std::str::from_utf8(&self.0).expect("TOTP digits are ASCII")
     }
 }
 

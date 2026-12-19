@@ -300,6 +300,7 @@ impl ControlMessage {
         if bytes.is_empty() || bytes.len() > MAX_CONTROL_FRAME_BYTES {
             return Err(ControlError::Malformed);
         }
+        crate::strict_json::reject_duplicate_keys(bytes).map_err(|()| ControlError::InvalidJson)?;
         let value: serde_json::Value =
             serde_json::from_slice(bytes).map_err(|_| ControlError::InvalidJson)?;
         let object = value.as_object().ok_or(ControlError::InvalidJson)?;
@@ -764,5 +765,30 @@ mod tests {
         );
         let proto_session = ProtoSessionId::new(session().as_str()).expect("proto session");
         assert_eq!(proto_session.as_str(), session().as_str());
+    }
+
+    #[test]
+    fn duplicate_json_keys_are_rejected_in_control_frames() {
+        let duplicate_hello = format!(
+            r#"{{"v":1,"type":"HELLO","session":"{}","instance":"{}","method":"device-v1","method":"device-v1","max_streams":1,"initial_receive_credit":1}}"#,
+            session(),
+            super::super::proto::generation_instance(Generation::new(1).unwrap())
+        );
+        assert_eq!(
+            ControlMessage::decode(duplicate_hello.as_bytes()),
+            Err(ControlError::InvalidJson)
+        );
+        let duplicate_auth = format!(
+            r#"{{"v":1,"type":"AUTH_RESPONSE","session":"{}","challenge":"{}","code":"000123","code":"000123"}}"#,
+            session(),
+            challenge()
+        );
+        assert!(ControlMessage::decode(duplicate_auth.as_bytes()).is_err());
+        let duplicate_nested = format!(
+            r#"{{"v":1,"type":"HELLO","session":"{}","instance":"{}","method":"device-v1","max_streams":1,"initial_receive_credit":1,"extra":{{"a":1,"a":2}}}}"#,
+            session(),
+            super::super::proto::generation_instance(Generation::new(1).unwrap())
+        );
+        assert!(ControlMessage::decode(duplicate_nested.as_bytes()).is_err());
     }
 }

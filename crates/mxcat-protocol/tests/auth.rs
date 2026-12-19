@@ -251,3 +251,28 @@ fn auth_control_frame_is_capped_at_one_kib_and_control_ceiling_is_16k() {
     assert!(oversized.len() >= 1025);
     assert!(AuthMessage::from_json_str(&oversized).is_err());
 }
+
+#[test]
+fn duplicate_json_keys_are_rejected_in_auth_frames() {
+    use mxcat_protocol::{AuthMessage, ChallengeId, SessionId};
+    let session = SessionId::new(&"11".repeat(16)).unwrap();
+    let challenge = ChallengeId::new(&"22".repeat(16)).unwrap();
+    let duplicate_challenge = format!(
+        r#"{{"type":"AUTH_CHALLENGE","v":1,"session":"{}","challenge":"{}","method":"totp-v1","method":"totp-v1","remaining_ms":1000}}"#,
+        session.as_str(),
+        challenge.as_str()
+    );
+    assert!(AuthMessage::decode(duplicate_challenge.as_bytes()).is_err());
+    let duplicate_response = format!(
+        r#"{{"type":"AUTH_RESPONSE","v":1,"session":"{}","challenge":"{}","code":"123456","code":"123456"}}"#,
+        session.as_str(),
+        challenge.as_str()
+    );
+    assert!(AuthMessage::decode(duplicate_response.as_bytes()).is_err());
+    let nested = format!(
+        r#"{{"type":"AUTH_DENIED","v":1,"session":"{}","challenge":"{}","extra":{{"a":1,"a":2}}}}"#,
+        session.as_str(),
+        challenge.as_str()
+    );
+    assert!(AuthMessage::decode(nested.as_bytes()).is_err());
+}

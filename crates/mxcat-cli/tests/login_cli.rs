@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use common::*;
 use mxcat_runtime::{
-    IpcRequest, IpcResponse, IpcResult, RequestFrame, ResponseFrame, encode_frame, read_frame_bytes,
+    IpcRequest, IpcResponse, IpcResult, ResponseFrame, encode_frame, read_frame_bytes,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::task::JoinHandle;
@@ -80,7 +80,7 @@ fn spawn_fake_login_server(
                         Ok(body) => body,
                         Err(_) => break,
                     };
-                    let Ok(frame) = serde_json::from_slice::<RequestFrame>(&body) else {
+                    let Ok(frame) = mxcat_runtime::decode_client_request_frame(&body) else {
                         break;
                     };
                     let response = match frame.request {

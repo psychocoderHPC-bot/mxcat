@@ -413,7 +413,9 @@ async fn delegated_enrollment_request_approve_deny() {
         })
         .await
         .unwrap();
-    assert!(matches!(requested, IpcResult::AccessRequested { .. }));
+    let IpcResult::AccessRequested { request, .. } = requested else {
+        panic!("expected AccessRequested");
+    };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     let first_request = loop {
         if let IpcResult::Approvals { requests } =
@@ -428,6 +430,7 @@ async fn delegated_enrollment_request_approve_deny() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
+    assert_eq!(first_request.request, request);
     assert_eq!(first_request.device, "CONNECTOR1");
     assert!(first_request.expires_in_ms.is_some());
     listener_client

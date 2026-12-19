@@ -488,3 +488,49 @@ fn privacy_doctor_and_approval_ipc_contract_fields() {
     assert_eq!(doctor_json["isolation_mode"], "standard");
     assert_eq!(doctor_json["token_mode"], "broad_oauth_client_scope");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn generic_json_secret_requests_are_rejected_by_the_daemon() {
+    let env = TestEnv::new();
+    let paths = env.paths("default");
+    let config = DaemonConfig::new(paths.clone())
+        .unwrap()
+        .with_peer_uid_source(std::sync::Arc::new(FixedPeerUid(
+            mxcat_runtime::current_uid().unwrap(),
+        )));
+    let engine = std::sync::Arc::new(MockEngine::new());
+    let store = env.store(&paths);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let handle = spawn_daemon(config, engine, store, cancel.clone()).await;
+    let _client = ready_client(&paths).await;
+
+    for (id, body) in [
+        (
+            "json-login-no-passphrase",
+            r#"{"protocol":1,"id":"json-login-no-passphrase","required_features":["login.device-code.v1"],"request":{"op":"login","user":"@you:example.org"}}"#,
+        ),
+        (
+            "json-login-inline-passphrase",
+            r#"{"protocol":1,"id":"json-login-inline-passphrase","required_features":["login.device-code.v1"],"request":{"op":"login","user":"@you:example.org","passphrase":"SYNTHETIC-PASSPHRASE"}}"#,
+        ),
+        (
+            "json-totp-code",
+            r#"{"protocol":1,"id":"json-totp-code","required_features":["authz.totp-v1"],"request":{"op":"totp_verify","name":"work","code":"012345"}}"#,
+        ),
+    ] {
+        let mut stream = UnixStream::connect(&paths.socket_path).await.unwrap();
+        write_frame_body(&mut stream, body.as_bytes())
+            .await
+            .unwrap();
+        let response_body = read_frame_bytes(&mut stream).await.unwrap();
+        let text = String::from_utf8_lossy(&response_body);
+        assert!(
+            text.contains("INVALID_REQUEST") || text.contains("MALFORMED_FRAME"),
+            "request {id} was not rejected: {text}"
+        );
+        assert!(!text.contains("SYNTHETIC-PASSPHRASE"));
+        assert!(!text.contains("012345"));
+    }
+    cancel.cancel();
+    let _ = handle.await;
+}

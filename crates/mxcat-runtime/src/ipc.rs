@@ -26,6 +26,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
 
 use crate::local_signaling::{
     FEATURE_LOCAL_SIGNALING_V1, LocalConnectRequest, LocalListenRequest, LocalSignalingSpecWire,
@@ -556,8 +557,9 @@ pub enum IpcRequest {
         /// Optional HTTPS homeserver URL.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         homeserver: Option<String>,
-        /// Optional profile store passphrase sent only over peer-verified local IPC.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        /// Optional profile store passphrase; transported only in the private
+        /// non-JSON client request frame, never in JSON.
+        #[serde(skip)]
         passphrase: Option<SecretText>,
         /// Request strict server-enforced isolation; refuse a general broad-scope token.
         #[serde(default, skip_serializing_if = "is_false")]
@@ -575,7 +577,9 @@ pub enum IpcRequest {
     },
     /// Unlock a locked profile store and restore the stored session.
     Unlock {
-        /// Profile store passphrase sent only over peer-verified local IPC.
+        /// Profile store passphrase; transported only in the private non-JSON
+        /// client request frame, never in JSON.
+        #[serde(skip)]
         passphrase: SecretText,
     },
     /// List own devices and approval state.
@@ -755,7 +759,8 @@ pub enum IpcRequest {
         enrollment_id: String,
         /// Single-flow nonce.
         nonce: String,
-        /// Six-digit code from the trusted terminal input path.
+        /// Six-digit code from the trusted terminal input path; private frame only.
+        #[serde(skip)]
         code: SecretText,
     },
     /// List local TOTP profiles, bindings and vault state.
@@ -764,7 +769,8 @@ pub enum IpcRequest {
     TotpVerify {
         /// Profile/factor name.
         name: String,
-        /// Six-digit code.
+        /// Six-digit code; private frame only.
+        #[serde(skip)]
         code: SecretText,
     },
     /// Stage a rotation or explicit local loss-of-authenticator recovery.
@@ -777,8 +783,8 @@ pub enum IpcRequest {
         /// Optional authenticator account label.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         account: Option<String>,
-        /// Current authenticator code required for normal rotation.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        /// Current authenticator code required for normal rotation; private frame only.
+        #[serde(skip)]
         current_code: Option<SecretText>,
         /// Whether this is explicit local recovery requiring reauthentication.
         #[serde(default, skip_serializing_if = "is_false")]
@@ -786,8 +792,8 @@ pub enum IpcRequest {
         /// Explicit acknowledgement of the loss-of-authenticator recovery warning.
         #[serde(default, skip_serializing_if = "is_false")]
         confirm_recovery: bool,
-        /// Vault passphrase reauthentication for local administration.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        /// Vault passphrase reauthentication for local administration; private frame only.
+        #[serde(skip)]
         reauth: Option<SecretText>,
     },
     /// Confirm a staged rotation with a code from the new credential.
@@ -796,14 +802,16 @@ pub enum IpcRequest {
         enrollment_id: String,
         /// Single-flow nonce.
         nonce: String,
-        /// Six-digit code from the new credential.
+        /// Six-digit code from the new credential; private frame only.
+        #[serde(skip)]
         code: SecretText,
     },
     /// Remove an unbound profile with a current code and confirmation.
     TotpRemove {
         /// Profile/factor name.
         name: String,
-        /// Current six-digit code.
+        /// Current six-digit code; private frame only.
+        #[serde(skip)]
         code: SecretText,
         /// Explicit local confirmation.
         confirmed: bool,
@@ -815,8 +823,8 @@ pub enum IpcRequest {
         /// Factor/profile name.
         factor: String,
         /// Optional vault passphrase reauthentication for local administration;
-        /// omitted when OS-keyring reauthentication is used.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        /// private frame only.
+        #[serde(skip)]
         reauth: Option<SecretText>,
     },
     /// Explicitly unbind a service policy on a stopped service.
@@ -824,8 +832,8 @@ pub enum IpcRequest {
         /// Service name.
         service: String,
         /// Optional vault passphrase reauthentication for local administration;
-        /// omitted when OS-keyring reauthentication is used.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        /// private frame only.
+        #[serde(skip)]
         reauth: Option<SecretText>,
         /// Explicit local confirmation.
         confirmed: bool,
@@ -836,7 +844,8 @@ pub enum IpcRequest {
         job: String,
         /// Single prompt nonce from the `totp_challenge` event.
         nonce: String,
-        /// Six-digit code from TTY or explicit stdin.
+        /// Six-digit code from TTY or explicit stdin; private frame only.
+        #[serde(skip)]
         code: SecretText,
     },
     /// Cancel all profile jobs and drop unlocked vault keys.
@@ -854,6 +863,25 @@ pub enum IpcRequest {
 }
 
 impl IpcRequest {
+    /// Whether this request carries a secret (passphrase, TOTP code or
+    /// reauthentication value) and therefore must travel only in the private
+    /// non-JSON client request frame.
+    pub fn requires_private_transport(&self) -> bool {
+        matches!(
+            self,
+            Self::Login { .. }
+                | Self::Unlock { .. }
+                | Self::TotpInitConfirm { .. }
+                | Self::TotpVerify { .. }
+                | Self::TotpRotateBegin { .. }
+                | Self::TotpRotateConfirm { .. }
+                | Self::TotpRemove { .. }
+                | Self::TotpBind { .. }
+                | Self::TotpUnbind { .. }
+                | Self::TotpRespond { .. }
+        )
+    }
+
     /// Capability features the sender must list for this request to execute.
     pub fn mandatory_features(&self) -> Vec<String> {
         match self {
@@ -1188,6 +1216,401 @@ fn validate_login_id(login_id: &str) -> Result<(), IpcError> {
         return Err(IpcError::invalid_request("invalid login id"));
     }
     Ok(())
+}
+
+/// Magic prefix identifying a non-JSON private client request frame body.
+pub const PRIVATE_REQUEST_MAGIC: &[u8; 8] = b"MXCATCV1";
+const PRIVATE_REQUEST_KIND_SECRET: u8 = 1;
+
+/// Non-JSON private client request carrying passphrases and TOTP codes.
+///
+/// The encoded body uses the normal 4-byte length prefix and this crate's
+/// binary layout. Secret bytes never pass through JSON, `Serialize` output,
+/// logs or `Debug`. The request ID binds the frame to one IPC call on this
+/// connection; nonce/job metadata is retained in the request and validated by
+/// the runtime against the owning connection and pending flow.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PrivateRequestFrame {
+    request_id: RequestId,
+    request: IpcRequest,
+}
+
+impl fmt::Debug for PrivateRequestFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PrivateRequestFrame")
+            .field("request_id", &self.request_id)
+            .field("request", &self.request)
+            .finish()
+    }
+}
+
+impl PrivateRequestFrame {
+    /// Build a private request frame bound to one request ID.
+    ///
+    /// # Errors
+    ///
+    /// Rejects requests that do not require private secret transport.
+    pub fn new(request_id: RequestId, request: IpcRequest) -> Result<Self, IpcError> {
+        if !request.requires_private_transport() {
+            return Err(IpcError::invalid_request(
+                "request does not require the private client frame",
+            ));
+        }
+        Ok(Self {
+            request_id,
+            request,
+        })
+    }
+
+    /// Request ID bound to this frame.
+    pub fn request_id(&self) -> &RequestId {
+        &self.request_id
+    }
+
+    /// Secret-bearing request carried by this frame.
+    pub fn request(&self) -> &IpcRequest {
+        &self.request
+    }
+
+    /// Consume the frame into its parts.
+    pub fn into_parts(self) -> (RequestId, IpcRequest) {
+        (self.request_id, self.request)
+    }
+
+    /// Encode the binary body with zeroizing storage.
+    pub fn encode_body(&self) -> Result<Zeroizing<Vec<u8>>, IpcError> {
+        let request_id = self.request_id.as_str().as_bytes();
+        let request_len = u16::try_from(request_id.len())
+            .map_err(|_| IpcError::invalid_request("private frame request id too long"))?;
+        let mut body = Zeroizing::new(Vec::with_capacity(256));
+        body.extend_from_slice(PRIVATE_REQUEST_MAGIC);
+        body.extend_from_slice(&IPC_PROTOCOL_VERSION.to_be_bytes());
+        body.push(PRIVATE_REQUEST_KIND_SECRET);
+        body.extend_from_slice(&request_len.to_be_bytes());
+        body.extend_from_slice(request_id);
+        match &self.request {
+            IpcRequest::Login {
+                user,
+                homeserver,
+                passphrase,
+                strict_isolation,
+            } => {
+                body.push(1);
+                put_str(&mut body, user, 512)?;
+                put_opt_str(&mut body, homeserver.as_deref(), 1024)?;
+                put_opt_secret(&mut body, passphrase.as_ref(), 1024)?;
+                body.push(u8::from(*strict_isolation));
+            }
+            IpcRequest::Unlock { passphrase } => {
+                body.push(2);
+                put_secret(&mut body, passphrase, 1024)?;
+            }
+            IpcRequest::TotpInitConfirm {
+                enrollment_id,
+                nonce,
+                code,
+            } => {
+                body.push(3);
+                put_str(&mut body, enrollment_id, 64)?;
+                put_str(&mut body, nonce, 64)?;
+                put_secret(&mut body, code, 16)?;
+            }
+            IpcRequest::TotpVerify { name, code } => {
+                body.push(4);
+                put_str(&mut body, name, 256)?;
+                put_secret(&mut body, code, 16)?;
+            }
+            IpcRequest::TotpRotateBegin {
+                name,
+                issuer,
+                account,
+                current_code,
+                recovery,
+                confirm_recovery,
+                reauth,
+            } => {
+                body.push(5);
+                put_str(&mut body, name, 256)?;
+                put_opt_str(&mut body, issuer.as_deref(), 256)?;
+                put_opt_str(&mut body, account.as_deref(), 512)?;
+                put_opt_secret(&mut body, current_code.as_ref(), 16)?;
+                body.push(u8::from(*recovery));
+                body.push(u8::from(*confirm_recovery));
+                put_opt_secret(&mut body, reauth.as_ref(), 1024)?;
+            }
+            IpcRequest::TotpRotateConfirm {
+                enrollment_id,
+                nonce,
+                code,
+            } => {
+                body.push(6);
+                put_str(&mut body, enrollment_id, 64)?;
+                put_str(&mut body, nonce, 64)?;
+                put_secret(&mut body, code, 16)?;
+            }
+            IpcRequest::TotpRemove {
+                name,
+                code,
+                confirmed,
+            } => {
+                body.push(7);
+                put_str(&mut body, name, 256)?;
+                put_secret(&mut body, code, 16)?;
+                body.push(u8::from(*confirmed));
+            }
+            IpcRequest::TotpBind {
+                service,
+                factor,
+                reauth,
+            } => {
+                body.push(8);
+                put_str(&mut body, service, 256)?;
+                put_str(&mut body, factor, 256)?;
+                put_opt_secret(&mut body, reauth.as_ref(), 1024)?;
+            }
+            IpcRequest::TotpUnbind {
+                service,
+                reauth,
+                confirmed,
+            } => {
+                body.push(9);
+                put_str(&mut body, service, 256)?;
+                put_opt_secret(&mut body, reauth.as_ref(), 1024)?;
+                body.push(u8::from(*confirmed));
+            }
+            IpcRequest::TotpRespond { job, nonce, code } => {
+                body.push(10);
+                put_str(&mut body, job, 256)?;
+                put_str(&mut body, nonce, 64)?;
+                put_secret(&mut body, code, 16)?;
+            }
+            _ => {
+                return Err(IpcError::invalid_request(
+                    "request does not require the private client frame",
+                ));
+            }
+        }
+        if body.len() > MAX_IPC_FRAME_BYTES {
+            return Err(IpcError::oversized(
+                "private client request frame exceeds IPC limit",
+            ));
+        }
+        Ok(body)
+    }
+
+    /// Decode a binary private client request body.
+    pub fn decode_body(body: &[u8]) -> Result<Self, IpcError> {
+        if body.is_empty() || body.len() > MAX_IPC_FRAME_BYTES {
+            return Err(IpcError::malformed(
+                "malformed private client request frame",
+            ));
+        }
+        if !body.starts_with(PRIVATE_REQUEST_MAGIC) {
+            return Err(IpcError::malformed(
+                "malformed private client request frame",
+            ));
+        }
+        let mut offset = PRIVATE_REQUEST_MAGIC.len();
+        let version = read_u16(body, &mut offset)?;
+        if version != IPC_PROTOCOL_VERSION {
+            return Err(IpcError::version_mismatch());
+        }
+        let kind = take_u8(body, &mut offset)?;
+        if kind != PRIVATE_REQUEST_KIND_SECRET {
+            return Err(IpcError::malformed("unknown private client frame kind"));
+        }
+        let request_len = usize::from(read_u16(body, &mut offset)?);
+        let request_bytes = take_slice(body, &mut offset, request_len)?;
+        let request_text = std::str::from_utf8(request_bytes)
+            .map_err(|_| IpcError::malformed("invalid private client request id"))?;
+        let request_id = RequestId::new(request_text)
+            .map_err(|_| IpcError::malformed("invalid private client request id"))?;
+        let tag = take_u8(body, &mut offset)?;
+        let request = match tag {
+            1 => {
+                let user = take_str(body, &mut offset, 512)?;
+                let homeserver = take_opt_str(body, &mut offset, 1024)?;
+                let passphrase = take_opt_secret(body, &mut offset, 1024)?;
+                let strict_isolation = take_bool(body, &mut offset)?;
+                IpcRequest::Login {
+                    user,
+                    homeserver,
+                    passphrase,
+                    strict_isolation,
+                }
+            }
+            2 => {
+                let passphrase = take_secret(body, &mut offset, 1024)?;
+                IpcRequest::Unlock { passphrase }
+            }
+            3 => IpcRequest::TotpInitConfirm {
+                enrollment_id: take_str(body, &mut offset, 64)?,
+                nonce: take_str(body, &mut offset, 64)?,
+                code: take_secret(body, &mut offset, 16)?,
+            },
+            4 => IpcRequest::TotpVerify {
+                name: take_str(body, &mut offset, 256)?,
+                code: take_secret(body, &mut offset, 16)?,
+            },
+            5 => IpcRequest::TotpRotateBegin {
+                name: take_str(body, &mut offset, 256)?,
+                issuer: take_opt_str(body, &mut offset, 256)?,
+                account: take_opt_str(body, &mut offset, 512)?,
+                current_code: take_opt_secret(body, &mut offset, 16)?,
+                recovery: take_bool(body, &mut offset)?,
+                confirm_recovery: take_bool(body, &mut offset)?,
+                reauth: take_opt_secret(body, &mut offset, 1024)?,
+            },
+            6 => IpcRequest::TotpRotateConfirm {
+                enrollment_id: take_str(body, &mut offset, 64)?,
+                nonce: take_str(body, &mut offset, 64)?,
+                code: take_secret(body, &mut offset, 16)?,
+            },
+            7 => IpcRequest::TotpRemove {
+                name: take_str(body, &mut offset, 256)?,
+                code: take_secret(body, &mut offset, 16)?,
+                confirmed: take_bool(body, &mut offset)?,
+            },
+            8 => IpcRequest::TotpBind {
+                service: take_str(body, &mut offset, 256)?,
+                factor: take_str(body, &mut offset, 256)?,
+                reauth: take_opt_secret(body, &mut offset, 1024)?,
+            },
+            9 => IpcRequest::TotpUnbind {
+                service: take_str(body, &mut offset, 256)?,
+                reauth: take_opt_secret(body, &mut offset, 1024)?,
+                confirmed: take_bool(body, &mut offset)?,
+            },
+            10 => IpcRequest::TotpRespond {
+                job: take_str(body, &mut offset, 256)?,
+                nonce: take_str(body, &mut offset, 64)?,
+                code: take_secret(body, &mut offset, 16)?,
+            },
+            _ => return Err(IpcError::malformed("unknown private client request kind")),
+        };
+        if offset != body.len() {
+            return Err(IpcError::malformed(
+                "trailing bytes in private client request frame",
+            ));
+        }
+        Ok(Self {
+            request_id,
+            request,
+        })
+    }
+}
+
+fn put_u16(body: &mut Vec<u8>, value: usize) -> Result<(), IpcError> {
+    let value = u16::try_from(value)
+        .map_err(|_| IpcError::invalid_request("private frame field too long"))?;
+    body.extend_from_slice(&value.to_be_bytes());
+    Ok(())
+}
+
+fn put_str(body: &mut Vec<u8>, value: &str, max: usize) -> Result<(), IpcError> {
+    if value.len() > max {
+        return Err(IpcError::invalid_request("private frame field too long"));
+    }
+    put_u16(body, value.len())?;
+    body.extend_from_slice(value.as_bytes());
+    Ok(())
+}
+
+fn put_opt_str(body: &mut Vec<u8>, value: Option<&str>, max: usize) -> Result<(), IpcError> {
+    match value {
+        Some(value) => {
+            body.push(1);
+            put_str(body, value, max)
+        }
+        None => {
+            body.push(0);
+            Ok(())
+        }
+    }
+}
+
+fn put_secret(body: &mut Vec<u8>, value: &SecretText, max: usize) -> Result<(), IpcError> {
+    let bytes = value.expose().as_bytes();
+    if bytes.len() > max {
+        return Err(IpcError::invalid_request("private frame secret too long"));
+    }
+    put_u16(body, bytes.len())?;
+    body.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn put_opt_secret(
+    body: &mut Vec<u8>,
+    value: Option<&SecretText>,
+    max: usize,
+) -> Result<(), IpcError> {
+    match value {
+        Some(value) => {
+            body.push(1);
+            put_secret(body, value, max)
+        }
+        None => {
+            body.push(0);
+            Ok(())
+        }
+    }
+}
+
+fn take_u8(body: &[u8], offset: &mut usize) -> Result<u8, IpcError> {
+    let bytes = take_slice(body, offset, 1)?;
+    Ok(bytes[0])
+}
+
+fn take_bool(body: &[u8], offset: &mut usize) -> Result<bool, IpcError> {
+    match take_u8(body, offset)? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(IpcError::malformed("invalid private frame boolean")),
+    }
+}
+
+fn take_str(body: &[u8], offset: &mut usize, max: usize) -> Result<String, IpcError> {
+    let len = usize::from(read_u16(body, offset)?);
+    if len > max {
+        return Err(IpcError::malformed("private frame string too long"));
+    }
+    let bytes = take_slice(body, offset, len)?;
+    std::str::from_utf8(bytes)
+        .map(str::to_owned)
+        .map_err(|_| IpcError::malformed("invalid private frame string"))
+}
+
+fn take_opt_str(body: &[u8], offset: &mut usize, max: usize) -> Result<Option<String>, IpcError> {
+    match take_u8(body, offset)? {
+        0 => Ok(None),
+        1 => take_str(body, offset, max).map(Some),
+        _ => Err(IpcError::malformed("invalid private frame option")),
+    }
+}
+
+fn take_secret(body: &[u8], offset: &mut usize, max: usize) -> Result<SecretText, IpcError> {
+    let len = usize::from(read_u16(body, offset)?);
+    if len > max {
+        return Err(IpcError::malformed("private frame secret too long"));
+    }
+    let bytes = take_slice(body, offset, len)?;
+    if std::str::from_utf8(bytes).is_err() {
+        return Err(IpcError::malformed("invalid private frame secret"));
+    }
+    SecretText::from_bytes(bytes.to_vec())
+        .ok_or_else(|| IpcError::malformed("invalid private frame secret"))
+}
+
+fn take_opt_secret(
+    body: &[u8],
+    offset: &mut usize,
+    max: usize,
+) -> Result<Option<SecretText>, IpcError> {
+    match take_u8(body, offset)? {
+        0 => Ok(None),
+        1 => take_secret(body, offset, max).map(Some),
+        _ => Err(IpcError::malformed("invalid private frame option")),
+    }
 }
 
 /// Request frame envelope.
@@ -2259,7 +2682,7 @@ impl PrivateFrame {
         &self.payload
     }
 
-    fn encode_body(&self) -> Result<Vec<u8>, IpcError> {
+    fn encode_body(&self) -> Result<Zeroizing<Vec<u8>>, IpcError> {
         let request = self.request_id.as_str().as_bytes();
         let enrollment = self.enrollment_id.as_bytes();
         let payload = self.payload.expose().as_bytes();
@@ -2279,7 +2702,7 @@ impl PrivateFrame {
         if total > MAX_IPC_FRAME_BYTES {
             return Err(IpcError::oversized("private frame exceeds IPC limit"));
         }
-        let mut body = Vec::with_capacity(total);
+        let mut body = Zeroizing::new(Vec::with_capacity(total));
         body.extend_from_slice(PRIVATE_FRAME_MAGIC);
         body.push(PRIVATE_KIND_TOTP_QR);
         body.extend_from_slice(&request_len.to_be_bytes());
@@ -2323,13 +2746,15 @@ impl PrivateFrame {
         if offset != body.len() {
             return Err(IpcError::malformed("trailing private IPC frame bytes"));
         }
-        let payload = std::str::from_utf8(payload_bytes)
-            .map_err(|_| IpcError::malformed("invalid private frame payload"))?
-            .to_owned();
+        if std::str::from_utf8(payload_bytes).is_err() {
+            return Err(IpcError::malformed("invalid private frame payload"));
+        }
+        let payload = SecretText::from_bytes(payload_bytes.to_vec())
+            .ok_or_else(|| IpcError::malformed("invalid private frame payload"))?;
         Ok(Self {
             request_id,
             enrollment_id,
-            payload: SecretText::new(payload),
+            payload,
         })
     }
 }
@@ -2386,6 +2811,8 @@ pub fn encode_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, IpcError> {
 /// unknown fields (including inside internally tagged enum variants) and
 /// non-canonical optional nulls fail closed.
 pub fn parse_strict<T: Serialize + DeserializeOwned>(body: &[u8]) -> Result<T, IpcError> {
+    crate::strict_json::reject_duplicate_keys(body)
+        .map_err(|()| IpcError::malformed("duplicate or malformed IPC JSON"))?;
     let value: serde_json::Value =
         serde_json::from_slice(body).map_err(|_| IpcError::malformed("malformed IPC JSON"))?;
     let parsed: T = serde_json::from_value(value.clone())
@@ -2420,10 +2847,9 @@ pub fn decode_frame<T: Serialize + DeserializeOwned>(frame: &[u8]) -> Result<T, 
     parse_strict(&frame[IPC_HEADER_BYTES..])
 }
 
-/// Read one bounded length-prefixed frame.
-pub async fn read_frame_bytes<R: AsyncRead + Unpin>(
+async fn read_frame_body_zeroizing<R: AsyncRead + Unpin>(
     reader: &mut R,
-) -> Result<Vec<u8>, FrameReadError> {
+) -> Result<Zeroizing<Vec<u8>>, FrameReadError> {
     let mut header = [0u8; IPC_HEADER_BYTES];
     reader
         .read_exact(&mut header)
@@ -2436,12 +2862,42 @@ pub async fn read_frame_bytes<R: AsyncRead + Unpin>(
     if len > MAX_IPC_FRAME_BYTES {
         return Err(FrameReadError::Oversized { len });
     }
-    let mut body = vec![0u8; len];
+    let mut body = Zeroizing::new(vec![0u8; len]);
     reader
         .read_exact(&mut body)
         .await
         .map_err(FrameReadError::Io)?;
     Ok(body)
+}
+
+/// Read one bounded length-prefixed frame.
+pub async fn read_frame_bytes<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<Vec<u8>, FrameReadError> {
+    Ok((*read_frame_body_zeroizing(reader).await?).clone())
+}
+
+/// Decode a client request body from either the ordinary strict JSON frame or
+/// the private non-JSON secret-bearing request frame.
+///
+/// Generic JSON frames for secret-bearing requests are rejected fail-closed.
+pub fn decode_client_request_frame(body: &[u8]) -> Result<RequestFrame, IpcError> {
+    if body.starts_with(PRIVATE_REQUEST_MAGIC) {
+        let (id, request) = PrivateRequestFrame::decode_body(body)?.into_parts();
+        return Ok(RequestFrame {
+            protocol: IPC_PROTOCOL_VERSION,
+            required_features: request.mandatory_features(),
+            id,
+            request,
+        });
+    }
+    let frame: RequestFrame = parse_strict(body)?;
+    if frame.request.requires_private_transport() {
+        return Err(IpcError::invalid_request(
+            "secret-bearing requests must use the private client request frame",
+        ));
+    }
+    Ok(frame)
 }
 
 /// Write one bounded length-prefixed frame.
@@ -2477,8 +2933,9 @@ async fn write_serialized<W: AsyncWrite + Unpin, T: Serialize>(
     writer: &mut W,
     value: &T,
 ) -> Result<(), IpcError> {
-    let body =
-        serde_json::to_vec(value).map_err(|_| IpcError::malformed("failed to encode IPC frame"))?;
+    let body = Zeroizing::new(
+        serde_json::to_vec(value).map_err(|_| IpcError::malformed("failed to encode IPC frame"))?,
+    );
     write_frame_body(writer, &body).await
 }
 
@@ -2809,10 +3266,10 @@ pub async fn serve_connection<H: IpcConnectionHandler>(
     shutdown: CancellationToken,
 ) {
     let (mut reader, mut writer) = stream.into_split();
-    let (frame_tx, mut frame_rx) = mpsc::channel::<Result<Vec<u8>, FrameReadError>>(4);
+    let (frame_tx, mut frame_rx) = mpsc::channel::<Result<Zeroizing<Vec<u8>>, FrameReadError>>(4);
     let reader_task = tokio::spawn(async move {
         loop {
-            let result = read_frame_bytes(&mut reader).await;
+            let result = read_frame_body_zeroizing(&mut reader).await;
             let stop = result.is_err();
             if frame_tx.send(result).await.is_err() || stop {
                 break;
@@ -2886,15 +3343,26 @@ pub async fn serve_connection<H: IpcConnectionHandler>(
                         break;
                     }
                 };
-                let frame: RequestFrame = match parse_strict(&body) {
+                let frame: RequestFrame = match decode_client_request_frame(&body) {
                     Ok(frame) => frame,
-                    Err(_) => {
+                    Err(error) => {
+                        let id = if body.starts_with(PRIVATE_REQUEST_MAGIC) {
+                            invalid_request_id()
+                        } else {
+                            best_effort_request_id(&body)
+                        };
+                        let error = if matches!(
+                            error.code.as_str(),
+                            "INVALID_REQUEST" | "IPC_VERSION_MISMATCH" | "OVERSIZED_FRAME"
+                        ) {
+                            error
+                        } else {
+                            IpcError::malformed("malformed IPC request or unknown field")
+                        };
                         let response = ResponseFrame {
                             protocol: IPC_PROTOCOL_VERSION,
-                            id: best_effort_request_id(&body),
-                            response: IpcResponse::Error {
-                                error: IpcError::malformed("malformed IPC request or unknown field"),
-                            },
+                            id,
+                            response: IpcResponse::Error { error },
                         };
                         let _ = write_serialized(&mut writer, &response).await;
                         break;
@@ -3031,8 +3499,13 @@ impl IpcClient {
         request: IpcRequest,
         allow_private: bool,
     ) -> Result<(IpcResult, Option<PrivateFrame>), IpcError> {
-        let frame = RequestFrame::new(id.clone(), request);
-        self.send_request(&frame).await?;
+        if request.requires_private_transport() {
+            let frame = PrivateRequestFrame::new(id.clone(), request)?;
+            self.send_private_request(&frame).await?;
+        } else {
+            let frame = RequestFrame::new(id.clone(), request);
+            self.send_request(&frame).await?;
+        }
         let mut private = None;
         loop {
             match self.recv_raw_server_frame().await? {
@@ -3077,13 +3550,27 @@ impl IpcClient {
         }
     }
 
-    /// Send a pre-built request frame.
+    /// Send a pre-built request frame. Secret-bearing requests are routed
+    /// through the private non-JSON client frame and never serialized as JSON.
     pub async fn send_request(&mut self, frame: &RequestFrame) -> Result<(), IpcError> {
+        if frame.request.requires_private_transport() {
+            let private = PrivateRequestFrame::new(frame.id.clone(), frame.request.clone())?;
+            return self.send_private_request(&private).await;
+        }
         write_serialized(&mut self.stream, frame).await
     }
 
+    /// Send a private non-JSON secret-bearing request frame.
+    pub async fn send_private_request(
+        &mut self,
+        frame: &PrivateRequestFrame,
+    ) -> Result<(), IpcError> {
+        let body = frame.encode_body()?;
+        write_frame_body(&mut self.stream, &body).await
+    }
+
     async fn recv_raw_server_frame(&mut self) -> Result<RawServerFrame, IpcError> {
-        let body = match read_frame_bytes(&mut self.stream).await {
+        let body = match read_frame_body_zeroizing(&mut self.stream).await {
             Ok(body) => body,
             Err(FrameReadError::Oversized { .. }) => {
                 return Err(IpcError::oversized("daemon sent oversized IPC frame"));
@@ -3108,7 +3595,7 @@ impl IpcClient {
                 .map(RawServerFrame::Private)
                 .map_err(|_| IpcError::malformed("daemon sent malformed private frame"));
         }
-        let frame: ServerFrame = parse_strict(&body).map_err(|_| {
+        let frame: ServerFrame = parse_strict(&body[..]).map_err(|_| {
             IpcError::malformed("daemon sent malformed frame: strict IPC schema mismatch")
         })?;
         Ok(RawServerFrame::Json(Box::new(frame)))
@@ -3193,8 +3680,158 @@ mod tests {
         assert_eq!(decoded.kind(), "totp_enrollment_qr");
         assert_eq!(decoded.payload().expose(), secret);
         assert!(PrivateFrame::decode_body(b"{}").is_err());
-        let mut trailing = body.clone();
+        let mut trailing = body.to_vec();
         trailing.push(0);
         assert!(PrivateFrame::decode_body(&trailing).is_err());
+    }
+
+    fn secret_requests() -> Vec<IpcRequest> {
+        vec![
+            IpcRequest::Login {
+                user: "@alice:example.org".into(),
+                homeserver: Some("https://matrix.example.org".into()),
+                passphrase: Some(SecretText::new("SECRET-PASSPHRASE")),
+                strict_isolation: true,
+            },
+            IpcRequest::Unlock {
+                passphrase: SecretText::new("SECRET-PASSPHRASE"),
+            },
+            IpcRequest::TotpInitConfirm {
+                enrollment_id: "a".repeat(32),
+                nonce: "b".repeat(32),
+                code: SecretText::new("012345"),
+            },
+            IpcRequest::TotpVerify {
+                name: "work".into(),
+                code: SecretText::new("012345"),
+            },
+            IpcRequest::TotpRotateBegin {
+                name: "work".into(),
+                issuer: Some("mxcat".into()),
+                account: Some("laptop".into()),
+                current_code: Some(SecretText::new("012345")),
+                recovery: false,
+                confirm_recovery: false,
+                reauth: Some(SecretText::new("SECRET-PASSPHRASE")),
+            },
+            IpcRequest::TotpRotateConfirm {
+                enrollment_id: "a".repeat(32),
+                nonce: "b".repeat(32),
+                code: SecretText::new("012345"),
+            },
+            IpcRequest::TotpRemove {
+                name: "work".into(),
+                code: SecretText::new("012345"),
+                confirmed: true,
+            },
+            IpcRequest::TotpBind {
+                service: "foo".into(),
+                factor: "work".into(),
+                reauth: Some(SecretText::new("SECRET-PASSPHRASE")),
+            },
+            IpcRequest::TotpUnbind {
+                service: "foo".into(),
+                reauth: Some(SecretText::new("SECRET-PASSPHRASE")),
+                confirmed: true,
+            },
+            IpcRequest::TotpRespond {
+                job: "job-1".into(),
+                nonce: "c".repeat(32),
+                code: SecretText::new("012345"),
+            },
+        ]
+    }
+
+    #[test]
+    fn private_client_frames_transport_secrets_without_json_and_fail_closed() {
+        for (index, request) in secret_requests().into_iter().enumerate() {
+            assert!(request.requires_private_transport());
+            let id = RequestId::new(&format!("req-private-{index}")).expect("id");
+            let frame = PrivateRequestFrame::new(id.clone(), request.clone()).expect("frame");
+            let debug = format!("{frame:?}");
+            assert!(
+                !debug.contains("012345") && !debug.contains("SECRET-PASSPHRASE"),
+                "private request Debug leaked: {debug}"
+            );
+            let body = frame.encode_body().expect("encode");
+            assert!(body.starts_with(PRIVATE_REQUEST_MAGIC));
+            assert!(!String::from_utf8_lossy(&body).contains("\"op\""));
+            let decoded = PrivateRequestFrame::decode_body(&body).expect("decode");
+            assert_eq!(decoded.request_id(), &id);
+            assert_eq!(decoded.request(), &request);
+            // JSON serialization of the same request omits every secret field.
+            let json = serde_json::to_string(&RequestFrame::new(id.clone(), request.clone()))
+                .expect("json metadata");
+            assert!(
+                !json.contains("012345") && !json.contains("SECRET-PASSPHRASE"),
+                "JSON leaked secret: {json}"
+            );
+            // Generic JSON reception is rejected for every secret-bearing kind.
+            let wire = encode_frame(&RequestFrame::new(id, request)).expect("json frame");
+            let decoded_json = decode_frame::<RequestFrame>(&wire);
+            if let Ok(frame) = decoded_json {
+                // A secret-bearing kind without optional fields may parse, but
+                // the daemon request decoder must reject it.
+                assert!(decode_client_request_frame(&wire[4..]).is_err());
+                assert!(frame.request.requires_private_transport());
+            } else {
+                // Optional secret fields omitted from JSON can mismatch the
+                // canonical form; both paths fail closed.
+            }
+            let mut truncated = body.to_vec();
+            truncated.pop();
+            assert!(PrivateRequestFrame::decode_body(&truncated).is_err());
+            let mut trailing = body.to_vec();
+            trailing.push(0);
+            assert!(PrivateRequestFrame::decode_body(&trailing).is_err());
+            let mut wrong_magic = body.to_vec();
+            wrong_magic[0] ^= 0xff;
+            assert!(PrivateRequestFrame::decode_body(&wrong_magic).is_err());
+        }
+        // Non-secret requests cannot use the private client frame.
+        assert!(PrivateRequestFrame::new(RequestId::new("x").unwrap(), IpcRequest::Ping).is_err());
+        // Version and kind bytes are strict.
+        let mut body = PrivateRequestFrame::new(
+            RequestId::new("version").unwrap(),
+            IpcRequest::Unlock {
+                passphrase: SecretText::new("x"),
+            },
+        )
+        .unwrap()
+        .encode_body()
+        .unwrap()
+        .to_vec();
+        let version_offset = PRIVATE_REQUEST_MAGIC.len();
+        body[version_offset] = 2;
+        body[version_offset + 1] = 0;
+        assert_eq!(
+            PrivateRequestFrame::decode_body(&body).unwrap_err().code,
+            "IPC_VERSION_MISMATCH"
+        );
+    }
+
+    #[test]
+    fn strict_json_rejects_duplicate_keys_and_secret_json() {
+        let duplicate = br#"{"protocol":1,"id":"dup","required_features":[],"request":{"op":"ping","op":"ping"}}"#;
+        assert!(parse_strict::<RequestFrame>(duplicate).is_err());
+        let secret_json = br#"{"protocol":1,"id":"sec","required_features":["login.device-code.v1"],"request":{"op":"login","user":"@a:b"}}"#;
+        assert_eq!(
+            decode_client_request_frame(secret_json).unwrap_err().code,
+            "INVALID_REQUEST"
+        );
+        let inline_secret = br#"{"protocol":1,"id":"sec2","required_features":["login.device-code.v1"],"request":{"op":"login","user":"@a:b","passphrase":"SECRET-PASSPHRASE"}}"#;
+        assert!(decode_client_request_frame(inline_secret).is_err());
+        assert!(
+            !format!(
+                "{:?}",
+                IpcRequest::Login {
+                    user: "@a:b".into(),
+                    homeserver: None,
+                    passphrase: Some(SecretText::new("SECRET-PASSPHRASE")),
+                    strict_isolation: false,
+                }
+            )
+            .contains("SECRET-PASSPHRASE")
+        );
     }
 }

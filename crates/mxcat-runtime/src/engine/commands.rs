@@ -1367,6 +1367,10 @@ async fn revoke(
     let _operation = inner.approval_gate.lock().await?;
     let (approvals, audit);
     {
+        let _policy_guard = inner
+            .totp_policy_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut auth = inner.auth.lock().expect("auth mutex poisoned");
         auth.approvals
             .approved_devices
@@ -2563,16 +2567,22 @@ async fn totp_rotate_confirm(
     require_totp_enabled()?;
     let service = inner.ensure_totp(&ctx.paths);
     let now_unix = inner.totp_now_unix_secs()?;
-    let result = service
-        .rotate_confirm(
-            enrollment_id,
-            nonce,
-            ctx.connection_id,
-            code,
-            now_unix,
-            inner.totp_now_mono_ms(),
-        )
-        .map_err(EngineError::Totp);
+    let result = {
+        let _policy_guard = inner
+            .totp_policy_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        service
+            .rotate_confirm(
+                enrollment_id,
+                nonce,
+                ctx.connection_id,
+                code,
+                now_unix,
+                inner.totp_now_mono_ms(),
+            )
+            .map_err(EngineError::Totp)
+    };
     audit_totp_action(inner, ctx, "rotate_confirm", result.is_ok());
     let outcome = result?;
     notify_totp_policy_changed(actor_tx, outcome.invalidated_services.clone()).await;
@@ -2612,6 +2622,29 @@ async fn totp_remove(
     })
 }
 
+async fn ensure_service_stopped(
+    actor_tx: &mpsc::Sender<ActorMsg>,
+    service: &mxcat_core::ServiceName,
+) -> Result<(), EngineError> {
+    let (reply_tx, reply_rx) = oneshot::channel();
+    actor_tx
+        .send(ActorMsg::ServiceActive {
+            service: service.clone(),
+            reply: reply_tx,
+        })
+        .await
+        .map_err(|_| EngineError::Daemon("engine actor stopped".into()))?;
+    let active = reply_rx
+        .await
+        .map_err(|_| EngineError::Daemon("engine actor stopped".into()))?;
+    if active {
+        return Err(EngineError::InvalidRequest(
+            "service is active; stop it before changing its TOTP binding".into(),
+        ));
+    }
+    Ok(())
+}
+
 async fn totp_bind(
     inner: &Arc<EngineInner>,
     actor_tx: &mpsc::Sender<ActorMsg>,
@@ -2623,28 +2656,52 @@ async fn totp_bind(
     require_totp_enabled()?;
     let service_name = mxcat_core::ServiceName::new(service_name).map_err(EngineError::Core)?;
     let service = inner.ensure_totp(&ctx.paths);
-    let result = service
-        .bind_factor(&service_name, factor, reauth, inner.totp_now_mono_ms())
-        .map_err(EngineError::Totp);
-    if result.is_ok() {
+    let _lifecycle = inner.lifecycle_lock.lock().await;
+    ensure_service_stopped(actor_tx, &service_name).await?;
+    service
+        .reauthenticate_admin(reauth)
+        .map_err(EngineError::Totp)?;
+    let (binding, policy_generation, record) = {
+        let _policy_guard = inner
+            .totp_policy_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now_mono = inner.totp_now_mono_ms();
+        let previous = service
+            .binding_snapshot(&service_name, now_mono)
+            .map_err(EngineError::Totp)?;
+        let result = service
+            .bind_factor(&service_name, factor, reauth, now_mono)
+            .map_err(EngineError::Totp);
+        let (binding, policy_generation) = match result {
+            Ok(value) => value,
+            Err(error) => {
+                audit_totp_action(inner, ctx, "bind", false);
+                return Err(error);
+            }
+        };
         let record = ServicePolicyRecord {
             schema_version: crate::store::STATE_SCHEMA_VERSION,
             service: service_name.as_str().to_owned(),
             required_method: TOTP_AUTH_METHOD.to_owned(),
             require_verified_device: true,
         };
-        let saved = ctx
-            .store
-            .save_service_policy(&record)
-            .map_err(EngineError::Storage);
-        if let Err(error) = saved {
+        if let Err(error) = ctx.store.save_service_policy(&record) {
+            let rollback =
+                service.restore_service_binding(&service_name, previous, inner.totp_now_mono_ms());
             audit_totp_action(inner, ctx, "bind", false);
-            return Err(error);
+            if let Err(rollback) = rollback {
+                tracing::error!(%rollback, "TOTP bind policy rollback failed");
+                return Err(EngineError::Totp(TotpRuntimeError::Storage));
+            }
+            return Err(EngineError::Storage(error));
         }
-        update_auth_policy_record(inner, record);
-    }
-    audit_totp_action(inner, ctx, "bind", result.is_ok());
-    let (binding, policy_generation) = result?;
+        update_auth_policy_record(inner, record.clone());
+        (binding, policy_generation, record)
+    };
+    let _ = record;
+    audit_totp_action(inner, ctx, "bind", true);
+    drop(_lifecycle);
     notify_totp_policy_changed(actor_tx, vec![service_name.as_str().to_owned()]).await;
     Ok(IpcResult::TotpBound {
         service: service_name.as_str().to_owned(),
@@ -2665,18 +2722,39 @@ async fn totp_unbind(
     require_totp_enabled()?;
     let service_name = mxcat_core::ServiceName::new(service_name).map_err(EngineError::Core)?;
     let service = inner.ensure_totp(&ctx.paths);
-    let result = service
-        .unbind_service(&service_name, reauth, confirmed, inner.totp_now_mono_ms())
-        .map_err(EngineError::Totp);
-    if result.is_ok() {
+    let _lifecycle = inner.lifecycle_lock.lock().await;
+    ensure_service_stopped(actor_tx, &service_name).await?;
+    service
+        .reauthenticate_admin(reauth)
+        .map_err(EngineError::Totp)?;
+    {
+        let _policy_guard = inner
+            .totp_policy_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now_mono = inner.totp_now_mono_ms();
+        let previous = service
+            .binding_snapshot(&service_name, now_mono)
+            .map_err(EngineError::Totp)?;
+        if let Err(error) = service.unbind_service(&service_name, reauth, confirmed, now_mono) {
+            audit_totp_action(inner, ctx, "unbind", false);
+            return Err(EngineError::Totp(error));
+        }
         let record = AuthState::device_v1_policy(service_name.as_str());
-        ctx.store
-            .save_service_policy(&record)
-            .map_err(EngineError::Storage)?;
+        if let Err(error) = ctx.store.save_service_policy(&record) {
+            let rollback =
+                service.restore_service_binding(&service_name, previous, inner.totp_now_mono_ms());
+            audit_totp_action(inner, ctx, "unbind", false);
+            if let Err(rollback) = rollback {
+                tracing::error!(%rollback, "TOTP unbind policy rollback failed");
+                return Err(EngineError::Totp(TotpRuntimeError::Storage));
+            }
+            return Err(EngineError::Storage(error));
+        }
         update_auth_policy_record(inner, record);
     }
-    audit_totp_action(inner, ctx, "unbind", result.is_ok());
-    result?;
+    audit_totp_action(inner, ctx, "unbind", true);
+    drop(_lifecycle);
     notify_totp_policy_changed(actor_tx, vec![service_name.as_str().to_owned()]).await;
     Ok(IpcResult::TotpUnbound {
         service: service_name.as_str().to_owned(),
@@ -2721,9 +2799,15 @@ async fn lock_command(
         .await
         .map_err(|_| EngineError::Daemon("engine actor stopped".into()))?;
     let _ = reply_rx.await;
-    ctx.store.lock();
-    if crate::totp::enabled() {
-        inner.ensure_totp(&ctx.paths).lock();
+    {
+        let _policy_guard = inner
+            .totp_policy_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        ctx.store.lock();
+        if crate::totp::enabled() {
+            inner.ensure_totp(&ctx.paths).lock();
+        }
     }
     Ok(IpcResult::Locked)
 }
@@ -2733,6 +2817,19 @@ pub fn persist_listener_policy(
     store: &dyn crate::store::StateStore,
     service: &str,
 ) -> Result<(), EngineError> {
+    let state = store
+        .load_service_policies()
+        .map_err(EngineError::Storage)?;
+    if let Some(existing) = state
+        .policies
+        .iter()
+        .find(|record| record.service == service)
+        && existing.is_totp()
+    {
+        return Err(EngineError::AuthUnsupported(
+            "stored authorization policy requires TOTP; refusing device-v1 downgrade".into(),
+        ));
+    }
     let record = AuthState::device_v1_policy(service);
     store
         .save_service_policy(&record)

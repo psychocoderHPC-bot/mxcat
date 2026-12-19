@@ -598,6 +598,14 @@ pub struct EngineInner {
     actor_tx: Mutex<Option<mpsc::Sender<actor::ActorMsg>>>,
     actor_task: Mutex<Option<JoinHandle<()>>>,
     start_lock: tokio::sync::Mutex<()>,
+    /// Serializes binding/policy/lifecycle changes (bind, unbind, implicit
+    /// listener binding, listener start) so an active service cannot be
+    /// rebound or unbound while a listener is starting or running.
+    pub(crate) lifecycle_lock: tokio::sync::Mutex<()>,
+    /// Synchronous serialization between TOTP authorization verify/recheck/
+    /// grant and rotation/revoke/lock administrative mutations. Always acquire
+    /// before the TOTP service/auth/store locks and never across awaits.
+    pub(crate) totp_policy_lock: Arc<Mutex<()>>,
     refresh_coordinator: Mutex<auth_refresh::RefreshCoordinator>,
     refresh_notice: tokio::sync::watch::Sender<Option<auth_refresh::RefreshNotice>>,
     refresh_waiter_notify: tokio::sync::Notify,
@@ -942,6 +950,7 @@ impl EngineInner {
             self.enrollment_decision_processed.clone(),
             self.totp.clone(),
             self.totp_clock_monitor.clone(),
+            self.totp_policy_lock.clone(),
         );
         let handle = tokio::spawn(async move {
             actor.run(rx).await;
@@ -1151,6 +1160,8 @@ impl RuntimeEngine {
                 actor_tx: Mutex::new(None),
                 actor_task: Mutex::new(None),
                 start_lock: tokio::sync::Mutex::new(()),
+                lifecycle_lock: tokio::sync::Mutex::new(()),
+                totp_policy_lock: Arc::new(Mutex::new(())),
                 refresh_coordinator: Mutex::new(auth_refresh::RefreshCoordinator::default()),
                 refresh_notice: tokio::sync::watch::channel(None).0,
                 refresh_waiter_notify: tokio::sync::Notify::new(),
@@ -1550,6 +1561,12 @@ impl EngineHandler for RuntimeEngine {
                 .await
                 .map_err(|err| err.to_ipc_error())?;
             let (reply_tx, reply_rx) = oneshot::channel();
+            let (start_tx, start_rx) = oneshot::channel();
+            // Hold the lifecycle lock only through start resolution (listener
+            // inserted or rejected), then release before the job lifetime
+            // reply so bind/unbind serialize with startup without blocking
+            // concurrent jobs for the listener lifetime.
+            let lifecycle = self.inner.lifecycle_lock.lock().await;
             tx.send(actor::ActorMsg::StartJob {
                 ctx: ctx.clone(),
                 job,
@@ -1557,9 +1574,12 @@ impl EngineHandler for RuntimeEngine {
                 cancel,
                 events,
                 reply: reply_tx,
+                start_ack: start_tx,
             })
             .await
             .map_err(|_| IpcError::daemon_failure("engine actor stopped"))?;
+            let _ = start_rx.await;
+            drop(lifecycle);
             match reply_rx.await {
                 Ok(Ok(())) => Ok(()),
                 Ok(Err(error)) => Err(error),

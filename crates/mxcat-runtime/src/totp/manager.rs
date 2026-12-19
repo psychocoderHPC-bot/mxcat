@@ -14,8 +14,8 @@ use mxcat_core::{
     TotpBinding, TotpFactorName, TotpInstallationId, TotpListenerPolicy,
 };
 use mxcat_totp::{
-    FailureWindow, KeyNamespace, PassphraseVault, RateState, ReplayState, RotationMetadata,
-    TotpSeed, VaultBackend, VaultError, VaultStore, validate_wall_time,
+    DataEnvelope, FailureWindow, KeyNamespace, PassphraseVault, RateState, ReplayState,
+    RotationMetadata, TotpSeed, VaultBackend, VaultError, VaultStore, validate_wall_time,
 };
 use nix::fcntl::{Flock, FlockArg};
 use secrecy::SecretString;
@@ -23,10 +23,10 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::{
-    ENROLLMENT_MAX_INVALID_CONFIRMATIONS, ENROLLMENT_PENDING_TTL_MS, FactorVerification,
-    ListenerTotpResolution, TOTP_POLICY_SCHEMA_VERSION, TOTP_VAULT_SCHEMA_VERSION, TotpBindingInfo,
-    TotpEnrollmentStarted, TotpListSummary, TotpProfileSummary, TotpRotateOutcome,
-    TotpRuntimeError,
+    BindingSnapshot, ENROLLMENT_MAX_INVALID_CONFIRMATIONS, ENROLLMENT_PENDING_TTL_MS,
+    FactorVerification, ListenerTotpResolution, TOTP_POLICY_SCHEMA_VERSION,
+    TOTP_VAULT_SCHEMA_VERSION, TotpBindingInfo, TotpEnrollmentStarted, TotpListSummary,
+    TotpProfileSummary, TotpRotateOutcome, TotpRuntimeError,
 };
 use crate::store::{
     ProfilePaths, SecretText, ServicePolicyState, atomic_write_private, ensure_private_dir,
@@ -36,8 +36,8 @@ use crate::store::{
 const SEED_BYTES: usize = 20;
 const MAX_STATE_BYTES: u64 = 1024 * 1024;
 const MAX_PENDING_ENROLLMENTS: usize = 8;
-const LEGACY_ANCHOR_FILE: &str = "rollback.anchor";
 const ANCHOR_DIR: &str = "totp-anchors";
+const MARKER_SCHEMA_VERSION: u32 = 1;
 const LOCK_FILE: &str = "totp.lock";
 const ROTATION_RECOVERY_WARNING: &str = "Loss-of-authenticator recovery bypasses current-code verification after local reauthentication. Revoke the old authenticator entry and scan the new QR only in a trusted terminal.";
 const MAX_RATE_ENTRIES: usize = 1024;
@@ -440,6 +440,36 @@ struct Anchor {
     wrapped_generation: u64,
 }
 
+/// Anchor file carrying plaintext generation metadata (needed while the vault
+/// is locked to detect a restored state tree) and a vault-key authenticated
+/// proof envelope over the full anchor record. The proof is verified whenever
+/// the vault is unlocked; a forged or mismatched proof fails closed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AnchorFile {
+    schema_version: u32,
+    installation_id: String,
+    data_generation: u64,
+    wrapped_generation: u64,
+    proof: DataEnvelope,
+}
+
+fn marker_path(anchor_path: &Path) -> PathBuf {
+    anchor_path.with_extension("bindings")
+}
+
+/// Nonsecret marker listing services that may have a TOTP binding.
+///
+/// It is written fail-closed before a binding commit and synchronized from the
+/// committed vault data; locked listener resolution uses it so a missing or
+/// failed policy update can never advertise `device-v1` for a bound service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BindingMarker {
+    schema_version: u32,
+    services: Vec<String>,
+}
+
 fn map_vault(error: VaultError) -> TotpRuntimeError {
     match error {
         VaultError::RollbackDetected => TotpRuntimeError::Rollback,
@@ -504,31 +534,159 @@ fn read_private_file(path: &Path) -> Result<Option<Vec<u8>>, TotpRuntimeError> {
     Ok(Some(fs::read(path).map_err(|_| TotpRuntimeError::Storage)?))
 }
 
-fn load_anchor(root: &Path, anchor_path: &Path) -> Result<Option<Anchor>, TotpRuntimeError> {
-    let legacy = root.join(LEGACY_ANCHOR_FILE);
-    let bytes = match read_private_file(anchor_path)? {
-        Some(bytes) => Some(bytes),
-        None => read_private_file(&legacy)?,
-    };
-    let Some(bytes) = bytes else {
-        return Ok(None);
-    };
-    let anchor: Anchor = serde_json::from_slice(&bytes).map_err(|_| TotpRuntimeError::Storage)?;
+fn validate_anchor_fields(anchor: &Anchor) -> Result<(), TotpRuntimeError> {
     if anchor.schema_version != TOTP_VAULT_SCHEMA_VERSION {
         return Err(TotpRuntimeError::Incompatible);
     }
-    if anchor.data_generation > 0 && anchor.installation_id.is_empty() {
+    if anchor.data_generation == 0 {
         return Err(TotpRuntimeError::Storage);
     }
+    if anchor.installation_id.is_empty() || anchor.installation_id.len() != 32 {
+        return Err(TotpRuntimeError::Storage);
+    }
+    core::TotpInstallationId::new(&anchor.installation_id)
+        .map_err(|_| TotpRuntimeError::Storage)?;
+    Ok(())
+}
+
+fn parse_anchor_file(bytes: &[u8]) -> Result<(Anchor, AnchorFile), TotpRuntimeError> {
+    let file: AnchorFile = serde_json::from_slice(bytes).map_err(|_| TotpRuntimeError::Storage)?;
+    let anchor = Anchor {
+        schema_version: file.schema_version,
+        installation_id: file.installation_id.clone(),
+        data_generation: file.data_generation,
+        wrapped_generation: file.wrapped_generation,
+    };
+    validate_anchor_fields(&anchor)?;
+    if file.proof.namespace != KeyNamespace::Anchor
+        || file.proof.generation != anchor.data_generation
+    {
+        return Err(TotpRuntimeError::Storage);
+    }
+    Ok((anchor, file))
+}
+
+/// Read only the plaintext generation metadata of an anchor while the vault is
+/// locked. The keyed proof is not verified here; it is verified on unlock.
+fn load_anchor_metadata(anchor_path: &Path) -> Result<Option<Anchor>, TotpRuntimeError> {
+    let Some(bytes) = read_private_file(anchor_path)? else {
+        return Ok(None);
+    };
+    let (anchor, _) = parse_anchor_file(&bytes)?;
     Ok(Some(anchor))
 }
 
-fn save_anchor(anchor_path: &Path, anchor: &Anchor) -> Result<(), TotpRuntimeError> {
+/// Read and authenticate the anchor with the unlocked vault key.
+fn load_anchor_verified(
+    anchor_path: &Path,
+    key: &UnlockedKey,
+) -> Result<Option<Anchor>, TotpRuntimeError> {
+    let Some(bytes) = read_private_file(anchor_path)? else {
+        return Ok(None);
+    };
+    let (metadata, file) = parse_anchor_file(&bytes)?;
+    let plaintext = key
+        .open_data(&file.proof)
+        .map_err(|_| TotpRuntimeError::Storage)?;
+    let proven: Anchor =
+        serde_json::from_slice(&plaintext).map_err(|_| TotpRuntimeError::Storage)?;
+    validate_anchor_fields(&proven)?;
+    if proven != metadata {
+        return Err(TotpRuntimeError::Storage);
+    }
+    Ok(Some(proven))
+}
+
+fn save_anchor(
+    anchor_path: &Path,
+    key: &UnlockedKey,
+    anchor: &Anchor,
+) -> Result<(), TotpRuntimeError> {
+    validate_anchor_fields(anchor)?;
     if let Some(parent) = anchor_path.parent() {
         ensure_private_dir(parent).map_err(|_| TotpRuntimeError::Storage)?;
     }
-    let bytes = serde_json::to_vec(anchor).map_err(|_| TotpRuntimeError::Storage)?;
+    let plaintext =
+        Zeroizing::new(serde_json::to_vec(anchor).map_err(|_| TotpRuntimeError::Storage)?);
+    let proof = key
+        .seal_data(KeyNamespace::Anchor, anchor.data_generation, &plaintext)
+        .map_err(map_vault)?;
+    let file = AnchorFile {
+        schema_version: anchor.schema_version,
+        installation_id: anchor.installation_id.clone(),
+        data_generation: anchor.data_generation,
+        wrapped_generation: anchor.wrapped_generation,
+        proof,
+    };
+    let bytes = serde_json::to_vec(&file).map_err(|_| TotpRuntimeError::Storage)?;
     atomic_write_private(anchor_path, &bytes).map_err(|_| TotpRuntimeError::Storage)
+}
+
+fn load_binding_marker(anchor_path: &Path) -> Result<Option<BindingMarker>, TotpRuntimeError> {
+    let Some(bytes) = read_private_file(&marker_path(anchor_path))? else {
+        return Ok(None);
+    };
+    let marker: BindingMarker =
+        serde_json::from_slice(&bytes).map_err(|_| TotpRuntimeError::Storage)?;
+    if marker.schema_version != MARKER_SCHEMA_VERSION {
+        return Err(TotpRuntimeError::Incompatible);
+    }
+    let mut seen = BTreeSet::new();
+    for service in &marker.services {
+        ServiceName::new(service).map_err(|_| TotpRuntimeError::Storage)?;
+        if !seen.insert(service.as_str()) {
+            return Err(TotpRuntimeError::Storage);
+        }
+    }
+    Ok(Some(marker))
+}
+
+fn write_binding_marker(
+    anchor_path: &Path,
+    marker: &BindingMarker,
+) -> Result<(), TotpRuntimeError> {
+    if let Some(parent) = anchor_path.parent() {
+        ensure_private_dir(parent).map_err(|_| TotpRuntimeError::Storage)?;
+    }
+    let bytes = serde_json::to_vec(marker).map_err(|_| TotpRuntimeError::Storage)?;
+    atomic_write_private(&marker_path(anchor_path), &bytes).map_err(|_| TotpRuntimeError::Storage)
+}
+
+fn restore_binding_marker(
+    anchor_path: &Path,
+    previous: Option<&[u8]>,
+) -> Result<(), TotpRuntimeError> {
+    match previous {
+        Some(bytes) => {
+            if let Some(parent) = anchor_path.parent() {
+                ensure_private_dir(parent).map_err(|_| TotpRuntimeError::Storage)?;
+            }
+            atomic_write_private(&marker_path(anchor_path), bytes)
+                .map_err(|_| TotpRuntimeError::Storage)
+        }
+        None => {
+            let path = marker_path(anchor_path);
+            match fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(_) => Err(TotpRuntimeError::Storage),
+            }
+        }
+    }
+}
+
+fn marker_from_data(data: &VaultData) -> BindingMarker {
+    let mut services: Vec<String> = data
+        .bindings
+        .iter()
+        .map(|binding| binding.service.clone())
+        .collect();
+    services.sort();
+    services.dedup();
+    BindingMarker {
+        schema_version: MARKER_SCHEMA_VERSION,
+        services,
+    }
 }
 
 fn acquire_lock(root: &Path) -> Result<Flock<File>, TotpRuntimeError> {
@@ -548,41 +706,23 @@ fn acquire_lock(root: &Path) -> Result<Flock<File>, TotpRuntimeError> {
 }
 
 fn load_data_locked(
-    root: &Path,
+    _root: &Path,
     key: &UnlockedKey,
     vault: &VaultStore,
-    anchor: Option<&Anchor>,
+    anchor_path: &Path,
 ) -> Result<(VaultData, u64), TotpRuntimeError> {
-    let mut stored = vault.load_data(KeyNamespace::Totp).map_err(map_vault)?;
-    let unanchored_generation = match (stored.as_ref(), anchor) {
-        (Some(stored_data), Some(anchor_data))
-            if anchor_data.data_generation < stored_data.marker.generation
-                && anchor_data.data_generation.checked_add(1)
-                    == Some(stored_data.marker.generation) =>
-        {
-            Some(stored_data.marker.generation)
-        }
-        _ => None,
-    };
-    if let Some(generation) = unanchored_generation {
-        // A crash between the vault data commit and the external anchor write
-        // leaves the vault one generation ahead with the anchored generation
-        // in its backup. Roll back so the anchored state stays usable; other
-        // anchor mismatches still fail closed below.
-        vault
-            .rollback_data_generation(KeyNamespace::Totp, generation)
-            .map_err(|_| TotpRuntimeError::Incompatible)?;
-        stored = vault.load_data(KeyNamespace::Totp).map_err(map_vault)?;
-    }
+    let anchor = load_anchor_verified(anchor_path, key)?;
+    let stored = vault.load_data(KeyNamespace::Totp).map_err(map_vault)?;
     let declared_wrapped = vault
         .load_wrapped_key()
         .map_err(map_vault)?
         .map(|wrapped| wrapped.marker.generation);
     match stored {
         None => {
-            if let Some(anchor) = anchor
-                && anchor.data_generation > 0
-            {
+            if anchor.is_some() {
+                // Any persisted anchor means data existed; a missing data
+                // artifact is a rollback/inconsistency and never triggers a
+                // permissive empty state.
                 return Err(TotpRuntimeError::Rollback);
             }
             if declared_wrapped.is_some() && matches!(key, UnlockedKey::Keyring(_)) {
@@ -591,6 +731,8 @@ fn load_data_locked(
             Ok((VaultData::empty(), 0))
         }
         Some(stored) => {
+            // Any stale, missing, forged or mismatched anchor fails closed.
+            // There is no automatic one-generation rollback recovery.
             let anchor = anchor.ok_or(TotpRuntimeError::Rollback)?;
             if anchor.data_generation > stored.marker.generation {
                 return Err(TotpRuntimeError::Rollback);
@@ -620,7 +762,6 @@ fn load_data_locked(
             if data.installation_id != anchor.installation_id {
                 return Err(TotpRuntimeError::Rollback);
             }
-            let _ = root;
             Ok((data, stored.marker.generation))
         }
     }
@@ -650,14 +791,30 @@ fn commit_data_locked(
         .map_err(map_vault)?
         .map(|wrapped| wrapped.marker.generation)
         .unwrap_or(0);
-    vault.store_data_atomic(&envelope).map_err(map_vault)?;
+    let previous_marker = read_private_file(&marker_path(anchor_path))?;
+    let marker = marker_from_data(data);
+    let marker_bytes = serde_json::to_vec(&marker).map_err(|_| TotpRuntimeError::Storage)?;
+    let marker_changed = previous_marker.as_deref() != Some(marker_bytes.as_slice());
+    if marker_changed {
+        if let Some(parent) = anchor_path.parent() {
+            ensure_private_dir(parent).map_err(|_| TotpRuntimeError::Storage)?;
+        }
+        atomic_write_private(&marker_path(anchor_path), &marker_bytes)
+            .map_err(|_| TotpRuntimeError::Storage)?;
+    }
+    if let Err(error) = vault.store_data_atomic(&envelope) {
+        if marker_changed {
+            let _ = restore_binding_marker(anchor_path, previous_marker.as_deref());
+        }
+        return Err(map_vault(error));
+    }
     let anchor = Anchor {
         schema_version: TOTP_VAULT_SCHEMA_VERSION,
         installation_id: data.installation_id.clone(),
         data_generation: next_generation,
         wrapped_generation,
     };
-    if let Err(error) = save_anchor(anchor_path, &anchor) {
+    if let Err(error) = save_anchor(anchor_path, key, &anchor) {
         if let Err(rollback_error) =
             vault.rollback_data_generation(KeyNamespace::Totp, next_generation)
         {
@@ -666,6 +823,9 @@ fn commit_data_locked(
                 generation = next_generation,
                 "failed to roll back TOTP data after anchor write failure"
             );
+        }
+        if marker_changed {
+            let _ = restore_binding_marker(anchor_path, previous_marker.as_deref());
         }
         return Err(error);
     }
@@ -679,8 +839,15 @@ impl TotpService {
     }
 
     fn with_backend(paths: ProfilePaths, backend: Arc<dyn KeyringBackend>) -> Self {
-        let anchor_path = paths
-            .state_root
+        // The rollback anchor and nonsecret binding marker live outside the
+        // backed-up profile state tree under the config directory so restoring
+        // `$XDG_STATE_HOME/mxcat/<profile>` cannot restore them together with
+        // the vault.
+        let anchor_root = paths
+            .config_path
+            .parent()
+            .unwrap_or(paths.state_root.as_path());
+        let anchor_path = anchor_root
             .join(ANCHOR_DIR)
             .join(format!("{}.anchor", paths.profile));
         Self {
@@ -739,7 +906,7 @@ impl TotpService {
         let _lock = acquire_lock(&root)?;
         let wrapped = vault.load_wrapped_key().map_err(map_vault)?;
         let stored = vault.load_data(KeyNamespace::Totp).map_err(map_vault)?;
-        let anchor = load_anchor(&root, &anchor_path)?;
+        let anchor = load_anchor_metadata(&anchor_path)?;
         let initialized = wrapped.is_some() || stored.is_some() || anchor.is_some();
         let key = match (backend.selected(), wrapped.as_ref()) {
             (VaultBackend::SecretService, Some(_)) => {
@@ -781,7 +948,7 @@ impl TotpService {
                 }
             }
         };
-        let _ = load_data_locked(&root, &key, &vault, anchor.as_ref())?;
+        let _ = load_data_locked(&root, &key, &vault, &anchor_path)?;
         inner.key = Some(key);
         Ok(())
     }
@@ -789,6 +956,28 @@ impl TotpService {
     /// Re-establish local administrative authority with OS keyring or vault
     /// passphrase reauthentication without creating or changing key material.
     pub fn reauthenticate(&self, passphrase: Option<&SecretText>) -> Result<(), TotpRuntimeError> {
+        self.reauthenticate_with_mode(passphrase, false)
+    }
+
+    /// Re-establish administrative authority for a mutating local
+    /// administration operation (bind/unbind/recovery).
+    ///
+    /// A bare keyring read is possession-only and cannot prove OS user
+    /// presence, so the keyring backend is disabled for these operations with
+    /// an explicit error. Passphrase-backed vaults require the correct
+    /// non-empty vault passphrase.
+    pub fn reauthenticate_admin(
+        &self,
+        passphrase: Option<&SecretText>,
+    ) -> Result<(), TotpRuntimeError> {
+        self.reauthenticate_with_mode(passphrase, true)
+    }
+
+    fn reauthenticate_with_mode(
+        &self,
+        passphrase: Option<&SecretText>,
+        admin_mutation: bool,
+    ) -> Result<(), TotpRuntimeError> {
         let mut inner = self
             .inner
             .lock()
@@ -800,7 +989,7 @@ impl TotpService {
         let _lock = acquire_lock(&root)?;
         let wrapped = vault.load_wrapped_key().map_err(map_vault)?;
         let stored = vault.load_data(KeyNamespace::Totp).map_err(map_vault)?;
-        let anchor = load_anchor(&root, &anchor_path)?;
+        let anchor = load_anchor_metadata(&anchor_path)?;
         let initialized = wrapped.is_some() || stored.is_some() || anchor.is_some();
         if !initialized {
             return Err(TotpRuntimeError::AdminAuthRequired);
@@ -825,6 +1014,12 @@ impl TotpService {
                 return Err(TotpRuntimeError::AdminAuthRequired);
             }
             (VaultBackend::SecretService, None) => {
+                if admin_mutation {
+                    // No OS user-presence prompt is available through this
+                    // keyring backend; fail closed instead of accepting a bare
+                    // keyring read as administrative reauthentication.
+                    return Err(TotpRuntimeError::AdminReauthUnsupported);
+                }
                 if anchor
                     .as_ref()
                     .is_some_and(|anchor| anchor.wrapped_generation != 0)
@@ -838,7 +1033,7 @@ impl TotpService {
                 )
             }
         };
-        load_data_locked(&root, &key, &vault, anchor.as_ref())
+        load_data_locked(&root, &key, &vault, &anchor_path)
             .map_err(|_| TotpRuntimeError::AdminAuthRequired)?;
         inner.key = Some(key);
         Ok(())
@@ -901,9 +1096,8 @@ impl TotpService {
         let outcome = (|| -> Result<R, TotpRuntimeError> {
             let vault = VaultStore::open(&root).map_err(map_vault)?;
             let _lock = acquire_lock(&root)?;
-            let anchor = load_anchor(&root, &anchor_path)?;
             let (mut data, current_generation) =
-                load_data_locked(&root, &key, &vault, anchor.as_ref())?;
+                load_data_locked(&root, &key, &vault, &anchor_path)?;
             let domain = rate_clock_domain();
             let mut normalized = false;
             match data.rate_domain.as_deref() {
@@ -987,7 +1181,7 @@ impl TotpService {
             } else {
                 let root = inner.root.clone();
                 let anchor_path = inner.anchor_path.clone();
-                let anchor = load_anchor(&root, &anchor_path);
+                let anchor = load_anchor_metadata(&anchor_path);
                 let state = match VaultStore::open(&root) {
                     Err(_) => {
                         return TotpListSummary {
@@ -1361,7 +1555,11 @@ impl TotpService {
             super::validate_code_secret(code)?;
             super::validate_wall_time(now_unix_secs)?;
         }
-        self.reauthenticate(reauth)?;
+        if recovery {
+            self.reauthenticate_admin(reauth)?;
+        } else {
+            self.reauthenticate(reauth)?;
+        }
         if let Some(code) = current_code
             && !recovery
         {
@@ -1596,6 +1794,116 @@ impl TotpService {
         result
     }
 
+    fn anchor_path_clone(&self) -> Option<PathBuf> {
+        self.inner
+            .lock()
+            .ok()
+            .map(|inner| inner.anchor_path.clone())
+    }
+
+    fn write_pending_binding_marker(
+        anchor_path: &Path,
+        service: &str,
+    ) -> Result<(), TotpRuntimeError> {
+        let mut marker = load_binding_marker(anchor_path)?.unwrap_or(BindingMarker {
+            schema_version: MARKER_SCHEMA_VERSION,
+            services: Vec::new(),
+        });
+        if !marker.services.iter().any(|item| item == service) {
+            marker.services.push(service.to_owned());
+            marker.services.sort();
+            marker.services.dedup();
+            write_binding_marker(anchor_path, &marker)?;
+        }
+        Ok(())
+    }
+
+    /// Resolve listener policy while the vault is locked using only metadata.
+    ///
+    /// A bound service, missing/inconsistent marker, stale anchor generation or
+    /// missing policy fails closed; `device-v1` is never advertised on a guess.
+    fn resolve_locked_listener(
+        root: &Path,
+        anchor_path: &Path,
+        service: &str,
+        existing_required_method: Option<&str>,
+    ) -> Result<ListenerTotpResolution, TotpRuntimeError> {
+        let marker = load_binding_marker(anchor_path)?;
+        if marker
+            .as_ref()
+            .is_some_and(|marker| marker.services.iter().any(|item| item == service))
+        {
+            return Err(TotpRuntimeError::Locked);
+        }
+        let root_exists = match fs::symlink_metadata(root) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(TotpRuntimeError::Storage);
+                }
+                true
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => return Err(TotpRuntimeError::Storage),
+        };
+        let (stored, wrapped) = if root_exists {
+            let vault = VaultStore::open(root).map_err(map_vault)?;
+            let _lock = acquire_lock(root)?;
+            let stored = vault.load_data(KeyNamespace::Totp).map_err(map_vault)?;
+            let wrapped = vault
+                .load_wrapped_key()
+                .map_err(map_vault)?
+                .map(|wrapped| wrapped.marker.generation);
+            (stored, wrapped)
+        } else {
+            (None, None)
+        };
+        let anchor = load_anchor_metadata(anchor_path)?;
+        if stored.is_none() {
+            if anchor.is_some() || marker.is_some() {
+                return Err(TotpRuntimeError::Rollback);
+            }
+            if existing_required_method.is_none() && wrapped.is_some() {
+                // An initialized locked vault must not advertise device-v1 when
+                // its stored policy is missing.
+                return Err(TotpRuntimeError::Locked);
+            }
+            return match existing_required_method {
+                Some(method) if method == core::AuthorizationMethod::DEVICE_V1_ID => {
+                    Ok(ListenerTotpResolution::DeviceOnly)
+                }
+                Some(_) => Err(TotpRuntimeError::Locked),
+                None => Ok(ListenerTotpResolution::DeviceOnly),
+            };
+        }
+        let stored = stored.ok_or(TotpRuntimeError::Storage)?;
+        let anchor = anchor.ok_or(TotpRuntimeError::Rollback)?;
+        if anchor.data_generation > stored.marker.generation {
+            return Err(TotpRuntimeError::Rollback);
+        }
+        if anchor.data_generation != stored.marker.generation
+            || anchor.data_generation != stored.envelope.generation
+        {
+            return Err(TotpRuntimeError::Incompatible);
+        }
+        match (wrapped, anchor.wrapped_generation) {
+            (Some(generation), anchor_generation)
+                if generation > 0 && generation == anchor_generation => {}
+            (None, 0) => {}
+            _ => return Err(TotpRuntimeError::Incompatible),
+        }
+        let marker = marker.ok_or(TotpRuntimeError::Incompatible)?;
+        if marker.services.iter().any(|item| item == service) {
+            return Err(TotpRuntimeError::Locked);
+        }
+        match existing_required_method {
+            Some(method) if method == core::AuthorizationMethod::DEVICE_V1_ID => {
+                Ok(ListenerTotpResolution::DeviceOnly)
+            }
+            Some(_) => Err(TotpRuntimeError::Locked),
+            None => Err(TotpRuntimeError::Locked),
+        }
+    }
+
     /// Resolve sticky listener policy for one service, persisting a newly
     /// created binding before advertisement.
     pub(crate) fn resolve_listener(
@@ -1618,7 +1926,13 @@ impl TotpService {
             .map(super::validate_factor_name)
             .transpose()?;
         if existing_required_method == Some(core::TOTP_AUTH_METHOD) {
-            return self.transact(now_mono_ms, |_inner, data, _gen, _key| {
+            return self.transact(now_mono_ms, |inner, data, _gen, _key| {
+                let marker = load_binding_marker(&inner.anchor_path)?;
+                if marker.as_ref().is_none_or(|marker| {
+                    !marker.services.iter().any(|item| item == service.as_str())
+                }) {
+                    return Err(TotpRuntimeError::Incompatible);
+                }
                 let binding = data
                     .binding_for_service(service.as_str())
                     .ok_or(TotpRuntimeError::SecretMissing)?
@@ -1645,7 +1959,12 @@ impl TotpService {
             })?;
         }
         if let Some(requested) = requested {
-            return self.transact(now_mono_ms, |_inner, data, _gen, _key| {
+            if !self.is_unlocked() {
+                return Err(TotpRuntimeError::Locked);
+            }
+            let anchor_path = self.anchor_path_clone().ok_or(TotpRuntimeError::Storage)?;
+            let previous_marker = read_private_file(&marker_path(&anchor_path))?;
+            let result = self.transact(now_mono_ms, |inner, data, _gen, _key| {
                 if data.binding_for_service(service.as_str()).is_some() {
                     return Err(TotpRuntimeError::Incompatible);
                 }
@@ -1662,23 +1981,112 @@ impl TotpService {
                     policy_generation: 1,
                 };
                 let core_binding = core_binding(data, &binding_record)?;
+                Self::write_pending_binding_marker(&inner.anchor_path, service.as_str())?;
                 data.bindings.push(binding_record);
                 Ok((Ok(ListenerTotpResolution::Create(core_binding, 1)), true))
-            })?;
+            });
+            return match result {
+                Ok(inner) => inner,
+                Err(error) => {
+                    let _ = restore_binding_marker(&anchor_path, previous_marker.as_deref());
+                    Err(error)
+                }
+            };
         }
-        // A device-only or unbound service does not require the TOTP vault to
-        // be unlocked; feature-on builds must keep unprotected listeners
-        // working before any TOTP profile exists. When the vault is unlocked,
-        // reject an inconsistent hidden binding instead of weakening it.
-        if !self.is_unlocked() {
-            return Ok(ListenerTotpResolution::DeviceOnly);
+        let (unlocked, root, anchor_path) = {
+            let inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (
+                inner.key.is_some(),
+                inner.root.clone(),
+                inner.anchor_path.clone(),
+            )
+        };
+        if !unlocked {
+            return Self::resolve_locked_listener(
+                &root,
+                &anchor_path,
+                service.as_str(),
+                existing_required_method,
+            );
         }
-        self.read_data(now_mono_ms, |data| {
+        self.transact(now_mono_ms, |inner, data, _gen, _key| {
+            let marker = load_binding_marker(&inner.anchor_path)?;
             if data.binding_for_service(service.as_str()).is_some() {
-                Err(TotpRuntimeError::Incompatible)
-            } else {
-                Ok(ListenerTotpResolution::DeviceOnly)
+                return Err(TotpRuntimeError::Incompatible);
             }
+            if marker
+                .as_ref()
+                .is_some_and(|marker| marker.services.iter().any(|item| item == service.as_str()))
+            {
+                return Err(TotpRuntimeError::Incompatible);
+            }
+            let mut expected: Vec<String> = data
+                .bindings
+                .iter()
+                .map(|binding| binding.service.clone())
+                .collect();
+            expected.sort();
+            expected.dedup();
+            match &marker {
+                Some(marker) if marker.services != expected => {
+                    return Err(TotpRuntimeError::Incompatible);
+                }
+                None if !expected.is_empty() => {
+                    return Err(TotpRuntimeError::Incompatible);
+                }
+                _ => {}
+            }
+            Ok((Ok(ListenerTotpResolution::DeviceOnly), false))
+        })?
+    }
+
+    /// Capture the current binding record for transactional rollback.
+    pub(crate) fn binding_snapshot(
+        &self,
+        service: &ServiceName,
+        now_mono_ms: u64,
+    ) -> Result<Option<BindingSnapshot>, TotpRuntimeError> {
+        service
+            .validate()
+            .map_err(|_| TotpRuntimeError::InvalidRequest)?;
+        self.read_data(now_mono_ms, |data| {
+            data.binding_for_service(service.as_str())
+                .map(|binding| BindingSnapshot {
+                    factor: binding.factor.clone(),
+                    factor_generation: binding.factor_generation,
+                    policy_generation: binding.policy_generation,
+                })
+        })
+    }
+
+    /// Restore a binding record after a failed policy transaction.
+    pub(crate) fn restore_service_binding(
+        &self,
+        service: &ServiceName,
+        previous: Option<BindingSnapshot>,
+        now_mono_ms: u64,
+    ) -> Result<(), TotpRuntimeError> {
+        service
+            .validate()
+            .map_err(|_| TotpRuntimeError::InvalidRequest)?;
+        self.transact(now_mono_ms, |_inner, data, _gen, _key| {
+            data.bindings
+                .retain(|binding| binding.service != service.as_str());
+            if let Some(previous) = previous {
+                let record = BindingRecord {
+                    schema_version: TOTP_POLICY_SCHEMA_VERSION,
+                    service: service.as_str().to_owned(),
+                    factor: previous.factor,
+                    factor_generation: previous.factor_generation,
+                    policy_generation: previous.policy_generation,
+                };
+                let _ = core_binding(data, &record)?;
+                data.bindings.push(record);
+            }
+            Ok((Ok(()), true))
         })?
     }
 
@@ -1694,8 +2102,10 @@ impl TotpService {
             .validate()
             .map_err(|_| TotpRuntimeError::InvalidRequest)?;
         let factor = super::validate_factor_name(factor)?;
-        self.reauthenticate(reauth)?;
-        self.transact(now_mono_ms, |_inner, data, _gen, _key| {
+        self.reauthenticate_admin(reauth)?;
+        let anchor_path = self.anchor_path_clone().ok_or(TotpRuntimeError::Storage)?;
+        let previous_marker = read_private_file(&marker_path(&anchor_path))?;
+        let result = self.transact(now_mono_ms, |inner, data, _gen, _key| {
             let factor_record = data.factor(&factor).ok_or(TotpRuntimeError::NotFound)?;
             let generation = factor_record.generation;
             let policy_generation = match data.binding_for_service(service.as_str()) {
@@ -1713,11 +2123,16 @@ impl TotpService {
                 policy_generation,
             };
             let core_binding = core_binding(data, &binding_record)?;
+            Self::write_pending_binding_marker(&inner.anchor_path, service.as_str())?;
             data.bindings
                 .retain(|binding| binding.service != service.as_str());
             data.bindings.push(binding_record);
             Ok((Ok((core_binding, policy_generation)), true))
-        })?
+        });
+        if result.is_err() {
+            let _ = restore_binding_marker(&anchor_path, previous_marker.as_deref());
+        }
+        result?
     }
 
     /// Explicit administrative unbind on a stopped service.
@@ -1734,7 +2149,7 @@ impl TotpService {
         if !confirmed {
             return Err(TotpRuntimeError::InvalidRequest);
         }
-        self.reauthenticate(reauth)?;
+        self.reauthenticate_admin(reauth)?;
         self.transact(now_mono_ms, |_inner, data, _gen, _key| {
             let before = data.bindings.len();
             data.bindings

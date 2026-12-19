@@ -602,10 +602,13 @@ async fn call_with_unlock(
 ) -> Result<IpcResult, mxcat_runtime::IpcError> {
     match client.call(request.clone()).await {
         Err(error) if error.code == "STORE_LOCKED" => {
-            let Ok(Some(passphrase)) =
-                client::prompt_passphrase("Matrix profile store passphrase: ")
-            else {
-                return Err(error);
+            let passphrase = match prompt_passphrase_signal("Matrix profile store passphrase: ")
+                .await
+            {
+                Ok(Some(passphrase)) => passphrase,
+                Ok(None) => return Err(error),
+                Err(event) if event.code == "INTERRUPTED" => return Err(interrupted_ipc_error()),
+                Err(_) => return Err(error),
             };
             client.call(IpcRequest::Unlock { passphrase }).await?;
             client.call(request).await
@@ -620,13 +623,47 @@ fn input_error_event(error: TotpInputError) -> ErrorEvent {
     ErrorEvent::new(error.code(), error.message())
 }
 
+fn interrupted_event(message: &str) -> ErrorEvent {
+    ErrorEvent::new("INTERRUPTED", message)
+}
+
+fn interrupted_ipc_error() -> mxcat_runtime::IpcError {
+    let mut error = mxcat_runtime::IpcError::new(
+        "INTERRUPTED",
+        "interrupted by signal",
+        mxcat_core::ExitStatus::InvalidInput,
+        false,
+    );
+    error.exit_status = EXIT_INTERRUPTED as u8;
+    error
+}
+
+async fn prompt_passphrase_signal(prompt: &str) -> Result<Option<SecretText>, ErrorEvent> {
+    let prompt = prompt.to_owned();
+    match client::run_prompt_with_signals(move |cancel| {
+        client::prompt_passphrase_blocking(&prompt, &cancel)
+    })
+    .await
+    {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(_)) => Err(ErrorEvent::new(
+            totp::INVALID_REQUEST,
+            "failed to read the passphrase from the controlling terminal",
+        )),
+        Err(client::PromptInterrupted) => {
+            Err(interrupted_event("interrupted; no input was accepted"))
+        }
+    }
+}
+
 async fn acquire_tty_code(prompt: String, timeout: Duration) -> Result<SecretText, ErrorEvent> {
-    let cancel = Arc::new(AtomicBool::new(false));
-    let result = tokio::task::spawn_blocking(move || {
+    let result = client::run_prompt_with_signals(move |cancel| {
         totp::prompt_totp_code_tty_blocking(&prompt, timeout, &cancel)
     })
     .await
-    .map_err(|_| input_error_event(TotpInputError::Io))?;
+    .map_err(|client::PromptInterrupted| {
+        interrupted_event("interrupted; no TOTP code was accepted")
+    })?;
     match result {
         Ok(Some(code)) => Ok(code),
         Ok(None) => Err(input_error_event(TotpInputError::NoTerminal)),
@@ -634,29 +671,29 @@ async fn acquire_tty_code(prompt: String, timeout: Duration) -> Result<SecretTex
     }
 }
 
-fn prompt_required_passphrase(prompt: &str) -> Result<SecretText, ErrorEvent> {
-    match client::prompt_passphrase(prompt) {
-        Ok(Some(passphrase)) if !passphrase.is_empty() => Ok(passphrase),
-        Ok(_) => Err(ErrorEvent::new(
+async fn prompt_required_passphrase(prompt: &str) -> Result<SecretText, ErrorEvent> {
+    match prompt_passphrase_signal(prompt).await? {
+        Some(passphrase) if !passphrase.is_empty() => Ok(passphrase),
+        _ => Err(ErrorEvent::new(
             totp::AUTH_INPUT_REQUIRED,
             "a controlling terminal and a non-empty passphrase are required for local TOTP administration",
-        )),
-        Err(_) => Err(ErrorEvent::new(
-            totp::INVALID_REQUEST,
-            "failed to read the passphrase from the controlling terminal",
         )),
     }
 }
 
 enum AdminReauth {
-    /// OS-keyring reauthentication needs no passphrase; the daemon reopens the
-    /// existing keyring key and the request omits `reauth`.
+    /// OS-keyring reauthentication used only for normal rotation, which still
+    /// requires a current authenticator code. Administrative bind/unbind and
+    /// recovery reject the keyring backend.
     Keyring,
     /// Passphrase-backed vault reauthentication requires a non-empty passphrase.
     Passphrase(SecretText),
 }
 
-async fn resolve_admin_reauth(client: &mut IpcClient) -> Result<AdminReauth, ErrorEvent> {
+async fn resolve_admin_reauth(
+    client: &mut IpcClient,
+    require_user_presence: bool,
+) -> Result<AdminReauth, ErrorEvent> {
     let result = client
         .call(IpcRequest::TotpList)
         .await
@@ -668,10 +705,18 @@ async fn resolve_admin_reauth(client: &mut IpcClient) -> Result<AdminReauth, Err
         ));
     };
     match backend.as_str() {
+        "keyring" if require_user_presence => Err(ErrorEvent::new(
+            "AUTH_UNSUPPORTED",
+            "OS user-presence reauthentication is unavailable for the keyring vault; local TOTP administration requires a passphrase-backed vault",
+        )
+        .with_recovery(
+            "Use a passphrase-backed TOTP vault for local bind/unbind/recovery administration; a bare OS keyring read is not treated as user-presence reauthentication.",
+        )),
         "keyring" => Ok(AdminReauth::Keyring),
         "passphrase" => {
             let passphrase =
-                prompt_required_passphrase("Vault passphrase for local TOTP administration: ")?;
+                prompt_required_passphrase("Vault passphrase for local TOTP administration: ")
+                    .await?;
             Ok(AdminReauth::Passphrase(passphrase))
         }
         _ => Err(ErrorEvent::new(
@@ -697,8 +742,13 @@ where
     }
 }
 
-fn prompt_required_confirmation(prompt: &str, unchanged: &str) -> Result<(), ErrorEvent> {
-    match client::prompt_local_confirmation(prompt) {
+async fn prompt_required_confirmation(prompt: &str, unchanged: &str) -> Result<(), ErrorEvent> {
+    let result = client::prompt_local_confirmation_async(prompt)
+        .await
+        .map_err(|client::PromptInterrupted| {
+            interrupted_event("interrupted; local confirmation was cancelled")
+        })?;
+    match result {
         Ok(Some(true)) => Ok(()),
         Ok(Some(false)) => Err(ErrorEvent::new(
             "AUTH_DENIED",
@@ -929,7 +979,7 @@ async fn run_totp_management(client: &mut IpcClient, action: TotpAction, output:
             account,
             recovery,
         } => {
-            let reauth = match resolve_admin_reauth(client).await {
+            let reauth = match resolve_admin_reauth(client, recovery).await {
                 Ok(reauth) => reauth,
                 Err(event) => return write_stderr_error(output, &event),
             };
@@ -991,7 +1041,9 @@ async fn run_totp_management(client: &mut IpcClient, action: TotpAction, output:
             if let Err(event) = prompt_required_confirmation(
                 &format!("Remove TOTP profile {name}? [y/N] "),
                 "TOTP profile",
-            ) {
+            )
+            .await
+            {
                 return write_stderr_error(output, &event);
             }
             let code = match acquire_tty_code(
@@ -1021,7 +1073,7 @@ async fn run_totp_management(client: &mut IpcClient, action: TotpAction, output:
             }
         }
         TotpAction::Bind { service, factor } => {
-            let reauth = match resolve_admin_reauth(client).await {
+            let reauth = match resolve_admin_reauth(client, true).await {
                 Ok(reauth) => reauth,
                 Err(event) => return write_stderr_error(output, &event),
             };
@@ -1043,10 +1095,12 @@ async fn run_totp_management(client: &mut IpcClient, action: TotpAction, output:
             if let Err(event) = prompt_required_confirmation(
                 &format!("Unbind service {service} from its TOTP factor? [y/N] "),
                 "service binding",
-            ) {
+            )
+            .await
+            {
                 return write_stderr_error(output, &event);
             }
-            let reauth = match resolve_admin_reauth(client).await {
+            let reauth = match resolve_admin_reauth(client, true).await {
                 Ok(reauth) => reauth,
                 Err(event) => return write_stderr_error(output, &event),
             };
@@ -1068,7 +1122,9 @@ async fn run_totp_management(client: &mut IpcClient, action: TotpAction, output:
 }
 
 async fn run_unlock(client: &mut IpcClient, output: &Output) -> i32 {
-    let passphrase = match client::prompt_passphrase("Profile store and TOTP vault passphrase: ") {
+    let passphrase = match prompt_passphrase_signal("Profile store and TOTP vault passphrase: ")
+        .await
+    {
         Ok(Some(passphrase)) if !passphrase.is_empty() => passphrase,
         Ok(_) => {
             let event = ErrorEvent::new(
@@ -1077,13 +1133,7 @@ async fn run_unlock(client: &mut IpcClient, output: &Output) -> i32 {
             );
             return write_stderr_error(output, &event);
         }
-        Err(_) => {
-            let event = ErrorEvent::new(
-                totp::INVALID_REQUEST,
-                "failed to read the passphrase from the controlling terminal",
-            );
-            return write_stderr_error(output, &event);
-        }
+        Err(event) => return write_stderr_error(output, &event),
     };
     match client.call(IpcRequest::Unlock { passphrase }).await {
         Ok(result) => emit_outcome(output, render::render_ipc_result(result)),
@@ -1137,9 +1187,13 @@ async fn run_login(
     output: &Output,
 ) -> i32 {
     emit_privacy_warning(output);
-    let passphrase = client::prompt_passphrase("Matrix profile store passphrase: ")
-        .ok()
-        .flatten();
+    let passphrase = match prompt_passphrase_signal("Matrix profile store passphrase: ").await {
+        Ok(passphrase) => passphrase,
+        Err(event) if event.code == "INTERRUPTED" => {
+            return write_stderr_error(output, &event);
+        }
+        Err(_) => None,
+    };
     let request = IpcRequest::Login {
         user,
         homeserver,
@@ -1574,6 +1628,11 @@ where
                         ),
                     ));
                 }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                    return Err(interrupted_event(
+                        "interrupted; STUN/TURN disclosure was not confirmed and no job or network gathering was started",
+                    ));
+                }
                 Err(error) => {
                     return Err(ErrorEvent::new(
                         "NETWORK_DISCLOSURE_REQUIRED",
@@ -1903,6 +1962,8 @@ struct ForegroundSignals {
     interrupt: Option<tokio::signal::unix::Signal>,
     #[cfg(unix)]
     terminate: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    hangup: Option<tokio::signal::unix::Signal>,
 }
 
 impl ForegroundSignals {
@@ -1913,6 +1974,7 @@ impl ForegroundSignals {
             Self {
                 interrupt: signal(SignalKind::interrupt()).ok(),
                 terminate: signal(SignalKind::terminate()).ok(),
+                hangup: signal(SignalKind::hangup()).ok(),
             }
         }
         #[cfg(not(unix))]
@@ -1924,20 +1986,23 @@ impl ForegroundSignals {
     async fn recv(&mut self) {
         #[cfg(unix)]
         {
-            match (self.interrupt.as_mut(), self.terminate.as_mut()) {
-                (Some(interrupt), Some(terminate)) => {
-                    tokio::select! {
-                        _ = interrupt.recv() => {}
-                        _ = terminate.recv() => {}
+            async fn wait(signal: &mut Option<tokio::signal::unix::Signal>) {
+                match signal {
+                    Some(signal) => {
+                        let _ = signal.recv().await;
                     }
+                    None => std::future::pending::<()>().await,
                 }
-                (Some(interrupt), None) => {
-                    let _ = interrupt.recv().await;
-                }
-                (None, Some(terminate)) => {
-                    let _ = terminate.recv().await;
-                }
-                (None, None) => std::future::pending::<()>().await,
+            }
+            let Self {
+                interrupt,
+                terminate,
+                hangup,
+            } = self;
+            tokio::select! {
+                () = wait(interrupt) => {}
+                () = wait(terminate) => {}
+                () = wait(hangup) => {}
             }
         }
         #[cfg(not(unix))]

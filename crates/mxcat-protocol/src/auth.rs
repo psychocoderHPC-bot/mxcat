@@ -8,9 +8,13 @@
 //! 128-bit challenge identifier. No TOTP seed, Matrix grant secret or arbitrary
 //! reason detail is carried by these messages.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::str::FromStr;
 
+use serde::de::{
+    Deserialize as DeDeserialize, Deserializer as DeDeserializer, MapAccess, SeqAccess, Visitor,
+};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::limits::{
@@ -45,15 +49,24 @@ impl AuthMessageKind {
 ///
 /// Leading zeros are preserved. `Debug` and `Display` never reveal the value.
 #[derive(Clone, PartialEq, Eq, Hash)]
-pub struct TotpCode(String);
+pub struct TotpCode([u8; TOTP_CODE_DIGITS]);
+
+impl Drop for TotpCode {
+    fn drop(&mut self) {
+        self.0.fill(0);
+    }
+}
 
 impl TotpCode {
     /// Parse exactly six ASCII digits.
     pub fn new(value: &str) -> Result<Self, ProtocolError> {
-        if value.len() != TOTP_CODE_DIGITS || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        let bytes = value.as_bytes();
+        if bytes.len() != TOTP_CODE_DIGITS || !bytes.iter().all(|byte| byte.is_ascii_digit()) {
             return Err(ProtocolError::InvalidField("code"));
         }
-        Ok(Self(value.to_owned()))
+        let mut digits = [0u8; TOTP_CODE_DIGITS];
+        digits.copy_from_slice(bytes);
+        Ok(Self(digits))
     }
 
     /// Alias for [`Self::new`].
@@ -63,7 +76,7 @@ impl TotpCode {
 
     /// Revalidate the stored code.
     pub fn validate(&self) -> Result<(), ProtocolError> {
-        if self.0.len() != TOTP_CODE_DIGITS || !self.0.bytes().all(|byte| byte.is_ascii_digit()) {
+        if !self.0.iter().all(|byte| byte.is_ascii_digit()) {
             return Err(ProtocolError::InvalidField("code"));
         }
         Ok(())
@@ -71,7 +84,7 @@ impl TotpCode {
 
     /// Borrow the sensitive code for wire serialization only.
     pub fn expose(&self) -> &str {
-        &self.0
+        std::str::from_utf8(&self.0).expect("TOTP digits are ASCII")
     }
 }
 
@@ -97,7 +110,7 @@ impl FromStr for TotpCode {
 
 impl Serialize for TotpCode {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.0)
+        serializer.serialize_str(self.expose())
     }
 }
 
@@ -318,6 +331,7 @@ impl AuthMessage {
     /// Parse bounded JSON bytes and run strict validation.
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, ProtocolError> {
         validate_auth_control_len(bytes.len())?;
+        reject_duplicate_json_keys(bytes)?;
         let message: Self = serde_json::from_slice(bytes)
             .map_err(|err| ProtocolError::MalformedJson(err.to_string()))?;
         message.validate()?;
@@ -333,6 +347,72 @@ impl AuthMessage {
     pub fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
         Self::from_json_bytes(bytes)
     }
+}
+
+struct NoDuplicate;
+
+impl<'de> DeDeserialize<'de> for NoDuplicate {
+    fn deserialize<D: DeDeserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(NoDuplicateVisitor)
+    }
+}
+
+struct NoDuplicateVisitor;
+
+impl<'de> Visitor<'de> for NoDuplicateVisitor {
+    type Value = NoDuplicate;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON value without duplicate object keys")
+    }
+    fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E> {
+        Ok(NoDuplicate)
+    }
+    fn visit_i64<E>(self, _value: i64) -> Result<Self::Value, E> {
+        Ok(NoDuplicate)
+    }
+    fn visit_u64<E>(self, _value: u64) -> Result<Self::Value, E> {
+        Ok(NoDuplicate)
+    }
+    fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E> {
+        Ok(NoDuplicate)
+    }
+    fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E> {
+        Ok(NoDuplicate)
+    }
+    fn visit_string<E>(self, _value: String) -> Result<Self::Value, E> {
+        Ok(NoDuplicate)
+    }
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(NoDuplicate)
+    }
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(NoDuplicate)
+    }
+    fn visit_some<D: DeDeserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        NoDuplicate::deserialize(deserializer)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while let Some(NoDuplicate) = seq.next_element::<NoDuplicate>()? {}
+        Ok(NoDuplicate)
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut seen = BTreeSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if !seen.insert(key) {
+                return Err(serde::de::Error::custom("duplicate JSON key"));
+            }
+            let _: NoDuplicate = map.next_value()?;
+        }
+        Ok(NoDuplicate)
+    }
+}
+
+fn reject_duplicate_json_keys(bytes: &[u8]) -> Result<(), ProtocolError> {
+    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+    NoDuplicate::deserialize(&mut deserializer)
+        .and_then(|_| deserializer.end())
+        .map_err(|err| ProtocolError::MalformedJson(err.to_string()))
 }
 
 fn validate_version(v: u16) -> Result<(), ProtocolError> {

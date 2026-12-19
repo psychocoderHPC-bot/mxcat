@@ -118,9 +118,12 @@ pub struct ControlledStore {
     fail_approval_save: AtomicBool,
     fail_audit_save: AtomicBool,
     fail_device_trust_save: AtomicBool,
+    fail_service_policy_save: AtomicBool,
     fail_delete_credentials: AtomicBool,
     fail_mark_credentials_revoked: AtomicBool,
     block: Arc<(Mutex<ControlledStoreBlock>, Condvar)>,
+    policy_load_block: Arc<(Mutex<ControlledStoreBlock>, Condvar)>,
+    policy_save_block: Arc<(Mutex<ControlledStoreBlock>, Condvar)>,
     delete_block: Arc<(Mutex<ControlledStoreBlock>, Condvar)>,
     is_locked_block: Arc<(Mutex<ControlledStoreBlock>, Condvar)>,
 }
@@ -133,9 +136,18 @@ impl ControlledStore {
             fail_approval_save: AtomicBool::new(false),
             fail_audit_save: AtomicBool::new(false),
             fail_device_trust_save: AtomicBool::new(false),
+            fail_service_policy_save: AtomicBool::new(false),
             fail_delete_credentials: AtomicBool::new(false),
             fail_mark_credentials_revoked: AtomicBool::new(false),
             block: Arc::new((Mutex::new(ControlledStoreBlock::default()), Condvar::new())),
+            policy_load_block: Arc::new((
+                Mutex::new(ControlledStoreBlock::default()),
+                Condvar::new(),
+            )),
+            policy_save_block: Arc::new((
+                Mutex::new(ControlledStoreBlock::default()),
+                Condvar::new(),
+            )),
             delete_block: Arc::new((Mutex::new(ControlledStoreBlock::default()), Condvar::new())),
             is_locked_block: Arc::new((
                 Mutex::new(ControlledStoreBlock::default()),
@@ -167,6 +179,10 @@ impl ControlledStore {
 
     pub fn set_fail_device_trust_save(&self, fail: bool) {
         self.fail_device_trust_save.store(fail, Ordering::SeqCst);
+    }
+
+    pub fn set_fail_service_policy_save(&self, fail: bool) {
+        self.fail_service_policy_save.store(fail, Ordering::SeqCst);
     }
 
     pub fn arm_block_next_approval_save(&self) {
@@ -201,6 +217,102 @@ impl ControlledStore {
         let mut state = self.block.0.lock().unwrap();
         state.released = true;
         self.block.1.notify_all();
+    }
+
+    pub fn arm_block_next_service_policy_load(&self) {
+        let mut state = self.policy_load_block.0.lock().unwrap();
+        state.armed = true;
+        state.skip_calls = 0;
+        state.entered = false;
+        state.released = false;
+    }
+
+    pub fn wait_for_blocked_service_policy_load(&self, timeout: Duration) -> bool {
+        let (lock, condvar) = &*self.policy_load_block;
+        let mut state = lock.lock().unwrap();
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if state.entered {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next, result) = condvar.wait_timeout(state, remaining).unwrap();
+            state = next;
+            if result.timed_out() && !state.entered {
+                return false;
+            }
+        }
+    }
+
+    pub fn release_blocked_service_policy_load(&self) {
+        let mut state = self.policy_load_block.0.lock().unwrap();
+        state.released = true;
+        self.policy_load_block.1.notify_all();
+    }
+
+    fn block_service_policy_load_if_armed(&self) {
+        let (lock, condvar) = &*self.policy_load_block;
+        let mut state = lock.lock().unwrap();
+        if !state.armed {
+            return;
+        }
+        state.armed = false;
+        state.entered = true;
+        condvar.notify_all();
+        while !state.released {
+            state = condvar.wait(state).unwrap();
+        }
+    }
+
+    pub fn arm_block_next_service_policy_save(&self) {
+        let mut state = self.policy_save_block.0.lock().unwrap();
+        state.armed = true;
+        state.skip_calls = 0;
+        state.entered = false;
+        state.released = false;
+    }
+
+    pub fn wait_for_blocked_service_policy_save(&self, timeout: Duration) -> bool {
+        let (lock, condvar) = &*self.policy_save_block;
+        let mut state = lock.lock().unwrap();
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if state.entered {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next, result) = condvar.wait_timeout(state, remaining).unwrap();
+            state = next;
+            if result.timed_out() && !state.entered {
+                return false;
+            }
+        }
+    }
+
+    pub fn release_blocked_service_policy_save(&self) {
+        let mut state = self.policy_save_block.0.lock().unwrap();
+        state.released = true;
+        self.policy_save_block.1.notify_all();
+    }
+
+    fn block_service_policy_save_if_armed(&self) {
+        let (lock, condvar) = &*self.policy_save_block;
+        let mut state = lock.lock().unwrap();
+        if !state.armed {
+            return;
+        }
+        state.armed = false;
+        state.entered = true;
+        condvar.notify_all();
+        while !state.released {
+            state = condvar.wait(state).unwrap();
+        }
     }
 
     pub fn arm_block_next_delete_credentials(&self) {
@@ -352,6 +464,7 @@ impl StateStore for ControlledStore {
     }
 
     fn load_service_policies(&self) -> Result<mxcat_runtime::ServicePolicyState, StoreError> {
+        self.block_service_policy_load_if_armed();
         self.inner.load_service_policies()
     }
 
@@ -359,6 +472,10 @@ impl StateStore for ControlledStore {
         &self,
         record: &mxcat_runtime::ServicePolicyRecord,
     ) -> Result<(), StoreError> {
+        self.block_service_policy_save_if_armed();
+        if self.fail_service_policy_save.load(Ordering::SeqCst) {
+            return Err(StoreError::Io("injected policy save failure".into()));
+        }
         self.inner.save_service_policy(record)
     }
 

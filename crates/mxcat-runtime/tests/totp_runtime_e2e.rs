@@ -5,6 +5,7 @@
 
 mod engine_common;
 
+use std::fs;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -182,6 +183,7 @@ async fn fetch_private_qr(client: &mut IpcClient, enrollment_id: &str, nonce: &s
 
 struct Pair {
     env: EngineEnv,
+    listener_store: Arc<ControlledStore>,
     hub: Arc<LoopbackHub>,
     wall: WallClock,
     mono: MonoClock,
@@ -218,11 +220,11 @@ impl Pair {
         let connector_fp = key_fingerprint(connector_key);
         let listener_paths = env.paths("listener");
         let connector_paths = env.paths("connector");
-        let listener_store = store_with_credentials(
+        let listener_store = ControlledStore::new(store_with_credentials(
             &listener_paths,
             credentials_for("@alice:example.org", "LISTENER1"),
             approvals_for(&[("CONNECTOR1", &connector_fp)]),
-        );
+        ));
         let connector_store = store_with_credentials(
             &connector_paths,
             credentials_for("@alice:example.org", "CONNECTOR1"),
@@ -253,7 +255,7 @@ impl Pair {
         let listener_handle = spawn_engine_daemon(
             DaemonConfig::new(listener_paths.clone()).unwrap(),
             listener_engine,
-            listener_store,
+            listener_store.clone(),
             listener_cancel.clone(),
         )
         .await;
@@ -308,6 +310,7 @@ impl Pair {
             .expect("bind");
         Self {
             env,
+            listener_store,
             hub,
             wall,
             mono,
@@ -501,7 +504,6 @@ async fn totp_three_attempts_exhausted_sends_generic_denied() {
     assert_eq!(ended.message, "TOTP authentication denied");
     assert!(!ended.message.contains("attempt"));
     no_local_listener(bind_port).await;
-    let _ = target_port;
     pair.finish().await;
 }
 
@@ -711,5 +713,485 @@ async fn totp_lock_closes_active_session_and_locks_vault() {
         IpcResult::TotpList { vault_state, .. } => assert_eq!(vault_state, "locked"),
         other => panic!("unexpected list: {other:?}"),
     }
+    pair.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bind_and_unbind_policy_save_failure_roll_back_atomically() {
+    let mut pair = Pair::new("policy-rollback").await;
+    // Failed bind policy save rolls back the vault binding and marker.
+    pair.listener_store.set_fail_service_policy_save(true);
+    let failed = pair
+        .listener
+        .call(IpcRequest::TotpBind {
+            service: "bar".into(),
+            factor: "work".into(),
+            reauth: Some(SecretText::new(PASSPHRASE)),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(failed.code, "STORAGE_FAILURE");
+    pair.listener_store.set_fail_service_policy_save(false);
+    let policies = pair.listener_store.load_service_policies().unwrap();
+    assert!(
+        policies
+            .policies
+            .iter()
+            .all(|record| record.service != "bar"),
+        "failed bind must not persist a policy"
+    );
+    assert!(
+        policies
+            .policies
+            .iter()
+            .all(|record| record.service != "bar" || record.is_totp())
+    );
+    let rebind = pair
+        .listener
+        .call(IpcRequest::TotpBind {
+            service: "bar".into(),
+            factor: "work".into(),
+            reauth: Some(SecretText::new(PASSPHRASE)),
+        })
+        .await
+        .expect("bind after rollback");
+    match rebind {
+        IpcResult::TotpBound {
+            policy_generation, ..
+        } => assert_eq!(policy_generation, 1, "rollback removed the failed binding"),
+        other => panic!("unexpected bind result: {other:?}"),
+    }
+    // Failed unbind policy save restores the previous binding and policy.
+    pair.listener_store.set_fail_service_policy_save(true);
+    let failed = pair
+        .listener
+        .call(IpcRequest::TotpUnbind {
+            service: "foo".into(),
+            reauth: Some(SecretText::new(PASSPHRASE)),
+            confirmed: true,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(failed.code, "STORAGE_FAILURE");
+    pair.listener_store.set_fail_service_policy_save(false);
+    let policies = pair.listener_store.load_service_policies().unwrap();
+    assert!(
+        policies
+            .policies
+            .iter()
+            .any(|record| record.service == "foo" && record.is_totp()),
+        "failed unbind must keep the TOTP policy"
+    );
+    match pair
+        .listener
+        .call(IpcRequest::TotpList)
+        .await
+        .expect("list")
+    {
+        IpcResult::TotpList { bindings, .. } => {
+            let foo = bindings
+                .iter()
+                .find(|binding| binding.service == "foo")
+                .expect("foo binding restored");
+            assert_eq!(foo.state, "bound");
+            assert_eq!(foo.policy_generation, Some(1));
+        }
+        other => panic!("unexpected list: {other:?}"),
+    }
+    pair.listener
+        .call(IpcRequest::TotpUnbind {
+            service: "foo".into(),
+            reauth: Some(SecretText::new(PASSPHRASE)),
+            confirmed: true,
+        })
+        .await
+        .expect("unbind after rollback");
+    pair.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn active_listener_refuses_bind_and_unbind_without_downgrade() {
+    let mut pair = Pair::new("active-bind").await;
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = target.local_addr().unwrap().port();
+    let _listener_job = pair.start_listener(target_port).await;
+    for result in [
+        pair.listener
+            .call(IpcRequest::TotpBind {
+                service: "foo".into(),
+                factor: "work".into(),
+                reauth: Some(SecretText::new(PASSPHRASE)),
+            })
+            .await,
+        pair.listener
+            .call(IpcRequest::TotpUnbind {
+                service: "foo".into(),
+                reauth: Some(SecretText::new(PASSPHRASE)),
+                confirmed: true,
+            })
+            .await,
+    ] {
+        let error = result.expect_err("active service must refuse binding mutation");
+        assert_eq!(error.code, "INVALID_REQUEST");
+    }
+    let policies = pair.listener_store.load_service_policies().unwrap();
+    assert!(
+        policies
+            .policies
+            .iter()
+            .any(|record| record.service == "foo" && record.is_totp()),
+        "active listener policy must remain TOTP"
+    );
+    // The listener remains usable and advertises TOTP: a connector still gets
+    // the challenge rather than a device-v1 downgrade.
+    let bind_port = free_loopback_port().await;
+    let connect_job = pair.start_connect(bind_port).await.expect("connect");
+    let (job, _, _, _) = wait_for_totp_challenge(&mut pair.connector, Duration::from_secs(5)).await;
+    assert_eq!(job, connect_job);
+    pair.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stored_totp_policy_rejects_device_v1_listen_and_connect() {
+    let mut pair = Pair::new("policy-mismatch").await;
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = target.local_addr().unwrap().port();
+    let request = ListenRequest {
+        name: "foo".into(),
+        target: format!("127.0.0.1:{target_port}"),
+        mode: ListenerModeWire::Multi,
+        max_clients: Some(4),
+        heartbeat_ms: 100,
+        timeout_ms: 500,
+        handshake_timeout_ms: 2_000,
+        ice: Pair::ice(),
+    };
+    let paths = pair.env.paths("listener");
+    let policies_path = paths.profile_state_dir.join("policies.json");
+    let original = fs::read(&policies_path).expect("policies before");
+    // A device-v1 policy record alongside a live TOTP binding must fail closed.
+    let mismatched = serde_json::json!({
+        "schema_version": 1,
+        "policies": [{
+            "schema_version": 1,
+            "service": "foo",
+            "required_method": "device-v1",
+            "require_verified_device": true
+        }]
+    });
+    async fn assert_listen_fails_closed(client: &mut IpcClient, request: ListenRequest) -> String {
+        let response = client
+            .call(IpcRequest::Listen { job: request })
+            .await
+            .expect("listener request admitted");
+        match response {
+            IpcResult::JobAccepted { job, .. } => {
+                let error = wait_for_job_ended(client, &job, Duration::from_secs(5))
+                    .await
+                    .expect("mismatched listener start must fail");
+                error.code
+            }
+            other => panic!("unexpected listen response: {other:?}"),
+        }
+    }
+    fs::write(&policies_path, serde_json::to_vec(&mismatched).unwrap()).expect("write policy");
+    let code = assert_listen_fails_closed(&mut pair.listener, request.clone()).await;
+    assert!(
+        matches!(code.as_str(), "STORAGE_FAILURE" | "AUTH_UNSUPPORTED"),
+        "unexpected error code: {code}"
+    );
+    // Missing policy with a live binding also fails closed.
+    fs::remove_file(&policies_path).expect("remove policy");
+    let code = assert_listen_fails_closed(&mut pair.listener, request).await;
+    assert!(
+        matches!(code.as_str(), "STORAGE_FAILURE" | "AUTH_UNSUPPORTED"),
+        "unexpected error code: {code}"
+    );
+    fs::write(&policies_path, &original).expect("restore policy");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&policies_path, fs::Permissions::from_mode(0o600))
+            .expect("policy mode");
+    }
+    // A plain Connect (without a TOTP response) must still receive the TOTP
+    // challenge and never be admitted under device-v1.
+    let _listener_job = pair.start_listener(target_port).await;
+    let bind_port = free_loopback_port().await;
+    let connect = pair
+        .connector
+        .call(IpcRequest::Connect {
+            job: ConnectRequest {
+                name: "foo".into(),
+                bind: Some(format!("127.0.0.1:{bind_port}")),
+                interface: None,
+                port: None,
+                allow_from: Vec::new(),
+                device: Some("LISTENER1".into()),
+                wait_ms: 2_000,
+                discovery_timeout_ms: 1_000,
+                ice: Pair::ice(),
+            },
+        })
+        .await
+        .expect("connect accepted");
+    let job = match connect {
+        IpcResult::JobAccepted { job, .. } => job,
+        other => panic!("unexpected connect: {other:?}"),
+    };
+    let (challenge_job, service, _nonce, _remaining) =
+        wait_for_totp_challenge(&mut pair.connector, Duration::from_secs(5)).await;
+    assert_eq!(challenge_job, job);
+    assert_eq!(service, "foo");
+    no_local_listener(bind_port).await;
+    let _ = pair
+        .connector
+        .call(IpcRequest::Stop {
+            selector: mxcat_runtime::StopSelectorWire::Job { job },
+        })
+        .await;
+    pair.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn private_totp_response_is_bound_to_job_nonce_and_connection() {
+    let mut pair = Pair::new("private-bind").await;
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = target.local_addr().unwrap().port();
+    let _listener_job = pair.start_listener(target_port).await;
+    pair.advance(30);
+    let bind_port = free_loopback_port().await;
+    let connect_job = pair.start_connect(bind_port).await.expect("connect");
+    let (_, _, nonce, _) =
+        wait_for_totp_challenge(&mut pair.connector, Duration::from_secs(5)).await;
+    let code = SecretText::new(code_for(pair.seed, BASE_UNIX + 30));
+    // Wrong job, wrong nonce and another connection are all rejected without
+    // consuming the challenge or leaking the code.
+    let wrong_job = pair
+        .connector
+        .call(IpcRequest::TotpRespond {
+            job: "bogus".into(),
+            nonce: nonce.clone(),
+            code: code.clone(),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        wrong_job.code.as_str(),
+        "NOT_FOUND" | "AUTH_DENIED"
+    ));
+    assert!(!wrong_job.message.is_empty());
+    let wrong_nonce = pair
+        .connector
+        .call(IpcRequest::TotpRespond {
+            job: connect_job.clone(),
+            nonce: "0".repeat(32),
+            code: code.clone(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(wrong_nonce.code, "AUTH_DENIED");
+    let other_connection = pair
+        .listener
+        .call(IpcRequest::TotpRespond {
+            job: connect_job.clone(),
+            nonce: nonce.clone(),
+            code: code.clone(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(other_connection.code, "AUTH_DENIED");
+    pair.connector
+        .call(IpcRequest::TotpRespond {
+            job: connect_job,
+            nonce,
+            code,
+        })
+        .await
+        .expect("owner connection with job and nonce succeeds");
+    let _ = wait_for_ready_event(&mut pair.connector, "connect").await;
+    pair.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rotation_waits_for_authorization_grant_and_then_invalidates() {
+    let mut pair = Pair::new("policy-race").await;
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = target.local_addr().unwrap().port();
+    let _listener_job = pair.start_listener(target_port).await;
+    pair.advance(30);
+    // Stage an explicit recovery rotation; confirm will be driven concurrently
+    // with a TOTP authorization response.
+    let paths = pair.env.paths("listener");
+    let mut rotate_client = ready_client(&paths).await;
+    let started = match rotate_client
+        .call(IpcRequest::TotpRotateBegin {
+            name: "work".into(),
+            issuer: None,
+            account: None,
+            current_code: None,
+            recovery: true,
+            confirm_recovery: true,
+            reauth: Some(SecretText::new(PASSPHRASE)),
+        })
+        .await
+        .expect("rotate begin")
+    {
+        IpcResult::TotpEnrollmentStarted {
+            enrollment_id,
+            nonce,
+            ..
+        } => (enrollment_id, nonce),
+        other => panic!("unexpected rotate begin: {other:?}"),
+    };
+    let qr = fetch_private_qr(&mut rotate_client, &started.0, &started.1).await;
+    let new_seed = secret_from_uri(&decode_terminal_qr(&qr));
+    let new_code = SecretText::new(code_for(new_seed, BASE_UNIX + 30));
+    let old_code = SecretText::new(code_for(pair.seed, BASE_UNIX + 30));
+    let bind_port = free_loopback_port().await;
+    let connect_job = pair.start_connect(bind_port).await.expect("connect");
+    let (_, _, nonce, _) =
+        wait_for_totp_challenge(&mut pair.connector, Duration::from_secs(5)).await;
+
+    // Pause the actor's post-consume policy recheck inside the store.
+    pair.listener_store.arm_block_next_service_policy_load();
+    pair.connector
+        .call(IpcRequest::TotpRespond {
+            job: connect_job.clone(),
+            nonce,
+            code: old_code,
+        })
+        .await
+        .expect("response queued to connector");
+    let store = pair.listener_store.clone();
+    let blocked = tokio::task::spawn_blocking(move || {
+        store.wait_for_blocked_service_policy_load(Duration::from_secs(5))
+    })
+    .await
+    .expect("wait task");
+    assert!(blocked, "recheck did not reach the policy store");
+    // Rotation must wait for the authorization policy lock and cannot commit
+    // while the actor is between consume and grant/recheck. Run it in its own
+    // task because the policy mutex blocks synchronously while held.
+    let enrollment_id = started.0.clone();
+    let rotate_nonce = started.1.clone();
+    let rotate_task = tokio::spawn(async move {
+        rotate_client
+            .call(IpcRequest::TotpRotateConfirm {
+                enrollment_id,
+                nonce: rotate_nonce,
+                code: new_code,
+            })
+            .await
+    });
+    // Avoid the Tokio timer driver while a worker is synchronously blocked on
+    // the policy mutex; wait on the OS thread instead.
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(
+        !rotate_task.is_finished(),
+        "rotation committed before authorization grant/recheck completed"
+    );
+    // While paused, the stored binding and policy are still TOTP.
+    let policies = pair.listener_store.load_service_policies().unwrap();
+    assert!(
+        policies
+            .policies
+            .iter()
+            .any(|record| record.service == "foo" && record.is_totp())
+    );
+    pair.listener_store.release_blocked_service_policy_load();
+    let rotated = tokio::time::timeout(Duration::from_secs(5), rotate_task)
+        .await
+        .expect("rotate_task hung after release")
+        .expect("rotation task")
+        .expect("rotation completes after grant");
+    assert!(matches!(rotated, IpcResult::TotpRotated { .. }));
+    // The rotation policy-change notification invalidates the granted session.
+    let ended = wait_for_job_ended(&mut pair.connector, &connect_job, Duration::from_secs(5))
+        .await
+        .expect("rotation closes granted session");
+    assert!(
+        matches!(
+            ended.code.as_str(),
+            "AUTH_DENIED" | "NEGOTIATION_FAILED" | "TERMINAL_FAILURE"
+        ),
+        "unexpected error: {ended:?}"
+    );
+    pair.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_bind_and_listen_are_serialized_without_downgrade() {
+    let pair = Pair::new("bind-listen-race").await;
+    let paths = pair.env.paths("listener");
+    let mut binder = ready_client(&paths).await;
+    let mut starter = ready_client(&paths).await;
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = target.local_addr().unwrap().port();
+    let request = ListenRequest {
+        name: "bar".into(),
+        target: format!("127.0.0.1:{target_port}"),
+        mode: ListenerModeWire::Multi,
+        max_clients: Some(4),
+        heartbeat_ms: 100,
+        timeout_ms: 500,
+        handshake_timeout_ms: 2_000,
+        ice: Pair::ice(),
+    };
+    // Pause bind while it holds the lifecycle lock inside the policy save.
+    pair.listener_store.arm_block_next_service_policy_save();
+    let mut bind = Box::pin(binder.call(IpcRequest::TotpBind {
+        service: "bar".into(),
+        factor: "work".into(),
+        reauth: Some(SecretText::new(PASSPHRASE)),
+    }));
+    let early = tokio::time::timeout(Duration::from_millis(400), &mut bind).await;
+    assert!(early.is_err(), "bind should pause in policy save");
+    let store = pair.listener_store.clone();
+    let blocked = tokio::task::spawn_blocking(move || {
+        store.wait_for_blocked_service_policy_save(Duration::from_secs(5))
+    })
+    .await
+    .expect("wait task");
+    assert!(blocked, "bind did not reach policy save");
+    // The daemon accepts the request but start resolution must wait on the
+    // lifecycle lock instead of inserting a device-v1 listener while bind is
+    // still in flight.
+    let listen_result = starter
+        .call(IpcRequest::Listen { job: request })
+        .await
+        .expect("listen request admitted");
+    match &listen_result {
+        IpcResult::JobAccepted { .. } => {}
+        other => panic!("unexpected listen response: {other:?}"),
+    }
+    let status = starter
+        .call(IpcRequest::Status { job: None })
+        .await
+        .expect("status");
+    if let IpcResult::Status { jobs } = status {
+        assert!(
+            jobs.iter().all(|job| job.state != "listening"),
+            "listener became active before the bind transaction completed"
+        );
+    }
+    pair.listener_store.release_blocked_service_policy_save();
+    bind.await.expect("bind succeeds");
+    let listening_job = wait_for_job_state(&mut starter, "listening").await;
+    assert!(!listening_job.is_empty());
+    let policies = pair.listener_store.load_service_policies().unwrap();
+    assert!(
+        policies
+            .policies
+            .iter()
+            .any(|record| record.service == "bar" && record.is_totp()),
+        "serialized listener start must observe the TOTP policy, not device-v1"
+    );
+    // Stop the new listener and verify connector still challenges on TOTP.
+    let _ = starter
+        .call(IpcRequest::Stop {
+            selector: mxcat_runtime::StopSelectorWire::Name { name: "bar".into() },
+        })
+        .await;
     pair.finish().await;
 }

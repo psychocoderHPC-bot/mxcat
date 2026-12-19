@@ -12,6 +12,8 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use mxcat_core::ExitStatus;
@@ -196,6 +198,90 @@ pub fn parse_confirmation_answer(input: &str) -> bool {
     matches!(input.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
+/// Error returned when a prompt was cancelled by a terminating signal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PromptInterrupted;
+
+struct PromptSignals {
+    #[cfg(unix)]
+    interrupt: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    terminate: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    hangup: Option<tokio::signal::unix::Signal>,
+}
+
+impl PromptSignals {
+    fn install() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            Self {
+                interrupt: signal(SignalKind::interrupt()).ok(),
+                terminate: signal(SignalKind::terminate()).ok(),
+                hangup: signal(SignalKind::hangup()).ok(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
+    }
+
+    async fn recv(&mut self) {
+        #[cfg(unix)]
+        {
+            async fn wait(signal: &mut Option<tokio::signal::unix::Signal>) {
+                match signal {
+                    Some(signal) => {
+                        let _ = signal.recv().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            }
+            let Self {
+                interrupt,
+                terminate,
+                hangup,
+            } = self;
+            tokio::select! {
+                () = wait(interrupt) => {}
+                () = wait(terminate) => {}
+                () = wait(hangup) => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
+}
+
+/// Run a blocking prompt on the blocking pool with INT/TERM/HUP cancellation.
+///
+/// Signal handlers are installed before the blocking prompt starts (and before
+/// it disables terminal echo). On a signal the prompt's cancellation flag is
+/// set, the blocking task is awaited so its RAII termios guard restores echo,
+/// and [`PromptInterrupted`] is returned.
+pub async fn run_prompt_with_signals<T, F>(f: F) -> Result<T, PromptInterrupted>
+where
+    T: Send + 'static,
+    F: FnOnce(Arc<AtomicBool>) -> T + Send + 'static,
+{
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut signals = PromptSignals::install();
+    let block_cancel = cancel.clone();
+    let mut handle = tokio::task::spawn_blocking(move || f(block_cancel));
+    tokio::select! {
+        result = &mut handle => result.map_err(|_| PromptInterrupted),
+        () = signals.recv() => {
+            cancel.store(true, Ordering::SeqCst);
+            let _ = tokio::time::timeout(Duration::from_secs(2), &mut handle).await;
+            Err(PromptInterrupted)
+        }
+    }
+}
+
 struct TtyTermiosGuard {
     fd: std::os::fd::OwnedFd,
     original: nix::sys::termios::Termios,
@@ -296,8 +382,9 @@ fn prompt_tty_confirmation(
     if !completed {
         return Ok(None);
     }
-    let answer = String::from_utf8_lossy(&bytes);
-    Ok(Some(parse_confirmation_answer(&answer)))
+    let accepted = parse_confirmation_answer(&String::from_utf8_lossy(&bytes));
+    bytes.fill(0);
+    Ok(Some(accepted))
 }
 
 /// Prompt for an explicit local administrative confirmation on the
@@ -348,15 +435,26 @@ pub async fn prompt_verify_confirmation(
         .map_err(io::Error::other)?
 }
 
-/// Async wrapper around [`prompt_network_disclosure_blocking`].
+/// Async wrapper around [`prompt_network_disclosure_blocking`] with
+/// INT/TERM/HUP cancellation so terminal echo is always restored.
 pub async fn prompt_network_disclosure(
     disclosure: &str,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> io::Result<Option<bool>> {
     let disclosure = disclosure.to_owned();
-    tokio::task::spawn_blocking(move || prompt_network_disclosure_blocking(&disclosure, &cancel))
-        .await
-        .map_err(io::Error::other)?
+    let mut signals = PromptSignals::install();
+    let block_cancel = cancel.clone();
+    let mut handle = tokio::task::spawn_blocking(move || {
+        prompt_network_disclosure_blocking(&disclosure, &block_cancel)
+    });
+    tokio::select! {
+        result = &mut handle => result.map_err(io::Error::other)?,
+        () = signals.recv() => {
+            cancel.store(true, Ordering::SeqCst);
+            let _ = tokio::time::timeout(Duration::from_secs(2), &mut handle).await;
+            Err(io::Error::new(io::ErrorKind::Interrupted, "prompt cancelled by signal"))
+        }
+    }
 }
 
 /// Send a liveness and capability probe.
@@ -391,7 +489,14 @@ pub async fn call(client: &mut IpcClient, request: IpcRequest) -> Result<IpcResu
 /// disabled. Returns `Ok(None)` when no controlling terminal is available so
 /// non-interactive invocations fail closed instead of reading secrets from
 /// stdin, argv or the environment.
-pub fn prompt_passphrase(prompt: &str) -> io::Result<Option<SecretText>> {
+///
+/// Polls in short slices so a cancellation flag stops it promptly and the RAII
+/// guard restores terminal echo before returning.
+pub fn prompt_passphrase_blocking(
+    prompt: &str,
+    cancel: &AtomicBool,
+) -> io::Result<Option<SecretText>> {
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
     use nix::sys::termios::{LocalFlags, SetArg, tcgetattr, tcsetattr};
 
     let mut tty = match std::fs::OpenOptions::new()
@@ -430,7 +535,20 @@ pub fn prompt_passphrase(prompt: &str) -> io::Result<Option<SecretText>> {
     tcsetattr(tty.as_fd(), SetArg::TCSANOW, &quiet)?;
     let mut bytes = Vec::new();
     let mut buffer = [0u8; 1];
-    let read_result = loop {
+    let read_result: io::Result<()> = loop {
+        if cancel.load(Ordering::SeqCst) {
+            break Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "passphrase prompt cancelled",
+            ));
+        }
+        let mut fds = [PollFd::new(tty.as_fd(), PollFlags::POLLIN)];
+        match poll(&mut fds, PollTimeout::from(50u16)) {
+            Ok(0) => continue,
+            Ok(_) => {}
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(error) => break Err(io::Error::from(error)),
+        }
         match tty.read(&mut buffer) {
             Ok(0) => break Ok(()),
             Ok(_) => {
@@ -444,17 +562,38 @@ pub fn prompt_passphrase(prompt: &str) -> io::Result<Option<SecretText>> {
                     break Ok(());
                 }
             }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => break Err(error),
         }
     };
     drop(guard);
     let _ = tty.write_all(b"\n");
     let _ = tty.flush();
-    read_result?;
+    if let Err(error) = read_result {
+        bytes.fill(0);
+        return Err(error);
+    }
     let value = String::from_utf8_lossy(&bytes).into_owned();
+    bytes.fill(0);
     if value.is_empty() {
         Ok(None)
     } else {
         Ok(Some(SecretText::new(value)))
     }
+}
+
+/// Read a profile store passphrase synchronously with no external
+/// cancellation. Async callers should use [`run_prompt_with_signals`] together
+/// with [`prompt_passphrase_blocking`].
+pub fn prompt_passphrase(prompt: &str) -> io::Result<Option<SecretText>> {
+    let cancel = AtomicBool::new(false);
+    prompt_passphrase_blocking(prompt, &cancel)
+}
+
+/// Prompt for an explicit local confirmation with signal-safe echo restore.
+pub async fn prompt_local_confirmation_async(
+    prompt: &str,
+) -> Result<io::Result<Option<bool>>, PromptInterrupted> {
+    let prompt = prompt.to_owned();
+    run_prompt_with_signals(move |cancel| prompt_tty_confirmation(&prompt, &cancel)).await
 }

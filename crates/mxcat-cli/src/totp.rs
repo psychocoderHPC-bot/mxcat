@@ -577,10 +577,12 @@ mod tests {
             Some(&code),
             Some(&reauth),
         );
-        let json = serde_json::to_value(&normal).expect("serialize request");
-        assert_eq!(json["current_code"], serde_json::json!("012345"));
-        assert!(json.get("confirm_recovery").is_none());
-        assert!(json.get("recovery").is_none() || json["recovery"] == serde_json::json!(false));
+        assert!(normal.requires_private_transport());
+        let json = serde_json::to_string(&normal).expect("serialize request");
+        assert!(
+            !json.contains("012345") && !json.contains("SYNTHETIC-PASSPHRASE"),
+            "JSON request leaked a secret: {json}"
+        );
         assert!(
             !format!("{normal:?}").contains("012345"),
             "request debug leaked code"
@@ -589,18 +591,32 @@ mod tests {
             !format!("{normal:?}").contains("SYNTHETIC-PASSPHRASE"),
             "request debug leaked passphrase"
         );
+        let private = mxcat_runtime::PrivateRequestFrame::new(
+            mxcat_runtime::RequestId::new("rotate-secret").expect("id"),
+            normal,
+        )
+        .expect("private frame");
+        let encoded = private.encode_body().expect("encode private");
+        assert!(
+            !String::from_utf8_lossy(&encoded).contains("\"op\"")
+                && encoded.starts_with(mxcat_runtime::PRIVATE_REQUEST_MAGIC),
+            "secret request must use the binary private frame"
+        );
+        let debug = format!("{private:?}");
+        assert!(!debug.contains("012345") && !debug.contains("SYNTHETIC-PASSPHRASE"));
 
         let recovery = rotate_begin_request("work", None, None, true, Some(&code), Some(&reauth));
-        let json = serde_json::to_value(&recovery).expect("serialize recovery request");
-        assert!(json.get("current_code").is_none());
-        assert_eq!(json["recovery"], serde_json::json!(true));
-        assert_eq!(json["confirm_recovery"], serde_json::json!(true));
-        assert_eq!(json["reauth"], serde_json::json!("SYNTHETIC-PASSPHRASE"));
+        assert!(recovery.requires_private_transport());
+        let json = serde_json::to_string(&recovery).expect("serialize recovery request");
+        assert!(!json.contains("012345") && !json.contains("SYNTHETIC-PASSPHRASE"));
+        assert!(json.contains("\"recovery\":true"));
+        assert!(json.contains("\"confirm_recovery\":true"));
+        assert!(!json.contains("current_code"));
+        assert!(!json.contains("reauth"));
 
         let keyring = rotate_begin_request("work", None, None, true, None, None);
-        let json = serde_json::to_value(&keyring).expect("serialize keyring request");
-        assert!(json.get("reauth").is_none());
-        assert!(json.get("current_code").is_none());
-        assert_eq!(json["recovery"], serde_json::json!(true));
+        let json = serde_json::to_string(&keyring).expect("serialize keyring request");
+        assert!(!json.contains("reauth") && !json.contains("current_code"));
+        assert!(json.contains("\"recovery\":true"));
     }
 }
