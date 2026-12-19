@@ -2283,10 +2283,19 @@ pub async fn ready_client(paths: &ProfilePaths) -> mxcat_runtime::IpcClient {
 }
 
 pub async fn free_loopback_port() -> u16 {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind free port");
-    listener.local_addr().expect("addr").port()
+    static RESERVED: std::sync::OnceLock<Mutex<HashSet<u16>>> = std::sync::OnceLock::new();
+    let reserved = RESERVED.get_or_init(|| Mutex::new(HashSet::new()));
+    loop {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind free port");
+        let port = listener.local_addr().expect("addr").port();
+        drop(listener);
+        let mut guard = reserved.lock().expect("reserved port mutex");
+        if guard.insert(port) {
+            return port;
+        }
+    }
 }
 
 pub async fn wait_for_job_state(client: &mut mxcat_runtime::IpcClient, job_state: &str) -> String {
