@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use mxcat_core::{
     self as core, DeviceId, FactorGeneration, PolicyGeneration, ServiceName, TotpAuthorizer,
@@ -15,7 +15,7 @@ use mxcat_core::{
 };
 use mxcat_totp::{
     FailureWindow, KeyNamespace, PassphraseVault, RateState, ReplayState, RotationMetadata,
-    TotpSeed, VaultBackend, VaultError, VaultStore, select_vault_backend, validate_wall_time,
+    TotpSeed, VaultBackend, VaultError, VaultStore, validate_wall_time,
 };
 use nix::fcntl::{Flock, FlockArg};
 use secrecy::SecretString;
@@ -29,14 +29,17 @@ use super::{
     TotpRuntimeError,
 };
 use crate::store::{
-    ProfilePaths, SecretText, ServicePolicyState, atomic_write_private, validate_private_file,
+    ProfilePaths, SecretText, ServicePolicyState, atomic_write_private, ensure_private_dir,
+    validate_private_file,
 };
 
 const SEED_BYTES: usize = 20;
 const MAX_STATE_BYTES: u64 = 1024 * 1024;
 const MAX_PENDING_ENROLLMENTS: usize = 8;
-const ANCHOR_FILE: &str = "rollback.anchor";
+const LEGACY_ANCHOR_FILE: &str = "rollback.anchor";
+const ANCHOR_DIR: &str = "totp-anchors";
 const LOCK_FILE: &str = "totp.lock";
+const ROTATION_RECOVERY_WARNING: &str = "Loss-of-authenticator recovery bypasses current-code verification after local reauthentication. Revoke the old authenticator entry and scan the new QR only in a trusted terminal.";
 const MAX_RATE_ENTRIES: usize = 1024;
 const MAX_REPLAY_ENTRIES: usize = 1024;
 
@@ -52,8 +55,32 @@ impl fmt::Debug for TotpService {
     }
 }
 
+trait KeyringBackend: Send + Sync {
+    fn selected(&self) -> VaultBackend;
+    fn open_or_create(&self) -> Result<mxcat_totp::KeyringVault, VaultError>;
+    fn open_existing(&self) -> Result<mxcat_totp::KeyringVault, VaultError>;
+}
+
+struct SystemKeyringBackend;
+
+impl KeyringBackend for SystemKeyringBackend {
+    fn selected(&self) -> VaultBackend {
+        mxcat_totp::select_vault_backend()
+    }
+
+    fn open_or_create(&self) -> Result<mxcat_totp::KeyringVault, VaultError> {
+        mxcat_totp::KeyringVault::open_or_create()
+    }
+
+    fn open_existing(&self) -> Result<mxcat_totp::KeyringVault, VaultError> {
+        mxcat_totp::KeyringVault::open_existing()
+    }
+}
+
 struct TotpInner {
     root: PathBuf,
+    anchor_path: PathBuf,
+    backend: Arc<dyn KeyringBackend>,
     key: Option<UnlockedKey>,
     pending: std::collections::BTreeMap<String, PendingEntry>,
 }
@@ -141,6 +168,8 @@ struct VaultData {
     bindings: Vec<BindingRecord>,
     replay: Vec<ReplayRecord>,
     rate: Vec<RateRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rate_domain: Option<String>,
 }
 
 impl VaultData {
@@ -152,6 +181,7 @@ impl VaultData {
             bindings: Vec::new(),
             replay: Vec::new(),
             rate: Vec::new(),
+            rate_domain: None,
         }
     }
 
@@ -444,12 +474,21 @@ fn decode_seed_hex(value: &str) -> Result<Zeroizing<[u8; SEED_BYTES]>, TotpRunti
     Ok(bytes)
 }
 
-fn anchor_path(root: &Path) -> PathBuf {
-    root.join(ANCHOR_FILE)
-}
-
 fn lock_path(root: &Path) -> PathBuf {
     root.join(LOCK_FILE)
+}
+
+fn rate_clock_domain() -> String {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        if let Ok(value) = fs::read_to_string("/proc/sys/kernel/random/boot_id") {
+            let value = value.trim();
+            if !value.is_empty() {
+                return value.to_owned();
+            }
+        }
+    }
+    "portable".to_owned()
 }
 
 fn read_private_file(path: &Path) -> Result<Option<Vec<u8>>, TotpRuntimeError> {
@@ -465,8 +504,13 @@ fn read_private_file(path: &Path) -> Result<Option<Vec<u8>>, TotpRuntimeError> {
     Ok(Some(fs::read(path).map_err(|_| TotpRuntimeError::Storage)?))
 }
 
-fn load_anchor(root: &Path) -> Result<Option<Anchor>, TotpRuntimeError> {
-    let Some(bytes) = read_private_file(&anchor_path(root))? else {
+fn load_anchor(root: &Path, anchor_path: &Path) -> Result<Option<Anchor>, TotpRuntimeError> {
+    let legacy = root.join(LEGACY_ANCHOR_FILE);
+    let bytes = match read_private_file(anchor_path)? {
+        Some(bytes) => Some(bytes),
+        None => read_private_file(&legacy)?,
+    };
+    let Some(bytes) = bytes else {
         return Ok(None);
     };
     let anchor: Anchor = serde_json::from_slice(&bytes).map_err(|_| TotpRuntimeError::Storage)?;
@@ -479,9 +523,12 @@ fn load_anchor(root: &Path) -> Result<Option<Anchor>, TotpRuntimeError> {
     Ok(Some(anchor))
 }
 
-fn save_anchor(root: &Path, anchor: &Anchor) -> Result<(), TotpRuntimeError> {
+fn save_anchor(anchor_path: &Path, anchor: &Anchor) -> Result<(), TotpRuntimeError> {
+    if let Some(parent) = anchor_path.parent() {
+        ensure_private_dir(parent).map_err(|_| TotpRuntimeError::Storage)?;
+    }
     let bytes = serde_json::to_vec(anchor).map_err(|_| TotpRuntimeError::Storage)?;
-    atomic_write_private(&anchor_path(root), &bytes).map_err(|_| TotpRuntimeError::Storage)
+    atomic_write_private(anchor_path, &bytes).map_err(|_| TotpRuntimeError::Storage)
 }
 
 fn acquire_lock(root: &Path) -> Result<Flock<File>, TotpRuntimeError> {
@@ -536,7 +583,7 @@ fn load_data_locked(
             match (&key, declared_wrapped) {
                 (UnlockedKey::Passphrase(_), Some(generation)) => {
                     if anchor.wrapped_generation != generation || generation == 0 {
-                        return Err(TotpRuntimeError::Rollback);
+                        return Err(TotpRuntimeError::Incompatible);
                     }
                 }
                 (UnlockedKey::Keyring(_), None) => {
@@ -560,7 +607,7 @@ fn load_data_locked(
 }
 
 fn commit_data_locked(
-    root: &Path,
+    anchor_path: &Path,
     key: &UnlockedKey,
     vault: &VaultStore,
     current_generation: u64,
@@ -590,20 +637,35 @@ fn commit_data_locked(
         data_generation: next_generation,
         wrapped_generation,
     };
-    save_anchor(root, &anchor)?;
+    save_anchor(anchor_path, &anchor)?;
     Ok(next_generation)
 }
 
 impl TotpService {
     /// Create a service rooted at the profile TOTP state directory.
     pub fn new(paths: ProfilePaths) -> Self {
+        Self::with_backend(paths, Arc::new(SystemKeyringBackend))
+    }
+
+    fn with_backend(paths: ProfilePaths, backend: Arc<dyn KeyringBackend>) -> Self {
+        let anchor_path = paths
+            .state_root
+            .join(ANCHOR_DIR)
+            .join(format!("{}.anchor", paths.profile));
         Self {
             inner: Mutex::new(TotpInner {
                 root: paths.profile_state_dir.join("totp"),
+                anchor_path,
+                backend,
                 key: None,
                 pending: std::collections::BTreeMap::new(),
             }),
         }
+    }
+
+    #[cfg(test)]
+    fn new_with_backend(paths: ProfilePaths, backend: Arc<dyn KeyringBackend>) -> Self {
+        Self::with_backend(paths, backend)
     }
 
     /// Whether the vault currently holds unlocked key material.
@@ -625,15 +687,12 @@ impl TotpService {
         inner.pending.clear();
     }
 
-    fn chosen_backend() -> VaultBackend {
-        select_vault_backend()
-    }
-
     /// Unlock the TOTP vault with a passphrase or create it when absent.
     ///
-    /// The keyring backend is selected only when the OS Secret Service probe
-    /// succeeds; otherwise the Argon2id passphrase vault is required. There is
-    /// no default password.
+    /// Metadata is inspected under the file lock before any key material is
+    /// created. An existing keyring-backed vault refuses passphrase fallback
+    /// and an existing passphrase-backed vault refuses keyring takeover;
+    /// neither path writes or overwrites stored artifacts.
     pub fn unlock(&self, passphrase: &str) -> Result<(), TotpRuntimeError> {
         if passphrase.is_empty() {
             return Err(TotpRuntimeError::InvalidRequest);
@@ -643,80 +702,151 @@ impl TotpService {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let root = inner.root.clone();
+        let anchor_path = inner.anchor_path.clone();
+        let backend = Arc::clone(&inner.backend);
         let vault = VaultStore::open(&root).map_err(map_vault)?;
-        let key = match Self::chosen_backend() {
-            VaultBackend::SecretService => {
-                if vault.load_wrapped_key().map_err(map_vault)?.is_some() {
+        let _lock = acquire_lock(&root)?;
+        let wrapped = vault.load_wrapped_key().map_err(map_vault)?;
+        let stored = vault.load_data(KeyNamespace::Totp).map_err(map_vault)?;
+        let anchor = load_anchor(&root, &anchor_path)?;
+        let initialized = wrapped.is_some() || stored.is_some() || anchor.is_some();
+        let key = match (backend.selected(), wrapped.as_ref()) {
+            (VaultBackend::SecretService, Some(_)) => {
+                return Err(TotpRuntimeError::Incompatible);
+            }
+            (VaultBackend::PassphraseRequired, Some(stored_wrapped)) => {
+                let secret = SecretString::from(passphrase.to_owned());
+                UnlockedKey::Passphrase(
+                    PassphraseVault::unlock(&secret, &stored_wrapped.wrapped).map_err(map_vault)?,
+                )
+            }
+            (VaultBackend::PassphraseRequired, None) => {
+                if initialized {
                     return Err(TotpRuntimeError::Incompatible);
                 }
-                UnlockedKey::Keyring(mxcat_totp::KeyringVault::open_or_create().map_err(map_vault)?)
-            }
-            VaultBackend::PassphraseRequired => {
                 let secret = SecretString::from(passphrase.to_owned());
-                let stored = vault.load_wrapped_key().map_err(map_vault)?;
-                let passphrase_vault = match stored {
-                    Some(stored) => {
-                        PassphraseVault::unlock(&secret, &stored.wrapped).map_err(map_vault)?
+                let created = PassphraseVault::create(&secret).map_err(map_vault)?;
+                vault
+                    .store_wrapped_key_atomic(created.wrapped())
+                    .map_err(map_vault)?;
+                UnlockedKey::Passphrase(created)
+            }
+            (VaultBackend::SecretService, None) => {
+                if initialized {
+                    if anchor
+                        .as_ref()
+                        .is_some_and(|anchor| anchor.wrapped_generation != 0)
+                    {
+                        return Err(TotpRuntimeError::Incompatible);
                     }
-                    None => {
-                        let created = PassphraseVault::create(&secret).map_err(map_vault)?;
-                        vault
-                            .store_wrapped_key_atomic(created.wrapped())
-                            .map_err(map_vault)?;
-                        created
-                    }
-                };
-                UnlockedKey::Passphrase(passphrase_vault)
+                    UnlockedKey::Keyring(backend.open_existing().map_err(|err| match err {
+                        VaultError::KeyringUnavailable
+                        | VaultError::KeyringKeyInvalid
+                        | VaultError::AuthenticationFailed => TotpRuntimeError::Incompatible,
+                        other => map_vault(other),
+                    })?)
+                } else {
+                    UnlockedKey::Keyring(backend.open_or_create().map_err(map_vault)?)
+                }
             }
         };
-        {
-            let _lock = acquire_lock(&root)?;
-            let anchor = load_anchor(&root)?;
-            let _ = load_data_locked(&root, &key, &vault, anchor.as_ref())?;
-        }
+        let _ = load_data_locked(&root, &key, &vault, anchor.as_ref())?;
         inner.key = Some(key);
         Ok(())
     }
 
     /// Re-establish local administrative authority with OS keyring or vault
-    /// passphrase reauthentication.
+    /// passphrase reauthentication without creating or changing key material.
     pub fn reauthenticate(&self, passphrase: Option<&SecretText>) -> Result<(), TotpRuntimeError> {
         let mut inner = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let root = inner.root.clone();
+        let anchor_path = inner.anchor_path.clone();
+        let backend = Arc::clone(&inner.backend);
         let vault = VaultStore::open(&root).map_err(map_vault)?;
-        match Self::chosen_backend() {
-            VaultBackend::SecretService => {
-                let key = mxcat_totp::KeyringVault::open_or_create().map_err(map_vault)?;
-                inner.key = Some(UnlockedKey::Keyring(key));
-                Ok(())
+        let _lock = acquire_lock(&root)?;
+        let wrapped = vault.load_wrapped_key().map_err(map_vault)?;
+        let stored = vault.load_data(KeyNamespace::Totp).map_err(map_vault)?;
+        let anchor = load_anchor(&root, &anchor_path)?;
+        let initialized = wrapped.is_some() || stored.is_some() || anchor.is_some();
+        if !initialized {
+            return Err(TotpRuntimeError::AdminAuthRequired);
+        }
+        let key = match (backend.selected(), wrapped.as_ref()) {
+            (VaultBackend::SecretService, Some(_)) => {
+                return Err(TotpRuntimeError::Incompatible);
             }
-            VaultBackend::PassphraseRequired => {
+            (VaultBackend::PassphraseRequired, Some(stored_wrapped)) => {
                 let Some(passphrase) = passphrase else {
                     return Err(TotpRuntimeError::AdminAuthRequired);
                 };
                 if passphrase.is_empty() || passphrase.expose().len() > 1024 {
                     return Err(TotpRuntimeError::AdminAuthRequired);
                 }
-                let stored = vault
-                    .load_wrapped_key()
-                    .map_err(|_| TotpRuntimeError::AdminAuthRequired)?
-                    .ok_or(TotpRuntimeError::AdminAuthRequired)?;
                 let secret = SecretString::from(passphrase.expose().to_owned());
-                let unlocked = PassphraseVault::unlock(&secret, &stored.wrapped)
+                let unlocked = PassphraseVault::unlock(&secret, &stored_wrapped.wrapped)
                     .map_err(|_| TotpRuntimeError::AdminAuthRequired)?;
-                inner.key = Some(UnlockedKey::Passphrase(unlocked));
-                Ok(())
+                UnlockedKey::Passphrase(unlocked)
             }
-        }
+            (VaultBackend::PassphraseRequired, None) => {
+                return Err(TotpRuntimeError::AdminAuthRequired);
+            }
+            (VaultBackend::SecretService, None) => {
+                if anchor
+                    .as_ref()
+                    .is_some_and(|anchor| anchor.wrapped_generation != 0)
+                {
+                    return Err(TotpRuntimeError::Incompatible);
+                }
+                UnlockedKey::Keyring(
+                    backend
+                        .open_existing()
+                        .map_err(|_| TotpRuntimeError::AdminAuthRequired)?,
+                )
+            }
+        };
+        load_data_locked(&root, &key, &vault, anchor.as_ref())
+            .map_err(|_| TotpRuntimeError::AdminAuthRequired)?;
+        inner.key = Some(key);
+        Ok(())
     }
 
     fn purge_pending(inner: &mut TotpInner, now_mono_ms: u64) {
         inner.pending.retain(|_, entry| {
             now_mono_ms.saturating_sub(entry.started_ms) < ENROLLMENT_PENDING_TTL_MS
         });
+    }
+
+    /// Number of pending enrollment seeds currently held in memory.
+    pub fn pending_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pending
+            .len()
+    }
+
+    /// Drop expired pending enrollment seeds. Called by the background timer
+    /// as well as on TOTP operations.
+    pub fn purge_expired(&self, now_mono_ms: u64) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self::purge_pending(&mut inner, now_mono_ms);
+    }
+
+    /// Drop pending enrollment seeds started by a closed IPC connection.
+    pub fn purge_connection(&self, connection_id: u64) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner
+            .pending
+            .retain(|_, entry| entry.connection_id != connection_id);
     }
 
     fn transact<R>(
@@ -736,15 +866,43 @@ impl TotpService {
         Self::purge_pending(&mut inner, now_mono_ms);
         let key = inner.key.take().ok_or(TotpRuntimeError::Locked)?;
         let root = inner.root.clone();
+        let anchor_path = inner.anchor_path.clone();
         let outcome = (|| -> Result<R, TotpRuntimeError> {
             let vault = VaultStore::open(&root).map_err(map_vault)?;
             let _lock = acquire_lock(&root)?;
-            let anchor = load_anchor(&root)?;
+            let anchor = load_anchor(&root, &anchor_path)?;
             let (mut data, current_generation) =
                 load_data_locked(&root, &key, &vault, anchor.as_ref())?;
+            let domain = rate_clock_domain();
+            let mut normalized = false;
+            match data.rate_domain.as_deref() {
+                Some(stored) if stored != domain => {
+                    if !data.rate.is_empty() {
+                        tracing::warn!(
+                            "TOTP rate clock domain changed; resetting volatile rate windows"
+                        );
+                    }
+                    data.rate.clear();
+                    data.rate_domain = Some(domain.clone());
+                    normalized = true;
+                }
+                None if !data.rate.is_empty() => {
+                    tracing::warn!(
+                        "TOTP rate state used a legacy clock domain; resetting rate windows"
+                    );
+                    data.rate.clear();
+                    data.rate_domain = Some(domain.clone());
+                    normalized = true;
+                }
+                _ => {}
+            }
             let (result, dirty) = f(&mut inner, &mut data, current_generation, &key)?;
-            if dirty {
-                commit_data_locked(&root, &key, &vault, current_generation, &mut data)?;
+            if dirty && data.rate_domain.is_none() {
+                data.rate_domain = Some(domain);
+                normalized = true;
+            }
+            if dirty || normalized {
+                commit_data_locked(&anchor_path, &key, &vault, current_generation, &mut data)?;
             }
             Ok(result)
         })();
@@ -764,9 +922,15 @@ impl TotpService {
 
     /// Non-secret store state summary for list/capability output.
     pub fn list(&self, policies: &ServicePolicyState, now_mono_ms: u64) -> TotpListSummary {
-        let backend = match Self::chosen_backend() {
-            VaultBackend::SecretService => "keyring",
-            VaultBackend::PassphraseRequired => "passphrase",
+        let backend = {
+            let inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match inner.backend.selected() {
+                VaultBackend::SecretService => "keyring",
+                VaultBackend::PassphraseRequired => "passphrase",
+            }
         }
         .to_owned();
         let mut bindings = Vec::new();
@@ -791,6 +955,8 @@ impl TotpService {
                 None
             } else {
                 let root = inner.root.clone();
+                let anchor_path = inner.anchor_path.clone();
+                let anchor = load_anchor(&root, &anchor_path);
                 let state = match VaultStore::open(&root) {
                     Err(_) => {
                         return TotpListSummary {
@@ -799,19 +965,39 @@ impl TotpService {
                             installation_id: None,
                             profiles: Vec::new(),
                             bindings,
+                            clock_jump_warning: None,
                         };
                     }
                     Ok(vault) => match vault.load_data(KeyNamespace::Totp) {
                         Err(VaultError::RollbackDetected) => "rollback",
                         Err(_) => "corrupt",
-                        Ok(Some(_)) => "locked",
-                        Ok(None) => {
-                            if vault.load_wrapped_key().ok().flatten().is_some() {
-                                "locked"
-                            } else {
-                                "uninitialized"
+                        Ok(Some(stored)) => match anchor {
+                            Ok(Some(anchor))
+                                if anchor.data_generation > stored.marker.generation =>
+                            {
+                                "rollback"
                             }
-                        }
+                            Ok(Some(anchor))
+                                if anchor.data_generation != stored.marker.generation
+                                    || anchor.data_generation != stored.envelope.generation =>
+                            {
+                                "corrupt"
+                            }
+                            Ok(Some(_)) => "locked",
+                            Ok(None) => "rollback",
+                            Err(TotpRuntimeError::Rollback) => "rollback",
+                            Err(_) => "corrupt",
+                        },
+                        Ok(None) => match anchor {
+                            Ok(Some(anchor)) if anchor.data_generation > 0 => "rollback",
+                            _ => {
+                                if vault.load_wrapped_key().ok().flatten().is_some() {
+                                    "locked"
+                                } else {
+                                    "uninitialized"
+                                }
+                            }
+                        },
                     },
                 };
                 Some(state)
@@ -827,6 +1013,7 @@ impl TotpService {
                 installation_id: None,
                 profiles: Vec::new(),
                 bindings,
+                clock_jump_warning: None,
             };
         }
         match self.read_data(now_mono_ms, |data| {
@@ -870,6 +1057,7 @@ impl TotpService {
                     .then(|| data.installation_id.clone()),
                 profiles,
                 bindings: unlocked_bindings,
+                clock_jump_warning: None,
             }
         }) {
             Ok(mut summary) => {
@@ -882,6 +1070,7 @@ impl TotpService {
                 installation_id: None,
                 profiles: Vec::new(),
                 bindings,
+                clock_jump_warning: None,
             },
             Err(_) => TotpListSummary {
                 vault_state: "corrupt".to_owned(),
@@ -889,6 +1078,7 @@ impl TotpService {
                 installation_id: None,
                 profiles: Vec::new(),
                 bindings,
+                clock_jump_warning: None,
             },
         }
     }
@@ -898,6 +1088,7 @@ impl TotpService {
         kind: PendingKind,
         connection_id: u64,
         now_mono_ms: u64,
+        warning: Option<String>,
     ) -> Result<TotpEnrollmentStarted, TotpRuntimeError> {
         let name = match &kind {
             PendingKind::NewProfile { name, .. } | PendingKind::Rotate { name, .. } => name.clone(),
@@ -941,6 +1132,7 @@ impl TotpService {
             nonce,
             name,
             expires_in_ms: ENROLLMENT_PENDING_TTL_MS,
+            warning,
         })
     }
 
@@ -966,6 +1158,7 @@ impl TotpService {
             },
             connection_id,
             now_mono_ms,
+            None,
         )
     }
 
@@ -1101,15 +1294,24 @@ impl TotpService {
     }
 
     /// Stage a rotation or loss-of-authenticator recovery.
+    ///
+    /// Normal rotation requires a current authenticator code, consumed under
+    /// the shared replay and rate policy. Recovery requires explicit
+    /// confirmation and local reauthentication and refuses a current-code
+    /// argument.
     #[allow(clippy::too_many_arguments)]
     pub fn rotate_begin(
         &self,
         name: &str,
         issuer: Option<&str>,
         account: Option<&str>,
+        current_code: Option<&SecretText>,
         recovery: bool,
+        confirm_recovery: bool,
         reauth: Option<&SecretText>,
         connection_id: u64,
+        now_unix_secs: u64,
+        now_rate_secs: u64,
         now_mono_ms: u64,
     ) -> Result<TotpEnrollmentStarted, TotpRuntimeError> {
         let name = super::validate_factor_name(name)?;
@@ -1117,7 +1319,51 @@ impl TotpService {
         let account = account.unwrap_or(&name).to_owned();
         super::validate_label(&issuer, 128)?;
         super::validate_label(&account, 256)?;
+        if recovery {
+            if current_code.is_some() || !confirm_recovery {
+                return Err(TotpRuntimeError::InvalidRequest);
+            }
+        } else {
+            let Some(code) = current_code else {
+                return Err(TotpRuntimeError::InvalidRequest);
+            };
+            super::validate_code_secret(code)?;
+            super::validate_wall_time(now_unix_secs)?;
+        }
         self.reauthenticate(reauth)?;
+        if let Some(code) = current_code
+            && !recovery
+        {
+            let outcome: Result<(), TotpRuntimeError> =
+                self.transact(now_mono_ms, |_inner, data, _generation, _key| {
+                    let factor = data.factor(&name).ok_or(TotpRuntimeError::NotFound)?;
+                    let generation = factor.generation;
+                    match verify_factor_in_data(
+                        data,
+                        &name,
+                        generation,
+                        "local-admin",
+                        code.expose(),
+                        now_unix_secs,
+                        now_rate_secs,
+                    )? {
+                        FactorVerification::Approved { .. } => Ok((Ok(()), true)),
+                        FactorVerification::Rejected => Ok((Err(TotpRuntimeError::Denied), true)),
+                        FactorVerification::RateLimited => {
+                            Ok((Err(TotpRuntimeError::RateLimited), false))
+                        }
+                        FactorVerification::Unavailable => Err(TotpRuntimeError::Storage),
+                    }
+                })?;
+            outcome?;
+        }
+        let warning = recovery.then(|| ROTATION_RECOVERY_WARNING.to_owned());
+        if recovery {
+            tracing::warn!(
+                factor = %name,
+                "explicit local TOTP recovery started without current-code verification"
+            );
+        }
         self.start_pending(
             PendingKind::Rotate {
                 name,
@@ -1127,6 +1373,7 @@ impl TotpService {
             },
             connection_id,
             now_mono_ms,
+            warning,
         )
     }
 
@@ -1385,6 +1632,13 @@ impl TotpService {
                 data.bindings.push(binding_record);
                 Ok((Ok(ListenerTotpResolution::Create(core_binding, 1)), true))
             })?;
+        }
+        // A device-only or unbound service does not require the TOTP vault to
+        // be unlocked; feature-on builds must keep unprotected listeners
+        // working before any TOTP profile exists. When the vault is unlocked,
+        // reject an inconsistent hidden binding instead of weakening it.
+        if !self.is_unlocked() {
+            return Ok(ListenerTotpResolution::DeviceOnly);
         }
         self.read_data(now_mono_ms, |data| {
             if data.binding_for_service(service.as_str()).is_some() {

@@ -29,11 +29,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::clock::{MonotonicInstant, SystemSuspendClock};
 use crate::ipc::{
-    ConnectRequest, ConnectionContext, DEFAULT_SUPPORTED_FEATURES, EventSink, IPC_PROTOCOL_VERSION,
-    IpcClient, IpcConnectionConfig, IpcConnectionHandler, IpcError, IpcEvent, IpcRequest,
-    IpcResponse, IpcResult, IpcServer, IpcServerError, JobInfo, LinuxPeerUid, ListenRequest,
-    NetworkDisclosureInfo, ObservedCandidateInfo, PeerUidSource, RequestFrame, StopSelectorWire,
-    serve_connection,
+    ConnectRequest, ConnectionContext, DEFAULT_SUPPORTED_FEATURES, EventSink, HandlerReply,
+    IPC_PROTOCOL_VERSION, IpcClient, IpcConnectionConfig, IpcConnectionHandler, IpcError, IpcEvent,
+    IpcRequest, IpcResponse, IpcResult, IpcServer, IpcServerError, JobInfo, LinuxPeerUid,
+    ListenRequest, NetworkDisclosureInfo, ObservedCandidateInfo, PeerUidSource, PrivateFrame,
+    RequestFrame, StopSelectorWire, serve_connection,
 };
 use crate::local_signaling::{
     FEATURE_LOCAL_SIGNALING_V1, LocalEngineRequest, LocalJobSpec, LocalJobStatus,
@@ -282,13 +282,6 @@ pub enum EngineCommand {
         /// Optional account label.
         account: Option<String>,
     },
-    /// Deliver a pending enrollment QR over a private IPC response.
-    TotpEnrollmentQr {
-        /// Enrollment flow id.
-        enrollment_id: String,
-        /// Single-flow nonce.
-        nonce: String,
-    },
     /// Cancel a pending enrollment/rotation.
     TotpInitCancel {
         /// Enrollment flow id.
@@ -322,8 +315,12 @@ pub enum EngineCommand {
         issuer: Option<String>,
         /// Optional account label.
         account: Option<String>,
+        /// Current authenticator code required for normal rotation.
+        current_code: Option<SecretText>,
         /// Explicit recovery flag.
         recovery: bool,
+        /// Explicit acknowledgement of the loss-of-authenticator recovery warning.
+        confirm_recovery: bool,
         /// Optional vault reauthentication passphrase.
         reauth: Option<SecretText>,
     },
@@ -422,6 +419,17 @@ pub trait EngineHandler: Send + Sync + 'static {
     /// Jobs/sessions are deliberately absent from [`RestoredState`].
     fn restore<'a>(&'a self, _state: RestoredState) -> EngineFuture<'a, Result<(), IpcError>> {
         Box::pin(async { Ok(()) })
+    }
+
+    /// Render a pending enrollment QR for private non-JSON delivery on the
+    /// requesting connection. Secret payload bytes never enter an IpcResult.
+    fn totp_enrollment_qr<'a>(
+        &'a self,
+        _ctx: &'a EngineContext,
+        _enrollment_id: String,
+        _nonce: String,
+    ) -> EngineFuture<'a, Result<SecretText, IpcError>> {
+        Box::pin(async { Err(unsupported_ipc_error()) })
     }
 
     /// Handle a non-job command.
@@ -1636,10 +1644,40 @@ impl IpcConnectionHandler for DaemonHandler {
         &'a self,
         ctx: &'a ConnectionContext,
         frame: RequestFrame,
-    ) -> Pin<Box<dyn Future<Output = IpcResponse> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = HandlerReply> + Send + 'a>> {
         Box::pin(async move {
             self.state.activity.touch();
             let engine_ctx = self.state.engine_context(ctx);
+            let request_id = frame.id.clone();
+            if let IpcRequest::TotpEnrollmentQr {
+                enrollment_id,
+                nonce,
+            } = frame.request
+            {
+                let reply = match self
+                    .state
+                    .engine
+                    .totp_enrollment_qr(&engine_ctx, enrollment_id.clone(), nonce)
+                    .await
+                {
+                    Ok(qr) => match PrivateFrame::totp_enrollment_qr(
+                        request_id,
+                        enrollment_id.clone(),
+                        qr,
+                    ) {
+                        Ok(private) => HandlerReply {
+                            response: IpcResponse::Ok {
+                                result: IpcResult::TotpEnrollmentQr { enrollment_id },
+                            },
+                            private: Some(private),
+                        },
+                        Err(error) => HandlerReply::json(IpcResponse::Error { error }),
+                    },
+                    Err(error) => HandlerReply::json(IpcResponse::Error { error }),
+                };
+                self.state.activity.touch();
+                return reply;
+            }
             let result: Result<IpcResult, IpcError> = match frame.request {
                 IpcRequest::Ping => Ok(IpcResult::Pong {
                     server_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -1798,21 +1836,6 @@ impl IpcConnectionHandler for DaemonHandler {
                         )
                         .await
                 }
-                IpcRequest::TotpEnrollmentQr {
-                    enrollment_id,
-                    nonce,
-                } => {
-                    self.state
-                        .engine
-                        .handle_command(
-                            &engine_ctx,
-                            EngineCommand::TotpEnrollmentQr {
-                                enrollment_id,
-                                nonce,
-                            },
-                        )
-                        .await
-                }
                 IpcRequest::TotpInitCancel {
                     enrollment_id,
                     nonce,
@@ -1855,7 +1878,9 @@ impl IpcConnectionHandler for DaemonHandler {
                     name,
                     issuer,
                     account,
+                    current_code,
                     recovery,
+                    confirm_recovery,
                     reauth,
                 } => {
                     self.state
@@ -1866,7 +1891,9 @@ impl IpcConnectionHandler for DaemonHandler {
                                 name,
                                 issuer,
                                 account,
+                                current_code,
                                 recovery,
+                                confirm_recovery,
                                 reauth,
                             },
                         )
@@ -2026,7 +2053,9 @@ impl IpcConnectionHandler for DaemonHandler {
                             let config_path = match config_path {
                                 Some(path) => match path.to_path_buf() {
                                     Ok(path) => Some(path),
-                                    Err(error) => return IpcResponse::Error { error },
+                                    Err(error) => {
+                                        return HandlerReply::json(IpcResponse::Error { error });
+                                    }
                                 },
                                 None => None,
                             };
@@ -2052,10 +2081,10 @@ impl IpcConnectionHandler for DaemonHandler {
                 }
             };
             self.state.activity.touch();
-            match result {
+            HandlerReply::json(match result {
                 Ok(result) => IpcResponse::Ok { result },
                 Err(error) => IpcResponse::Error { error },
-            }
+            })
         })
     }
 

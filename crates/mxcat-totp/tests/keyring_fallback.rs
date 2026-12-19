@@ -144,6 +144,21 @@ fn available_keyring_roundtrip_and_reopen() {
 }
 
 #[test]
+fn open_existing_never_creates_a_missing_keyring_entry() {
+    let store = FakeStore::new(true);
+    assert!(matches!(
+        KeyringVault::open_existing_with(&store, KEYRING_SERVICE, KEYRING_ACCOUNT),
+        Err(VaultError::KeyringKeyInvalid)
+    ));
+    assert!(store.entries.lock().expect("lock").is_empty());
+    let unavailable = FakeStore::new(false);
+    assert!(matches!(
+        KeyringVault::open_existing_with(&unavailable, KEYRING_SERVICE, KEYRING_ACCOUNT),
+        Err(VaultError::KeyringUnavailable)
+    ));
+}
+
+#[test]
 fn keyring_errors_and_invalid_keys_fail_closed() {
     let store = FakeStore::new(false);
     assert!(matches!(

@@ -353,10 +353,21 @@ fn corrupt_unknown_and_missing_schema_fields_fail_closed() {
         }]
     });
     atomic_write_private(&policies_path, &serde_json::to_vec(&bad_policy).unwrap()).unwrap();
+    #[cfg(not(feature = "totp-v1"))]
     assert_eq!(
         store.load_service_policies(),
         Err(StoreError::UnsupportedPolicy)
     );
+    #[cfg(feature = "totp-v1")]
+    {
+        let loaded = store
+            .load_service_policies()
+            .expect("feature-on TOTP policy loads");
+        assert_eq!(loaded.policies.len(), 1);
+        assert_eq!(loaded.policies[0].service, "foo");
+        assert_eq!(loaded.policies[0].required_method, "totp-v1");
+        assert!(loaded.policies[0].is_totp());
+    }
 
     let bad_policy_schema = serde_json::json!({
         "schema_version": 1,

@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use mxcat_runtime::{
-    Daemon, DaemonConfig, FEATURE_AUTHZ_TOTP_V1, IpcRequest, IpcResult, PathEnv,
-    ProductionMatrixBackend, ProfilePaths, ProfileStateStore, RuntimeEngine, SecretText,
+    Daemon, DaemonConfig, FEATURE_AUTHZ_TOTP_V1, IpcClient, IpcError, IpcRequest, IpcResult,
+    PathEnv, ProductionMatrixBackend, ProfilePaths, ProfileStateStore, RuntimeEngine, SecretText,
     StateStore, SystemSuspendClock, UnlockablePassphraseKeyProvider, WebrtcBackend, wait_for_ready,
 };
 use tokio_util::sync::CancellationToken;
@@ -153,21 +153,115 @@ async fn spawn_env(
     CancellationToken,
     tokio::task::JoinHandle<Result<mxcat_runtime::DaemonExitReport, mxcat_runtime::DaemonError>>,
 ) {
-    let engine = RuntimeEngine::with_backends_and_clocks(
+    let (client, cancel, handle, _) =
+        spawn_env_with_clocks(env, clock, Arc::new(SystemSuspendClock)).await;
+    (client, cancel, handle)
+}
+
+async fn spawn_env_with_clocks(
+    env: &TestEnv,
+    clock: SharedClock,
+    monotonic_clock: Arc<dyn mxcat_runtime::SuspendAwareClock>,
+) -> (
+    mxcat_runtime::IpcClient,
+    CancellationToken,
+    tokio::task::JoinHandle<Result<mxcat_runtime::DaemonExitReport, mxcat_runtime::DaemonError>>,
+    Arc<RuntimeEngine>,
+) {
+    let engine = Arc::new(RuntimeEngine::with_backends_and_clocks(
         Arc::new(ProductionMatrixBackend::new()),
         Arc::new(WebrtcBackend::new()),
         Arc::new(clock),
-        Arc::new(SystemSuspendClock),
-    );
+        monotonic_clock,
+    ));
     let config = DaemonConfig::new(env.paths.clone()).expect("config");
-    let daemon = Daemon::new(config, Arc::new(engine), env.store());
+    let daemon = Daemon::new(
+        config,
+        Arc::clone(&engine) as Arc<dyn mxcat_runtime::EngineHandler>,
+        env.store(),
+    );
     let cancel = CancellationToken::new();
     let token = cancel.clone();
     let handle = tokio::spawn(async move { daemon.run_until(token).await });
     let client = wait_for_ready(&env.paths, Duration::from_secs(3))
         .await
         .expect("daemon ready");
-    (client, cancel, handle)
+    (client, cancel, handle, engine)
+}
+
+#[derive(Clone)]
+struct SharedMonotonic(Arc<AtomicU64>);
+
+impl SharedMonotonic {
+    fn new(secs: u64) -> Self {
+        Self(Arc::new(AtomicU64::new(secs * 1000)))
+    }
+    fn advance_secs(&self, secs: u64) {
+        self.0.fetch_add(secs * 1000, Ordering::SeqCst);
+    }
+}
+
+impl mxcat_runtime::SuspendAwareClock for SharedMonotonic {
+    fn now_millis(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+async fn enroll_profile(client: &mut IpcClient, name: &str, unix_secs: u64) -> ([u8; 20], String) {
+    let started = match client
+        .call(IpcRequest::TotpInit {
+            name: name.into(),
+            issuer: None,
+            account: None,
+        })
+        .await
+        .expect("init")
+    {
+        IpcResult::TotpEnrollmentStarted {
+            enrollment_id,
+            nonce,
+            ..
+        } => (enrollment_id, nonce),
+        other => panic!("unexpected init: {other:?}"),
+    };
+    let qr = fetch_private_qr(client, &started.0, &started.1)
+        .await
+        .expect("qr");
+    let seed = parse_otpauth_secret(&decode_terminal_qr(&qr));
+    client
+        .call(IpcRequest::TotpInitConfirm {
+            enrollment_id: started.0,
+            nonce: started.1,
+            code: SecretText::new(code_for(seed, unix_secs)),
+        })
+        .await
+        .expect("confirm");
+    (seed, qr)
+}
+
+async fn fetch_private_qr(
+    client: &mut IpcClient,
+    enrollment_id: &str,
+    nonce: &str,
+) -> Result<String, IpcError> {
+    let (result, private) = client
+        .call_with_private(IpcRequest::TotpEnrollmentQr {
+            enrollment_id: enrollment_id.to_owned(),
+            nonce: nonce.to_owned(),
+        })
+        .await?;
+    match &result {
+        IpcResult::TotpEnrollmentQr { enrollment_id: ack } => assert_eq!(ack, enrollment_id),
+        other => panic!("unexpected QR acknowledgement: {other:?}"),
+    }
+    let private = private.expect("private QR frame");
+    assert_eq!(private.kind(), "totp_enrollment_qr");
+    assert_eq!(private.enrollment_id(), enrollment_id);
+    assert!(format!("{private:?}").contains("<redacted>"));
+    let generic = serde_json::to_string(&result).expect("json result");
+    assert!(!generic.contains("otpauth://"), "{generic}");
+    assert!(!generic.contains('█'), "{generic}");
+    Ok(private.payload().expose().to_owned())
 }
 
 fn scan_files(root: &std::path::Path, forbidden: &[String]) {
@@ -257,6 +351,7 @@ async fn totp_ipc_capability_enrollment_binding_rotation_and_secrets() {
             nonce,
             name,
             expires_in_ms,
+            ..
         } => {
             assert_eq!(name, "work");
             assert_eq!(expires_in_ms, 300_000);
@@ -268,7 +363,7 @@ async fn totp_ipc_capability_enrollment_binding_rotation_and_secrets() {
         .await
         .expect("second client");
     let denied = outsider
-        .call(IpcRequest::TotpEnrollmentQr {
+        .call_with_private(IpcRequest::TotpEnrollmentQr {
             enrollment_id: started.0.clone(),
             nonce: started.1.clone(),
         })
@@ -276,28 +371,16 @@ async fn totp_ipc_capability_enrollment_binding_rotation_and_secrets() {
         .expect_err("cross-connection QR must fail");
     assert_eq!(denied.code, "AUTH_DENIED");
     let denied_nonce = client
-        .call(IpcRequest::TotpEnrollmentQr {
+        .call_with_private(IpcRequest::TotpEnrollmentQr {
             enrollment_id: started.0.clone(),
             nonce: "0".repeat(32),
         })
         .await
         .expect_err("wrong nonce QR must fail");
     assert_eq!(denied_nonce.code, "AUTH_DENIED");
-    let qr_text = match client
-        .call(IpcRequest::TotpEnrollmentQr {
-            enrollment_id: started.0.clone(),
-            nonce: started.1.clone(),
-        })
+    let qr_text = fetch_private_qr(&mut client, &started.0, &started.1)
         .await
-        .expect("qr")
-    {
-        IpcResult::TotpEnrollmentQr { qr, .. } => {
-            let debug = format!("{qr:?}");
-            assert_eq!(debug, "SecretText(<redacted>)");
-            qr.expose().to_owned()
-        }
-        other => panic!("unexpected QR result: {other:?}"),
-    };
+        .expect("qr");
     let uri = decode_terminal_qr(&qr_text);
     let seed = parse_otpauth_secret(&uri);
     let code = code_for(seed, BASE_UNIX);
@@ -416,13 +499,57 @@ async fn totp_ipc_capability_enrollment_binding_rotation_and_secrets() {
         .await
         .expect("unbind");
 
+    // Normal rotation requires the current code; recovery requires explicit
+    // acknowledgement and no current code.
+    let missing_current = client
+        .call(IpcRequest::TotpRotateBegin {
+            name: "work".into(),
+            issuer: None,
+            account: None,
+            current_code: None,
+            recovery: false,
+            confirm_recovery: false,
+            reauth: Some(SecretText::new(PASSPHRASE)),
+        })
+        .await
+        .expect_err("normal rotation without current code must fail");
+    assert_eq!(missing_current.code, "INVALID_REQUEST");
+    let wrong_current = client
+        .call(IpcRequest::TotpRotateBegin {
+            name: "work".into(),
+            issuer: None,
+            account: None,
+            current_code: Some(SecretText::new("000000")),
+            recovery: false,
+            confirm_recovery: false,
+            reauth: Some(SecretText::new(PASSPHRASE)),
+        })
+        .await
+        .expect_err("normal rotation with wrong current code must fail");
+    assert_eq!(wrong_current.code, "AUTH_DENIED");
+    let unconfirmed_recovery = client
+        .call(IpcRequest::TotpRotateBegin {
+            name: "work".into(),
+            issuer: None,
+            account: None,
+            current_code: None,
+            recovery: true,
+            confirm_recovery: false,
+            reauth: Some(SecretText::new(PASSPHRASE)),
+        })
+        .await
+        .expect_err("recovery without confirmation must fail");
+    assert_eq!(unconfirmed_recovery.code, "INVALID_REQUEST");
+
     // Explicit local recovery rotates generation and invalidates the old seed.
     let rotate = match client
         .call(IpcRequest::TotpRotateBegin {
             name: "work".into(),
             issuer: None,
             account: None,
+            current_code: None,
             recovery: true,
+            confirm_recovery: true,
             reauth: Some(SecretText::new(PASSPHRASE)),
         })
         .await
@@ -431,21 +558,21 @@ async fn totp_ipc_capability_enrollment_binding_rotation_and_secrets() {
         IpcResult::TotpEnrollmentStarted {
             enrollment_id,
             nonce,
+            warning,
             ..
-        } => (enrollment_id, nonce),
+        } => {
+            assert!(
+                warning
+                    .as_deref()
+                    .is_some_and(|value| value.contains("recovery"))
+            );
+            (enrollment_id, nonce)
+        }
         other => panic!("unexpected rotate result: {other:?}"),
     };
-    let new_qr = match client
-        .call(IpcRequest::TotpEnrollmentQr {
-            enrollment_id: rotate.0.clone(),
-            nonce: rotate.1.clone(),
-        })
+    let new_qr = fetch_private_qr(&mut client, &rotate.0, &rotate.1)
         .await
-        .expect("new qr")
-    {
-        IpcResult::TotpEnrollmentQr { qr, .. } => qr.expose().to_owned(),
-        other => panic!("unexpected rotate QR: {other:?}"),
-    };
+        .expect("new qr");
     let new_seed = parse_otpauth_secret(&decode_terminal_qr(&new_qr));
     assert_ne!(seed, new_seed);
     let new_code = code_for(new_seed, BASE_UNIX + 60);
@@ -569,6 +696,180 @@ async fn totp_ipc_enrollment_cancel_and_lock_state() {
         .await
         .expect_err("locked verify must fail");
     assert_eq!(locked.code, "STORE_LOCKED");
+    cancel.cancel();
+    let _ = handle.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn totp_ipc_clock_jump_warns_and_monotonic_rate_window_survives() {
+    let env = TestEnv::new("clock-jump");
+    let wall = SharedClock::new(BASE_UNIX);
+    let mono = SharedMonotonic::new(1_000);
+    let (mut client, cancel, handle, _engine) =
+        spawn_env_with_clocks(&env, wall.clone(), Arc::new(mono.clone())).await;
+    client
+        .call(IpcRequest::Unlock {
+            passphrase: SecretText::new(PASSPHRASE),
+        })
+        .await
+        .expect("unlock");
+    let (seed, _qr) = enroll_profile(&mut client, "work", BASE_UNIX).await;
+    // Five failures start a five-minute monotonic cooldown.
+    wall.advance_secs(30);
+    mono.advance_secs(30);
+    let actual = code_for(seed, BASE_UNIX + 30);
+    let wrong = if actual == "000000" {
+        "999999"
+    } else {
+        "000000"
+    };
+    for _ in 0..5 {
+        let error = client
+            .call(IpcRequest::TotpVerify {
+                name: "work".into(),
+                code: SecretText::new(wrong),
+            })
+            .await
+            .expect_err("wrong code");
+        assert_eq!(error.code, "AUTH_DENIED");
+    }
+    let limited = client
+        .call(IpcRequest::TotpVerify {
+            name: "work".into(),
+            code: SecretText::new(actual),
+        })
+        .await
+        .expect_err("cooldown active");
+    assert_eq!(limited.code, "AUTH_DENIED");
+    match client.call(IpcRequest::TotpList).await.expect("list") {
+        IpcResult::TotpList {
+            clock_jump_warning, ..
+        } => assert!(clock_jump_warning.is_none()),
+        other => panic!("unexpected list: {other:?}"),
+    }
+    // A large forward wall-clock jump must neither expire the cooldown nor
+    // silently reset the TOTP window; it records a local warning.
+    wall.advance_secs(600);
+    mono.advance_secs(1);
+    let still_limited = client
+        .call(IpcRequest::TotpVerify {
+            name: "work".into(),
+            code: SecretText::new(code_for(seed, BASE_UNIX + 630)),
+        })
+        .await
+        .expect_err("monotonic cooldown survives wall jump");
+    assert_eq!(still_limited.code, "AUTH_DENIED");
+    match client.call(IpcRequest::TotpList).await.expect("list") {
+        IpcResult::TotpList {
+            clock_jump_warning, ..
+        } => assert!(
+            clock_jump_warning
+                .as_deref()
+                .is_some_and(|warning| warning.contains("wall-clock jump"))
+        ),
+        other => panic!("unexpected list: {other:?}"),
+    }
+    // Only monotonic time expires the cooldown.
+    mono.advance_secs(300);
+    client
+        .call(IpcRequest::TotpVerify {
+            name: "work".into(),
+            code: SecretText::new(code_for(seed, BASE_UNIX + 630)),
+        })
+        .await
+        .expect("cooldown expires on monotonic clock");
+    cancel.cancel();
+    let _ = handle.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn totp_pending_seed_timer_and_connection_close_purge() {
+    let env = TestEnv::new("pending-purge");
+    let wall = SharedClock::new(BASE_UNIX);
+    let mono = SharedMonotonic::new(2_000);
+    let (mut client, cancel, handle, engine) =
+        spawn_env_with_clocks(&env, wall, Arc::new(mono.clone())).await;
+    client
+        .call(IpcRequest::Unlock {
+            passphrase: SecretText::new(PASSPHRASE),
+        })
+        .await
+        .expect("unlock");
+    let started = match client
+        .call(IpcRequest::TotpInit {
+            name: "work".into(),
+            issuer: None,
+            account: None,
+        })
+        .await
+        .expect("init")
+    {
+        IpcResult::TotpEnrollmentStarted {
+            enrollment_id,
+            nonce,
+            ..
+        } => (enrollment_id, nonce),
+        other => panic!("unexpected init: {other:?}"),
+    };
+    assert_eq!(engine.pending_totp_enrollments(), 1);
+    // The background timer removes the seed after the five-minute TTL even
+    // without another TOTP operation.
+    mono.advance_secs(301);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while engine.pending_totp_enrollments() != 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "pending seed not purged"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let expired = client
+        .call_with_private(IpcRequest::TotpEnrollmentQr {
+            enrollment_id: started.0.clone(),
+            nonce: started.1.clone(),
+        })
+        .await
+        .expect_err("expired pending seed");
+    assert_eq!(expired.code, "AUTH_DENIED");
+
+    // Disconnect purges a still-live pending seed for that connection.
+    let started2 = match client
+        .call(IpcRequest::TotpInit {
+            name: "work".into(),
+            issuer: None,
+            account: None,
+        })
+        .await
+        .expect("init2")
+    {
+        IpcResult::TotpEnrollmentStarted {
+            enrollment_id,
+            nonce,
+            ..
+        } => (enrollment_id, nonce),
+        other => panic!("unexpected init: {other:?}"),
+    };
+    assert_eq!(engine.pending_totp_enrollments(), 1);
+    drop(client);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while engine.pending_totp_enrollments() != 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "connection purge missed"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let mut fresh = wait_for_ready(&env.paths, Duration::from_secs(3))
+        .await
+        .expect("fresh client");
+    let gone = fresh
+        .call_with_private(IpcRequest::TotpEnrollmentQr {
+            enrollment_id: started2.0,
+            nonce: started2.1,
+        })
+        .await
+        .expect_err("disconnected pending seed");
+    assert_eq!(gone.code, "AUTH_DENIED");
     cancel.cancel();
     let _ = handle.await;
 }

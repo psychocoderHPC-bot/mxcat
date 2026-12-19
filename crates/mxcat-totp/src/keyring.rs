@@ -168,6 +168,39 @@ impl KeyringVault {
         }
     }
 
+    /// Open an existing keyring key without creating a new one.
+    ///
+    /// A missing key fails closed so an initialized vault is never rebound to a
+    /// newly generated key. An unavailable store returns
+    /// [`VaultError::KeyringUnavailable`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::KeyringUnavailable`] when the store is
+    /// unavailable, [`VaultError::KeyringKeyInvalid`] when no key exists or the
+    /// stored data is not a 32-byte key.
+    pub fn open_existing_with(
+        store: &dyn VaultKeyStore,
+        service: &str,
+        account: &str,
+    ) -> Result<Self, VaultError> {
+        if !store.is_available() {
+            return Err(VaultError::KeyringUnavailable);
+        }
+        let bytes = store
+            .load_key(service, account)
+            .map_err(|_| VaultError::KeyringUnavailable)?
+            .ok_or(VaultError::KeyringKeyInvalid)?;
+        if bytes.len() != VAULT_KEY_LEN {
+            return Err(VaultError::KeyringKeyInvalid);
+        }
+        let mut key = [0u8; VAULT_KEY_LEN];
+        key.copy_from_slice(&bytes);
+        Ok(Self {
+            key: VaultKey::from_bytes(key),
+        })
+    }
+
     /// Open or create a key in the real Linux Secret Service when compiled in.
     ///
     /// # Errors
@@ -179,6 +212,26 @@ impl KeyringVault {
         {
             let store = OsSecretStore;
             Self::open_or_create_with(&store, KEYRING_SERVICE, KEYRING_ACCOUNT)
+        }
+        #[cfg(not(all(feature = "keyring", target_os = "linux")))]
+        {
+            Err(VaultError::KeyringUnavailable)
+        }
+    }
+
+    /// Open an existing key in the real Linux Secret Service without creating
+    /// a new entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::KeyringUnavailable`] when the feature or platform
+    /// is absent or Secret Service cannot be reached, and
+    /// [`VaultError::KeyringKeyInvalid`] when the entry is missing or invalid.
+    pub fn open_existing() -> Result<Self, VaultError> {
+        #[cfg(all(feature = "keyring", target_os = "linux"))]
+        {
+            let store = OsSecretStore;
+            Self::open_existing_with(&store, KEYRING_SERVICE, KEYRING_ACCOUNT)
         }
         #[cfg(not(all(feature = "keyring", target_os = "linux")))]
         {

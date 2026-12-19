@@ -578,6 +578,8 @@ struct HubState {
     devices: BTreeMap<String, LoopbackDevice>,
     frozen_control: BTreeSet<String>,
     tamper_hello_method: Option<String>,
+    forge_ready_devices: BTreeSet<String>,
+    drop_ready_control_devices: BTreeSet<String>,
     rtc_pending: BTreeMap<String, PendingRtc>,
     turn_scripts: BTreeMap<String, VecDeque<Result<TurnCredentialsLease, String>>>,
     turn_lease_calls: BTreeMap<String, usize>,
@@ -618,6 +620,8 @@ impl LoopbackHub {
                 devices: BTreeMap::new(),
                 frozen_control: BTreeSet::new(),
                 tamper_hello_method: None,
+                forge_ready_devices: BTreeSet::new(),
+                drop_ready_control_devices: BTreeSet::new(),
                 rtc_pending: BTreeMap::new(),
                 turn_scripts: BTreeMap::new(),
                 turn_lease_calls: BTreeMap::new(),
@@ -1027,6 +1031,42 @@ impl LoopbackHub {
 
     pub fn set_tamper_hello_method(&self, method: Option<&str>) {
         self.inner.lock().unwrap().tamper_hello_method = method.map(str::to_owned);
+    }
+
+    pub fn set_forge_ready_before_totp(&self, device_id: &str, enabled: bool) {
+        let mut guard = self.inner.lock().unwrap();
+        if enabled {
+            guard.forge_ready_devices.insert(device_id.to_owned());
+        } else {
+            guard.forge_ready_devices.remove(device_id);
+        }
+    }
+
+    fn forge_ready_before_totp(&self, device_id: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .forge_ready_devices
+            .contains(device_id)
+    }
+
+    pub fn set_drop_ready_control(&self, device_id: &str, enabled: bool) {
+        let mut guard = self.inner.lock().unwrap();
+        if enabled {
+            guard
+                .drop_ready_control_devices
+                .insert(device_id.to_owned());
+        } else {
+            guard.drop_ready_control_devices.remove(device_id);
+        }
+    }
+
+    fn drop_ready_control(&self, device_id: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .drop_ready_control_devices
+            .contains(device_id)
     }
 
     pub fn push_turn_lease(&self, device_id: &str, lease: TurnCredentialsLease) {
@@ -1628,6 +1668,7 @@ struct LoopbackChannel {
     local_device: String,
     is_control: bool,
     tamper_hello: bool,
+    forged_ready: Mutex<Option<Vec<u8>>>,
 }
 
 impl LoopbackChannel {
@@ -1647,6 +1688,13 @@ impl RtcChannel for LoopbackChannel {
                 return Err(Self::closed_error());
             }
             if self.is_control && self.hub.is_frozen(&self.local_device) {
+                return Ok(());
+            }
+            if self.is_control
+                && self.hub.drop_ready_control(&self.local_device)
+                && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&data)
+                && value.get("type").and_then(serde_json::Value::as_str) == Some("READY")
+            {
                 return Ok(());
             }
             if self.is_control
@@ -1671,11 +1719,17 @@ impl RtcChannel for LoopbackChannel {
 
     fn recv<'a>(&'a self) -> RtcFuture<'a, Option<Vec<u8>>> {
         Box::pin(async move {
+            if let Some(forged) = self.forged_ready.lock().unwrap().take() {
+                return Ok(Some(forged));
+            }
             let mut guard = self.recv_rx.lock().await;
+            if let Ok(message) = guard.try_recv() {
+                return Ok(Some(message));
+            }
             tokio::select! {
                 biased;
-                () = self.self_closed.cancelled() => Ok(None),
-                () = self.session_closed.cancelled() => Ok(None),
+                () = self.self_closed.cancelled() => Ok(guard.try_recv().ok()),
+                () = self.session_closed.cancelled() => Ok(guard.try_recv().ok()),
                 message = guard.recv() => Ok(message),
             }
         })
@@ -1960,6 +2014,22 @@ impl RtcPeer for LoopbackRtcPeer {
             let recv_rx = self.control_recv.lock().await.take().ok_or_else(|| {
                 EngineError::Negotiation("loopback control receiver unavailable".into())
             })?;
+            let forged_ready = if self.role == RtcRole::Connector
+                && self.hub.forge_ready_before_totp(&self.local_device)
+            {
+                let instance = format!("{:016x}{:016x}", 0u64, self.generation.get());
+                serde_json::to_vec(&serde_json::json!({
+                    "v": 1,
+                    "type": "READY",
+                    "session": self.session_id,
+                    "instance": instance,
+                    "max_streams": 32,
+                    "initial_receive_credit": 65536u32,
+                }))
+                .ok()
+            } else {
+                None
+            };
             Ok(Arc::new(LoopbackChannel {
                 label: "mxcat.v1.control".to_owned(),
                 send_tx,
@@ -1970,6 +2040,7 @@ impl RtcPeer for LoopbackRtcPeer {
                 local_device: self.local_device.clone(),
                 is_control: true,
                 tamper_hello: self.role == RtcRole::Connector,
+                forged_ready: Mutex::new(forged_ready),
             }) as Arc<dyn RtcChannel>)
         })
     }
@@ -2061,6 +2132,7 @@ impl RtcPeer for LoopbackRtcPeer {
                 local_device: self.local_device.clone(),
                 is_control: false,
                 tamper_hello: false,
+                forged_ready: Mutex::new(None),
             };
             let listener_channel = LoopbackChannel {
                 label,
@@ -2072,6 +2144,7 @@ impl RtcPeer for LoopbackRtcPeer {
                 local_device: self.local_device.clone(),
                 is_control: false,
                 tamper_hello: false,
+                forged_ready: Mutex::new(None),
             };
             let incoming_tx =
                 self.incoming_tx.lock().await.clone().ok_or_else(|| {

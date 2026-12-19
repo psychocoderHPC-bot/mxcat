@@ -238,6 +238,9 @@ pub struct TotpListSummary {
     /// Sticky service bindings.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bindings: Vec<TotpBindingInfo>,
+    /// Local wall-clock jump warning for TOTP step calculation, if detected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_jump_warning: Option<String>,
 }
 
 /// Started pending enrollment or rotation flow. Contains no secret material.
@@ -252,6 +255,9 @@ pub struct TotpEnrollmentStarted {
     pub name: String,
     /// Remaining lifetime of the pending seed in milliseconds.
     pub expires_in_ms: u64,
+    /// Distinct local warning for loss-of-authenticator recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 /// Result of a completed rotation.
