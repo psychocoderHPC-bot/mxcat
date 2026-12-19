@@ -50,6 +50,7 @@ enum LoginMode {
     Denied,
     Expiry,
     PendingForever,
+    HoldLoginStart,
     Unsupported,
 }
 
@@ -61,6 +62,8 @@ struct ServerState {
     strict_isolation_seen: bool,
     device_name: Option<String>,
     expires_at_ms: u64,
+    login_seen: bool,
+    release_login: bool,
 }
 
 fn spawn_fake_login_server(
@@ -111,6 +114,15 @@ fn spawn_fake_login_server(
                                 state.lock().unwrap().login_passphrase_seen = true;
                             }
                             state.lock().unwrap().device_name = device_name;
+                            if matches!(mode, LoginMode::HoldLoginStart) {
+                                state.lock().unwrap().login_seen = true;
+                                loop {
+                                    if state.lock().unwrap().release_login {
+                                        break;
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(5)).await;
+                                }
+                            }
                             let now = now_ms();
                             if strict_isolation {
                                 let mut error = mxcat_runtime::IpcError::new(
@@ -136,13 +148,15 @@ fn spawn_fake_login_server(
                             } else {
                                 let expires = match mode {
                                     LoginMode::Expiry => now.saturating_add(60),
-                                    LoginMode::PendingForever => now.saturating_add(600_000),
+                                    LoginMode::PendingForever | LoginMode::HoldLoginStart => {
+                                        now.saturating_add(600_000)
+                                    }
                                     LoginMode::BrowserPkceSuccess => now.saturating_add(600_000),
                                     _ => now.saturating_add(60_000),
                                 };
                                 let interval = match mode {
                                     LoginMode::Success | LoginMode::BrowserPkceSuccess => 10,
-                                    LoginMode::PendingForever => 60_000,
+                                    LoginMode::PendingForever | LoginMode::HoldLoginStart => 60_000,
                                     LoginMode::Expiry => 60_000,
                                     LoginMode::Denied => 1_000,
                                     LoginMode::Unsupported => 1_000,
@@ -245,16 +259,18 @@ fn spawn_fake_login_server(
                                         },
                                     }
                                 }
-                                LoginMode::PendingForever => IpcResponse::Ok {
-                                    result: IpcResult::LoginPending {
-                                        login_id,
-                                        user: "@you:example.org".into(),
-                                        state: "device_code_pending".into(),
-                                        next_poll_at_ms: now_ms().saturating_add(600_000),
-                                        interval_ms: 60_000,
-                                        expires_at_ms: now_ms().saturating_add(600_000),
-                                    },
-                                },
+                                LoginMode::PendingForever | LoginMode::HoldLoginStart => {
+                                    IpcResponse::Ok {
+                                        result: IpcResult::LoginPending {
+                                            login_id,
+                                            user: "@you:example.org".into(),
+                                            state: "device_code_pending".into(),
+                                            next_poll_at_ms: now_ms().saturating_add(600_000),
+                                            interval_ms: 60_000,
+                                            expires_at_ms: now_ms().saturating_add(600_000),
+                                        },
+                                    }
+                                }
                                 LoginMode::Unsupported => IpcResponse::Error {
                                     error: mxcat_runtime::IpcError::new(
                                         "LOGIN_UNSUPPORTED",
@@ -444,6 +460,40 @@ fn login_cli_ctrl_c_cancels_pending_flow_with_exit_130() {
     let (status, stdout_rest, stderr) = session.finish(Duration::from_secs(5));
     assert_eq!(status.code(), Some(130));
     assert!(stdout_rest.trim().is_empty(), "extra stdout: {stdout_rest}");
+    let errors = json_lines(&stderr);
+    assert_eq!(errors.len(), 1, "stderr: {stderr}");
+    assert_eq!(errors[0]["code"].as_str(), Some("INTERRUPTED"));
+    assert_eq!(errors[0]["exit_status"].as_i64(), Some(130));
+    assert_no_login_secret(&stderr);
+    assert!(state.lock().unwrap().cancels >= 1);
+    server.abort();
+    let _ = std::fs::remove_file(socket);
+}
+
+#[test]
+fn login_cli_ctrl_c_during_login_start_is_not_lost() {
+    let env = TestEnv::new();
+    let rt = build_rt();
+    let (socket, state, server) =
+        spawn_fake_login_server(&rt, &env, "default", LoginMode::HoldLoginStart);
+    let session = ChildSession::spawn(&env, &["--json", "login", "--user", "@you:example.org"]);
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            state.lock().unwrap().login_seen
+        }),
+        "fake server did not receive the login request"
+    );
+    send_signal(session.child.id(), "INT");
+    state.lock().unwrap().release_login = true;
+    let (status, stdout_rest, stderr) = session.finish(Duration::from_secs(5));
+    assert_eq!(status.code(), Some(130));
+    let events = json_lines(&stdout_rest);
+    assert!(
+        events
+            .iter()
+            .any(|event| event["action"].as_str() == Some("login")),
+        "stdout: {stdout_rest}"
+    );
     let errors = json_lines(&stderr);
     assert_eq!(errors.len(), 1, "stderr: {stderr}");
     assert_eq!(errors[0]["code"].as_str(), Some("INTERRUPTED"));
