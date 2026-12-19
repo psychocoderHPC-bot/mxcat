@@ -684,6 +684,7 @@ async fn finish_enrollment_flow(
     name: String,
     expires_in_ms: u64,
     rotate: bool,
+    warning: Option<String>,
     output: &Output,
 ) -> i32 {
     let started = IpcResult::TotpEnrollmentStarted {
@@ -691,6 +692,7 @@ async fn finish_enrollment_flow(
         nonce: String::new(),
         name: name.clone(),
         expires_in_ms,
+        warning: None,
     };
     let status = emit_outcome(output, render::render_ipc_result(started));
     if status != 0 {
@@ -698,24 +700,34 @@ async fn finish_enrollment_flow(
         return status;
     }
 
+    if let Some(warning) = warning
+        && let Err(error) = totp::write_warning_tty(&warning)
+    {
+        cancel_pending_enrollment(client, enrollment_id, nonce).await;
+        let event = if error.is_no_terminal() {
+            ErrorEvent::new(totp::AUTH_INPUT_REQUIRED, error.message())
+        } else {
+            input_error_event(error)
+        };
+        return write_stderr_error(output, &event);
+    }
+
     let qr = match client
-        .call(IpcRequest::TotpEnrollmentQr {
+        .call_with_private(IpcRequest::TotpEnrollmentQr {
             enrollment_id: enrollment_id.clone(),
             nonce: nonce.clone(),
         })
         .await
     {
-        Ok(IpcResult::TotpEnrollmentQr {
-            enrollment_id: response_id,
-            qr,
-        }) if response_id == enrollment_id => qr,
-        Ok(_) => {
-            cancel_pending_enrollment(client, enrollment_id, nonce).await;
-            let event = ErrorEvent::new(
-                totp::INVALID_REQUEST,
-                "daemon returned an unexpected TOTP enrollment response",
-            );
-            return write_stderr_error(output, &event);
+        Ok((result, private)) => {
+            match totp::validate_private_enrollment_qr(result, private, &enrollment_id) {
+                Ok(private) => private,
+                Err(message) => {
+                    cancel_pending_enrollment(client, enrollment_id, nonce).await;
+                    let event = ErrorEvent::new(totp::INVALID_REQUEST, message);
+                    return write_stderr_error(output, &event);
+                }
+            }
         }
         Err(error) => {
             cancel_pending_enrollment(client, enrollment_id, nonce).await;
@@ -723,7 +735,7 @@ async fn finish_enrollment_flow(
             return write_stderr_error(output, &event);
         }
     };
-    if let Err(error) = totp::write_enrollment_qr_tty(&qr) {
+    if let Err(error) = totp::write_enrollment_qr_tty(qr.payload()) {
         drop(qr);
         cancel_pending_enrollment(client, enrollment_id, nonce).await;
         let event = if error.is_no_terminal() {
@@ -801,6 +813,7 @@ async fn run_totp_management(client: &mut IpcClient, action: TotpAction, output:
                     nonce,
                     name,
                     expires_in_ms,
+                    warning,
                 } => {
                     finish_enrollment_flow(
                         client,
@@ -809,6 +822,7 @@ async fn run_totp_management(client: &mut IpcClient, action: TotpAction, output:
                         name,
                         expires_in_ms,
                         false,
+                        warning,
                         output,
                     )
                     .await
@@ -817,7 +831,25 @@ async fn run_totp_management(client: &mut IpcClient, action: TotpAction, output:
             }
         }
         TotpAction::List => match client.call(IpcRequest::TotpList).await {
-            Ok(result) => emit_outcome(output, render::render_ipc_result(result)),
+            Ok(result) => {
+                let warning = match &result {
+                    IpcResult::TotpList {
+                        clock_jump_warning, ..
+                    } => clock_jump_warning.clone(),
+                    _ => None,
+                };
+                let status = emit_outcome(output, render::render_ipc_result(result));
+                if status == 0
+                    && let Some(warning) = warning
+                {
+                    let event = ResultEvent::new("warning", warning);
+                    let text = output.result_text(&event);
+                    if let Err(error) = emit_stdout(output, &text) {
+                        return write_stderr_error(output, &error);
+                    }
+                }
+                status
+            }
             Err(error) => {
                 let event = render::error_event_from_ipc(&error);
                 write_stderr_error(output, &event)
@@ -847,32 +879,34 @@ async fn run_totp_management(client: &mut IpcClient, action: TotpAction, output:
             account,
             recovery,
         } => {
-            if recovery {
-                let warning = ResultEvent::new(
-                    "warning",
-                    format!(
-                        "local TOTP recovery for {name} replaces the authenticator credential after confirmation and invalidates old sessions and challenges; local vault reauthentication is required"
-                    ),
-                );
-                let text = output.result_text(&warning);
-                if let Err(error) = emit_stdout(output, &text) {
-                    return write_stderr_error(output, &error);
-                }
-            }
             let passphrase = match prompt_required_passphrase(
                 "Vault passphrase for local TOTP administration: ",
             ) {
                 Ok(passphrase) => passphrase,
                 Err(event) => return write_stderr_error(output, &event),
             };
-            let started = match call_with_admin_unlock(client, &passphrase, |reauth| {
-                IpcRequest::TotpRotateBegin {
-                    name: name.clone(),
-                    issuer: issuer.clone(),
-                    account: account.clone(),
-                    recovery,
-                    reauth: Some(SecretText::new(reauth.expose().to_owned())),
+            let current_code = if recovery {
+                None
+            } else {
+                match acquire_tty_code(
+                    format!("Current authenticator code for {name} [input hidden]: "),
+                    MANAGEMENT_CODE_TIMEOUT,
+                )
+                .await
+                {
+                    Ok(code) => Some(code),
+                    Err(event) => return write_stderr_error(output, &event),
                 }
+            };
+            let started = match call_with_admin_unlock(client, &passphrase, |reauth| {
+                totp::rotate_begin_request(
+                    &name,
+                    issuer.as_deref(),
+                    account.as_deref(),
+                    recovery,
+                    current_code.as_ref(),
+                    reauth,
+                )
             })
             .await
             {
@@ -888,6 +922,7 @@ async fn run_totp_management(client: &mut IpcClient, action: TotpAction, output:
                     nonce,
                     name,
                     expires_in_ms,
+                    warning,
                 } => {
                     finish_enrollment_flow(
                         client,
@@ -896,6 +931,7 @@ async fn run_totp_management(client: &mut IpcClient, action: TotpAction, output:
                         name,
                         expires_in_ms,
                         true,
+                        warning,
                         output,
                     )
                     .await

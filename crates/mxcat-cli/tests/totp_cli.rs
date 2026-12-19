@@ -601,6 +601,7 @@ mod feature_on {
             nonce: marker.to_owned(),
             name: "work".into(),
             expires_in_ms: 300_000,
+            warning: Some("non-secret local recovery warning".into()),
         });
         let OutputEvent::Result(event) = started.event.expect("event") else {
             panic!("expected result");
@@ -613,12 +614,8 @@ mod feature_on {
         assert!(json.contains("\"schema\":1"));
         assert!(!json.contains(marker));
 
-        let qr = SecretText::new(format!(
-            "otpauth://totp/mxcat:work?secret={marker}&issuer=mxcat"
-        ));
         let qr_outcome = render_ipc_result(IpcResult::TotpEnrollmentQr {
             enrollment_id: "b".repeat(32),
-            qr,
         });
         let OutputEvent::Result(event) = qr_outcome.event.expect("event") else {
             panic!("expected result");
@@ -626,6 +623,11 @@ mod feature_on {
         assert!(!event.message.contains("otpauth://"));
         assert!(!event.message.contains(marker));
         assert!(!event.message.contains("secret="));
+        let qr_private = SecretText::new(format!(
+            "otpauth://totp/mxcat:work?secret={marker}&issuer=mxcat"
+        ));
+        assert!(!format!("{qr_private:?}").contains(marker));
+        drop(qr_private);
 
         let list = render_ipc_result(IpcResult::TotpList {
             vault_state: "unlocked".into(),
@@ -645,6 +647,7 @@ mod feature_on {
                 policy_generation: Some(1),
                 state: "bound".into(),
             }],
+            clock_jump_warning: Some("local wall-clock jump detected".into()),
         });
         let OutputEvent::Result(event) = list.event.expect("event") else {
             panic!("expected result");
@@ -954,6 +957,7 @@ mod feature_on {
                 policy_generation: Some(1),
                 state: "bound".into(),
             }],
+            clock_jump_warning: None,
         };
         let (state, server) = spawn_list_server(&rt, &env, true, list_result);
 
@@ -1077,6 +1081,45 @@ mod feature_on {
     }
 
     #[test]
+    fn totp_list_clock_jump_warning_is_shown_locally_without_secrets() {
+        let env = TestEnv::new();
+        let rt = build_rt();
+        let warning_text = "TOTP wall-clock jump detected; rate limits use monotonic time";
+        let list_result = IpcResult::TotpList {
+            vault_state: "unlocked".into(),
+            backend: "passphrase".into(),
+            installation_id: None,
+            profiles: Vec::new(),
+            bindings: Vec::new(),
+            clock_jump_warning: Some(warning_text.into()),
+        };
+        let (state, server) = spawn_list_server(&rt, &env, true, list_result);
+
+        let json_output = env.run(&["--json", "2fa", "list"]);
+        assert_eq!(
+            json_output.status.code(),
+            Some(0),
+            "{:?}",
+            output_text(&json_output)
+        );
+        let (stdout, stderr) = output_text(&json_output);
+        assert!(stderr.is_empty(), "stderr: {stderr}");
+        let events = json_lines(&stdout);
+        assert_eq!(events.len(), 2, "events: {stdout}");
+        assert_eq!(events[0]["action"].as_str(), Some("2fa"));
+        assert_eq!(events[1]["action"].as_str(), Some("warning"));
+        assert_eq!(events[1]["message"].as_str(), Some(warning_text));
+
+        let human = env.run(&["2fa", "list"]);
+        assert_eq!(human.status.code(), Some(0));
+        let (stdout, stderr) = output_text(&human);
+        assert!(stderr.is_empty());
+        assert!(stdout.contains(warning_text), "stdout: {stdout}");
+        assert_eq!(state.lock().unwrap().list_calls, 2);
+        server.abort();
+    }
+
+    #[test]
     fn missing_daemon_capability_rejects_totp_before_request() {
         let env = TestEnv::new();
         let rt = build_rt();
@@ -1090,6 +1133,7 @@ mod feature_on {
                 installation_id: None,
                 profiles: Vec::new(),
                 bindings: Vec::new(),
+                clock_jump_warning: None,
             },
         );
         let out = env.run(&["--json", "2fa", "list"]);

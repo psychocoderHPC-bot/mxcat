@@ -15,7 +15,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use mxcat_runtime::SecretText;
+use mxcat_runtime::{IpcRequest, IpcResult, PrivateFrame, SecretText};
 use nix::errno::Errno;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sys::termios::{LocalFlags, SetArg, Termios, tcgetattr, tcsetattr};
@@ -361,6 +361,80 @@ pub fn prompt_totp_code_tty_blocking(
     result.map(Some)
 }
 
+/// Build a `TotpRotateBegin` request honoring the runtime rotation contract.
+///
+/// Normal rotation copies the current code into the request. Explicit
+/// loss-of-authenticator recovery omits the current code and sets
+/// `confirm_recovery` alongside the local reauthentication value.
+pub fn rotate_begin_request(
+    name: &str,
+    issuer: Option<&str>,
+    account: Option<&str>,
+    recovery: bool,
+    current_code: Option<&SecretText>,
+    reauth: &SecretText,
+) -> IpcRequest {
+    IpcRequest::TotpRotateBegin {
+        name: name.to_owned(),
+        issuer: issuer.map(ToOwned::to_owned),
+        account: account.map(ToOwned::to_owned),
+        current_code: if recovery {
+            None
+        } else {
+            current_code.map(|code| SecretText::new(code.expose().to_owned()))
+        },
+        recovery,
+        confirm_recovery: recovery,
+        reauth: Some(SecretText::new(reauth.expose().to_owned())),
+    }
+}
+
+/// Validate the JSON acknowledgement and private frame of a TOTP enrollment
+/// QR exchange and return the private frame only after its kind and enrollment
+/// binding match the request.
+///
+/// The request-ID binding is enforced by `IpcClient::call_with_private`. The
+/// caller must render `payload().expose()` only on a trusted terminal and drop
+/// the frame without serializing or logging it.
+pub fn validate_private_enrollment_qr(
+    result: IpcResult,
+    private: Option<PrivateFrame>,
+    expected_enrollment_id: &str,
+) -> Result<PrivateFrame, &'static str> {
+    match result {
+        IpcResult::TotpEnrollmentQr { enrollment_id }
+            if enrollment_id == expected_enrollment_id => {}
+        _ => return Err("daemon returned an unexpected TOTP enrollment response"),
+    }
+    let Some(private) = private else {
+        return Err("daemon did not return the required private TOTP enrollment QR frame");
+    };
+    if private.kind() != "totp_enrollment_qr" || private.enrollment_id() != expected_enrollment_id {
+        return Err("daemon returned an invalid private TOTP enrollment QR frame");
+    }
+    Ok(private)
+}
+
+/// Display a non-secret local warning on the controlling terminal only.
+///
+/// This function never falls back to stderr or stdout.
+pub fn write_warning_tty(text: &str) -> Result<(), TotpInputError> {
+    let mut tty = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .map_err(|_| TotpInputError::NoTerminal)?;
+    if !tty.is_terminal() {
+        return Err(TotpInputError::NoTerminal);
+    }
+    tty.write_all(text.as_bytes())
+        .map_err(|_| TotpInputError::Io)?;
+    if !text.ends_with('\n') {
+        tty.write_all(b"\n").map_err(|_| TotpInputError::Io)?;
+    }
+    tty.flush().map_err(|_| TotpInputError::Io)
+}
+
 /// Display the private nonce-scoped enrollment QR text on the controlling
 /// terminal only.
 ///
@@ -427,5 +501,102 @@ mod tests {
         ] {
             assert!(parse(raw).is_err(), "expected reject for {raw:?}");
         }
+    }
+
+    #[test]
+    fn private_enrollment_qr_requires_matching_ack_and_private_frame() {
+        use mxcat_runtime::RequestId;
+
+        let enrollment_id = "a".repeat(32);
+        let result = IpcResult::TotpEnrollmentQr {
+            enrollment_id: enrollment_id.clone(),
+        };
+        let json = serde_json::to_string(&result).expect("serialize result");
+        assert!(!json.contains("otpauth://"));
+
+        let request_id = RequestId::new("req-private-qr").expect("request id");
+        let private = PrivateFrame::totp_enrollment_qr(
+            request_id,
+            enrollment_id.clone(),
+            SecretText::new("otpauth://totp/mxcat:work?secret=SYNTHETIC"),
+        )
+        .expect("private frame");
+
+        let accepted =
+            validate_private_enrollment_qr(result.clone(), Some(private), &enrollment_id)
+                .expect("matching private frame");
+        assert_eq!(accepted.kind(), "totp_enrollment_qr");
+        assert_eq!(accepted.enrollment_id(), enrollment_id);
+        assert!(accepted.payload().expose().contains("otpauth://"));
+        assert!(!format!("{accepted:?}").contains("SYNTHETIC"));
+
+        let missing = validate_private_enrollment_qr(result.clone(), None, &enrollment_id).err();
+        assert!(missing.unwrap().contains("required private"));
+
+        let wrong_event = IpcResult::TotpEnrollmentQr {
+            enrollment_id: "b".repeat(32),
+        };
+        assert!(
+            validate_private_enrollment_qr(wrong_event, None, &enrollment_id).is_err(),
+            "mismatched ack enrollment id must fail"
+        );
+
+        let other_id = "b".repeat(32);
+        let mismatched_private = PrivateFrame::totp_enrollment_qr(
+            RequestId::new("req-private-qr-2").expect("request id"),
+            other_id,
+            SecretText::new("otpauth://totp/mxcat:work?secret=SYNTHETIC"),
+        )
+        .expect("private frame");
+        assert!(
+            validate_private_enrollment_qr(result, Some(mismatched_private), &enrollment_id)
+                .is_err(),
+            "mismatched private frame enrollment id must fail"
+        );
+
+        let wrong_result = IpcResult::TotpList {
+            vault_state: "unlocked".into(),
+            backend: "passphrase".into(),
+            installation_id: None,
+            profiles: Vec::new(),
+            bindings: Vec::new(),
+            clock_jump_warning: None,
+        };
+        assert!(validate_private_enrollment_qr(wrong_result, None, &enrollment_id).is_err());
+    }
+
+    #[test]
+    fn rotate_begin_request_contract_matches_runtime_fields() {
+        let code = SecretText::new("012345");
+        let reauth = SecretText::new("SYNTHETIC-PASSPHRASE");
+        let normal = rotate_begin_request(
+            "work",
+            Some("mxcat"),
+            Some("laptop"),
+            false,
+            Some(&code),
+            &reauth,
+        );
+        let json = serde_json::to_value(&normal).expect("serialize request");
+        assert_eq!(json["current_code"], serde_json::json!("012345"));
+        assert!(json.get("confirm_recovery").is_none());
+        assert!(json.get("recovery").is_none() || json["recovery"] == serde_json::json!(false));
+        assert_eq!(
+            format!("{normal:?}").contains("012345"),
+            false,
+            "request debug leaked code"
+        );
+        assert_eq!(
+            format!("{normal:?}").contains("SYNTHETIC-PASSPHRASE"),
+            false,
+            "request debug leaked passphrase"
+        );
+
+        let recovery = rotate_begin_request("work", None, None, true, Some(&code), &reauth);
+        let json = serde_json::to_value(&recovery).expect("serialize recovery request");
+        assert!(json.get("current_code").is_none());
+        assert_eq!(json["recovery"], serde_json::json!(true));
+        assert_eq!(json["confirm_recovery"], serde_json::json!(true));
+        assert_eq!(json["reauth"], serde_json::json!("SYNTHETIC-PASSPHRASE"));
     }
 }
