@@ -28,6 +28,14 @@ use mxcat_runtime::{
 };
 use tokio_util::sync::CancellationToken;
 
+fn current_hostname_label() -> String {
+    let hostname = nix::unistd::gethostname()
+        .expect("read hostname")
+        .into_string()
+        .expect("hostname is UTF-8");
+    hostname.trim().trim_end_matches('.').to_owned()
+}
+
 struct TestClock {
     now_ms: AtomicU64,
 }
@@ -57,6 +65,7 @@ struct RecordedStart {
     passphrase_present: bool,
     passphrase_len: usize,
     state_dir_present: bool,
+    device_name: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -265,6 +274,10 @@ impl MatrixBackend for MockLoginBackend {
                     .as_ref()
                     .map_or(0, |pass| pass.expose().len()),
                 state_dir_present: request.state_dir.is_some(),
+                device_name: request
+                    .device_name
+                    .as_ref()
+                    .map(|name| name.as_str().to_owned()),
             });
             let homeserver = request
                 .homeserver
@@ -886,6 +899,7 @@ async fn device_code_login_persists_encrypted_session_and_unlock_restores() {
             homeserver: Some("https://matrix.example.org:8448/base/".to_owned()),
             passphrase: Some(passphrase.clone()),
             strict_isolation: false,
+            device_name: Some("mxcat@laptop".into()),
         })
         .await
         .expect("login start");
@@ -939,6 +953,7 @@ async fn device_code_login_persists_encrypted_session_and_unlock_restores() {
         assert!(recorded.passphrase_present);
         assert_eq!(recorded.passphrase_len, passphrase.expose().len());
         assert!(recorded.state_dir_present);
+        assert_eq!(recorded.device_name.as_deref(), Some("mxcat@laptop"));
     }
 
     // Polling before the interval returns a wait instruction without backend IO.
@@ -1310,6 +1325,7 @@ async fn device_code_denial_expiry_cancel_and_mismatch_leave_no_session() {
             homeserver: None,
             passphrase: passphrase.clone(),
             strict_isolation: false,
+            device_name: None,
         })
         .await
         .expect("start denied login");
@@ -1342,6 +1358,7 @@ async fn device_code_denial_expiry_cancel_and_mismatch_leave_no_session() {
             homeserver: None,
             passphrase: passphrase.clone(),
             strict_isolation: false,
+            device_name: None,
         })
         .await
         .expect("start expired login");
@@ -1372,6 +1389,7 @@ async fn device_code_denial_expiry_cancel_and_mismatch_leave_no_session() {
             homeserver: None,
             passphrase: passphrase.clone(),
             strict_isolation: false,
+            device_name: None,
         })
         .await
         .expect("start expiring login");
@@ -1401,6 +1419,7 @@ async fn device_code_denial_expiry_cancel_and_mismatch_leave_no_session() {
             homeserver: None,
             passphrase: passphrase.clone(),
             strict_isolation: false,
+            device_name: None,
         })
         .await
         .expect("start cancellable login");
@@ -1434,6 +1453,7 @@ async fn device_code_denial_expiry_cancel_and_mismatch_leave_no_session() {
             homeserver: None,
             passphrase: passphrase.clone(),
             strict_isolation: false,
+            device_name: None,
         })
         .await
         .expect("start mismatch login");
@@ -1469,6 +1489,7 @@ async fn device_code_denial_expiry_cancel_and_mismatch_leave_no_session() {
             homeserver: None,
             passphrase: passphrase.clone(),
             strict_isolation: false,
+            device_name: None,
         })
         .await
         .expect("start device mismatch login");
@@ -1523,6 +1544,7 @@ async fn device_code_denial_expiry_cancel_and_mismatch_leave_no_session() {
             homeserver: None,
             passphrase: passphrase.clone(),
             strict_isolation: false,
+            device_name: None,
         })
         .await
         .expect("start guest login");
@@ -1568,6 +1590,7 @@ async fn explicit_homeserver_validation_and_default_well_known() {
                 homeserver: Some(invalid.to_owned()),
                 passphrase: Some(SecretText::new("pass")),
                 strict_isolation: false,
+                device_name: None,
             })
             .await
             .expect_err("invalid homeserver");
@@ -1591,6 +1614,7 @@ async fn explicit_homeserver_validation_and_default_well_known() {
             homeserver: Some("https://matrix.example.org:8448/base/".to_owned()),
             passphrase: Some(SecretText::new("pass")),
             strict_isolation: false,
+            device_name: None,
         })
         .await
         .expect("valid explicit homeserver");
@@ -1634,6 +1658,7 @@ async fn explicit_homeserver_validation_and_default_well_known() {
             homeserver: None,
             passphrase: Some(SecretText::new("pass")),
             strict_isolation: false,
+            device_name: None,
         })
         .await
         .expect("default well-known login");
@@ -1938,6 +1963,7 @@ async fn stale_revocation_marker_without_credentials_allows_fresh_login_and_clea
             homeserver: None,
             passphrase: Some(SecretText::new("STORE-PASSPHRASE-SECRET-E")),
             strict_isolation: false,
+            device_name: None,
         })
         .await
         .expect("fresh login start");
@@ -2429,6 +2455,7 @@ async fn browser_pkce_login_shows_url_without_tokens_and_completes() {
             homeserver: None,
             passphrase,
             strict_isolation: false,
+            device_name: None,
         })
         .await
         .expect("browser pkce start");
@@ -2517,6 +2544,7 @@ async fn browser_pkce_mismatch_expiry_and_unsupported_fail_closed() {
             homeserver: None,
             passphrase: passphrase.clone(),
             strict_isolation: false,
+            device_name: None,
         })
         .await
         .expect("browser pkce mismatch start");
@@ -2548,6 +2576,7 @@ async fn browser_pkce_mismatch_expiry_and_unsupported_fail_closed() {
             homeserver: None,
             passphrase: passphrase.clone(),
             strict_isolation: false,
+            device_name: None,
         })
         .await
         .expect("browser pkce expiry start");
@@ -2578,6 +2607,7 @@ async fn browser_pkce_mismatch_expiry_and_unsupported_fail_closed() {
             homeserver: None,
             passphrase,
             strict_isolation: false,
+            device_name: None,
         })
         .await
         .expect_err("unsupported login must fail with diagnostic");
@@ -3009,6 +3039,7 @@ async fn daemon_config_false_explicit_strict_isolation_request_still_refuses() {
             homeserver: None,
             passphrase: Some(SecretText::new("STORE-PASSPHRASE-SECRET-E")),
             strict_isolation: true,
+            device_name: None,
         })
         .await
         .expect_err("explicit strict isolation must still refuse with config false");
@@ -3071,6 +3102,7 @@ async fn daemon_config_false_allows_normal_login_and_reports_standard_doctor() {
             homeserver: None,
             passphrase: Some(SecretText::new("STORE-PASSPHRASE-SECRET-E")),
             strict_isolation: false,
+            device_name: None,
         })
         .await
         .expect("normal login must start when config is false");
@@ -3082,6 +3114,16 @@ async fn daemon_config_false_allows_normal_login_and_reports_standard_doctor() {
         let guard = fixture.backend.state.lock().unwrap();
         assert_eq!(guard.start_requests.len(), 1);
         assert_eq!(guard.start_requests[0].user, "@alice:example.org");
+        let hostname = current_hostname_label();
+        let expected = format!("mxcat on {hostname}");
+        assert!(
+            expected.contains(&hostname),
+            "default device name must include the system hostname"
+        );
+        assert_eq!(
+            guard.start_requests[0].device_name.as_deref(),
+            Some(expected.as_str())
+        );
     }
     stop_fixture(fixture).await;
 }
@@ -3096,6 +3138,7 @@ async fn strict_isolation_login_refuses_broad_token_before_authorization() {
             homeserver: None,
             passphrase: Some(SecretText::new("STORE-PASSPHRASE-SECRET-E")),
             strict_isolation: true,
+            device_name: None,
         })
         .await
         .expect_err("strict isolation must refuse broad-scope login");
@@ -3703,6 +3746,7 @@ async fn unlock_restore_does_not_overwrite_concurrent_same_device_login() {
             homeserver: None,
             passphrase: None,
             strict_isolation: false,
+            device_name: None,
         })
         .await
         .expect("fresh same-device login start");
@@ -3829,6 +3873,7 @@ async fn stale_discard_cannot_kill_newer_same_device_login_or_refresh() {
             homeserver: None,
             passphrase: None,
             strict_isolation: false,
+            device_name: None,
         })
         .await
         .expect("same-device re-login start");

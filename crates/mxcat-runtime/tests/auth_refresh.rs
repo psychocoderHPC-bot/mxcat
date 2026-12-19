@@ -1372,6 +1372,7 @@ async fn refresh_then_new_login_preserves_new_session_credentials() {
             homeserver: None,
             passphrase: None,
             strict_isolation: false,
+            device_name: None,
         })
         .await
         .expect("new login");
@@ -1597,6 +1598,7 @@ async fn concurrent_fresh_login_survives_logout_credential_delete() {
                 homeserver: None,
                 passphrase: None,
                 strict_isolation: false,
+                device_name: None,
             })
             .await
     });
@@ -1692,6 +1694,7 @@ async fn failed_logout_delete_does_not_poison_fresh_login() {
                 homeserver: None,
                 passphrase: None,
                 strict_isolation: false,
+                device_name: None,
             })
             .await
     });
@@ -1788,6 +1791,7 @@ async fn concurrent_fresh_login_survives_fail_closed_delete() {
                 homeserver: None,
                 passphrase: None,
                 strict_isolation: false,
+                device_name: None,
             })
             .await
     });
@@ -1913,6 +1917,7 @@ async fn terminal_refresh_status_resets_after_fresh_login_and_doctor_passes() {
             homeserver: None,
             passphrase: None,
             strict_isolation: false,
+            device_name: None,
         })
         .await
         .expect("fresh login");

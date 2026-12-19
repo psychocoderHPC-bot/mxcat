@@ -659,6 +659,7 @@ async fn account_binding_and_logout_keep_policy_and_approvals() {
             homeserver: None,
             passphrase: None,
             strict_isolation: false,
+            device_name: None,
         })
         .await
         .unwrap_err();
@@ -670,6 +671,7 @@ async fn account_binding_and_logout_keep_policy_and_approvals() {
             homeserver: None,
             passphrase: None,
             strict_isolation: false,
+            device_name: None,
         })
         .await
         .unwrap();

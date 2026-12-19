@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use mxcat_core::DeviceId as CoreDeviceId;
 use mxcat_matrix::identity::{
-    DeviceCodeAction, DeviceCodePoll, DeviceCodeStatus, DeviceId as MatrixDeviceId, DeviceKey,
-    RequestId as MatrixRequestId, ServerName, UserId,
+    DeviceCodeAction, DeviceCodePoll, DeviceCodeStatus, DeviceDisplayName,
+    DeviceId as MatrixDeviceId, DeviceKey, RequestId as MatrixRequestId, ServerName, UserId,
 };
 use mxcat_protocol::EnrollmentKind;
 use tokio::sync::{mpsc, oneshot};
@@ -48,6 +48,7 @@ pub async fn handle_command(
             homeserver,
             passphrase,
             strict_isolation,
+            device_name,
         } => {
             login(
                 inner,
@@ -56,6 +57,7 @@ pub async fn handle_command(
                 homeserver.as_deref(),
                 passphrase.as_ref(),
                 strict_isolation,
+                device_name.as_deref(),
             )
             .await
         }
@@ -308,8 +310,15 @@ async fn login(
     homeserver: Option<&str>,
     passphrase: Option<&SecretText>,
     strict_isolation: bool,
+    device_name: Option<&str>,
 ) -> Result<IpcResult, EngineError> {
     UserId::parse(user).map_err(|err| EngineError::InvalidRequest(err.to_string()))?;
+    let device_name = match device_name {
+        Some(raw) => DeviceDisplayName::parse(raw)
+            .map_err(|err| EngineError::InvalidRequest(err.to_string()))?,
+        None => crate::default_device_display_name()
+            .map_err(|err| EngineError::InvalidRequest(err.to_string()))?,
+    };
     let server_name = matrix_server_name(user)?;
     let normalized_homeserver = match homeserver {
         Some(raw) => Some(
@@ -371,6 +380,7 @@ async fn login(
             homeserver: normalized_homeserver.clone(),
             passphrase: passphrase.cloned(),
             state_dir: Some(ctx.paths.profile_state_dir.clone()),
+            device_name: Some(device_name),
             now_ms: now,
         })
         .await?;

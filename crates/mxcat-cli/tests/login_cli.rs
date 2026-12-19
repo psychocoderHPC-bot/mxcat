@@ -24,6 +24,18 @@ fn build_rt() -> tokio::runtime::Runtime {
         .expect("tokio runtime")
 }
 
+fn current_hostname_label() -> String {
+    let hostname = nix::unistd::gethostname()
+        .expect("read hostname")
+        .into_string()
+        .expect("hostname is UTF-8");
+    hostname.trim().trim_end_matches('.').to_owned()
+}
+
+fn expected_default_device_name() -> String {
+    format!("mxcat on {}", current_hostname_label())
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -47,6 +59,7 @@ struct ServerState {
     cancels: usize,
     login_passphrase_seen: bool,
     strict_isolation_seen: bool,
+    device_name: Option<String>,
     expires_at_ms: u64,
 }
 
@@ -89,6 +102,7 @@ fn spawn_fake_login_server(
                             homeserver,
                             passphrase,
                             strict_isolation,
+                            device_name,
                         } => {
                             if strict_isolation {
                                 state.lock().unwrap().strict_isolation_seen = true;
@@ -96,6 +110,7 @@ fn spawn_fake_login_server(
                             if passphrase.is_some() {
                                 state.lock().unwrap().login_passphrase_seen = true;
                             }
+                            state.lock().unwrap().device_name = device_name;
                             let now = now_ms();
                             if strict_isolation {
                                 let mut error = mxcat_runtime::IpcError::new(
@@ -360,6 +375,13 @@ fn login_cli_polls_and_prints_only_safe_prompt_fields() {
     assert!(stdout.contains("ABCD-1234"));
     assert!(stdout.contains("login_completed:"));
     assert_no_login_secret(&stdout);
+    let hostname = current_hostname_label();
+    let expected_default = expected_default_device_name();
+    assert_eq!(
+        state.lock().unwrap().device_name.as_deref(),
+        Some(expected_default.as_str())
+    );
+    assert!(expected_default.contains(&hostname));
 
     server.abort();
     let _ = std::fs::remove_file(socket);
@@ -530,6 +552,94 @@ fn login_cli_unsupported_diagnostic_exits_without_tokens() {
     assert_no_login_secret(&stderr);
     server.abort();
     let _ = std::fs::remove_file(socket);
+}
+
+#[test]
+fn login_cli_device_name_default_env_and_cli_precedence() {
+    let env = TestEnv::new();
+    let rt = build_rt();
+    let (socket, state, server) = spawn_fake_login_server(&rt, &env, "default", LoginMode::Success);
+    let (work_socket, work_state, work_server) =
+        spawn_fake_login_server(&rt, &env, "work", LoginMode::Success);
+
+    let explicit = env.run_with_env(
+        &[
+            "login",
+            "--user",
+            "@you:example.org",
+            "--device-name",
+            "mxcat@laptop",
+        ],
+        &[("MXCAT_DEVICE_NAME", "mxcat@env")],
+    );
+    assert_eq!(
+        explicit.status.code(),
+        Some(0),
+        "stderr: {}",
+        output_text(&explicit).1
+    );
+    assert_eq!(
+        state.lock().unwrap().device_name.as_deref(),
+        Some("mxcat@laptop")
+    );
+
+    let from_env = env.run_with_env(
+        &["login", "--user", "@you:example.org"],
+        &[("MXCAT_DEVICE_NAME", "mxcat@env")],
+    );
+    assert_eq!(
+        from_env.status.code(),
+        Some(0),
+        "stderr: {}",
+        output_text(&from_env).1
+    );
+    assert_eq!(
+        state.lock().unwrap().device_name.as_deref(),
+        Some("mxcat@env")
+    );
+
+    let from_profile = env.run(&["--profile", "work", "login", "--user", "@you:example.org"]);
+    assert_eq!(
+        from_profile.status.code(),
+        Some(0),
+        "stderr: {}",
+        output_text(&from_profile).1
+    );
+    let expected_work = expected_default_device_name();
+    assert_eq!(
+        work_state.lock().unwrap().device_name.as_deref(),
+        Some(expected_work.as_str())
+    );
+    assert!(expected_work.contains(&current_hostname_label()));
+
+    server.abort();
+    work_server.abort();
+    let _ = std::fs::remove_file(socket);
+    let _ = std::fs::remove_file(work_socket);
+}
+
+#[test]
+fn login_cli_rejects_invalid_device_name_before_daemon_activity() {
+    let env = TestEnv::new();
+    let paths = env.paths("default");
+    for name in ["", " mxcat", "mxcat ", "mx\ncat"] {
+        let output = env.run(&[
+            "--json",
+            "login",
+            "--user",
+            "@you:example.org",
+            "--device-name",
+            name,
+        ]);
+        assert_eq!(output.status.code(), Some(2), "name {name:?}");
+        let (stdout, stderr) = output_text(&output);
+        assert!(stdout.is_empty(), "name {name:?}: {stdout}");
+        let errors = json_lines(&stderr);
+        assert_eq!(errors[0]["code"].as_str(), Some("INVALID_ARGUMENT"));
+        assert_eq!(errors[0]["exit_status"].as_i64(), Some(2));
+    }
+    assert!(!paths.socket_path.exists());
+    assert!(!env.runtime_dir.join("mxcat").exists());
 }
 
 #[test]

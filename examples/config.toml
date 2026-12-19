@@ -11,9 +11,10 @@
 # tokens never belong in this file or in environment variables; secret-like
 # MXCAT_* environment names are rejected.
 #
-# The top-level [ice], [session], [discovery] and [log] tables define the
-# built-in "default" profile. Named profiles live under [profiles.<name>]
-# and do not inherit top-level tables; include the fields they need.
+# The top-level [ice], [session], [discovery], [log], [privacy] and [login]
+# tables define the built-in "default" profile. Named profiles live under
+# [profiles.<name>] and do not inherit top-level tables; include the fields
+# they need.
 # Defining both top-level tables and [profiles.default] is an error.
 
 [ice]
@@ -58,6 +59,19 @@ level = "warn"
 # for account-level isolation.
 strict_isolation = false
 
+[login]
+# Matrix device display name shown in Element and device lists after login.
+# Must be 1-100 characters with no leading/trailing whitespace or control
+# characters. When unset, the default is "mxcat on <hostname>"
+# using the sanitized current OS hostname (for example
+# "mxcat on my-laptop"), falling back to "mxcat" when
+# no safe hostname is available. The default adds no local username, Matrix
+# ID or IP address. Explicit values are used exactly after validation.
+# Precedence is --device-name, then MXCAT_DEVICE_NAME, then this setting,
+# then the default. Existing devices are renamed in the Matrix client's
+# device manager.
+# device_name = "mxcat on my-laptop"
+
 [profiles.work]
 # Named profile selected with --profile work or MXCAT_PROFILE=work.
 [profiles.work.ice]
@@ -78,3 +92,6 @@ level = "info"
 
 [profiles.work.privacy]
 strict_isolation = false
+
+[profiles.work.login]
+# device_name = "mxcat on work-laptop"

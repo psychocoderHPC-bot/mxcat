@@ -17,10 +17,10 @@ use mxcat_cli::cli::{
     parse_invocation_from,
 };
 use mxcat_cli::config::{
-    CONFIG_INVALID, CONFIG_NOT_FOUND, ConfigError, ENV_CONFIG, ENV_DISCOVERY_TIMEOUT,
-    ENV_FORBIDDEN, ENV_HANDSHAKE_TIMEOUT, ENV_HEARTBEAT, ENV_INVALID, ENV_LOG_LEVEL, ENV_NO_COLOR,
-    ENV_PROFILE, ENV_STUN, ENV_TIMEOUT, ENV_TURN, ENV_WAIT, INVALID_SETTINGS,
-    MANDATORY_AUTH_METHOD, ResolvedInvocation, resolve_invocation_with_env,
+    CONFIG_INVALID, CONFIG_NOT_FOUND, ConfigError, ENV_CONFIG, ENV_DEVICE_NAME,
+    ENV_DISCOVERY_TIMEOUT, ENV_FORBIDDEN, ENV_HANDSHAKE_TIMEOUT, ENV_HEARTBEAT, ENV_INVALID,
+    ENV_LOG_LEVEL, ENV_NO_COLOR, ENV_PROFILE, ENV_STUN, ENV_TIMEOUT, ENV_TURN, ENV_WAIT,
+    INVALID_SETTINGS, MANDATORY_AUTH_METHOD, ResolvedInvocation, resolve_invocation_with_env,
 };
 use mxcat_cli::output::{
     ErrorEvent, Output, PromptDestination, ReadyEvent, ResultEvent, StatusEvent, StatusJob,
@@ -108,6 +108,18 @@ fn path_str(path: &Path) -> &str {
     path.to_str().expect("temp path is UTF-8")
 }
 
+fn current_hostname_label() -> String {
+    let hostname = nix::unistd::gethostname()
+        .expect("read hostname")
+        .into_string()
+        .expect("hostname is UTF-8");
+    hostname.trim().trim_end_matches('.').to_owned()
+}
+
+fn expected_default_device_name() -> String {
+    format!("mxcat on {}", current_hostname_label())
+}
+
 fn stun_hosts(resolved: &ResolvedInvocation) -> Vec<String> {
     resolved
         .settings
@@ -128,6 +140,9 @@ fn built_in_defaults_apply_without_config_or_env() {
     let settings = &resolved.settings;
 
     assert_eq!(settings.profile, "default");
+    let hostname = current_hostname_label();
+    assert_eq!(settings.login.device_name, format!("mxcat on {hostname}"));
+    assert!(settings.login.device_name.contains(&hostname));
     assert_eq!(settings.config_path, None);
     assert!(!settings.config_explicit);
     assert!(!settings.config_loaded);
@@ -619,10 +634,12 @@ fn env_overrides_all_allowlisted_variables() {
             (ENV_LOG_LEVEL, "trace"),
             (ENV_NO_COLOR, "TRUE"),
             (ENV_PROFILE, "work"),
+            (ENV_DEVICE_NAME, "mxcat@env-host"),
         ],
     );
     let settings = &resolved.settings;
     assert_eq!(settings.profile, "work");
+    assert_eq!(settings.login.device_name, "mxcat@env-host");
     assert_eq!(settings.heartbeat.as_millis(), 15_000);
     assert_eq!(settings.timeout.as_millis(), 180_000);
     assert_eq!(settings.handshake_timeout.as_millis(), 45_000);
@@ -701,6 +718,10 @@ fn malformed_env_values_are_rejected() {
         (ENV_NO_COLOR, "maybe"),
         (ENV_NO_COLOR, "2"),
         (ENV_NO_COLOR, ""),
+        (ENV_DEVICE_NAME, ""),
+        (ENV_DEVICE_NAME, " leading"),
+        (ENV_DEVICE_NAME, "trailing "),
+        (ENV_DEVICE_NAME, "line\nbreak"),
     ];
     for (key, value) in malformed {
         let error = resolve_err(&invocation, &[(key, value)]);
@@ -1125,6 +1146,11 @@ fn completions_man_and_help_are_offline() {
     assert!(man_text.contains("listen"));
     assert!(man_text.contains("connect"));
     assert!(man_text.contains("completions"));
+    assert!(man_text.replace("\\-", "-").contains("--device-name"));
+    assert!(man_text.contains("mxcat on HOSTNAME"));
+    for script in [&bash, &zsh, &fish] {
+        assert!(script.contains("device-name"));
+    }
     let mut man_buffer = Vec::new();
     write_man_page(&mut man_buffer).expect("write man page");
     assert_eq!(man_buffer, man);
@@ -1381,6 +1407,110 @@ server_enforced = true
     );
     let error = resolve_err(&login, &[(ENV_CONFIG, path_str(&unknown_field))]);
     assert_eq!(error.code(), CONFIG_INVALID);
+}
+
+#[test]
+fn login_device_name_defaults_and_precedence_validation() {
+    let login = parse(&["login", "--user", "@you:example.org"]);
+    match &login.action {
+        Action::Login(spec) => assert_eq!(spec.device_name, None),
+        other => panic!("unexpected action {other:?}"),
+    }
+    let hostname = current_hostname_label();
+    let expected_default = expected_default_device_name();
+    let default = resolve(&login, &[]);
+    assert_eq!(default.settings.login.device_name, expected_default);
+    assert!(
+        default.settings.login.device_name.contains(&hostname),
+        "default device name must include the system hostname"
+    );
+    match default.effective_action() {
+        Action::Login(spec) => {
+            assert_eq!(spec.device_name.as_deref(), Some(expected_default.as_str()))
+        }
+        other => panic!("unexpected action {other:?}"),
+    }
+
+    let work_login = parse(&["--profile", "work", "login", "--user", "@you:example.org"]);
+    let work_default = resolve(&work_login, &[]);
+    assert_eq!(
+        work_default.settings.login.device_name, expected_default,
+        "profile name must not appear in the default device display name"
+    );
+    match work_default.effective_action() {
+        Action::Login(spec) => {
+            assert_eq!(spec.device_name.as_deref(), Some(expected_default.as_str()))
+        }
+        other => panic!("unexpected action {other:?}"),
+    }
+
+    let temp = TempDir::new();
+    let config = temp.write_config(
+        r#"
+[login]
+device_name = "mxcat@config"
+"#,
+    );
+    let config_path = path_str(&config);
+    let from_config = resolve(&login, &[(ENV_CONFIG, config_path)]);
+    assert_eq!(from_config.settings.login.device_name, "mxcat@config");
+    match from_config.effective_action() {
+        Action::Login(spec) => assert_eq!(spec.device_name.as_deref(), Some("mxcat@config")),
+        other => panic!("unexpected action {other:?}"),
+    }
+
+    let from_env = resolve(
+        &login,
+        &[(ENV_CONFIG, config_path), (ENV_DEVICE_NAME, "mxcat@env")],
+    );
+    assert_eq!(from_env.settings.login.device_name, "mxcat@env");
+    match from_env.effective_action() {
+        Action::Login(spec) => assert_eq!(spec.device_name.as_deref(), Some("mxcat@env")),
+        other => panic!("unexpected action {other:?}"),
+    }
+
+    let cli = parse(&[
+        "login",
+        "--user",
+        "@you:example.org",
+        "--device-name",
+        "mxcat@cli",
+    ]);
+    let from_cli = resolve(
+        &cli,
+        &[(ENV_CONFIG, config_path), (ENV_DEVICE_NAME, "mxcat@env")],
+    );
+    assert_eq!(from_cli.settings.login.device_name, "mxcat@cli");
+    match from_cli.effective_action() {
+        Action::Login(spec) => assert_eq!(spec.device_name.as_deref(), Some("mxcat@cli")),
+        other => panic!("unexpected action {other:?}"),
+    }
+
+    let named_config = temp.write_named(
+        "named-login.toml",
+        r#"
+[profiles.work.login]
+device_name = "mxcat@work-laptop"
+"#,
+    );
+    let named = resolve(&work_login, &[(ENV_CONFIG, path_str(&named_config))]);
+    assert_eq!(named.settings.login.device_name, "mxcat@work-laptop");
+    match named.effective_action() {
+        Action::Login(spec) => assert_eq!(spec.device_name.as_deref(), Some("mxcat@work-laptop")),
+        other => panic!("unexpected action {other:?}"),
+    }
+
+    for contents in [
+        "[login]\ndevice_name = 42\n",
+        "[login]\ndevice_name = \"\"\n",
+        "[login]\ndevice_name = \" leading\"\n",
+        "[login]\ndevice_name = \"line\\nbreak\"\n",
+        "[login]\nunknown = 1\n",
+    ] {
+        let path = temp.write_named("invalid-login.toml", contents);
+        let error = resolve_err(&login, &[(ENV_CONFIG, path_str(&path))]);
+        assert_eq!(error.code(), CONFIG_INVALID, "config {contents:?}");
+    }
 }
 
 #[test]

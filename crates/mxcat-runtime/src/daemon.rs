@@ -167,6 +167,8 @@ pub enum EngineCommand {
         passphrase: Option<SecretText>,
         /// Request strict server-enforced isolation and refuse broad-scope tokens.
         strict_isolation: bool,
+        /// Optional Matrix device display name for the new session.
+        device_name: Option<String>,
     },
     /// Poll one pending device-code login flow.
     LoginPoll {
@@ -1714,6 +1716,7 @@ impl IpcConnectionHandler for DaemonHandler {
                     homeserver,
                     passphrase,
                     strict_isolation,
+                    device_name,
                 } => {
                     if let Some(bound) = &self.state.bound_account
                         && bound != &user
@@ -1739,6 +1742,7 @@ impl IpcConnectionHandler for DaemonHandler {
                                     homeserver,
                                     passphrase,
                                     strict_isolation: false,
+                                    device_name,
                                 },
                             )
                             .await

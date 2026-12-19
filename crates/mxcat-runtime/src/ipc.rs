@@ -564,6 +564,10 @@ pub enum IpcRequest {
         /// Request strict server-enforced isolation; refuse a general broad-scope token.
         #[serde(default, skip_serializing_if = "is_false")]
         strict_isolation: bool,
+        /// Optional Matrix device display name applied after login confirms the
+        /// new device. Older frames that omit it use the profile default.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_name: Option<String>,
     },
     /// Poll one pending device-code login flow.
     LoginPoll {
@@ -947,6 +951,7 @@ impl IpcRequest {
                 homeserver,
                 passphrase,
                 strict_isolation: _,
+                device_name,
             } => {
                 validate_short_text(user, 255, "user")?;
                 if let Some(server) = homeserver {
@@ -956,6 +961,10 @@ impl IpcRequest {
                     && (passphrase.is_empty() || passphrase.expose().len() > 1024)
                 {
                     return Err(IpcError::invalid_request("invalid passphrase"));
+                }
+                if let Some(device_name) = device_name {
+                    mxcat_matrix::identity::DeviceDisplayName::parse(device_name)
+                        .map_err(|_| IpcError::invalid_request("invalid device name"))?;
                 }
             }
             Self::LoginPoll { login_id } | Self::LoginCancel { login_id } => {

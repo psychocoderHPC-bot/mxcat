@@ -16,6 +16,7 @@ use std::num::NonZeroU16;
 use std::path::PathBuf;
 
 use clap::Parser;
+use mxcat_runtime::DeviceDisplayName;
 
 use crate::args::{
     ActionCommand, ApproverCommand, Cli, ConnectArgs, DiscoverArgs, ListenArgs, LogLevelArg,
@@ -428,6 +429,8 @@ pub struct LoginSpec {
     pub homeserver: Option<String>,
     /// Request strict server-enforced isolation and refuse broad-scope tokens.
     pub strict_isolation: bool,
+    /// Optional validated Matrix device display name from the command line.
+    pub device_name: Option<String>,
 }
 
 /// Normalized discovery arguments.
@@ -864,11 +867,17 @@ pub fn normalize(cli: Cli) -> Result<ParsedInvocation, CliError> {
                 .as_deref()
                 .map(validate_homeserver_url)
                 .transpose()?;
+            let device_name = args
+                .device_name
+                .as_deref()
+                .map(|raw| validate_device_display_name(raw, "`--device-name`"))
+                .transpose()?;
             (
                 Action::Login(LoginSpec {
                     user,
                     homeserver,
                     strict_isolation: args.strict_isolation,
+                    device_name,
                 }),
                 SignalingConfig::matrix(),
             )
@@ -1440,6 +1449,19 @@ fn validate_factor_name(raw: &str) -> Result<String, CliError> {
         ));
     }
     Ok(raw.to_owned())
+}
+
+pub(crate) fn validate_device_display_name(raw: &str, field: &str) -> Result<String, CliError> {
+    DeviceDisplayName::parse(raw)
+        .map(|name| name.as_str().to_owned())
+        .map_err(|_| {
+            CliError::new(
+                INVALID_ARGUMENT,
+                format!(
+                    "{field} must be 1-100 characters with no leading/trailing whitespace or control characters"
+                ),
+            )
+        })
 }
 
 fn validate_totp_label(
