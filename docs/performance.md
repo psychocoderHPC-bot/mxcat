@@ -4,19 +4,25 @@
 # Performance methodology and local loopback baseline
 
 This page records the reproducible local loopback performance baseline for the
-Linux v1 implementation. The current final main is
+Linux v1 implementation. The current main is
+`f67a2e684709717479cf33dc5ca4ba8d2c806270` (tree
+`7694c14986d4fd2fd3ffceba3810df6871321693`, same tree as PR #2 head `9b3dbca`);
+historical I24 validation was at pre-PR #1/#2 main
 `e3a502501b97b4d4ba779aaa34e4b638cb9e0688` (tree
-`bfcb5e7e1099684400ba04c22e33b14562576aea`, I24). The benchmark harness,
+`bfcb5e7e1099684400ba04c22e33b14562576aea`). The benchmark harness,
 example systemd units, and documentation were added on branch
 `mxcat/final-docs-perf-systemd` and integrated into main; the measurements were
 taken on 2026-12-18 UTC on `hal` and `fwk394` using the release test build of
 the harness against the pre-I24 production source at the T27 base commit.
-Later T28/T29/T30 changes serialize runtime credential and refresh
-persistence paths and do not alter the measured loopback workload; the
-benchmark was not rerun in I24 (only compile/list, script `--help`, and
-dry-run checks passed). The recorded `metadata.txt` has `worktree_dirty=true`
-because the new harness test file was present as an untracked addition atop
-that T27 base commit; no production crate differed from that commit.
+Later T28/T29/T30 changes serialize runtime credential and refresh persistence
+paths, and PR #1/#2 added feature-gated local signaling, TOTP, device naming,
+refresh and security changes; the benchmark was not rerun in I24 or after the
+PR #1/#2 merge (only compile/list, script `--help`, and dry-run checks passed).
+The figures below therefore remain the historical loopback baseline for the
+in-memory test backends, not a current-tree re-measurement. The recorded
+`metadata.txt` has `worktree_dirty=true` because the new harness test file was
+present as an untracked addition atop that T27 base commit; no production crate
+differed from that commit.
 
 **Scope.** This baseline exercises the runtime daemon, Unix IPC, deterministic
 engine state machine, TCP forwarding, and loopback RTC framing with the
