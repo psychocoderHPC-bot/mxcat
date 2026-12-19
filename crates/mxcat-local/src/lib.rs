@@ -32,12 +32,12 @@ pub use direct::{
     DEFAULT_BUSY_RETRY_MS, DEFAULT_HANDSHAKE_LIMIT_MS, DEFAULT_HEARTBEAT_MS,
     DEFAULT_LEASE_TIMEOUT_MS, DEFAULT_MAX_PENDING_HANDSHAKES, DEFAULT_MAX_SESSIONS,
     DEFAULT_MULTI_MAX_CLIENTS, DIRECT_RETRY_INITIAL, DIRECT_RETRY_MAX, DirectBackoff, DirectClient,
-    DirectListener, DiscoveryOffer, ListenerConfig, ListenerStatus, ServiceConfig, Session,
-    is_transient_transport_error,
+    DirectListener, DiscoveryOffer, GrantTiming, ListenerConfig, ListenerStatus, ServiceConfig,
+    Session, is_transient_transport_error,
 };
 pub use endpoint::{
-    InterfaceError, interface_ipv4, is_permitted_local_ip, is_private_ipv4, validate_bind_endpoint,
-    validate_peer_endpoint,
+    InterfaceError, interface_ipv4, interface_loopback_ipv4_for_tests, is_permitted_local_ip,
+    is_private_ipv4, validate_bind_endpoint, validate_peer_endpoint,
 };
 pub use envelope::{
     Envelope, EnvelopeKind, EnvelopeRole, IceTracker, LocalAuthMethod, fresh_attempt_id,

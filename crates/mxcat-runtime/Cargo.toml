@@ -14,9 +14,11 @@ repository.workspace = true
 default = ["matrix-sdk", "webrtc-backend"]
 matrix-sdk = ["mxcat-matrix/sdk"]
 webrtc-backend = ["mxcat-rtc/webrtc-backend"]
+local-signaling = ["dep:mxcat-local", "mxcat-local/mdns"]
 
 [dependencies]
 mxcat-core = { path = "../mxcat-core" }
+mxcat-local = { path = "../mxcat-local", optional = true }
 mxcat-matrix = { path = "../mxcat-matrix" }
 mxcat-protocol = { path = "../mxcat-protocol" }
 mxcat-rtc = { path = "../mxcat-rtc" }
@@ -34,4 +36,5 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+rcgen = { version = "=0.14.12", default-features = false, features = ["crypto", "pem", "ring"] }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "test-util", "time"] }

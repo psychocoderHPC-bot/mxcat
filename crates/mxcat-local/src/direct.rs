@@ -90,6 +90,17 @@ impl ServiceConfig {
     }
 }
 
+/// Timing values granted to one direct signaling session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GrantTiming {
+    /// Grant handshake deadline in milliseconds.
+    pub handshake_limit_ms: u64,
+    /// Control heartbeat interval in milliseconds.
+    pub heartbeat_ms: u64,
+    /// Session lease timeout in milliseconds.
+    pub lease_timeout_ms: u64,
+}
+
 /// Listener configuration.
 #[derive(Clone, Debug)]
 pub struct ListenerConfig {
@@ -742,6 +753,7 @@ pub struct Session {
     cancel_rx: Option<watch::Receiver<bool>>,
     shutdown_rx: Option<watch::Receiver<bool>>,
     cleanup: Option<SessionCleanup>,
+    timing: GrantTiming,
 }
 
 impl std::fmt::Debug for Session {
@@ -766,6 +778,11 @@ impl Session {
         attempt: AttemptId,
         cancel_rx: watch::Receiver<bool>,
     ) -> Self {
+        let timing = GrantTiming {
+            handshake_limit_ms: shared.timers.handshake_limit_ms,
+            heartbeat_ms: shared.timers.heartbeat_ms,
+            lease_timeout_ms: shared.timers.lease_timeout_ms,
+        };
         let shutdown_rx = shared.shutdown_tx.subscribe();
         let cleanup = SessionCleanup {
             registry: shared.registry.clone(),
@@ -789,6 +806,7 @@ impl Session {
             cancel_rx: Some(cancel_rx),
             shutdown_rx: Some(shutdown_rx),
             cleanup: Some(cleanup),
+            timing,
         }
     }
 
@@ -799,6 +817,7 @@ impl Session {
         port: Port,
         mode: ServiceMode,
         ids: SessionIds,
+        timing: GrantTiming,
     ) -> Self {
         Self {
             channel,
@@ -817,6 +836,7 @@ impl Session {
             cancel_rx: None,
             shutdown_rx: None,
             cleanup: None,
+            timing,
         }
     }
 
@@ -858,6 +878,11 @@ impl Session {
     /// Attempt identifier.
     pub fn attempt_id(&self) -> &AttemptId {
         &self.attempt
+    }
+
+    /// Timing values granted by the listener for this session.
+    pub fn timing(&self) -> GrantTiming {
+        self.timing
     }
 
     /// Whether the session is closed locally.
@@ -1238,16 +1263,48 @@ impl DirectClient {
         }
     }
 
-    async fn discover_attempt(
+    async fn discover_attempt_with_peer(
         &self,
         peer: SocketAddr,
         service: &ServiceName,
         timeout_budget: Duration,
-    ) -> LocalResult<DiscoveryOffer> {
-        let (mut channel, _peer) = self.connect_channel_once(peer, timeout_budget).await?;
+    ) -> LocalResult<(DiscoveryOffer, VerifiedPeer)> {
+        let (mut channel, peer_info) = self.connect_channel_once(peer, timeout_budget).await?;
         let offer = Self::discover_on_channel(&mut channel, service).await?;
         let _ = channel.shutdown().await;
-        offer_fields(&offer)
+        Ok((offer_fields(&offer)?, peer_info))
+    }
+
+    /// Discover an exact service over one authenticated stream attempt and
+    /// return the verified listener principal.
+    pub async fn discover_with_peer(
+        &self,
+        peer: SocketAddr,
+        service: &ServiceName,
+        deadline: Instant,
+    ) -> LocalResult<(DiscoveryOffer, VerifiedPeer)> {
+        validate_peer_endpoint(peer)?;
+        let mut backoff = DirectBackoff::new();
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(LocalError::Timeout("startup"));
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let attempt = tokio::time::timeout(
+                remaining,
+                self.discover_attempt_with_peer(peer, service, remaining),
+            )
+            .await
+            .unwrap_or(Err(LocalError::Timeout("startup")));
+            match attempt {
+                Ok(offer) => return Ok(offer),
+                Err(error) if is_transient_transport_error(&error) => {
+                    wait_backoff(&mut backoff, deadline).await?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     /// Discover an exact service over one authenticated stream attempt.
@@ -1257,26 +1314,9 @@ impl DirectClient {
         service: &ServiceName,
         deadline: Instant,
     ) -> LocalResult<DiscoveryOffer> {
-        validate_peer_endpoint(peer)?;
-        let mut backoff = DirectBackoff::new();
-        loop {
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(LocalError::Timeout("startup"));
-            }
-            let remaining = deadline.saturating_duration_since(now);
-            let attempt =
-                tokio::time::timeout(remaining, self.discover_attempt(peer, service, remaining))
-                    .await
-                    .unwrap_or(Err(LocalError::Timeout("startup")));
-            match attempt {
-                Ok(offer) => return Ok(offer),
-                Err(error) if is_transient_transport_error(&error) => {
-                    wait_backoff(&mut backoff, deadline).await?;
-                }
-                Err(error) => return Err(error),
-            }
-        }
+        self.discover_with_peer(peer, service, deadline)
+            .await
+            .map(|(offer, _peer)| offer)
     }
 
     async fn connect_attempt(
@@ -1317,6 +1357,20 @@ impl DirectClient {
                     .session
                     .clone()
                     .ok_or(LocalError::UnexpectedEnvelope("grant session"))?;
+                let timing = GrantTiming {
+                    handshake_limit_ms: response
+                        .handshake_limit_ms
+                        .map(|value| value.as_millis())
+                        .unwrap_or(DEFAULT_HANDSHAKE_LIMIT_MS),
+                    heartbeat_ms: response
+                        .heartbeat_ms
+                        .map(|value| value.as_millis())
+                        .unwrap_or(DEFAULT_HEARTBEAT_MS),
+                    lease_timeout_ms: response
+                        .lease_timeout_ms
+                        .map(|value| value.as_millis())
+                        .unwrap_or(DEFAULT_LEASE_TIMEOUT_MS),
+                };
                 Ok(Session::new_connector(
                     channel,
                     peer_info,
@@ -1328,6 +1382,7 @@ impl DirectClient {
                         session: session_id,
                         attempt,
                     },
+                    timing,
                 ))
             }
             EnvelopeKind::Busy => Err(map_busy(&response)),

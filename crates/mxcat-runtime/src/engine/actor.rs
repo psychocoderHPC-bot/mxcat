@@ -2751,6 +2751,8 @@ impl Actor {
                 IpcDiscoveryOffer {
                     service: service.as_str().to_owned(),
                     device: peer.device_id().to_string(),
+                    principal_kind: None,
+                    principal_fingerprint: None,
                     port: port.get(),
                     mode: mode_text.to_owned(),
                     availability: availability.to_owned(),

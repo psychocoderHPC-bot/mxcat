@@ -57,7 +57,8 @@ pub use backend::{
 pub use control::{ControlError, ControlMessage};
 pub use rtc::{
     ManagedTurnProvider, RtcBackend, RtcChannel, RtcFuture, RtcPeer, RtcRole, RtcSessionRequest,
-    RtcStreamTransport, SharedRtcBackend, StreamByteStats, UnavailableRtcBackend, WebrtcBackend,
+    RtcStreamTransport, SelectedPathEvidence, SharedRtcBackend, StreamByteStats,
+    UnavailableRtcBackend, WebrtcBackend,
 };
 pub use sync::{
     DeviceUpdateStream, EventStream, FilteredSyncSource, SyncControl, SyncFailure, SyncFuture,
@@ -150,6 +151,18 @@ pub enum EngineError {
     /// Local socket failure.
     #[error("local socket failure: {0}")]
     LocalSocket(String),
+    /// Local signaling policy cannot be enforced or is unsupported.
+    #[error("local policy unsupported: {0}")]
+    LocalPolicyUnsupported(String),
+    /// Local signaling feature is not compiled into this build.
+    #[error("local signaling unsupported: {0}")]
+    LocalSignalingUnsupported(String),
+    /// Local end-to-end session requires an ICE interface selector.
+    #[error("ICE interface required: {0}")]
+    IceInterfaceRequired(String),
+    /// Strict local RTC selected-pair policy was violated.
+    #[error("local policy violation: {0}")]
+    LocalPolicyViolation(String),
     /// Authorization denied.
     #[error("authorization denied: {0}")]
     AuthDenied(String),
@@ -338,6 +351,34 @@ impl EngineError {
                 ExitStatus::LocalSocket,
                 false,
                 "Choose an available local address and port, then retry.",
+            ),
+            Self::LocalPolicyUnsupported(message) => ipc(
+                "LOCAL_POLICY_UNSUPPORTED",
+                message,
+                ExitStatus::AuthorizationDenied,
+                false,
+                "Use a supported local policy; local modes reject STUN/TURN, relay-only, Matrix trust substitution and unsupported authorization policies.",
+            ),
+            Self::LocalSignalingUnsupported(message) => ipc(
+                crate::local_signaling::LOCAL_SIGNALING_UNSUPPORTED_CODE,
+                message,
+                ExitStatus::AuthorizationDenied,
+                false,
+                "Rebuild mxcat with the `local-signaling` Cargo feature to use direct or mdns mode.",
+            ),
+            Self::IceInterfaceRequired(message) => ipc(
+                "ICE_INTERFACE_REQUIRED",
+                message,
+                ExitStatus::InvalidInput,
+                false,
+                "Pass --ice-interface IFNAME for a local end-to-end session.",
+            ),
+            Self::LocalPolicyViolation(message) => ipc(
+                "LOCAL_POLICY_VIOLATION",
+                message,
+                ExitStatus::AuthorizationDenied,
+                false,
+                "Use one selected private interface, host-only candidates and a permitted remote subnet; no raw TCP bridge fallback exists.",
             ),
             Self::AuthDenied(message) => ipc(
                 "AUTH_DENIED",
@@ -1398,6 +1439,31 @@ impl EngineHandler for RuntimeEngine {
                     .send(actor::ActorMsg::ConnectionClosed { connection_id })
                     .await;
             }
+        })
+    }
+
+    fn local_signaling_available(&self) -> bool {
+        cfg!(feature = "local-signaling")
+    }
+
+    fn handle_local_request<'a>(
+        &'a self,
+        ctx: &'a EngineContext,
+        request: crate::local_signaling::LocalEngineRequest,
+    ) -> EngineFuture<'a, Result<IpcResult, IpcError>> {
+        Box::pin(async move { crate::local_signaling::handle_local_discover(ctx, request).await })
+    }
+
+    fn start_local_job<'a>(
+        &'a self,
+        ctx: &'a EngineContext,
+        job: JobContext,
+        spec: crate::local_signaling::LocalJobSpec,
+        cancel: CancellationToken,
+        events: JobEventSender,
+    ) -> EngineFuture<'a, Result<(), IpcError>> {
+        Box::pin(async move {
+            crate::local_signaling::run_local_job(ctx, job, spec, cancel, events).await
         })
     }
 }

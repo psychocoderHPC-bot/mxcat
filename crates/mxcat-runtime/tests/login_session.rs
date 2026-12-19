@@ -1697,6 +1697,7 @@ async fn refresh_single_owner_and_terminal_revocation() {
         connection_id: 1,
         peer_uid: 1000,
         strict_isolation: false,
+        local_test_harness: false,
     };
 
     // Transient failure keeps stored credentials.
@@ -2181,6 +2182,7 @@ async fn credential_delete_failure_is_fail_closed_for_refresh_logout_and_restart
         connection_id: 1,
         peer_uid: 1000,
         strict_isolation: false,
+        local_test_harness: false,
     };
     let terminal_error = engine
         .refresh_session(&ctx)
@@ -2523,6 +2525,7 @@ impl SeededFixture {
             connection_id: 1,
             peer_uid: 1000,
             strict_isolation: false,
+            local_test_harness: false,
         }
     }
 
@@ -3160,6 +3163,7 @@ async fn restore_aborts_and_discards_session_after_concurrent_logout() {
         connection_id: 1,
         peer_uid: 1000,
         strict_isolation: false,
+        local_test_harness: false,
     };
     let logout = EngineHandler::handle_command(&*engine, &ctx, EngineCommand::Logout)
         .await
