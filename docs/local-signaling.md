@@ -552,7 +552,7 @@ reason and sanitized evidence.
 | `OFF1` | `feature-off-rejection.py` | Requires a feature-off binary; CI `local-signaling-off` executes it. Rejects local commands with exit 2 or 10, clear diagnostic, no socket/credentials/Matrix state. |
 | `A2`, `L01`, `L04`, `L07` | Direct loopback CLI harness in `run_matrix.py` | Implemented; runs with a feature-on binary and explicit nonzero signaling ports, or SKIPs when the supplied binary lacks `--signaling` (FAIL with `--require-cli`). Checks discovery, invalid combinations and port-zero rejection (`INVALID_SPEC`), negative identities, explicit port publication, and occupied port failure. |
 | `L02`, `L03`, `L05`, `L06`, `L08`-`L24` | Deterministic crate and runtime tests listed in `test-matrix.json`; additional operator harness pending | SKIP with explicit reason when the automated runner for a case is not implemented or the required private-IP/mDNS capability is unavailable; `mxcat-core`, `mxcat-protocol`, `mxcat-local`, `mxcat-rtc`, `mxcat-tcp`, `mxcat-runtime`, and `mxcat-cli` tests cover contract portions. |
-| `MDNS` | `mdns_preflight.py` plus socket-gated smoke | Runs only when the feature-on CLI is present and UDP 5353 with an eligible multicast-capable private IPv4 interface and verified Avahi scope are available; otherwise SKIP with the preflight reason. Preflight records loopback socket feasibility separately. |
+| `MDNS` | `mdns_preflight.py` plus socket-gated smoke | Runs only when the feature-on CLI is present and UDP 5353 with an eligible multicast-capable private IPv4 interface and verified Avahi scope are available; otherwise SKIP with the preflight reason. Preflight records loopback socket feasibility separately. On SIG-W7 `hal` it passed on `eth0` `172.17.0.4` with `MXCAT_MDNS_INTERFACE=eth0` (FIXTURE plus smoke, target connections 0). |
 | `B1`-`B7` | Gated Runbook B preflight | SKIP by default; explicit reason for disabled isolated runner or missing sudo/iproute2/util-linux/curl/OpenSSL/binary. |
 | `C1`-`C6` | Gated Runbook C preflight | SKIP by default; explicit reason for missing rootless Podman, pinned image digests, DNS support, or binary. |
 
@@ -571,16 +571,21 @@ The validation environment has known constraints that determine SKIP outcomes:
   not eligible for the adapter.
 - Podman, iproute2, and Avahi are absent in the local container. `fwk394`
   blocks user namespaces; user namespace testing on `hal` has only loopback.
+  mDNS preflight can still select an explicit interface (`MXCAT_MDNS_INTERFACE`);
+  on `hal` the CLI mDNS smoke passed on `eth0` `172.17.0.4` with read-only
+  Avahi detection and detailed scope diagnostics.
 - The RTC loopback pair test accepts either validated host-pair evidence or a
   typed PRFLX rejection and teardown; it does not certify a private-IP path.
 - Direct loopback discovery, feature-off rejection, fixture self-check, and
   invalid CLI policy paths are exercised in automated tests. Same-host
   private-IP CLI direct listen/connect was exercised on `hal` `eth0`
   (`172.17.0.4`) with explicit nonzero ports, isolated disposable profiles,
-  and a disposable fixture: an 118,784-byte transfer matched SHA-256 with
+  and a disposable fixture: a byte-exact transfer matched SHA-256 with
   selected host/host pair evidence on `eth0` and zero Matrix credential or
-  approval state. Private-IP namespace lab, Podman lab, and real mDNS CLI
-  discovery remain gated or pending execution on suitable isolated runners.
+  approval state. SIG-W7 re-ran this E2E from the review-fix commit (126,976
+  bytes, 52 ms) and also passed the real mDNS CLI smoke on `eth0`. Private-IP
+  namespace lab and Podman lab remain gated or pending execution on suitable
+  isolated runners.
   No public STUN or TURN service is contacted, no public DNS infrastructure
   lookup is allowed, and no Matrix-free result is claimed as live Matrix
   verification.
