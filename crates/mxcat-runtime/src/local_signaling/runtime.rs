@@ -1,0 +1,2555 @@
+// SPDX-FileCopyrightText: 2026 mxcat contributors
+// SPDX-License-Identifier: MPL-2.0
+
+//! Local signaling runtime: authenticated direct and mDNS signaling over
+//! `mxcat-local`, local certificate authorization through `mxcat-core`
+//! `LocalAuthorizer`/`AuthorizedSession`, strict local WebRTC policy, and the
+//! existing TCP forwarding engine. No Matrix store, credentials, SDK, sync,
+//! account lookup or TURN access occurs on these paths.
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use mxcat_core::{
+    self as core, AuthorizedSession, CoreError, ExpectedPeerNames, Generation, IdentityDir,
+    LocalAuthorizationMethod, LocalAuthorizer, LocalCertificateEvidence, LocalChannelProof,
+    LocalListenerPolicy, LocalPeerName, LocalRole, LocalSessionContext, SessionAuthorizer,
+    SignalingMode, SignalingSpec,
+};
+use mxcat_local::direct::{DirectClient, DirectListener, ListenerConfig, ServiceConfig, Session};
+use mxcat_local::envelope::{Envelope, EnvelopeKind, EnvelopeRole, fresh_instance_id};
+use mxcat_local::{Identity, LocalError};
+use mxcat_protocol::sdp::{SdpReassembler, SdpText};
+use mxcat_protocol::{
+    Availability, IceCandidate, IceGeneration, Port as ProtoPort, RefusalReason, RequestId,
+    ServiceMode as ProtoMode, ServiceName as ProtoService, TimestampMs, TransferId,
+};
+use mxcat_rtc::{LocalRtcPolicy, NetworkPolicy, SessionLimits};
+use mxcat_tcp::{
+    ConnectorListener, ConnectorOptions, ConnectorSession, EffectiveBind, ListenerSession,
+    ListenerTargetPin, OsInterfaceLookup, OsTargetResolver, PinnedTarget, SessionConfig,
+    SessionExpiry, StreamConfig, TargetPinConfig, bind_tcp_listener, prepare_bind,
+};
+use sha2::{Digest, Sha256};
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+
+use super::{
+    LOCAL_HANDSHAKE_TIMEOUT_MS, LOCAL_HEARTBEAT_MS, LOCAL_LEASE_TIMEOUT_MS, LocalEngineRequest,
+    LocalJobSpec, LocalJobStatus, ResolvedLocalSpec, resolve_local_connect, resolve_local_discover,
+    resolve_local_listen, unsupported_ipc_error,
+};
+use crate::clock::{SuspendAwareClock, SystemSuspendClock};
+use crate::daemon::{EngineContext, JobContext, JobEventSender};
+use crate::engine::EngineError;
+use crate::engine::control::{ControlMessage, validate_binding};
+use crate::engine::proto;
+use crate::engine::rtc::{
+    RTC_MAX_DATA_PAYLOAD_BYTES, RtcPeer, RtcRole, RtcSessionRequest, RtcStreamTransport,
+    SharedRtcBackend, StreamByteStats, WebrtcBackend,
+};
+use crate::ipc::{DiscoveryOffer as IpcDiscoveryOffer, IpcError, IpcResult, ObservedCandidateInfo};
+
+const LOCAL_CHANNEL_DOMAIN: &[u8] = b"mxcat-local-channel-binding-v1\0";
+
+#[derive(Clone)]
+struct StatusReporter {
+    events: JobEventSender,
+    state: Arc<Mutex<LocalJobStatus>>,
+}
+
+impl StatusReporter {
+    fn new(events: JobEventSender, mode: SignalingMode) -> Self {
+        let state = Arc::new(Mutex::new(LocalJobStatus::new(mode)));
+        Self { events, state }
+    }
+
+    fn update<F>(&self, change: F)
+    where
+        F: FnOnce(&mut LocalJobStatus),
+    {
+        let snapshot = {
+            let mut guard = self.state.lock().expect("local status mutex poisoned");
+            change(&mut guard);
+            guard.clone()
+        };
+        self.events.local_status(snapshot);
+    }
+
+    fn set_error(&self, error: &EngineError) {
+        let code = error.to_ipc_error().code;
+        self.update(|status| status.last_error_code = Some(code));
+    }
+}
+
+struct LocalLeaseGuard {
+    deadline_ms: AtomicU64,
+}
+
+impl LocalLeaseGuard {
+    fn new() -> Self {
+        let deadline = SystemSuspendClock
+            .now_millis()
+            .saturating_add(LOCAL_LEASE_TIMEOUT_MS);
+        Self {
+            deadline_ms: AtomicU64::new(deadline),
+        }
+    }
+
+    fn refresh(&self) {
+        let deadline = SystemSuspendClock
+            .now_millis()
+            .saturating_add(LOCAL_LEASE_TIMEOUT_MS);
+        self.deadline_ms.fetch_max(deadline, Ordering::AcqRel);
+    }
+
+    fn expired(&self) -> bool {
+        SystemSuspendClock.now_millis() >= self.deadline_ms.load(Ordering::Acquire)
+    }
+}
+
+impl SessionExpiry for LocalLeaseGuard {
+    fn is_expired(&self) -> bool {
+        self.expired()
+    }
+}
+
+fn core_session_id(session: &Session) -> Result<core::SessionId, EngineError> {
+    core::SessionId::new(session.session_id().as_str()).map_err(EngineError::Core)
+}
+
+fn derive_generation(instance: &mxcat_protocol::InstanceId) -> Result<Generation, EngineError> {
+    let raw = hex::decode(instance.as_str())
+        .map_err(|_| EngineError::Protocol("invalid local instance id".into()))?;
+    if raw.len() != 16 {
+        return Err(EngineError::Protocol("invalid local instance id".into()));
+    }
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&raw[8..]);
+    let value = u64::from_be_bytes(bytes);
+    Generation::new(value.max(1)).map_err(EngineError::Core)
+}
+
+fn map_identity_error(error: mxcat_local::IdentityError) -> EngineError {
+    EngineError::AuthDenied(format!("local identity validation failed: {error}"))
+}
+
+fn map_local_error(error: LocalError, context: &str) -> EngineError {
+    match error {
+        LocalError::Identity(error) => map_identity_error(error),
+        LocalError::Tls(_) => {
+            EngineError::AuthDenied("local mutual TLS authentication failed".into())
+        }
+        LocalError::PeerRejected(reason) => {
+            EngineError::AuthDenied(format!("local peer authentication failed: {reason}"))
+        }
+        LocalError::Revoked => EngineError::AuthDenied("local peer fingerprint was revoked".into()),
+        LocalError::Timeout("startup") if context == "connect" || context == "discover" => {
+            EngineError::Core(CoreError::local_discovery_timeout(format!(
+                "local {context} did not complete before the startup deadline"
+            )))
+        }
+        LocalError::Timeout(what) => {
+            EngineError::Negotiation(format!("local signaling timed out during {what}"))
+        }
+        LocalError::Connect(kind) if context == "listen" => match kind {
+            std::io::ErrorKind::AddrInUse => EngineError::LocalSocket(
+                "local signaling bind failed: address already in use".into(),
+            ),
+            std::io::ErrorKind::PermissionDenied => {
+                EngineError::LocalSocket("local signaling bind failed: permission denied".into())
+            }
+            kind => EngineError::Network(format!("local signaling bind failed: {kind:?}")),
+        },
+        LocalError::Connect(kind) => {
+            EngineError::Network(format!("local signaling connect failed: {kind:?}"))
+        }
+        LocalError::ConnectionClosed => {
+            EngineError::Negotiation("local signaling connection closed".into())
+        }
+        LocalError::PendingHandshakeLimit => {
+            EngineError::Busy("local listener pending handshake limit reached".into())
+        }
+        LocalError::SessionLimit => {
+            EngineError::Busy("local listener session limit reached".into())
+        }
+        LocalError::NoSuchService => EngineError::NotFound("local service was not found".into()),
+        LocalError::StaleInstance => {
+            EngineError::Negotiation("local listener generation is stale".into())
+        }
+        LocalError::Busy { retry_after_ms } => EngineError::Busy(format!(
+            "local listener is busy; retry after {retry_after_ms} ms"
+        )),
+        LocalError::Refused { reason, .. } => match reason {
+            RefusalReason::Unsupported => EngineError::IceInterfaceRequired(
+                "local listener is discovery-only and requires an ICE interface".into(),
+            ),
+            RefusalReason::NoSuchService => {
+                EngineError::NotFound("local service was not found".into())
+            }
+            RefusalReason::StaleInstance => {
+                EngineError::Negotiation("local listener generation is stale".into())
+            }
+            other => EngineError::Negotiation(format!("local request refused: {other:?}")),
+        },
+        LocalError::UnexpectedEnvelope(detail) => {
+            EngineError::Protocol(format!("unexpected local signaling envelope: {detail}"))
+        }
+        LocalError::EndpointRejected(detail) => {
+            EngineError::LocalPolicyUnsupported(detail.to_owned())
+        }
+        LocalError::Ambiguous => EngineError::Core(CoreError::local_ambiguous(
+            "multiple trusted local listeners matched; select explicit direct mode",
+        )),
+        LocalError::NoTrustedListener => EngineError::Core(CoreError::local_discovery_timeout(
+            "no trusted local listener matched before the startup deadline",
+        )),
+        LocalError::Randomness => EngineError::Daemon("system randomness failed".into()),
+        LocalError::Shutdown => EngineError::Core(CoreError::new(
+            core::ErrorCode::Interrupted,
+            "local listener shut down",
+        )),
+        LocalError::Mdns(message) => EngineError::LocalPolicyUnsupported(message),
+        LocalError::Protocol(error) => EngineError::Protocol(error.to_string()),
+        LocalError::Frame(error) => EngineError::Protocol(error.to_string()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn map_mdns_error(error: mxcat_local::mdns::MdnsError) -> EngineError {
+    use mxcat_local::mdns::MdnsError;
+    match error {
+        MdnsError::Interface(error) => EngineError::LocalPolicyUnsupported(format!(
+            "mDNS interface error: {error}; use explicit direct signaling mode"
+        )),
+        MdnsError::Unavailable(detail) => EngineError::LocalPolicyUnsupported(format!(
+            "mDNS unavailable: {detail}; use explicit direct signaling mode"
+        )),
+        MdnsError::ScopeUnavailable => EngineError::LocalPolicyUnsupported(
+            "mDNS interface scope or socket sharing is unavailable; use explicit direct signaling mode with --peer IP:PORT".into(),
+        ),
+        MdnsError::InvalidMetadata => {
+            EngineError::Protocol("invalid mDNS announcement metadata".into())
+        }
+        MdnsError::CandidateLimitExceeded => {
+            EngineError::Protocol("mDNS candidate limit exceeded".into())
+        }
+        MdnsError::NoTrustedListener => EngineError::Core(CoreError::local_discovery_timeout(
+            "no trusted mDNS listener matched before the startup deadline",
+        )),
+        MdnsError::Ambiguous => EngineError::Core(CoreError::local_ambiguous(
+            "multiple trusted mDNS listeners matched; use explicit direct signaling mode",
+        )),
+        MdnsError::Local(error) => map_local_error(error, "mdns"),
+    }
+}
+
+fn identity_for(
+    dir: &IdentityDir,
+    role: LocalRole,
+) -> Result<(Identity, ExpectedPeerNames), EngineError> {
+    let identity = Identity::load(dir.as_path()).map_err(map_identity_error)?;
+    let names = match role {
+        LocalRole::Listener => identity
+            .peer_names()
+            .iter()
+            .map(|name| LocalPeerName::new(name).map_err(EngineError::Core))
+            .collect::<Result<Vec<_>, _>>()?,
+        LocalRole::Connector => {
+            let name = identity
+                .expected_server_name()
+                .map_err(map_identity_error)?;
+            vec![LocalPeerName::new(name).map_err(EngineError::Core)?]
+        }
+    };
+    let expected = ExpectedPeerNames::new(names).map_err(EngineError::Core)?;
+    Ok((identity, expected))
+}
+
+fn listener_policy(
+    identity: &Identity,
+    expected: &ExpectedPeerNames,
+) -> Result<LocalListenerPolicy, EngineError> {
+    let _local_role_names = identity.peer_names();
+    LocalListenerPolicy::new(expected.clone()).map_err(EngineError::Core)
+}
+
+fn local_authorizer(policy: &LocalListenerPolicy) -> Result<LocalAuthorizer, EngineError> {
+    LocalAuthorizer::new(policy.clone()).map_err(EngineError::Core)
+}
+
+fn channel_binding(
+    fingerprint: &mxcat_local::Fingerprint,
+    service: &str,
+    session_id: &mxcat_protocol::SessionId,
+    instance: &mxcat_protocol::InstanceId,
+    role: LocalRole,
+) -> core::ChannelBinding {
+    let mut hasher = Sha256::new();
+    hasher.update(LOCAL_CHANNEL_DOMAIN);
+    hasher.update(mxcat_core::SIGNALING_ALPN.as_bytes());
+    hasher.update(fingerprint.to_hex().as_bytes());
+    hasher.update(service.as_bytes());
+    hasher.update(session_id.as_str().as_bytes());
+    hasher.update(instance.as_str().as_bytes());
+    hasher.update(role.as_str().as_bytes());
+    let digest: [u8; 32] = hasher.finalize().into();
+    core::ChannelBinding::from_bytes(digest)
+}
+
+fn verified_certificate(
+    session: &Session,
+    expected: &ExpectedPeerNames,
+    local_role: LocalRole,
+) -> Result<core::VerifiedCertificate, EngineError> {
+    let peer = session.peer();
+    let fingerprint =
+        core::CertificateFingerprint::new(&peer.fingerprint.to_hex()).map_err(EngineError::Core)?;
+    let binding = channel_binding(
+        &peer.fingerprint,
+        session.service().as_str(),
+        session.session_id(),
+        session.instance_id(),
+        local_role,
+    );
+    let proof = LocalChannelProof::new(mxcat_core::SIGNALING_ALPN, fingerprint.clone(), binding)
+        .map_err(EngineError::Core)?;
+    let evidence = LocalCertificateEvidence::new(
+        local_role,
+        vec![LocalPeerName::new(&peer.name).map_err(EngineError::Core)?],
+        fingerprint,
+        proof,
+    )
+    .map_err(EngineError::Core)?;
+    evidence.verify(expected).map_err(EngineError::Core)
+}
+
+fn authorize_local_session(
+    authorizer: &mut LocalAuthorizer,
+    session: &Session,
+    expected: &ExpectedPeerNames,
+    core_session_id: &core::SessionId,
+    generation: Generation,
+    local_role: LocalRole,
+) -> Result<AuthorizedSession, EngineError> {
+    let principal = verified_certificate(session, expected, local_role)?;
+    let context = LocalSessionContext::new(
+        core_session_id.clone(),
+        generation,
+        principal,
+        true,
+        LocalAuthorizationMethod::LocalMtlsV1,
+    )
+    .map_err(EngineError::Core)?;
+    match authorizer.begin_local(context) {
+        core::Admission::Granted(capability) => Ok(capability),
+        core::Admission::Denied(code) => {
+            if code.is_unsupported() {
+                Err(EngineError::AuthUnsupported(
+                    code.into_core_error().to_string(),
+                ))
+            } else {
+                Err(EngineError::AuthDenied(format!(
+                    "local authorization denied: {}",
+                    code.as_str()
+                )))
+            }
+        }
+        core::Admission::Pending(_) => Err(EngineError::AuthDenied(
+            "local authorization unexpectedly pending".into(),
+        )),
+    }
+}
+
+fn derive_default_subnet(ip: std::net::Ipv4Addr) -> String {
+    let octets = ip.octets();
+    format!("{}.{}.{}.0/24", octets[0], octets[1], octets[2])
+}
+
+fn parse_subnet_list(
+    values: &[String],
+    default_text: &str,
+) -> Result<Vec<mxcat_rtc::IpSubnet>, EngineError> {
+    let list: Vec<String> = if values.is_empty() {
+        vec![default_text.to_owned()]
+    } else {
+        values.to_vec()
+    };
+    list.into_iter()
+        .map(|text| {
+            mxcat_rtc::IpSubnet::parse(&text)
+                .map_err(|error| EngineError::LocalPolicyUnsupported(error.to_string()))
+        })
+        .collect()
+}
+
+fn build_rtc_policy(
+    resolved: &ResolvedLocalSpec,
+) -> Result<(LocalRtcPolicy, NetworkPolicy), EngineError> {
+    let requested_family = resolved.ice.ip_family();
+    if requested_family == core::IpFamily::V6 {
+        return Err(EngineError::LocalPolicyUnsupported(
+            "local signaling v1 requires an eligible private IPv4 interface".into(),
+        ));
+    }
+    let interface = resolved
+        .spec
+        .local_ice_interface_for_session()
+        .map_err(EngineError::Core)?
+        .ok_or_else(|| {
+            EngineError::IceInterfaceRequired(
+                "local end-to-end session requires --ice-interface IFNAME".into(),
+            )
+        })?;
+    let (interface_ip, interface_name, default_subnet) = if resolved.test_loopback {
+        let name = Some(interface.as_str().to_owned());
+        (
+            std::net::Ipv4Addr::LOCALHOST,
+            name,
+            "127.0.0.0/8".to_owned(),
+        )
+    } else {
+        let ip = mxcat_local::interface_ipv4(interface.as_str()).map_err(|error| {
+            EngineError::LocalPolicyUnsupported(format!(
+                "ICE interface `{}` is not an eligible private IPv4 interface: {error}",
+                interface.as_str()
+            ))
+        })?;
+        (
+            ip,
+            Some(interface.as_str().to_owned()),
+            derive_default_subnet(ip),
+        )
+    };
+    if let Some(subnet) = resolved.lab_subnet
+        && !subnet.contains(IpAddr::V4(interface_ip))
+    {
+        return Err(EngineError::LocalPolicyUnsupported(format!(
+            "configured mDNS lab subnet {} does not contain selected interface address",
+            subnet
+        )));
+    }
+    let default_local = resolved
+        .lab_subnet
+        .map(|s| format!("{}/{}", s.network(), s.prefix_len()))
+        .unwrap_or_else(|| default_subnet.clone());
+    let local_subnets = parse_subnet_list(&resolved.local_subnets, &default_local)?;
+    let remote_subnets = parse_subnet_list(&resolved.remote_subnets, &default_local)?;
+    let local = if resolved.test_loopback {
+        LocalRtcPolicy::loopback_for_tests(
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            interface_name,
+            local_subnets,
+            remote_subnets,
+        )
+    } else {
+        LocalRtcPolicy::new(
+            IpAddr::V4(interface_ip),
+            interface_name,
+            local_subnets,
+            remote_subnets,
+        )
+    }
+    .map_err(|error| EngineError::LocalPolicyUnsupported(error.to_string()))?;
+    let network = NetworkPolicy::local(local.clone())
+        .map_err(|error| EngineError::LocalPolicyUnsupported(error.to_string()))?;
+    Ok((local, network))
+}
+
+fn require_webrtc_backend() -> Result<(), EngineError> {
+    if cfg!(feature = "webrtc-backend") {
+        Ok(())
+    } else {
+        Err(EngineError::LocalSignalingUnsupported(
+            "local signaling sessions require the webrtc-backend Cargo feature".into(),
+        ))
+    }
+}
+
+async fn create_local_rtc_peer(
+    role: RtcRole,
+    session_id: &core::SessionId,
+    generation: Generation,
+    network_policy: NetworkPolicy,
+) -> Result<Arc<dyn RtcPeer>, EngineError> {
+    require_webrtc_backend()?;
+    let backend: SharedRtcBackend = Arc::new(WebrtcBackend::new());
+    backend
+        .create_session(RtcSessionRequest {
+            role,
+            session_id: session_id.to_string(),
+            generation,
+            network_policy,
+            network_consent: false,
+            limits: SessionLimits::default(),
+            turn_credentials: None,
+            turn_provider: None,
+        })
+        .await
+}
+
+fn observed_candidate_info(event: &mxcat_rtc::LocalCandidateEvent) -> ObservedCandidateInfo {
+    let candidate_type = match event.candidate_type {
+        mxcat_rtc::CandidateKind::Host => "host",
+        mxcat_rtc::CandidateKind::ServerReflexive => "srflx",
+        mxcat_rtc::CandidateKind::PeerReflexive => "prflx",
+        mxcat_rtc::CandidateKind::Relay => "relay",
+        mxcat_rtc::CandidateKind::Unknown => "unknown",
+    };
+    ObservedCandidateInfo {
+        candidate_type: candidate_type.to_owned(),
+        address: event.observed_address(),
+        port: event.observed_port(),
+        protocol: event.observed_protocol(),
+    }
+}
+
+async fn apply_selected_path(
+    peer: &Arc<dyn RtcPeer>,
+    status: &StatusReporter,
+    fallback_interface: Option<&str>,
+) -> Result<String, EngineError> {
+    let path = peer.path_kind().await?;
+    let evidence = peer.selected_path_evidence().await?;
+    status.update(|state| {
+        if let Some(evidence) = evidence.clone() {
+            state.selected_pair_local_type = evidence.local_type;
+            state.selected_pair_remote_type = evidence.remote_type;
+            state.selected_pair_local_interface = evidence
+                .local_interface
+                .or_else(|| fallback_interface.map(str::to_owned));
+            state.selected_pair_local_address = evidence.local_address;
+            state.selected_pair_remote_address = evidence.remote_address;
+        }
+    });
+    Ok(path)
+}
+
+async fn send_control(
+    channel: &Arc<dyn crate::engine::RtcChannel>,
+    message: &ControlMessage,
+) -> Result<(), EngineError> {
+    let bytes = message
+        .encode()
+        .map_err(|error| EngineError::Protocol(error.to_string()))?;
+    channel.send(bytes).await
+}
+
+async fn send_rtc_description(
+    session: &mut Session,
+    kind: EnvelopeKind,
+    description: &mxcat_rtc::LocalDescriptionSignal,
+) -> Result<(), EngineError> {
+    let service = session.service().clone();
+    let session_id = session.session_id().clone();
+    let attempt = session.attempt_id().clone();
+    let sdp = SdpText::new(description.sdp.clone())
+        .map_err(|error| EngineError::Protocol(error.to_string()))?;
+    let fingerprint = proto::proto_fingerprint(&description.fingerprint)?;
+    if !sdp.needs_fragmentation() {
+        let mut envelope =
+            Envelope::new(kind, service).map_err(|error| map_local_error(error, "send"))?;
+        envelope.session = Some(session_id);
+        envelope.attempt = Some(attempt);
+        envelope.sdp = Some(sdp);
+        envelope.dtls_fingerprints = Some(vec![fingerprint]);
+        session
+            .send(&envelope)
+            .await
+            .map_err(|error| map_local_error(error, "send"))?;
+        return Ok(());
+    }
+    let transfer_hex = proto::random_hex_16()?;
+    let transfer =
+        TransferId::new(&transfer_hex).map_err(|error| EngineError::Protocol(error.to_string()))?;
+    let fragments = mxcat_protocol::sdp::fragment_sdp(transfer, &sdp);
+    let fragments = match fragments {
+        Ok(fragments) => fragments,
+        Err(error) => return Err(EngineError::Protocol(error.to_string())),
+    };
+    for fragment in fragments {
+        let mut envelope =
+            Envelope::new(kind, service.clone()).map_err(|error| map_local_error(error, "send"))?;
+        envelope.session = Some(session_id.clone());
+        envelope.attempt = Some(attempt.clone());
+        envelope.sdp_fragment = Some(fragment);
+        envelope.dtls_fingerprints = Some(vec![fingerprint.clone()]);
+        session
+            .send(&envelope)
+            .await
+            .map_err(|error| map_local_error(error, "send"))?;
+    }
+    Ok(())
+}
+
+async fn send_ice_candidate(
+    session: &mut Session,
+    candidate: &str,
+    rtc_generation: u64,
+) -> Result<(), EngineError> {
+    let service = session.service().clone();
+    let candidate =
+        IceCandidate::new(candidate).map_err(|error| EngineError::Protocol(error.to_string()))?;
+    let mut envelope = Envelope::new(EnvelopeKind::Ice, service)
+        .map_err(|error| map_local_error(error, "send"))?;
+    envelope.session = Some(session.session_id().clone());
+    envelope.attempt = Some(session.attempt_id().clone());
+    envelope.ice_generation = Some(IceGeneration::new(rtc_generation));
+    envelope.candidates = Some(vec![candidate]);
+    session
+        .send(&envelope)
+        .await
+        .map_err(|error| map_local_error(error, "send"))?;
+    Ok(())
+}
+
+async fn send_ice_done(session: &mut Session, rtc_generation: u64) -> Result<(), EngineError> {
+    let service = session.service().clone();
+    let mut envelope = Envelope::new(EnvelopeKind::IceDone, service)
+        .map_err(|error| map_local_error(error, "send"))?;
+    envelope.session = Some(session.session_id().clone());
+    envelope.attempt = Some(session.attempt_id().clone());
+    envelope.ice_generation = Some(IceGeneration::new(rtc_generation));
+    session
+        .send(&envelope)
+        .await
+        .map_err(|error| map_local_error(error, "send"))?;
+    Ok(())
+}
+
+fn remote_candidates_from_envelope(
+    envelope: &Envelope,
+    rtc_generation: mxcat_rtc::Generation,
+) -> Vec<mxcat_rtc::RemoteCandidate> {
+    envelope
+        .candidates
+        .as_ref()
+        .map(|candidates| {
+            candidates
+                .iter()
+                .map(|candidate| mxcat_rtc::RemoteCandidate {
+                    version: mxcat_rtc::SIGNAL_VERSION,
+                    generation: rtc_generation,
+                    candidate: mxcat_rtc::CandidateInit {
+                        candidate: candidate.as_str().to_owned(),
+                        ..mxcat_rtc::CandidateInit::default()
+                    },
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn apply_remote_candidates(
+    peer: &Arc<dyn RtcPeer>,
+    candidates: Vec<mxcat_rtc::RemoteCandidate>,
+) -> Result<(), EngineError> {
+    for candidate in candidates {
+        match peer.add_remote_candidate(&candidate).await {
+            Ok(mxcat_rtc::CandidateOutcome::DroppedPolicy) => {
+                return Err(EngineError::LocalPolicyViolation(
+                    "remote ICE candidate is outside the strict local policy".into(),
+                ));
+            }
+            Ok(mxcat_rtc::CandidateOutcome::DroppedStaleGeneration) => {}
+            Ok(mxcat_rtc::CandidateOutcome::Applied) | Ok(mxcat_rtc::CandidateOutcome::Queued) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+struct EnvelopeSdp {
+    reassembler: Option<SdpReassembler>,
+    deadline_ms: u64,
+}
+
+impl EnvelopeSdp {
+    fn new() -> Self {
+        let now = proto::now_ms();
+        Self {
+            reassembler: None,
+            deadline_ms: now.saturating_add(LOCAL_HANDSHAKE_TIMEOUT_MS),
+        }
+    }
+
+    fn extract(
+        &mut self,
+        envelope: &Envelope,
+        protocol_session: &mxcat_protocol::SessionId,
+    ) -> Option<String> {
+        if let Some(sdp) = &envelope.sdp {
+            return Some(sdp.as_str().to_owned());
+        }
+        let fragment = envelope.sdp_fragment.as_ref()?;
+        let now = proto::now_ms();
+        let reassembler = self.reassembler.get_or_insert_with(|| {
+            SdpReassembler::new(
+                protocol_session.clone(),
+                TimestampMs::from_millis(self.deadline_ms),
+            )
+        });
+        match reassembler.accept_fragment(TimestampMs::from_millis(now), fragment) {
+            Ok(Some(sdp)) => Some(sdp.as_str().to_owned()),
+            _ => None,
+        }
+    }
+}
+
+fn first_envelope_fingerprint(
+    envelope: &Envelope,
+) -> Result<mxcat_rtc::DtlsFingerprint, EngineError> {
+    let fingerprints = envelope
+        .dtls_fingerprints
+        .as_ref()
+        .ok_or_else(|| EngineError::Protocol("missing local DTLS fingerprint".into()))?;
+    let first = fingerprints
+        .first()
+        .ok_or_else(|| EngineError::Protocol("missing local DTLS fingerprint".into()))?;
+    proto::rtc_fingerprint(first)
+}
+
+async fn run_discover_only_listener(
+    base: crate::ipc::ListenRequest,
+    resolved: ResolvedLocalSpec,
+    cancel: CancellationToken,
+    status: StatusReporter,
+    events: JobEventSender,
+) -> Result<(), EngineError> {
+    let identity = Identity::load(resolved.identity_dir.as_path()).map_err(map_identity_error)?;
+    let acceptor = mxcat_local::tls::build_server_tls(&identity)
+        .map_err(|error| map_local_error(error, "listen"))?;
+    let allowed_names = identity.peer_names().to_vec();
+    let service =
+        ProtoService::new(&base.name).map_err(|error| EngineError::Protocol(error.to_string()))?;
+    let bind = resolved
+        .bind
+        .as_ref()
+        .ok_or_else(|| EngineError::InvalidRequest("direct listener bind missing".into()))?
+        .socket_addr();
+    let tcp = TcpListener::bind(bind)
+        .await
+        .map_err(|error| EngineError::Network(format!("local listener bind failed: {error}")))?;
+    let local_addr = tcp
+        .local_addr()
+        .map_err(|error| EngineError::Network(format!("local listener address failed: {error}")))?;
+    let port = ProtoPort::new(
+        base.target
+            .rsplit_once(':')
+            .and_then(|(_, port)| port.parse::<u16>().ok())
+            .ok_or_else(|| EngineError::InvalidRequest("invalid target port".into()))?,
+    )
+    .map_err(|error| EngineError::Protocol(error.to_string()))?;
+    let mode = match base.mode {
+        crate::ipc::ListenerModeWire::Exclusive => ProtoMode::Exclusive,
+        crate::ipc::ListenerModeWire::Multi => ProtoMode::Multi,
+    };
+    let instance = fresh_instance_id().map_err(|error| map_local_error(error, "listen"))?;
+    status.update(|state| {
+        state.signaling_endpoint = Some(local_addr.to_string());
+        state.signaling_port = Some(local_addr.port());
+        state.ice_interface = Some("discovery-only".into());
+    });
+    events.ready(None, None, None);
+    events.state("listening");
+    let tracker = TaskTracker::new();
+    loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => break,
+            accepted = tcp.accept() => {
+                let Ok((stream, _peer)) = accepted else { break; };
+                let acceptor = acceptor.clone();
+                let names = allowed_names.clone();
+                let service = service.clone();
+                let instance = instance.clone();
+                let child_cancel = cancel.child_token();
+                tracker.spawn(async move {
+                    let Ok((tls, peer)) = mxcat_local::tls::accept_tls(&acceptor, stream, &names).await else {
+                        return;
+                    };
+                    let mut channel = mxcat_local::SignalChannel::new(tls, peer);
+                    let mut seen = std::collections::HashSet::new();
+                    loop {
+                        let envelope = tokio::select! {
+                            biased;
+                            () = child_cancel.cancelled() => break,
+                            received = channel.recv() => match received {
+                                Ok(envelope) => envelope,
+                                Err(_) => break,
+                            },
+                        };
+                        if envelope.validate_for_role(EnvelopeRole::Connector).is_err()
+                            || !seen.insert(envelope.id.clone())
+                            || seen.len() > 512
+                        {
+                            break;
+                        }
+                        if envelope.service != service {
+                            let mut reject = match Envelope::new(EnvelopeKind::Reject, service.clone()) {
+                                Ok(value) => value,
+                                Err(_) => break,
+                            };
+                            reject.request_id = Some(RequestId::from(envelope.id.clone()));
+                            reject.instance = Some(instance.clone());
+                            reject.reason = Some(RefusalReason::NoSuchService);
+                            let _ = channel.send(&reject).await;
+                            break;
+                        }
+                        match envelope.kind {
+                            EnvelopeKind::Discover => {
+                                let mut offer = match Envelope::new(EnvelopeKind::Offer, service.clone()) {
+                                    Ok(value) => value,
+                                    Err(_) => break,
+                                };
+                                offer.request_id = Some(RequestId::from(envelope.id.clone()));
+                                offer.instance = Some(instance.clone());
+                                offer.port = Some(port);
+                                offer.mode = Some(mode);
+                                offer.availability = Some(Availability::Available);
+                                if channel.send(&offer).await.is_err() {
+                                    break;
+                                }
+                            }
+                            EnvelopeKind::Reserve => {
+                                let mut reject = match Envelope::new(EnvelopeKind::Reject, service.clone()) {
+                                    Ok(value) => value,
+                                    Err(_) => break,
+                                };
+                                reject.request_id = Some(RequestId::from(envelope.id.clone()));
+                                reject.instance = Some(instance.clone());
+                                reject.reason = Some(RefusalReason::Unsupported);
+                                let _ = channel.send(&reject).await;
+                                break;
+                            }
+                            EnvelopeKind::Close | EnvelopeKind::Cancel => break,
+                            _ => break,
+                        }
+                    }
+                    let _ = channel.shutdown().await;
+                });
+            }
+        }
+    }
+    tracker.close();
+    let _ = tokio::time::timeout(Duration::from_secs(2), tracker.wait()).await;
+    Ok(())
+}
+
+fn session_config() -> SessionConfig {
+    SessionConfig {
+        stream: StreamConfig {
+            max_data_payload: RTC_MAX_DATA_PAYLOAD_BYTES,
+            ..StreamConfig::default()
+        },
+        open_deadline: Duration::from_secs(5),
+        monitor_interval: Duration::from_millis(20),
+    }
+}
+
+fn fallback_ice_interface(resolved: &ResolvedLocalSpec) -> Option<String> {
+    resolved
+        .spec
+        .local_ice_interface_for_session()
+        .ok()
+        .flatten()
+        .or(resolved.ice_interface.as_ref())
+        .or(resolved.signal_interface.as_ref())
+        .map(|name| name.as_str().to_owned())
+}
+
+async fn bind_direct_with_retry(config: ListenerConfig) -> Result<DirectListener, EngineError> {
+    let mut delay = Duration::from_millis(100);
+    let mut last = None;
+    for attempt in 0..3 {
+        match DirectListener::bind(config.clone()).await {
+            Ok(listener) => return Ok(listener),
+            Err(LocalError::Connect(kind))
+                if attempt < 2
+                    && matches!(
+                        kind,
+                        std::io::ErrorKind::Interrupted
+                            | std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                    ) =>
+            {
+                last = Some(LocalError::Connect(kind));
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_millis(400));
+            }
+            Err(error) => return Err(map_local_error(error, "listen")),
+        }
+    }
+    Err(map_local_error(
+        last.unwrap_or(LocalError::Timeout("listen")),
+        "listen",
+    ))
+}
+
+#[cfg(target_os = "linux")]
+async fn start_mdns_advertiser(
+    interface: &str,
+    port: u16,
+) -> Result<mxcat_local::mdns::MdnsAdvertiser, EngineError> {
+    use mxcat_local::mdns::{MdnsAdvertiser, MdnsError};
+    let port = ProtoPort::new(port).map_err(|error| EngineError::Protocol(error.to_string()))?;
+    let mut delay = Duration::from_millis(100);
+    let mut last = None;
+    for attempt in 0..3 {
+        match MdnsAdvertiser::start(interface, port) {
+            Ok(advertiser) => return Ok(advertiser),
+            Err(error @ MdnsError::Unavailable(_)) if attempt < 2 => {
+                last = Some(error);
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_millis(400));
+            }
+            Err(error) => return Err(map_mdns_error(error)),
+        }
+    }
+    Err(map_mdns_error(
+        last.unwrap_or(MdnsError::Unavailable("advertise failed")),
+    ))
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn start_mdns_advertiser(_interface: &str, _port: u16) -> Result<(), EngineError> {
+    Err(EngineError::LocalSignalingUnsupported(
+        "mDNS discovery is supported only on Linux".into(),
+    ))
+}
+
+#[derive(Clone)]
+struct ListenerSessionEnv {
+    core_service: core::ServiceName,
+    expected: ExpectedPeerNames,
+    policy: LocalListenerPolicy,
+    generation: Generation,
+    pin: PinnedTarget,
+    bind: EffectiveBind,
+    network_policy: NetworkPolicy,
+    ice_interface: Option<String>,
+    status: StatusReporter,
+    events: JobEventSender,
+}
+
+struct ListenerCountGuard {
+    status: StatusReporter,
+    active: bool,
+    denied: bool,
+}
+
+impl ListenerCountGuard {
+    fn new(status: StatusReporter) -> Self {
+        Self {
+            status,
+            active: false,
+            denied: false,
+        }
+    }
+
+    fn mark_active(&mut self) {
+        self.active = true;
+        self.status.update(|state| {
+            state.sessions = state.sessions.saturating_add(1);
+            state.accepted = state.accepted.saturating_add(1);
+            state.last_error_code = None;
+        });
+    }
+
+    fn mark_denied(&mut self) {
+        self.denied = true;
+    }
+}
+
+impl Drop for ListenerCountGuard {
+    fn drop(&mut self) {
+        self.status.update(|state| {
+            if self.active {
+                state.sessions = state.sessions.saturating_sub(1);
+                if state.sessions == 0 {
+                    state.selected_pair_local_type = None;
+                    state.selected_pair_remote_type = None;
+                    state.selected_pair_local_interface = None;
+                    state.selected_pair_local_address = None;
+                    state.selected_pair_remote_address = None;
+                }
+            }
+            if self.denied {
+                state.denied = state.denied.saturating_add(1);
+            }
+        });
+    }
+}
+
+async fn close_signal(sig: &mut Option<Session>) {
+    if let Some(session) = sig.take() {
+        let _ = session.close().await;
+    }
+}
+
+async fn send_peer_event(
+    event: mxcat_rtc::SignalingEvent,
+    sig: &mut Option<Session>,
+    events: &JobEventSender,
+    rtc_generation: u64,
+    gathering_complete: &mut bool,
+) -> Result<(), EngineError> {
+    match event {
+        mxcat_rtc::SignalingEvent::LocalCandidate(candidate) => {
+            if candidate.candidate.candidate.is_empty() {
+                return Ok(());
+            }
+            events.observed_candidate(observed_candidate_info(&candidate));
+            let session = sig
+                .as_mut()
+                .ok_or_else(|| EngineError::Negotiation("local signaling closed".into()))?;
+            send_ice_candidate(session, &candidate.candidate.candidate, rtc_generation).await?;
+        }
+        mxcat_rtc::SignalingEvent::IceGatheringComplete { .. } => {
+            let session = sig
+                .as_mut()
+                .ok_or_else(|| EngineError::Negotiation("local signaling closed".into()))?;
+            send_ice_done(session, rtc_generation).await?;
+            *gathering_complete = true;
+        }
+        mxcat_rtc::SignalingEvent::IceCandidateError { error_text, .. } => {
+            return Err(EngineError::Negotiation(format!(
+                "ICE candidate gathering error: {error_text}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+async fn run_listener_session(session: Session, env: ListenerSessionEnv) {
+    let mut guard = ListenerCountGuard::new(env.status.clone());
+    let result = run_listener_session_inner(session, &env, &mut guard).await;
+    if let Err(error) = result {
+        if matches!(
+            error,
+            EngineError::AuthDenied(_)
+                | EngineError::AuthUnsupported(_)
+                | EngineError::LocalPolicyViolation(_)
+                | EngineError::LocalPolicyUnsupported(_)
+        ) {
+            guard.mark_denied();
+        }
+        env.status.set_error(&error);
+        tracing::debug!(
+            service = %env.core_service,
+            code = %error.to_ipc_error().code,
+            "local listener session ended with error"
+        );
+    }
+}
+
+async fn run_listener_session_inner(
+    session: Session,
+    env: &ListenerSessionEnv,
+    guard: &mut ListenerCountGuard,
+) -> Result<(), EngineError> {
+    let core_session = core_session_id(&session)?;
+    let generation = derive_generation(session.instance_id())?;
+    if generation != env.generation {
+        return Err(EngineError::Protocol(
+            "local session generation does not match listener generation".into(),
+        ));
+    }
+    let rtc_generation = mxcat_rtc::Generation::new(generation.get());
+    let peer = create_local_rtc_peer(
+        RtcRole::Listener,
+        &core_session,
+        generation,
+        env.network_policy.clone(),
+    )
+    .await?;
+    let mut sig = Some(session);
+    let result: Result<(), EngineError> = async {
+    let mut sdp = EnvelopeSdp::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(LOCAL_HANDSHAKE_TIMEOUT_MS);
+    let offer = loop {
+        let received = {
+            let session = sig
+                .as_mut()
+                .ok_or_else(|| EngineError::Negotiation("local signaling closed".into()))?;
+            tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(deadline) => {
+                    return Err(EngineError::Negotiation("timed out waiting for local RTC offer".into()));
+                }
+                received = session.recv() => received,
+            }
+        };
+        let envelope = match received {
+            Ok(envelope) => envelope,
+            Err(error) => return Err(map_local_error(error, "listen")),
+        };
+        match envelope.kind {
+            EnvelopeKind::RtcOffer => break envelope,
+            EnvelopeKind::Ice => {
+                let candidates = remote_candidates_from_envelope(&envelope, rtc_generation);
+                apply_remote_candidates(&peer, candidates).await?;
+            }
+            EnvelopeKind::IceDone => {}
+            EnvelopeKind::Cancel | EnvelopeKind::Close => {
+                close_signal(&mut sig).await;
+                let _ = peer.close().await;
+                return Ok(());
+            }
+            _ => {
+                return Err(EngineError::Protocol(
+                    "unexpected local signaling envelope before RTC offer".into(),
+                ));
+            }
+        }
+    };
+    let protocol_session = sig
+        .as_ref()
+        .ok_or_else(|| EngineError::Negotiation("local signaling closed".into()))?
+        .session_id()
+        .clone();
+    let offer_sdp = sdp
+        .extract(&offer, &protocol_session)
+        .ok_or_else(|| EngineError::Protocol("incomplete or invalid local SDP offer".into()))?;
+    let expected_fingerprint = first_envelope_fingerprint(&offer)?;
+    let remote = mxcat_rtc::RemoteDescription {
+        version: mxcat_rtc::SIGNAL_VERSION,
+        generation: rtc_generation,
+        sdp_type: mxcat_rtc::SdpType::Offer,
+        sdp: offer_sdp,
+    };
+    let answer = peer
+        .accept_remote_description(&remote, &expected_fingerprint)
+        .await?
+        .ok_or_else(|| EngineError::Negotiation("local RTC listener produced no answer".into()))?;
+    {
+        let session = sig
+            .as_mut()
+            .ok_or_else(|| EngineError::Negotiation("local signaling closed".into()))?;
+        send_rtc_description(session, EnvelopeKind::RtcAnswer, &answer).await?;
+    }
+    // Wait for transport connection while exchanging candidates/signaling.
+    let mut gathering_complete = false;
+    let connected = {
+        let wait = peer.wait_connected();
+        tokio::pin!(wait);
+        loop {
+            let session = sig
+                .as_mut()
+                .ok_or_else(|| EngineError::Negotiation("local signaling closed".into()))?;
+            tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(deadline) => {
+                    return Err(EngineError::Negotiation("local handshake timed out".into()));
+                }
+                result = &mut wait => break result,
+                event = peer.next_signaling_event(), if !gathering_complete => {
+                    let event = event?;
+                    send_peer_event(event, &mut sig, &env.events, generation.get(), &mut gathering_complete).await?;
+                }
+                received = session.recv() => {
+                    let envelope = match received {
+                        Ok(envelope) => envelope,
+                        Err(error) => return Err(map_local_error(error, "listen")),
+                    };
+                    match envelope.kind {
+                        EnvelopeKind::Ice => {
+                            let candidates = remote_candidates_from_envelope(&envelope, rtc_generation);
+                            apply_remote_candidates(&peer, candidates).await?;
+                        }
+                        EnvelopeKind::IceDone => {}
+                        EnvelopeKind::Cancel | EnvelopeKind::Close => {
+                            let _ = peer.close().await;
+                            close_signal(&mut sig).await;
+                            return Ok(());
+                        }
+                        _ => {
+                            return Err(EngineError::Protocol(
+                                "unexpected local signaling envelope during RTC connection".into(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    };
+    connected?;
+    if !peer.fingerprint_verified() {
+        return Err(EngineError::Negotiation(
+            "local remote DTLS fingerprint is not verified".into(),
+        ));
+    }
+    let path = apply_selected_path(&peer, &env.status, env.ice_interface.as_deref()).await?;
+    // Open control channel while continuing signaling/candidate exchange.
+    let control = {
+        let fut = peer.control_channel();
+        tokio::pin!(fut);
+        loop {
+            let session = sig
+                .as_mut()
+                .ok_or_else(|| EngineError::Negotiation("local signaling closed".into()))?;
+            tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(deadline) => {
+                    return Err(EngineError::Negotiation("local control channel timed out".into()));
+                }
+                result = &mut fut => break result?,
+                event = peer.next_signaling_event(), if !gathering_complete => {
+                    let event = event?;
+                    send_peer_event(event, &mut sig, &env.events, generation.get(), &mut gathering_complete).await?;
+                }
+                received = session.recv() => {
+                    let envelope = match received {
+                        Ok(envelope) => envelope,
+                        Err(error) => return Err(map_local_error(error, "listen")),
+                    };
+                    match envelope.kind {
+                        EnvelopeKind::Ice => {
+                            let candidates = remote_candidates_from_envelope(&envelope, rtc_generation);
+                            apply_remote_candidates(&peer, candidates).await?;
+                        }
+                        EnvelopeKind::IceDone => {}
+                        EnvelopeKind::Cancel | EnvelopeKind::Close => {
+                            let _ = peer.close().await;
+                            close_signal(&mut sig).await;
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    };
+    let hello_method = loop {
+        let session = sig
+            .as_mut()
+            .ok_or_else(|| EngineError::Negotiation("local signaling closed".into()))?;
+        tokio::select! {
+            biased;
+            () = tokio::time::sleep_until(deadline) => {
+                return Err(EngineError::Negotiation("timed out waiting for local HELLO".into()));
+            }
+            event = peer.next_signaling_event(), if !gathering_complete => {
+                let event = event?;
+                send_peer_event(event, &mut sig, &env.events, generation.get(), &mut gathering_complete).await?;
+            }
+            received = session.recv() => {
+                let envelope = match received {
+                    Ok(envelope) => envelope,
+                    Err(error) => return Err(map_local_error(error, "listen")),
+                };
+                match envelope.kind {
+                    EnvelopeKind::Ice => {
+                        let candidates = remote_candidates_from_envelope(&envelope, rtc_generation);
+                        apply_remote_candidates(&peer, candidates).await?;
+                    }
+                    EnvelopeKind::IceDone => {}
+                    EnvelopeKind::Cancel | EnvelopeKind::Close => {
+                        let _ = peer.close().await;
+                        close_signal(&mut sig).await;
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
+            received = control.recv() => {
+                let bytes = match received {
+                    Ok(Some(bytes)) => bytes,
+                    Ok(None) => return Ok(()),
+                    Err(error) => return Err(EngineError::Negotiation(error.to_string())),
+                };
+                let message = ControlMessage::decode(&bytes)
+                    .map_err(|error| EngineError::Protocol(error.to_string()))?;
+                if validate_binding(&message, &core_session, generation).is_err() {
+                    return Err(EngineError::Protocol("local control binding mismatch".into()));
+                }
+                match message {
+                    ControlMessage::Hello { method, .. } => break method,
+                    ControlMessage::Close { .. } => {
+                        let _ = peer.close().await;
+                        close_signal(&mut sig).await;
+                        return Ok(());
+                    }
+                    _ => {
+                        return Err(EngineError::Protocol(
+                            "expected local HELLO on control channel".into(),
+                        ));
+                    }
+                }
+            }
+        }
+    };
+    match core::LocalAuthorizationMethod::parse(&hello_method) {
+        Ok(core::LocalAuthorizationMethod::LocalMtlsV1) => {}
+        Ok(core::LocalAuthorizationMethod::Unsupported(_)) => {
+            return Err(EngineError::LocalPolicyUnsupported(
+                "local listener only accepts local-mtls-v1".into(),
+            ));
+        }
+        Err(error) => return Err(EngineError::Core(error)),
+    }
+    let mut authorizer = local_authorizer(&env.policy)?;
+    let capability = match authorize_local_session(
+        &mut authorizer,
+        sig.as_ref().expect("session present"),
+        &env.expected,
+        &core_session,
+        generation,
+        LocalRole::Listener,
+    ) {
+        Ok(capability) => capability,
+        Err(error) => {
+            let _ = send_control(
+                &control,
+                &ControlMessage::close(&core_session, generation).unwrap_or(
+                    ControlMessage::Close {
+                        v: 1,
+                        session: core_session.to_string(),
+                        instance: proto::generation_instance(generation).to_string(),
+                    },
+                ),
+            )
+            .await;
+            let _ = control.close().await;
+            let _ = peer.close().await;
+            close_signal(&mut sig).await;
+            return Err(error);
+        }
+    };
+    let ready = ControlMessage::ready(
+        &core_session,
+        generation,
+        core::MAX_STREAMS_PER_SESSION as u32,
+        core::INITIAL_RECEIVE_CREDIT_BYTES,
+    )
+    .map_err(|error| EngineError::Protocol(error.to_string()))?;
+    send_control(&control, &ready).await?;
+    peer.admit_streams().await?;
+    let expiry = Arc::new(LocalLeaseGuard::new());
+    let stats = Arc::new(StreamByteStats::default());
+    let transport: Arc<dyn mxcat_tcp::StreamTransport> =
+        Arc::new(RtcStreamTransport::new(peer.clone(), stats.clone()));
+    let tcp_session = Arc::new(
+        ListenerSession::new_with_expiry(
+            transport,
+            capability.clone(),
+            generation,
+            env.bind.clone(),
+            env.pin.clone(),
+            "127.0.0.1".parse().expect("loopback"),
+            session_config(),
+            Some(Arc::clone(&expiry) as Arc<dyn SessionExpiry>),
+        )
+        .map_err(|error| EngineError::Negotiation(error.to_string()))?,
+    );
+    guard.mark_active();
+    let peer_name = sig
+        .as_ref()
+        .map(|session| session.peer().name.clone())
+        .unwrap_or_default();
+    env.events.ready(None, Some(peer_name), Some(path.clone()));
+    env.events.state("active");
+    let mut heartbeat = tokio::time::interval(Duration::from_millis(LOCAL_HEARTBEAT_MS));
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut stats_interval = tokio::time::interval(Duration::from_millis(40));
+    stats_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let loop_result: Result<(), EngineError> = loop {
+        let session = sig
+            .as_mut()
+            .ok_or_else(|| EngineError::Negotiation("local signaling closed".into()))?;
+        tokio::select! {
+            biased;
+            event = peer.next_signaling_event(), if !gathering_complete => {
+                let event = match event {
+                    Ok(event) => event,
+                    Err(error) => break Err(error),
+                };
+                if let Err(error) = send_peer_event(event, &mut sig, &env.events, generation.get(), &mut gathering_complete).await {
+                    break Err(error);
+                }
+            }
+            received = session.recv() => {
+                let envelope = match received {
+                    Ok(envelope) => envelope,
+                    Err(error) => break Err(map_local_error(error, "listen")),
+                };
+                match envelope.kind {
+                    EnvelopeKind::Ice => {
+                        let candidates = remote_candidates_from_envelope(&envelope, rtc_generation);
+                        if let Err(error) = apply_remote_candidates(&peer, candidates).await {
+                            break Err(error);
+                        }
+                    }
+                    EnvelopeKind::IceDone | EnvelopeKind::Cancel => {}
+                    EnvelopeKind::Close => break Ok(()),
+                    _ => {}
+                }
+            }
+            received = control.recv() => {
+                let bytes = match received {
+                    Ok(Some(bytes)) => bytes,
+                    Ok(None) => break Ok(()),
+                    Err(error) => break Err(EngineError::Negotiation(error.to_string())),
+                };
+                let message = match ControlMessage::decode(&bytes) {
+                    Ok(message) => message,
+                    Err(error) => break Err(EngineError::Protocol(error.to_string())),
+                };
+                if validate_binding(&message, &core_session, generation).is_err() {
+                    break Err(EngineError::Protocol("local control binding mismatch".into()));
+                }
+                match message {
+                    ControlMessage::Ping { nonce, .. } => {
+                        expiry.refresh();
+                        if let Ok(reply) = ControlMessage::heartbeat(true, &core_session, generation, &nonce) {
+                            let _ = send_control(&control, &reply).await;
+                        }
+                    }
+                    ControlMessage::Pong { .. } => expiry.refresh(),
+                    ControlMessage::Close { .. } => break Ok(()),
+                    _ => break Err(EngineError::Protocol("unexpected local control message".into())),
+                }
+            }
+            _ = heartbeat.tick() => {
+                if expiry.expired() {
+                    break Err(EngineError::Negotiation("local session lease expired".into()));
+                }
+                let nonce = match proto::random_hex_16() {
+                    Ok(nonce) => nonce,
+                    Err(error) => break Err(error),
+                };
+                if let Ok(message) = ControlMessage::heartbeat(false, &core_session, generation, &nonce)
+                    && send_control(&control, &message).await.is_err()
+                {
+                    break Err(EngineError::Negotiation("local control send failed".into()));
+                }
+            }
+            _ = stats_interval.tick() => {
+                if tcp_session.is_stopped() {
+                    break Ok(());
+                }
+                env.events.stats(
+                    tcp_session.active_streams() as u32,
+                    stats.bytes_in(),
+                    stats.bytes_out(),
+                );
+                env.status.update(|state| {
+                    state.open_requests = tcp_session.open_requests();
+                    state.target_dials = tcp_session.target_dials();
+                });
+            }
+        }
+    };
+    tcp_session.shutdown().await;
+    let _ = send_control(
+        &control,
+        &ControlMessage::close(&core_session, generation).unwrap_or(ControlMessage::Close {
+            v: 1,
+            session: core_session.to_string(),
+            instance: proto::generation_instance(generation).to_string(),
+        }),
+    )
+    .await;
+    let _ = control.close().await;
+    let _ = peer.close().await;
+    close_signal(&mut sig).await;
+    authorizer.invalidate_session(&core_session);
+    capability.invalidate();
+    env.events.state("listening");
+    loop_result
+    }.await;
+    let _ = peer.close().await;
+    close_signal(&mut sig).await;
+    result
+}
+
+async fn run_listener_job(
+    base: crate::ipc::ListenRequest,
+    resolved: ResolvedLocalSpec,
+    cancel: CancellationToken,
+    status: StatusReporter,
+    events: JobEventSender,
+) -> Result<(), EngineError> {
+    let discovery_only = resolved.mode == SignalingMode::Direct && resolved.ice_interface.is_none();
+    if discovery_only {
+        return run_discover_only_listener(base.clone(), resolved, cancel, status, events).await;
+    }
+    let (_local_policy, network_policy) = build_rtc_policy(&resolved)?;
+    let spec = proto::listen_request_to_spec(&base)?;
+    let spec = ListenSpecBuilder::with_ice(spec, resolved.ice.clone())?;
+    let core_service = spec.name.clone();
+    let proto_service = ProtoService::new(core_service.as_str())
+        .map_err(|error| EngineError::Protocol(error.to_string()))?;
+    let target_port = spec.target.port();
+    let proto_port = ProtoPort::new(target_port.get())
+        .map_err(|error| EngineError::Protocol(error.to_string()))?;
+    let mut service_config = ServiceConfig::new(
+        proto_service.clone(),
+        proto_port,
+        match base.mode {
+            crate::ipc::ListenerModeWire::Exclusive => ProtoMode::Exclusive,
+            crate::ipc::ListenerModeWire::Multi => ProtoMode::Multi,
+        },
+    );
+    if matches!(base.mode, crate::ipc::ListenerModeWire::Multi) {
+        service_config.max_clients = base.max_clients.unwrap_or(4) as usize;
+    }
+    let bind = match resolved.mode {
+        SignalingMode::Direct => resolved
+            .bind
+            .as_ref()
+            .ok_or_else(|| EngineError::InvalidRequest("direct listener bind missing".into()))?
+            .socket_addr(),
+        SignalingMode::Mdns => {
+            let interface = resolved.signal_interface.as_ref().ok_or_else(|| {
+                EngineError::LocalPolicyUnsupported("mDNS interface missing".into())
+            })?;
+            let ip = mxcat_local::interface_ipv4(interface.as_str()).map_err(|error| {
+                EngineError::LocalPolicyUnsupported(format!(
+                    "mDNS interface `{}` is not usable: {error}; use explicit direct signaling mode",
+                    interface.as_str()
+                ))
+            })?;
+            let port = resolved.signal_port.map(|port| port.get()).unwrap_or(0);
+            SocketAddr::new(IpAddr::V4(ip), port)
+        }
+        SignalingMode::Matrix => {
+            return Err(EngineError::LocalSignalingUnsupported(
+                "Matrix mode is not a local listener mode".into(),
+            ));
+        }
+    };
+    let (identity, expected) = identity_for(&resolved.identity_dir, LocalRole::Listener)?;
+    let policy = listener_policy(&identity, &expected)?;
+    let mut config = ListenerConfig::new(resolved.identity_dir.as_path(), bind, service_config);
+    config.handshake_limit_ms = LOCAL_HANDSHAKE_TIMEOUT_MS;
+    config.heartbeat_ms = LOCAL_HEARTBEAT_MS;
+    config.lease_timeout_ms = LOCAL_LEASE_TIMEOUT_MS;
+    config.busy_retry_ms = 200;
+    let listener = bind_direct_with_retry(config).await?;
+    let local_addr = listener.local_addr();
+    let instance = listener.instance_id().clone();
+    let generation = derive_generation(&instance)?;
+    let pin = ListenerTargetPin::establish(
+        spec.target.clone(),
+        &OsTargetResolver,
+        generation,
+        &TargetPinConfig::new(),
+    )
+    .map_err(EngineError::Tcp)?;
+    let pinned = pin.pinned().clone();
+    let target_bind = prepare_bind(
+        &core::BindSpec::loopback(None),
+        &[],
+        Some(target_port),
+        &OsInterfaceLookup,
+    )
+    .map_err(EngineError::Tcp)?;
+    #[cfg(target_os = "linux")]
+    let mut advertiser = if resolved.mode == SignalingMode::Mdns {
+        let interface = resolved
+            .signal_interface
+            .as_ref()
+            .ok_or_else(|| EngineError::LocalPolicyUnsupported("mDNS interface missing".into()))?;
+        match start_mdns_advertiser(interface.as_str(), local_addr.port()).await {
+            Ok(advertiser) => Some(advertiser),
+            Err(error) => {
+                listener.shutdown().await;
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    let mut advertiser: Option<()> = if resolved.mode == SignalingMode::Mdns {
+        listener.shutdown().await;
+        return Err(EngineError::LocalSignalingUnsupported(
+            "mDNS discovery is supported only on Linux".into(),
+        ));
+    } else {
+        None
+    };
+    let ice_interface = fallback_ice_interface(&resolved);
+    let signal_interface = resolved
+        .signal_interface
+        .as_ref()
+        .map(|name| name.as_str().to_owned());
+    status.update(|state| {
+        state.signaling_endpoint = Some(local_addr.to_string());
+        state.signaling_port = Some(local_addr.port());
+        state.signal_interface = signal_interface.clone();
+        state.ice_interface = ice_interface.clone();
+    });
+    events.ready(None, None, None);
+    events.state("listening");
+    let mut listener = listener;
+    let session_cancel = cancel.child_token();
+    let tracker = TaskTracker::new();
+    let env = ListenerSessionEnv {
+        core_service: core_service.clone(),
+        expected,
+        policy,
+        generation,
+        pin: pinned,
+        bind: target_bind,
+        network_policy,
+        ice_interface,
+        status: status.clone(),
+        events: events.clone(),
+    };
+    loop {
+        let accepted = tokio::select! {
+            biased;
+            () = cancel.cancelled() => break,
+            result = listener.accept_session() => result,
+        };
+        match accepted {
+            Ok(session) => {
+                let env = env.clone();
+                tracker.spawn(async move {
+                    run_listener_session(session, env).await;
+                });
+            }
+            Err(LocalError::Shutdown) => break,
+            Err(error) => {
+                session_cancel.cancel();
+                return Err(map_local_error(error, "listen"));
+            }
+        }
+    }
+    session_cancel.cancel();
+    listener.shutdown().await;
+    tracker.close();
+    let _ = tokio::time::timeout(Duration::from_secs(2), tracker.wait()).await;
+    #[cfg(target_os = "linux")]
+    if let Some(advertiser) = advertiser.take() {
+        let _ = advertiser.shutdown().await;
+    }
+    status.update(|state| state.sessions = 0);
+    let _ = (identity, spec, instance);
+    Ok(())
+}
+
+struct ListenSpecBuilder;
+impl ListenSpecBuilder {
+    fn with_ice(
+        spec: core::ListenSpec,
+        ice: core::IcePolicy,
+    ) -> Result<core::ListenSpec, EngineError> {
+        spec.with_ice(ice).map_err(EngineError::Core)
+    }
+}
+
+// Connector job and session are implemented below.
+
+struct ConnectorSessionEnv {
+    expected: ExpectedPeerNames,
+    policy: LocalListenerPolicy,
+    connect_bind: core::BindSpec,
+    allowed_sources: Vec<core::SourcePrefix>,
+    offered_port: Option<core::Port>,
+    network_policy: NetworkPolicy,
+    ice_interface: Option<String>,
+    status: StatusReporter,
+    events: JobEventSender,
+    peer_name: String,
+}
+
+struct ConnectorStatusGuard {
+    status: StatusReporter,
+}
+
+impl ConnectorStatusGuard {
+    fn new(status: StatusReporter) -> Self {
+        Self { status }
+    }
+    fn mark_active(&self) {
+        self.status.update(|state| state.sessions = 1);
+    }
+}
+
+impl Drop for ConnectorStatusGuard {
+    fn drop(&mut self) {
+        self.status.update(|state| state.sessions = 0);
+    }
+}
+
+async fn run_connector_session(
+    session: Session,
+    env: ConnectorSessionEnv,
+    cancel: CancellationToken,
+) -> Result<(), EngineError> {
+    let guard = ConnectorStatusGuard::new(env.status.clone());
+    let result = run_connector_session_inner(session, &env, cancel, &guard).await;
+    if let Err(error) = &result {
+        env.status.set_error(error);
+    }
+    result
+}
+
+async fn run_connector_session_inner(
+    session: Session,
+    env: &ConnectorSessionEnv,
+    cancel: CancellationToken,
+    guard: &ConnectorStatusGuard,
+) -> Result<(), EngineError> {
+    let core_session = core_session_id(&session)?;
+    let generation = derive_generation(session.instance_id())?;
+    let rtc_generation = mxcat_rtc::Generation::new(generation.get());
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(LOCAL_HANDSHAKE_TIMEOUT_MS);
+    let peer = create_local_rtc_peer(
+        RtcRole::Connector,
+        &core_session,
+        generation,
+        env.network_policy.clone(),
+    )
+    .await?;
+    let mut sig = Some(session);
+    let result: Result<(), EngineError> = async {
+    let offer = peer.create_offer().await?;
+    {
+        let session = sig
+            .as_mut()
+            .ok_or_else(|| EngineError::Negotiation("local signaling closed".into()))?;
+        send_rtc_description(session, EnvelopeKind::RtcOffer, &offer).await?;
+    }
+    let mut sdp = EnvelopeSdp::new();
+    let mut gathering_complete = false;
+    loop {
+        let session = sig
+            .as_mut()
+            .ok_or_else(|| EngineError::Negotiation("local signaling closed".into()))?;
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                let _ = peer.close().await;
+                close_signal(&mut sig).await;
+                return Ok(());
+            }
+            () = tokio::time::sleep_until(deadline) => {
+                let _ = peer.close().await;
+                close_signal(&mut sig).await;
+                return Err(EngineError::Negotiation("timed out waiting for local RTC answer".into()));
+            }
+            event = peer.next_signaling_event(), if !gathering_complete => {
+                let event = event?;
+                send_peer_event(event, &mut sig, &env.events, generation.get(), &mut gathering_complete).await?;
+            }
+            received = session.recv() => {
+                let envelope = match received {
+                    Ok(envelope) => envelope,
+                    Err(error) => {
+                        let _ = peer.close().await;
+                        return Err(map_local_error(error, "connect"));
+                    }
+                };
+                match envelope.kind {
+                    EnvelopeKind::RtcAnswer => {
+                        let protocol_session = sig.as_ref().expect("session present").session_id().clone();
+                        let sdp_text = sdp.extract(&envelope, &protocol_session).ok_or_else(|| {
+                            EngineError::Protocol("incomplete or invalid local SDP answer".into())
+                        })?;
+                        let expected_fingerprint = first_envelope_fingerprint(&envelope)?;
+                        let remote = mxcat_rtc::RemoteDescription {
+                            version: mxcat_rtc::SIGNAL_VERSION,
+                            generation: rtc_generation,
+                            sdp_type: mxcat_rtc::SdpType::Answer,
+                            sdp: sdp_text,
+                        };
+                        peer.accept_remote_description(&remote, &expected_fingerprint).await?;
+                        break;
+                    }
+                    EnvelopeKind::Ice => {
+                        let candidates = remote_candidates_from_envelope(&envelope, rtc_generation);
+                        apply_remote_candidates(&peer, candidates).await?;
+                    }
+                    EnvelopeKind::IceDone => {}
+                    EnvelopeKind::Cancel | EnvelopeKind::Close => {
+                        let _ = peer.close().await;
+                        close_signal(&mut sig).await;
+                        return Ok(());
+                    }
+                    _ => {
+                        return Err(EngineError::Protocol(
+                            "unexpected local signaling envelope while awaiting answer".into(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    let connected = {
+        let wait = peer.wait_connected();
+        tokio::pin!(wait);
+        loop {
+            let session = sig
+                .as_mut()
+                .ok_or_else(|| EngineError::Negotiation("local signaling closed".into()))?;
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    let _ = peer.close().await;
+                    close_signal(&mut sig).await;
+                    return Ok(());
+                }
+                () = tokio::time::sleep_until(deadline) => {
+                    let _ = peer.close().await;
+                    close_signal(&mut sig).await;
+                    return Err(EngineError::Negotiation("local handshake timed out".into()));
+                }
+                result = &mut wait => break result,
+                event = peer.next_signaling_event(), if !gathering_complete => {
+                    let event = event?;
+                    send_peer_event(event, &mut sig, &env.events, generation.get(), &mut gathering_complete).await?;
+                }
+                received = session.recv() => {
+                    let envelope = match received {
+                        Ok(envelope) => envelope,
+                        Err(error) => {
+                            let _ = peer.close().await;
+                            return Err(map_local_error(error, "connect"));
+                        }
+                    };
+                    match envelope.kind {
+                        EnvelopeKind::Ice => {
+                            let candidates = remote_candidates_from_envelope(&envelope, rtc_generation);
+                            apply_remote_candidates(&peer, candidates).await?;
+                        }
+                        EnvelopeKind::IceDone => {}
+                        EnvelopeKind::Cancel | EnvelopeKind::Close => {
+                            let _ = peer.close().await;
+                            close_signal(&mut sig).await;
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    };
+    connected?;
+    if !peer.fingerprint_verified() {
+        return Err(EngineError::Negotiation(
+            "local remote DTLS fingerprint is not verified".into(),
+        ));
+    }
+    let path = apply_selected_path(&peer, &env.status, env.ice_interface.as_deref()).await?;
+    let mut authorizer = local_authorizer(&env.policy)?;
+    let capability = authorize_local_session(
+        &mut authorizer,
+        sig.as_ref().expect("session present"),
+        &env.expected,
+        &core_session,
+        generation,
+        LocalRole::Connector,
+    )?;
+    let control = {
+        let fut = peer.control_channel();
+        tokio::pin!(fut);
+        loop {
+            let session = sig
+                .as_mut()
+                .ok_or_else(|| EngineError::Negotiation("local signaling closed".into()))?;
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    let _ = peer.close().await;
+                    close_signal(&mut sig).await;
+                    return Ok(());
+                }
+                () = tokio::time::sleep_until(deadline) => {
+                    let _ = peer.close().await;
+                    close_signal(&mut sig).await;
+                    return Err(EngineError::Negotiation("local control channel timed out".into()));
+                }
+                result = &mut fut => break result?,
+                event = peer.next_signaling_event(), if !gathering_complete => {
+                    let event = event?;
+                    send_peer_event(event, &mut sig, &env.events, generation.get(), &mut gathering_complete).await?;
+                }
+                received = session.recv() => {
+                    let envelope = match received {
+                        Ok(envelope) => envelope,
+                        Err(error) => {
+                            let _ = peer.close().await;
+                            return Err(map_local_error(error, "connect"));
+                        }
+                    };
+                    match envelope.kind {
+                        EnvelopeKind::Ice => {
+                            let candidates = remote_candidates_from_envelope(&envelope, rtc_generation);
+                            apply_remote_candidates(&peer, candidates).await?;
+                        }
+                        EnvelopeKind::IceDone | EnvelopeKind::Cancel => {}
+                        EnvelopeKind::Close => {
+                            let _ = peer.close().await;
+                            close_signal(&mut sig).await;
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    };
+    let hello = ControlMessage::hello(
+        &core_session,
+        generation,
+        core::LOCAL_AUTH_METHOD,
+        core::MAX_STREAMS_PER_SESSION as u32,
+        core::INITIAL_RECEIVE_CREDIT_BYTES,
+    )
+    .map_err(|error| EngineError::Protocol(error.to_string()))?;
+    send_control(&control, &hello).await?;
+    loop {
+        let session = sig
+            .as_mut()
+            .ok_or_else(|| EngineError::Negotiation("local signaling closed".into()))?;
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                let _ = control.close().await;
+                let _ = peer.close().await;
+                close_signal(&mut sig).await;
+                return Ok(());
+            }
+            () = tokio::time::sleep_until(deadline) => {
+                let _ = peer.close().await;
+                close_signal(&mut sig).await;
+                return Err(EngineError::Negotiation("timed out waiting for local READY".into()));
+            }
+            event = peer.next_signaling_event(), if !gathering_complete => {
+                let event = event?;
+                send_peer_event(event, &mut sig, &env.events, generation.get(), &mut gathering_complete).await?;
+            }
+            received = session.recv() => {
+                let envelope = match received {
+                    Ok(envelope) => envelope,
+                    Err(error) => {
+                        let _ = peer.close().await;
+                        return Err(map_local_error(error, "connect"));
+                    }
+                };
+                match envelope.kind {
+                    EnvelopeKind::Ice => {
+                        let candidates = remote_candidates_from_envelope(&envelope, rtc_generation);
+                        apply_remote_candidates(&peer, candidates).await?;
+                    }
+                    EnvelopeKind::IceDone | EnvelopeKind::Cancel => {}
+                    EnvelopeKind::Close => {
+                        let _ = control.close().await;
+                        let _ = peer.close().await;
+                        close_signal(&mut sig).await;
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
+            received = control.recv() => {
+                let bytes = match received {
+                    Ok(Some(bytes)) => bytes,
+                    Ok(None) => {
+                        let _ = peer.close().await;
+                        close_signal(&mut sig).await;
+                        return Err(EngineError::Negotiation("local control channel closed before READY".into()));
+                    }
+                    Err(error) => return Err(EngineError::Negotiation(error.to_string())),
+                };
+                let message = ControlMessage::decode(&bytes)
+                    .map_err(|error| EngineError::Protocol(error.to_string()))?;
+                if validate_binding(&message, &core_session, generation).is_err() {
+                    return Err(EngineError::Protocol("local control binding mismatch".into()));
+                }
+                match message {
+                    ControlMessage::Ready { .. } => break,
+                    ControlMessage::Ping { nonce, .. } => {
+                        if let Ok(reply) = ControlMessage::heartbeat(true, &core_session, generation, &nonce) {
+                            let _ = send_control(&control, &reply).await;
+                        }
+                    }
+                    ControlMessage::Close { .. } => {
+                        let _ = peer.close().await;
+                        close_signal(&mut sig).await;
+                        return Ok(());
+                    }
+                    _ => {
+                        return Err(EngineError::Protocol(
+                            "unexpected local control message before READY".into(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    peer.admit_streams().await?;
+    let effective = prepare_bind(
+        &env.connect_bind,
+        &env.allowed_sources,
+        env.offered_port,
+        &OsInterfaceLookup,
+    )
+    .map_err(EngineError::Tcp)?;
+    let bound = bind_tcp_listener(&effective).map_err(EngineError::Tcp)?;
+    let listener = ConnectorListener::from_bound(bound).map_err(EngineError::Tcp)?;
+    let expiry = Arc::new(LocalLeaseGuard::new());
+    let stats = Arc::new(StreamByteStats::default());
+    let transport: Arc<dyn mxcat_tcp::StreamTransport> =
+        Arc::new(RtcStreamTransport::new(peer.clone(), stats.clone()));
+    let options = ConnectorOptions::new(session_config())
+        .with_expiry_guard(Arc::clone(&expiry) as Arc<dyn SessionExpiry>);
+    let tcp_session = Arc::new(
+        ConnectorSession::new(transport, listener, capability.clone(), generation, options)
+            .map_err(|error| EngineError::Negotiation(error.to_string()))?,
+    );
+    let local_addr = tcp_session.local_addr();
+    guard.mark_active();
+    env.status.update(|state| {
+        state.effective_tcp_bind = Some(local_addr.to_string());
+    });
+    env.events.ready(
+        Some(local_addr.to_string()),
+        Some(env.peer_name.clone()),
+        Some(path.clone()),
+    );
+    env.events.state("active");
+    let mut heartbeat = tokio::time::interval(Duration::from_millis(LOCAL_HEARTBEAT_MS));
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut stats_interval = tokio::time::interval(Duration::from_millis(40));
+    stats_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let loop_result: Result<(), EngineError> = loop {
+        let session = sig
+            .as_mut()
+            .ok_or_else(|| EngineError::Negotiation("local signaling closed".into()))?;
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => break Ok(()),
+            event = peer.next_signaling_event(), if !gathering_complete => {
+                let event = match event {
+                    Ok(event) => event,
+                    Err(error) => break Err(error),
+                };
+                if let Err(error) = send_peer_event(event, &mut sig, &env.events, generation.get(), &mut gathering_complete).await {
+                    break Err(error);
+                }
+            }
+            received = session.recv() => {
+                let envelope = match received {
+                    Ok(envelope) => envelope,
+                    Err(error) => break Err(map_local_error(error, "connect")),
+                };
+                match envelope.kind {
+                    EnvelopeKind::Ice => {
+                        let candidates = remote_candidates_from_envelope(&envelope, rtc_generation);
+                        if let Err(error) = apply_remote_candidates(&peer, candidates).await {
+                            break Err(error);
+                        }
+                    }
+                    EnvelopeKind::IceDone | EnvelopeKind::Cancel => {}
+                    EnvelopeKind::Close => break Ok(()),
+                    _ => {}
+                }
+            }
+            received = control.recv() => {
+                let bytes = match received {
+                    Ok(Some(bytes)) => bytes,
+                    Ok(None) => break Ok(()),
+                    Err(error) => break Err(EngineError::Negotiation(error.to_string())),
+                };
+                let message = match ControlMessage::decode(&bytes) {
+                    Ok(message) => message,
+                    Err(error) => break Err(EngineError::Protocol(error.to_string())),
+                };
+                if validate_binding(&message, &core_session, generation).is_err() {
+                    break Err(EngineError::Protocol("local control binding mismatch".into()));
+                }
+                match message {
+                    ControlMessage::Ping { nonce, .. } => {
+                        expiry.refresh();
+                        if let Ok(reply) = ControlMessage::heartbeat(true, &core_session, generation, &nonce) {
+                            let _ = send_control(&control, &reply).await;
+                        }
+                    }
+                    ControlMessage::Pong { .. } => expiry.refresh(),
+                    ControlMessage::Close { .. } => break Ok(()),
+                    _ => break Err(EngineError::Protocol("unexpected local control message".into())),
+                }
+            }
+            _ = heartbeat.tick() => {
+                if expiry.expired() {
+                    break Err(EngineError::Negotiation("local session lease expired".into()));
+                }
+                let nonce = match proto::random_hex_16() {
+                    Ok(nonce) => nonce,
+                    Err(error) => break Err(error),
+                };
+                if let Ok(message) = ControlMessage::heartbeat(false, &core_session, generation, &nonce)
+                    && send_control(&control, &message).await.is_err()
+                {
+                    break Err(EngineError::Negotiation("local control send failed".into()));
+                }
+            }
+            _ = stats_interval.tick() => {
+                if tcp_session.is_stopped() {
+                    break Ok(());
+                }
+                env.events.stats(
+                    tcp_session.active_streams() as u32,
+                    stats.bytes_in(),
+                    stats.bytes_out(),
+                );
+                env.status.update(|state| {
+                    state.accepted = tcp_session.accepted_sources();
+                    state.denied = tcp_session.denied_sources();
+                });
+            }
+        }
+    };
+    tcp_session.shutdown().await;
+    let _ = send_control(
+        &control,
+        &ControlMessage::close(&core_session, generation).unwrap_or(ControlMessage::Close {
+            v: 1,
+            session: core_session.to_string(),
+            instance: proto::generation_instance(generation).to_string(),
+        }),
+    )
+    .await;
+    let _ = control.close().await;
+    let _ = peer.close().await;
+    close_signal(&mut sig).await;
+    authorizer.invalidate_session(&core_session);
+    capability.invalidate();
+    loop_result
+    }.await;
+    let _ = peer.close().await;
+    close_signal(&mut sig).await;
+    result
+}
+
+#[cfg(target_os = "linux")]
+async fn mdns_discover_one(
+    resolved: &ResolvedLocalSpec,
+    service: &core::ServiceName,
+    deadline: tokio::time::Instant,
+) -> Result<mxcat_local::mdns::MdnsMatch, EngineError> {
+    use mxcat_local::mdns::{MdnsDiscoveryConfig, discover_mdns};
+    let interface = resolved
+        .signal_interface
+        .as_ref()
+        .ok_or_else(|| EngineError::LocalPolicyUnsupported("mDNS interface missing".into()))?;
+    let config = MdnsDiscoveryConfig::new(
+        interface.as_str(),
+        resolved.identity_dir.as_path(),
+        ProtoService::new(service.as_str())
+            .map_err(|error| EngineError::Protocol(error.to_string()))?,
+        deadline,
+    );
+    let found = discover_mdns(&config).await.map_err(map_mdns_error)?;
+    if let Some(subnet) = resolved.lab_subnet
+        && !subnet.contains(found.endpoint.ip())
+    {
+        return Err(EngineError::LocalPolicyUnsupported(
+            "resolved mDNS endpoint is outside the configured lab subnet".into(),
+        ));
+    }
+    Ok(found)
+}
+
+async fn connect_with_busy_wait(
+    client: &DirectClient,
+    peer: SocketAddr,
+    service: &ProtoService,
+    startup_deadline: tokio::time::Instant,
+    wait_ms: u64,
+) -> Result<Session, EngineError> {
+    let busy_deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+    let mut endpoint_seen = false;
+    loop {
+        let now = tokio::time::Instant::now();
+        let attempt_deadline = if endpoint_seen {
+            startup_deadline.max(busy_deadline)
+        } else {
+            startup_deadline
+        };
+        if now >= attempt_deadline {
+            if endpoint_seen {
+                return Err(EngineError::Busy("local busy wait budget elapsed".into()));
+            }
+            return Err(EngineError::Core(CoreError::local_discovery_timeout(
+                "local endpoint did not appear before the startup deadline",
+            )));
+        }
+        match client.connect(peer, service, attempt_deadline).await {
+            Ok(session) => return Ok(session),
+            Err(LocalError::Busy { retry_after_ms }) => {
+                endpoint_seen = true;
+                if wait_ms == 0 || tokio::time::Instant::now() >= busy_deadline {
+                    return Err(EngineError::Busy(format!(
+                        "local listener is busy; retry after {retry_after_ms} ms"
+                    )));
+                }
+                let delay = Duration::from_millis(retry_after_ms.max(1))
+                    .min(busy_deadline.saturating_duration_since(tokio::time::Instant::now()));
+                if delay.is_zero() {
+                    return Err(EngineError::Busy("local busy wait budget elapsed".into()));
+                }
+                tokio::time::sleep(delay).await;
+            }
+            Err(error) => return Err(map_local_error(error, "connect")),
+        }
+    }
+}
+
+async fn run_connector_job(
+    base: crate::ipc::ConnectRequest,
+    resolved: ResolvedLocalSpec,
+    cancel: CancellationToken,
+    status: StatusReporter,
+    events: JobEventSender,
+) -> Result<(), EngineError> {
+    let (_local_policy, network_policy) = build_rtc_policy(&resolved)?;
+    let base_spec = proto::connect_request_to_spec(&base)?;
+    let connect_spec = base_spec
+        .clone()
+        .with_ice(resolved.ice.clone())
+        .map_err(EngineError::Core)?;
+    let core_service = connect_spec.name.clone();
+    let proto_service = ProtoService::new(core_service.as_str())
+        .map_err(|error| EngineError::Protocol(error.to_string()))?;
+    let (identity, expected) = identity_for(&resolved.identity_dir, LocalRole::Connector)?;
+    let policy = listener_policy(&identity, &expected)?;
+    let startup = match &resolved.spec {
+        SignalingSpec::Direct(spec) => spec
+            .startup_timeout()
+            .map(|timeout| Duration::from_millis(timeout.as_millis()))
+            .unwrap_or(Duration::from_millis(
+                core::DEFAULT_LOCAL_STARTUP_TIMEOUT.as_millis(),
+            )),
+        SignalingSpec::Mdns(spec) => spec
+            .startup_timeout()
+            .map(|timeout| Duration::from_millis(timeout.as_millis()))
+            .unwrap_or(Duration::from_millis(
+                core::DEFAULT_LOCAL_STARTUP_TIMEOUT.as_millis(),
+            )),
+        SignalingSpec::Matrix(_) => {
+            return Err(EngineError::LocalSignalingUnsupported(
+                "Matrix mode is not a local connector mode".into(),
+            ));
+        }
+    };
+    let startup_deadline = tokio::time::Instant::now() + startup;
+    status.update(|state| {
+        state.signaling_endpoint = resolved
+            .peer
+            .as_ref()
+            .map(|peer| peer.socket_addr().to_string());
+        state.signal_interface = resolved
+            .signal_interface
+            .as_ref()
+            .map(|name| name.as_str().to_owned());
+        state.ice_interface = fallback_ice_interface(&resolved);
+    });
+    events.state("discovering");
+    let client = DirectClient::from_identity_dir(resolved.identity_dir.as_path())
+        .map_err(|error| map_local_error(error, "connect"))?;
+    let session = match resolved.mode {
+        SignalingMode::Direct => {
+            let peer = resolved
+                .peer
+                .as_ref()
+                .ok_or_else(|| EngineError::InvalidRequest("direct peer endpoint missing".into()))?
+                .socket_addr();
+            connect_with_busy_wait(
+                &client,
+                peer,
+                &proto_service,
+                startup_deadline,
+                base.wait_ms,
+            )
+            .await?
+        }
+        SignalingMode::Mdns => {
+            #[cfg(target_os = "linux")]
+            {
+                let found = mdns_discover_one(&resolved, &core_service, startup_deadline).await?;
+                status.update(|state| {
+                    state.signaling_endpoint = Some(found.endpoint.to_string());
+                    state.signaling_port = Some(found.endpoint.port());
+                });
+                let session = connect_with_busy_wait(
+                    &client,
+                    found.endpoint,
+                    &proto_service,
+                    startup_deadline,
+                    base.wait_ms,
+                )
+                .await?;
+                if session.instance_id() != &found.offer.instance {
+                    let _ = session.close().await;
+                    return Err(EngineError::Negotiation(
+                        "mDNS listener generation changed after discovery; retry discovery".into(),
+                    ));
+                }
+                session
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                return Err(EngineError::LocalSignalingUnsupported(
+                    "mDNS discovery is supported only on Linux".into(),
+                ));
+            }
+        }
+        SignalingMode::Matrix => {
+            return Err(EngineError::LocalSignalingUnsupported(
+                "Matrix mode is not a local connector mode".into(),
+            ));
+        }
+    };
+    let _instance = session.instance_id().clone();
+    let peer_name = session.peer().name.clone();
+    let offered_port = session
+        .port()
+        .map(|port| core::Port::new(port.get()))
+        .transpose()
+        .map_err(EngineError::Core)?;
+    status.update(|state| {
+        let endpoint = resolved
+            .peer
+            .as_ref()
+            .map(|peer| peer.socket_addr().to_string());
+        if state.signaling_endpoint.is_none() {
+            state.signaling_endpoint = endpoint;
+        }
+        state.signaling_port = state
+            .signaling_endpoint
+            .as_ref()
+            .and_then(|endpoint| endpoint.parse::<SocketAddr>().ok())
+            .map(|addr| addr.port());
+    });
+    let env = ConnectorSessionEnv {
+        expected,
+        policy,
+        connect_bind: connect_spec.bind.clone(),
+        allowed_sources: connect_spec.allowed_sources.clone(),
+        offered_port,
+        network_policy,
+        ice_interface: fallback_ice_interface(&resolved),
+        status,
+        events,
+        peer_name,
+    };
+    let _ = identity;
+    run_connector_session(session, env, cancel).await
+}
+
+pub(crate) async fn handle_discover(
+    _ctx: &EngineContext,
+    request: LocalEngineRequest,
+) -> Result<IpcResult, IpcError> {
+    let LocalEngineRequest::Discover { name, signaling } = request;
+    let service = core::ServiceName::new(&name).map_err(|error| IpcError::from_core(&error))?;
+    let resolved = resolve_local_discover(
+        &name,
+        &signaling,
+        &crate::ipc::IcePolicyWire {
+            no_stun: true,
+            turn: crate::ipc::TurnModeWire::Off,
+            relay_only: false,
+            ..crate::ipc::IcePolicyWire::default()
+        },
+    )?;
+    let proto_service = ProtoService::new(service.as_str()).map_err(|error| {
+        IpcError::new(
+            "PROTOCOL_ERROR",
+            error.to_string(),
+            core::ExitStatus::InvalidInput,
+            false,
+        )
+    })?;
+    let startup = match &resolved.spec {
+        SignalingSpec::Direct(spec) => spec
+            .startup_timeout()
+            .map(|timeout| Duration::from_millis(timeout.as_millis()))
+            .unwrap_or(Duration::from_millis(
+                core::DEFAULT_LOCAL_STARTUP_TIMEOUT.as_millis(),
+            )),
+        SignalingSpec::Mdns(spec) => spec
+            .startup_timeout()
+            .map(|timeout| Duration::from_millis(timeout.as_millis()))
+            .unwrap_or(Duration::from_millis(
+                core::DEFAULT_LOCAL_STARTUP_TIMEOUT.as_millis(),
+            )),
+        SignalingSpec::Matrix(_) => {
+            return Err(unsupported_ipc_error());
+        }
+    };
+    let deadline = tokio::time::Instant::now() + startup;
+    let client = DirectClient::from_identity_dir(resolved.identity_dir.as_path())
+        .map_err(|error| map_local_error(error, "discover").to_ipc_error())?;
+    let offer = match resolved.mode {
+        SignalingMode::Direct => {
+            let peer = resolved
+                .peer
+                .as_ref()
+                .ok_or_else(|| {
+                    EngineError::InvalidRequest("direct peer endpoint missing".into())
+                        .to_ipc_error()
+                })?
+                .socket_addr();
+            let offer = client
+                .discover(peer, &proto_service, deadline)
+                .await
+                .map_err(|error| map_local_error(error, "discover").to_ipc_error())?;
+            let listener_name = resolved
+                .identity_dir
+                .as_path()
+                .join(core::LOCAL_PEER_NAME_FILE);
+            let listener_name = std::fs::read_to_string(listener_name)
+                .ok()
+                .and_then(|text| text.lines().next().map(str::to_owned))
+                .unwrap_or_else(|| "local-listener".into());
+            (offer, listener_name, peer)
+        }
+        SignalingMode::Mdns => {
+            #[cfg(target_os = "linux")]
+            {
+                let found = mdns_discover_one(&resolved, &service, deadline)
+                    .await
+                    .map_err(|error| error.to_ipc_error())?;
+                (found.offer, found.peer.name, found.endpoint)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                return Err(EngineError::LocalSignalingUnsupported(
+                    "mDNS discovery is supported only on Linux".into(),
+                )
+                .to_ipc_error());
+            }
+        }
+        SignalingMode::Matrix => return Err(unsupported_ipc_error()),
+    };
+    let (offer, listener_name, endpoint) = offer;
+    let _ = endpoint;
+    Ok(IpcResult::Discovered {
+        services: vec![IpcDiscoveryOffer {
+            service: offer.service.as_str().to_owned(),
+            device: listener_name,
+            port: offer.port.get(),
+            mode: match offer.mode {
+                ProtoMode::Exclusive => "exclusive".to_owned(),
+                ProtoMode::Multi => "multi".to_owned(),
+            },
+            availability: match offer.availability {
+                Availability::Available => "available".to_owned(),
+                Availability::Busy => "busy".to_owned(),
+            },
+        }],
+    })
+}
+
+pub(crate) async fn run_job(
+    ctx: &EngineContext,
+    job: JobContext,
+    spec: LocalJobSpec,
+    cancel: CancellationToken,
+    events: JobEventSender,
+) -> Result<(), IpcError> {
+    let status = StatusReporter::new(events.clone(), spec.mode()?);
+    let result = match spec {
+        LocalJobSpec::Listen(request) => {
+            check_existing_policy(ctx, &request.name).map_err(|error| {
+                status.set_error(&error);
+                error.to_ipc_error()
+            })?;
+            let (base, resolved) = resolve_local_listen(&request)?;
+            let mode = resolved.mode;
+            let result = run_listener_job(base, resolved, cancel, status.clone(), events).await;
+            if let Err(error) = &result {
+                status.set_error(error);
+            }
+            result.map_err(|error| error.to_ipc_error()).map(|()| {
+                let _ = mode;
+            })
+        }
+        LocalJobSpec::Connect(request) => {
+            let (base, resolved) = resolve_local_connect(&request)?;
+            let result = run_connector_job(base, resolved, cancel, status.clone(), events).await;
+            if let Err(error) = &result {
+                status.set_error(error);
+            }
+            result.map_err(|error| error.to_ipc_error())
+        }
+    };
+    let _ = job;
+    result
+}
+
+fn check_existing_policy(ctx: &EngineContext, service: &str) -> Result<(), EngineError> {
+    let policies = ctx
+        .store
+        .load_service_policies()
+        .map_err(EngineError::Storage)?;
+    if let Some(record) = policies
+        .policies
+        .iter()
+        .find(|record| record.service == service)
+    {
+        return Err(EngineError::LocalPolicyUnsupported(format!(
+            "service `{service}` has an existing Matrix policy `{}`; local signaling does not substitute or weaken it and requires a separate local profile",
+            record.required_method
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mdns_errors_map_to_typed_policy_and_ambiguity_errors() {
+        #[cfg(target_os = "linux")]
+        {
+            use mxcat_local::mdns::MdnsError;
+            let scope = map_mdns_error(MdnsError::ScopeUnavailable);
+            let ipc = scope.to_ipc_error();
+            assert_eq!(ipc.code, "LOCAL_POLICY_UNSUPPORTED");
+            assert!(ipc.message.contains("direct"));
+
+            let ambiguous = map_mdns_error(MdnsError::Ambiguous);
+            let ipc = ambiguous.to_ipc_error();
+            assert_eq!(ipc.code, "AMBIGUOUS");
+            assert_eq!(ipc.exit_status, core::ExitStatus::Ambiguous.code());
+
+            let none = map_mdns_error(MdnsError::NoTrustedListener);
+            let ipc = none.to_ipc_error();
+            assert_eq!(ipc.code, "NO_RESPONSE");
+            assert_eq!(ipc.exit_status, core::ExitStatus::NoResponse.code());
+
+            let invalid = map_mdns_error(MdnsError::InvalidMetadata);
+            assert_eq!(invalid.to_ipc_error().code, "PROTOCOL_ERROR");
+        }
+    }
+
+    #[test]
+    fn local_error_mapping_uses_typed_policy_ice_and_auth_codes() {
+        let refused = map_local_error(
+            LocalError::Refused {
+                reason: RefusalReason::Unsupported,
+                retry_after_ms: None,
+            },
+            "connect",
+        );
+        assert_eq!(refused.to_ipc_error().code, "ICE_INTERFACE_REQUIRED");
+        let timeout = map_local_error(LocalError::Timeout("startup"), "connect");
+        assert_eq!(timeout.to_ipc_error().code, "NO_RESPONSE");
+        let ambiguous = map_local_error(LocalError::Ambiguous, "mdns");
+        assert_eq!(ambiguous.to_ipc_error().code, "AMBIGUOUS");
+        let auth = map_local_error(LocalError::PeerRejected("SAN"), "connect");
+        assert_eq!(auth.to_ipc_error().code, "AUTH_DENIED");
+    }
+}

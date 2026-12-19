@@ -16,6 +16,7 @@
 //! exactly once.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -140,6 +141,42 @@ pub enum SessionStopReason {
     ListenerError,
     /// The stream transport ended or failed.
     TransportClosed,
+}
+
+/// Additive per-session TCP admission/dial counters used by local status.
+#[derive(Debug, Default)]
+pub(crate) struct SessionCounters {
+    accepted: AtomicU64,
+    denied: AtomicU64,
+    open_requests: AtomicU64,
+    target_dials: AtomicU64,
+}
+
+impl SessionCounters {
+    pub(crate) fn accepted(&self) -> u64 {
+        self.accepted.load(Ordering::Relaxed)
+    }
+    pub(crate) fn denied(&self) -> u64 {
+        self.denied.load(Ordering::Relaxed)
+    }
+    pub(crate) fn open_requests(&self) -> u64 {
+        self.open_requests.load(Ordering::Relaxed)
+    }
+    pub(crate) fn target_dials(&self) -> u64 {
+        self.target_dials.load(Ordering::Relaxed)
+    }
+    pub(crate) fn inc_accepted(&self) {
+        self.accepted.fetch_add(1, Ordering::Relaxed);
+    }
+    pub(crate) fn inc_denied(&self) {
+        self.denied.fetch_add(1, Ordering::Relaxed);
+    }
+    pub(crate) fn inc_open_requests(&self) {
+        self.open_requests.fetch_add(1, Ordering::Relaxed);
+    }
+    pub(crate) fn inc_target_dials(&self) {
+        self.target_dials.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Session-layer integration error.

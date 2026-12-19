@@ -117,6 +117,25 @@ impl mxcat_rtc::TurnCredentialProvider for ManagedTurnProvider {
 /// Boxed RTC future.
 pub type RtcFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, EngineError>> + Send + 'a>>;
 
+/// Safe selected candidate-pair evidence for owner-only local diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectedPathEvidence {
+    /// Candidate type label for the selected local candidate.
+    pub local_type: Option<String>,
+    /// Candidate type label for the selected remote candidate.
+    pub remote_type: Option<String>,
+    /// Local interface name selected by policy.
+    pub local_interface: Option<String>,
+    /// Local candidate address (owner-only).
+    pub local_address: Option<String>,
+    /// Remote candidate address (owner-only).
+    pub remote_address: Option<String>,
+    /// Local candidate protocol.
+    pub local_protocol: Option<String>,
+    /// Remote candidate protocol.
+    pub remote_protocol: Option<String>,
+}
+
 /// Endpoint role for one WebRTC session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RtcRole {
@@ -203,6 +222,11 @@ pub trait RtcPeer: Send + Sync {
 
     /// Selected path classification (`direct`, `relay` or `unknown`).
     fn path_kind<'a>(&'a self) -> RtcFuture<'a, String>;
+
+    /// Selected candidate-pair evidence for owner-only local status.
+    fn selected_path_evidence<'a>(&'a self) -> RtcFuture<'a, Option<SelectedPathEvidence>> {
+        Box::pin(async { Ok(None) })
+    }
 
     /// Refresh TURN credentials before future ICE allocations.
     ///
@@ -518,6 +542,30 @@ mod webrtc_impl {
             RtcError::NetworkDisclosureRequired => EngineError::NetworkDisclosureRequired(
                 "STUN/TURN network disclosure confirmation is required before gathering".into(),
             ),
+            RtcError::LocalPolicy(violation) => {
+                EngineError::LocalPolicyViolation(violation.to_string())
+            }
+            RtcError::LocalPolicyUnsupported(detail) => EngineError::LocalPolicyUnsupported(detail),
+            RtcError::Policy(error) => {
+                use mxcat_rtc::PolicyError;
+                match error {
+                    PolicyError::LocalRequiresHostOnly
+                    | PolicyError::LocalLoopbackRequiresTestMode(_)
+                    | PolicyError::LocalLoopbackCandidateNotAllowed
+                    | PolicyError::LocalLoopbackTestRequiresLoopback(_)
+                    | PolicyError::LocalInterfaceAddressDenied(_)
+                    | PolicyError::LocalInterfaceNameInvalid
+                    | PolicyError::InvalidSubnet(_, _)
+                    | PolicyError::LocalSubnetsEmpty
+                    | PolicyError::RemoteSubnetsEmpty
+                    | PolicyError::LocalSubnetFamilyMismatch(_, _)
+                    | PolicyError::LocalInterfaceNotInSubnets(_)
+                    | PolicyError::LocalFamilyUnsupported { .. } => {
+                        EngineError::LocalPolicyUnsupported(error.to_string())
+                    }
+                    other => EngineError::Negotiation(other.to_string()),
+                }
+            }
             RtcError::BackendUnavailable => {
                 EngineError::BackendUnavailable("WebRTC backend is unavailable".into())
             }
@@ -675,6 +723,32 @@ mod webrtc_impl {
                     PathKind::Unknown => "unknown",
                 };
                 Ok(value.to_owned())
+            })
+        }
+
+        fn selected_path_evidence<'a>(
+            &'a self,
+        ) -> RtcFuture<'a, Option<super::super::rtc::SelectedPathEvidence>> {
+            Box::pin(async move {
+                let stats = self.session.path_stats().await.map_err(map_rtc_error)?;
+                let kind = |value: Option<mxcat_rtc::CandidateKind>| {
+                    value.map(|value| match value {
+                        mxcat_rtc::CandidateKind::Host => "host".to_owned(),
+                        mxcat_rtc::CandidateKind::ServerReflexive => "srflx".to_owned(),
+                        mxcat_rtc::CandidateKind::PeerReflexive => "prflx".to_owned(),
+                        mxcat_rtc::CandidateKind::Relay => "relay".to_owned(),
+                        mxcat_rtc::CandidateKind::Unknown => "unknown".to_owned(),
+                    })
+                };
+                Ok(Some(super::super::rtc::SelectedPathEvidence {
+                    local_type: kind(stats.local_candidate_type),
+                    remote_type: kind(stats.remote_candidate_type),
+                    local_interface: stats.local_interface,
+                    local_address: stats.local_address,
+                    remote_address: stats.remote_address,
+                    local_protocol: stats.local_protocol,
+                    remote_protocol: stats.remote_protocol,
+                }))
             })
         }
 

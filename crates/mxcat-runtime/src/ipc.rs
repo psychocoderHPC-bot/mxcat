@@ -27,6 +27,9 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::local_signaling::{
+    LocalConnectRequest, LocalListenRequest, LocalSignalingSpecWire, validate_local_discover,
+};
 use crate::store::{SecretText, StoreError};
 
 pub use mxcat_protocol::MAX_IPC_FRAME_BYTES;
@@ -629,6 +632,23 @@ pub enum IpcRequest {
         /// Connector specification.
         job: ConnectRequest,
     },
+    /// Discover one exact service through explicit local signaling.
+    LocalDiscover {
+        /// Exact service name.
+        name: String,
+        /// Explicit direct or mDNS signaling specification.
+        signaling: LocalSignalingSpecWire,
+    },
+    /// Register a persistent explicit local listener job.
+    LocalListen {
+        /// Local listener specification.
+        job: LocalListenRequest,
+    },
+    /// Register a foreground explicit local connector job.
+    LocalConnect {
+        /// Local connector specification.
+        job: LocalConnectRequest,
+    },
     /// Show job status.
     Status {
         /// Optional exact job filter.
@@ -706,6 +726,10 @@ impl IpcRequest {
                 FEATURE_FORWARDING_V1.to_owned(),
                 FEATURE_AUTHZ_DEVICE_V1.to_owned(),
             ],
+            Self::LocalListen { .. } | Self::LocalConnect { .. } => {
+                vec![FEATURE_FORWARDING_V1.to_owned()]
+            }
+            Self::LocalDiscover { .. } => Vec::new(),
             Self::ApproverAdd { .. }
             | Self::ApproverList
             | Self::ApproverRemove { .. }
@@ -783,6 +807,9 @@ impl IpcRequest {
             }
             Self::Listen { job } => job.validate()?,
             Self::Connect { job } => job.validate()?,
+            Self::LocalDiscover { name, signaling } => validate_local_discover(name, signaling)?,
+            Self::LocalListen { job } => job.validate()?,
+            Self::LocalConnect { job } => job.validate()?,
             Self::Status { job } => {
                 if let Some(job) = job {
                     validate_job_id(job)?;
@@ -1289,6 +1316,60 @@ pub struct JobInfo {
     /// Observed local ICE candidates; network details are owner-connection only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub observed_candidates: Vec<ObservedCandidateInfo>,
+    /// Signaling backend for explicit local jobs (`direct` or `mdns`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    /// Authenticated principal kind (`local`); Matrix jobs omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal_kind: Option<String>,
+    /// Bound or peer signaling endpoint; owner-connection only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signaling_endpoint: Option<String>,
+    /// Signaling port without address details.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signaling_port: Option<u16>,
+    /// Selected multicast interface for mDNS jobs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_interface: Option<String>,
+    /// Selected ICE interfaces.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ice_interfaces: Vec<String>,
+    /// Selected ICE pair local candidate type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_pair_local_type: Option<String>,
+    /// Selected ICE pair remote candidate type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_pair_remote_type: Option<String>,
+    /// Selected ICE pair local interface.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_pair_local_interface: Option<String>,
+    /// Selected ICE pair local address; owner-connection only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_pair_local_address: Option<String>,
+    /// Selected ICE pair remote address; owner-connection only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_pair_remote_address: Option<String>,
+    /// Effective downstream TCP bind address; owner-connection only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_tcp_bind: Option<String>,
+    /// Active local sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sessions: Option<u32>,
+    /// Accepted local sessions or accepted local TCP sources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted: Option<u64>,
+    /// Denied local sessions or denied local TCP sources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub denied: Option<u64>,
+    /// Listener OPEN requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_requests: Option<u64>,
+    /// Listener target dial attempts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_dials: Option<u64>,
+    /// Stable local error code, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_code: Option<String>,
 }
 
 /// One SAS emoji symbol in a verification prompt result.
