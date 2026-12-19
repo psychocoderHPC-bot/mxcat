@@ -51,10 +51,10 @@ pub use auth_refresh::{
 pub use backend::{
     BackendFuture, DirectoryDevice, InboundEnrollment, InboundEvent, InboundProtocol,
     InstalledSession, LoginConfirmation, LoginPollOutcome, LoginStart, LoginStartRequest,
-    MatrixBackend, OwnIdentity, ProductionMatrixBackend, RefreshOutcome, RestoreSessionRequest,
-    SasEmojiPrompt, SasPrompt, SessionGeneration, SharedBackend, TurnCredentialsLease,
-    VerificationCancelKind, VerificationFailure, VerificationFailureKind, VerificationOutcome,
-    VerificationSnapshot, VerificationStatus,
+    MatrixBackend, OwnIdentity, ProductionMatrixBackend, RefreshOutcome, RestoreOutcome,
+    RestoreSessionRequest, SasEmojiPrompt, SasPrompt, SessionGeneration, SharedBackend,
+    TurnCredentialsLease, VerificationCancelKind, VerificationFailure, VerificationFailureKind,
+    VerificationOutcome, VerificationSnapshot, VerificationStatus,
 };
 pub use control::{ControlError, ControlMessage};
 pub use rtc::{
@@ -594,6 +594,10 @@ pub struct EngineInner {
     pub(crate) auth: Arc<Mutex<AuthState>>,
     pub(crate) approval_gate: Arc<approval::ApprovalGate>,
     pub(crate) login: tokio::sync::Mutex<Option<login::PendingLogin>>,
+    /// Serializes login start's old-flow cancel, backend start and runtime
+    /// pending installation so concurrent starts cannot pair runtime and
+    /// backend flows from different requests.
+    pub(crate) login_start_lock: tokio::sync::Mutex<()>,
     pub(crate) shutdown_token: CancellationToken,
     actor_tx: Mutex<Option<mpsc::Sender<actor::ActorMsg>>>,
     actor_task: Mutex<Option<JoinHandle<()>>>,
@@ -694,6 +698,41 @@ pub(crate) fn credential_snapshot_unchanged(
         },
         None => true,
     }
+}
+
+/// Validate credentials rotated by a restore-time OAuth refresh before they
+/// are persisted and installed under the credential lock.
+pub(crate) fn prepare_refreshed_restore_credentials(
+    inner: &EngineInner,
+    original: &StoredCredentials,
+    mut refreshed: StoredCredentials,
+    session: Option<&backend::InstalledSession>,
+    now_ms: u64,
+) -> Result<StoredCredentials, EngineError> {
+    let Some(session) = session else {
+        return Err(EngineError::LoginRequired(
+            "restored session refresh had no installed backend session; login required".into(),
+        ));
+    };
+    if refreshed.user_id != original.user_id
+        || refreshed.device_id != original.device_id
+        || refreshed.homeserver.trim_end_matches('/') != original.homeserver.trim_end_matches('/')
+        || !refreshed.has_oauth_session()
+    {
+        return Err(EngineError::LoginAccountMismatch(
+            "restored session refresh changed account, device or homeserver; login required".into(),
+        ));
+    }
+    if session.identity.user_id != refreshed.user_id
+        || session.identity.device_id != refreshed.device_id
+    {
+        return Err(EngineError::LoginAccountMismatch(
+            "restored session refresh does not match the installed backend session".into(),
+        ));
+    }
+    inner.stamp_credentials_expiry(&mut refreshed, now_ms);
+    refreshed.validate().map_err(EngineError::Storage)?;
+    Ok(refreshed)
 }
 
 impl EngineInner {
@@ -833,7 +872,13 @@ impl EngineInner {
         store: &dyn StateStore,
         expected: Option<auth_refresh::CredentialFingerprint>,
     ) -> Result<(), EngineError> {
-        if let Some(expected) = expected {
+        // A locked store cannot decrypt credentials to expose their generation,
+        // but unlinking `credentials.enc` needs no key and no new credentials
+        // can be written while locked. Never treat locked as absent here.
+        let locked = store.is_locked();
+        if let Some(expected) = expected
+            && !locked
+        {
             match store.load_credentials() {
                 Ok(Some(current)) if auth_refresh::credential_fingerprint(&current) != expected => {
                     return Ok(());
@@ -844,6 +889,7 @@ impl EngineInner {
         }
         if let Err(error) = store.delete_credentials() {
             if let Some(expected) = expected
+                && !locked
                 && let Ok(Some(current)) = store.load_credentials()
                 && auth_refresh::credential_fingerprint(&current) != expected
             {
@@ -1156,6 +1202,7 @@ impl RuntimeEngine {
                 auth: Arc::new(Mutex::new(AuthState::new())),
                 approval_gate: Arc::new(approval::ApprovalGate::new()),
                 login: tokio::sync::Mutex::new(None),
+                login_start_lock: tokio::sync::Mutex::new(()),
                 shutdown_token: CancellationToken::new(),
                 actor_tx: Mutex::new(None),
                 actor_task: Mutex::new(None),
@@ -1440,26 +1487,69 @@ impl EngineHandler for RuntimeEngine {
                         return Err(error.to_ipc_error());
                     }
                 }
+                let original_credentials = credentials.clone();
+                let now = self.inner.now_ms();
                 let request = RestoreSessionRequest {
                     credentials,
                     state_dir: None,
                     passphrase: None,
-                    now_ms: self.inner.now_ms(),
+                    now_ms: now,
                 };
-                match self.inner.backend.restore_session(request).await {
-                    Ok(Some(session)) => {
-                        let (accepted, has_credentials) = {
-                            let _credential = self.inner.credential_lock.lock().await;
-                            let _operation = self.inner.approval_gate.lock_raw().await;
-                            let mut auth = self.inner.auth.lock().expect("auth mutex poisoned");
-                            let live_matches = self
-                                .inner
-                                .backend
-                                .live_session()
-                                .is_some_and(|live| live.matches(&session));
-                            if credential_snapshot_unchanged(&auth, store.as_deref(), &snapshot)
-                                && live_matches
-                            {
+                let restored = match self.inner.backend.restore_session(request).await {
+                    Ok(restored) => restored,
+                    Err(error) => {
+                        tracing::debug!(%error, "stored Matrix session not attached during restore");
+                        RestoreOutcome::empty()
+                    }
+                };
+                let RestoreOutcome {
+                    session: restored_session,
+                    refreshed_credentials,
+                } = restored;
+                if let Some(session) = restored_session {
+                    let mut persistence_error: Option<EngineError> = None;
+                    let (accepted, has_credentials) = {
+                        let _credential = self.inner.credential_lock.lock().await;
+                        let _operation = self.inner.approval_gate.lock_raw().await;
+                        let mut auth = self.inner.auth.lock().expect("auth mutex poisoned");
+                        let live_matches = self
+                            .inner
+                            .backend
+                            .live_session()
+                            .is_some_and(|live| live.matches(&session));
+                        if credential_snapshot_unchanged(&auth, store.as_deref(), &snapshot)
+                            && live_matches
+                        {
+                            if let Some(refreshed) = refreshed_credentials {
+                                match prepare_refreshed_restore_credentials(
+                                    &self.inner,
+                                    &original_credentials,
+                                    refreshed,
+                                    Some(&session),
+                                    now,
+                                ) {
+                                    Ok(prepared) => {
+                                        if let Some(store_ref) = store.as_deref() {
+                                            if let Err(error) =
+                                                store_ref.save_credentials(&prepared)
+                                            {
+                                                persistence_error =
+                                                    Some(EngineError::Storage(error));
+                                            } else {
+                                                auth.credentials = Some(prepared);
+                                            }
+                                        } else {
+                                            persistence_error = Some(EngineError::Storage(
+                                                StoreError::InvalidMetadata(
+                                                    "profile store unavailable",
+                                                ),
+                                            ));
+                                        }
+                                    }
+                                    Err(error) => persistence_error = Some(error),
+                                }
+                            }
+                            if persistence_error.is_none() {
                                 auth.own_identity = Some(session.identity.clone());
                                 auth.own_session_generation = Some(session.generation);
                                 // Accepting the restored install advances the
@@ -1469,29 +1559,35 @@ impl EngineHandler for RuntimeEngine {
                                 auth.bump_credentials_epoch();
                                 (true, auth.credentials.is_some())
                             } else {
-                                if auth.credentials.is_none() {
-                                    self.inner.revoke_refresh_owner();
-                                }
                                 (false, auth.credentials.is_some())
                             }
-                        };
-                        if !accepted {
-                            let _ = self.inner.backend.discard_session(&session).await;
-                            let error = if has_credentials {
-                                EngineError::Busy(
-                                    "session state changed during restore; retry".into(),
-                                )
-                            } else {
-                                EngineError::LoginRequired(
-                                    "session state changed during restore; login required".into(),
-                                )
-                            };
-                            return Err(error.to_ipc_error());
+                        } else {
+                            if auth.credentials.is_none() {
+                                self.inner.revoke_refresh_owner();
+                            }
+                            (false, auth.credentials.is_some())
                         }
+                    };
+                    if let Some(error) = persistence_error {
+                        let _ = self.inner.backend.logout_session(&session).await;
+                        if let Some(store_ref) = store.as_deref() {
+                            let _ = self
+                                .inner
+                                .clear_session_if_unchanged(store_ref, &snapshot)
+                                .await;
+                        }
+                        return Err(error.to_ipc_error());
                     }
-                    Ok(None) => {}
-                    Err(error) => {
-                        tracing::debug!(%error, "stored Matrix session not attached during restore");
+                    if !accepted {
+                        let _ = self.inner.backend.discard_session(&session).await;
+                        let error = if has_credentials {
+                            EngineError::Busy("session state changed during restore; retry".into())
+                        } else {
+                            EngineError::LoginRequired(
+                                "session state changed during restore; login required".into(),
+                            )
+                        };
+                        return Err(error.to_ipc_error());
                     }
                 }
             }
