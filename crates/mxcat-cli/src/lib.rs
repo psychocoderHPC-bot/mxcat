@@ -25,7 +25,7 @@ pub const BINARY_NAME: &str = "mxcat";
 pub use args::Cli;
 pub use cli::{
     Action, ApproverAction, BindSpec, CliError, ConnectJob, DEFAULT_STARTUP_TIMEOUT_MS,
-    DiscoverSpec, DurationMs, ICE_INTERFACE_REQUIRED, IceFamily, IcePolicy,
+    DiscoverSpec, DurationMs, ICE_INTERFACE_REQUIRED, INVALID_SPEC, IceFamily, IcePolicy,
     LOCAL_POLICY_UNSUPPORTED, LOCAL_SIGNALING_UNSUPPORTED, ListenerJob, ListenerMode, LogConfig,
     LogLevel, LoginSpec, MAX_STARTUP_TIMEOUT_MS, MIN_STARTUP_TIMEOUT_MS, ParseError,
     ParsedInvocation, ServiceName, Shell, SignalingConfig, SignalingMode, SourcePrefix,

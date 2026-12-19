@@ -32,6 +32,8 @@ pub const SOURCE_POLICY_REQUIRED: &str = "SOURCE_POLICY_REQUIRED";
 pub const INVALID_ARGUMENT: &str = "INVALID_ARGUMENT";
 /// Stable error code for a malformed or out-of-range duration.
 pub const INVALID_DURATION: &str = "INVALID_DURATION";
+/// Stable error code for a local signaling specification rejected as unsupported.
+pub const INVALID_SPEC: &str = "INVALID_SPEC";
 /// Stable error code for local signaling policy rejection or substitution.
 pub const LOCAL_POLICY_UNSUPPORTED: &str = "LOCAL_POLICY_UNSUPPORTED";
 /// Stable error code when this binary lacks the local-signaling feature.
@@ -142,15 +144,6 @@ impl SignalingConfig {
     #[must_use]
     pub const fn is_local(&self) -> bool {
         self.mode.is_local()
-    }
-
-    /// Whether a canonical direct signaling bind requests a harness-assigned port.
-    #[must_use]
-    pub fn signal_bind_is_zero_port(&self) -> bool {
-        self.signal_bind
-            .as_deref()
-            .and_then(|value| value.rsplit_once(':'))
-            .is_some_and(|(_, port)| port == "0")
     }
 }
 
@@ -1511,6 +1504,12 @@ fn parse_signal_bind(raw: &str) -> Result<String, CliError> {
             format!("signal bind {raw:?} requires an explicit :PORT"),
         )
     })?;
+    if port == 0 {
+        return Err(CliError::new(
+            INVALID_SPEC,
+            "signal bind port 0 is reserved for the daemon test harness and is not accepted by the production CLI; use an explicit nonzero port",
+        ));
+    }
     let ip = match host {
         ParsedHost::Ip(ip) => normalize_ip(ip),
         ParsedHost::Dns(_) => {

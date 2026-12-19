@@ -12,8 +12,8 @@ use std::fs;
 use common::{TestEnv, output_text};
 use mxcat_cli::cli::{
     Action, DEFAULT_STARTUP_TIMEOUT_MS, DurationMs, INVALID_ARGUMENT, INVALID_DURATION,
-    INVALID_ENDPOINT, LOCAL_POLICY_UNSUPPORTED, ParseError, ParsedInvocation, Shell, SignalingMode,
-    TurnMode, parse_invocation_from,
+    INVALID_ENDPOINT, INVALID_SPEC, LOCAL_POLICY_UNSUPPORTED, ParseError, ParsedInvocation, Shell,
+    SignalingMode, TurnMode, parse_invocation_from,
 };
 use mxcat_cli::config::{ResolvedInvocation, resolve_invocation_with_env};
 use mxcat_cli::output::{
@@ -409,6 +409,19 @@ fn local_signaling_rejects_invalid_combinations_before_daemon() {
     ] {
         assert_validation_error(&args, INVALID_ENDPOINT, 2);
     }
+    let zero_port_bind = vec![
+        "listen",
+        "foo",
+        "-p",
+        "18080",
+        "--signaling",
+        "direct",
+        "--signal-bind",
+        "127.0.0.1:0",
+        "--identity-dir",
+        "/tmp/id",
+    ];
+    assert_validation_error(&zero_port_bind, INVALID_SPEC, 2);
     for args in [
         vec![
             "discover",
@@ -1056,6 +1069,26 @@ mod local_on {
         features: Vec<&'static str>,
         status_job: Option<JobInfo>,
     ) -> (ServerState, JoinHandle<()>) {
+        spawn_fake_server_inner(rt, env, profile, features, status_job, false)
+    }
+
+    fn spawn_fake_server_closing_first(
+        rt: &tokio::runtime::Runtime,
+        env: &TestEnv,
+        profile: &str,
+        features: Vec<&'static str>,
+    ) -> (ServerState, JoinHandle<()>) {
+        spawn_fake_server_inner(rt, env, profile, features, None, true)
+    }
+
+    fn spawn_fake_server_inner(
+        rt: &tokio::runtime::Runtime,
+        env: &TestEnv,
+        profile: &str,
+        features: Vec<&'static str>,
+        status_job: Option<JobInfo>,
+        close_first_connection: bool,
+    ) -> (ServerState, JoinHandle<()>) {
         let paths = env.paths(profile);
         paths.prepare_runtime().expect("prepare runtime");
         let socket_path = paths.socket_path.clone();
@@ -1075,10 +1108,18 @@ mod local_on {
         let features: Vec<String> = features.into_iter().map(str::to_owned).collect();
         let status_job = status_job.map(Arc::new);
         let task = rt.spawn(async move {
+            let mut accepted_count = 0usize;
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     break;
                 };
+                accepted_count += 1;
+                if close_first_connection && accepted_count == 1 {
+                    // Close the first connection before responding so the CLI
+                    // must reconnect and re-probe capabilities.
+                    drop(stream);
+                    continue;
+                }
                 let state = server_state.clone();
                 let features = features.clone();
                 let status_job = status_job.clone();
@@ -1096,6 +1137,18 @@ mod local_on {
                             .lock()
                             .unwrap()
                             .push((frame.request.clone(), frame.required_features.clone()));
+                        if let Err(error) = frame.validate_protocol(&features) {
+                            let response = ResponseFrame {
+                                protocol: 1,
+                                id: frame.id.clone(),
+                                response: IpcResponse::Error { error },
+                            };
+                            if let Ok(bytes) = encode_frame(&response) {
+                                let _ = stream.write_all(&bytes).await;
+                                let _ = stream.flush().await;
+                            }
+                            break;
+                        }
                         let id = frame.id.clone();
                         let (response, events) = match &frame.request {
                             IpcRequest::Ping => (
@@ -1116,6 +1169,8 @@ mod local_on {
                                                 services: vec![DiscoveryOffer {
                                                     service: "foo".into(),
                                                     device: "listener.mxcat.test".into(),
+                                                    principal_kind: Some("local".into()),
+                                                    principal_fingerprint: Some("deadbeef".into()),
                                                     port: 18080,
                                                     mode: "exclusive".into(),
                                                     availability: "available".into(),
@@ -1274,7 +1329,7 @@ mod local_on {
             &rt,
             &env,
             "lab-b",
-            vec!["forwarding.v1", "signaling.local.v1"],
+            vec!["forwarding.v1", "signaling.local.v1", "attach.v1"],
             None,
         );
         let config_dir = env.config_home.join("mxcat");
@@ -1322,6 +1377,7 @@ mod local_on {
         assert!(message.contains("18080"));
         assert!(message.contains("backend=direct"));
         assert!(message.contains("principal_kind=local"));
+        assert!(message.contains("principal_fingerprint=deadbeef"));
 
         let requests = state.requests.lock().unwrap().clone();
         assert_eq!(
@@ -1330,6 +1386,10 @@ mod local_on {
             "expected ping + local discover: {requests:?}"
         );
         assert!(matches!(requests[0].0, IpcRequest::Ping));
+        assert_eq!(
+            requests[1].1,
+            vec![mxcat_runtime::FEATURE_LOCAL_SIGNALING_V1.to_owned()]
+        );
         match &requests[1].0 {
             IpcRequest::LocalDiscover { name, signaling } => {
                 assert_eq!(name, "foo");
@@ -1342,8 +1402,6 @@ mod local_on {
                         startup_timeout_ms,
                         local_subnets,
                         remote_subnets,
-                        test_loopback,
-                        test_harness,
                     } => {
                         assert_eq!(signal_bind, &None);
                         assert_eq!(peer.as_deref(), Some("127.0.0.1:19000"));
@@ -1352,8 +1410,6 @@ mod local_on {
                         assert_eq!(startup_timeout_ms, &Some(5_000));
                         assert!(local_subnets.is_empty());
                         assert!(remote_subnets.is_empty());
-                        assert!(!test_loopback);
-                        assert!(!test_harness);
                     }
                     other => panic!("unexpected signaling: {other:?}"),
                 }
@@ -1371,7 +1427,7 @@ mod local_on {
             &rt,
             &env,
             "lab-l",
-            vec!["forwarding.v1", "signaling.local.v1"],
+            vec!["forwarding.v1", "signaling.local.v1", "attach.v1"],
             Some(local_status_job("ll1", "listener")),
         );
         let out = env.run(&[
@@ -1385,7 +1441,7 @@ mod local_on {
             "--signaling",
             "direct",
             "--signal-bind",
-            "127.0.0.1:0",
+            "127.0.0.1:19000",
             "--identity-dir",
             "/tmp/mxcat-listener",
             "--ice-interface",
@@ -1405,6 +1461,13 @@ mod local_on {
         assert_eq!(lines[1]["action"], "job_ended");
         let requests = state.requests.lock().unwrap().clone();
         assert!(matches!(requests[0].0, IpcRequest::Ping));
+        assert!(requests[1].1.iter().any(|f| f == "forwarding.v1"));
+        assert!(
+            requests[1]
+                .1
+                .iter()
+                .any(|f| f == mxcat_runtime::FEATURE_LOCAL_SIGNALING_V1)
+        );
         match &requests[1].0 {
             IpcRequest::LocalListen { job } => {
                 assert_eq!(job.name, "foo");
@@ -1424,17 +1487,13 @@ mod local_on {
                         ice_interface,
                         identity_dir,
                         startup_timeout_ms,
-                        test_harness,
-                        test_loopback,
                         ..
                     } => {
-                        assert_eq!(signal_bind.as_deref(), Some("127.0.0.1:0"));
+                        assert_eq!(signal_bind.as_deref(), Some("127.0.0.1:19000"));
                         assert_eq!(peer, &None);
                         assert_eq!(ice_interface.as_deref(), Some("lo"));
                         assert_eq!(identity_dir, "/tmp/mxcat-listener");
                         assert_eq!(startup_timeout_ms, &None);
-                        assert!(test_harness);
-                        assert!(!test_loopback);
                     }
                     other => panic!("unexpected signaling: {other:?}"),
                 }
@@ -1454,7 +1513,7 @@ mod local_on {
             &rt,
             &env,
             "lab-c",
-            vec!["forwarding.v1", "signaling.local.v1"],
+            vec!["forwarding.v1", "signaling.local.v1", "attach.v1"],
             Some(local_status_job("lc1", "connect")),
         );
         let out = env.run(&[
@@ -1502,7 +1561,6 @@ mod local_on {
                         ice_interface,
                         identity_dir,
                         startup_timeout_ms,
-                        test_harness,
                         ..
                     } => {
                         assert_eq!(signal_bind, &None);
@@ -1510,7 +1568,6 @@ mod local_on {
                         assert_eq!(ice_interface.as_deref(), Some("lo"));
                         assert_eq!(identity_dir, "/tmp/mxcat-connector");
                         assert_eq!(startup_timeout_ms, &Some(15_000));
-                        assert!(!test_harness);
                     }
                     other => panic!("unexpected signaling: {other:?}"),
                 }
@@ -1528,7 +1585,7 @@ mod local_on {
             &rt,
             &env,
             "lab-mdns",
-            vec!["forwarding.v1", "signaling.local.v1"],
+            vec!["forwarding.v1", "signaling.local.v1", "attach.v1"],
             None,
         );
         let out = env.run(&[
@@ -1557,8 +1614,6 @@ mod local_on {
                     identity_dir,
                     startup_timeout_ms,
                     lab_subnet,
-                    test_loopback,
-                    test_harness,
                     ..
                 } => {
                     assert_eq!(signal_interface, "eth0");
@@ -1567,8 +1622,6 @@ mod local_on {
                     assert_eq!(identity_dir, "/tmp/mxcat-connector");
                     assert_eq!(startup_timeout_ms, &Some(10_000));
                     assert_eq!(lab_subnet, &None);
-                    assert!(!test_loopback);
-                    assert!(!test_harness);
                 }
                 other => panic!("unexpected signaling: {other:?}"),
             },
@@ -1603,6 +1656,51 @@ mod local_on {
         let requests = state.requests.lock().unwrap().clone();
         assert_eq!(requests.len(), 1);
         assert!(matches!(requests[0].0, IpcRequest::Ping));
+        server.abort();
+    }
+
+    #[test]
+    fn local_capability_ping_reconnects_after_closed_connection() {
+        let env = TestEnv::new();
+        let rt = build_rt();
+        let (state, server) = spawn_fake_server_closing_first(
+            &rt,
+            &env,
+            "lab-reconnect",
+            vec!["forwarding.v1", "signaling.local.v1", "attach.v1"],
+        );
+        let out = env.run(&[
+            "--profile",
+            "lab-reconnect",
+            "--json",
+            "discover",
+            "foo",
+            "--signaling",
+            "direct",
+            "--peer",
+            "127.0.0.1:19000",
+            "--identity-dir",
+            "/tmp/mxcat-connector",
+        ]);
+        let (stdout, stderr) = output_text(&out);
+        assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
+        assert!(stderr.is_empty(), "stderr: {stderr}");
+        let lines = json_lines(&stdout);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0]["action"], "discover");
+        assert_eq!(lines[0]["backend"], "direct");
+        let requests = state.requests.lock().unwrap().clone();
+        assert_eq!(
+            requests.len(),
+            2,
+            "expected reconnected ping + discover: {requests:?}"
+        );
+        assert!(matches!(requests[0].0, IpcRequest::Ping));
+        assert!(matches!(requests[1].0, IpcRequest::LocalDiscover { .. }));
+        assert_eq!(
+            requests[1].1,
+            vec![mxcat_runtime::FEATURE_LOCAL_SIGNALING_V1.to_owned()]
+        );
         server.abort();
     }
 

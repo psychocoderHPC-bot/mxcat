@@ -20,9 +20,9 @@ use mxcat_runtime::{
     ConnectRequest, Daemon, DaemonConfig, EngineHandler, FEATURE_LOCAL_SIGNALING_V1, IcePolicyWire,
     IpFamilyWire, IpcClient, IpcEvent, IpcRequest, IpcResult, ListenerModeWire,
     LocalConnectRequest, LocalListenRequest, LocalSignalingSpecWire, LogError,
-    LogLevel as RuntimeLogLevel, LogOptions, ProfileStateStore, RuntimeEngine, SCOPE_WARNING,
-    StateStore, StopSelectorWire, TurnModeWire, UnlockablePassphraseKeyProvider, WirePath,
-    init_logging,
+    LogLevel as RuntimeLogLevel, LogOptions, ProfilePaths, ProfileStateStore, RuntimeEngine,
+    SCOPE_WARNING, StateStore, StopSelectorWire, TurnModeWire, UnlockablePassphraseKeyProvider,
+    WirePath, init_logging,
 };
 
 use crate::args::Cli;
@@ -252,6 +252,34 @@ async fn run_daemon(settings: ResolvedSettings, output: Output) -> i32 {
     }
 }
 
+async fn ping_local_capability(
+    client: &mut IpcClient,
+    paths: &ProfilePaths,
+    spawn_options: &DaemonSpawnOptions,
+) -> Result<Vec<String>, mxcat_runtime::IpcError> {
+    let mut ping = client.call(IpcRequest::Ping).await;
+    if matches!(&ping, Err(error) if error.code == "IPC_FAILURE") {
+        // The daemon closes a connection after a protocol/feature rejection.
+        // Reconnect once and re-probe capabilities before any local request.
+        let reconnected = client::connect_or_start_daemon(
+            paths,
+            spawn_options,
+            client::DEFAULT_DAEMON_START_TIMEOUT,
+        )
+        .await?;
+        *client = reconnected;
+        ping = client.call(IpcRequest::Ping).await;
+    }
+    match ping? {
+        IpcResult::Pong {
+            supported_features, ..
+        } => Ok(supported_features),
+        other => Err(mxcat_runtime::IpcError::daemon_failure(format!(
+            "unexpected daemon health response: {other:?}"
+        ))),
+    }
+}
+
 async fn run_client_action(
     action: Action,
     settings: ResolvedSettings,
@@ -290,25 +318,17 @@ async fn run_client_action(
     };
     let local_mode = signaling.is_local();
     if local_mode {
-        match client.call(IpcRequest::Ping).await {
-            Ok(IpcResult::Pong {
-                supported_features, ..
-            }) if supported_features
-                .iter()
-                .any(|feature| feature == FEATURE_LOCAL_SIGNALING_V1) => {}
-            Ok(IpcResult::Pong { .. }) => {
+        match ping_local_capability(&mut client, &paths, &spawn_options).await {
+            Ok(supported_features)
+                if supported_features
+                    .iter()
+                    .any(|feature| feature == FEATURE_LOCAL_SIGNALING_V1) => {}
+            Ok(_) => {
                 let event = ErrorEvent::new(
                     "LOCAL_SIGNALING_UNSUPPORTED",
                     format!(
                         "daemon does not advertise the {FEATURE_LOCAL_SIGNALING_V1} capability; rebuild the daemon with the `local-signaling` Cargo feature"
                     ),
-                );
-                return write_stderr_error(&output, &event);
-            }
-            Ok(other) => {
-                let event = ErrorEvent::new(
-                    "DAEMON_FAILURE",
-                    format!("unexpected daemon health response: {other:?}"),
                 );
                 return write_stderr_error(&output, &event);
             }
@@ -1318,8 +1338,6 @@ fn local_signaling_wire(config: &SignalingConfig, role: LocalWireRole) -> LocalS
             startup_timeout_ms,
             local_subnets: Vec::new(),
             remote_subnets: Vec::new(),
-            test_loopback: false,
-            test_harness: role == LocalWireRole::Listen && config.signal_bind_is_zero_port(),
         },
         SignalingMode::Mdns => LocalSignalingSpecWire::Mdns {
             signal_interface: config.signal_interface.clone().unwrap_or_default(),
@@ -1332,8 +1350,6 @@ fn local_signaling_wire(config: &SignalingConfig, role: LocalWireRole) -> LocalS
             lab_subnet: None,
             local_subnets: Vec::new(),
             remote_subnets: Vec::new(),
-            test_loopback: false,
-            test_harness: false,
         },
         SignalingMode::Matrix => {
             unreachable!("local signaling wire requests require direct or mdns mode")
