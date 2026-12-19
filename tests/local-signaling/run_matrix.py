@@ -31,6 +31,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from harness_common import MATRIX_STATE_NAMES, state_leaks
+
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 PLAN_PATH = HERE / "test-matrix.json"
@@ -40,6 +42,10 @@ FIXTURE_SELFTEST = HERE / "fixture-selftest.py"
 A1_SCRIPT = HERE / "a1_tcp_preflight.py"
 FEATURE_OFF_SCRIPT = HERE / "feature-off-rejection.py"
 MDNS_PREFLIGHT = HERE / "mdns_preflight.py"
+
+# a1_tcp_preflight.py exits with this distinct status when loopback aliases are
+# unavailable on the host, as permitted by test-matrix.json A1 skip_rules.
+A1_SKIP_EXIT = 77
 
 SUITES: dict[str, list[str]] = {
     "base": ["FIXTURE", "A1", "OFF1", "MDNS"],
@@ -149,6 +155,42 @@ def cli_env(root: Path) -> dict[str, str]:
     }
 
 
+def process_group_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def signal_process_group(pgid: int, sig: int) -> bool:
+    try:
+        os.killpg(pgid, sig)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
+
+
+def wait_process_group_gone(pgid: int, timeout: float = 1.5) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not process_group_alive(pgid):
+            return True
+        time.sleep(0.05)
+    return not process_group_alive(pgid)
+
+
+def cleanup_process_group(pgid: int, grace: float = 1.5) -> None:
+    if not signal_process_group(pgid, signal.SIGTERM):
+        return
+    if wait_process_group_gone(pgid, grace):
+        return
+    signal_process_group(pgid, signal.SIGKILL)
+    wait_process_group_gone(pgid, 1.0)
+
+
 def run_profile(
     binary: Path,
     root: Path,
@@ -158,22 +200,59 @@ def run_profile(
 ) -> dict[str, Any]:
     cmd = [str(binary), "--profile", profile, *args]
     try:
-        completed = run_cmd(cmd, env=cli_env(root), timeout=timeout)
-        return {
-            "command": cmd,
-            "returncode": completed.returncode,
-            "stdout": completed.stdout,
-            "stderr": completed.stderr,
-            "timed_out": False,
-        }
-    except subprocess.TimeoutExpired as exc:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=cli_env(root),
+            start_new_session=True,
+        )
+    except OSError as exc:
         return {
             "command": cmd,
             "returncode": -1,
-            "stdout": (exc.stdout or "") if isinstance(exc.stdout, str) else "",
-            "stderr": (exc.stderr or "") if isinstance(exc.stderr, str) else "",
-            "timed_out": True,
+            "stdout": "",
+            "stderr": str(exc),
+            "timed_out": False,
         }
+    # The child is a session leader, so its pid is also the saved process
+    # group id that remains valid even after the CLI leader exits.
+    pgid = proc.pid
+    timed_out = False
+    stdout = ""
+    stderr = ""
+    returncode = -1
+    try:
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+            returncode = proc.returncode
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            signal_process_group(pgid, signal.SIGTERM)
+            try:
+                stdout, stderr = proc.communicate(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                signal_process_group(pgid, signal.SIGKILL)
+                stdout, stderr = proc.communicate()
+            returncode = -1
+    finally:
+        # One-shot CLI commands may auto-start a daemon in this process group;
+        # always terminate the saved group so no daemon outlives the command.
+        cleanup_process_group(pgid)
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
+    return {
+        "command": cmd,
+        "returncode": returncode,
+        "stdout": stdout,
+        "stderr": stderr,
+        "timed_out": timed_out,
+    }
 
 
 def first_line(text: str) -> str:
@@ -224,15 +303,20 @@ def detect_mdns_cli(binary: Path | None) -> tuple[bool, str]:
 
 
 def parse_signal_port(value: Any) -> int | None:
-    if isinstance(value, int) and value > 0:
-        return value
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if 0 < value < 65536 else None
     if isinstance(value, str):
         stripped = value.strip()
-        if stripped.isdigit() and int(stripped) > 0:
-            return int(stripped)
-        match = re.search(r"(?:^|\\]|:)(\\d{1,5})$", stripped)
-        if match and 0 < int(match.group(1)) < 65536:
-            return int(match.group(1))
+        if stripped.isdigit():
+            port = int(stripped)
+            return port if 0 < port < 65536 else None
+        match = re.search(r"(?:^|\]|:)(\d{1,5})$", stripped)
+        if match:
+            port = int(match.group(1))
+            if 0 < port < 65536:
+                return port
     if isinstance(value, dict):
         for key in ("port", "endpoint", "address", "local", "bind", "listen"):
             if key in value:
@@ -261,19 +345,33 @@ def find_signal_port(obj: Any) -> int | None:
     return None
 
 
-def find_credentials(roots: list[Path]) -> list[str]:
-    leaks: list[str] = []
-    for root in roots:
-        for path in root.rglob("*"):
-            if path.name in {"credentials.enc", "credentials.revoked", "approvals.json"}:
-                leaks.append(str(path.name))
-    return sorted(set(leaks))
+def find_matrix_state_leaks(root: Path) -> list[str]:
+    return state_leaks(root, MATRIX_STATE_NAMES)
 
 
 def free_loopback_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
         return sock.getsockname()[1]
+
+
+def daemon_socket_live(root: Path, profile: str) -> bool:
+    socket_path = root / "run" / "mxcat" / profile / "daemon.sock"
+    if not socket_path.exists():
+        return False
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(0.5)
+        sock.connect(str(socket_path))
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+def is_address_in_use(text: str) -> bool:
+    return bool(re.search(r"ADDRESS_IN_USE|EADDRINUSE|address already in use", text, re.IGNORECASE))
 
 
 class CountingServer:
@@ -343,21 +441,21 @@ def stop_listener(binary: Path, root: Path, profile: str, service: str, proc: su
         run_profile(binary, root, profile, ["stop", "-n", service], timeout=5.0)
     except Exception:  # noqa: BLE001
         pass
+    # start_listener creates a new session, so proc.pid is the saved process
+    # group id and remains usable even after the leader has already exited.
+    pgid = proc.pid
+    signal_process_group(pgid, signal.SIGTERM)
     try:
-        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-    except (ProcessLookupError, PermissionError):
-        pass
-    try:
-        proc.wait(timeout=3.0)
+        proc.wait(timeout=2.0)
     except subprocess.TimeoutExpired:
+        pass
+    if not wait_process_group_gone(pgid, 2.0):
+        signal_process_group(pgid, signal.SIGKILL)
         try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
-        try:
-            proc.wait(timeout=2.0)
+            proc.wait(timeout=1.0)
         except subprocess.TimeoutExpired:
             pass
+        wait_process_group_gone(pgid, 1.0)
     for handle in handles:
         try:
             handle.close()
@@ -375,6 +473,7 @@ def wait_for_signal_port(
 ) -> tuple[int | None, str]:
     deadline = time.monotonic() + timeout
     last_status = ""
+    socket_path = root / "run" / "mxcat" / profile / "daemon.sock"
     while time.monotonic() < deadline:
         if proc.poll() is not None:
             try:
@@ -382,6 +481,9 @@ def wait_for_signal_port(
             except OSError:
                 tail = ""
             return None, f"listener exited early with status {proc.returncode}: {tail}"
+        if not socket_path.exists():
+            time.sleep(0.2)
+            continue
         status = run_profile(binary, root, profile, ["status", "--json"], timeout=5.0)
         if status["returncode"] == 0:
             for obj in json_lines(status["stdout"]):
@@ -396,6 +498,61 @@ def wait_for_signal_port(
     except OSError:
         tail = ""
     return None, f"listener did not publish a signaling endpoint in status --json within {timeout:.0f}s; stderr={tail or last_status}"
+
+
+def start_listener_retry(
+    binary: Path,
+    root: Path,
+    profile: str,
+    service: str,
+    args_for_port: Callable[[int], list[str]],
+    log_dir: Path,
+    timeout: float = 12.0,
+    attempts: int = 4,
+    port_factory: Callable[[], int] = free_loopback_port,
+) -> dict[str, Any]:
+    last_reason = ""
+    retriable = False
+    for attempt in range(attempts):
+        signal_port = port_factory()
+        attempt_logs = log_dir / f"attempt-{attempt + 1}"
+        proc, out_path, err_path, out_h, err_h = start_listener(
+            binary,
+            root,
+            profile,
+            args_for_port(signal_port),
+            attempt_logs,
+        )
+        handles = [out_h, err_h]
+        port, wait_reason = wait_for_signal_port(
+            binary, root, profile, proc, err_path, timeout=timeout
+        )
+        if port is not None:
+            return {
+                "signal_port": signal_port,
+                "port": port,
+                "proc": proc,
+                "err_path": err_path,
+                "handles": handles,
+                "error": "",
+            }
+        stop_listener(binary, root, profile, service, proc, handles)
+        last_reason = wait_reason
+        retriable = is_address_in_use(wait_reason)
+        if not retriable:
+            break
+    if retriable and last_reason:
+        error = f"listener could not bind a loopback signaling port after {attempts} attempts: {last_reason}"
+    else:
+        error = last_reason or "listener did not publish a signaling endpoint"
+    return {
+        "signal_port": None,
+        "port": None,
+        "proc": None,
+        "err_path": None,
+        "handles": [],
+        "error": error,
+    }
 
 
 def case_entry(plan: dict[str, Any], case_id: str) -> dict[str, Any]:
@@ -433,10 +590,31 @@ def run_fixture(binary: Path | None, fixture: Path | None, tmp: Path, require_cl
 
 def run_a1(binary: Path | None, fixture: Path | None, tmp: Path, require_cli: bool, args: argparse.Namespace) -> tuple[str, str, Any]:
     out = tmp / "a1.json"
-    result = run_cmd([sys.executable, str(A1_SCRIPT), "--out", str(out)], timeout=30.0)
+    try:
+        result = run_cmd([sys.executable, str(A1_SCRIPT), "--out", str(out)], timeout=30.0)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return "FAIL", f"A1 preflight failed to run: {exc}", None
+    data: dict[str, Any] | None = None
+    if out.is_file():
+        try:
+            loaded = json.loads(out.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+        except (OSError, json.JSONDecodeError):
+            data = None
+    if result.returncode == A1_SKIP_EXIT:
+        reason = ""
+        if data is not None and data.get("status") == "SKIP":
+            reason = str(data.get("reason") or "")
+        if not reason:
+            reason = first_line(result.stdout or result.stderr) or "loopback aliases unavailable"
+        evidence: dict[str, Any] = {"skip_reason": reason}
+        if isinstance(data, dict) and "python" in data:
+            evidence["python"] = data["python"]
+        return "SKIP", reason, evidence
     if result.returncode == 0:
         return "PASS", "fixed bind, collision, source selection, reverse data after EOF", {"python": sys.version.split()[0]}
-    return "FAIL", first_line(result.stderr or result.stdout), None
+    return "FAIL", first_line(result.stderr or result.stdout) or f"A1 exited {result.returncode}", None
 
 
 def run_off1(binary: Path | None, fixture: Path | None, tmp: Path, require_cli: bool, args: argparse.Namespace) -> tuple[str, str, Any]:
@@ -472,7 +650,7 @@ def run_direct_negative_loop(
     include_valid_first: bool,
 ) -> list[str]:
     failures: list[str] = []
-    lab_a = make_profile_root(profiles_root, "lab-a-neg")
+    make_profile_root(profiles_root, "lab-a-neg")
     lab_b = make_profile_root(profiles_root, "lab-b-neg")
     valid = run_profile(
         binary, lab_b, "lab-b",
@@ -509,6 +687,27 @@ def run_direct_negative_loop(
             failures.append(f"{rel}: service port leaked before mutual authentication")
         if target.count != 0:
             failures.append(f"{rel}: target connection opened")
+    # A valid peer must remain usable after every negative identity attempt.
+    post = run_profile(
+        binary, lab_b, "lab-b",
+        ["discover", "foo", "--signaling", "direct", "--peer", f"127.0.0.1:{listener_port}",
+         "--identity-dir", str(fixture / "connector"), "--json"],
+        timeout=15.0,
+    )
+    if post["timed_out"]:
+        failures.append("post-negative valid discovery timed out")
+    elif post["returncode"] != 0:
+        failures.append(
+            f"post-negative valid discovery failed rc={post['returncode']}: "
+            f"{first_line(post['stderr'] or post['stdout'])}"
+        )
+    elif "foo" not in post["stdout"] or str(target.port) not in post["stdout"]:
+        failures.append("post-negative valid discovery output missing foo or configured port")
+    if target.count != 0:
+        failures.append(f"target received {target.count} connection(s) after post-negative discovery")
+    leaks = find_matrix_state_leaks(profiles_root)
+    if leaks:
+        failures.append(f"Matrix credential/approval/policy/audit state created in local mode: {leaks}")
     return failures
 
 
@@ -525,17 +724,21 @@ def run_direct_a2(binary: Path | None, fixture: Path | None, tmp: Path, require_
     handles: list[Any] = []
     failures: list[str] = []
     try:
-        signal_port = free_loopback_port()
-        proc, out_path, err_path, out_h, err_h = start_listener(
-            binary, lab_a, "lab-a",
-            ["listen", "foo", "-p", str(target.port), "--signaling", "direct",
-             "--signal-bind", f"127.0.0.1:{signal_port}", "--identity-dir", str(fixture / "listener"), "--json"],
+        started = start_listener_retry(
+            binary, lab_a, "lab-a", "foo",
+            lambda signal_port: [
+                "listen", "foo", "-p", str(target.port), "--signaling", "direct",
+                "--signal-bind", f"127.0.0.1:{signal_port}",
+                "--identity-dir", str(fixture / "listener"), "--json",
+            ],
             tmp / "logs-a2",
         )
-        handles = [out_h, err_h]
-        port, wait_reason = wait_for_signal_port(binary, lab_a, "lab-a", proc, err_path)
-        if port is None:
-            return "FAIL", wait_reason, None
+        proc = started["proc"]
+        handles = started["handles"]
+        if started["error"]:
+            return "FAIL", started["error"], None
+        signal_port = started["signal_port"]
+        port = started["port"]
         if port != signal_port:
             return "FAIL", f"listener published signaling port {port}, expected explicit port {signal_port}", None
         discovery = run_profile(
@@ -579,13 +782,14 @@ def run_direct_a2(binary: Path | None, fixture: Path | None, tmp: Path, require_
         )
         if follow_up["returncode"] != 0:
             failures.append("discovery stopped working after a rejected reservation; exclusive slot may have been reserved")
-        leaks = find_credentials([lab_a, lab_b])
+        leaks = find_matrix_state_leaks(profiles)
         if leaks:
-            failures.append(f"Matrix credential/approval state created in local mode: {leaks}")
+            failures.append(f"Matrix credential/approval/policy/audit state created in local mode: {leaks}")
         evidence = {
             "signaling_port": port,
             "target_connections": target.count,
             "matrix_credentials": 0 if not leaks else len(leaks),
+            "state_leaks": leaks,
             "discovery_port": port,
             "reservation_negative": "connector missing --ice-interface rejected with ICE_INTERFACE_REQUIRED by client validation before reservation",
             "listener_side_reserve_rejection": "covered by crates/mxcat-runtime/tests/local_signaling.rs::local_direct_discovery_only_listener_and_ice_required",
@@ -655,7 +859,7 @@ def run_direct_l01(binary: Path | None, fixture: Path | None, tmp: Path, require
             failures.append(f"{name}: expected exit 2 or 10, got {result['returncode']}")
         if not any(token.lower() in lower for token in expected):
             failures.append(f"{name}: diagnostic did not match expected rejection ({expected}); got {first_line(combined)}")
-        leaks = [str(p.relative_to(root)) for p in root.rglob("*") if p.name in {"daemon.sock", "credentials.enc"}]
+        leaks = state_leaks(root)
         if leaks:
             failures.append(f"{name}: created state before rejection: {leaks}")
     help_root = make_profile_root(profiles, "help")
@@ -663,7 +867,7 @@ def run_direct_l01(binary: Path | None, fixture: Path | None, tmp: Path, require
         result = run_profile(binary, help_root, "default", cli_args, timeout=8.0)
         if result["returncode"] != 0 or "listen" not in result["stdout"] or "connect" not in result["stdout"]:
             failures.append(f"{label}: default Matrix help changed or failed")
-        leaks = [str(p.relative_to(help_root)) for p in help_root.rglob("*") if p.name in {"daemon.sock", "credentials.enc"}]
+        leaks = state_leaks(help_root)
         if leaks:
             failures.append(f"{label}: help created runtime state: {leaks}")
     if failures:
@@ -682,17 +886,21 @@ def run_direct_l04(binary: Path | None, fixture: Path | None, tmp: Path, require
     proc = None
     handles: list[Any] = []
     try:
-        signal_port = free_loopback_port()
-        proc, _, err_path, out_h, err_h = start_listener(
-            binary, lab_a, "lab-a",
-            ["listen", "foo", "-p", str(target.port), "--signaling", "direct",
-             "--signal-bind", f"127.0.0.1:{signal_port}", "--identity-dir", str(fixture / "listener"), "--json"],
+        started = start_listener_retry(
+            binary, lab_a, "lab-a", "foo",
+            lambda signal_port: [
+                "listen", "foo", "-p", str(target.port), "--signaling", "direct",
+                "--signal-bind", f"127.0.0.1:{signal_port}",
+                "--identity-dir", str(fixture / "listener"), "--json",
+            ],
             tmp / "logs-l04",
         )
-        handles = [out_h, err_h]
-        port, wait_reason = wait_for_signal_port(binary, lab_a, "lab-a", proc, err_path)
-        if port is None:
-            return "FAIL", wait_reason, None
+        proc = started["proc"]
+        handles = started["handles"]
+        if started["error"]:
+            return "FAIL", started["error"], None
+        signal_port = started["signal_port"]
+        port = started["port"]
         if port != signal_port:
             return "FAIL", f"listener published signaling port {port}, expected explicit port {signal_port}", None
         failures = run_direct_negative_loop(binary, fixture, profiles, tmp / "logs-l04", target, port, True)
@@ -728,32 +936,39 @@ def run_direct_l07(binary: Path | None, fixture: Path | None, tmp: Path, require
         failures.append(f"port zero listen expected exit 2, got {zero['returncode']}: {first_line(zero_combined)}")
     elif not any(token.lower() in zero_combined.lower() for token in ("invalid_spec", "port 0", "test harness", "nonzero")):
         failures.append(f"port zero diagnostic unclear: {first_line(zero_combined)}")
-    zero_leaks = [str(p.relative_to(zero_root)) for p in zero_root.rglob("*") if p.name in {"daemon.sock", "credentials.enc"}]
+    zero_leaks = state_leaks(zero_root)
     if zero_leaks:
         failures.append(f"port zero rejection created daemon state: {zero_leaks}")
 
     # Explicit nonzero port is accepted and published in status.
-    explicit_port = free_loopback_port()
     lab_a = make_profile_root(profiles, "lab-explicit")
     proc = None
     handles: list[Any] = []
     assigned_port: int | None = None
     try:
-        proc, _, err_path, out_h, err_h = start_listener(
-            binary, lab_a, "lab-a",
-            ["listen", "foo", "-p", str(target.port), "--signaling", "direct",
-             "--signal-bind", f"127.0.0.1:{explicit_port}", "--identity-dir", str(fixture / "listener"), "--json"],
+        started = start_listener_retry(
+            binary, lab_a, "lab-a", "foo",
+            lambda signal_port: [
+                "listen", "foo", "-p", str(target.port), "--signaling", "direct",
+                "--signal-bind", f"127.0.0.1:{signal_port}",
+                "--identity-dir", str(fixture / "listener"), "--json",
+            ],
             tmp / "logs-l07",
         )
-        handles = [out_h, err_h]
-        assigned_port, wait_reason = wait_for_signal_port(binary, lab_a, "lab-a", proc, err_path)
-        if assigned_port is None:
-            failures.append(wait_reason)
-        elif assigned_port != explicit_port:
-            failures.append(f"listener published port {assigned_port}, expected explicit port {explicit_port}")
-        stop_listener(binary, lab_a, "lab-a", "foo", proc, handles)
-        proc = None
-        handles = []
+        proc = started["proc"]
+        handles = started["handles"]
+        if started["error"]:
+            failures.append(started["error"])
+        else:
+            explicit_port = started["signal_port"]
+            assigned_port = started["port"]
+            if assigned_port is None:
+                failures.append("listener did not publish an explicit signaling port")
+            elif assigned_port != explicit_port:
+                failures.append(f"listener published port {assigned_port}, expected explicit port {explicit_port}")
+            stop_listener(binary, lab_a, "lab-a", "foo", proc, handles)
+            proc = None
+            handles = []
     finally:
         if proc is not None:
             stop_listener(binary, lab_a, "lab-a", "foo", proc, handles)
@@ -777,6 +992,13 @@ def run_direct_l07(binary: Path | None, fixture: Path | None, tmp: Path, require
             failures.append("occupied signaling port listen succeeded unexpectedly")
         elif not re.search(r"(ADDRESS_IN_USE|LOCAL_SOCKET_FAILURE|in use|bind)", combined, re.IGNORECASE):
             failures.append(f"occupied signaling port diagnostic unclear: {first_line(combined)}")
+        if daemon_socket_live(occupied_root, "lab-a"):
+            failures.append("occupied signaling port left a live daemon behind")
+        occupied_leaks = state_leaks(occupied_root, MATRIX_STATE_NAMES)
+        if occupied_leaks:
+            failures.append(f"occupied signaling port created Matrix state: {occupied_leaks}")
+        if target.count != 0:
+            failures.append(f"occupied signaling port opened {target.count} target connection(s)")
     finally:
         occupied.close()
         target.close()
@@ -785,28 +1007,46 @@ def run_direct_l07(binary: Path | None, fixture: Path | None, tmp: Path, require
     return "PASS", "port zero rejected by CLI validation before state; explicit port published in status; occupied signaling port fails predictably", {"assigned_port": assigned_port, "occupied_port": occupied_port}
 
 
-def run_mdns(binary: Path | None, fixture: Path | None, tmp: Path, require_cli: bool, args: argparse.Namespace) -> tuple[str, str, Any]:
+def load_mdns_preflight(tmp: Path, timeout: float = 15.0) -> tuple[dict[str, Any] | None, str]:
     preflight_out = tmp / "mdns-preflight.json"
     preflight_cmd = [sys.executable, str(MDNS_PREFLIGHT), "--out", str(preflight_out)]
     if os.environ.get("MXCAT_MDNS_INTERFACE"):
         preflight_cmd += ["--interface", os.environ["MXCAT_MDNS_INTERFACE"]]
-    run_cmd(preflight_cmd, timeout=15.0)
-    preflight: dict[str, Any] = {}
-    if preflight_out.is_file():
-        try:
-            preflight = json.loads(preflight_out.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            preflight = {}
+    try:
+        result = run_cmd(preflight_cmd, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None, f"mDNS preflight timed out after {timeout:.0f}s"
+    except OSError as exc:
+        return None, f"mDNS preflight failed to start: {exc}"
+    if result.returncode != 0:
+        return None, f"mDNS preflight exited {result.returncode}: {first_line(result.stderr or result.stdout)}"
+    if not preflight_out.is_file():
+        return None, "mDNS preflight did not write a JSON result"
+    try:
+        preflight = json.loads(preflight_out.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return None, f"mDNS preflight wrote invalid JSON: {exc}"
+    if not isinstance(preflight, dict):
+        return None, "mDNS preflight JSON result is not an object"
+    if not isinstance(preflight.get("available"), bool):
+        return None, "mDNS preflight JSON result lacks a boolean available field"
+    return preflight, ""
+
+
+def run_mdns(binary: Path | None, fixture: Path | None, tmp: Path, require_cli: bool, args: argparse.Namespace) -> tuple[str, str, Any]:
+    preflight, preflight_error = load_mdns_preflight(tmp)
+    if preflight_error or preflight is None:
+        return "FAIL", preflight_error or "mDNS preflight failed", None
     ok, reason = detect_mdns_cli(binary)
     if not ok:
         return ("FAIL" if require_cli else "SKIP"), f"{reason}; preflight: {preflight.get('reason', 'unknown')}", preflight
-    if not preflight.get("available"):
+    if preflight["available"] is not True:
         return "SKIP", f"mDNS socket/interface unavailable: {preflight.get('reason', 'unknown')}", preflight
     assert binary is not None and fixture is not None
     selected = preflight.get("selected") or {}
-    interface = selected.get("interface")
-    if not interface:
-        return "SKIP", "mDNS preflight did not select an interface", preflight
+    interface = selected.get("interface") if isinstance(selected, dict) else None
+    if not isinstance(interface, str) or not interface:
+        return "FAIL", "mDNS preflight reported available without a selected interface", preflight
     profiles = tmp / "profiles-mdns"
     lab_a = make_profile_root(profiles, "lab-a")
     lab_b = make_profile_root(profiles, "lab-b")

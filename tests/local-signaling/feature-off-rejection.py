@@ -13,13 +13,14 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 from typing import Any
+
+from harness_common import state_leaks
 
 HERE = Path(__file__).resolve().parent
 
@@ -44,34 +45,74 @@ def isolated_env(root: Path) -> dict[str, str]:
     }
 
 
-def state_leaks(root: Path) -> list[str]:
-    leaks: list[str] = []
-    for base in (root / "run", root / "state", root / "config"):
-        if not base.exists():
-            continue
-        for path in base.rglob("*"):
-            if path.name in {
-                "daemon.sock",
-                "daemon.lock",
-                "credentials.enc",
-                "approvals.json",
-                "policies.json",
-                "credentials.revoked",
-            }:
-                leaks.append(str(path.relative_to(root)))
-    return leaks
+def first_line(text: str) -> str:
+    return next((line.strip() for line in text.splitlines() if line.strip()), "")
 
 
-REJECTION_TEXT = re.compile(
-    r"(unrecognized|unexpected argument|unknown|unsupported|not supported|disabled|"
-    r"signaling|local[- ]signaling|invalid|LOCAL_POLICY_UNSUPPORTED|feature)",
-    re.IGNORECASE,
-)
+def _rejection_failures(
+    stdout: str,
+    stderr: str,
+    returncode: int,
+    timed_out: bool,
+    expected_code: str,
+    expected_exit: int,
+    leaks: list[str],
+    expected_message_token: str,
+) -> tuple[list[str], str]:
+    failures: list[str] = []
+    if timed_out:
+        failures.append("command timed out")
+    if stdout:
+        failures.append(f"expected empty stdout, got: {first_line(stdout)[:120]}")
+    if returncode != expected_exit:
+        failures.append(f"expected exit status {expected_exit}, got {returncode}")
+    diagnostic = first_line(stderr)
+    stderr_text = stderr.strip()
+    if not stderr_text:
+        failures.append("empty JSON error diagnostic on stderr")
+    else:
+        try:
+            event = json.loads(stderr_text)
+        except json.JSONDecodeError:
+            failures.append(f"stderr diagnostic is not a JSON error event: {diagnostic[:120]}")
+        else:
+            if not isinstance(event, dict):
+                failures.append("JSON error diagnostic is not an object")
+            else:
+                if event.get("schema") != 1:
+                    failures.append(f"expected schema 1 error event, got schema={event.get('schema')!r}")
+                if event.get("event") != "error":
+                    failures.append(f"expected error event, got event={event.get('event')!r}")
+                if event.get("code") != expected_code:
+                    failures.append(f"expected error code {expected_code}, got {event.get('code')!r}")
+                if event.get("exit_status") != expected_exit:
+                    failures.append(
+                        f"JSON exit_status {event.get('exit_status')!r} does not match expected {expected_exit}"
+                    )
+                message = event.get("message")
+                if not isinstance(message, str) or not message.strip():
+                    failures.append("JSON error event missing message")
+                elif expected_message_token.lower() not in message.lower():
+                    failures.append(
+                        f"JSON error message does not mention {expected_message_token!r}: {message[:120]}"
+                    )
+    if leaks:
+        failures.append(f"left local state: {leaks}")
+    return failures, diagnostic
 
 
-def run_command(binary: Path, fixture: Path, root: Path, args: list[str], timeout: float = 10.0) -> dict[str, Any]:
+def run_command(
+    binary: Path,
+    fixture: Path,
+    root: Path,
+    args: list[str],
+    expected_code: str,
+    expected_exit: int,
+    expected_message_token: str,
+    timeout: float = 10.0,
+) -> dict[str, Any]:
     env = isolated_env(root)
-    cmd = [str(binary), "--profile", "lab-off", *args]
+    cmd = [str(binary), "--profile", "lab-off", "--json", *args]
     try:
         completed = subprocess.run(
             cmd,
@@ -93,25 +134,22 @@ def run_command(binary: Path, fixture: Path, root: Path, args: list[str], timeou
         stdout = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
         stderr = (exc.stderr or "") if isinstance(exc.stderr, str) else ""
     leaks = state_leaks(root)
-    combined = f"{stdout}\n{stderr}".strip()
-    first_line = next((line.strip() for line in combined.splitlines() if line.strip()), "")
-    failures: list[str] = []
-    if timed_out:
-        failures.append("command timed out")
-    if returncode not in (2, 10):
-        failures.append(f"expected exit status 2 or 10, got {returncode}")
-    if not combined:
-        failures.append("empty rejection diagnostic")
-    elif not REJECTION_TEXT.search(combined):
-        failures.append("diagnostic does not identify the rejected local signaling command")
-    if re.search(r"LOGIN_REQUIRED|TRUST_REQUIRED|STORE_LOCKED", combined):
-        failures.append("feature-off command reached login/trust/store handling")
-    if leaks:
-        failures.append(f"left local state: {leaks}")
+    failures, diagnostic = _rejection_failures(
+        stdout,
+        stderr,
+        returncode,
+        timed_out,
+        expected_code,
+        expected_exit,
+        leaks,
+        expected_message_token,
+    )
     return {
-        "command": " ".join([binary.name, "--profile", "lab-off", *args]),
+        "command": " ".join([binary.name, "--profile", "lab-off", "--json", *args]),
         "exit_status": returncode,
-        "diagnostic": first_line[:200],
+        "expected_exit_status": expected_exit,
+        "expected_code": expected_code,
+        "diagnostic": diagnostic[:200],
         "state_leaks": leaks,
         "status": "FAIL" if failures else "PASS",
         "failures": failures,
@@ -127,7 +165,7 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.dry_run:
-        print("dry-run: feature-off listen/connect/discover direct and mDNS commands must exit 2 or 10 without sockets or credentials")
+        print("dry-run: feature-off direct/mDNS commands must emit --json LOCAL_SIGNALING_UNSUPPORTED exit 10; memory must emit INVALID_ARGUMENT exit 2; stdout empty and no sockets or credentials")
         return 0
     binary = args.binary.resolve()
     if not binary.is_file() or not os.access(binary, os.X_OK):
@@ -162,30 +200,45 @@ def main() -> int:
         connector = fixture / "connector"
         cases = [
             ("listen-direct", ["listen", "foo", "-p", "18080", "--signaling", "direct",
-                               "--signal-bind", "127.0.0.1:19000", "--identity-dir", str(listener)]),
+                               "--signal-bind", "127.0.0.1:19000", "--identity-dir", str(listener)],
+             "LOCAL_SIGNALING_UNSUPPORTED", 10, "local-signaling"),
             ("connect-direct", ["connect", "foo", "--bind", "127.0.0.1:28080", "--signaling", "direct",
-                                "--peer", "127.0.0.1:19000", "--identity-dir", str(connector)]),
+                                "--peer", "127.0.0.1:19000", "--identity-dir", str(connector)],
+             "LOCAL_SIGNALING_UNSUPPORTED", 10, "local-signaling"),
             ("discover-direct", ["discover", "foo", "--signaling", "direct",
                                  "--peer", "127.0.0.1:19000", "--identity-dir", str(connector),
-                                 "--startup-timeout", "1s"]),
+                                 "--startup-timeout", "1s"],
+             "LOCAL_SIGNALING_UNSUPPORTED", 10, "local-signaling"),
             ("listen-mdns", ["listen", "foo", "-p", "18080", "--signaling", "mdns",
                              "--signal-interface", "lo", "--signal-port", "0",
-                             "--identity-dir", str(listener)]),
+                             "--identity-dir", str(listener)],
+             "LOCAL_SIGNALING_UNSUPPORTED", 10, "local-signaling"),
             ("connect-mdns", ["connect", "foo", "--bind", "127.0.0.1:28080", "--signaling", "mdns",
                               "--signal-interface", "lo", "--startup-timeout", "1s",
-                              "--identity-dir", str(connector)]),
+                              "--identity-dir", str(connector)],
+             "LOCAL_SIGNALING_UNSUPPORTED", 10, "local-signaling"),
             ("discover-mdns", ["discover", "foo", "--signaling", "mdns",
                                "--signal-interface", "lo", "--startup-timeout", "1s",
-                               "--identity-dir", str(connector)]),
+                               "--identity-dir", str(connector)],
+             "LOCAL_SIGNALING_UNSUPPORTED", 10, "local-signaling"),
             ("memory-mode", ["listen", "foo", "-p", "18080", "--signaling", "memory",
-                             "--identity-dir", str(listener)]),
+                             "--identity-dir", str(listener)],
+             "INVALID_ARGUMENT", 2, "memory"),
         ]
         results: list[dict[str, Any]] = []
         base_root = Path(tempfile.mkdtemp(prefix="mxcat-local-off-profiles-"))
         try:
-            for index, (name, command_args) in enumerate(cases):
+            for index, (name, command_args, expected_code, expected_exit, message_token) in enumerate(cases):
                 root = base_root / f"case-{index}-{name}"
-                result = run_command(binary, fixture, root, command_args)
+                result = run_command(
+                    binary,
+                    fixture,
+                    root,
+                    command_args,
+                    expected_code,
+                    expected_exit,
+                    message_token,
+                )
                 result["case"] = name
                 results.append(result)
             # Default Matrix help must stay offline and must not create local state.

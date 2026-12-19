@@ -10,11 +10,40 @@ Python 3 and uses 127.0.0.1/127.0.0.2/127.0.0.3 loopback aliases.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator
+from contextlib import contextmanager
 import errno
 import json
 import platform
 import socket
 import sys
+from typing import Any
+
+SKIP_EXIT = 77
+
+
+class LoopbackAliasUnavailable(RuntimeError):
+    """Raised when a required loopback source alias cannot be bound."""
+
+    def __init__(self, source: str, error: OSError) -> None:
+        self.source = source
+        self.error = error
+        super().__init__(f"cannot bind loopback alias {source}: {error}")
+
+
+@contextmanager
+def connect_from_source(addr: tuple[str, int], source: str, timeout: float = 3.0) -> Iterator[socket.socket]:
+    client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        client.settimeout(timeout)
+        try:
+            client.bind((source, 0))
+        except OSError as exc:
+            raise LoopbackAliasUnavailable(source, exc) from exc
+        client.connect(addr)
+        yield client
+    finally:
+        client.close()
 
 
 def run_preflight() -> list[str]:
@@ -34,9 +63,7 @@ def run_preflight() -> list[str]:
             else:
                 raise AssertionError("duplicate bind succeeded")
         for source in ("127.0.0.2", "127.0.0.3"):
-            with socket.create_connection(
-                addr, timeout=3, source_address=(source, 0)
-            ) as client:
+            with connect_from_source(addr, source) as client:
                 conn, peer = listener.accept()
                 with conn:
                     conn.settimeout(3)
@@ -53,6 +80,13 @@ def run_preflight() -> list[str]:
     return evidence
 
 
+def _write_result(path: str | None, result: dict[str, Any]) -> None:
+    if path:
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(result, handle, indent=2)
+            handle.write("\n")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", help="optional sanitized JSON result path")
@@ -63,6 +97,18 @@ def main() -> int:
         return 0
     try:
         evidence = run_preflight()
+    except LoopbackAliasUnavailable as exc:
+        reason = f"loopback alias unavailable: {exc}"
+        result = {
+            "case": "A1",
+            "status": "SKIP",
+            "reason": reason,
+            "python": sys.version.split()[0],
+            "platform": platform.platform(),
+        }
+        _write_result(args.out, result)
+        print(f"SKIP: A1 {reason}")
+        return SKIP_EXIT
     except Exception as exc:  # noqa: BLE001
         print(f"FAIL: A1 {exc}", file=sys.stderr)
         return 1
@@ -73,10 +119,7 @@ def main() -> int:
         "python": sys.version.split()[0],
         "platform": platform.platform(),
     }
-    if args.out:
-        with open(args.out, "w", encoding="utf-8") as handle:
-            json.dump(result, handle, indent=2)
-            handle.write("\n")
+    _write_result(args.out, result)
     print("PASS: fixed bind, collision, source selection, reverse data after EOF")
     return 0
 
