@@ -2569,3 +2569,138 @@ fn concurrent_shared_profile_service_instances_accept_one_replay() {
         "exactly one shared-profile instance accepts: {results:?}"
     );
 }
+
+#[test]
+fn check_binding_rejects_service_factor_generation_and_policy_changes() {
+    let env = TestEnv::new("check-binding");
+    let now = 1_700_000_010u64;
+    let service = env.service();
+    let _seed = confirm_new_profile(&service, "work", now, 9);
+    let service_name = ServiceName::new("opencode").expect("service");
+    let binding = match service
+        .resolve_listener(&service_name, Some("work"), None, 0)
+        .expect("create binding")
+    {
+        ListenerTotpResolution::Create(binding, generation) => {
+            assert_eq!(generation, 1);
+            binding
+        }
+        other => panic!("unexpected resolution: {other:?}"),
+    };
+    service.check_binding(&binding, 0).expect("current binding");
+    let installation = binding.installation().clone();
+    let factor = binding.factor().clone();
+
+    let reauth = SecretText::new(TEST_PASSPHRASE);
+    let (new_binding, policy_generation) = service
+        .bind_factor(&service_name, "work", Some(&reauth), 0)
+        .expect("rebind");
+    assert_eq!(policy_generation, 2);
+    service
+        .check_binding(&new_binding, 0)
+        .expect("rebound binding");
+    assert_eq!(
+        service.check_binding(&binding, 0),
+        Err(TotpRuntimeError::Incompatible)
+    );
+
+    let stale_factor = TotpBinding::new(
+        service_name.clone(),
+        factor.clone(),
+        installation.clone(),
+        FactorGeneration::new(2).unwrap(),
+        PolicyGeneration::new(2).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        service.check_binding(&stale_factor, 0),
+        Err(TotpRuntimeError::SecretMissing)
+    );
+    let other_factor = TotpBinding::new(
+        service_name.clone(),
+        TotpFactorName::new("home").unwrap(),
+        installation.clone(),
+        FactorGeneration::new(1).unwrap(),
+        PolicyGeneration::new(2).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        service.check_binding(&other_factor, 0),
+        Err(TotpRuntimeError::Incompatible)
+    );
+    let other_service = TotpBinding::new(
+        ServiceName::new("other").unwrap(),
+        factor.clone(),
+        installation.clone(),
+        FactorGeneration::new(1).unwrap(),
+        PolicyGeneration::new(2).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        service.check_binding(&other_service, 0),
+        Err(TotpRuntimeError::Incompatible)
+    );
+    let other_install = TotpBinding::new(
+        service_name,
+        factor,
+        TotpInstallationId::new("other-install").unwrap(),
+        FactorGeneration::new(1).unwrap(),
+        PolicyGeneration::new(2).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        service.check_binding(&other_install, 0),
+        Err(TotpRuntimeError::Incompatible)
+    );
+}
+
+#[test]
+fn rate_state_saturation_fails_closed() {
+    let env = TestEnv::new("rate-saturation");
+    let now = 1_700_000_010u64;
+    let service = env.service();
+    let seed = confirm_new_profile(&service, "work", now, 11);
+    let service_name = ServiceName::new("opencode").expect("service");
+    let _ = service
+        .resolve_listener(&service_name, Some("work"), None, 0)
+        .expect("bind");
+    service
+        .transact(0, |_inner, data, _generation, _key| {
+            data.rate.clear();
+            for index in 0..super::MAX_RATE_ENTRIES {
+                data.rate.push(super::RateRecord {
+                    factor: "work".to_owned(),
+                    generation: 1,
+                    peer: Some(format!("PEER-{index}")),
+                    state: mxcat_totp::RateState::new(),
+                });
+            }
+            Ok(((), true))
+        })
+        .expect("fill rate state");
+    assert_eq!(
+        service
+            .read_data(0, |data| data.rate.len())
+            .expect("rate len"),
+        super::MAX_RATE_ENTRIES
+    );
+    let wrong = {
+        let actual = code_for(seed, now + 30);
+        if actual == "000000" {
+            "999999"
+        } else {
+            "000000"
+        }
+        .to_owned()
+    };
+    assert_eq!(
+        service.verify_and_consume("work", 1, "PEER-NEW", &wrong, now + 30, now + 30, 0),
+        FactorVerification::RateLimited
+    );
+    assert_eq!(
+        service
+            .read_data(0, |data| data.rate.len())
+            .expect("rate len after"),
+        super::MAX_RATE_ENTRIES
+    );
+}

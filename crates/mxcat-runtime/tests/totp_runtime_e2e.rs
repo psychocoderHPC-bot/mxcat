@@ -14,7 +14,8 @@ use engine_common::*;
 use mxcat_runtime::{
     ConnectRequest, DaemonConfig, DaemonError, DaemonExitReport, IpcClient, IpcEvent, IpcRequest,
     IpcResult, ListenRequest, ListenerModeWire, ProfilePaths, ProfileStateStore, RuntimeEngine,
-    SecretKeyProvider, SecretText, StateStore, SuspendAwareClock, UnlockablePassphraseKeyProvider,
+    SecretKeyProvider, SecretText, StateStore, SuspendAwareClock, TotpService,
+    UnlockablePassphraseKeyProvider,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -1193,5 +1194,91 @@ async fn concurrent_bind_and_listen_are_serialized_without_downgrade() {
             selector: mxcat_runtime::StopSelectorWire::Name { name: "bar".into() },
         })
         .await;
+    pair.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn totp_recheck_rejects_changed_approval_fingerprint_between_begin_and_respond() {
+    let mut pair = Pair::new("recheck-fingerprint").await;
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = target.local_addr().unwrap().port();
+    let _listener_job = pair.start_listener(target_port).await;
+    pair.advance(30);
+    let bind_port = free_loopback_port().await;
+    let connect_job = pair.start_connect(bind_port).await.expect("connect");
+    let (_, _, nonce, _) =
+        wait_for_totp_challenge(&mut pair.connector, Duration::from_secs(5)).await;
+
+    let rotated_key = "curve-key-CONNECTOR1-rotated";
+    let rotated_fp = key_fingerprint(rotated_key);
+    pair.hub.set_device_key("CONNECTOR1", rotated_key, true);
+    pair.listener
+        .call(IpcRequest::Trust {
+            device: "CONNECTOR1".into(),
+        })
+        .await
+        .expect("re-approve same device id with rotated key");
+    let approvals = pair.listener_store.load_approvals().expect("approvals");
+    assert!(approvals.approved_devices.iter().any(|device| {
+        device.device_id == "CONNECTOR1" && device.key_fingerprint == rotated_fp
+    }));
+
+    pair.connector
+        .call(IpcRequest::TotpRespond {
+            job: connect_job.clone(),
+            nonce,
+            code: SecretText::new(code_for(pair.seed, BASE_UNIX + 30)),
+        })
+        .await
+        .expect("respond");
+    let ended = wait_for_job_ended(&mut pair.connector, &connect_job, Duration::from_secs(5))
+        .await
+        .expect("approval fingerprint change must deny the session");
+    assert!(
+        matches!(ended.code.as_str(), "AUTH_DENIED" | "NEGOTIATION_FAILED"),
+        "unexpected error: {ended:?}"
+    );
+    no_local_listener(bind_port).await;
+    pair.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn totp_recheck_rejects_changed_vault_binding_between_begin_and_respond() {
+    let mut pair = Pair::new("recheck-binding").await;
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = target.local_addr().unwrap().port();
+    let _listener_job = pair.start_listener(target_port).await;
+    pair.advance(30);
+    let bind_port = free_loopback_port().await;
+    let connect_job = pair.start_connect(bind_port).await.expect("connect");
+    let (_, _, nonce, _) =
+        wait_for_totp_challenge(&mut pair.connector, Duration::from_secs(5)).await;
+
+    let paths = pair.env.paths("listener");
+    let second = TotpService::new(paths);
+    second.unlock(PASSPHRASE).expect("second service unlock");
+    let service_name = mxcat_core::ServiceName::new("foo").unwrap();
+    let reauth = SecretText::new(PASSPHRASE);
+    let (_, policy_generation) = second
+        .bind_factor(&service_name, "work", Some(&reauth), 0)
+        .expect("out-of-band rebind");
+    assert_eq!(policy_generation, 2);
+
+    pair.connector
+        .call(IpcRequest::TotpRespond {
+            job: connect_job.clone(),
+            nonce,
+            code: SecretText::new(code_for(pair.seed, BASE_UNIX + 30)),
+        })
+        .await
+        .expect("respond");
+    let ended = wait_for_job_ended(&mut pair.connector, &connect_job, Duration::from_secs(5))
+        .await
+        .expect("binding policy change must deny the session");
+    assert!(
+        matches!(ended.code.as_str(), "AUTH_DENIED" | "NEGOTIATION_FAILED"),
+        "unexpected error: {ended:?}"
+    );
+    no_local_listener(bind_port).await;
     pair.finish().await;
 }

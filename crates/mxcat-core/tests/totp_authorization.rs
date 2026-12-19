@@ -15,13 +15,14 @@ use mxcat_core::model::{
 };
 use mxcat_core::totp::{
     FactorGeneration, PolicyGeneration, StickyTotpResolution, TOTP_AUTHORIZATION_TIMEOUT_MS,
-    TOTP_MAX_ATTEMPTS_PER_SESSION, TotpAdmissionRecheck, TotpAuthorizationBinding, TotpAuthorizer,
-    TotpBinding, TotpConnectionId, TotpConsumedStep, TotpDenialCause, TotpDurableReplay,
-    TotpFactorName, TotpFactorRateKey, TotpInstallationId, TotpListenerPolicy, TotpRateCounters,
-    TotpRateLimitPolicy, TotpRateLimiter, TotpRecheckFailure, TotpRecheckOutcome,
-    TotpRecheckRequest, TotpReplayCounter, TotpReplayError, TotpReplayKey, TotpReplayState,
-    TotpResponse, TotpResponseOutcome, TotpResponseRejection, TotpVerificationOutcome,
-    TotpVerificationRequest, TotpVerifier, peer_satisfies_totp_policy, resolve_sticky_policy,
+    TOTP_MAX_ATTEMPTS_PER_SESSION, TOTP_MAX_RATE_ENTRIES, TOTP_MAX_REPLAY_ENTRIES,
+    TotpAdmissionRecheck, TotpAuthorizationBinding, TotpAuthorizer, TotpBinding, TotpConnectionId,
+    TotpConsumedStep, TotpDenialCause, TotpDurableReplay, TotpFactorName, TotpFactorRateKey,
+    TotpInstallationId, TotpListenerPolicy, TotpRateCounters, TotpRateLimitPolicy, TotpRateLimiter,
+    TotpRecheckFailure, TotpRecheckOutcome, TotpRecheckRequest, TotpReplayCounter, TotpReplayError,
+    TotpReplayKey, TotpReplayState, TotpResponse, TotpResponseOutcome, TotpResponseRejection,
+    TotpVerificationOutcome, TotpVerificationRequest, TotpVerifier, peer_satisfies_totp_policy,
+    resolve_sticky_policy,
 };
 use mxcat_core::{
     AdmissionState, AuthorizerDecision, CloseReason, Command, Completion, CompletionPayload,
@@ -760,6 +761,240 @@ fn totp_rotation_revocation_policy_generation_and_cross_session_binding() {
     assert_eq!(authorizer.pending_challenge(&sid3), None);
     assert!(!authorizer.cancel(&sid3));
     assert!(!authorizer.cancel(&session(200)));
+}
+
+#[test]
+fn totp_replace_binding_rejects_generation_rollback_and_preserves_state() {
+    let log = Log::default();
+    let mut authorizer = new_authorizer();
+    authorizer
+        .rotate_factor_generation(FactorGeneration::new(2).unwrap())
+        .expect("factor rotation");
+    authorizer
+        .rotate_policy_generation(PolicyGeneration::new(2).unwrap())
+        .expect("policy rotation");
+    let (pending_sid, pending_cid, _) = begin(&mut authorizer, 44, 44, 1_000);
+    let (issued_sid, issued_cid, _) = begin(&mut authorizer, 45, 45, 1_100);
+    let mut verifier = MockVerifier::new(
+        &log,
+        TotpVerificationOutcome::Approved {
+            consumed: TotpConsumedStep::new(42),
+        },
+    );
+    let mut recheck = MockRecheck::new(&log, TotpRecheckOutcome::Valid);
+    let capability = match authorizer.respond(
+        &response(issued_sid.clone(), issued_cid, "123456"),
+        MonotonicMs::from_millis(1_200),
+        &mut verifier,
+        &mut recheck,
+    ) {
+        TotpResponseOutcome::Approved { capability, .. } => capability,
+        other => panic!("expected approval, got {other:?}"),
+    };
+    assert!(capability.is_live());
+    assert_eq!(authorizer.pending_count(), 1);
+    assert_eq!(authorizer.live_session_count(), 1);
+
+    let identity = authorizer.policy_binding().clone();
+    for (factor_generation, policy_generation) in [(1, 2), (2, 1)] {
+        let rollback = TotpBinding::new(
+            identity.service().clone(),
+            identity.factor().clone(),
+            identity.installation().clone(),
+            FactorGeneration::new(factor_generation).unwrap(),
+            PolicyGeneration::new(policy_generation).unwrap(),
+        )
+        .unwrap();
+        let error = authorizer.replace_binding(rollback).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidSpec);
+    }
+    assert_eq!(
+        authorizer.factor_generation(),
+        FactorGeneration::new(2).unwrap()
+    );
+    assert_eq!(
+        authorizer.policy_generation(),
+        PolicyGeneration::new(2).unwrap()
+    );
+    assert_eq!(
+        authorizer.pending_challenge(&pending_sid),
+        Some(&pending_cid)
+    );
+    assert!(capability.is_live());
+    assert_eq!(authorizer.pending_count(), 1);
+    assert_eq!(authorizer.live_session_count(), 1);
+    assert_eq!(
+        authorizer.consumed_step(&issued_sid),
+        Some(TotpConsumedStep::new(42))
+    );
+
+    let advanced = TotpBinding::new(
+        identity.service().clone(),
+        identity.factor().clone(),
+        identity.installation().clone(),
+        FactorGeneration::new(3).unwrap(),
+        PolicyGeneration::new(2).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(authorizer.replace_binding(advanced).unwrap(), 2);
+    assert_eq!(authorizer.pending_count(), 0);
+    assert!(!capability.is_live());
+    assert_eq!(authorizer.live_session_count(), 0);
+    assert_eq!(authorizer.consumed_step(&issued_sid), None);
+}
+
+#[test]
+fn totp_rate_and_replay_state_saturation_fail_closed() {
+    let policy = TotpRateLimitPolicy::default();
+    let peer = DeviceId::new("HOME_ID").unwrap();
+    let mut counters = TotpRateCounters::new(policy).expect("counters");
+    let pairs = TOTP_MAX_RATE_ENTRIES / 2;
+    for index in 0..pairs {
+        let key_binding = TotpBinding::new(
+            service(),
+            TotpFactorName::new(&format!("factor-{index}")).unwrap(),
+            installation(),
+            FactorGeneration::new(1).unwrap(),
+            PolicyGeneration::new(1).unwrap(),
+        )
+        .unwrap();
+        let key = TotpFactorRateKey::from_binding(&key_binding);
+        counters
+            .record_failure(&key, &peer, 1_000)
+            .expect("below entry cap");
+    }
+    assert_eq!(counters.factor_entry_count(), pairs);
+    assert_eq!(counters.peer_factor_entry_count(), pairs);
+    assert_eq!(
+        counters.factor_entry_count() + counters.peer_factor_entry_count(),
+        TOTP_MAX_RATE_ENTRIES
+    );
+    let overflow_binding = TotpBinding::new(
+        service(),
+        TotpFactorName::new("factor-overflow").unwrap(),
+        installation(),
+        FactorGeneration::new(1).unwrap(),
+        PolicyGeneration::new(1).unwrap(),
+    )
+    .unwrap();
+    let overflow_key = TotpFactorRateKey::from_binding(&overflow_binding);
+    let exceeded = counters
+        .record_failure(&overflow_key, &peer, 1_000)
+        .unwrap_err();
+    assert_eq!(exceeded.retry_after_ms(), policy.cooldown_ms());
+    assert_eq!(
+        counters.factor_entry_count() + counters.peer_factor_entry_count(),
+        TOTP_MAX_RATE_ENTRIES
+    );
+
+    let make_replay_key = |name: String, factor_generation: u64| {
+        TotpReplayKey::from_binding(
+            &TotpBinding::new(
+                service(),
+                TotpFactorName::new(&name).unwrap(),
+                installation(),
+                FactorGeneration::new(factor_generation).unwrap(),
+                PolicyGeneration::new(1).unwrap(),
+            )
+            .unwrap(),
+        )
+    };
+    let mut replay = TotpReplayState::new();
+    let first_key = make_replay_key("rf-0".to_owned(), 1);
+    for index in 0..TOTP_MAX_REPLAY_ENTRIES {
+        let key = if index == 0 {
+            first_key.clone()
+        } else {
+            make_replay_key(format!("rf-{index}"), 1)
+        };
+        let step = index as u64 + 1;
+        assert_eq!(replay.consume_step(&key, step).unwrap().as_u64(), step);
+    }
+    assert_eq!(replay.entry_count(), TOTP_MAX_REPLAY_ENTRIES);
+    let overflow_key = make_replay_key("rf-overflow".to_owned(), 1);
+    assert_eq!(
+        replay.consume_step(&overflow_key, 1),
+        Err(TotpReplayError::StateFull)
+    );
+    assert_eq!(
+        replay.consume_step(&make_replay_key("rf-0".to_owned(), 2), 1),
+        Err(TotpReplayError::StateFull)
+    );
+    assert_eq!(replay.entry_count(), TOTP_MAX_REPLAY_ENTRIES);
+    let next_step = TOTP_MAX_REPLAY_ENTRIES as u64 + 5;
+    assert_eq!(
+        replay.consume_step(&first_key, next_step).unwrap().as_u64(),
+        next_step
+    );
+    assert_eq!(replay.entry_count(), TOTP_MAX_REPLAY_ENTRIES);
+}
+
+#[test]
+fn totp_rate_limited_and_unavailable_deny_without_retry_or_pending() {
+    let log = Log::default();
+    let scenarios = [
+        (
+            TotpVerificationOutcome::RateLimited,
+            TotpDenialCause::RateLimited,
+        ),
+        (
+            TotpVerificationOutcome::Unavailable,
+            TotpDenialCause::VerifierUnavailable,
+        ),
+    ];
+    for (index, (outcome, expected_cause)) in scenarios.into_iter().enumerate() {
+        let mut authorizer = new_authorizer();
+        let session_byte = 70 + index as u8;
+        let challenge_byte = 80 + index as u8;
+        let (sid, cid, _) = begin(&mut authorizer, session_byte, challenge_byte, 1_000);
+        let mut verifier = MockVerifier::new(&log, outcome);
+        let mut recheck = MockRecheck::new(&log, TotpRecheckOutcome::Valid);
+        let events_before = log.snapshot().len();
+        let result = authorizer.respond(
+            &response(sid.clone(), cid.clone(), "123456"),
+            MonotonicMs::from_millis(2_000),
+            &mut verifier,
+            &mut recheck,
+        );
+        match result {
+            TotpResponseOutcome::Denied {
+                challenge_id,
+                cause,
+            } => {
+                assert_eq!(challenge_id, Some(cid.clone()));
+                assert_eq!(cause, expected_cause);
+            }
+            other => panic!("expected denial, got {other:?}"),
+        }
+        assert_eq!(authorizer.pending_count(), 0);
+        assert_eq!(authorizer.pending_challenge(&sid), None);
+        assert!(!authorizer.is_awaiting_next_challenge(&sid));
+        assert_eq!(authorizer.live_session_count(), 0);
+        assert!(authorizer.issued_session(&sid).is_none());
+        assert_eq!(authorizer.consumed_step(&sid), None);
+        let events_after = log.snapshot();
+        assert_eq!(&events_after[events_before..], &["consume".to_owned()]);
+        let repeated = authorizer.respond(
+            &response(sid.clone(), cid.clone(), "123456"),
+            MonotonicMs::from_millis(2_100),
+            &mut verifier,
+            &mut recheck,
+        );
+        assert_eq!(
+            repeated,
+            TotpResponseOutcome::Rejected(TotpResponseRejection::UnknownSession)
+        );
+        assert_eq!(log.snapshot().len(), events_after.len());
+        assert!(
+            authorizer
+                .issue_next_challenge(
+                    &sid,
+                    challenge(challenge_byte + 1),
+                    MonotonicMs::from_millis(2_200),
+                )
+                .is_err()
+        );
+    }
 }
 
 #[test]

@@ -2184,11 +2184,23 @@ impl TotpService {
             if data.installation_id != binding.installation().as_str() {
                 return Err(TotpRuntimeError::Incompatible);
             }
+            let record = data
+                .binding_for_service(binding.service().as_str())
+                .ok_or(TotpRuntimeError::Incompatible)?;
+            if record.factor != binding.factor().as_str() {
+                return Err(TotpRuntimeError::Incompatible);
+            }
+            if record.factor_generation != binding.factor_generation().get() {
+                return Err(TotpRuntimeError::SecretMissing);
+            }
             let factor = data
                 .factor(binding.factor().as_str())
                 .ok_or(TotpRuntimeError::SecretMissing)?;
             if factor.generation != binding.factor_generation().get() {
                 return Err(TotpRuntimeError::SecretMissing);
+            }
+            if record.policy_generation != binding.policy_generation().get() {
+                return Err(TotpRuntimeError::Incompatible);
             }
             Ok(())
         })?

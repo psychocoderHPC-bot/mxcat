@@ -1779,15 +1779,31 @@ impl TotpAuthorizer {
 
     /// Replace sticky binding metadata when the identity matches, invalidating
     /// pending and issued authorizations when any generation changes or the
-    /// binding is replaced.
+    /// binding is replaced. Changed generations must advance monotonically.
     pub fn replace_binding(&mut self, binding: TotpBinding) -> CoreResult<usize> {
         binding.validate()?;
-        if !self.policy.binding().same_identity(&binding) {
+        let current = self.policy.binding();
+        if !current.same_identity(&binding) {
             return Err(CoreError::invalid_spec(
                 "replacement binding identity does not match the service policy",
             ));
         }
-        let changed = binding != *self.policy.binding();
+        if binding.factor_generation().get() < current.factor_generation().get()
+            || binding.policy_generation().get() < current.policy_generation().get()
+        {
+            return Err(CoreError::invalid_spec(
+                "replacement binding generations must advance monotonically",
+            ));
+        }
+        let changed = binding != *current;
+        if changed
+            && binding.factor_generation().get() == current.factor_generation().get()
+            && binding.policy_generation().get() == current.policy_generation().get()
+        {
+            return Err(CoreError::invalid_spec(
+                "changed replacement binding must advance a generation",
+            ));
+        }
         self.policy.binding = binding;
         self.policy.validate()?;
         if changed {
