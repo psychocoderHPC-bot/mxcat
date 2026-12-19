@@ -553,6 +553,7 @@ pub struct EngineInner {
     start_lock: tokio::sync::Mutex<()>,
     refresh_coordinator: Mutex<auth_refresh::RefreshCoordinator>,
     refresh_notice: tokio::sync::watch::Sender<Option<auth_refresh::RefreshNotice>>,
+    refresh_waiter_notify: tokio::sync::Notify,
     refresh_timer: Arc<dyn auth_refresh::AuthRefreshTimer>,
     refresh_policy: auth_refresh::AuthRefreshPolicy,
     auth_refresh_status: tokio::sync::watch::Sender<auth_refresh::AuthRefreshStatus>,
@@ -1025,6 +1026,7 @@ impl RuntimeEngine {
                 start_lock: tokio::sync::Mutex::new(()),
                 refresh_coordinator: Mutex::new(auth_refresh::RefreshCoordinator::default()),
                 refresh_notice: tokio::sync::watch::channel(None).0,
+                refresh_waiter_notify: tokio::sync::Notify::new(),
                 refresh_timer: timer,
                 refresh_policy: policy,
                 auth_refresh_status: tokio::sync::watch::channel(
@@ -1090,6 +1092,22 @@ impl RuntimeEngine {
     #[doc(hidden)]
     pub async fn wait_for_credential_lock_waiter(&self, timeout: Duration) -> bool {
         self.inner.credential_lock.wait_until_waiting(timeout).await
+    }
+
+    /// Test hook: number of callers registered as waiters on an in-flight
+    /// automatic refresh owner.
+    #[doc(hidden)]
+    pub fn auth_refresh_waiters(&self) -> usize {
+        self.inner.refresh_waiters()
+    }
+
+    /// Test hook: wait until at least `minimum` callers are registered as
+    /// waiters on an in-flight automatic refresh owner.
+    #[doc(hidden)]
+    pub async fn wait_for_auth_refresh_waiters(&self, minimum: usize, timeout: Duration) -> bool {
+        self.inner
+            .wait_until_refresh_waiters(minimum, timeout)
+            .await
     }
 
     /// Test hook: number of operations queued on session_restore_lock.

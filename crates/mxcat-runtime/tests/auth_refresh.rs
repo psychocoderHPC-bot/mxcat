@@ -675,6 +675,19 @@ async fn scheduler_and_concurrent_callers_share_one_refresh_owner() {
     fixture
         .wait_status(|status| matches!(status, AuthRefreshStatus::Refreshing { .. }))
         .await;
+    // Prove both remaining participants (second caller and scheduler) are
+    // registered waiters on the gated owner before releasing it. Without this
+    // proof a participant can arrive after the owner publishes completion and
+    // start a second backend refresh with the new credential generation.
+    assert!(
+        fixture
+            .engine
+            .wait_for_auth_refresh_waiters(2, Duration::from_secs(3))
+            .await,
+        "second caller and scheduler must both wait on the in-flight refresh owner"
+    );
+    assert_eq!(fixture.engine.auth_refresh_waiters(), 2);
+    assert_eq!(fixture.backend.calls(), 1);
     gate.add_permits(1);
     let (first, second) = tokio::join!(callers.pop().unwrap(), callers.pop().unwrap());
     assert_eq!(first.unwrap().unwrap().access_token.expose(), "NEW-TOKEN");
@@ -683,6 +696,65 @@ async fn scheduler_and_concurrent_callers_share_one_refresh_owner() {
         .wait_status(|status| matches!(status, AuthRefreshStatus::Healthy { .. }))
         .await;
     assert_eq!(fixture.backend.calls(), 1);
+    assert_eq!(fixture.backend.max_active(), 1);
+    assert_eq!(fixture.engine.auth_refresh_waiters(), 0);
+    assert_eq!(
+        fixture
+            .store
+            .load_credentials()
+            .unwrap()
+            .unwrap()
+            .access_token
+            .expose(),
+        "NEW-TOKEN"
+    );
+    let report = fixture.shutdown().await;
+    assert_eq!(report.remaining_tasks, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scheduler_skips_redundant_refresh_after_concurrent_refresh_installs_new_credentials() {
+    let mut fixture = Fixture::start(
+        "auth-refresh-scheduler-skip",
+        10_000,
+        short_policy(),
+        credentials("OLD-TOKEN", 10_000, Some(11_000)),
+    )
+    .await;
+    fixture
+        .wait_status(|status| matches!(status, AuthRefreshStatus::Scheduled { .. }))
+        .await;
+    // The first `is_locked` call is scheduler_tick's own check; the second is
+    // refresh_session_with_store before it snapshots credentials. Pause there
+    // so a concurrent explicit refresh can install newer credentials between
+    // the scheduler's due decision and its own snapshot.
+    fixture.controlled.arm_block_is_locked_after(1);
+    fixture.backend.push(refreshed("NEW-TOKEN", 10_800, None));
+    fixture.clock.set(10_800);
+    fixture.timer.trigger();
+    assert!(
+        fixture
+            .controlled
+            .wait_for_blocked_is_locked(Duration::from_secs(3)),
+        "scheduler refresh path must pause before snapshotting credentials"
+    );
+    let result = fixture
+        .engine
+        .refresh_session(&fixture.context())
+        .await
+        .expect("concurrent explicit refresh");
+    assert_eq!(result.access_token.expose(), "NEW-TOKEN");
+    assert_eq!(fixture.backend.calls(), 1);
+    fixture.controlled.release_blocked_is_locked();
+    let healthy = fixture
+        .wait_status(|status| matches!(status, AuthRefreshStatus::Healthy { .. }))
+        .await;
+    assert!(matches!(healthy, AuthRefreshStatus::Healthy { .. }));
+    assert_eq!(
+        fixture.backend.calls(),
+        1,
+        "scheduler must not start another backend refresh when newly installed credentials are not due"
+    );
     assert_eq!(fixture.backend.max_active(), 1);
     assert_eq!(
         fixture
@@ -891,10 +963,15 @@ async fn concurrent_refresh_failure_is_shared_without_duplicate_backend_call() {
     let first = tokio::spawn(async move { engine_a.refresh_session(&ctx_a).await });
     fixture.backend.started.notified().await;
     let second = tokio::spawn(async move { engine_b.refresh_session(&ctx_b).await });
-    for _ in 0..20 {
-        tokio::task::yield_now().await;
-    }
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(
+        fixture
+            .engine
+            .wait_for_auth_refresh_waiters(1, Duration::from_secs(3))
+            .await,
+        "second caller must wait on the in-flight failing refresh owner"
+    );
+    assert_eq!(fixture.engine.auth_refresh_waiters(), 1);
+    assert_eq!(fixture.backend.calls(), 1);
     gate.add_permits(1);
     let first = first.await.expect("first join");
     let second = second.await.expect("second join");
@@ -902,6 +979,7 @@ async fn concurrent_refresh_failure_is_shared_without_duplicate_backend_call() {
     assert!(matches!(second, Err(EngineError::Network(_))));
     assert_eq!(fixture.backend.calls(), 1);
     assert_eq!(fixture.backend.max_active(), 1);
+    assert_eq!(fixture.engine.auth_refresh_waiters(), 0);
     assert_eq!(
         fixture
             .store
