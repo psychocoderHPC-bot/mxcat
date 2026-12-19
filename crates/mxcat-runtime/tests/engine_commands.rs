@@ -363,7 +363,7 @@ async fn command_dispatch_identity_devices_trust_approver_doctor_logout() {
 async fn own_device_stays_unverified_until_cross_signed_and_is_never_trusted() {
     let env = EngineEnv::new("own-cross-signing");
     let hub = LoopbackHub::new();
-    let own_key = "curve-key-OWN1";
+    let own_key = "test-fixture-own-one";
     let peer_key = "test-fixture-peer-one";
     // The SDK reports an own device as locally trusted before cross-signing;
     // mxcat must map that state to verified=false.
