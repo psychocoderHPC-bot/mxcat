@@ -154,7 +154,8 @@ pub struct ResolvedPrivacyConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedLoginConfig {
     /// Validated device display name applied after a new login is confirmed.
-    /// Built-in default is `mxcat@<profile>`.
+    /// Built-in default is `mxcat (<profile>) on <hostname>` (falling back to
+    /// `mxcat (<profile>)` when no safe hostname is available).
     pub device_name: String,
 }
 

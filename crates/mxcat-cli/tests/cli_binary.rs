@@ -186,6 +186,12 @@ fn help_version_and_completions_are_offline() {
         assert!(stderr.is_empty());
         assert!(stdout.contains("Usage"));
     }
+    let login_help = env.run(&["login", "--help"]);
+    assert_eq!(login_help.status.code(), Some(0));
+    let (stdout, stderr) = output_text(&login_help);
+    assert!(stderr.is_empty());
+    assert!(stdout.contains("--device-name"));
+    assert!(stdout.contains("mxcat (PROFILE) on HOSTNAME"));
 
     let mut scripts = Vec::new();
     for shell in ["bash", "zsh", "fish"] {

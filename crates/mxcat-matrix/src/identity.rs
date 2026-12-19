@@ -184,10 +184,56 @@ impl FromStr for DeviceDisplayName {
     }
 }
 
-/// Builds the privacy-preserving default device display name `mxcat@<profile>`.
-/// It never includes the OS hostname, local username or Matrix user ID.
-pub fn default_device_display_name(profile: &str) -> Result<DeviceDisplayName, IdentityError> {
-    DeviceDisplayName::parse(&format!("mxcat@{profile}"))
+/// Builds the default device display name `mxcat (<profile>) on <hostname>`.
+///
+/// `hostname` is an already-read OS hostname candidate. Whitespace and control
+/// characters, empty values, `@`/`:`/path/bracket separators and IP literals
+/// are rejected; the hostname is truncated to keep the complete display name
+/// within [`MAX_DEVICE_DISPLAY_NAME_CHARS`]. If no usable hostname remains, the
+/// result falls back to `mxcat (<profile>)`. The function only uses the
+/// profile and hostname, never an OS username or Matrix user ID.
+pub fn default_device_display_name(
+    profile: &str,
+    hostname: Option<&str>,
+) -> Result<DeviceDisplayName, IdentityError> {
+    let prefix = format!("mxcat ({profile})");
+    let hostname = hostname.and_then(sanitize_hostname);
+    let candidate = match hostname {
+        Some(hostname) => {
+            let fixed = prefix.chars().count() + " on ".chars().count();
+            let remaining = MAX_DEVICE_DISPLAY_NAME_CHARS.saturating_sub(fixed);
+            if remaining == 0 {
+                prefix
+            } else {
+                let truncated: String = hostname.chars().take(remaining).collect();
+                let truncated = truncated.trim_end_matches(['.', '-', '_']);
+                if truncated.is_empty() {
+                    prefix
+                } else {
+                    format!("{prefix} on {truncated}")
+                }
+            }
+        }
+        None => prefix,
+    };
+    DeviceDisplayName::parse(&candidate)
+}
+
+fn sanitize_hostname(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('.');
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        || trimmed.chars().any(|c| {
+            matches!(
+                c,
+                '@' | ':' | '/' | '\\' | '[' | ']' | '(' | ')' | '<' | '>' | '"' | '\''
+            )
+        })
+        || trimmed.parse::<std::net::IpAddr>().is_ok()
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
 }
 
 /// Opaque pinned device key material (for example the Curve25519 key from the
@@ -1688,12 +1734,58 @@ mod tests {
             );
         }
         assert_eq!(
-            default_device_display_name("work").unwrap().as_str(),
-            "mxcat@work"
+            default_device_display_name("work", Some("laptop"))
+                .unwrap()
+                .as_str(),
+            "mxcat (work) on laptop"
         );
         assert_eq!(
-            default_device_display_name("default").unwrap().as_str(),
-            "mxcat@default"
+            default_device_display_name("default", Some("my-host"))
+                .unwrap()
+                .as_str(),
+            "mxcat (default) on my-host"
+        );
+        assert_eq!(
+            default_device_display_name("work", Some("laptop."))
+                .unwrap()
+                .as_str(),
+            "mxcat (work) on laptop"
+        );
+        for bad in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("host name"),
+            Some("host\nname"),
+            Some("user@host"),
+            Some("host:8448"),
+            Some("192.0.2.10"),
+            Some("2001:db8::1"),
+            Some("host/path"),
+        ] {
+            assert_eq!(
+                default_device_display_name("work", bad).unwrap().as_str(),
+                "mxcat (work)",
+                "hostname {bad:?}"
+            );
+        }
+        let long = "a".repeat(MAX_DEVICE_DISPLAY_NAME_CHARS + 50);
+        let truncated = default_device_display_name("work", Some(&long)).unwrap();
+        assert_eq!(
+            truncated.as_str().chars().count(),
+            MAX_DEVICE_DISPLAY_NAME_CHARS
+        );
+        assert!(truncated.as_str().starts_with("mxcat (work) on aaaa"));
+        let long_profile = "p".repeat(63);
+        let bounded = default_device_display_name(&long_profile, Some(&long)).unwrap();
+        assert_eq!(
+            bounded.as_str().chars().count(),
+            MAX_DEVICE_DISPLAY_NAME_CHARS
+        );
+        assert!(
+            bounded
+                .as_str()
+                .starts_with(&format!("mxcat ({long_profile}) on "))
         );
     }
 

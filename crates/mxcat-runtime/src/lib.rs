@@ -68,9 +68,24 @@ pub use local_signaling::{
     LocalEngineRequest, LocalJobSpec, LocalJobStatus, LocalListenRequest, LocalSignalingSpecWire,
     local_ice_policy, validate_local_discover,
 };
-pub use mxcat_matrix::identity::{
-    DeviceDisplayName, MAX_DEVICE_DISPLAY_NAME_CHARS, default_device_display_name,
-};
+pub use mxcat_matrix::identity::{DeviceDisplayName, MAX_DEVICE_DISPLAY_NAME_CHARS};
+
+/// Current OS hostname as a raw UTF-8 label candidate when available.
+#[must_use]
+pub fn system_hostname_label() -> Option<String> {
+    nix::unistd::gethostname()
+        .ok()
+        .and_then(|name| name.into_string().ok())
+}
+
+/// Builds the default Matrix device display name from the profile and the
+/// current OS hostname: `mxcat (<profile>) on <hostname>`.
+pub fn default_device_display_name(
+    profile: &str,
+) -> Result<DeviceDisplayName, mxcat_matrix::identity::IdentityError> {
+    let hostname = system_hostname_label();
+    mxcat_matrix::identity::default_device_display_name(profile, hostname.as_deref())
+}
 pub use shutdown::{
     DEFAULT_IDLE_EXIT, DEFAULT_SHUTDOWN_TIMEOUT, IdleTimer, LogError, LogLevel, LogOptions,
     Shutdown, ShutdownReport, build_dispatch, exit_code_for_core, exit_code_for_ipc,

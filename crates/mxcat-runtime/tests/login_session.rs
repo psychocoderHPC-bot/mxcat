@@ -27,6 +27,14 @@ use mxcat_runtime::{
 };
 use tokio_util::sync::CancellationToken;
 
+fn current_hostname_label() -> String {
+    let hostname = nix::unistd::gethostname()
+        .expect("read hostname")
+        .into_string()
+        .expect("hostname is UTF-8");
+    hostname.trim().trim_end_matches('.').to_owned()
+}
+
 struct TestClock {
     now_ms: AtomicU64,
 }
@@ -3007,9 +3015,15 @@ async fn daemon_config_false_allows_normal_login_and_reports_standard_doctor() {
         let guard = fixture.backend.state.lock().unwrap();
         assert_eq!(guard.start_requests.len(), 1);
         assert_eq!(guard.start_requests[0].user, "@alice:example.org");
+        let hostname = current_hostname_label();
+        let expected = format!("mxcat (default) on {hostname}");
+        assert!(
+            expected.contains(&hostname),
+            "default device name must include the system hostname"
+        );
         assert_eq!(
             guard.start_requests[0].device_name.as_deref(),
-            Some("mxcat@default")
+            Some(expected.as_str())
         );
     }
     stop_fixture(fixture).await;

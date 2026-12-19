@@ -12,7 +12,6 @@ use mxcat_core::DeviceId as CoreDeviceId;
 use mxcat_matrix::identity::{
     DeviceCodeAction, DeviceCodePoll, DeviceCodeStatus, DeviceDisplayName,
     DeviceId as MatrixDeviceId, DeviceKey, RequestId as MatrixRequestId, ServerName, UserId,
-    default_device_display_name,
 };
 use mxcat_protocol::EnrollmentKind;
 use tokio::sync::{mpsc, oneshot};
@@ -317,7 +316,7 @@ async fn login(
     let device_name = match device_name {
         Some(raw) => DeviceDisplayName::parse(raw)
             .map_err(|err| EngineError::InvalidRequest(err.to_string()))?,
-        None => default_device_display_name(&ctx.profile)
+        None => crate::default_device_display_name(&ctx.profile)
             .map_err(|err| EngineError::InvalidRequest(err.to_string()))?,
     };
     let server_name = matrix_server_name(user)?;

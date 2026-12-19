@@ -24,6 +24,18 @@ fn build_rt() -> tokio::runtime::Runtime {
         .expect("tokio runtime")
 }
 
+fn current_hostname_label() -> String {
+    let hostname = nix::unistd::gethostname()
+        .expect("read hostname")
+        .into_string()
+        .expect("hostname is UTF-8");
+    hostname.trim().trim_end_matches('.').to_owned()
+}
+
+fn expected_default_device_name(profile: &str) -> String {
+    format!("mxcat ({profile}) on {}", current_hostname_label())
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -363,10 +375,13 @@ fn login_cli_polls_and_prints_only_safe_prompt_fields() {
     assert!(stdout.contains("ABCD-1234"));
     assert!(stdout.contains("login_completed:"));
     assert_no_login_secret(&stdout);
+    let hostname = current_hostname_label();
+    let expected_default = expected_default_device_name("default");
     assert_eq!(
         state.lock().unwrap().device_name.as_deref(),
-        Some("mxcat@default")
+        Some(expected_default.as_str())
     );
+    assert!(expected_default.contains(&hostname));
 
     server.abort();
     let _ = std::fs::remove_file(socket);
@@ -590,10 +605,12 @@ fn login_cli_device_name_default_env_and_cli_precedence() {
         "stderr: {}",
         output_text(&from_profile).1
     );
+    let expected_work = expected_default_device_name("work");
     assert_eq!(
         work_state.lock().unwrap().device_name.as_deref(),
-        Some("mxcat@work")
+        Some(expected_work.as_str())
     );
+    assert!(expected_work.contains(&current_hostname_label()));
 
     server.abort();
     work_server.abort();
