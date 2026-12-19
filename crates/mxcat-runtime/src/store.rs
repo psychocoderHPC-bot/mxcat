@@ -697,9 +697,13 @@ pub struct StoredCredentials {
     /// Serialized Matrix SDK OAuth session (contains tokens; secret).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth_session_json: Option<SecretText>,
-    /// Optional modeled access-token expiry in wall milliseconds. Records
-    /// written before this field existed remain readable; the runtime anchors
-    /// their refresh schedule from `saved_at_ms` or first observation.
+    /// Optional modeled access-token expiry in wall milliseconds used only as
+    /// a refresh scheduling hint. The Matrix SDK does not currently expose an
+    /// authoritative server-provided expiry, so this value never acts as a
+    /// hard logout: a past deadline triggers a refresh attempt before any
+    /// fail-closed decision. Records written before this field existed remain
+    /// readable; the runtime anchors their refresh schedule from `saved_at_ms`
+    /// or first observation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_token_expires_at_ms: Option<u64>,
     /// Saved wall time in milliseconds.

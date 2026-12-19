@@ -2083,7 +2083,8 @@ mod production {
                     .map_err(|err| match err {
                         SdkError::AccountMismatch
                         | SdkError::NotLoggedIn
-                        | SdkError::MalformedSession => EngineError::LoginRequired(
+                        | SdkError::MalformedSession
+                        | SdkError::RefreshTerminal => EngineError::LoginRequired(
                             "stored Matrix session cannot be restored; run mxcat login".into(),
                         ),
                         SdkError::PrivacyPoisonedStore => EngineError::BackendUnavailable(

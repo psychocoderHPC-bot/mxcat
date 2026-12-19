@@ -779,7 +779,26 @@ impl SdkMatrix {
             let _ = self.client.logout().await;
             return Err(SdkError::PrivacyRoomContentInStore);
         }
-        let whoami = self.whoami().await?;
+        let whoami = match self.whoami().await {
+            Ok(whoami) => whoami,
+            Err(SdkError::AuthenticationRequired) => {
+                // An access token whose modeled lifetime elapsed may be
+                // rejected by the homeserver while the OAuth refresh token is
+                // still valid. Attempt refresh before treating restore as a
+                // terminal login failure; transient refresh errors stay
+                // transient so stored credentials are not deleted.
+                match self.client.oauth().refresh_access_token().await {
+                    Ok(()) => self.whoami().await?,
+                    Err(error) => {
+                        return Err(match classify_refresh_error(&error) {
+                            RefreshClass::Terminal(_) => SdkError::RefreshTerminal,
+                            RefreshClass::Transient(_) => SdkError::Network,
+                        });
+                    }
+                }
+            }
+            Err(error) => return Err(error),
+        };
         if whoami.user_id != credentials.user_id
             || whoami.device_id.as_ref() != Some(&credentials.device_id)
             || whoami.is_guest
