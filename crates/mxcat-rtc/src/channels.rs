@@ -633,6 +633,7 @@ mod backend {
             }
             loop {
                 let frame = tokio::select! {
+                    biased;
                     _ = self.cancel.cancelled() => break,
                     maybe = rx.recv() => match maybe {
                         Some(frame) => frame,
@@ -650,6 +651,7 @@ mod backend {
                 } = frame;
                 let payload = BytesMut::from(data.as_ref());
                 let result = tokio::select! {
+                    biased;
                     _ = self.cancel.cancelled() => Err(ChannelError::Closed),
                     result = self.dc.send(payload) => result
                         .map_err(|err| ChannelError::Backend(err.to_string())),
@@ -670,6 +672,7 @@ mod backend {
         async fn event_pump_loop(self: Arc<Self>) {
             loop {
                 let event = tokio::select! {
+                    biased;
                     _ = self.cancel.cancelled() => break,
                     event = self.dc.poll() => event,
                 };
@@ -727,6 +730,13 @@ mod backend {
         fn mark_remote_closed(&self, error: Option<ChannelError>) {
             let first = !self.closed.swap(true, Ordering::AcqRel);
             self.open.store(false, Ordering::Release);
+            self.cancel.cancel();
+            // A backend error observed while another shutdown already closed the
+            // channel must not reclassify its terminal outcome (e.g. a graceful
+            // or peer-loss close racing local data-channel teardown).
+            if !first {
+                return;
+            }
             if let Some(err) = &error {
                 let mut slot = self
                     .terminal_error
@@ -736,15 +746,12 @@ mod backend {
                     *slot = Some(err.clone());
                 }
             }
-            self.cancel.cancel();
             if let Some(err) = error {
                 self.inbound.abort(Some(err));
             } else {
                 self.inbound.close_graceful();
             }
-            if first {
-                self.open_notify.notify_waiters();
-            }
+            self.open_notify.notify_waiters();
         }
 
         fn fail(&self, error: ChannelError) {
