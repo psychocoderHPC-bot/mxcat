@@ -16,8 +16,17 @@ use std::time::Duration;
 
 use thiserror::Error;
 
+use crate::stats::CandidateKind;
+
 /// Default public STUN URI used only when no explicit STUN selection is made.
 pub const DEFAULT_STUN_URI: &str = "stun:stun.cloudflare.com:3478";
+
+/// Stable error token reported when strict local enforcement cannot be guaranteed
+/// preventively by the selected backend.
+pub const LOCAL_POLICY_UNSUPPORTED: &str = "LOCAL_POLICY_UNSUPPORTED";
+
+/// Stable error token reported when a strict local policy is violated.
+pub const LOCAL_POLICY_VIOLATION: &str = "LOCAL_POLICY_VIOLATION";
 
 /// Policy and configuration validation errors.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -64,6 +73,41 @@ pub enum PolicyError {
     InvalidTurnMode(String),
     #[error("invalid IP family {0:?}; expected any, v4 or v6")]
     InvalidIpFamily(String),
+    #[error("strict local signaling requires host candidates only with STUN disabled and TURN off")]
+    LocalRequiresHostOnly,
+    #[error(
+        "strict local signaling rejects loopback interface {0} unless the explicit test loopback policy is used"
+    )]
+    LocalLoopbackRequiresTestMode(IpAddr),
+    #[error(
+        "strict local production policy rejects loopback candidates; use the explicit test loopback policy"
+    )]
+    LocalLoopbackCandidateNotAllowed,
+    #[error("local loopback test policy requires a loopback interface address, got {0}")]
+    LocalLoopbackTestRequiresLoopback(IpAddr),
+    #[error(
+        "local signaling interface address {0} is not a permitted private unicast interface address"
+    )]
+    LocalInterfaceAddressDenied(IpAddr),
+    #[error("local signaling interface name is empty or contains invalid characters")]
+    LocalInterfaceNameInvalid,
+    #[error("invalid local or remote signaling subnet {0:?}: {1}")]
+    InvalidSubnet(String, String),
+    #[error("local signaling local subnets must not be empty")]
+    LocalSubnetsEmpty,
+    #[error("local signaling remote subnets must not be empty")]
+    RemoteSubnetsEmpty,
+    #[error("local signaling subnet {0} family does not match selected interface family {1:?}")]
+    LocalSubnetFamilyMismatch(String, IpFamily),
+    #[error("local signaling interface {0} is not contained in any allowed local subnet")]
+    LocalInterfaceNotInSubnets(IpAddr),
+    #[error(
+        "local signaling address family {requested:?} is incompatible with selected interface family {interface:?}"
+    )]
+    LocalFamilyUnsupported {
+        requested: IpFamily,
+        interface: IpFamily,
+    },
 }
 
 /// Host part of an ICE server URI.
@@ -215,6 +259,628 @@ impl FromStr for IpFamily {
     }
 }
 
+fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(value) => value
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(value)),
+        other => other,
+    }
+}
+
+fn family_of_ip(ip: IpAddr) -> IpFamily {
+    match normalize_ip(ip) {
+        IpAddr::V4(_) => IpFamily::V4,
+        IpAddr::V6(_) => IpFamily::V6,
+    }
+}
+
+fn mask_ip(ip: IpAddr, prefix: u8) -> IpAddr {
+    match normalize_ip(ip) {
+        IpAddr::V4(value) => {
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u32::MAX << (32 - u32::from(prefix))
+            };
+            IpAddr::V4(Ipv4Addr::from(u32::from(value) & mask))
+        }
+        IpAddr::V6(value) => {
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u128::MAX << (128 - u32::from(prefix))
+            };
+            IpAddr::V6(Ipv6Addr::from(u128::from(value) & mask))
+        }
+    }
+}
+
+fn subnet_is_permitted(network: IpAddr, prefix: u8) -> bool {
+    match normalize_ip(network) {
+        IpAddr::V4(value) => {
+            let net = u32::from(value);
+            let host_mask = u32::MAX.checked_shr(u32::from(prefix)).unwrap_or(0);
+            let last = net | host_mask;
+            const BLOCKS: [(u32, u8); 4] = [
+                (0x0a00_0000, 8),  // 10.0.0.0/8
+                (0xac10_0000, 12), // 172.16.0.0/12
+                (0xc0a8_0000, 16), // 192.168.0.0/16
+                (0x7f00_0000, 8),  // 127.0.0.0/8 (test-only)
+            ];
+            BLOCKS.iter().any(|(base, block_prefix)| {
+                if prefix < *block_prefix {
+                    return false;
+                }
+                let block_host_mask = u32::MAX.checked_shr(u32::from(*block_prefix)).unwrap_or(0);
+                let block_last = *base | block_host_mask;
+                net >= *base && last <= block_last
+            })
+        }
+        IpAddr::V6(value) => {
+            let segments = value.segments();
+            let in_ula = prefix >= 7 && (segments[0] & 0xfe00) == 0xfc00;
+            let loopback = prefix == 128 && value == Ipv6Addr::LOCALHOST;
+            in_ula || loopback
+        }
+    }
+}
+
+fn subnet_is_loopback(network: IpAddr) -> bool {
+    match normalize_ip(network) {
+        IpAddr::V4(value) => value.octets()[0] == 127,
+        IpAddr::V6(value) => value == Ipv6Addr::LOCALHOST,
+    }
+}
+
+fn is_link_local_ip(ip: IpAddr) -> bool {
+    match normalize_ip(ip) {
+        IpAddr::V4(value) => value.is_link_local(),
+        IpAddr::V6(value) => (value.segments()[0] & 0xffc0) == 0xfe80,
+    }
+}
+
+fn interface_address_is_permitted(ip: IpAddr) -> bool {
+    let ip = normalize_ip(ip);
+    if ip.is_unspecified() || ip.is_multicast() || is_link_local_ip(ip) {
+        return false;
+    }
+    match ip {
+        IpAddr::V4(value) => {
+            if value.is_broadcast() {
+                return false;
+            }
+            let octets = value.octets();
+            value.is_loopback()
+                || octets[0] == 10
+                || (octets[0] == 172 && (16..=31).contains(&octets[1]))
+                || (octets[0] == 192 && octets[1] == 168)
+        }
+        IpAddr::V6(value) => value.is_loopback() || (value.segments()[0] & 0xfe00) == 0xfc00,
+    }
+}
+
+fn validate_interface_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() && !byte.is_ascii_whitespace())
+}
+
+/// One CIDR subnet permitted in strict local signaling mode.
+///
+/// Only RFC 1918 IPv4, IPv6 unique-local (`fc00::/7`) and, for explicit test
+/// loopback policies, loopback CIDRs parse successfully. Host bits are
+/// normalized to the network address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct IpSubnet {
+    network: IpAddr,
+    prefix_len: u8,
+}
+
+impl IpSubnet {
+    /// Parse a private/loopback CIDR such as `10.77.0.0/30` or `fd00::/64`.
+    pub fn parse(text: &str) -> Result<Self, PolicyError> {
+        let Some((address_text, prefix_text)) = text.split_once('/') else {
+            return Err(PolicyError::InvalidSubnet(
+                text.to_owned(),
+                "expected CIDR address/prefix".to_owned(),
+            ));
+        };
+        let address: IpAddr = address_text.parse().map_err(|_| {
+            PolicyError::InvalidSubnet(text.to_owned(), "invalid literal IP address".to_owned())
+        })?;
+        if prefix_text.is_empty() || !prefix_text.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(PolicyError::InvalidSubnet(
+                text.to_owned(),
+                "invalid prefix length".to_owned(),
+            ));
+        }
+        let prefix: u16 = prefix_text.parse().map_err(|_| {
+            PolicyError::InvalidSubnet(text.to_owned(), "invalid prefix length".to_owned())
+        })?;
+        let address = normalize_ip(address);
+        let max_prefix = match address {
+            IpAddr::V4(_) => 32u16,
+            IpAddr::V6(_) => 128u16,
+        };
+        if prefix == 0 || prefix > max_prefix {
+            return Err(PolicyError::InvalidSubnet(
+                text.to_owned(),
+                format!("prefix length must be in 1..={max_prefix}"),
+            ));
+        }
+        let prefix = prefix as u8;
+        let network = mask_ip(address, prefix);
+        if !subnet_is_permitted(network, prefix) {
+            return Err(PolicyError::InvalidSubnet(
+                text.to_owned(),
+                "subnet must be entirely within a private RFC 1918, unique-local, or loopback range"
+                    .to_owned(),
+            ));
+        }
+        Ok(Self {
+            network,
+            prefix_len: prefix,
+        })
+    }
+
+    /// Normalized network address.
+    pub fn network(&self) -> IpAddr {
+        self.network
+    }
+
+    /// Prefix length.
+    pub fn prefix_len(&self) -> u8 {
+        self.prefix_len
+    }
+
+    /// Address family of this subnet.
+    pub fn family(&self) -> IpFamily {
+        family_of_ip(self.network)
+    }
+
+    /// Whether the subnet contains this literal address.
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        let ip = normalize_ip(ip);
+        if family_of_ip(ip) != self.family() {
+            return false;
+        }
+        mask_ip(ip, self.prefix_len) == self.network
+    }
+
+    fn is_loopback(&self) -> bool {
+        subnet_is_loopback(self.network)
+    }
+}
+
+impl FromStr for IpSubnet {
+    type Err = PolicyError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value)
+    }
+}
+
+impl fmt::Display for IpSubnet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.network, self.prefix_len)
+    }
+}
+
+/// Violation of a strict local signaling ICE policy.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum LocalPolicyViolation {
+    /// No selected ICE candidate pair exists yet or anymore.
+    #[error("no selected ICE candidate pair is available")]
+    MissingSelectedPair,
+    /// The selected pair statistics are not verified as direct host-to-host.
+    #[error("selected ICE candidate pair is not verified as direct host-to-host")]
+    UnverifiedSelectedPair,
+    /// Local gathering produced no allowed host candidate.
+    #[error("no allowed local ICE host candidate was gathered")]
+    NoAllowedLocalCandidate,
+    /// Local selected candidate type is peer-reflexive.
+    #[error("peer-reflexive local path is forbidden by strict local policy")]
+    PeerReflexiveLocalPath,
+    /// Local selected candidate type is not host.
+    #[error("local selected candidate type {0:?} is not host")]
+    NonHostLocal(CandidateKind),
+    /// Remote selected candidate type is peer-reflexive.
+    #[error("peer-reflexive remote path is forbidden by strict local policy")]
+    PeerReflexiveRemotePath,
+    /// Remote selected candidate type is not host.
+    #[error("remote selected candidate type {0:?} is not host")]
+    NonHostRemote(CandidateKind),
+    /// Selected candidate address is missing.
+    #[error("missing selected {side} candidate address")]
+    MissingAddress { side: &'static str },
+    /// Selected candidate address is not a literal IP.
+    #[error("invalid selected {side} candidate address {address:?}")]
+    InvalidAddress { side: &'static str, address: String },
+    /// Selected candidate address family is not allowed.
+    #[error("selected {side} candidate address {address:?} has a disallowed address family")]
+    AddressFamilyMismatch { side: &'static str, address: String },
+    /// Selected local address does not equal the configured interface address.
+    #[error("selected local address {observed:?} does not match selected interface {expected:?}")]
+    LocalAddressNotInterface { observed: String, expected: String },
+    /// Selected local address is not allowed by policy.
+    #[error("selected local address {0:?} is disallowed by strict local policy")]
+    LocalAddressDisallowed(String),
+    /// Selected remote address is not allowed by policy.
+    #[error("selected remote address {0:?} is disallowed by strict local policy")]
+    RemoteAddressDisallowed(String),
+    /// Selected pair protocol is not UDP.
+    #[error("selected {side} protocol {protocol:?} is not UDP")]
+    ProtocolNotUdp {
+        side: &'static str,
+        protocol: Option<String>,
+    },
+    /// Candidate line in remote SDP is malformed.
+    #[error("malformed remote SDP candidate line")]
+    MalformedCandidateLine,
+}
+
+fn parse_selected_address(
+    side: &'static str,
+    address: Option<&str>,
+) -> Result<IpAddr, LocalPolicyViolation> {
+    let Some(text) = address else {
+        return Err(LocalPolicyViolation::MissingAddress { side });
+    };
+    let ip = text
+        .parse::<IpAddr>()
+        .map_err(|_| LocalPolicyViolation::InvalidAddress {
+            side,
+            address: text.to_owned(),
+        })?;
+    Ok(normalize_ip(ip))
+}
+
+fn protocol_is_udp(protocol: Option<&str>) -> bool {
+    protocol.is_some_and(|value| value.eq_ignore_ascii_case("udp"))
+}
+
+/// Strict local signaling ICE policy for one selected interface.
+///
+/// The policy binds one concrete interface address, permits only UDP host
+/// candidates in the selected family, restricts local candidates to the
+/// selected interface address and remote candidates to configured private
+/// subnets, and validates the selected candidate pair before streams are
+/// admitted. Loopback is rejected unless constructed through
+/// [`LocalRtcPolicy::loopback_for_tests`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalRtcPolicy {
+    interface_ip: IpAddr,
+    interface_name: Option<String>,
+    local_subnets: Vec<IpSubnet>,
+    remote_subnets: Vec<IpSubnet>,
+    local_family: IpFamily,
+    remote_family: IpFamily,
+    loopback_test_mode: bool,
+    strict: bool,
+}
+
+impl LocalRtcPolicy {
+    /// Build a strict production local policy for a selected private interface.
+    pub fn new(
+        interface_ip: IpAddr,
+        interface_name: Option<String>,
+        local_subnets: impl IntoIterator<Item = IpSubnet>,
+        remote_subnets: impl IntoIterator<Item = IpSubnet>,
+    ) -> Result<Self, PolicyError> {
+        Self::build(
+            interface_ip,
+            interface_name,
+            local_subnets,
+            remote_subnets,
+            false,
+        )
+    }
+
+    /// Build an explicit loopback test policy.
+    ///
+    /// This is the only constructor that accepts a loopback interface or
+    /// loopback CIDRs. Production local mode rejects loopback.
+    pub fn loopback_for_tests(
+        interface_ip: IpAddr,
+        interface_name: Option<String>,
+        local_subnets: impl IntoIterator<Item = IpSubnet>,
+        remote_subnets: impl IntoIterator<Item = IpSubnet>,
+    ) -> Result<Self, PolicyError> {
+        Self::build(
+            interface_ip,
+            interface_name,
+            local_subnets,
+            remote_subnets,
+            true,
+        )
+    }
+
+    fn build(
+        interface_ip: IpAddr,
+        interface_name: Option<String>,
+        local_subnets: impl IntoIterator<Item = IpSubnet>,
+        remote_subnets: impl IntoIterator<Item = IpSubnet>,
+        loopback_test_mode: bool,
+    ) -> Result<Self, PolicyError> {
+        let interface_ip = normalize_ip(interface_ip);
+        if let Some(name) = &interface_name
+            && !validate_interface_name(name)
+        {
+            return Err(PolicyError::LocalInterfaceNameInvalid);
+        }
+        if !interface_address_is_permitted(interface_ip) {
+            return Err(PolicyError::LocalInterfaceAddressDenied(interface_ip));
+        }
+        if interface_ip.is_loopback() && !loopback_test_mode {
+            return Err(PolicyError::LocalLoopbackRequiresTestMode(interface_ip));
+        }
+        if loopback_test_mode && !interface_ip.is_loopback() {
+            return Err(PolicyError::LocalLoopbackTestRequiresLoopback(interface_ip));
+        }
+        let interface_family = family_of_ip(interface_ip);
+        let local_subnets: Vec<IpSubnet> = local_subnets.into_iter().collect();
+        let remote_subnets: Vec<IpSubnet> = remote_subnets.into_iter().collect();
+        if local_subnets.is_empty() {
+            return Err(PolicyError::LocalSubnetsEmpty);
+        }
+        if remote_subnets.is_empty() {
+            return Err(PolicyError::RemoteSubnetsEmpty);
+        }
+        for subnet in &local_subnets {
+            if subnet.family() != interface_family {
+                return Err(PolicyError::LocalSubnetFamilyMismatch(
+                    subnet.to_string(),
+                    interface_family,
+                ));
+            }
+            if subnet.is_loopback() && !loopback_test_mode {
+                return Err(PolicyError::LocalLoopbackRequiresTestMode(interface_ip));
+            }
+        }
+        for subnet in &remote_subnets {
+            if subnet.family() != interface_family {
+                return Err(PolicyError::LocalSubnetFamilyMismatch(
+                    subnet.to_string(),
+                    interface_family,
+                ));
+            }
+            if subnet.is_loopback() && !loopback_test_mode {
+                return Err(PolicyError::LocalLoopbackRequiresTestMode(interface_ip));
+            }
+        }
+        if !local_subnets
+            .iter()
+            .any(|subnet| subnet.contains(interface_ip))
+        {
+            return Err(PolicyError::LocalInterfaceNotInSubnets(interface_ip));
+        }
+        Ok(Self {
+            interface_ip,
+            interface_name,
+            local_subnets,
+            remote_subnets,
+            local_family: interface_family,
+            remote_family: interface_family,
+            loopback_test_mode,
+            strict: true,
+        })
+    }
+
+    /// Selected local interface IP address.
+    pub fn interface_ip(&self) -> IpAddr {
+        self.interface_ip
+    }
+
+    /// Optional selected local interface name.
+    pub fn interface_name(&self) -> Option<&str> {
+        self.interface_name.as_deref()
+    }
+
+    /// Allowed local interface subnets.
+    pub fn local_subnets(&self) -> &[IpSubnet] {
+        &self.local_subnets
+    }
+
+    /// Allowed remote peer subnets.
+    pub fn remote_subnets(&self) -> &[IpSubnet] {
+        &self.remote_subnets
+    }
+
+    /// Selected interface address family used as the local family filter.
+    pub fn interface_family(&self) -> IpFamily {
+        family_of_ip(self.interface_ip)
+    }
+
+    /// Allowed local candidate address family.
+    pub fn allowed_local_family(&self) -> IpFamily {
+        self.local_family
+    }
+
+    /// Allowed remote candidate address family.
+    pub fn allowed_remote_family(&self) -> IpFamily {
+        self.remote_family
+    }
+
+    /// Whether this policy is the explicit loopback test pattern.
+    pub fn is_loopback_test(&self) -> bool {
+        self.loopback_test_mode
+    }
+
+    /// Whether strict enforcement is required.
+    pub fn strict(&self) -> bool {
+        self.strict
+    }
+
+    /// Restrict permitted local and remote candidate families.
+    ///
+    /// Strict local mode binds one interface address, so both filters must
+    /// equal that interface family. Other values are rejected rather than
+    /// silently weakened.
+    pub fn with_allowed_families(
+        mut self,
+        local_family: IpFamily,
+        remote_family: IpFamily,
+    ) -> Result<Self, PolicyError> {
+        let interface = self.interface_family();
+        if local_family != interface || remote_family != interface {
+            let requested = if local_family != interface {
+                local_family
+            } else {
+                remote_family
+            };
+            return Err(PolicyError::LocalFamilyUnsupported {
+                requested,
+                interface,
+            });
+        }
+        self.local_family = local_family;
+        self.remote_family = remote_family;
+        Ok(self)
+    }
+
+    /// Mark the policy as strict or non-strict.
+    ///
+    /// The RTC adapter currently supports strict mode only; a non-strict
+    /// policy reports `LOCAL_POLICY_UNSUPPORTED` before session creation.
+    pub fn with_strict(mut self, strict: bool) -> Self {
+        self.strict = strict;
+        self
+    }
+
+    /// Whether this policy allows the literal local candidate address.
+    ///
+    /// Strict local mode permits only the selected interface address; other
+    /// addresses in the local subnet are rejected.
+    pub fn allows_local_address(&self, ip: IpAddr) -> bool {
+        let ip = normalize_ip(ip);
+        self.local_family == family_of_ip(ip)
+            && self.interface_family() == family_of_ip(ip)
+            && (!ip.is_loopback() || self.loopback_test_mode)
+            && ip == self.interface_ip
+            && self.local_subnets.iter().any(|subnet| subnet.contains(ip))
+    }
+
+    /// Whether this policy allows the literal remote candidate address.
+    pub fn allows_remote_address(&self, ip: IpAddr) -> bool {
+        let ip = normalize_ip(ip);
+        if self.remote_family != family_of_ip(ip) || self.interface_family() != family_of_ip(ip) {
+            return false;
+        }
+        if ip.is_unspecified() || ip.is_multicast() || is_link_local_ip(ip) {
+            return false;
+        }
+        if ip.is_loopback() && !self.loopback_test_mode {
+            return false;
+        }
+        self.remote_subnets.iter().any(|subnet| subnet.contains(ip))
+    }
+
+    /// Validate a local candidate type and address.
+    pub fn check_local_candidate(
+        &self,
+        kind: CandidateKind,
+        address: Option<&str>,
+    ) -> Result<(), LocalPolicyViolation> {
+        match kind {
+            CandidateKind::Host => {}
+            CandidateKind::PeerReflexive => {
+                return Err(LocalPolicyViolation::PeerReflexiveLocalPath);
+            }
+            other => return Err(LocalPolicyViolation::NonHostLocal(other)),
+        }
+        let ip = parse_selected_address("local", address)?;
+        if family_of_ip(ip) != self.interface_family() {
+            return Err(LocalPolicyViolation::AddressFamilyMismatch {
+                side: "local",
+                address: ip.to_string(),
+            });
+        }
+        if ip != self.interface_ip {
+            return Err(LocalPolicyViolation::LocalAddressNotInterface {
+                observed: ip.to_string(),
+                expected: self.interface_ip.to_string(),
+            });
+        }
+        if !self.allows_local_address(ip) {
+            return Err(LocalPolicyViolation::LocalAddressDisallowed(ip.to_string()));
+        }
+        Ok(())
+    }
+
+    /// Validate a remote candidate type and address.
+    pub fn check_remote_candidate(
+        &self,
+        kind: CandidateKind,
+        address: Option<&str>,
+    ) -> Result<(), LocalPolicyViolation> {
+        match kind {
+            CandidateKind::PeerReflexive => {
+                return Err(LocalPolicyViolation::PeerReflexiveRemotePath);
+            }
+            CandidateKind::Host => {}
+            other => return Err(LocalPolicyViolation::NonHostRemote(other)),
+        }
+        let ip = parse_selected_address("remote", address)?;
+        if family_of_ip(ip) != self.remote_family || family_of_ip(ip) != self.interface_family() {
+            return Err(LocalPolicyViolation::AddressFamilyMismatch {
+                side: "remote",
+                address: ip.to_string(),
+            });
+        }
+        if !self.allows_remote_address(ip) {
+            return Err(LocalPolicyViolation::RemoteAddressDisallowed(
+                ip.to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validate selected local and remote candidate evidence at connection time.
+    pub fn check_selected_pair(
+        &self,
+        local_kind: CandidateKind,
+        local_address: Option<&str>,
+        local_protocol: Option<&str>,
+        remote_kind: CandidateKind,
+        remote_address: Option<&str>,
+        remote_protocol: Option<&str>,
+    ) -> Result<(), LocalPolicyViolation> {
+        match local_kind {
+            CandidateKind::Host => {}
+            CandidateKind::PeerReflexive => {
+                return Err(LocalPolicyViolation::PeerReflexiveLocalPath);
+            }
+            other => return Err(LocalPolicyViolation::NonHostLocal(other)),
+        }
+        self.check_local_candidate(local_kind, local_address)?;
+        match remote_kind {
+            CandidateKind::Host => {}
+            CandidateKind::PeerReflexive => {
+                return Err(LocalPolicyViolation::PeerReflexiveRemotePath);
+            }
+            other => return Err(LocalPolicyViolation::NonHostRemote(other)),
+        }
+        self.check_remote_candidate(remote_kind, remote_address)?;
+        if !protocol_is_udp(local_protocol) {
+            return Err(LocalPolicyViolation::ProtocolNotUdp {
+                side: "local",
+                protocol: local_protocol.map(str::to_owned),
+            });
+        }
+        if !protocol_is_udp(remote_protocol) {
+            return Err(LocalPolicyViolation::ProtocolNotUdp {
+                side: "remote",
+                protocol: remote_protocol.map(str::to_owned),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Validated local network policy for one endpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetworkPolicy {
@@ -222,6 +888,7 @@ pub struct NetworkPolicy {
     turn_mode: TurnMode,
     relay_only: bool,
     ip_family: IpFamily,
+    local: Option<LocalRtcPolicy>,
 }
 
 impl Default for NetworkPolicy {
@@ -279,6 +946,7 @@ impl NetworkPolicy {
             turn_mode,
             relay_only,
             ip_family,
+            local: None,
         })
     }
 
@@ -300,6 +968,46 @@ impl NetworkPolicy {
             StunOption::Replace(list)
         };
         Self::new(selection, turn_mode, relay_only, ip_family)
+    }
+
+    /// Build a strict local host-only policy from a local RTC policy.
+    pub fn local(local: LocalRtcPolicy) -> Result<Self, PolicyError> {
+        let family = local.interface_family();
+        Self::new(StunOption::Disabled, TurnMode::Off, false, family)?.with_local_policy(local)
+    }
+
+    /// Attach a strict local signaling RTC policy.
+    ///
+    /// Local modes require host candidates only: STUN disabled, TURN off and
+    /// no relay-only mode. A configured family filter must match the selected
+    /// interface family.
+    pub fn with_local_policy(mut self, local: LocalRtcPolicy) -> Result<Self, PolicyError> {
+        if !self.host_candidates_only() {
+            return Err(PolicyError::LocalRequiresHostOnly);
+        }
+        let interface_family = local.interface_family();
+        match self.ip_family {
+            IpFamily::Any => self.ip_family = interface_family,
+            family if family == interface_family => {}
+            requested => {
+                return Err(PolicyError::LocalFamilyUnsupported {
+                    requested,
+                    interface: interface_family,
+                });
+            }
+        }
+        self.local = Some(local);
+        Ok(self)
+    }
+
+    /// Strict local signaling RTC policy, if configured.
+    pub fn local_policy(&self) -> Option<&LocalRtcPolicy> {
+        self.local.as_ref()
+    }
+
+    /// Whether this policy is in strict local signaling mode.
+    pub fn is_local_only(&self) -> bool {
+        self.local.is_some()
     }
 
     /// Effective STUN servers for this policy.
@@ -351,19 +1059,102 @@ impl NetworkPolicy {
             turn_mode: self.turn_mode,
             relay_only: self.relay_only,
             ip_family: self.ip_family,
+            local_policy: self.local.clone(),
         }
     }
 
     /// Whether a local candidate is allowed for this policy.
     pub fn allows_local_candidate(&self, is_relay: bool, address: Option<&str>) -> bool {
+        if let Some(local) = &self.local {
+            if is_relay {
+                return false;
+            }
+            let Some(ip) = address.and_then(|value| value.parse::<IpAddr>().ok()) else {
+                return false;
+            };
+            return local.allows_local_address(normalize_ip(ip));
+        }
         if self.relay_only && !is_relay {
             return false;
         }
         self.allows_address_family(address)
     }
 
+    /// Whether a typed local candidate is allowed for this policy.
+    ///
+    /// In strict local mode only host candidates on the selected interface
+    /// are allowed. In Matrix mode this preserves the existing relay/family
+    /// filter behavior.
+    pub fn allows_local_candidate_kind(&self, kind: CandidateKind, address: Option<&str>) -> bool {
+        if let Some(local) = &self.local {
+            return local.check_local_candidate(kind, address).is_ok();
+        }
+        self.allows_local_candidate(kind.is_relay(), address)
+    }
+
+    /// Validate a typed remote candidate for this policy.
+    pub fn check_remote_candidate(
+        &self,
+        kind: CandidateKind,
+        address: Option<&str>,
+    ) -> Result<(), LocalPolicyViolation> {
+        if let Some(local) = &self.local {
+            return local.check_remote_candidate(kind, address);
+        }
+        if self.allows_address_family(address) {
+            Ok(())
+        } else {
+            Err(LocalPolicyViolation::RemoteAddressDisallowed(
+                address.unwrap_or("").to_owned(),
+            ))
+        }
+    }
+
+    /// Whether a typed remote candidate is allowed for this policy.
+    pub fn allows_remote_candidate_kind(&self, kind: CandidateKind, address: Option<&str>) -> bool {
+        if let Some(local) = &self.local {
+            return local.check_remote_candidate(kind, address).is_ok();
+        }
+        self.allows_address_family(address)
+    }
+
+    /// Validate the selected local/remote pair evidence against the policy.
+    ///
+    /// Non-local policies always return `Ok(())`; local policies require a
+    /// verified host-to-host UDP pair on the selected interface and an allowed
+    /// remote subnet.
+    pub fn validate_selected_pair(
+        &self,
+        local_kind: CandidateKind,
+        local_address: Option<&str>,
+        local_protocol: Option<&str>,
+        remote_kind: CandidateKind,
+        remote_address: Option<&str>,
+        remote_protocol: Option<&str>,
+    ) -> Result<(), LocalPolicyViolation> {
+        let Some(local) = &self.local else {
+            return Ok(());
+        };
+        local.check_selected_pair(
+            local_kind,
+            local_address,
+            local_protocol,
+            remote_kind,
+            remote_address,
+            remote_protocol,
+        )
+    }
+
     /// Whether a remote address is permitted under the IP family filter.
     pub fn allows_address_family(&self, address: Option<&str>) -> bool {
+        if let Some(local) = &self.local {
+            let Some(ip) = address.and_then(|value| value.parse::<IpAddr>().ok()) else {
+                return false;
+            };
+            let ip = normalize_ip(ip);
+            return family_of_ip(ip) == local.allowed_remote_family()
+                && family_of_ip(ip) == local.interface_family();
+        }
         match self.ip_family {
             IpFamily::Any => true,
             IpFamily::V4 => address
@@ -674,6 +1465,7 @@ pub struct NetworkDisclosure {
     turn_mode: TurnMode,
     relay_only: bool,
     ip_family: IpFamily,
+    local_policy: Option<LocalRtcPolicy>,
 }
 
 impl NetworkDisclosure {
@@ -697,6 +1489,11 @@ impl NetworkDisclosure {
         self.ip_family
     }
 
+    /// Strict local signaling policy, if configured.
+    pub fn local_policy(&self) -> Option<&LocalRtcPolicy> {
+        self.local_policy.as_ref()
+    }
+
     /// Whether confirmation is required before any network gathering.
     pub fn requires_confirmation(&self) -> bool {
         !self.stun_servers.is_empty() || self.turn_mode == TurnMode::Matrix
@@ -715,6 +1512,13 @@ impl NetworkDisclosure {
                 "Local host candidates expose local interface IP addresses and UDP ports to the direct peer; Matrix sees signaling routing metadata."
                     .to_owned(),
             );
+        }
+        if let Some(local) = &self.local_policy {
+            metadata.push(format!(
+                "Strict local signaling binds only the selected interface {} and filters ICE to UDP host candidates in family {:?}; stack mDNS is disabled and remote candidates are restricted to configured private subnets.",
+                local.interface_ip(),
+                local.interface_family()
+            ));
         }
         if !self.stun_servers.is_empty() {
             metadata.push(

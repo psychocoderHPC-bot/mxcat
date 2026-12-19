@@ -6,8 +6,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use mxcat_rtc::{
-    CallbackTurnProvider, DEFAULT_STUN_URI, IceHost, IpFamily, NetworkPolicy, PolicyError,
-    StunOption, StunServer, TurnCredentialProvider, TurnCredentials, TurnMode, TurnProviderError,
+    AdapterConfig, CallbackTurnProvider, CandidateKind, DEFAULT_STUN_URI, Generation, IceHost,
+    IpFamily, IpSubnet, LOCAL_POLICY_UNSUPPORTED, LOCAL_POLICY_VIOLATION, LocalPolicyViolation,
+    LocalRtcPolicy, NetworkPolicy, PolicyError, RtcError, StunOption, StunServer,
+    TurnCredentialProvider, TurnCredentials, TurnMode, TurnProviderError,
 };
 
 struct CountingProvider {
@@ -546,4 +548,692 @@ fn local_candidate_event_exposes_observed_ip_port_and_protocol() {
     assert_eq!(explicit.observed_address().as_deref(), Some("198.51.100.7"));
     assert_eq!(explicit.observed_port(), Some(5349));
     assert_eq!(explicit.observed_protocol().as_deref(), Some("TCP"));
+}
+
+fn private_local_rtc_policy() -> LocalRtcPolicy {
+    LocalRtcPolicy::new(
+        "10.77.0.1".parse().unwrap(),
+        Some("sig0".to_owned()),
+        [IpSubnet::parse("10.77.0.0/30").unwrap()],
+        [IpSubnet::parse("10.77.0.0/30").unwrap()],
+    )
+    .expect("private local policy")
+}
+
+fn loopback_local_rtc_policy() -> LocalRtcPolicy {
+    let subnet = IpSubnet::parse("127.0.0.0/8").unwrap();
+    LocalRtcPolicy::loopback_for_tests(
+        "127.0.0.1".parse().unwrap(),
+        Some("lo".to_owned()),
+        [IpSubnet::parse("127.0.0.1/32").unwrap()],
+        [subnet],
+    )
+    .expect("loopback test policy")
+}
+
+#[test]
+fn subnet_parsing_normalizes_private_and_rejects_public_or_broad_ranges() {
+    let subnet = IpSubnet::parse("10.77.0.5/30").unwrap();
+    assert_eq!(subnet.network().to_string(), "10.77.0.4");
+    assert_eq!(subnet.prefix_len(), 30);
+    assert_eq!(subnet.family(), IpFamily::V4);
+    assert_eq!(subnet.to_string(), "10.77.0.4/30");
+    assert!(subnet.contains("10.77.0.6".parse().unwrap()));
+    assert!(!subnet.contains("10.77.0.8".parse().unwrap()));
+    assert!(!subnet.contains("fd00::1".parse().unwrap()));
+
+    let v6 = IpSubnet::parse("fd00:1::/64").unwrap();
+    assert_eq!(v6.family(), IpFamily::V6);
+    assert!(v6.contains("fd00:1::5".parse().unwrap()));
+    assert!(!v6.contains("fc00:1::5".parse().unwrap()));
+
+    assert!(IpSubnet::parse("127.0.0.1/32").is_ok());
+    assert!(IpSubnet::parse("::1/128").is_ok());
+    assert!(IpSubnet::parse("172.16.5.0/24").is_ok());
+    assert!(IpSubnet::parse("192.168.1.0/24").is_ok());
+
+    for bad in [
+        "0.0.0.0/0",
+        "10.0.0.0/7",
+        "192.0.2.0/24",
+        "169.254.0.0/16",
+        "224.0.0.0/4",
+        "fe80::/64",
+        "2001:db8::/32",
+        "fd00::/6",
+        "10.0.0.0",
+        "10.0.0.0/33",
+        "10.0.0.0/abc",
+        "",
+    ] {
+        assert!(IpSubnet::parse(bad).is_err(), "{bad} must be rejected");
+    }
+}
+
+#[test]
+fn local_policy_requires_host_only_and_exposes_configuration() {
+    let local = private_local_rtc_policy();
+    assert_eq!(local.interface_ip().to_string(), "10.77.0.1");
+    assert_eq!(local.interface_name(), Some("sig0"));
+    assert_eq!(local.local_subnets().len(), 1);
+    assert_eq!(local.remote_subnets().len(), 1);
+    assert_eq!(local.interface_family(), IpFamily::V4);
+    assert_eq!(local.allowed_local_family(), IpFamily::V4);
+    assert_eq!(local.allowed_remote_family(), IpFamily::V4);
+    assert!(local.strict());
+    assert!(!local.is_loopback_test());
+
+    let policy = NetworkPolicy::local(local.clone()).unwrap();
+    assert!(policy.is_local_only());
+    assert!(policy.host_candidates_only());
+    assert!(!policy.relay_only());
+    assert_eq!(policy.turn_mode(), TurnMode::Off);
+    assert!(policy.stun_uris().is_empty());
+    assert_eq!(policy.ip_family(), IpFamily::V4);
+    assert!(!policy.contacts_external_ice_services());
+    assert_eq!(policy.local_policy(), Some(&local));
+    let disclosure = policy.disclosure();
+    assert!(disclosure.local_policy().is_some());
+    assert!(!disclosure.requires_confirmation());
+    assert!(
+        disclosure
+            .observed_metadata()
+            .join("\n")
+            .contains("Strict local signaling")
+    );
+
+    assert!(matches!(
+        NetworkPolicy::default().with_local_policy(local.clone()),
+        Err(PolicyError::LocalRequiresHostOnly)
+    ));
+    assert!(matches!(
+        NetworkPolicy::new(StunOption::Disabled, TurnMode::Matrix, false, IpFamily::Any)
+            .unwrap()
+            .with_local_policy(local.clone()),
+        Err(PolicyError::LocalRequiresHostOnly)
+    ));
+    assert!(matches!(
+        NetworkPolicy::new(StunOption::Disabled, TurnMode::Matrix, true, IpFamily::Any)
+            .unwrap()
+            .with_local_policy(local.clone()),
+        Err(PolicyError::LocalRequiresHostOnly)
+    ));
+    assert!(matches!(
+        NetworkPolicy::new(StunOption::Disabled, TurnMode::Off, false, IpFamily::V6)
+            .unwrap()
+            .with_local_policy(local.clone()),
+        Err(PolicyError::LocalFamilyUnsupported { .. })
+    ));
+    assert!(
+        NetworkPolicy::new(StunOption::Disabled, TurnMode::Off, false, IpFamily::Any)
+            .unwrap()
+            .with_local_policy(local)
+            .is_ok()
+    );
+}
+
+#[test]
+fn local_policy_rejects_loopback_in_production_and_bad_interfaces() {
+    let loopback = "127.0.0.1".parse().unwrap();
+    let loopback_subnet = IpSubnet::parse("127.0.0.1/32").unwrap();
+    assert!(matches!(
+        LocalRtcPolicy::new(
+            loopback,
+            Some("lo".to_owned()),
+            [loopback_subnet],
+            [loopback_subnet]
+        ),
+        Err(PolicyError::LocalLoopbackRequiresTestMode(_))
+    ));
+    for bad_ip in [
+        "0.0.0.0",
+        "224.0.0.1",
+        "169.254.1.1",
+        "192.0.2.1",
+        "8.8.8.8",
+        "::",
+        "ff02::1",
+        "fe80::1",
+        "2001:db8::1",
+    ] {
+        assert!(
+            LocalRtcPolicy::new(
+                bad_ip.parse().unwrap(),
+                None,
+                [IpSubnet::parse("10.77.0.0/30").unwrap()],
+                [IpSubnet::parse("10.77.0.0/30").unwrap()],
+            )
+            .is_err(),
+            "{bad_ip} must be rejected as local interface"
+        );
+    }
+
+    let test_policy = loopback_local_rtc_policy();
+    assert!(test_policy.is_loopback_test());
+    assert!(test_policy.allows_local_address(loopback));
+    assert!(test_policy.allows_remote_address(loopback));
+    assert!(test_policy.allows_remote_address("127.0.0.2".parse().unwrap()));
+    assert!(matches!(
+        LocalRtcPolicy::loopback_for_tests(
+            "10.77.0.1".parse().unwrap(),
+            None,
+            [IpSubnet::parse("10.77.0.0/30").unwrap()],
+            [IpSubnet::parse("10.77.0.0/30").unwrap()],
+        ),
+        Err(PolicyError::LocalLoopbackTestRequiresLoopback(_))
+    ));
+    assert!(matches!(
+        LocalRtcPolicy::new(
+            "10.77.0.1".parse().unwrap(),
+            None,
+            [IpSubnet::parse("127.0.0.1/32").unwrap()],
+            [IpSubnet::parse("10.77.0.0/30").unwrap()],
+        ),
+        Err(PolicyError::LocalLoopbackRequiresTestMode(_))
+    ));
+    assert!(matches!(
+        LocalRtcPolicy::new(
+            "10.77.0.1".parse().unwrap(),
+            Some("bad name".to_owned()),
+            [IpSubnet::parse("10.77.0.0/30").unwrap()],
+            [IpSubnet::parse("10.77.0.0/30").unwrap()],
+        ),
+        Err(PolicyError::LocalInterfaceNameInvalid)
+    ));
+    assert!(matches!(
+        LocalRtcPolicy::new(
+            "10.77.0.1".parse().unwrap(),
+            None,
+            [IpSubnet::parse("10.77.1.0/30").unwrap()],
+            [IpSubnet::parse("10.77.0.0/30").unwrap()],
+        ),
+        Err(PolicyError::LocalInterfaceNotInSubnets(_))
+    ));
+    assert!(matches!(
+        LocalRtcPolicy::new(
+            "10.77.0.1".parse().unwrap(),
+            None,
+            [] as [IpSubnet; 0],
+            [IpSubnet::parse("10.77.0.0/30").unwrap()],
+        ),
+        Err(PolicyError::LocalSubnetsEmpty)
+    ));
+    assert!(matches!(
+        LocalRtcPolicy::new(
+            "10.77.0.1".parse().unwrap(),
+            None,
+            [IpSubnet::parse("10.77.0.0/30").unwrap()],
+            [] as [IpSubnet; 0],
+        ),
+        Err(PolicyError::RemoteSubnetsEmpty)
+    ));
+    assert!(matches!(
+        LocalRtcPolicy::new(
+            "10.77.0.1".parse().unwrap(),
+            None,
+            [IpSubnet::parse("10.77.0.0/30").unwrap()],
+            [IpSubnet::parse("fd00::/64").unwrap()],
+        ),
+        Err(PolicyError::LocalSubnetFamilyMismatch(_, IpFamily::V4))
+    ));
+
+    let v6 = LocalRtcPolicy::new(
+        "fd00::1".parse().unwrap(),
+        None,
+        [IpSubnet::parse("fd00::/64").unwrap()],
+        [IpSubnet::parse("fd00::/64").unwrap()],
+    )
+    .unwrap();
+    assert_eq!(v6.interface_family(), IpFamily::V6);
+
+    let local = private_local_rtc_policy();
+    assert!(
+        local
+            .clone()
+            .with_allowed_families(IpFamily::V4, IpFamily::V4)
+            .is_ok()
+    );
+    assert!(matches!(
+        local
+            .clone()
+            .with_allowed_families(IpFamily::Any, IpFamily::V4),
+        Err(PolicyError::LocalFamilyUnsupported { .. })
+    ));
+    assert!(matches!(
+        local.with_allowed_families(IpFamily::V4, IpFamily::V6),
+        Err(PolicyError::LocalFamilyUnsupported { .. })
+    ));
+}
+
+#[test]
+fn local_candidate_address_and_subnet_policy_allow_and_deny() {
+    let local = private_local_rtc_policy();
+    let policy = NetworkPolicy::local(local.clone()).unwrap();
+
+    assert!(policy.allows_local_candidate_kind(CandidateKind::Host, Some("10.77.0.1")));
+    assert!(!policy.allows_local_candidate_kind(CandidateKind::Host, Some("10.77.0.2")));
+    assert!(!policy.allows_local_candidate_kind(CandidateKind::Host, Some("10.77.0.5")));
+    assert!(!policy.allows_local_candidate_kind(CandidateKind::Host, Some("fd00::1")));
+    for kind in [
+        CandidateKind::ServerReflexive,
+        CandidateKind::PeerReflexive,
+        CandidateKind::Relay,
+        CandidateKind::Unknown,
+    ] {
+        assert!(
+            !policy.allows_local_candidate_kind(kind, Some("10.77.0.1")),
+            "{kind:?} must be rejected"
+        );
+    }
+    assert!(!policy.allows_local_candidate_kind(CandidateKind::Host, Some("host.local")));
+    assert!(!policy.allows_local_candidate_kind(CandidateKind::Host, None));
+    assert!(!policy.allows_local_candidate(false, Some("10.77.0.2")));
+    assert!(policy.allows_local_candidate(false, Some("10.77.0.1")));
+    assert!(!policy.allows_local_candidate(true, Some("10.77.0.1")));
+
+    assert!(policy.allows_remote_candidate_kind(CandidateKind::Host, Some("10.77.0.2")));
+    assert!(!policy.allows_remote_candidate_kind(CandidateKind::Host, Some("10.77.0.5")));
+    assert!(!policy.allows_remote_candidate_kind(CandidateKind::Host, Some("10.77.1.2")));
+    assert!(!policy.allows_remote_candidate_kind(CandidateKind::Host, Some("fd00::1")));
+    assert!(!policy.allows_remote_candidate_kind(CandidateKind::Host, Some("127.0.0.1")));
+    assert!(!policy.allows_remote_candidate_kind(CandidateKind::Host, Some("host.local")));
+    assert!(!policy.allows_remote_candidate_kind(CandidateKind::Host, None));
+    for kind in [
+        CandidateKind::ServerReflexive,
+        CandidateKind::PeerReflexive,
+        CandidateKind::Relay,
+        CandidateKind::Unknown,
+    ] {
+        assert!(
+            !policy.allows_remote_candidate_kind(kind, Some("10.77.0.2")),
+            "{kind:?} must be rejected"
+        );
+    }
+    assert!(!policy.allows_address_family(Some("2001:db8::5")));
+    assert!(!policy.allows_address_family(Some("host.local")));
+    assert!(!policy.allows_address_family(None));
+
+    let Err(LocalPolicyViolation::PeerReflexiveRemotePath) =
+        policy.check_remote_candidate(CandidateKind::PeerReflexive, Some("10.77.0.2"))
+    else {
+        panic!("PRFLX must be rejected");
+    };
+    let Err(LocalPolicyViolation::NonHostRemote(CandidateKind::ServerReflexive)) =
+        policy.check_remote_candidate(CandidateKind::ServerReflexive, Some("10.77.0.2"))
+    else {
+        panic!("srflx must be rejected");
+    };
+    let Err(LocalPolicyViolation::AddressFamilyMismatch { side: "remote", .. }) =
+        policy.check_remote_candidate(CandidateKind::Host, Some("fd00::1"))
+    else {
+        panic!("family must be rejected");
+    };
+    let Err(LocalPolicyViolation::RemoteAddressDisallowed(_)) =
+        policy.check_remote_candidate(CandidateKind::Host, Some("10.77.0.5"))
+    else {
+        panic!("remote subnet must be enforced");
+    };
+    let Err(LocalPolicyViolation::InvalidAddress { side: "remote", .. }) =
+        policy.check_remote_candidate(CandidateKind::Host, Some("host.local"))
+    else {
+        panic!("mDNS name must be rejected");
+    };
+    let Err(LocalPolicyViolation::MissingAddress { side: "remote" }) =
+        policy.check_remote_candidate(CandidateKind::Host, None)
+    else {
+        panic!("missing address must be rejected");
+    };
+    let Err(LocalPolicyViolation::LocalAddressNotInterface { .. }) =
+        local.check_local_candidate(CandidateKind::Host, Some("10.77.0.2"))
+    else {
+        panic!("local candidate must match interface");
+    };
+
+    let loopback_policy = NetworkPolicy::local(loopback_local_rtc_policy()).unwrap();
+    assert!(loopback_policy.allows_remote_candidate_kind(CandidateKind::Host, Some("127.0.0.1")));
+    assert!(loopback_policy.allows_remote_candidate_kind(CandidateKind::Host, Some("127.0.0.2")));
+    assert!(!loopback_policy.allows_local_candidate_kind(CandidateKind::Host, Some("127.0.0.2")));
+    let production = NetworkPolicy::local(private_local_rtc_policy()).unwrap();
+    assert!(!production.allows_remote_candidate_kind(CandidateKind::Host, Some("127.0.0.1")));
+}
+
+#[test]
+fn local_selected_pair_validation_rejects_prflx_and_unexpected_pairs() {
+    let local = private_local_rtc_policy();
+    let policy = NetworkPolicy::local(local.clone()).unwrap();
+
+    assert!(
+        policy
+            .validate_selected_pair(
+                CandidateKind::Host,
+                Some("10.77.0.1"),
+                Some("udp"),
+                CandidateKind::Host,
+                Some("10.77.0.2"),
+                Some("UDP"),
+            )
+            .is_ok()
+    );
+
+    type PairCase<'a> = (
+        &'a str,
+        CandidateKind,
+        Option<&'a str>,
+        Option<&'a str>,
+        CandidateKind,
+        Option<&'a str>,
+        Option<&'a str>,
+        fn(&LocalPolicyViolation) -> bool,
+    );
+    let cases: [PairCase<'_>; 14] = [
+        (
+            "local prflx",
+            CandidateKind::PeerReflexive,
+            Some("10.77.0.1"),
+            Some("udp"),
+            CandidateKind::Host,
+            Some("10.77.0.2"),
+            Some("udp"),
+            |v| matches!(v, LocalPolicyViolation::PeerReflexiveLocalPath),
+        ),
+        (
+            "remote prflx",
+            CandidateKind::Host,
+            Some("10.77.0.1"),
+            Some("udp"),
+            CandidateKind::PeerReflexive,
+            Some("10.77.0.2"),
+            Some("udp"),
+            |v| matches!(v, LocalPolicyViolation::PeerReflexiveRemotePath),
+        ),
+        (
+            "local srflx",
+            CandidateKind::ServerReflexive,
+            Some("10.77.0.1"),
+            Some("udp"),
+            CandidateKind::Host,
+            Some("10.77.0.2"),
+            Some("udp"),
+            |v| {
+                matches!(
+                    v,
+                    LocalPolicyViolation::NonHostLocal(CandidateKind::ServerReflexive)
+                )
+            },
+        ),
+        (
+            "remote relay",
+            CandidateKind::Host,
+            Some("10.77.0.1"),
+            Some("udp"),
+            CandidateKind::Relay,
+            Some("10.77.0.2"),
+            Some("udp"),
+            |v| matches!(v, LocalPolicyViolation::NonHostRemote(CandidateKind::Relay)),
+        ),
+        (
+            "local address mismatch",
+            CandidateKind::Host,
+            Some("10.77.0.2"),
+            Some("udp"),
+            CandidateKind::Host,
+            Some("10.77.0.2"),
+            Some("udp"),
+            |v| matches!(v, LocalPolicyViolation::LocalAddressNotInterface { .. }),
+        ),
+        (
+            "local missing",
+            CandidateKind::Host,
+            None,
+            Some("udp"),
+            CandidateKind::Host,
+            Some("10.77.0.2"),
+            Some("udp"),
+            |v| matches!(v, LocalPolicyViolation::MissingAddress { side: "local" }),
+        ),
+        (
+            "local malformed",
+            CandidateKind::Host,
+            Some("bad"),
+            Some("udp"),
+            CandidateKind::Host,
+            Some("10.77.0.2"),
+            Some("udp"),
+            |v| {
+                matches!(
+                    v,
+                    LocalPolicyViolation::InvalidAddress { side: "local", .. }
+                )
+            },
+        ),
+        (
+            "local family",
+            CandidateKind::Host,
+            Some("fd00::1"),
+            Some("udp"),
+            CandidateKind::Host,
+            Some("10.77.0.2"),
+            Some("udp"),
+            |v| {
+                matches!(
+                    v,
+                    LocalPolicyViolation::AddressFamilyMismatch { side: "local", .. }
+                )
+            },
+        ),
+        (
+            "remote subnet",
+            CandidateKind::Host,
+            Some("10.77.0.1"),
+            Some("udp"),
+            CandidateKind::Host,
+            Some("10.77.1.2"),
+            Some("udp"),
+            |v| matches!(v, LocalPolicyViolation::RemoteAddressDisallowed(_)),
+        ),
+        (
+            "remote family",
+            CandidateKind::Host,
+            Some("10.77.0.1"),
+            Some("udp"),
+            CandidateKind::Host,
+            Some("fd00::2"),
+            Some("udp"),
+            |v| {
+                matches!(
+                    v,
+                    LocalPolicyViolation::AddressFamilyMismatch { side: "remote", .. }
+                )
+            },
+        ),
+        (
+            "remote loopback production",
+            CandidateKind::Host,
+            Some("10.77.0.1"),
+            Some("udp"),
+            CandidateKind::Host,
+            Some("127.0.0.1"),
+            Some("udp"),
+            |v| matches!(v, LocalPolicyViolation::RemoteAddressDisallowed(_)),
+        ),
+        (
+            "local tcp",
+            CandidateKind::Host,
+            Some("10.77.0.1"),
+            Some("tcp"),
+            CandidateKind::Host,
+            Some("10.77.0.2"),
+            Some("udp"),
+            |v| {
+                matches!(
+                    v,
+                    LocalPolicyViolation::ProtocolNotUdp { side: "local", .. }
+                )
+            },
+        ),
+        (
+            "remote missing protocol",
+            CandidateKind::Host,
+            Some("10.77.0.1"),
+            Some("udp"),
+            CandidateKind::Host,
+            Some("10.77.0.2"),
+            None,
+            |v| {
+                matches!(
+                    v,
+                    LocalPolicyViolation::ProtocolNotUdp { side: "remote", .. }
+                )
+            },
+        ),
+        (
+            "remote tcp",
+            CandidateKind::Host,
+            Some("10.77.0.1"),
+            Some("udp"),
+            CandidateKind::Host,
+            Some("10.77.0.2"),
+            Some("tcp"),
+            |v| {
+                matches!(
+                    v,
+                    LocalPolicyViolation::ProtocolNotUdp { side: "remote", .. }
+                )
+            },
+        ),
+    ];
+    for (
+        label,
+        local_kind,
+        local_address,
+        local_protocol,
+        remote_kind,
+        remote_address,
+        remote_protocol,
+        predicate,
+    ) in cases
+    {
+        let violation = policy
+            .validate_selected_pair(
+                local_kind,
+                local_address,
+                local_protocol,
+                remote_kind,
+                remote_address,
+                remote_protocol,
+            )
+            .expect_err(label);
+        assert!(predicate(&violation), "{label}: unexpected {violation:?}");
+    }
+
+    let loopback = NetworkPolicy::local(loopback_local_rtc_policy()).unwrap();
+    assert!(
+        loopback
+            .validate_selected_pair(
+                CandidateKind::Host,
+                Some("127.0.0.1"),
+                Some("udp"),
+                CandidateKind::Host,
+                Some("127.0.0.1"),
+                Some("udp"),
+            )
+            .is_ok()
+    );
+    let matrix =
+        NetworkPolicy::new(StunOption::Disabled, TurnMode::Off, false, IpFamily::Any).unwrap();
+    assert!(
+        matrix
+            .validate_selected_pair(
+                CandidateKind::PeerReflexive,
+                None,
+                None,
+                CandidateKind::Relay,
+                None,
+                Some("tcp"),
+            )
+            .is_ok()
+    );
+}
+
+#[test]
+fn adapter_config_local_validation_and_unsupported_policy() {
+    let generation = Generation::new(1);
+    let local = private_local_rtc_policy();
+    let policy = NetworkPolicy::local(local).unwrap();
+    let config = AdapterConfig::new(generation, policy);
+    config.validate().expect("valid local config");
+    assert!(config.local_policy().is_some());
+
+    config
+        .clone()
+        .with_udp_bind_addrs(vec!["10.77.0.1:0".to_owned()])
+        .validate()
+        .expect("matching selected-interface bind");
+    for addrs in [
+        vec!["0.0.0.0:0".to_owned()],
+        vec!["10.77.0.2:0".to_owned()],
+        vec!["[::]:0".to_owned()],
+        vec!["10.77.0.1:0".to_owned(), "10.77.0.1:0".to_owned()],
+    ] {
+        let error = config
+            .clone()
+            .with_udp_bind_addrs(addrs.clone())
+            .validate()
+            .expect_err("bind override must be unsupported");
+        assert!(
+            matches!(error, RtcError::LocalPolicyUnsupported(_)),
+            "{addrs:?}: {error}"
+        );
+        assert!(error.to_string().starts_with(LOCAL_POLICY_UNSUPPORTED));
+    }
+
+    let non_strict = private_local_rtc_policy().with_strict(false);
+    let policy = NetworkPolicy::local(non_strict).unwrap();
+    let error = AdapterConfig::new(generation, policy)
+        .validate()
+        .expect_err("non-strict local policy unsupported");
+    assert!(
+        matches!(error, RtcError::LocalPolicyUnsupported(_)),
+        "{error}"
+    );
+    assert_eq!(
+        RtcError::LocalPolicy(LocalPolicyViolation::MissingSelectedPair).to_string(),
+        format!("{LOCAL_POLICY_VIOLATION}: no selected ICE candidate pair is available")
+    );
+
+    let production = NetworkPolicy::local(private_local_rtc_policy()).unwrap();
+    let error = AdapterConfig::new(generation, production)
+        .with_allow_loopback_candidate(true)
+        .validate()
+        .expect_err("production local mode rejects loopback test flag");
+    assert!(
+        matches!(
+            error,
+            RtcError::Policy(PolicyError::LocalLoopbackCandidateNotAllowed)
+        ),
+        "{error}"
+    );
+
+    let loopback = NetworkPolicy::local(loopback_local_rtc_policy()).unwrap();
+    AdapterConfig::new(generation, loopback.clone())
+        .with_allow_loopback_candidate(true)
+        .with_udp_bind_addrs(vec!["127.0.0.1:0".to_owned()])
+        .validate()
+        .expect("loopback test policy");
+    AdapterConfig::new(generation, loopback)
+        .validate()
+        .expect("loopback test policy auto-binds selected interface");
+
+    let host_only =
+        NetworkPolicy::new(StunOption::Disabled, TurnMode::Off, false, IpFamily::V4).unwrap();
+    AdapterConfig::new(generation, host_only)
+        .with_local_policy(private_local_rtc_policy())
+        .expect("attach local policy")
+        .validate()
+        .expect("attached local policy validates");
+    assert!(matches!(
+        AdapterConfig::new(generation, NetworkPolicy::default())
+            .with_local_policy(private_local_rtc_policy()),
+        Err(RtcError::Policy(PolicyError::LocalRequiresHostOnly))
+    ));
 }

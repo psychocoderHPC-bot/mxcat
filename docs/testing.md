@@ -238,6 +238,31 @@ The test counts include the existing T16 behavior plus five new runtime tests ov
 
 Pending live/controlled-lab work (not claimed by this addendum): interactive confirmation against a real `/dev/tty` and public/controlled STUN/TURN providers, verification that configured-host rendering matches actual network destinations with packet capture in a controlled lab, live TURN credential expiry/refresh and live `--relay-only` (existing T17/R06 gaps), and a live two-host rerun through the new disclosure gate. No public STUN/TURN network calls are made by these tests.
 
+## Local signaling RTC policy validation (SIG-W3)
+
+Branch `feat/local-signaling-rtc` on base main `e3a502501b97b4d4ba779aaa34e4b638cb9e0688` adds the strict local signaling RTC policy in `mxcat-rtc` only; runtime, CLI and core sources are unchanged. Validation was run on `hal` (Rust 1.100.1, isolated `/tmp/mxcat-sigw3/repo` and warm `/tmp/mxcat-sigw3-target` (initial dependency/build cache cold), detached `setsid -w` runs, no public STUN/TURN network calls) at source commit `fa8472de801aa1ccfd047c629cbcd538d7b9287b` (tree `b4aa6d916b34c462a2cb99dd303068a52f6a71c2`).
+
+| Check | Result |
+|---|---|
+| `cargo test -p mxcat-rtc --features webrtc-backend --locked` | passed; 58 passed, 0 failed, 0 ignored (8.10 s warm) — 1 lib, 6 limits, 22 network_policy, 10 stats_classification, 19 webrtc_loopback |
+| `cargo test -p mxcat-rtc --locked` | passed; 39 passed, 0 failed, 0 ignored (0.93 s warm) |
+| `cargo clippy -p mxcat-rtc --all-targets --all-features --locked -- -D warnings` | passed; exit 0 (1.06 s warm) |
+| `cargo clippy -p mxcat-rtc --all-targets --locked -- -D warnings` | passed; exit 0 (0.60 s warm) |
+| `cargo fmt --all -- --check` | passed; exit 0 (1.53 s) |
+| `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked` | passed; exit 0 (4.55 s warm) |
+| `reuse lint` | passed; 260/260 files MPL-2.0 (0.97 s) |
+| `scripts/check-docs.sh` | passed; 17 Markdown, 24 metadata files (0.14 s) |
+| `git diff --check` | passed; clean worktree before and after |
+| `cargo test -p mxcat-runtime --all-features --locked` | passed; 206 passed, 0 failed, 1 ignored (48.15 s warm), preserving T13/T14/T24 and other existing runtime behavior |
+
+Added deterministic coverage:
+
+- `tests/network_policy.rs`: CIDR normalization and rejection of public, link-local, multicast, catch-all and malformed ranges; strict local policy configuration and host-only requirement; production loopback rejection versus explicit `loopback_for_tests`; interface/name validation; local/remote subnet, family, candidate-type and address allow/deny; selection-pair validation rejecting local/remote PRFLX, server-reflexive, relay, wrong family, wrong interface, outside-subnet, malformed/missing address and non-UDP protocol; adapter validation rejecting non-strict policy and wildcard/multiple/mismatched bind overrides with `LOCAL_POLICY_UNSUPPORTED`; Matrix `validate_selected_pair` remains permissive.
+- `tests/stats_classification.rs`: selected-pair address/port/protocol and interface evidence propagation, mismatch fails closed as unknown, and fallback completion from the exact selected pair.
+- `tests/webrtc_loopback.rs`: real loopback candidate gathering is restricted to the selected interface host/UDP candidate; remote candidate filtering drops srflx/prflx/relay/outside-subnet/wrong-family/mDNS/malformed candidates; remote SDP candidate rejection with typed `LOCAL_POLICY_VIOLATION`; unverified local path tears down failed; unsupported local enforcement fails session build; Matrix SDP candidate filtering unchanged; a real loopback pair test accepts either validated host-pair evidence with stream round trip or typed PRFLX rejection and failed-state teardown, covering the stack's authenticated inbound-STUN PRFLX behavior honestly.
+
+Limits of this validation: no public network, STUN or TURN calls were made; tests use deterministic policy/snapshot inputs plus local loopback sockets. Private-IP network-namespace, Podman, multicast mDNS discovery and local signaling CLI/runtime integration are not executed here and remain pending. The documentation-only testing update does not change code or tests.
+
 ## Live Matrix and TURN relay test evidence
 
 The live campaign used two fresh mxcat profiles on one disposable-style Matrix account on `matrix.org`, one on `hal` (listener side) and one on `fwk394` (connector side), with an existing Matrix-verified Element session as the verification peer. The host logs and profile stores stayed outside the repository; no real Matrix ID, passphrase, or device ID is reproduced here.
