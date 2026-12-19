@@ -43,6 +43,15 @@ unavailable.
 - `--signaling matrix` is the default for `listen`, `connect`, and `discover`.
   Existing Matrix login, verification, approval, filtered sync, default STUN,
   and optional Matrix TURN behavior stay unchanged.
+- The Matrix device onboarding rules in [Authentication](authentication.md)
+  and [Getting started](getting-started.md) apply only to Matrix signaling.
+  Matrix login creates an unverified device, own-profile `verified=true` is a
+  local self-view, Element verification and outgoing `mxcat verify --device`
+  SAS apply before `mxcat trust` or delegated approval, and live
+  `request-access` delivery remains unverified. Local `direct` and `mdns`
+  modes use disposable `local-mtls-v1` identities instead: they have no Matrix
+  login, device ID, Matrix verification, Element Device overview step,
+  `mxcat devices` verification state, or delegated request-access flow.
 - Local modes are explicit. mxcat never switches from Matrix to direct or
   mDNS because login, discovery, or verification failed, and never selects
   local signaling implicitly.
