@@ -714,22 +714,28 @@ async fn send_legacy_login_frame(
     id: &str,
     user: &str,
 ) -> mxcat_runtime::ResponseFrame {
-    let legacy = serde_json::json!({
-        "protocol": 1,
-        "id": id,
-        "required_features": ["login.device-code.v1"],
-        "request": {"op": "login", "user": user},
-    });
-    let body = serde_json::to_vec(&legacy).expect("encode legacy login frame");
+    // A login without passphrase and with strict_isolation omitted/false must
+    // still obey the daemon's loaded strict-isolation policy. Login secrets
+    // travel in the private non-JSON frame, so this uses that frame.
+    let request_id = mxcat_runtime::RequestId::new(id).expect("request id");
+    let request = IpcRequest::Login {
+        user: user.to_owned(),
+        homeserver: None,
+        passphrase: None,
+        strict_isolation: false,
+    };
+    let private =
+        mxcat_runtime::PrivateRequestFrame::new(request_id, request).expect("private frame");
+    let body = private.encode_body().expect("encode private login frame");
     let mut stream = tokio::net::UnixStream::connect(&paths.socket_path)
         .await
-        .expect("connect raw legacy IPC");
+        .expect("connect raw login IPC");
     write_frame_body(&mut stream, &body)
         .await
-        .expect("write legacy login frame");
+        .expect("write private login frame");
     let response_body = read_frame_bytes(&mut stream)
         .await
-        .expect("read legacy login response");
+        .expect("read login response");
     serde_json::from_slice(&response_body).expect("decode response frame")
 }
 
@@ -1562,12 +1568,7 @@ async fn login_ipc_requires_protocol_version_and_capability_feature() {
         protocol: 1,
         id: mxcat_runtime::RequestId::new("missing-feature").unwrap(),
         required_features: Vec::new(),
-        request: IpcRequest::Login {
-            user: "@alice:example.org".into(),
-            homeserver: None,
-            passphrase: None,
-            strict_isolation: false,
-        },
+        request: IpcRequest::ApproverList,
     };
     write_frame_body(&mut stream, &serde_json::to_vec(&frame).unwrap())
         .await
@@ -1589,12 +1590,7 @@ async fn login_ipc_requires_protocol_version_and_capability_feature() {
         protocol: 2,
         id: mxcat_runtime::RequestId::new("wrong-version").unwrap(),
         required_features: Vec::new(),
-        request: IpcRequest::Login {
-            user: "@alice:example.org".into(),
-            homeserver: None,
-            passphrase: None,
-            strict_isolation: false,
-        },
+        request: IpcRequest::ApproverList,
     };
     write_frame_body(&mut stream, &serde_json::to_vec(&frame).unwrap())
         .await

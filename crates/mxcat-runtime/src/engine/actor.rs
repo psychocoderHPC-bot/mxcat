@@ -9,6 +9,7 @@ use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use zeroize::Zeroize;
 
 use mxcat_core::{
     self as core, AuthorizedSession, BindSpec, CancelReason, ChallengeHandle, ChallengeId,
@@ -72,6 +73,9 @@ pub enum ActorMsg {
         cancel: CancellationToken,
         events: JobEventSender,
         reply: oneshot::Sender<Result<(), IpcError>>,
+        /// Signalled when start resolution completes (listener inserted or
+        /// start rejected/failed), independent of the job lifetime reply.
+        start_ack: oneshot::Sender<()>,
     },
     JobCancelled {
         daemon_job_id: String,
@@ -154,6 +158,10 @@ pub enum ActorMsg {
     TotpPolicyChanged {
         services: Vec<core::ServiceName>,
         reply: oneshot::Sender<()>,
+    },
+    ServiceActive {
+        service: core::ServiceName,
+        reply: oneshot::Sender<bool>,
     },
     Tick,
     Shutdown {
@@ -512,6 +520,7 @@ pub struct Actor {
     connector_prompt_by_session: BTreeMap<CoreSessionId, String>,
     totp_connector_responded: BTreeSet<CoreSessionId>,
     totp_clock_monitor: Arc<TotpClockMonitor>,
+    totp_policy_lock: Arc<Mutex<()>>,
 }
 
 fn totp_policy_record(service: &str) -> crate::store::ServicePolicyRecord {
@@ -595,6 +604,7 @@ impl Actor {
         enrollment_decision_processed: Arc<AtomicU64>,
         totp: Arc<Mutex<Option<Arc<totp::TotpService>>>>,
         totp_clock_monitor: Arc<TotpClockMonitor>,
+        totp_policy_lock: Arc<Mutex<()>>,
     ) -> Self {
         let monotonic_origin_ms = monotonic_clock.now_millis();
         Self {
@@ -628,6 +638,7 @@ impl Actor {
             connector_prompt_by_session: BTreeMap::new(),
             totp_connector_responded: BTreeSet::new(),
             totp_clock_monitor,
+            totp_policy_lock,
         }
     }
 
@@ -686,7 +697,11 @@ impl Actor {
                 cancel,
                 events,
                 reply,
-            } => self.handle_start_job(ctx, job, spec, cancel, events, reply),
+                start_ack,
+            } => {
+                self.handle_start_job(ctx, job, spec, cancel, events, reply);
+                let _ = start_ack.send(());
+            }
             ActorMsg::JobCancelled { daemon_job_id } => self.handle_job_cancelled(&daemon_job_id),
             ActorMsg::CoreCommand { command, reply } => {
                 let result = self.handle_core_command(command);
@@ -844,6 +859,11 @@ impl Actor {
             ActorMsg::TotpPolicyChanged { services, reply } => {
                 self.handle_totp_policy_changed(services);
                 let _ = reply.send(());
+            }
+            ActorMsg::ServiceActive { service, reply } => {
+                let active = self.listeners.contains_key(&service)
+                    || self.sessions.values().any(|entry| entry.service == service);
+                let _ = reply.send(active);
             }
             ActorMsg::Tick => self.on_tick(),
             ActorMsg::Shutdown { .. } => {}
@@ -1256,6 +1276,12 @@ impl Actor {
         challenge: String,
         code: TotpCode,
     ) {
+        // Serialize consume/recheck/grant against rotation, revoke, lock and
+        // binding policy mutation. No await occurs while this lock is held.
+        let policy_lock = self.totp_policy_lock.clone();
+        let _policy_guard = policy_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(entry) = self.sessions.get(&session_id) else {
             return;
         };
@@ -1830,12 +1856,25 @@ impl Actor {
         let totp = self
             .totp_service()
             .ok_or(EngineError::Totp(TotpRuntimeError::Storage))?;
+        // Serialize binding/policy resolution with TOTP authorization grants
+        // and administrative policy mutation. This is synchronous work only.
+        let policy_lock = self.totp_policy_lock.clone();
+        let _policy_guard = policy_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now_mono = self.monotonic_clock.now_millis();
+        let previous_snapshot = if requested_factor.is_some() {
+            totp.binding_snapshot(&service_name, now_mono)
+                .map_err(EngineError::Totp)?
+        } else {
+            None
+        };
         let resolution = totp
             .resolve_listener(
                 &service_name,
                 requested_factor,
                 existing_method.as_deref(),
-                self.monotonic_clock.now_millis(),
+                now_mono,
             )
             .map_err(EngineError::Totp)?;
         match resolution {
@@ -1851,13 +1890,32 @@ impl Actor {
                 }
                 Ok(spec)
             }
-            ListenerTotpResolution::UseExisting(binding, _)
-            | ListenerTotpResolution::Create(binding, _) => {
+            ListenerTotpResolution::UseExisting(binding, _) => {
                 if existing_method.as_deref() != Some(TOTP_AUTH_METHOD) {
                     let record = totp_policy_record(&request.name);
                     ctx.store
                         .save_service_policy(&record)
                         .map_err(EngineError::Storage)?;
+                    if let Ok(mut auth) = self.auth.lock() {
+                        auth.install_policy_record(record);
+                    }
+                }
+                spec.with_totp_binding(binding).map_err(EngineError::Core)
+            }
+            ListenerTotpResolution::Create(binding, _) => {
+                if existing_method.as_deref() != Some(TOTP_AUTH_METHOD) {
+                    let record = totp_policy_record(&request.name);
+                    if let Err(error) = ctx.store.save_service_policy(&record) {
+                        if let Err(rollback) = totp.restore_service_binding(
+                            &service_name,
+                            previous_snapshot,
+                            self.monotonic_clock.now_millis(),
+                        ) {
+                            tracing::error!(%rollback, "TOTP binding rollback failed");
+                            return Err(EngineError::Totp(TotpRuntimeError::Storage));
+                        }
+                        return Err(EngineError::Storage(error));
+                    }
                     if let Ok(mut auth) = self.auth.lock() {
                         auth.install_policy_record(record);
                     }
@@ -4975,6 +5033,14 @@ impl Actor {
         now: u64,
     ) {
         let message = inbound.message;
+        let enrollment_request_id = message.id.as_str().to_owned();
+        if enrollment_request_id.len() != 32
+            || !enrollment_request_id
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return;
+        }
         let Some(requester_device) = message.requester_device.as_ref() else {
             return;
         };
@@ -5069,10 +5135,11 @@ impl Actor {
                 created_at_ms: now,
                 expires_at_ms: now,
             };
-            let request_id = match auth.insert_pending_request(pending, now) {
-                Ok(id) => id,
-                Err(_) => return,
-            };
+            let request_id =
+                match auth.insert_pending_request_with_id(pending, enrollment_request_id, now) {
+                    Ok(id) => id,
+                    Err(_) => return,
+                };
             let Some(stored) = auth.pending_requests.get(&request_id).cloned() else {
                 return;
             };
@@ -8234,16 +8301,20 @@ async fn run_listener_driver(
                                 return;
                             }
                             ControlMessage::AuthResponse {
-                                challenge, code, ..
+                                challenge,
+                                mut code,
+                                ..
                             } => {
                                 let parsed = match TotpCode::parse(&code) {
                                     Ok(code) => code,
                                     Err(_) => {
+                                        code.zeroize();
                                         fail(&tx, session_id.clone(), "invalid AUTH_RESPONSE code".into()).await;
                                         let _ = peer.close().await;
                                         return;
                                     }
                                 };
+                                code.zeroize();
                                 let _ = tx
                                     .send(SessionMsg::AuthResponse {
                                         session_id: session_id.clone(),

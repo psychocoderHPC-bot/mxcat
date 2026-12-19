@@ -27,7 +27,7 @@
   "current_implementation_layers": {
     "contract_crypto": "Implemented in mxcat-core, mxcat-protocol and mxcat-totp (TOTP contract, strict AUTH frames, sticky policy, challenge/retry/rate/replay contracts, RFC 6238/QR/vault/keyring policy crate); crate tests pass in I28/I29.",
     "fixture": "Implemented under tests/2fa/ as synthetic vector, input, shared-profile, runbook and leak-scan fixtures; local fixture/model self-checks run without Rust builds.",
-    "runtime_cli": "Implemented behind the non-default totp-v1 Cargo feature in mxcat-runtime and mxcat-cli: private non-JSON QR IPC, current-code rotation, explicit recovery confirmation/warning, monotonic rate limits and clock-jump warnings, external rollback anchor, pending-seed expiry/purge, WebRTC challenge/response enforcement, 2fa CLI commands/flags, TTY/stdin/echo/no-leak protections and feature-off rejection. Runtime/CLI layers require separate cargo test evidence reported by the caller; headless/manual limitations are explicit.",
+    "runtime_cli": "Implemented behind the non-default totp-v1 Cargo feature in mxcat-runtime and mxcat-cli: private non-JSON client/QR IPC, fail-closed keyed anchor/binding recovery, passphrase-only bind/unbind/recovery administration, current-code rotation, explicit recovery confirmation/warning, monotonic rate limits and clock-jump warnings, external rollback anchor, pending-seed expiry/purge, WebRTC challenge/response enforcement, 2fa CLI commands/flags, TTY/stdin/echo/no-leak protections and feature-off rejection. Runtime/CLI layers require separate cargo test evidence reported by the caller; headless/manual limitations are explicit.",
     "ci": "Added/preserved jobs totp-v1-off, totp-v1-on (feature-detected; runs real feature-on runtime/CLI tests and matrix when present, explicit SKIP when absent), totp-v1-gates and totp-v1-leak-scan.",
     "android": "Pending: no Android app, UI, Keystore or lifecycle handler exists; only the arm64 workspace compile probe is present."
   },
@@ -160,7 +160,7 @@
             "crates/mxcat-runtime/src/totp/tests.rs::expired_rotate_confirm_preserves_old_generation",
             "crates/mxcat-runtime/src/totp/tests.rs::persistence_failed_rotate_confirm_preserves_old_generation",
             "crates/mxcat-runtime/src/totp/tests.rs::anchor_write_failed_rotate_confirm_rolls_back_and_preserves_old_generation",
-            "crates/mxcat-runtime/src/totp/tests.rs::stale_anchor_recovery_rolls_back_unanchored_generation"
+            "crates/mxcat-runtime/src/totp/tests.rs::stale_or_forged_anchor_fails_closed_without_auto_rollback"
           ]
         }
       },
@@ -441,8 +441,8 @@
             "crates/mxcat-runtime/tests/totp_handshake.rs::totp_loopback_challenge_retry_ready_replay_and_no_premature_tcp",
             "crates/mxcat-runtime/tests/totp_off.rs::feature_off_daemon_does_not_advertise_or_execute_totp",
             "crates/mxcat-runtime/tests/totp_ipc.rs::totp_ipc_enrollment_cancel_and_lock_state",
-            "crates/mxcat-runtime/src/totp/tests.rs::keyring_backend_admin_reauth_without_passphrase_and_passphrase_backend_requires_it",
-            "crates/mxcat-cli/tests/totp_cli.rs::keyring_backend_admin_paths_skip_passphrase_prompt",
+            "crates/mxcat-runtime/src/totp/tests.rs::keyring_admin_paths_fail_closed_and_passphrase_backend_requires_it",
+            "crates/mxcat-cli/tests/totp_cli.rs::keyring_backend_admin_paths_fail_closed_without_user_presence",
             "crates/mxcat-cli/tests/totp_cli.rs::passphrase_backend_admin_path_requires_nonempty_passphrase"
           ]
         }

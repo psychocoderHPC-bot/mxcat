@@ -21,7 +21,7 @@ and manual external authenticator enrollment remain pending.
 | TOTP crypto adapter | Implemented | The `mxcat-totp` crate implements fixed-profile RFC 6238 TOTP (HMAC-SHA-1, six digits, 30 s step, one-step skew window), strict six-ASCII-digit parsing, in-memory `otpauth` URI/terminal QR generation, redacted/zeroizing secret types, a versioned XChaCha20-Poly1305 vault with Argon2id passphrase wrapping, owner-only atomic storage with backups/rollback markers, optional Linux keyring with fail-closed passphrase fallback, and pure replay/rate/rotation policy helpers. |
 | Test fixtures and matrix | Implemented | `tests/2fa/` provides public RFC 6238 synthetic vectors, input cases, shared-profile replay/rate/clock fixtures, recovery/compatibility/downgrade/Android-lifecycle expectations, disposable vault/enrollment fixture generation, a leak scanner and the F01-F14 matrix runner. No real seeds, passphrases, codes, QR payloads or URIs are committed. |
 | CI jobs | Implemented | `.github/workflows/ci.yml` adds `totp-v1-off`, `totp-v1-on`, `totp-v1-gates` and `totp-v1-leak-scan` while preserving existing jobs. `totp-v1-on` detects the `totp-v1` Cargo feature, runs feature-on runtime/CLI tests and matrix evidence when present, and emits an explicit SKIP notice if absent. |
-| Runtime store, actor and commands | Implemented behind `totp-v1` | The default-off `totp-v1` feature wires listener-only encrypted storage, sticky policy, durable transactional replay/rate persistence, challenge execution, sticky restart advertisement gates, suspend-aware monotonic rate limits with wall-clock jump warnings, an external rollback anchor, pending-seed expiry/purge, private non-JSON QR IPC, and enrollment/rotation/removal/binding commands. Default builds fail closed and keep `device-v1` only. |
+| Runtime store, actor and commands | Implemented behind `totp-v1` | The default-off `totp-v1` feature wires listener-only encrypted storage, sticky policy, durable transactional replay/rate persistence, challenge execution, fail-closed locked-vault and policy-mismatch advertisement gates, suspend-aware monotonic rate limits with wall-clock jump warnings, a vault-key-authenticated rollback anchor and binding marker outside the state profile tree, pending-seed expiry/purge, private non-JSON client and QR IPC, active-service refusal and transactional binding/policy rollback, and enrollment/rotation/removal/binding commands. Default builds fail closed and keep `device-v1` only. |
 | CLI commands and flags | Implemented behind `totp-v1` | The default-off CLI `totp-v1` feature wires `mxcat 2fa init/list/verify/rotate/remove/bind/unbind`, `--2fa[=NAME]`, `--2fa-stdin`, `lock` and `unlock`, with feature-off rejection before config/daemon/credentials, private-frame QR rendering only to a trusted terminal, current-code normal rotation, explicit confirmed recovery warning, clock-jump warning display, and TTY/stdin/echo/no-leak protections. |
 | Local signaling TOTP | Fail-closed contract implemented | Local `direct`/`mdns` modes use `local-mtls-v1` and reject required TOTP rather than weakening it (`AUTH_UNSUPPORTED`/`LOCAL_POLICY_UNSUPPORTED`); `--2fa`/`--2fa-stdin` with local signaling fail before daemon IPC. Local mode never falls back to TOTP. |
 | Android lifecycle | Pending | No Android app, UI, Keystore, UniFFI binding or lifecycle handler exists. Only the workspace arm64 compile probe is present; F14 remains pending. |
@@ -90,10 +90,10 @@ store or credential access.
 | `mxcat 2fa init -n NAME` | Create a fresh random profile, show the offline terminal QR, confirm a current code, and refuse overwrite. |
 | `mxcat 2fa list` | Show local profile names, binding names and state. Never show secrets, URIs or codes. |
 | `mxcat 2fa verify -n NAME` | Perform a local verification test under the same replay and rate controls. Consume a successful step. |
-| `mxcat 2fa rotate -n NAME` | Query `totp_list` for the vault backend, reauthenticate locally (OS keyring without a passphrase; passphrase vault requires a non-empty passphrase), prompt for the current authenticator code (normal rotation) or require explicit `--recovery` confirmation without a current code, stage a new secret, confirm it, atomically switch generations, and invalidate old sessions and outstanding challenges. Recovery returns and displays a distinct local warning. |
+| `mxcat 2fa rotate -n NAME` | Query `totp_list` for the vault backend, prompt for the current authenticator code (normal rotation; keyring or passphrase vault) or require explicit `--recovery` confirmation without a current code and a passphrase-backed vault, stage a new secret, confirm it, atomically switch generations, and invalidate old sessions and outstanding challenges. Recovery returns and displays a distinct local warning. |
 | `mxcat 2fa remove -n NAME` | Refuse if bound. Require local confirmation before deletion. |
-| `mxcat 2fa bind --name SERVICE --factor NAME` | Query `totp_list` for the vault backend, require backend-appropriate local administrative reauthentication (OS keyring without passphrase; non-empty passphrase for the passphrase vault), and explicitly add or replace a local binding on a stopped service. |
-| `mxcat 2fa unbind --name SERVICE` | Query `totp_list` for the vault backend, require local administrative reauthentication and confirmation (OS keyring without passphrase; non-empty passphrase for the passphrase vault), and explicitly remove the policy from a stopped service. |
+| `mxcat 2fa bind --name SERVICE --factor NAME` | Query `totp_list` for the vault backend, require non-empty passphrase reauthentication (the OS-keyring backend fails closed with `AUTH_UNSUPPORTED` because a bare keyring read does not prove user presence), refuse an active service, and transactionally add or replace a local binding and policy with rollback on persistence failure. |
+| `mxcat 2fa unbind --name SERVICE` | Query `totp_list` for the vault backend, require local confirmation and passphrase reauthentication (keyring admin disabled), refuse an active service, and transactionally remove the binding and policy with rollback on persistence failure. |
 | `mxcat listen foo -p 4096 --2fa` | Use the profile named `foo`. Persist the service binding before advertising. |
 | `mxcat listen foo -p 4096 --2fa=work` | Use the existing profile named `work`. Refuse silent replacement of an existing different binding. |
 | `mxcat connect foo --2fa-stdin` | Require a protected session and read one code from stdin after the verified challenge. If the listener requires no code, fail without consuming input. |
@@ -135,14 +135,24 @@ mxcat listen --2fa=work -p 8888 -n jupyter
 - The name remains reusable without any global registration. No policy follows
   the name to a different machine; re-enroll before using a replacement
   listener.
-- An unreadable policy record, locked vault, missing bound secret or
-  incompatible daemon must prevent advertisement. Fail closed.
+- An unreadable or missing policy record, locked vault with any initialized
+  binding marker, missing bound secret, policy/binding mismatch, marker/anchor
+  mismatch or incompatible daemon must prevent advertisement. Fail closed; a
+  locked vault with a bound service or missing policy never advertises
+  `device-v1`.
+- Bind/unbind use the pending binding marker plus vault and policy rollback;
+  they refuse an active listener/session and are serialized with listener
+  start by a lifecycle lock. `authz.device-v1` authorization rejects a stored
+  TOTP policy record.
 - Keep binding metadata through logout. Treat a full installation reset or an
   older binary with separate state as a new deployment requiring explicit
   administrative checks.
-- Only a local owner authenticated through an OS-backed reauthentication
-  prompt or vault passphrase can administer protected bindings. Require a
-  current code for normal replacement or removal.
+- Only a local owner authenticated through the vault passphrase can
+  administer protected bindings or run loss-of-authenticator recovery. The
+  optional OS-keyring backend is disabled for bind/unbind/recovery because it
+  cannot prove user presence; normal rotation with a current code may use the
+  unlocked keyring vault. Require a current code for normal replacement or
+  removal.
 - For loss of the authenticator, allow explicit local recovery with OS or
   vault reauthentication, a clear warning and a new confirmed credential.
   Never authorize recovery by remote approval, Matrix login alone or an
@@ -153,7 +163,11 @@ mxcat listen --2fa=work -p 8888 -n jupyter
 ## Private input (`--2fa-stdin`) contract
 
 The interactive default reads from the controlling terminal and restores the
-terminal state on every exit path. If no terminal is available, fail with
+terminal state on every exit path, including SIGINT, SIGTERM and SIGHUP: a
+shared signal-aware prompt wrapper installs signal handling before echo is
+disabled, cancels the blocking prompt, awaits its RAII termios guard and
+restores the original flags. PTY tests assert echo restoration for passphrase
+and TOTP code prompts under each signal. If no terminal is available, fail with
 `AUTH_INPUT_REQUIRED` and instructions for explicit stdin use.
 
 With `--2fa-stdin`:
@@ -269,6 +283,7 @@ consumption, rotation/revoke/lock invalidation and forged READY rejection.
 | Matrix access and refresh tokens, SDK store key | Existing protected session storage. Keep SDK crypto data in its encrypted persistent store |
 | TOTP seeds, key generations and replay counters | Listener-only encrypted transactional storage under the profile. No plaintext fields in TOML or world-readable SQLite |
 | Rate counters and policy bindings | Transactionally protected local state. Bind to the profile, factor identity and service. No secrets in filenames |
+| Rollback anchor and binding marker | Nonsecret generation metadata plus vault-key authenticated proof and service marker under `$XDG_CONFIG_HOME/mxcat/totp-anchors/<profile>.{anchor,bindings}` (`0600`), outside the state profile tree |
 | Vault wrapping key | Linux Secret Service when available. Headless systems use an authenticated encrypted vault protected by a passphrase-derived key |
 | Authenticator copy | User's authenticator application. Never place the seed in the connecting mxcat installation or Matrix |
 | Future Android client | Android Keystore protects local Matrix credentials. Hold entered codes transiently and exclude sensitive UI state from backups |
@@ -294,10 +309,22 @@ Implemented `mxcat-totp` vault details:
 - Owner-only atomic file storage (`0700` directories, `0600` files), previous
   encrypted envelope backups at the same protection level, and fail-closed
   rollback/inconsistency markers.
+- The rollback anchor lives under the config directory, contains plaintext
+  generation metadata for locked-vault consistency checks plus a vault-key
+  authenticated `anchor` proof envelope, and is verified on unlock. Any
+  missing, forged, stale, mismatched or key-mismatched anchor fails closed;
+  there is no automatic one-generation rollback. The nonsecret binding marker
+  is written fail-closed before a binding transaction and synchronized from
+  committed vault data. Restoring a full state-profile/state-root backup is
+  detected because the anchor stays in the config path; restoring the whole
+  user tree together can also restore an old anchor, which remains an
+  unavoidable backup-restore limitation.
 - Optional Linux Secret Service keyring behind the `keyring` Cargo feature,
-  fail-closed to the passphrase vault when unavailable. Keyring dependencies
-  are target-gated to Linux; Android metadata must not include `keyring`,
-  `zbus` or `secret-service` packages.
+  fail-closed to the passphrase vault when unavailable. The keyring backend is
+  not permitted for bind, unbind or loss-of-authenticator recovery
+  administrative mutations; those require the passphrase vault. Keyring
+  dependencies are target-gated to Linux; Android metadata must not include
+  `keyring`, `zbus` or `secret-service` packages.
 - The existing Matrix profile credential store remains its own self-contained
   PBKDF2-HMAC-SHA256/HMAC-SHA256 construction with no OS keyring backend;
   runtime/CLI integration of the TOTP vault and keyring adapter is compiled
@@ -408,7 +435,13 @@ through the feature-gated CLI commands and runtime IPC.
 6. **Clock rollback or power loss near commit.** Previously accepted steps
    remain consumed; a failed durable commit means no admission. Correct the
    system clock or re-enroll after a rollback marker. Never widen the skew
-   window automatically.
+   window automatically. A stale/forged anchor or marker/anchor mismatch after
+   an interrupted commit is fail-closed and requires explicit local recovery;
+   there is no automatic rollback.
+7. **Keyring-backed vault administration.** Bind, unbind and recovery are
+   disabled for the OS-keyring backend. Use a passphrase-backed vault for
+   local TOTP administration; normal rotation with a current code remains
+   available with the unlocked keyring vault.
 7. **Lost or revoked Matrix device.** Existing Matrix account recovery and
    device verification still apply; verify a new device in Element, approve it
    on the peer and revoke the obsolete device. TOTP is an additional factor and
@@ -440,6 +473,16 @@ Fixtures and expectation checks:
   2FA test/example/doc paths and any literal synthetic secret URI or
   secret-assignment from the fixture. Git history scanning remains covered by
   the existing `secret-scan` gitleaks job.
+- Passphrases and TOTP codes never travel in generic JSON IPC. Secret-bearing
+  client requests use the private binary frame (`MXCATCV1`, request-ID bound),
+  `SecretText` has no general serializer, generic JSON secret-bearing frames
+  are rejected, strict JSON duplicate-key rejection applies to control and IPC
+  decoders, and buffers are zeroized where practical. Enrollment QR delivery is
+  bound to the connection, request ID, enrollment ID and nonce and rendered
+  only on a trusted CLI terminal. The daemon cannot attest that a same-UID
+  process owns a controlling TTY, so same-UID isolation of QR display or
+  passphrase-authenticated administration relies on OS permissions; use
+  separate OS users where that boundary matters.
 - The listener reserves capacity and performs no TCP socket, stream, heartbeat
   lease or application payload activity before READY. The challenge ID binds
   the response to peer key, service instance, session, policy generation and
@@ -472,14 +515,14 @@ reason; SKIP is not a pass.
 |---|---|---|---|
 | F01 | RFC 6238 vectors, six-digit truncation, leading zero, time boundaries | `mxcat-totp` `tests/rfc6238.rs`; `tests/2fa/totp-vectors.json` and `totp_fixture_selftest.py` | PASS at contract/crypto+fixture when crate tests are executed; runner reports SKIP if crate tests are not executed by that invocation. |
 | F02 | Decode generated synthetic QR locally; disposable Google Authenticator entry | `mxcat-totp` `tests/qr_enrollment.rs`; runtime `totp_ipc`/`totp_runtime_e2e` private QR tests; CLI private-frame validation; URI template fixture | Overall SKIP: runtime/CLI private-QR enrollment is implemented and tested, but manual external Google Authenticator enrollment is not executed in this offline environment. |
-| F03 | Invalid confirmation, interrupted enrollment, rotation failure | `mxcat-totp` policy/vault tests including `rollback_data_generation_restores_previous_or_removes_first`; runtime `invalid_confirmations_discard_pending...`, `rotation_switches_generation...`, `wrong_and_failed_rotate_confirm_preserve_old_generation`, `expired_rotate_confirm_preserves_old_generation`, `persistence_failed_rotate_confirm_preserves_old_generation`, `anchor_write_failed_rotate_confirm_rolls_back_and_preserves_old_generation`, `stale_anchor_recovery_rolls_back_unanchored_generation`, `totp_pending_seed_timer...`; runbook rotation fixture | PASS when crate and runtime/CLI tests are executed; runtime tests cover rejected begin/success, wrong-code/nonce/exhausted confirmations, expired pending seed, permission-injected vault-root commit failure (non-root), anchor-write failure injection at the external anchor write point after the vault commit (non-root, rollback preserves old generation, binding and old/new code semantics), and stale-anchor rollback recovery after an interrupted commit. |
+| F03 | Invalid confirmation, interrupted enrollment, rotation failure | `mxcat-totp` policy/vault tests including `rollback_data_generation_restores_previous_or_removes_first`; runtime `invalid_confirmations_discard_pending...`, `rotation_switches_generation...`, `wrong_and_failed_rotate_confirm_preserve_old_generation`, `expired_rotate_confirm_preserves_old_generation`, `persistence_failed_rotate_confirm_preserves_old_generation`, `anchor_write_failed_rotate_confirm_rolls_back_and_preserves_old_generation`, `stale_or_forged_anchor_fails_closed_without_auto_rollback`, `totp_pending_seed_timer...`; runbook rotation fixture | PASS when crate and runtime/CLI tests are executed; runtime tests cover rejected begin/success, wrong-code/nonce/exhausted confirmations, expired pending seed, permission-injected vault-root commit failure (non-root), anchor/marker write failure injection (non-root, rollback preserves old generation, binding and old/new code semantics), and fail-closed stale/forged/missing/key-mismatched anchor handling without automatic rollback. |
 | F04 | Device-only and TOTP-capable clients against both policies | Core `totp_authorization.rs`, `machine_admission.rs`; protocol auth/messages tests; runtime `totp_handshake`, `totp_off`, `totp_runtime_e2e`; CLI job mapping/feature-off tests | PASS when crate and runtime/CLI tests are executed. |
 | F05 | Terminal, stdin LF/CRLF/EOF, malformed and oversized input | `mxcat-totp` strict parsing; protocol auth tests; `private_input_harness.py`; CLI stdin flow tests, parser/no-read/no-TTY tests | Overall SKIP: stdin LF/CRLF/EOF, malformed/overlong/leading-zero, no-read-before-challenge and missing-TTY tests execute, but the positive interactive controlling-terminal echo-off path is not executed by the headless matrix run; `--require-cli` fails if the CLI surface is demanded and absent. |
 | F06 | OPEN before READY, timeout, late approval | Core deadline/retry/machine admission tests; runtime `totp_timeout_late_approval_denied_without_tcp`, `totp_forged_ready_before_challenge_rejected`; runbook fixture | PASS when crate and runtime/CLI tests are executed. |
 | F07 | Two services sharing one profile submit the same code | `mxcat-totp` policy replay/CAS/restart tests; core recheck test; runtime `concurrent_shared_profile_service_instances_accept_one_replay`, `replay_rate_cooldown_shared_profile_restart...`; shared-profile fixtures | PASS when crate and runtime/CLI tests are executed. |
 | F08 | Clock drift plus/minus one/two steps, rollback, power loss near commit | `mxcat-totp` skew/invalid-time/replay/vault rollback tests; runtime `rate_clock_uses_injected_monotonic...`, `totp_ipc_clock_jump_warns...`, external-anchor rollback tests; shared-profile clock fixtures | PASS when crate and runtime/CLI tests are executed; power-loss/rollback markers are covered by vault/runtime tests. |
 | F09 | Rapid failures across reconnects and devices | `mxcat-totp` rate/cooldown/window tests; runtime `replay_rate_cooldown_shared_profile_restart...`, `rate_threshold_failures_deny_immediately_at_fifth_and_tenth`, `fifth_and_tenth_rate_thresholds_deny_without_new_challenge`, `totp_ipc_clock_jump_warns...`; shared-profile rate fixtures | PASS when crate and runtime/CLI tests are executed; the 5th peer/factor and 10th factor failure return immediate denial/cooldown with no extra challenge. |
-| F10 | Restart without flag, locked vault, missing secret, stale daemon, unsupported policy | Core sticky helpers; runtime `sticky_binding_device_default_and_admin_bind_unbind`, `keyring_backend_admin_reauth_without_passphrase_and_passphrase_backend_requires_it`, `totp_handshake`, `totp_off`, `totp_ipc_enrollment_cancel_and_lock_state`, `backup_rollback_and_corruption_fail_closed`; CLI `keyring_backend_admin_paths_skip_passphrase_prompt`, `passphrase_backend_admin_path_requires_nonempty_passphrase`; runbook fixtures | PASS when crate and runtime/CLI tests are executed; OS-keyring admin reauthentication needs no passphrase while the passphrase vault rejects missing/empty reauthentication. |
+| F10 | Restart without flag, locked vault, missing secret, stale daemon, unsupported policy | Core sticky helpers; runtime `sticky_binding_device_default_and_admin_bind_unbind`, `locked_vault_and_policy_mismatch_fail_closed_never_device_v1`, `keyring_admin_paths_fail_closed_and_passphrase_backend_requires_it`, `totp_handshake`, `totp_off`, `totp_ipc_enrollment_cancel_and_lock_state`, `backup_rollback_and_corruption_fail_closed`; CLI `keyring_backend_admin_paths_fail_closed_without_user_presence`, `passphrase_backend_admin_path_requires_nonempty_passphrase`; runbook fixtures | PASS when crate and runtime/CLI tests are executed; keyring bind/unbind/recovery fails closed with `AUTH_UNSUPPORTED` (no user presence), the passphrase vault rejects missing/empty reauthentication, and locked-vault/policy mismatch never advertises `device-v1`. |
 | F11 | Logs, shell history, status, panic output, Matrix events, synthetic stores | `mxcat-totp` secret-hygiene/debug-redaction tests; runtime `encrypted_store_permissions_and_secret_hygiene` and profile secret scans; CLI output/no-leak tests; `leak-scan.py` self-test and repository check | Overall SKIP: synthetic stores, CLI output/no-leak and leak-scan checks execute, but live Matrix event capture, shell-history inspection and panic-output capture are not generated by the offline matrix run. |
 | F12 | Many browser connections, lost session, new client takeover after timeout | Core approval/recheck/multi-client admission tests | Overall SKIP: runtime TOTP browser/multi-client session-takeover harness is not implemented; only core contract multi-client admission tests exist. |
 | F13 | Rotate, revoke, lock or cancel during pending verification | Core rotation/revocation test; policy rotation tests; runtime `normal_rotation_requires_and_consumes_current_code`, `totp_active_session_invalidated_by_rotation_and_revoke`, `totp_lock_closes_active_session_and_locks_vault`, enrollment cancel; shared-profile/runbook fixtures | PASS when crate and runtime/CLI tests are executed. |

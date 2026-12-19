@@ -21,6 +21,7 @@ pub mod ipc;
 pub mod local_signaling;
 pub mod shutdown;
 pub mod store;
+mod strict_json;
 pub mod totp;
 
 pub use clock::{
@@ -59,9 +60,10 @@ pub use ipc::{
     IpcConnectionConfig, IpcConnectionHandler, IpcError, IpcEvent, IpcRequest, IpcResponse,
     IpcResult, IpcServer, IpcServerError, JobInfo, LinuxPeerUid, ListenRequest, ListenerModeWire,
     MAX_IPC_FRAME_BYTES, NetworkDisclosureInfo, ObservedCandidateInfo, PRIVATE_FRAME_MAGIC,
-    PeerUidSource, PrivateFrame, RequestFrame, RequestId, ResponseFrame, SCOPE_WARNING,
-    SasEmojiInfo, ServerFrame, StopSelectorWire, TurnModeWire, WirePath, decode_frame,
-    encode_frame, read_frame_bytes, validate_feature_id, write_frame_body,
+    PRIVATE_REQUEST_MAGIC, PeerUidSource, PrivateFrame, PrivateRequestFrame, RequestFrame,
+    RequestId, ResponseFrame, SCOPE_WARNING, SasEmojiInfo, ServerFrame, StopSelectorWire,
+    TurnModeWire, WirePath, decode_client_request_frame, decode_frame, encode_frame,
+    read_frame_bytes, validate_feature_id, write_frame_body,
 };
 pub use local_signaling::{
     FEATURE_LOCAL_SIGNALING_V1, LOCAL_SIGNALING_UNSUPPORTED_CODE, LocalConnectRequest,

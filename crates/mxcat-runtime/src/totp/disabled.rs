@@ -12,8 +12,9 @@ use std::fmt;
 use mxcat_core::{ServiceName, TotpAuthorizer, TotpBinding};
 
 use super::{
-    FactorVerification, ListenerTotpResolution, TotpBindingInfo, TotpEnrollmentStarted,
-    TotpListSummary, TotpProfileSummary, TotpRotateOutcome, TotpRuntimeError,
+    BindingSnapshot, FactorVerification, ListenerTotpResolution, TotpBindingInfo,
+    TotpEnrollmentStarted, TotpListSummary, TotpProfileSummary, TotpRotateOutcome,
+    TotpRuntimeError,
 };
 use crate::store::{ProfilePaths, SecretText, ServicePolicyState};
 
@@ -51,6 +52,14 @@ impl TotpService {
 
     /// Feature-off administrative reauthentication fails closed.
     pub fn reauthenticate(&self, _passphrase: Option<&SecretText>) -> Result<(), TotpRuntimeError> {
+        Err(TotpRuntimeError::Unsupported)
+    }
+
+    /// Feature-off keyring administrative reauthentication fails closed.
+    pub fn reauthenticate_admin(
+        &self,
+        _passphrase: Option<&SecretText>,
+    ) -> Result<(), TotpRuntimeError> {
         Err(TotpRuntimeError::Unsupported)
     }
 
@@ -200,6 +209,25 @@ impl TotpService {
         _existing_required_method: Option<&str>,
         _now_mono_ms: u64,
     ) -> Result<ListenerTotpResolution, TotpRuntimeError> {
+        Err(TotpRuntimeError::Unsupported)
+    }
+
+    /// Feature-off binding snapshot fails closed.
+    pub(crate) fn binding_snapshot(
+        &self,
+        _service: &ServiceName,
+        _now_mono_ms: u64,
+    ) -> Result<Option<BindingSnapshot>, TotpRuntimeError> {
+        Err(TotpRuntimeError::Unsupported)
+    }
+
+    /// Feature-off binding rollback fails closed.
+    pub(crate) fn restore_service_binding(
+        &self,
+        _service: &ServiceName,
+        _previous: Option<BindingSnapshot>,
+        _now_mono_ms: u64,
+    ) -> Result<(), TotpRuntimeError> {
         Err(TotpRuntimeError::Unsupported)
     }
 

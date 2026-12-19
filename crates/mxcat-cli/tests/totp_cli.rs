@@ -240,9 +240,8 @@ mod feature_on {
 
     const SYNTHETIC_NONCE: &str = "0123456789abcdef0123456789abcdef";
     use mxcat_runtime::{
-        EventFrame, IpcError, IpcEvent, IpcRequest, IpcResponse, IpcResult, RequestFrame,
-        ResponseFrame, SecretText, TotpBindingInfo, TotpProfileSummary, encode_frame,
-        read_frame_bytes,
+        EventFrame, IpcError, IpcEvent, IpcRequest, IpcResponse, IpcResult, ResponseFrame,
+        SecretText, TotpBindingInfo, TotpProfileSummary, encode_frame, read_frame_bytes,
     };
     use std::io::Read;
     use std::process::{Command, Stdio};
@@ -875,7 +874,7 @@ mod feature_on {
                 let list_result = list_result.clone();
                 tokio::spawn(async move {
                     while let Ok(body) = read_frame_bytes(&mut stream).await {
-                        let Ok(frame) = serde_json::from_slice::<RequestFrame>(&body) else {
+                        let Ok(frame) = mxcat_runtime::decode_client_request_frame(&body) else {
                             break;
                         };
                         let response = match frame.request {
@@ -1212,7 +1211,7 @@ mod feature_on {
                 let Ok(body) = read_frame_bytes(&mut stream).await else {
                     break;
                 };
-                let Ok(frame) = serde_json::from_slice::<RequestFrame>(&body) else {
+                let Ok(frame) = mxcat_runtime::decode_client_request_frame(&body) else {
                     break;
                 };
                 let response = match frame.request {
@@ -1625,7 +1624,7 @@ mod feature_on {
                 let features = features.clone();
                 tokio::spawn(async move {
                     while let Ok(body) = read_frame_bytes(&mut stream).await {
-                        let Ok(frame) = serde_json::from_slice::<RequestFrame>(&body) else {
+                        let Ok(frame) = mxcat_runtime::decode_client_request_frame(&body) else {
                             break;
                         };
                         let frame_id = frame.id.clone();
@@ -1844,8 +1843,134 @@ mod feature_on {
         (code, String::from_utf8_lossy(&output).into_owned())
     }
 
+    #[allow(clippy::zombie_processes)]
+    fn pty_prompt_restores_echo_on_signal(
+        env: &TestEnv,
+        args: &[&str],
+        prompt_marker: &str,
+        signal: nix::sys::signal::Signal,
+    ) {
+        use std::io::Read;
+        use std::os::fd::AsFd;
+        use std::os::unix::process::CommandExt;
+
+        let pty = nix::pty::openpty(None, None).expect("open pty");
+        let mut master = std::fs::File::from(pty.master);
+        let slave = pty.slave;
+        let check = slave.try_clone().expect("clone slave");
+        let original = nix::sys::termios::tcgetattr(&check).expect("original termios");
+        let mut command = Command::new(mxcat_bin());
+        env.configure_command(&mut command);
+        command.env(
+            "PATH",
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into()),
+        );
+        command.args(args);
+        command.stdin(Stdio::from(slave.try_clone().expect("clone slave")));
+        command.stdout(Stdio::from(slave.try_clone().expect("clone slave")));
+        command.stderr(Stdio::from(slave));
+        unsafe {
+            command.pre_exec(|| {
+                if nix::libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if nix::libc::ioctl(0, nix::libc::TIOCSCTTY, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().expect("spawn mxcat on pty");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut output = Vec::new();
+        let prompt_seen = loop {
+            let mut fds = [nix::poll::PollFd::new(
+                master.as_fd(),
+                nix::poll::PollFlags::POLLIN,
+            )];
+            let ready =
+                nix::poll::poll(&mut fds, nix::poll::PollTimeout::from(50u16)).unwrap_or_default();
+            if ready > 0 {
+                let mut buffer = [0u8; 2048];
+                if let Ok(count) = master.read(&mut buffer)
+                    && count > 0
+                {
+                    output.extend_from_slice(&buffer[..count]);
+                }
+            }
+            let termios = nix::sys::termios::tcgetattr(&check).expect("termios while prompting");
+            if String::from_utf8_lossy(&output).contains(prompt_marker)
+                && !termios
+                    .local_flags
+                    .contains(nix::sys::termios::LocalFlags::ECHO)
+            {
+                break true;
+            }
+            if std::time::Instant::now() >= deadline {
+                break false;
+            }
+        };
+        assert!(
+            prompt_seen,
+            "prompt {prompt_marker:?} did not disable echo: {}",
+            String::from_utf8_lossy(&output)
+        );
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(i32::try_from(child.id()).expect("pid")),
+            signal,
+        )
+        .expect("send signal");
+        let exit_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut status = None;
+        while std::time::Instant::now() < exit_deadline {
+            status = child.try_wait().expect("try_wait");
+            if status.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if status.is_none() {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "mxcat did not exit after {signal:?}: {}",
+                String::from_utf8_lossy(&output)
+            );
+        }
+        let restored = nix::sys::termios::tcgetattr(&check).expect("termios after signal");
+        assert!(
+            restored
+                .local_flags
+                .contains(nix::sys::termios::LocalFlags::ECHO),
+            "terminal echo was not restored after {signal:?}: {}",
+            String::from_utf8_lossy(&output)
+        );
+        assert_eq!(
+            restored.local_flags, original.local_flags,
+            "terminal flags changed after {signal:?}"
+        );
+    }
+
     #[test]
-    fn keyring_backend_admin_paths_skip_passphrase_prompt() {
+    fn cli_prompts_restore_terminal_echo_on_signals() {
+        use nix::sys::signal::Signal;
+        for signal in [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP] {
+            let env = TestEnv::new();
+            let rt = build_rt();
+            let (_state, server) = spawn_admin_server(&rt, &env, "passphrase");
+            pty_prompt_restores_echo_on_signal(&env, &["--json", "unlock"], "passphrase", signal);
+            pty_prompt_restores_echo_on_signal(
+                &env,
+                &["--json", "2fa", "verify", "-n", "work"],
+                "Authenticator code",
+                signal,
+            );
+            server.abort();
+        }
+    }
+
+    #[test]
+    fn keyring_backend_admin_paths_fail_closed_without_user_presence() {
         let env = TestEnv::new();
         let rt = build_rt();
         let (state, server) = spawn_admin_server(&rt, &env, "keyring");
@@ -1856,31 +1981,36 @@ mod feature_on {
             ],
             b"",
         );
-        assert_eq!(code, Some(0), "bind output: {output}");
+        assert_eq!(code, Some(10), "keyring bind output: {output}");
+        assert!(output.contains("AUTH_UNSUPPORTED"), "{output}");
+        assert!(
+            output.contains("user-presence") || output.contains("passphrase-backed"),
+            "{output}"
+        );
         assert!(!output.contains("Vault passphrase"), "{output}");
         {
             let guard = state.lock().unwrap();
             assert_eq!(guard.list_calls, 1);
-            assert_eq!(guard.bind_reauth, vec![None]);
+            assert!(guard.bind_reauth.is_empty());
         }
         let (code, output) =
             run_on_pty(&env, &["--json", "2fa", "unbind", "--name", "open"], b"y\n");
-        assert_eq!(code, Some(0), "unbind output: {output}");
-        assert!(!output.contains("Vault passphrase"), "{output}");
-        assert_eq!(state.lock().unwrap().unbind_reauth, vec![(None, true)]);
+        assert_eq!(code, Some(10), "keyring unbind output: {output}");
+        assert!(output.contains("AUTH_UNSUPPORTED"), "{output}");
+        assert!(state.lock().unwrap().unbind_reauth.is_empty());
         let (code, output) = run_on_pty(
             &env,
             &["--json", "2fa", "rotate", "--recovery", "-n", "work"],
-            b"012345\n",
+            b"",
         );
-        assert_eq!(code, Some(0), "rotate output: {output}");
-        assert!(!output.contains("Vault passphrase"), "{output}");
+        assert_eq!(code, Some(10), "keyring recovery output: {output}");
+        assert!(output.contains("AUTH_UNSUPPORTED"), "{output}");
         {
             let guard = state.lock().unwrap();
             assert_eq!(guard.list_calls, 3);
-            assert_eq!(guard.rotate_reauth, vec![None]);
-            assert_eq!(guard.qr_calls, 1);
-            assert_eq!(guard.confirm_codes, vec!["012345".to_owned()]);
+            assert!(guard.rotate_reauth.is_empty());
+            assert_eq!(guard.qr_calls, 0);
+            assert!(guard.confirm_codes.is_empty());
         }
         server.abort();
     }

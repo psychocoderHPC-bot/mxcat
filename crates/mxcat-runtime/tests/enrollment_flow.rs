@@ -243,8 +243,15 @@ async fn request_new_access(trio: &mut Trio) -> ApprovalRequestInfo {
         })
         .await
         .unwrap();
-    assert!(matches!(requested, IpcResult::AccessRequested { .. }));
-    wait_for_approval(&mut trio.admin.client, "NEW", None).await
+    let IpcResult::AccessRequested { request, .. } = requested else {
+        panic!("expected AccessRequested");
+    };
+    let prompt = wait_for_approval(&mut trio.admin.client, "NEW", None).await;
+    assert_eq!(
+        prompt.request, request,
+        "CLI-printed request id must equal the approver-visible canonical id"
+    );
+    prompt
 }
 
 fn proto_device(value: &str) -> ProtoDeviceId {

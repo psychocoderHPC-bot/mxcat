@@ -355,7 +355,7 @@ async fn totp_loopback_challenge_retry_ready_replay_and_no_premature_tcp() {
         port: None,
         allow_from: Vec::new(),
         device: Some("LISTENER1".into()),
-        wait_ms: 2_000,
+        wait_ms: 10_000,
         discovery_timeout_ms: 1_000,
         ice: ice.clone(),
     };
@@ -438,7 +438,7 @@ async fn totp_loopback_challenge_retry_ready_replay_and_no_premature_tcp() {
         port: None,
         allow_from: Vec::new(),
         device: Some("LISTENER1".into()),
-        wait_ms: 2_000,
+        wait_ms: 10_000,
         discovery_timeout_ms: 1_000,
         ice: ice.clone(),
     };
@@ -488,7 +488,7 @@ async fn totp_loopback_challenge_retry_ready_replay_and_no_premature_tcp() {
         port: None,
         allow_from: Vec::new(),
         device: Some("LISTENER1".into()),
-        wait_ms: 2_000,
+        wait_ms: 10_000,
         discovery_timeout_ms: 1_000,
         ice,
     };

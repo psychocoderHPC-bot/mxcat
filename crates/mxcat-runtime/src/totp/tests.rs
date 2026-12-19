@@ -375,6 +375,99 @@ fn sticky_binding_device_default_and_admin_bind_unbind() {
 }
 
 #[test]
+fn locked_vault_and_policy_mismatch_fail_closed_never_device_v1() {
+    let env = TestEnv::new("locked-sticky");
+    let service = env.service();
+    let now = 1_700_000_010u64;
+    let _seed = confirm_new_profile(&service, "work", now, 3);
+    let service_name = ServiceName::new("opencode").expect("service");
+    let other_name = ServiceName::new("other-service").expect("service");
+    let _ = service
+        .resolve_listener(&service_name, Some("work"), None, 0)
+        .expect("create binding");
+    // Unlocked policy/binding mismatch fails closed.
+    assert_eq!(
+        service
+            .resolve_listener(&service_name, None, Some("device-v1"), 0)
+            .unwrap_err(),
+        TotpRuntimeError::Incompatible
+    );
+    assert_eq!(
+        service
+            .resolve_listener(&service_name, None, None, 0)
+            .unwrap_err(),
+        TotpRuntimeError::Incompatible
+    );
+    // Locked vault: a bound service or missing policy never downgrades.
+    service.lock();
+    assert_eq!(
+        service
+            .resolve_listener(&service_name, None, None, 0)
+            .unwrap_err(),
+        TotpRuntimeError::Locked
+    );
+    assert_eq!(
+        service
+            .resolve_listener(&service_name, None, Some("device-v1"), 0)
+            .unwrap_err(),
+        TotpRuntimeError::Locked
+    );
+    assert_eq!(
+        service
+            .resolve_listener(&service_name, None, Some("totp-v1"), 0)
+            .unwrap_err(),
+        TotpRuntimeError::Locked
+    );
+    // An explicit device-v1 policy for an unbound service is allowed while
+    // locked; a missing policy with an initialized vault fails closed.
+    assert_eq!(
+        service
+            .resolve_listener(&other_name, None, None, 0)
+            .unwrap_err(),
+        TotpRuntimeError::Locked
+    );
+    assert_eq!(
+        service
+            .resolve_listener(&other_name, None, Some("device-v1"), 0)
+            .expect("explicit unbound device-v1 policy"),
+        ListenerTotpResolution::DeviceOnly
+    );
+    // Missing marker metadata with existing vault data fails closed.
+    let anchor_path = service.inner.lock().unwrap().anchor_path.clone();
+    let marker_path = marker_path(&anchor_path);
+    let saved_marker = fs::read(&marker_path).expect("marker");
+    fs::remove_file(&marker_path).expect("remove marker");
+    assert_eq!(
+        service
+            .resolve_listener(&other_name, None, Some("device-v1"), 0)
+            .unwrap_err(),
+        TotpRuntimeError::Incompatible
+    );
+    let saved: BindingMarker = serde_json::from_slice(&saved_marker).expect("marker json");
+    write_binding_marker(&anchor_path, &saved).expect("restore marker");
+    // Stale anchor generation is detected while locked as well.
+    let anchor_bytes = fs::read(&anchor_path).expect("anchor");
+    let mut stale: AnchorFile = serde_json::from_slice(&anchor_bytes).expect("anchor file");
+    stale.data_generation = stale.data_generation.saturating_add(1);
+    stale.proof.generation = stale.data_generation;
+    fs::write(&anchor_path, serde_json::to_vec(&stale).unwrap()).expect("write stale anchor");
+    assert!(matches!(
+        service.resolve_listener(&other_name, None, Some("device-v1"), 0),
+        Err(TotpRuntimeError::Incompatible | TotpRuntimeError::Rollback)
+    ));
+    fs::write(&anchor_path, &anchor_bytes).expect("restore anchor");
+    // A completely uninitialized service may still keep the device-only default.
+    let env2 = TestEnv::new("uninitialized-locked");
+    let fresh = TotpService::new(env2.paths.clone());
+    assert_eq!(
+        fresh
+            .resolve_listener(&service_name, None, None, 0)
+            .expect("uninitialized device default"),
+        ListenerTotpResolution::DeviceOnly
+    );
+}
+
+#[test]
 fn rotation_switches_generation_and_invalidates_binding() {
     let env = TestEnv::new("rotate");
     let service = env.service();
@@ -657,7 +750,7 @@ fn backup_rollback_and_corruption_fail_closed() {
     let anchor_path = service.inner.lock().unwrap().anchor_path.clone();
     let installation_id = {
         let bytes = fs::read(&anchor_path).expect("anchor");
-        let anchor: Anchor = serde_json::from_slice(&bytes).expect("anchor json");
+        let anchor: AnchorFile = serde_json::from_slice(&bytes).expect("anchor json");
         anchor.installation_id
     };
     let binding = TotpBinding::new(
@@ -1032,7 +1125,7 @@ fn native_binding_serialization_round_trip_and_schema_rejection() {
     assert_eq!(binding.factor_generation().get(), 1);
     // Corrupting the anchor schema fails closed.
     let anchor_path = service.inner.lock().unwrap().anchor_path.clone();
-    let mut anchor: Anchor = serde_json::from_slice(&fs::read(&anchor_path).unwrap()).unwrap();
+    let mut anchor: AnchorFile = serde_json::from_slice(&fs::read(&anchor_path).unwrap()).unwrap();
     anchor.schema_version = 99;
     fs::write(&anchor_path, serde_json::to_vec(&anchor).unwrap()).unwrap();
     let listing = service.list(&ServicePolicyState::empty(), 0);
@@ -1277,8 +1370,8 @@ fn full_profile_backup_replay_detected_by_external_anchor() {
     let now = 1_700_000_010u64;
     let service = env.service();
     let seed = confirm_new_profile(&service, "work", now, 3);
-    let backup = env.base.join("profile-backup");
-    copy_tree(&env.paths.profile_state_dir, &backup);
+    let backup = env.base.join("state-backup");
+    copy_tree(&env.paths.state_root, &backup);
     assert!(matches!(
         service.verify_local(
             "work",
@@ -1289,9 +1382,10 @@ fn full_profile_backup_replay_detected_by_external_anchor() {
         ),
         Ok(())
     ));
-    // Restore the whole profile directory, including the old internal totp tree.
+    // Restore the whole state root, including the old profile and vault tree;
+    // the anchor and binding marker live under the separate config path.
     service.lock();
-    copy_tree(&backup, &env.paths.profile_state_dir);
+    copy_tree(&backup, &env.paths.state_root);
     let listed = service.list(&ServicePolicyState::empty(), 0);
     assert_eq!(listed.vault_state, "rollback");
     let replay = TotpService::new(env.paths.clone());
@@ -1859,19 +1953,24 @@ fn anchor_write_failed_rotate_confirm_rolls_back_and_preserves_old_generation() 
 }
 
 #[test]
-fn stale_anchor_recovery_rolls_back_unanchored_generation() {
-    let env = TestEnv::new("stale-anchor-recovery");
+fn stale_or_forged_anchor_fails_closed_without_auto_rollback() {
+    let env = TestEnv::new("stale-anchor-failclosed");
     let service = env.service();
     let now = 1_700_000_010u64;
     let old_seed = confirm_new_profile(&service, "work", now, 4);
     let service_name = ServiceName::new("opencode").expect("service");
-    let ListenerTotpResolution::Create(initial_binding, initial_policy_generation) = service
+    let _ = service
         .resolve_listener(&service_name, Some("work"), None, 0)
-        .expect("create binding")
-    else {
-        panic!("expected initial binding creation");
-    };
+        .expect("create binding");
     let anchor_path = service.inner.lock().expect("inner").anchor_path.clone();
+    assert!(
+        !anchor_path.starts_with(&env.paths.profile_state_dir),
+        "anchor must live outside the backed-up profile state tree"
+    );
+    assert!(
+        anchor_path.starts_with(env.paths.config_path.parent().unwrap().join(ANCHOR_DIR)),
+        "anchor must live under the separate config path"
+    );
     let anchor_before = fs::read(&anchor_path).expect("anchor before");
     let good = SecretText::new(TEST_PASSPHRASE);
     let started = service
@@ -1902,14 +2001,17 @@ fn stale_anchor_recovery_rolls_back_unanchored_generation() {
         )
         .expect("rotate confirm");
     assert_eq!(rotated.generation, 2);
-    // Simulate a crash after the vault commit but before the anchor update:
-    // restore the older external anchor while the vault remains advanced.
+    // Restoring the one-generation-stale external anchor no longer triggers
+    // automatic rollback: unlock fails closed and the old secret stays dead.
     service.lock();
     fs::write(&anchor_path, &anchor_before).expect("restore stale anchor");
-    let recovered = TotpService::new(env.paths.clone());
-    recovered.unlock(TEST_PASSPHRASE).expect("unlock recovers");
+    let replay = TotpService::new(env.paths.clone());
     assert_eq!(
-        recovered.verify_and_consume(
+        replay.unlock(TEST_PASSPHRASE).unwrap_err(),
+        TotpRuntimeError::Incompatible
+    );
+    assert_eq!(
+        replay.verify_and_consume(
             "work",
             1,
             "PEER1",
@@ -1918,34 +2020,52 @@ fn stale_anchor_recovery_rolls_back_unanchored_generation() {
             now + 60,
             0,
         ),
-        FactorVerification::Approved {
-            step: (now + 60) / 30
-        }
+        FactorVerification::Unavailable
     );
-    let (new_seed_step, new_seed_code) = differing_step_code(new_seed, old_seed, now + 90);
+    // Missing anchor with existing data also fails closed.
+    fs::remove_file(&anchor_path).expect("remove anchor");
+    let missing = TotpService::new(env.paths.clone());
     assert_eq!(
-        recovered.verify_and_consume(
-            "work",
-            1,
-            "PEER-NEW",
-            &new_seed_code,
-            new_seed_step,
-            new_seed_step,
-            0,
-        ),
-        FactorVerification::Rejected
+        missing.unlock(TEST_PASSPHRASE).unwrap_err(),
+        TotpRuntimeError::Rollback
     );
+    // Restore the correct anchor, then forge its plaintext generation: the
+    // vault-key proof no longer matches and fails closed.
+    let service2 = TotpService::new(env.paths.clone());
+    // Recover by rewriting the correct newer anchor from a fresh commit path
+    // is not possible after fail-closed; exercise forgery on a new env.
+    drop(service2);
+    let env2 = TestEnv::new("forged-anchor");
+    let service3 = env2.service();
+    let _ = confirm_new_profile(&service3, "work", now, 4);
+    let anchor2 = service3.inner.lock().unwrap().anchor_path.clone();
+    let mut file: AnchorFile =
+        serde_json::from_slice(&fs::read(&anchor2).expect("anchor bytes")).expect("file");
+    file.data_generation = file.data_generation.saturating_add(1);
+    fs::write(&anchor2, serde_json::to_vec(&file).expect("forge")).expect("write forged");
+    service3.lock();
+    let forged = TotpService::new(env2.paths.clone());
     assert_eq!(
-        recovered.resolve_listener(&service_name, None, Some("totp-v1"), 0),
-        Ok(ListenerTotpResolution::UseExisting(
-            initial_binding,
-            initial_policy_generation
-        ))
+        forged.unlock(TEST_PASSPHRASE).unwrap_err(),
+        TotpRuntimeError::Storage
     );
-    let listing = recovered.list(&ServicePolicyState::empty(), 0);
-    assert_eq!(listing.vault_state, "unlocked");
-    assert_eq!(listing.profiles[0].generation, 1);
-    assert_eq!(listing.bindings[0].factor_generation, Some(1));
+    // A key-mismatched anchor copied from another installation fails proof
+    // verification.
+    let env3 = TestEnv::new("key-mismatch-anchor");
+    let service4 = env3.service();
+    let _ = confirm_new_profile(&service4, "work", now, 4);
+    let anchor3 = service4.inner.lock().unwrap().anchor_path.clone();
+    let env4 = TestEnv::new("other-key-anchor");
+    let service5 = env4.service();
+    let _ = confirm_new_profile(&service5, "work", now, 4);
+    let anchor4 = service5.inner.lock().unwrap().anchor_path.clone();
+    fs::copy(&anchor3, &anchor4).expect("copy mismatched anchor");
+    service5.lock();
+    let mismatch = TotpService::new(env4.paths.clone());
+    assert_eq!(
+        mismatch.unlock(TEST_PASSPHRASE).unwrap_err(),
+        TotpRuntimeError::Storage
+    );
 }
 
 #[test]
@@ -2308,7 +2428,7 @@ fn fifth_and_tenth_rate_thresholds_deny_without_new_challenge() {
 }
 
 #[test]
-fn keyring_backend_admin_reauth_without_passphrase_and_passphrase_backend_requires_it() {
+fn keyring_admin_paths_fail_closed_and_passphrase_backend_requires_it() {
     let env = TestEnv::new("keyring-admin-reauth");
     let now = 1_700_000_010u64;
     let backend = FakeKeyringBackend::new(true);
@@ -2316,20 +2436,44 @@ fn keyring_backend_admin_reauth_without_passphrase_and_passphrase_backend_requir
     service.unlock("unused-matrix-passphrase").expect("unlock");
     let seed = confirm_new_profile(&service, "work", now, 1);
     let service_name = ServiceName::new("opencode").expect("service");
-    // OS keyring reauthentication works with an omitted passphrase.
-    service
-        .bind_factor(&service_name, "work", None, 0)
-        .expect("keyring bind without passphrase");
-    service.lock();
-    let recovery = service
-        .rotate_begin("work", None, None, None, true, true, None, 1, 1, now, 0)
-        .expect("keyring recovery begin reauthenticates via keyring");
-    let new_seed = pending_seed(&service, &recovery.enrollment_id);
-    assert_ne!(seed, new_seed);
-    service.lock();
-    service
-        .unbind_service(&service_name, None, true, 0)
-        .expect("keyring unbind without passphrase");
+    // Keyring possession alone cannot authorize bind/unbind/recovery.
+    assert_eq!(
+        service
+            .bind_factor(&service_name, "work", None, 0)
+            .unwrap_err(),
+        TotpRuntimeError::AdminReauthUnsupported
+    );
+    assert_eq!(
+        service
+            .rotate_begin("work", None, None, None, true, true, None, 1, 1, now, 0)
+            .unwrap_err(),
+        TotpRuntimeError::AdminReauthUnsupported
+    );
+    assert_eq!(
+        service
+            .unbind_service(&service_name, None, true, 0)
+            .unwrap_err(),
+        TotpRuntimeError::AdminReauthUnsupported
+    );
+    // Normal rotation still requires and consumes the current authenticator
+    // code and can use the unlocked keyring vault.
+    let current = SecretText::new(code_for(seed, now + 30));
+    let started = service
+        .rotate_begin(
+            "work",
+            None,
+            None,
+            Some(&current),
+            false,
+            false,
+            None,
+            1,
+            now + 30,
+            now + 30,
+            0,
+        )
+        .expect("normal keyring rotation requires current code");
+    assert!(started.warning.is_none());
 
     // A passphrase-backed vault still requires a non-empty correct passphrase.
     let env2 = TestEnv::new("passphrase-admin-reauth");

@@ -74,14 +74,14 @@
     {
       "id": "R-BACKUP-ROLLBACK",
       "trigger": "restore encrypted state or backup from an older generation",
-      "expected": "fail closed with rollback/inconsistency error; keep protected services disabled",
+      "expected": "fail closed with rollback/inconsistency error; keep protected services disabled; no automatic stale-anchor rollback; anchor/marker live under config path and full user-tree restore is an unavoidable limitation",
       "action": "do not re-enable the service; re-enroll a new confirmed credential on the listener after local administrative authorization",
       "evidence": "mxcat-totp vault tests: RollbackDetected and StoreInconsistent; runtime persistent rollback control pending"
     },
     {
       "id": "R-LOST-AUTHENTICATOR",
       "trigger": "user loses the phone/authenticator entry",
-      "expected": "no remote recovery path; local owner OS/vault reauthentication required with warning and new confirmed credential",
+      "expected": "no remote recovery path; local owner passphrase-vault reauthentication required with warning and new confirmed credential (keyring admin path fails closed)",
       "action": "locally authorize recovery on the listener, rotate to a new generation, invalidate old sessions and challenges, then update the authenticator",
       "evidence": "mxcat-core sticky policy and admin/recovery contract; runtime/CLI pending"
     },

@@ -15,7 +15,7 @@ use mxcat_runtime::{
     Daemon, DaemonConfig, DaemonError, DaemonExitReport, EngineCommand, EngineContext,
     EngineFuture, EngineHandler, IpcClient, IpcError, IpcRequest, IpcResponse, IpcResult,
     JobContext, JobEventSender, JobInfo, JobSpec, MemoryStateStore, PathEnv, ProfilePaths,
-    RequestFrame, ResponseFrame, StateStore, encode_frame, read_frame_bytes, wait_for_ready,
+    ResponseFrame, StateStore, encode_frame, read_frame_bytes, wait_for_ready,
 };
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -567,7 +567,7 @@ pub fn spawn_ambiguous_stop_server(
         use tokio::io::AsyncWriteExt;
         if let Ok((mut stream, _)) = listener.accept().await
             && let Ok(body) = read_frame_bytes(&mut stream).await
-            && let Ok(frame) = serde_json::from_slice::<RequestFrame>(&body)
+            && let Ok(frame) = mxcat_runtime::decode_client_request_frame(&body)
         {
             let response = ResponseFrame {
                 protocol: 1,

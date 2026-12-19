@@ -1037,8 +1037,8 @@ mod local_on {
 
     use common::{PidGuard, json_lines, pid_running, send_signal, wait_for_socket, wait_until};
     use mxcat_runtime::{
-        DiscoveryOffer, EventFrame, IpcError, IpcEvent, IpcRequest, IpcResponse, RequestFrame,
-        ResponseFrame, encode_frame, read_frame_bytes,
+        DiscoveryOffer, EventFrame, IpcError, IpcEvent, IpcRequest, IpcResponse, ResponseFrame,
+        encode_frame, read_frame_bytes,
     };
     use tokio::io::AsyncWriteExt;
     use tokio::task::JoinHandle;
@@ -1129,7 +1129,7 @@ mod local_on {
                             Ok(body) => body,
                             Err(_) => break,
                         };
-                        let Ok(frame) = serde_json::from_slice::<RequestFrame>(&body) else {
+                        let Ok(frame) = mxcat_runtime::decode_client_request_frame(&body) else {
                             break;
                         };
                         state

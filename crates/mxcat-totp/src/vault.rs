@@ -69,6 +69,8 @@ pub enum KeyNamespace {
     Matrix,
     /// TOTP seeds, key generations and replay counters.
     Totp,
+    /// Keyed rollback-anchor proof envelope stored outside the TOTP data tree.
+    Anchor,
 }
 
 impl KeyNamespace {
@@ -77,6 +79,7 @@ impl KeyNamespace {
         match self {
             Self::Matrix => "matrix",
             Self::Totp => "totp",
+            Self::Anchor => "anchor",
         }
     }
 
@@ -84,6 +87,7 @@ impl KeyNamespace {
         match self {
             Self::Matrix => b"mxcat.crypto.v1.data.matrix",
             Self::Totp => b"mxcat.crypto.v1.data.totp",
+            Self::Anchor => b"mxcat.crypto.v1.data.anchor",
         }
     }
 

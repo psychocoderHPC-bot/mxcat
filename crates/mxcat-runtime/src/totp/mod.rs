@@ -73,6 +73,12 @@ pub enum TotpRuntimeError {
     /// Local administrative reauthentication was not established.
     #[error("local administrative reauthentication is required")]
     AdminAuthRequired,
+    /// The OS keyring backend cannot prove user presence for administrative
+    /// mutations; a passphrase-backed vault is required.
+    #[error(
+        "OS user-presence reauthentication is unavailable for the keyring vault; use a passphrase-backed vault for local TOTP administration"
+    )]
+    AdminReauthUnsupported,
     /// Normal removal/replacement was refused because the factor is bound.
     #[error("TOTP profile is bound to a service; unbind it first")]
     Bound,
@@ -146,6 +152,12 @@ impl TotpRuntimeError {
             Self::AdminAuthRequired => (
                 "AUTH_DENIED",
                 "local administrative reauthentication is required for TOTP bindings",
+                ExitStatus::AuthorizationDenied,
+                false,
+            ),
+            Self::AdminReauthUnsupported => (
+                "AUTH_UNSUPPORTED",
+                "OS user-presence reauthentication is unavailable for the keyring vault; use a passphrase-backed vault for local TOTP administration",
                 ExitStatus::AuthorizationDenied,
                 false,
             ),
@@ -270,6 +282,15 @@ pub struct TotpRotateOutcome {
     pub generation: u64,
     /// Services whose policy binding was updated or invalidated.
     pub invalidated_services: Vec<String>,
+}
+
+/// Captured binding metadata used to roll back a failed binding/policy
+/// transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BindingSnapshot {
+    pub(crate) factor: String,
+    pub(crate) factor_generation: u64,
+    pub(crate) policy_generation: u64,
 }
 
 /// Listener sticky policy resolution without secret data.
