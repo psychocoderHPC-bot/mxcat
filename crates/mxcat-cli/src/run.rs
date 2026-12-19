@@ -648,6 +648,55 @@ fn prompt_required_passphrase(prompt: &str) -> Result<SecretText, ErrorEvent> {
     }
 }
 
+enum AdminReauth {
+    /// OS-keyring reauthentication needs no passphrase; the daemon reopens the
+    /// existing keyring key and the request omits `reauth`.
+    Keyring,
+    /// Passphrase-backed vault reauthentication requires a non-empty passphrase.
+    Passphrase(SecretText),
+}
+
+async fn resolve_admin_reauth(client: &mut IpcClient) -> Result<AdminReauth, ErrorEvent> {
+    let result = client
+        .call(IpcRequest::TotpList)
+        .await
+        .map_err(|error| render::error_event_from_ipc(&error))?;
+    let IpcResult::TotpList { backend, .. } = result else {
+        return Err(ErrorEvent::new(
+            "INVALID_REQUEST",
+            "daemon returned an unexpected TOTP list response while checking the vault backend",
+        ));
+    };
+    match backend.as_str() {
+        "keyring" => Ok(AdminReauth::Keyring),
+        "passphrase" => {
+            let passphrase =
+                prompt_required_passphrase("Vault passphrase for local TOTP administration: ")?;
+            Ok(AdminReauth::Passphrase(passphrase))
+        }
+        _ => Err(ErrorEvent::new(
+            "AUTH_UNSUPPORTED",
+            "daemon reported an unsupported TOTP vault backend",
+        )),
+    }
+}
+
+async fn call_admin<F>(
+    client: &mut IpcClient,
+    reauth: &AdminReauth,
+    build: F,
+) -> Result<IpcResult, mxcat_runtime::IpcError>
+where
+    F: Fn(Option<&SecretText>) -> IpcRequest,
+{
+    match reauth {
+        AdminReauth::Passphrase(passphrase) => {
+            call_with_admin_unlock(client, passphrase, |reauth| build(Some(reauth))).await
+        }
+        AdminReauth::Keyring => client.call(build(None)).await,
+    }
+}
+
 fn prompt_required_confirmation(prompt: &str, unchanged: &str) -> Result<(), ErrorEvent> {
     match client::prompt_local_confirmation(prompt) {
         Ok(Some(true)) => Ok(()),
@@ -880,10 +929,8 @@ async fn run_totp_management(client: &mut IpcClient, action: TotpAction, output:
             account,
             recovery,
         } => {
-            let passphrase = match prompt_required_passphrase(
-                "Vault passphrase for local TOTP administration: ",
-            ) {
-                Ok(passphrase) => passphrase,
+            let reauth = match resolve_admin_reauth(client).await {
+                Ok(reauth) => reauth,
                 Err(event) => return write_stderr_error(output, &event),
             };
             let current_code = if recovery {
@@ -899,14 +946,14 @@ async fn run_totp_management(client: &mut IpcClient, action: TotpAction, output:
                     Err(event) => return write_stderr_error(output, &event),
                 }
             };
-            let started = match call_with_admin_unlock(client, &passphrase, |reauth| {
+            let started = match call_admin(client, &reauth, |admin_reauth| {
                 totp::rotate_begin_request(
                     &name,
                     issuer.as_deref(),
                     account.as_deref(),
                     recovery,
                     current_code.as_ref(),
-                    reauth,
+                    admin_reauth,
                 )
             })
             .await
@@ -974,16 +1021,14 @@ async fn run_totp_management(client: &mut IpcClient, action: TotpAction, output:
             }
         }
         TotpAction::Bind { service, factor } => {
-            let passphrase = match prompt_required_passphrase(
-                "Vault passphrase for local TOTP administration: ",
-            ) {
-                Ok(passphrase) => passphrase,
+            let reauth = match resolve_admin_reauth(client).await {
+                Ok(reauth) => reauth,
                 Err(event) => return write_stderr_error(output, &event),
             };
-            match call_with_admin_unlock(client, &passphrase, |reauth| IpcRequest::TotpBind {
+            match call_admin(client, &reauth, |admin_reauth| IpcRequest::TotpBind {
                 service: service.as_str().to_owned(),
                 factor: factor.clone(),
-                reauth: SecretText::new(reauth.expose().to_owned()),
+                reauth: admin_reauth.map(|value| SecretText::new(value.expose().to_owned())),
             })
             .await
             {
@@ -1001,15 +1046,13 @@ async fn run_totp_management(client: &mut IpcClient, action: TotpAction, output:
             ) {
                 return write_stderr_error(output, &event);
             }
-            let passphrase = match prompt_required_passphrase(
-                "Vault passphrase for local TOTP administration: ",
-            ) {
-                Ok(passphrase) => passphrase,
+            let reauth = match resolve_admin_reauth(client).await {
+                Ok(reauth) => reauth,
                 Err(event) => return write_stderr_error(output, &event),
             };
-            match call_with_admin_unlock(client, &passphrase, |reauth| IpcRequest::TotpUnbind {
+            match call_admin(client, &reauth, |admin_reauth| IpcRequest::TotpUnbind {
                 service: service.as_str().to_owned(),
-                reauth: SecretText::new(reauth.expose().to_owned()),
+                reauth: admin_reauth.map(|value| SecretText::new(value.expose().to_owned())),
                 confirmed: true,
             })
             .await

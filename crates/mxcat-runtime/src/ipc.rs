@@ -814,15 +814,19 @@ pub enum IpcRequest {
         service: String,
         /// Factor/profile name.
         factor: String,
-        /// Vault passphrase reauthentication for local administration.
-        reauth: SecretText,
+        /// Optional vault passphrase reauthentication for local administration;
+        /// omitted when OS-keyring reauthentication is used.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reauth: Option<SecretText>,
     },
     /// Explicitly unbind a service policy on a stopped service.
     TotpUnbind {
         /// Service name.
         service: String,
-        /// Vault passphrase reauthentication for local administration.
-        reauth: SecretText,
+        /// Optional vault passphrase reauthentication for local administration;
+        /// omitted when OS-keyring reauthentication is used.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reauth: Option<SecretText>,
         /// Explicit local confirmation.
         confirmed: bool,
     },
@@ -1115,8 +1119,10 @@ impl IpcRequest {
                     .map_err(|_| IpcError::invalid_request("invalid service name"))?;
                 totp::validate_factor_name(factor)
                     .map_err(|_| IpcError::invalid_request("invalid TOTP factor name"))?;
-                totp::validate_passphrase(reauth)
-                    .map_err(|_| IpcError::invalid_request("invalid passphrase"))?;
+                if let Some(reauth) = reauth {
+                    totp::validate_passphrase(reauth)
+                        .map_err(|_| IpcError::invalid_request("invalid passphrase"))?;
+                }
             }
             Self::TotpUnbind {
                 service,
@@ -1125,8 +1131,10 @@ impl IpcRequest {
             } => {
                 totp::validate_service_name(service)
                     .map_err(|_| IpcError::invalid_request("invalid service name"))?;
-                totp::validate_passphrase(reauth)
-                    .map_err(|_| IpcError::invalid_request("invalid passphrase"))?;
+                if let Some(reauth) = reauth {
+                    totp::validate_passphrase(reauth)
+                        .map_err(|_| IpcError::invalid_request("invalid passphrase"))?;
+                }
             }
             Self::TotpRespond { job, nonce, code } => {
                 validate_job_id(job)?;

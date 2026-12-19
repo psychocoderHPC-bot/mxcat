@@ -436,16 +436,25 @@ async fn totp_ipc_capability_enrollment_binding_rotation_and_secrets() {
         .call(IpcRequest::TotpBind {
             service: "opencode".into(),
             factor: "work".into(),
-            reauth: SecretText::new("wrong-passphrase"),
+            reauth: Some(SecretText::new("wrong-passphrase")),
         })
         .await
         .expect_err("wrong reauth must fail");
     assert_eq!(bad.code, "AUTH_DENIED");
+    let missing = client
+        .call(IpcRequest::TotpBind {
+            service: "opencode".into(),
+            factor: "work".into(),
+            reauth: None,
+        })
+        .await
+        .expect_err("passphrase vault must require reauthentication");
+    assert_eq!(missing.code, "AUTH_DENIED");
     match client
         .call(IpcRequest::TotpBind {
             service: "opencode".into(),
             factor: "work".into(),
-            reauth: SecretText::new(PASSPHRASE),
+            reauth: Some(SecretText::new(PASSPHRASE)),
         })
         .await
         .expect("bind")
@@ -484,7 +493,7 @@ async fn totp_ipc_capability_enrollment_binding_rotation_and_secrets() {
     let unconfirmed = client
         .call(IpcRequest::TotpUnbind {
             service: "opencode".into(),
-            reauth: SecretText::new(PASSPHRASE),
+            reauth: Some(SecretText::new(PASSPHRASE)),
             confirmed: false,
         })
         .await
@@ -493,7 +502,7 @@ async fn totp_ipc_capability_enrollment_binding_rotation_and_secrets() {
     client
         .call(IpcRequest::TotpUnbind {
             service: "opencode".into(),
-            reauth: SecretText::new(PASSPHRASE),
+            reauth: Some(SecretText::new(PASSPHRASE)),
             confirmed: true,
         })
         .await

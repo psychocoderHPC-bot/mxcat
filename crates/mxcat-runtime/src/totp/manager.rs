@@ -1347,12 +1347,14 @@ impl TotpService {
                         now_unix_secs,
                         now_rate_secs,
                     )? {
-                        FactorVerification::Approved { .. } => Ok((Ok(()), true)),
-                        FactorVerification::Rejected => Ok((Err(TotpRuntimeError::Denied), true)),
-                        FactorVerification::RateLimited => {
-                            Ok((Err(TotpRuntimeError::RateLimited), false))
+                        (FactorVerification::Approved { .. }, _) => Ok((Ok(()), true)),
+                        (FactorVerification::Rejected, _) => {
+                            Ok((Err(TotpRuntimeError::Denied), true))
                         }
-                        FactorVerification::Unavailable => Err(TotpRuntimeError::Storage),
+                        (FactorVerification::RateLimited, dirty) => {
+                            Ok((Err(TotpRuntimeError::RateLimited), dirty))
+                        }
+                        (FactorVerification::Unavailable, _) => Err(TotpRuntimeError::Storage),
                     }
                 })?;
             outcome?;
@@ -1503,12 +1505,12 @@ impl TotpService {
                     now_unix_secs,
                     now_rate_secs,
                 )? {
-                    FactorVerification::Approved { .. } => Ok((Ok(()), true)),
-                    FactorVerification::Rejected => Ok((Err(TotpRuntimeError::Denied), true)),
-                    FactorVerification::RateLimited => {
-                        Ok((Err(TotpRuntimeError::RateLimited), false))
+                    (FactorVerification::Approved { .. }, _) => Ok((Ok(()), true)),
+                    (FactorVerification::Rejected, _) => Ok((Err(TotpRuntimeError::Denied), true)),
+                    (FactorVerification::RateLimited, dirty) => {
+                        Ok((Err(TotpRuntimeError::RateLimited), dirty))
                     }
-                    FactorVerification::Unavailable => Err(TotpRuntimeError::Storage),
+                    (FactorVerification::Unavailable, _) => Err(TotpRuntimeError::Storage),
                 }
             })?;
         result
@@ -1548,16 +1550,16 @@ impl TotpService {
                     now_unix_secs,
                     now_rate_secs,
                 )? {
-                    FactorVerification::Approved { .. } => {
+                    (FactorVerification::Approved { .. }, _) => {
                         data.factors.retain(|factor| factor.name != name);
                         data.remove_factor_state(&name);
                         Ok((Ok(()), true))
                     }
-                    FactorVerification::Rejected => Ok((Err(TotpRuntimeError::Denied), true)),
-                    FactorVerification::RateLimited => {
-                        Ok((Err(TotpRuntimeError::RateLimited), false))
+                    (FactorVerification::Rejected, _) => Ok((Err(TotpRuntimeError::Denied), true)),
+                    (FactorVerification::RateLimited, dirty) => {
+                        Ok((Err(TotpRuntimeError::RateLimited), dirty))
                     }
-                    FactorVerification::Unavailable => Err(TotpRuntimeError::Storage),
+                    (FactorVerification::Unavailable, _) => Err(TotpRuntimeError::Storage),
                 }
             })?;
         result
@@ -1777,12 +1779,7 @@ impl TotpService {
                 now_unix_secs,
                 now_rate_secs,
             ) {
-                Ok(FactorVerification::Approved { step }) => {
-                    Ok((FactorVerification::Approved { step }, true))
-                }
-                Ok(FactorVerification::Rejected) => Ok((FactorVerification::Rejected, true)),
-                Ok(FactorVerification::RateLimited) => Ok((FactorVerification::RateLimited, false)),
-                Ok(FactorVerification::Unavailable) => Ok((FactorVerification::Unavailable, false)),
+                Ok((verification, dirty)) => Ok((verification, dirty)),
                 Err(TotpRuntimeError::RateLimited) => Ok((FactorVerification::RateLimited, false)),
                 Err(_) => Ok((FactorVerification::Unavailable, false)),
             }
@@ -1894,28 +1891,36 @@ fn rate_check(
     Ok(())
 }
 
+/// Record one failed verification attempt and report whether the attempt
+/// crossed a durable peer/factor or factor failure threshold (and activated
+/// the cooldown). Threshold crossings are propagated immediately by callers.
 fn record_rate_failure(
     data: &mut VaultData,
     factor: &str,
     generation: u64,
     peer: &str,
     now_secs: u64,
-) -> Result<(), TotpRuntimeError> {
+) -> Result<bool, TotpRuntimeError> {
+    let mut threshold = false;
     {
         let state = data.rate_entry_mut(factor, generation, None, now_secs)?;
         state.session_attempts = 0;
         state.peer_factor_failures = FailureWindow::default();
-        let _ = state.record_failure(now_secs);
+        if state.record_failure(now_secs).is_err() {
+            threshold = true;
+        }
         state.peer_factor_failures = FailureWindow::default();
     }
     {
         let state = data.rate_entry_mut(factor, generation, Some(peer), now_secs)?;
         state.session_attempts = 0;
         state.factor_failures = FailureWindow::default();
-        let _ = state.record_failure(now_secs);
+        if state.record_failure(now_secs).is_err() {
+            threshold = true;
+        }
         state.factor_failures = FailureWindow::default();
     }
-    Ok(())
+    Ok(threshold)
 }
 
 fn record_rate_success(
@@ -1939,6 +1944,10 @@ fn record_rate_success(
     }
 }
 
+/// Verify one code against the unlocked vault and record replay/rate state.
+/// Returns the verification outcome and whether the transaction mutated
+/// durable state and therefore must commit (including a threshold-crossing
+/// failure whose cooldown must persist).
 fn verify_factor_in_data(
     data: &mut VaultData,
     factor: &str,
@@ -1947,38 +1956,48 @@ fn verify_factor_in_data(
     code: &str,
     now_unix_secs: u64,
     now_rate_secs: u64,
-) -> Result<FactorVerification, TotpRuntimeError> {
+) -> Result<(FactorVerification, bool), TotpRuntimeError> {
     if validate_wall_time(now_unix_secs).is_err() {
-        return Ok(FactorVerification::Unavailable);
+        return Ok((FactorVerification::Unavailable, false));
     }
     if rate_check(data, factor, generation, peer, now_rate_secs).is_err() {
-        return Ok(FactorVerification::RateLimited);
+        return Ok((FactorVerification::RateLimited, false));
     }
     let seed = {
         let record = data.factor(factor).ok_or(TotpRuntimeError::SecretMissing)?;
         if record.generation != generation {
-            return Ok(FactorVerification::Unavailable);
+            return Ok((FactorVerification::Unavailable, false));
         }
         decode_seed_hex(&record.seed_hex)?
     };
     let step = match verify_seed_step(&seed, code, now_unix_secs) {
         Ok(step) => step,
         Err(_) => {
-            record_rate_failure(data, factor, generation, peer, now_rate_secs)?;
-            return Ok(FactorVerification::Rejected);
+            let threshold = record_rate_failure(data, factor, generation, peer, now_rate_secs)?;
+            let outcome = if threshold {
+                FactorVerification::RateLimited
+            } else {
+                FactorVerification::Rejected
+            };
+            return Ok((outcome, true));
         }
     };
     let base = data.replay_for(factor, generation)?;
     let acceptance = match base.check_and_accept(generation, step) {
         Ok(acceptance) => acceptance,
         Err(_) => {
-            record_rate_failure(data, factor, generation, peer, now_rate_secs)?;
-            return Ok(FactorVerification::Rejected);
+            let threshold = record_rate_failure(data, factor, generation, peer, now_rate_secs)?;
+            let outcome = if threshold {
+                FactorVerification::RateLimited
+            } else {
+                FactorVerification::Rejected
+            };
+            return Ok((outcome, true));
         }
     };
     data.set_replay(factor, acceptance.state);
     record_rate_success(data, factor, generation, peer, now_rate_secs);
-    Ok(FactorVerification::Approved { step })
+    Ok((FactorVerification::Approved { step }, true))
 }
 
 #[cfg(test)]

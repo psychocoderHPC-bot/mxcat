@@ -302,7 +302,7 @@ impl Pair {
             .call(IpcRequest::TotpBind {
                 service: "foo".into(),
                 factor: "work".into(),
-                reauth: SecretText::new(PASSPHRASE),
+                reauth: Some(SecretText::new(PASSPHRASE)),
             })
             .await
             .expect("bind");

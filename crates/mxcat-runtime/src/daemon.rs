@@ -348,15 +348,15 @@ pub enum EngineCommand {
         service: String,
         /// Factor name.
         factor: String,
-        /// Reauthentication passphrase.
-        reauth: SecretText,
+        /// Optional reauthentication passphrase (omitted for OS keyring).
+        reauth: Option<SecretText>,
     },
     /// Explicitly unbind a service on a stopped service.
     TotpUnbind {
         /// Service name.
         service: String,
-        /// Reauthentication passphrase.
-        reauth: SecretText,
+        /// Optional reauthentication passphrase (omitted for OS keyring).
+        reauth: Option<SecretText>,
         /// Explicit local confirmation.
         confirmed: bool,
     },

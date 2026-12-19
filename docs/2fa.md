@@ -90,10 +90,10 @@ store or credential access.
 | `mxcat 2fa init -n NAME` | Create a fresh random profile, show the offline terminal QR, confirm a current code, and refuse overwrite. |
 | `mxcat 2fa list` | Show local profile names, binding names and state. Never show secrets, URIs or codes. |
 | `mxcat 2fa verify -n NAME` | Perform a local verification test under the same replay and rate controls. Consume a successful step. |
-| `mxcat 2fa rotate -n NAME` | Prompt for the current authenticator code (normal rotation) or require explicit `--recovery` confirmation without a current code, reauthenticate locally, stage a new secret, confirm it, atomically switch generations, and invalidate old sessions and outstanding challenges. Recovery returns and displays a distinct local warning. |
+| `mxcat 2fa rotate -n NAME` | Query `totp_list` for the vault backend, reauthenticate locally (OS keyring without a passphrase; passphrase vault requires a non-empty passphrase), prompt for the current authenticator code (normal rotation) or require explicit `--recovery` confirmation without a current code, stage a new secret, confirm it, atomically switch generations, and invalidate old sessions and outstanding challenges. Recovery returns and displays a distinct local warning. |
 | `mxcat 2fa remove -n NAME` | Refuse if bound. Require local confirmation before deletion. |
-| `mxcat 2fa bind --name SERVICE --factor NAME` | Explicitly add or replace a local binding on a stopped service. Require local administrative authorization. |
-| `mxcat 2fa unbind --name SERVICE` | Explicitly remove the policy from a stopped service. Require local administrative authorization and confirmation. |
+| `mxcat 2fa bind --name SERVICE --factor NAME` | Query `totp_list` for the vault backend, require backend-appropriate local administrative reauthentication (OS keyring without passphrase; non-empty passphrase for the passphrase vault), and explicitly add or replace a local binding on a stopped service. |
+| `mxcat 2fa unbind --name SERVICE` | Query `totp_list` for the vault backend, require local administrative reauthentication and confirmation (OS keyring without passphrase; non-empty passphrase for the passphrase vault), and explicitly remove the policy from a stopped service. |
 | `mxcat listen foo -p 4096 --2fa` | Use the profile named `foo`. Persist the service binding before advertising. |
 | `mxcat listen foo -p 4096 --2fa=work` | Use the existing profile named `work`. Refuse silent replacement of an existing different binding. |
 | `mxcat connect foo --2fa-stdin` | Require a protected session and read one code from stdin after the verified challenge. If the listener requires no code, fail without consuming input. |
@@ -398,7 +398,9 @@ through the feature-gated CLI commands and runtime IPC.
 4. **Rotation failure or interruption.** Preserve the old working secret; do
    not overwrite it partially. Retry with a fresh pending seed. Pending seeds
    expire after five minutes and are discarded after cancellation or three
-   failed confirmations.
+   failed confirmations. Runtime tests cover wrong/nonce-rejected, exhausted,
+   expired and persistence-failed `rotate_confirm`, proving the old generation
+   and bindings remain active while the staged new seed is not accepted.
 5. **Locked vault, missing secret, unreadable policy or stale daemon.** Do not
    advertise the protected service. Unlock locally or repair/re-enroll; an
    unreadable policy, missing bound secret or incompatible daemon prevents
@@ -450,10 +452,15 @@ Fixtures and expectation checks:
 This table distinguishes implemented contract/crypto/fixture evidence from
 runtime/CLI execution evidence and external/Android work. The machine-readable
 map is `tests/2fa/f01-f14-matrix.json`; run
-`scripts/2fa-matrix.sh --suite all --crate-tests-passed --runtime-cli-tests-passed --require-cli --bin target/debug/mxcat`
+`scripts/2fa-matrix.sh --suite all --crate-tests-passed --runtime-cli-tests-passed --require-cli --bin target/debug/mxcat --binary-revision "$(git rev-parse HEAD)" --binary-sha256 "$(sha256sum target/debug/mxcat | awk '{print $1}')"`
 for sanitized PASS/FAIL/SKIP output after the documented cargo tests pass. Runtime/CLI layers require separate
 cargo test execution; the runner itself runs fixture self-checks and binary
-surface probes. A layer that was implemented but not executed, or that has a
+surface probes. `--bin` requires explicit `--binary-revision` and
+`--binary-sha256` (and an optional `--binary-tree` checked against the
+revision); the runner verifies the binary SHA-256 and records the binary
+revision/tree separately from the workspace revision/tree, failing and writing
+a `MISMATCH` artifact instead of stamping the workspace HEAD onto an arbitrary
+binary. A layer that was implemented but not executed, or that has a
 headless/manual/external/Android limitation, reports SKIP with its explicit
 reason; SKIP is not a pass.
 
@@ -461,14 +468,14 @@ reason; SKIP is not a pass.
 |---|---|---|---|
 | F01 | RFC 6238 vectors, six-digit truncation, leading zero, time boundaries | `mxcat-totp` `tests/rfc6238.rs`; `tests/2fa/totp-vectors.json` and `totp_fixture_selftest.py` | PASS at contract/crypto+fixture when crate tests are executed; runner reports SKIP if crate tests are not executed by that invocation. |
 | F02 | Decode generated synthetic QR locally; disposable Google Authenticator entry | `mxcat-totp` `tests/qr_enrollment.rs`; runtime `totp_ipc`/`totp_runtime_e2e` private QR tests; CLI private-frame validation; URI template fixture | Overall SKIP: runtime/CLI private-QR enrollment is implemented and tested, but manual external Google Authenticator enrollment is not executed in this offline environment. |
-| F03 | Invalid confirmation, interrupted enrollment, rotation failure | `mxcat-totp` policy/vault tests; runtime `invalid_confirmations_discard_pending...`, `rotation_switches_generation...`, `totp_pending_seed_timer...`; runbook rotation fixture | PASS when crate and runtime/CLI tests are executed; current-code rotation and failed-rotation preservation are covered by runtime tests. |
+| F03 | Invalid confirmation, interrupted enrollment, rotation failure | `mxcat-totp` policy/vault tests; runtime `invalid_confirmations_discard_pending...`, `rotation_switches_generation...`, `wrong_and_failed_rotate_confirm_preserve_old_generation`, `expired_rotate_confirm_preserves_old_generation`, `persistence_failed_rotate_confirm_preserves_old_generation`, `totp_pending_seed_timer...`; runbook rotation fixture | PASS when crate and runtime/CLI tests are executed; runtime tests cover rejected begin/success, wrong-code/nonce/exhausted confirmations, expired pending seed and permission-injected commit failure (non-root) preserving the old generation, binding and old/new code acceptance semantics. |
 | F04 | Device-only and TOTP-capable clients against both policies | Core `totp_authorization.rs`, `machine_admission.rs`; protocol auth/messages tests; runtime `totp_handshake`, `totp_off`, `totp_runtime_e2e`; CLI job mapping/feature-off tests | PASS when crate and runtime/CLI tests are executed. |
 | F05 | Terminal, stdin LF/CRLF/EOF, malformed and oversized input | `mxcat-totp` strict parsing; protocol auth tests; `private_input_harness.py`; CLI stdin flow tests, parser/no-read/no-TTY tests | Overall SKIP: stdin LF/CRLF/EOF, malformed/overlong/leading-zero, no-read-before-challenge and missing-TTY tests execute, but the positive interactive controlling-terminal echo-off path is not executed by the headless matrix run; `--require-cli` fails if the CLI surface is demanded and absent. |
 | F06 | OPEN before READY, timeout, late approval | Core deadline/retry/machine admission tests; runtime `totp_timeout_late_approval_denied_without_tcp`, `totp_forged_ready_before_challenge_rejected`; runbook fixture | PASS when crate and runtime/CLI tests are executed. |
 | F07 | Two services sharing one profile submit the same code | `mxcat-totp` policy replay/CAS/restart tests; core recheck test; runtime `concurrent_shared_profile_service_instances_accept_one_replay`, `replay_rate_cooldown_shared_profile_restart...`; shared-profile fixtures | PASS when crate and runtime/CLI tests are executed. |
 | F08 | Clock drift plus/minus one/two steps, rollback, power loss near commit | `mxcat-totp` skew/invalid-time/replay/vault rollback tests; runtime `rate_clock_uses_injected_monotonic...`, `totp_ipc_clock_jump_warns...`, external-anchor rollback tests; shared-profile clock fixtures | PASS when crate and runtime/CLI tests are executed; power-loss/rollback markers are covered by vault/runtime tests. |
-| F09 | Rapid failures across reconnects and devices | `mxcat-totp` rate/cooldown/window tests; runtime `replay_rate_cooldown_shared_profile_restart...` and `totp_ipc_clock_jump_warns...`; shared-profile rate fixtures | PASS when crate and runtime/CLI tests are executed. |
-| F10 | Restart without flag, locked vault, missing secret, stale daemon, unsupported policy | Core sticky helpers; runtime `sticky_binding_device_default_and_admin_bind_unbind`, `totp_handshake`, `totp_off`, `totp_ipc_enrollment_cancel_and_lock_state`, `backup_rollback_and_corruption_fail_closed`; runbook fixtures | PASS when crate and runtime/CLI tests are executed. |
+| F09 | Rapid failures across reconnects and devices | `mxcat-totp` rate/cooldown/window tests; runtime `replay_rate_cooldown_shared_profile_restart...`, `rate_threshold_failures_deny_immediately_at_fifth_and_tenth`, `fifth_and_tenth_rate_thresholds_deny_without_new_challenge`, `totp_ipc_clock_jump_warns...`; shared-profile rate fixtures | PASS when crate and runtime/CLI tests are executed; the 5th peer/factor and 10th factor failure return immediate denial/cooldown with no extra challenge. |
+| F10 | Restart without flag, locked vault, missing secret, stale daemon, unsupported policy | Core sticky helpers; runtime `sticky_binding_device_default_and_admin_bind_unbind`, `keyring_backend_admin_reauth_without_passphrase_and_passphrase_backend_requires_it`, `totp_handshake`, `totp_off`, `totp_ipc_enrollment_cancel_and_lock_state`, `backup_rollback_and_corruption_fail_closed`; CLI `keyring_backend_admin_paths_skip_passphrase_prompt`, `passphrase_backend_admin_path_requires_nonempty_passphrase`; runbook fixtures | PASS when crate and runtime/CLI tests are executed; OS-keyring admin reauthentication needs no passphrase while the passphrase vault rejects missing/empty reauthentication. |
 | F11 | Logs, shell history, status, panic output, Matrix events, synthetic stores | `mxcat-totp` secret-hygiene/debug-redaction tests; runtime `encrypted_store_permissions_and_secret_hygiene` and profile secret scans; CLI output/no-leak tests; `leak-scan.py` self-test and repository check | Overall SKIP: synthetic stores, CLI output/no-leak and leak-scan checks execute, but live Matrix event capture, shell-history inspection and panic-output capture are not generated by the offline matrix run. |
 | F12 | Many browser connections, lost session, new client takeover after timeout | Core approval/recheck/multi-client admission tests | Overall SKIP: runtime TOTP browser/multi-client session-takeover harness is not implemented; only core contract multi-client admission tests exist. |
 | F13 | Rotate, revoke, lock or cancel during pending verification | Core rotation/revocation test; policy rotation tests; runtime `normal_rotation_requires_and_consumes_current_code`, `totp_active_session_invalidated_by_rotation_and_revoke`, `totp_lock_closes_active_session_and_locks_vault`, enrollment cancel; shared-profile/runbook fixtures | PASS when crate and runtime/CLI tests are executed. |

@@ -65,6 +65,121 @@ def sha256_file(path: Path | None) -> str | None:
     return digest.hexdigest()
 
 
+def is_git_object_id(value: str) -> bool:
+    value = value.strip().lower()
+    return len(value) == 40 and all(char in "0123456789abcdef" for char in value)
+
+
+def resolve_git_tree(revision: str) -> str | None:
+    try:
+        out = subprocess.check_output(
+            ["git", "-C", str(REPO), "rev-parse", f"{revision}^{{tree}}"],
+            stderr=subprocess.DEVNULL,
+        )
+        return out.decode().strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def build_binary_provenance(
+    binary: Path | None,
+    revision: str | None,
+    tree: str | None,
+    expected_sha256: str | None,
+) -> tuple[dict[str, Any], list[str]]:
+    workspace_revision = git_revision()
+    workspace_tree = git_tree()
+    if binary is None:
+        return (
+            {
+                "status": "NOT_APPLIED",
+                "binary_path": None,
+                "binary_revision": None,
+                "binary_revision_tree": None,
+                "binary_sha256_expected": None,
+                "binary_sha256_actual": None,
+                "sha256_matches": None,
+                "workspace_revision": workspace_revision,
+                "workspace_revision_tree": workspace_tree,
+                "revision_matches_workspace": None,
+                "tree_matches_workspace": None,
+                "note": "No --bin was supplied; only the workspace revision/tree is recorded.",
+            },
+            [],
+        )
+    reasons: list[str] = []
+    revision_text = (revision or "").strip().lower()
+    tree_text = (tree or "").strip().lower()
+    expected_text = (expected_sha256 or "").strip().lower()
+    if not is_git_object_id(revision_text):
+        reasons.append("binary revision must be a 40-character lowercase hexadecimal commit id")
+        resolved_tree = None
+    else:
+        resolved_tree = resolve_git_tree(revision_text)
+        if resolved_tree is None:
+            reasons.append(
+                "binary revision tree cannot be resolved from the current repository"
+            )
+    explicit_tree: str | None = None
+    if tree_text:
+        if not is_git_object_id(tree_text):
+            reasons.append(
+                "binary tree must be a 40-character lowercase hexadecimal tree id"
+            )
+        else:
+            explicit_tree = tree_text
+            if resolved_tree is not None and explicit_tree != resolved_tree:
+                reasons.append(
+                    "binary tree does not match the tree of the supplied binary revision"
+                )
+    resolved_tree_value = explicit_tree or resolved_tree
+    if resolved_tree_value is None:
+        reasons.append(
+            "binary revision tree cannot be resolved and no explicit --binary-tree was supplied"
+        )
+    if len(expected_text) != 64 or any(
+        char not in "0123456789abcdef" for char in expected_text
+    ):
+        reasons.append("binary SHA-256 must be 64 lowercase hexadecimal characters")
+        expected_valid = False
+    else:
+        expected_valid = True
+    actual_sha = sha256_file(binary)
+    if actual_sha is None:
+        reasons.append("binary path does not exist or is not a regular file")
+    sha_matches = expected_valid and actual_sha is not None and actual_sha == expected_text
+    if expected_valid and actual_sha is not None and not sha_matches:
+        reasons.append(
+            f"binary SHA-256 mismatch: expected {expected_text}, got {actual_sha}"
+        )
+    binary_revision = revision_text if revision_text else None
+    binary_tree = resolved_tree_value if resolved_tree_value else None
+    provenance = {
+        "status": "VERIFIED" if not reasons else "MISMATCH",
+        "binary_path": str(binary),
+        "binary_revision": binary_revision,
+        "binary_revision_tree": binary_tree,
+        "binary_sha256_expected": expected_text if expected_valid else None,
+        "binary_sha256_actual": actual_sha,
+        "sha256_matches": sha_matches,
+        "workspace_revision": workspace_revision,
+        "workspace_revision_tree": workspace_tree,
+        "revision_matches_workspace": (
+            binary_revision == workspace_revision if binary_revision else None
+        ),
+        "tree_matches_workspace": (
+            binary_tree == workspace_tree if binary_tree else None
+        ),
+        "note": (
+            "Binary provenance is supplied explicitly by the caller and verified; "
+            "it is never inferred from the workspace HEAD."
+        ),
+    }
+    if reasons:
+        provenance["mismatch_reasons"] = reasons
+    return provenance, reasons
+
+
 def run_precheck(
     script: str,
     extra: list[str],
@@ -299,6 +414,12 @@ def main() -> int:
     parser.add_argument("--suite", default="all", help=f"one of {', '.join(SUITES)}")
     parser.add_argument("--case", action="append", default=[], help="select case id (repeatable)")
     parser.add_argument("--bin", help="optional mxcat binary for CLI surface probing")
+    parser.add_argument("--binary-revision",
+                        help="explicit commit id the supplied --bin was built from")
+    parser.add_argument("--binary-tree",
+                        help="optional explicit tree id for --binary-revision (resolved from git when omitted)")
+    parser.add_argument("--binary-sha256",
+                        help="expected SHA-256 of the supplied --bin (required with --bin)")
     parser.add_argument("--require-cli", action="store_true",
                         help="fail cases needing runtime/CLI when the 2FA CLI surface is absent")
     parser.add_argument("--crate-tests-passed", action="store_true",
@@ -307,6 +428,19 @@ def main() -> int:
                         help="record that separate feature-on cargo runtime/CLI tests passed")
     parser.add_argument("--out", help="write sanitized JSON result")
     args = parser.parse_args()
+
+    if args.bin and not args.dry_run:
+        missing = []
+        if not args.binary_revision:
+            missing.append("--binary-revision")
+        if not args.binary_sha256:
+            missing.append("--binary-sha256")
+        if missing:
+            parser.error(
+                f"--bin requires explicit provenance: missing {', '.join(missing)}"
+            )
+    if not args.bin and (args.binary_revision or args.binary_tree or args.binary_sha256):
+        parser.error("--binary-revision/--binary-tree/--binary-sha256 require --bin")
 
     matrix = load_json(MATRIX)
     cases = matrix["cases"]
@@ -343,6 +477,8 @@ def main() -> int:
             "synthetic_test_only": True,
             "dry_run": True,
             "source_spec": matrix.get("source_spec"),
+            "workspace_revision": git_revision(),
+            "workspace_revision_tree": git_tree(),
             "cases": [
                 {
                     "case": case["id"],
@@ -366,6 +502,31 @@ def main() -> int:
         }
         write_json(Path(args.out) if args.out else None, result)
         return 0
+
+    provenance, provenance_errors = build_binary_provenance(
+        binary,
+        args.binary_revision,
+        args.binary_tree,
+        args.binary_sha256,
+    )
+    if provenance_errors:
+        failure = {
+            "schema": 1,
+            "synthetic_test_only": True,
+            "status": "FAIL",
+            "error": "binary provenance verification failed: "
+            + "; ".join(provenance_errors),
+            "source_spec": matrix.get("source_spec"),
+            "binary_revision": provenance["binary_revision"],
+            "binary_revision_tree": provenance["binary_revision_tree"],
+            "binary_sha256": provenance["binary_sha256_actual"],
+            "workspace_revision": provenance["workspace_revision"],
+            "workspace_revision_tree": provenance["workspace_revision_tree"],
+            "binary_provenance": provenance,
+            "note": "Matrix evaluation did not run because binary provenance verification failed.",
+        }
+        write_json(Path(args.out) if args.out else None, failure)
+        return 2
 
     features = detect_features()
     with tempfile.TemporaryDirectory(prefix="mxcat-2fa-matrix-") as tmp:
@@ -414,9 +575,12 @@ def main() -> int:
         "schema": 1,
         "synthetic_test_only": True,
         "source_spec": matrix.get("source_spec"),
-        "binary_revision": git_revision(),
-        "binary_revision_tree": git_tree(),
-        "binary_sha256": sha256_file(binary),
+        "binary_revision": provenance["binary_revision"],
+        "binary_revision_tree": provenance["binary_revision_tree"],
+        "binary_sha256": provenance["binary_sha256_actual"],
+        "workspace_revision": provenance["workspace_revision"],
+        "workspace_revision_tree": provenance["workspace_revision_tree"],
+        "binary_provenance": provenance,
         "feature_set": {
             "suite": args.suite,
             "selected_cases": [case["id"] for case in selected],

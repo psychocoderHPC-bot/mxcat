@@ -252,7 +252,7 @@ async fn totp_loopback_challenge_retry_ready_replay_and_no_premature_tcp() {
             .call(IpcRequest::TotpBind {
                 service: service.into(),
                 factor: "work".into(),
-                reauth: SecretText::new(PASSPHRASE),
+                reauth: Some(SecretText::new(PASSPHRASE)),
             })
             .await
             .expect("bind");

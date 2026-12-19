@@ -372,7 +372,7 @@ pub fn rotate_begin_request(
     account: Option<&str>,
     recovery: bool,
     current_code: Option<&SecretText>,
-    reauth: &SecretText,
+    reauth: Option<&SecretText>,
 ) -> IpcRequest {
     IpcRequest::TotpRotateBegin {
         name: name.to_owned(),
@@ -385,7 +385,7 @@ pub fn rotate_begin_request(
         },
         recovery,
         confirm_recovery: recovery,
-        reauth: Some(SecretText::new(reauth.expose().to_owned())),
+        reauth: reauth.map(|value| SecretText::new(value.expose().to_owned())),
     }
 }
 
@@ -575,7 +575,7 @@ mod tests {
             Some("laptop"),
             false,
             Some(&code),
-            &reauth,
+            Some(&reauth),
         );
         let json = serde_json::to_value(&normal).expect("serialize request");
         assert_eq!(json["current_code"], serde_json::json!("012345"));
@@ -590,11 +590,17 @@ mod tests {
             "request debug leaked passphrase"
         );
 
-        let recovery = rotate_begin_request("work", None, None, true, Some(&code), &reauth);
+        let recovery = rotate_begin_request("work", None, None, true, Some(&code), Some(&reauth));
         let json = serde_json::to_value(&recovery).expect("serialize recovery request");
         assert!(json.get("current_code").is_none());
         assert_eq!(json["recovery"], serde_json::json!(true));
         assert_eq!(json["confirm_recovery"], serde_json::json!(true));
         assert_eq!(json["reauth"], serde_json::json!("SYNTHETIC-PASSPHRASE"));
+
+        let keyring = rotate_begin_request("work", None, None, true, None, None);
+        let json = serde_json::to_value(&keyring).expect("serialize keyring request");
+        assert!(json.get("reauth").is_none());
+        assert!(json.get("current_code").is_none());
+        assert_eq!(json["recovery"], serde_json::json!(true));
     }
 }

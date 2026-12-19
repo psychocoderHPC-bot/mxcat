@@ -17,7 +17,10 @@
       "binary_sha256",
       "feature_set",
       "os",
-      "tool_versions"
+      "tool_versions",
+      "workspace_revision",
+      "workspace_revision_tree",
+      "binary_provenance"
     ],
     "artifact_policy": "sanitized JSON only; no seeds, codes, passphrases, URIs, QR payloads, Matrix credentials or user traffic"
   },
@@ -151,7 +154,10 @@
             "crates/mxcat-runtime/src/totp/tests.rs::rotation_switches_generation_and_invalidates_binding",
             "crates/mxcat-runtime/src/totp/tests.rs::backup_rollback_and_corruption_fail_closed",
             "crates/mxcat-runtime/tests/totp_ipc.rs::totp_pending_seed_timer_and_connection_close_purge",
-            "crates/mxcat-runtime/tests/totp_ipc.rs::totp_ipc_enrollment_cancel_and_lock_state"
+            "crates/mxcat-runtime/tests/totp_ipc.rs::totp_ipc_enrollment_cancel_and_lock_state",
+            "crates/mxcat-runtime/src/totp/tests.rs::wrong_and_failed_rotate_confirm_preserve_old_generation",
+            "crates/mxcat-runtime/src/totp/tests.rs::expired_rotate_confirm_preserves_old_generation",
+            "crates/mxcat-runtime/src/totp/tests.rs::persistence_failed_rotate_confirm_preserves_old_generation"
           ]
         }
       },
@@ -386,7 +392,9 @@
           "evidence": [
             "crates/mxcat-runtime/src/totp/tests.rs::replay_rate_cooldown_shared_profile_restart_and_clock_rollback",
             "crates/mxcat-runtime/tests/totp_ipc.rs::totp_ipc_clock_jump_warns_and_monotonic_rate_window_survives",
-            "crates/mxcat-runtime/tests/totp_runtime_e2e.rs::totp_three_attempts_exhausted_sends_generic_denied"
+            "crates/mxcat-runtime/tests/totp_runtime_e2e.rs::totp_three_attempts_exhausted_sends_generic_denied",
+            "crates/mxcat-runtime/src/totp/tests.rs::rate_threshold_failures_deny_immediately_at_fifth_and_tenth",
+            "crates/mxcat-runtime/src/totp/tests.rs::fifth_and_tenth_rate_thresholds_deny_without_new_challenge"
           ]
         }
       },
@@ -429,7 +437,10 @@
             "crates/mxcat-runtime/src/totp/tests.rs::backup_rollback_and_corruption_fail_closed",
             "crates/mxcat-runtime/tests/totp_handshake.rs::totp_loopback_challenge_retry_ready_replay_and_no_premature_tcp",
             "crates/mxcat-runtime/tests/totp_off.rs::feature_off_daemon_does_not_advertise_or_execute_totp",
-            "crates/mxcat-runtime/tests/totp_ipc.rs::totp_ipc_enrollment_cancel_and_lock_state"
+            "crates/mxcat-runtime/tests/totp_ipc.rs::totp_ipc_enrollment_cancel_and_lock_state",
+            "crates/mxcat-runtime/src/totp/tests.rs::keyring_backend_admin_reauth_without_passphrase_and_passphrase_backend_requires_it",
+            "crates/mxcat-cli/tests/totp_cli.rs::keyring_backend_admin_paths_skip_passphrase_prompt",
+            "crates/mxcat-cli/tests/totp_cli.rs::passphrase_backend_admin_path_requires_nonempty_passphrase"
           ]
         }
       },

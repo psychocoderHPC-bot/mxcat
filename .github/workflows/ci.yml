@@ -615,7 +615,9 @@ jobs:
           cargo test -p mxcat-cli --locked
       - name: Build default and test local-signaling CLI combinations
         run: |
+          mkdir -p "$RUNNER_TEMP/2fa-artifacts"
           cargo build -p mxcat-cli --locked --bin mxcat
+          cp target/debug/mxcat "$RUNNER_TEMP/2fa-artifacts/mxcat-default"
           if grep -Eq '^[[:space:]]*local-signaling[[:space:]]*=' crates/mxcat-cli/Cargo.toml; then
             cargo test -p mxcat-cli --features local-signaling --locked
             cargo build -p mxcat-cli --features local-signaling --locked --bin mxcat
@@ -624,8 +626,11 @@ jobs:
           fi
       - name: Run 2FA fixture matrix and leak checks
         run: |
+          bin="$RUNNER_TEMP/2fa-artifacts/mxcat-default"
           scripts/2fa-matrix.sh --suite all --crate-tests-passed \
-            --bin target/debug/mxcat \
+            --bin "$bin" \
+            --binary-revision "$(git rev-parse HEAD)" \
+            --binary-sha256 "$(sha256sum "$bin" | awk '{print $1}')" \
             --out "$RUNNER_TEMP/2fa-artifacts/matrix-off.json"
           python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); print("TOTP v1 feature-off matrix:", d["summary"])' \
             "$RUNNER_TEMP/2fa-artifacts/matrix-off.json" | tee -a "$GITHUB_STEP_SUMMARY"
@@ -690,6 +695,7 @@ jobs:
               cargo test -p mxcat-cli --features totp-v1,local-signaling --locked
             fi
             cargo build -p mxcat-cli --all-features --locked --bin mxcat
+            cp target/debug/mxcat "$RUNNER_TEMP/2fa-artifacts/mxcat-all"
           fi
           if [ "${{ steps.feature.outputs.runtime }}" = "true" ]; then
             cargo test -p mxcat-runtime --features totp-v1 --locked
@@ -703,8 +709,11 @@ jobs:
         run: |
           args=(--suite all --crate-tests-passed --runtime-cli-tests-passed --require-cli
             --out "$RUNNER_TEMP/2fa-artifacts/matrix-on.json")
-          if [ -x target/debug/mxcat ]; then
-            args+=(--bin target/debug/mxcat)
+          bin="$RUNNER_TEMP/2fa-artifacts/mxcat-all"
+          if [ -x "$bin" ]; then
+            args+=(--bin "$bin" \
+              --binary-revision "$(git rev-parse HEAD)" \
+              --binary-sha256 "$(sha256sum "$bin" | awk '{print $1}')")
           fi
           scripts/2fa-matrix.sh "${args[@]}"
           python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); print("TOTP v1 feature-on matrix:", d["summary"])' \

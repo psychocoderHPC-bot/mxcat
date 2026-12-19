@@ -8,9 +8,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use mxcat_core::model::{PeerApproval, PeerVerification};
 use mxcat_core::{
     AuthorizationMethod, ChallengeId, DeviceId, FactorGeneration, Generation, PolicyGeneration,
-    ServiceName, SessionId, TotpAdmissionRecheck, TotpBinding, TotpCode, TotpConnectionId,
-    TotpFactorName, TotpInstallationId, TotpRecheckOutcome, TotpResponse, TotpResponseOutcome,
-    TotpVerifier, VerifiedPeer, VerifiedSessionContext,
+    ServiceName, SessionId, TotpAdmissionRecheck, TotpAuthorizer, TotpBinding, TotpCode,
+    TotpConnectionId, TotpFactorName, TotpInstallationId, TotpRecheckOutcome, TotpResponse,
+    TotpResponseOutcome, TotpVerifier, VerifiedPeer, VerifiedSessionContext,
 };
 use mxcat_totp::TotpSeed;
 use totp_rs::{Algorithm, Builder, Secret};
@@ -587,13 +587,18 @@ fn replay_rate_cooldown_shared_profile_restart_and_clock_rollback() {
     } else {
         "000000"
     };
-    for _ in 0..5 {
+    for attempt in 0..5 {
         let outcome =
             restarted.verify_and_consume("work", 1, "PEER-RATE", wrong, now + 60, now + 60, 0);
-        assert!(matches!(
-            outcome,
-            FactorVerification::Rejected | FactorVerification::RateLimited
-        ));
+        if attempt < 4 {
+            assert_eq!(outcome, FactorVerification::Rejected, "attempt {attempt}");
+        } else {
+            assert_eq!(
+                outcome,
+                FactorVerification::RateLimited,
+                "fifth peer/factor failure must be denied immediately"
+            );
+        }
     }
     assert_eq!(
         restarted.verify_and_consume("work", 1, "PEER-RATE", &actual_next, now + 60, now + 60, 0,),
@@ -1421,6 +1426,782 @@ fn normal_rotation_requires_and_consumes_current_code() {
         ),
         FactorVerification::Unavailable
     );
+}
+
+fn differing_step_code(first: [u8; 20], second: [u8; 20], mut step: u64) -> (u64, String) {
+    for _ in 0..4 {
+        let first_code = code_for(first, step);
+        if first_code != code_for(second, step) {
+            return (step, first_code);
+        }
+        step += 30;
+    }
+    panic!("distinct seeds produced identical codes across test steps");
+}
+
+#[test]
+fn wrong_and_failed_rotate_confirm_preserve_old_generation() {
+    let env = TestEnv::new("rotate-fail-wrong");
+    let service = env.service();
+    let now = 1_700_000_010u64;
+    let old_seed = confirm_new_profile(&service, "work", now, 4);
+    let service_name = ServiceName::new("opencode").expect("service");
+    let ListenerTotpResolution::Create(initial_binding, initial_policy_generation) = service
+        .resolve_listener(&service_name, Some("work"), None, 0)
+        .expect("create binding")
+    else {
+        panic!("expected initial binding creation");
+    };
+    let good = SecretText::new(TEST_PASSPHRASE);
+    let started = service
+        .rotate_begin(
+            "work",
+            None,
+            None,
+            Some(&SecretText::new(code_for(old_seed, now + 30))),
+            false,
+            false,
+            Some(&good),
+            4,
+            now + 30,
+            now + 30,
+            0,
+        )
+        .expect("normal rotate begin");
+    let new_seed = pending_seed(&service, &started.enrollment_id);
+    assert_ne!(new_seed, old_seed);
+    let new_code = SecretText::new(code_for(new_seed, now + 60));
+
+    // Wrong connection or nonce fails closed without discarding the pending
+    // seed or switching the active generation.
+    assert_eq!(
+        service
+            .rotate_confirm(
+                &started.enrollment_id,
+                &started.nonce,
+                99,
+                &new_code,
+                now + 60,
+                0,
+            )
+            .unwrap_err(),
+        TotpRuntimeError::AdminAuthRequired
+    );
+    let wrong_nonce = if started.nonce == "0".repeat(32) {
+        "1".repeat(32)
+    } else {
+        "0".repeat(32)
+    };
+    assert_eq!(
+        service
+            .rotate_confirm(
+                &started.enrollment_id,
+                &wrong_nonce,
+                4,
+                &new_code,
+                now + 60,
+                0,
+            )
+            .unwrap_err(),
+        TotpRuntimeError::AdminAuthRequired
+    );
+    assert_eq!(service.pending_count(), 1);
+
+    // The old generation still verifies its current step and rejects a code
+    // belonging to the staged new seed.
+    assert_eq!(
+        service.verify_and_consume(
+            "work",
+            1,
+            "PEER1",
+            &code_for(old_seed, now + 60),
+            now + 60,
+            now + 60,
+            0,
+        ),
+        FactorVerification::Approved {
+            step: (now + 60) / 30
+        }
+    );
+    let (new_seed_step, new_seed_code) = differing_step_code(new_seed, old_seed, now + 90);
+    assert_eq!(
+        service.verify_and_consume(
+            "work",
+            1,
+            "PEER-NEW",
+            &new_seed_code,
+            new_seed_step,
+            new_seed_step,
+            0,
+        ),
+        FactorVerification::Rejected
+    );
+
+    // Wrong confirmation codes keep failing closed and discard the pending
+    // seed after the third invalid confirmation; the old secret remains live.
+    let wrong_new = if code_for(new_seed, now + 60) == "000000" {
+        "999999"
+    } else {
+        "000000"
+    };
+    for _ in 0..3 {
+        assert_eq!(
+            service
+                .rotate_confirm(
+                    &started.enrollment_id,
+                    &started.nonce,
+                    4,
+                    &SecretText::new(wrong_new),
+                    now + 60,
+                    0,
+                )
+                .unwrap_err(),
+            TotpRuntimeError::Denied
+        );
+    }
+    assert_eq!(service.pending_count(), 0);
+    assert_eq!(
+        service
+            .rotate_confirm(
+                &started.enrollment_id,
+                &started.nonce,
+                4,
+                &new_code,
+                now + 60,
+                0,
+            )
+            .unwrap_err(),
+        TotpRuntimeError::EnrollmentFailed
+    );
+    assert_eq!(
+        service.verify_and_consume(
+            "work",
+            1,
+            "PEER1",
+            &code_for(old_seed, now + 90),
+            now + 90,
+            now + 90,
+            0,
+        ),
+        FactorVerification::Approved {
+            step: (now + 90) / 30
+        }
+    );
+    assert_eq!(
+        service.resolve_listener(&service_name, None, Some("totp-v1"), 0),
+        Ok(ListenerTotpResolution::UseExisting(
+            initial_binding,
+            initial_policy_generation
+        ))
+    );
+}
+
+#[test]
+fn expired_rotate_confirm_preserves_old_generation() {
+    let env = TestEnv::new("rotate-fail-expired");
+    let service = env.service();
+    let now = 1_700_000_010u64;
+    let old_seed = confirm_new_profile(&service, "work", now, 4);
+    let service_name = ServiceName::new("opencode").expect("service");
+    let ListenerTotpResolution::Create(initial_binding, initial_policy_generation) = service
+        .resolve_listener(&service_name, Some("work"), None, 0)
+        .expect("create binding")
+    else {
+        panic!("expected initial binding creation");
+    };
+    let good = SecretText::new(TEST_PASSPHRASE);
+    let started = service
+        .rotate_begin(
+            "work",
+            None,
+            None,
+            None,
+            true,
+            true,
+            Some(&good),
+            4,
+            1,
+            now,
+            0,
+        )
+        .expect("recovery rotate begin");
+    let new_seed = pending_seed(&service, &started.enrollment_id);
+    assert_ne!(new_seed, old_seed);
+    let new_code = SecretText::new(code_for(new_seed, now + 30));
+    assert_eq!(
+        service
+            .rotate_confirm(
+                &started.enrollment_id,
+                &started.nonce,
+                4,
+                &new_code,
+                now + 30,
+                ENROLLMENT_PENDING_TTL_MS + 1,
+            )
+            .unwrap_err(),
+        TotpRuntimeError::EnrollmentFailed
+    );
+    assert_eq!(service.pending_count(), 0);
+    assert_eq!(
+        service.verify_and_consume(
+            "work",
+            1,
+            "PEER1",
+            &code_for(old_seed, now + 30),
+            now + 30,
+            now + 30,
+            0,
+        ),
+        FactorVerification::Approved {
+            step: (now + 30) / 30
+        }
+    );
+    let (new_seed_step, new_seed_code) = differing_step_code(new_seed, old_seed, now + 60);
+    assert_eq!(
+        service.verify_and_consume(
+            "work",
+            1,
+            "PEER-NEW",
+            &new_seed_code,
+            new_seed_step,
+            new_seed_step,
+            0,
+        ),
+        FactorVerification::Rejected
+    );
+    assert_eq!(
+        service.resolve_listener(&service_name, None, Some("totp-v1"), 0),
+        Ok(ListenerTotpResolution::UseExisting(
+            initial_binding,
+            initial_policy_generation
+        ))
+    );
+}
+
+#[test]
+fn persistence_failed_rotate_confirm_preserves_old_generation() {
+    if nix::unistd::geteuid().is_root() {
+        // Permission-based commit failure cannot be injected as root.
+        return;
+    }
+    let env = TestEnv::new("rotate-fail-persist");
+    let service = env.service();
+    let now = 1_700_000_010u64;
+    let old_seed = confirm_new_profile(&service, "work", now, 4);
+    let service_name = ServiceName::new("opencode").expect("service");
+    let ListenerTotpResolution::Create(initial_binding, initial_policy_generation) = service
+        .resolve_listener(&service_name, Some("work"), None, 0)
+        .expect("create binding")
+    else {
+        panic!("expected initial binding creation");
+    };
+    let good = SecretText::new(TEST_PASSPHRASE);
+    let started = service
+        .rotate_begin(
+            "work",
+            None,
+            None,
+            None,
+            true,
+            true,
+            Some(&good),
+            4,
+            1,
+            now,
+            0,
+        )
+        .expect("recovery rotate begin");
+    let new_seed = pending_seed(&service, &started.enrollment_id);
+    let new_code = SecretText::new(code_for(new_seed, now + 30));
+    let root = service.inner.lock().expect("inner").root.clone();
+    set_mode(&root, 0o500);
+    let result = service.rotate_confirm(
+        &started.enrollment_id,
+        &started.nonce,
+        4,
+        &new_code,
+        now + 30,
+        0,
+    );
+    set_mode(&root, 0o700);
+    assert_eq!(result.unwrap_err(), TotpRuntimeError::Storage);
+    assert_eq!(service.pending_count(), 1);
+    assert_eq!(
+        service.verify_and_consume(
+            "work",
+            1,
+            "PEER1",
+            &code_for(old_seed, now + 30),
+            now + 30,
+            now + 30,
+            0,
+        ),
+        FactorVerification::Approved {
+            step: (now + 30) / 30
+        }
+    );
+    let (new_seed_step, new_seed_code) = differing_step_code(new_seed, old_seed, now + 60);
+    assert_eq!(
+        service.verify_and_consume(
+            "work",
+            1,
+            "PEER-NEW",
+            &new_seed_code,
+            new_seed_step,
+            new_seed_step,
+            0,
+        ),
+        FactorVerification::Rejected
+    );
+    assert_eq!(
+        service.resolve_listener(&service_name, None, Some("totp-v1"), 0),
+        Ok(ListenerTotpResolution::UseExisting(
+            initial_binding,
+            initial_policy_generation
+        ))
+    );
+}
+
+#[test]
+fn rate_threshold_failures_deny_immediately_at_fifth_and_tenth() {
+    let env = TestEnv::new("rate-thresholds");
+    let now = 1_700_000_010u64;
+    let service = env.service();
+    let seed = confirm_new_profile(&service, "work", now, 4);
+    let wrong = {
+        let actual = code_for(seed, now + 30);
+        if actual == "000000" {
+            "999999"
+        } else {
+            "000000"
+        }
+        .to_owned()
+    };
+    // Fifth failure for one peer/factor is denied immediately.
+    for attempt in 0..5 {
+        let outcome =
+            service.verify_and_consume("work", 1, "PEER-FIVE", &wrong, now + 30, now + 30, 0);
+        if attempt < 4 {
+            assert_eq!(outcome, FactorVerification::Rejected);
+        } else {
+            assert_eq!(outcome, FactorVerification::RateLimited);
+        }
+    }
+    assert_eq!(
+        service.verify_and_consume(
+            "work",
+            1,
+            "PEER-FIVE",
+            &code_for(seed, now + 30),
+            now + 30,
+            now + 30,
+            0,
+        ),
+        FactorVerification::RateLimited
+    );
+
+    // Ten factor-wide failures across distinct peers deny at the tenth.
+    let env2 = TestEnv::new("rate-factor-threshold");
+    let service2 = env2.service();
+    let seed2 = confirm_new_profile(&service2, "work", now, 5);
+    let wrong2 = {
+        let actual = code_for(seed2, now + 30);
+        if actual == "000000" {
+            "999999"
+        } else {
+            "000000"
+        }
+        .to_owned()
+    };
+    for attempt in 1..=10 {
+        let peer = format!("PEER-{attempt}");
+        let outcome = service2.verify_and_consume("work", 1, &peer, &wrong2, now + 30, now + 30, 0);
+        if attempt < 10 {
+            assert_eq!(outcome, FactorVerification::Rejected, "attempt {attempt}");
+        } else {
+            assert_eq!(
+                outcome,
+                FactorVerification::RateLimited,
+                "tenth factor failure must be denied immediately"
+            );
+        }
+    }
+    assert_eq!(
+        service2.verify_and_consume(
+            "work",
+            1,
+            "PEER-ELEVEN",
+            &code_for(seed2, now + 30),
+            now + 30,
+            now + 30,
+            0,
+        ),
+        FactorVerification::RateLimited
+    );
+}
+
+fn authorizer_denied_without_new_challenge(
+    service: &TotpService,
+    authorizer: &mut TotpAuthorizer,
+    service_name: &ServiceName,
+    session: SessionId,
+    connection: TotpConnectionId,
+    peer: &VerifiedPeer,
+    generation: Generation,
+    wrong_code: &str,
+    start_ms: u64,
+) -> TotpResponseOutcome {
+    let context = VerifiedSessionContext::new(
+        session.clone(),
+        generation,
+        peer.clone(),
+        true,
+        AuthorizationMethod::TotpV1,
+    )
+    .expect("context");
+    let mut challenge = ChallengeId::from_bytes([20u8; 16]);
+    authorizer
+        .begin(
+            context,
+            service_name.clone(),
+            connection,
+            challenge.clone(),
+            mxcat_core::lease::MonotonicMs::from_millis(start_ms),
+        )
+        .expect("begin");
+    let mut verifier = TestVerifier {
+        service,
+        now_unix: 1_700_000_040,
+    };
+    let mut recheck = AlwaysValidRecheck;
+    let mut next_challenge = 20u8;
+    loop {
+        let response = TotpResponse::new(
+            session.clone(),
+            challenge.clone(),
+            TotpCode::parse(wrong_code).expect("code"),
+        )
+        .expect("response");
+        let outcome = authorizer.respond(
+            &response,
+            mxcat_core::lease::MonotonicMs::from_millis(start_ms + 10),
+            &mut verifier,
+            &mut recheck,
+        );
+        match outcome {
+            TotpResponseOutcome::Retry { .. } => {
+                next_challenge += 1;
+                challenge = ChallengeId::from_bytes([next_challenge; 16]);
+                authorizer
+                    .issue_next_challenge(
+                        &session,
+                        challenge.clone(),
+                        mxcat_core::lease::MonotonicMs::from_millis(start_ms + 20),
+                    )
+                    .expect("next challenge");
+            }
+            other => return other,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn authorizer_single_wrong_attempt(
+    service: &TotpService,
+    authorizer: &mut TotpAuthorizer,
+    service_name: &ServiceName,
+    session: SessionId,
+    connection: TotpConnectionId,
+    peer: &VerifiedPeer,
+    generation: Generation,
+    challenge_seed: u8,
+    wrong_code: &str,
+    start_ms: u64,
+) -> TotpResponseOutcome {
+    let context = VerifiedSessionContext::new(
+        session.clone(),
+        generation,
+        peer.clone(),
+        true,
+        AuthorizationMethod::TotpV1,
+    )
+    .expect("context");
+    let challenge = ChallengeId::from_bytes([challenge_seed; 16]);
+    authorizer
+        .begin(
+            context,
+            service_name.clone(),
+            connection,
+            challenge.clone(),
+            mxcat_core::lease::MonotonicMs::from_millis(start_ms),
+        )
+        .expect("begin");
+    let mut verifier = TestVerifier {
+        service,
+        now_unix: 1_700_000_040,
+    };
+    let mut recheck = AlwaysValidRecheck;
+    let response = TotpResponse::new(
+        session,
+        challenge,
+        TotpCode::parse(wrong_code).expect("code"),
+    )
+    .expect("response");
+    authorizer.respond(
+        &response,
+        mxcat_core::lease::MonotonicMs::from_millis(start_ms + 10),
+        &mut verifier,
+        &mut recheck,
+    )
+}
+
+#[test]
+fn fifth_and_tenth_rate_thresholds_deny_without_new_challenge() {
+    let env = TestEnv::new("rate-authorizer");
+    let service = env.service();
+    let now = 1_700_000_010u64;
+    let seed = confirm_new_profile(&service, "work", now, 4);
+    let service_name = ServiceName::new("opencode").expect("service");
+    let _ = service
+        .resolve_listener(&service_name, Some("work"), None, 0)
+        .expect("bind");
+    let wrong = {
+        let actual = code_for(seed, now + 30);
+        if actual == "000000" {
+            "999999"
+        } else {
+            "000000"
+        }
+        .to_owned()
+    };
+    let peer = verified_peer("PEER1");
+    let peer_id = peer.device_id().clone();
+    let mut authorizer = service
+        .authorizer_for(&service_name, None, vec![peer_id], 0)
+        .expect("authorizer");
+    let generation = Generation::new(1).expect("generation");
+    // First session: attempts 1-3 exhaust the per-session budget.
+    let first = authorizer_denied_without_new_challenge(
+        &service,
+        &mut authorizer,
+        &service_name,
+        SessionId::from_bytes([30u8; 16]),
+        TotpConnectionId::from_bytes([40u8; 16]),
+        &peer,
+        generation,
+        &wrong,
+        0,
+    );
+    let TotpResponseOutcome::Denied { cause, .. } = first else {
+        panic!("expected attempt exhaustion denial, got {first:?}");
+    };
+    assert_eq!(cause, mxcat_core::TotpDenialCause::AttemptsExhausted);
+    // Second session: attempt 4 retries, attempt 5 crosses the peer/factor
+    // threshold and is denied immediately without a fresh challenge.
+    let context = VerifiedSessionContext::new(
+        SessionId::from_bytes([31u8; 16]),
+        generation,
+        peer.clone(),
+        true,
+        AuthorizationMethod::TotpV1,
+    )
+    .expect("context");
+    let session = SessionId::from_bytes([31u8; 16]);
+    let mut challenge = ChallengeId::from_bytes([22u8; 16]);
+    authorizer
+        .begin(
+            context,
+            service_name.clone(),
+            TotpConnectionId::from_bytes([41u8; 16]),
+            challenge.clone(),
+            mxcat_core::lease::MonotonicMs::from_millis(1_000),
+        )
+        .expect("begin second session");
+    let mut verifier = TestVerifier {
+        service: &service,
+        now_unix: now + 30,
+    };
+    let mut recheck = AlwaysValidRecheck;
+    let fourth = authorizer.respond(
+        &TotpResponse::new(
+            session.clone(),
+            challenge.clone(),
+            TotpCode::parse(&wrong).expect("code"),
+        )
+        .expect("response"),
+        mxcat_core::lease::MonotonicMs::from_millis(1_010),
+        &mut verifier,
+        &mut recheck,
+    );
+    assert!(matches!(fourth, TotpResponseOutcome::Retry { .. }));
+    challenge = ChallengeId::from_bytes([23u8; 16]);
+    authorizer
+        .issue_next_challenge(
+            &session,
+            challenge.clone(),
+            mxcat_core::lease::MonotonicMs::from_millis(1_020),
+        )
+        .expect("next challenge");
+    let fifth = authorizer.respond(
+        &TotpResponse::new(
+            session.clone(),
+            challenge.clone(),
+            TotpCode::parse(&wrong).expect("code"),
+        )
+        .expect("response"),
+        mxcat_core::lease::MonotonicMs::from_millis(1_030),
+        &mut verifier,
+        &mut recheck,
+    );
+    let TotpResponseOutcome::Denied { cause, .. } = fifth else {
+        panic!("expected immediate rate-limit denial, got {fifth:?}");
+    };
+    assert_eq!(cause, mxcat_core::TotpDenialCause::RateLimited);
+    assert!(
+        authorizer
+            .issue_next_challenge(
+                &session,
+                ChallengeId::from_bytes([24u8; 16]),
+                mxcat_core::lease::MonotonicMs::from_millis(1_040),
+            )
+            .is_err(),
+        "rate-limited denial must not leave a session that can issue a new challenge"
+    );
+
+    // Tenth factor-wide failure across distinct peers denies immediately.
+    let env2 = TestEnv::new("rate-authorizer-factor");
+    let service2 = env2.service();
+    let seed2 = confirm_new_profile(&service2, "work", now, 5);
+    let service_name2 = ServiceName::new("opencode").expect("service");
+    let _ = service2
+        .resolve_listener(&service_name2, Some("work"), None, 0)
+        .expect("bind");
+    let wrong2 = {
+        let actual = code_for(seed2, now + 30);
+        if actual == "000000" {
+            "999999"
+        } else {
+            "000000"
+        }
+        .to_owned()
+    };
+    let peers: Vec<VerifiedPeer> = (1..=10)
+        .map(|index| verified_peer(&format!("PEER-{index}")))
+        .collect();
+    let peer_ids: Vec<DeviceId> = peers.iter().map(|item| item.device_id().clone()).collect();
+    let mut authorizer2 = service2
+        .authorizer_for(&service_name2, None, peer_ids, 0)
+        .expect("authorizer");
+    for (index, peer) in peers.iter().enumerate() {
+        let outcome = authorizer_single_wrong_attempt(
+            &service2,
+            &mut authorizer2,
+            &service_name2,
+            SessionId::from_bytes([50 + index as u8; 16]),
+            TotpConnectionId::from_bytes([70 + index as u8; 16]),
+            peer,
+            generation,
+            30 + index as u8,
+            &wrong2,
+            1_000 * (index as u64 + 2),
+        );
+        if index < 9 {
+            assert!(
+                matches!(outcome, TotpResponseOutcome::Retry { .. }),
+                "peer {}: {outcome:?}",
+                index + 1
+            );
+        } else {
+            let TotpResponseOutcome::Denied { cause, .. } = outcome else {
+                panic!("expected immediate factor-limit denial, got {outcome:?}");
+            };
+            assert_eq!(cause, mxcat_core::TotpDenialCause::RateLimited);
+        }
+    }
+}
+
+#[test]
+fn keyring_backend_admin_reauth_without_passphrase_and_passphrase_backend_requires_it() {
+    let env = TestEnv::new("keyring-admin-reauth");
+    let now = 1_700_000_010u64;
+    let backend = FakeKeyringBackend::new(true);
+    let service = TotpService::new_with_backend(env.paths.clone(), backend.clone());
+    service.unlock("unused-matrix-passphrase").expect("unlock");
+    let seed = confirm_new_profile(&service, "work", now, 1);
+    let service_name = ServiceName::new("opencode").expect("service");
+    // OS keyring reauthentication works with an omitted passphrase.
+    service
+        .bind_factor(&service_name, "work", None, 0)
+        .expect("keyring bind without passphrase");
+    service.lock();
+    let recovery = service
+        .rotate_begin("work", None, None, None, true, true, None, 1, 1, now, 0)
+        .expect("keyring recovery begin reauthenticates via keyring");
+    let new_seed = pending_seed(&service, &recovery.enrollment_id);
+    assert_ne!(seed, new_seed);
+    service.lock();
+    service
+        .unbind_service(&service_name, None, true, 0)
+        .expect("keyring unbind without passphrase");
+
+    // A passphrase-backed vault still requires a non-empty correct passphrase.
+    let env2 = TestEnv::new("passphrase-admin-reauth");
+    let backend2 = FakeKeyringBackend::new(false);
+    let service2 = TotpService::new_with_backend(env2.paths.clone(), backend2);
+    service2.unlock(TEST_PASSPHRASE).expect("unlock");
+    let _seed2 = confirm_new_profile(&service2, "work", now, 2);
+    let service_name2 = ServiceName::new("opencode").expect("service");
+    assert_eq!(
+        service2
+            .bind_factor(&service_name2, "work", None, 0)
+            .unwrap_err(),
+        TotpRuntimeError::AdminAuthRequired
+    );
+    assert_eq!(
+        service2
+            .bind_factor(&service_name2, "work", Some(&SecretText::new("")), 0)
+            .unwrap_err(),
+        TotpRuntimeError::AdminAuthRequired
+    );
+    assert_eq!(
+        service2
+            .bind_factor(
+                &service_name2,
+                "work",
+                Some(&SecretText::new("wrong-passphrase")),
+                0,
+            )
+            .unwrap_err(),
+        TotpRuntimeError::AdminAuthRequired
+    );
+    assert_eq!(
+        service2
+            .rotate_begin("work", None, None, None, true, true, None, 2, 1, now, 0,)
+            .unwrap_err(),
+        TotpRuntimeError::AdminAuthRequired
+    );
+    assert_eq!(
+        service2
+            .unbind_service(&service_name2, None, true, 0)
+            .unwrap_err(),
+        TotpRuntimeError::AdminAuthRequired
+    );
+    service2
+        .bind_factor(
+            &service_name2,
+            "work",
+            Some(&SecretText::new(TEST_PASSPHRASE)),
+            0,
+        )
+        .expect("passphrase bind");
+    service2
+        .unbind_service(
+            &service_name2,
+            Some(&SecretText::new(TEST_PASSPHRASE)),
+            true,
+            0,
+        )
+        .expect("passphrase unbind");
 }
 
 #[test]

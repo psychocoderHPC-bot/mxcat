@@ -76,6 +76,24 @@ cargo tests, and layers with headless/manual/external/Android limitations
 still report SKIP with the explicit reason. With `--require-cli`, a missing
 2FA CLI surface becomes FAIL when a runtime/CLI layer is required or executed.
 
+`--bin PATH` requires explicit build provenance:
+`--binary-revision <40-hex-commit>` and `--binary-sha256 <64-hex>`; an
+optional `--binary-tree <40-hex-tree>` is checked against the revision. The
+runner verifies the binary SHA-256 against the file, resolves/checks the tree,
+records `binary_revision`/`binary_revision_tree`/`binary_sha256` from the
+supplied provenance plus separate `workspace_revision`/`workspace_revision_tree`
+and `binary_provenance` fields. A mismatch writes a FAIL `MISMATCH` artifact
+and exits nonzero; it never stamps the workspace HEAD onto an arbitrary
+binary. Example:
+
+```bash
+bin=target/debug/mxcat
+scripts/2fa-matrix.sh --suite all --crate-tests-passed \
+  --runtime-cli-tests-passed --require-cli \
+  --bin "$bin" --binary-revision "$(git rev-parse HEAD)" \
+  --binary-sha256 "$(sha256sum "$bin" | awk '{print $1}')"
+```
+
 ## Disposable fixture cleanup
 
 ```bash

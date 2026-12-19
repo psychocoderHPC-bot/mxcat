@@ -1580,4 +1580,345 @@ mod feature_on {
         assert!(state.lock().unwrap().responds.is_empty());
         server.abort();
     }
+
+    struct AdminState {
+        list_calls: usize,
+        bind_reauth: Vec<Option<String>>,
+        unbind_reauth: Vec<(Option<String>, bool)>,
+        rotate_reauth: Vec<Option<String>>,
+        qr_calls: usize,
+        confirm_codes: Vec<String>,
+    }
+
+    fn spawn_admin_server(
+        rt: &tokio::runtime::Runtime,
+        env: &TestEnv,
+        backend: &'static str,
+    ) -> (Arc<Mutex<AdminState>>, JoinHandle<()>) {
+        let paths = env.paths("default");
+        paths.prepare_runtime().expect("runtime paths");
+        let socket_path = paths.socket_path.clone();
+        let _ = std::fs::remove_file(&socket_path);
+        let listener = rt
+            .block_on(async { tokio::net::UnixListener::bind(&socket_path) })
+            .expect("bind fake admin socket");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))
+            .expect("socket mode");
+        let state = Arc::new(Mutex::new(AdminState {
+            list_calls: 0,
+            bind_reauth: Vec::new(),
+            unbind_reauth: Vec::new(),
+            rotate_reauth: Vec::new(),
+            qr_calls: 0,
+            confirm_codes: Vec::new(),
+        }));
+        let task_state = state.clone();
+        let task = rt.spawn(async move {
+            let features = vec![
+                "forwarding.v1".into(),
+                "authz.device.v1".into(),
+                "authz.totp-v1".into(),
+            ];
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let state = task_state.clone();
+                let features = features.clone();
+                tokio::spawn(async move {
+                    while let Ok(body) = read_frame_bytes(&mut stream).await {
+                        let Ok(frame) = serde_json::from_slice::<RequestFrame>(&body) else {
+                            break;
+                        };
+                        let frame_id = frame.id.clone();
+                        let mut private_frame = None;
+                        let response = match frame.request {
+                            IpcRequest::Ping => IpcResponse::Ok {
+                                result: IpcResult::Pong {
+                                    server_version: "0.1.0".into(),
+                                    protocol: 1,
+                                    supported_features: features.clone(),
+                                },
+                            },
+                            IpcRequest::TotpList => {
+                                state.lock().unwrap().list_calls += 1;
+                                IpcResponse::Ok {
+                                    result: IpcResult::TotpList {
+                                        vault_state: "unlocked".into(),
+                                        backend: backend.into(),
+                                        installation_id: Some("opaque".into()),
+                                        profiles: Vec::new(),
+                                        bindings: Vec::new(),
+                                        clock_jump_warning: None,
+                                    },
+                                }
+                            }
+                            IpcRequest::TotpBind {
+                                service,
+                                factor,
+                                reauth,
+                            } => {
+                                state
+                                    .lock()
+                                    .unwrap()
+                                    .bind_reauth
+                                    .push(reauth.map(|value| value.expose().to_owned()));
+                                IpcResponse::Ok {
+                                    result: IpcResult::TotpBound {
+                                        service,
+                                        factor,
+                                        factor_generation: 1,
+                                        policy_generation: 1,
+                                    },
+                                }
+                            }
+                            IpcRequest::TotpUnbind {
+                                service,
+                                reauth,
+                                confirmed,
+                            } => {
+                                state.lock().unwrap().unbind_reauth.push((
+                                    reauth.map(|value| value.expose().to_owned()),
+                                    confirmed,
+                                ));
+                                IpcResponse::Ok {
+                                    result: IpcResult::TotpUnbound { service },
+                                }
+                            }
+                            IpcRequest::TotpRotateBegin { name, reauth, .. } => {
+                                state
+                                    .lock()
+                                    .unwrap()
+                                    .rotate_reauth
+                                    .push(reauth.map(|value| value.expose().to_owned()));
+                                IpcResponse::Ok {
+                                    result: IpcResult::TotpEnrollmentStarted {
+                                        enrollment_id: "a".repeat(32),
+                                        nonce: "b".repeat(32),
+                                        name,
+                                        expires_in_ms: 300_000,
+                                        warning: Some("recovery warning text".into()),
+                                    },
+                                }
+                            }
+                            IpcRequest::TotpEnrollmentQr { enrollment_id, .. } => {
+                                state.lock().unwrap().qr_calls += 1;
+                                let request_id = frame_id.as_str().as_bytes();
+                                let enrollment = enrollment_id.as_bytes();
+                                let payload = b"SYNTHETIC-QR\n";
+                                let mut private_body = Vec::new();
+                                private_body.extend_from_slice(b"MXCATPV1");
+                                private_body.push(1);
+                                private_body
+                                    .extend_from_slice(&(request_id.len() as u16).to_be_bytes());
+                                private_body.extend_from_slice(request_id);
+                                private_body
+                                    .extend_from_slice(&(enrollment.len() as u16).to_be_bytes());
+                                private_body.extend_from_slice(enrollment);
+                                private_body
+                                    .extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                                private_body.extend_from_slice(payload);
+                                let mut raw = Vec::new();
+                                raw.extend_from_slice(&(private_body.len() as u32).to_be_bytes());
+                                raw.extend_from_slice(&private_body);
+                                private_frame = Some(raw);
+                                IpcResponse::Ok {
+                                    result: IpcResult::TotpEnrollmentQr { enrollment_id },
+                                }
+                            }
+                            IpcRequest::TotpRotateConfirm { code, .. } => {
+                                state
+                                    .lock()
+                                    .unwrap()
+                                    .confirm_codes
+                                    .push(code.expose().to_owned());
+                                IpcResponse::Ok {
+                                    result: IpcResult::TotpRotated {
+                                        name: "work".into(),
+                                        generation: 2,
+                                        invalidated_services: Vec::new(),
+                                    },
+                                }
+                            }
+                            _ => IpcResponse::Error {
+                                error: IpcError::invalid_request("unexpected fake request"),
+                            },
+                        };
+                        if let Some(raw) = private_frame
+                            && (stream.write_all(&raw).await.is_err()
+                                || stream.flush().await.is_err())
+                        {
+                            break;
+                        }
+                        let response = ResponseFrame {
+                            protocol: 1,
+                            id: frame.id,
+                            response,
+                        };
+                        let Ok(bytes) = encode_frame(&response) else {
+                            break;
+                        };
+                        if stream.write_all(&bytes).await.is_err() || stream.flush().await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (state, task)
+    }
+
+    fn run_on_pty(env: &TestEnv, args: &[&str], input: &[u8]) -> (Option<i32>, String) {
+        use std::io::Write;
+        use std::os::fd::AsFd;
+        use std::os::unix::process::CommandExt;
+
+        let pty = nix::pty::openpty(None, None).expect("open pty");
+        let master = pty.master;
+        let slave = pty.slave;
+        let mut command = Command::new(mxcat_bin());
+        env.configure_command(&mut command);
+        command.env(
+            "PATH",
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into()),
+        );
+        command.args(args);
+        command.stdin(Stdio::from(slave.try_clone().expect("clone slave")));
+        command.stdout(Stdio::from(slave.try_clone().expect("clone slave")));
+        command.stderr(Stdio::from(slave));
+        unsafe {
+            command.pre_exec(|| {
+                if nix::libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if nix::libc::ioctl(0, nix::libc::TIOCSCTTY, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().expect("spawn mxcat on pty");
+        let mut master = std::fs::File::from(master);
+        if !input.is_empty() {
+            master.write_all(input).expect("write pty input");
+            master.flush().expect("flush pty input");
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut output = Vec::new();
+        let mut status = None;
+        loop {
+            if status.is_none() {
+                status = child.try_wait().expect("try_wait mxcat");
+            }
+            let mut fds = [nix::poll::PollFd::new(
+                master.as_fd(),
+                nix::poll::PollFlags::POLLIN,
+            )];
+            let timeout: u16 = if status.is_some() { 20 } else { 50 };
+            let ready = match nix::poll::poll(&mut fds, nix::poll::PollTimeout::from(timeout)) {
+                Ok(count) => count,
+                Err(_) => 0,
+            };
+            if ready > 0 {
+                let mut buffer = [0u8; 4096];
+                match master.read(&mut buffer) {
+                    Ok(0) => {}
+                    Ok(count) => output.extend_from_slice(&buffer[..count]),
+                    Err(_) => {
+                        if status.is_some() {
+                            break;
+                        }
+                    }
+                }
+            } else if status.is_some() {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!(
+                    "mxcat on pty timed out: {}",
+                    String::from_utf8_lossy(&output)
+                );
+            }
+        }
+        let code = status.and_then(|value| value.code());
+        (code, String::from_utf8_lossy(&output).into_owned())
+    }
+
+    #[test]
+    fn keyring_backend_admin_paths_skip_passphrase_prompt() {
+        let env = TestEnv::new();
+        let rt = build_rt();
+        let (state, server) = spawn_admin_server(&rt, &env, "keyring");
+        let (code, output) = run_on_pty(
+            &env,
+            &[
+                "--json", "2fa", "bind", "--name", "open", "--factor", "work",
+            ],
+            b"",
+        );
+        assert_eq!(code, Some(0), "bind output: {output}");
+        assert!(!output.contains("Vault passphrase"), "{output}");
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.list_calls, 1);
+            assert_eq!(guard.bind_reauth, vec![None]);
+        }
+        let (code, output) =
+            run_on_pty(&env, &["--json", "2fa", "unbind", "--name", "open"], b"y\n");
+        assert_eq!(code, Some(0), "unbind output: {output}");
+        assert!(!output.contains("Vault passphrase"), "{output}");
+        assert_eq!(state.lock().unwrap().unbind_reauth, vec![(None, true)]);
+        let (code, output) = run_on_pty(
+            &env,
+            &["--json", "2fa", "rotate", "--recovery", "-n", "work"],
+            b"012345\n",
+        );
+        assert_eq!(code, Some(0), "rotate output: {output}");
+        assert!(!output.contains("Vault passphrase"), "{output}");
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.list_calls, 3);
+            assert_eq!(guard.rotate_reauth, vec![None]);
+            assert_eq!(guard.qr_calls, 1);
+            assert_eq!(guard.confirm_codes, vec!["012345".to_owned()]);
+        }
+        server.abort();
+    }
+
+    #[test]
+    fn passphrase_backend_admin_path_requires_nonempty_passphrase() {
+        let env = TestEnv::new();
+        let rt = build_rt();
+        let (state, server) = spawn_admin_server(&rt, &env, "passphrase");
+        let (code, output) = run_on_pty(
+            &env,
+            &[
+                "--json", "2fa", "bind", "--name", "open", "--factor", "work",
+            ],
+            b"\n",
+        );
+        assert_eq!(code, Some(10), "empty passphrase output: {output}");
+        assert!(output.contains("Vault passphrase"), "{output}");
+        assert!(output.contains("AUTH_INPUT_REQUIRED"), "{output}");
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.list_calls, 1);
+            assert!(guard.bind_reauth.is_empty());
+        }
+        let (code, output) = run_on_pty(
+            &env,
+            &[
+                "--json", "2fa", "bind", "--name", "open", "--factor", "work",
+            ],
+            b"SYNTHETIC-PASS\n",
+        );
+        assert_eq!(code, Some(0), "passphrase bind output: {output}");
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.list_calls, 2);
+            assert_eq!(guard.bind_reauth, vec![Some("SYNTHETIC-PASS".to_owned())]);
+        }
+        server.abort();
+    }
 }

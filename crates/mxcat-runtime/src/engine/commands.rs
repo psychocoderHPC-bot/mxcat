@@ -144,12 +144,12 @@ pub async fn handle_command(
             service,
             factor,
             reauth,
-        } => totp_bind(inner, actor_tx, ctx, &service, &factor, &reauth).await,
+        } => totp_bind(inner, actor_tx, ctx, &service, &factor, reauth.as_ref()).await,
         EngineCommand::TotpUnbind {
             service,
             reauth,
             confirmed,
-        } => totp_unbind(inner, actor_tx, ctx, &service, &reauth, confirmed).await,
+        } => totp_unbind(inner, actor_tx, ctx, &service, reauth.as_ref(), confirmed).await,
         EngineCommand::TotpRespond { job, nonce, code } => {
             totp_respond(actor_tx, ctx, &job, &nonce, &code).await
         }
@@ -2618,18 +2618,13 @@ async fn totp_bind(
     ctx: &EngineContext,
     service_name: &str,
     factor: &str,
-    reauth: &SecretText,
+    reauth: Option<&SecretText>,
 ) -> Result<IpcResult, EngineError> {
     require_totp_enabled()?;
     let service_name = mxcat_core::ServiceName::new(service_name).map_err(EngineError::Core)?;
     let service = inner.ensure_totp(&ctx.paths);
     let result = service
-        .bind_factor(
-            &service_name,
-            factor,
-            Some(reauth),
-            inner.totp_now_mono_ms(),
-        )
+        .bind_factor(&service_name, factor, reauth, inner.totp_now_mono_ms())
         .map_err(EngineError::Totp);
     if result.is_ok() {
         let record = ServicePolicyRecord {
@@ -2664,19 +2659,14 @@ async fn totp_unbind(
     actor_tx: &mpsc::Sender<ActorMsg>,
     ctx: &EngineContext,
     service_name: &str,
-    reauth: &SecretText,
+    reauth: Option<&SecretText>,
     confirmed: bool,
 ) -> Result<IpcResult, EngineError> {
     require_totp_enabled()?;
     let service_name = mxcat_core::ServiceName::new(service_name).map_err(EngineError::Core)?;
     let service = inner.ensure_totp(&ctx.paths);
     let result = service
-        .unbind_service(
-            &service_name,
-            Some(reauth),
-            confirmed,
-            inner.totp_now_mono_ms(),
-        )
+        .unbind_service(&service_name, reauth, confirmed, inner.totp_now_mono_ms())
         .map_err(EngineError::Totp);
     if result.is_ok() {
         let record = AuthState::device_v1_policy(service_name.as_str());
