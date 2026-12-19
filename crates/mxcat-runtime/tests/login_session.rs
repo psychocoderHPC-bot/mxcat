@@ -25,7 +25,6 @@ use mxcat_runtime::{
     SecretText, SharedBackend, StateStore, StoreError, StoredCredentials, TurnModeWire,
     UnavailableRtcBackend, UnlockablePassphraseKeyProvider, read_frame_bytes, write_frame_body,
 };
-use tokio::sync::Barrier;
 use tokio_util::sync::CancellationToken;
 
 struct TestClock {
@@ -124,7 +123,6 @@ struct MockState {
     logout_calls: usize,
     discard_calls: usize,
     start_expires_ms: u64,
-    refresh_delay_ms: u64,
     live_identity: Option<OwnIdentity>,
     live_generation: u64,
     next_generation: u64,
@@ -156,7 +154,6 @@ impl MockLoginBackend {
                 logout_calls: 0,
                 discard_calls: 0,
                 start_expires_ms: 60_000,
-                refresh_delay_ms: 0,
                 live_identity: None,
                 live_generation: 0,
                 next_generation: 0,
@@ -179,10 +176,6 @@ impl MockLoginBackend {
 
     fn set_start_expires_ms(&self, expires_ms: u64) {
         self.state.lock().unwrap().start_expires_ms = expires_ms;
-    }
-
-    fn set_refresh_delay_ms(&self, delay_ms: u64) {
-        self.state.lock().unwrap().refresh_delay_ms = delay_ms;
     }
 
     fn set_browser_pkce_start(&self) {
@@ -402,7 +395,7 @@ impl MatrixBackend for MockLoginBackend {
 
     fn refresh_session<'a>(&'a self, _now_ms: u64) -> BackendFuture<'a, RefreshOutcome> {
         Box::pin(async move {
-            let (outcome, delay_ms, gate) = {
+            let (outcome, gate) = {
                 let mut guard = self.state.lock().unwrap();
                 guard.refresh_calls += 1;
                 let outcome =
@@ -412,15 +405,8 @@ impl MatrixBackend for MockLoginBackend {
                         .unwrap_or(RefreshOutcome::Transient {
                             message: "no scripted refresh".into(),
                         });
-                (
-                    outcome,
-                    guard.refresh_delay_ms,
-                    guard.refresh_gates.pop_front(),
-                )
+                (outcome, guard.refresh_gates.pop_front())
             };
-            if delay_ms > 0 {
-                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-            }
             if let Some(gate) = gate {
                 gate.block().await;
             }
@@ -1677,7 +1663,6 @@ async fn refresh_single_owner_and_terminal_revocation() {
     backend.push_refresh(RefreshOutcome::Terminal {
         message: "oauth grant revoked".into(),
     });
-    backend.set_refresh_delay_ms(50);
     let backend_trait: SharedBackend = backend.clone();
     let engine = Arc::new(RuntimeEngine::with_backends_and_clock(
         backend_trait,
@@ -1697,6 +1682,7 @@ async fn refresh_single_owner_and_terminal_revocation() {
         connection_id: 1,
         peer_uid: 1000,
         strict_isolation: false,
+        local_test_harness: false,
     };
 
     // Transient failure keeps stored credentials.
@@ -1717,21 +1703,25 @@ async fn refresh_single_owner_and_terminal_revocation() {
 
     // Two concurrent callers with the same observed generation cause exactly
     // one backend refresh call.
-    let barrier = Arc::new(Barrier::new(2));
+    let block = backend.block_next_refresh_session();
     let engine_a = engine.clone();
     let engine_b = engine.clone();
     let ctx_a = ctx.clone();
     let ctx_b = ctx.clone();
-    let barrier_a = barrier.clone();
-    let barrier_b = barrier.clone();
-    let first = tokio::spawn(async move {
-        barrier_a.wait().await;
-        engine_a.refresh_session(&ctx_a).await
-    });
-    let second = tokio::spawn(async move {
-        barrier_b.wait().await;
-        engine_b.refresh_session(&ctx_b).await
-    });
+    let first = tokio::spawn(async move { engine_a.refresh_session(&ctx_a).await });
+    assert!(
+        block.wait_entered(Duration::from_secs(3)).await,
+        "first refresh caller must reach the backend before the second joins"
+    );
+    let second = tokio::spawn(async move { engine_b.refresh_session(&ctx_b).await });
+    assert!(
+        engine
+            .wait_for_auth_refresh_waiters(1, Duration::from_secs(3))
+            .await,
+        "second refresh caller must wait on the in-flight refresh owner"
+    );
+    assert_eq!(engine.auth_refresh_waiters(), 1);
+    block.release();
     let (result_a, result_b) = tokio::join!(first, second);
     let creds_a = result_a.unwrap().expect("refresh a");
     let creds_b = result_b.unwrap().expect("refresh b");
@@ -2181,6 +2171,7 @@ async fn credential_delete_failure_is_fail_closed_for_refresh_logout_and_restart
         connection_id: 1,
         peer_uid: 1000,
         strict_isolation: false,
+        local_test_harness: false,
     };
     let terminal_error = engine
         .refresh_session(&ctx)
@@ -2523,6 +2514,7 @@ impl SeededFixture {
             connection_id: 1,
             peer_uid: 1000,
             strict_isolation: false,
+            local_test_harness: false,
         }
     }
 
@@ -3160,6 +3152,7 @@ async fn restore_aborts_and_discards_session_after_concurrent_logout() {
         connection_id: 1,
         peer_uid: 1000,
         strict_isolation: false,
+        local_test_harness: false,
     };
     let logout = EngineHandler::handle_command(&*engine, &ctx, EngineCommand::Logout)
         .await

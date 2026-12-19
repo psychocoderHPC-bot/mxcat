@@ -1,0 +1,320 @@
+// SPDX-FileCopyrightText: 2026 mxcat contributors
+// SPDX-License-Identifier: MPL-2.0
+
+#![cfg(all(feature = "mdns", target_os = "linux"))]
+
+use std::net::{Ipv4Addr, SocketAddr};
+
+use mxcat_local::mdns::{
+    DiscoveryCollector, MdnsAdvertiser, MdnsAnnouncement, MdnsBrowser, MdnsError, MdnsIpv4Subnet,
+    MdnsMatch, SERVICE_TYPE, TXT_VERSION_KEY, TXT_VERSION_VALUE, build_service_info,
+    parse_candidates, select_single_trusted,
+};
+use mxcat_local::{DiscoveryOffer, Fingerprint, VerifiedPeer};
+use mxcat_protocol::{Availability, InstanceId, Port, ServiceMode, ServiceName};
+
+fn announcement(
+    fullname: &str,
+    hostname: &str,
+    port: u16,
+    v: Option<&str>,
+    addrs: &[Ipv4Addr],
+) -> MdnsAnnouncement {
+    MdnsAnnouncement {
+        fullname: fullname.to_owned(),
+        hostname: hostname.to_owned(),
+        port,
+        txt_version: v.map(str::to_owned),
+        addresses: addrs.to_vec(),
+    }
+}
+
+#[test]
+fn announcement_requires_txt_v1_port_suffix_and_private_ipv4() {
+    let valid = announcement(
+        "mxcat-abc._mxcat._tcp.local.",
+        "mxcat-host.local.",
+        19000,
+        Some("1"),
+        &[
+            Ipv4Addr::new(10, 77, 0, 1),
+            Ipv4Addr::new(127, 0, 0, 1),
+            Ipv4Addr::new(8, 8, 8, 8),
+        ],
+    );
+    let candidates = parse_candidates(&valid).unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].instance_label, "mxcat-abc");
+    assert_eq!(
+        candidates[0].endpoint,
+        SocketAddr::from(([10, 77, 0, 1], 19000))
+    );
+
+    let mut bad = valid.clone();
+    bad.txt_version = None;
+    assert_eq!(parse_candidates(&bad), Err(MdnsError::InvalidMetadata));
+    bad.txt_version = Some("2".to_owned());
+    assert_eq!(parse_candidates(&bad), Err(MdnsError::InvalidMetadata));
+    bad.txt_version = Some("1".to_owned());
+    bad.port = 0;
+    assert_eq!(parse_candidates(&bad), Err(MdnsError::InvalidMetadata));
+    bad.port = 19000;
+    bad.fullname = "mxcat-abc._other._tcp.local.".to_owned();
+    assert_eq!(parse_candidates(&bad), Err(MdnsError::InvalidMetadata));
+    bad.fullname = "mxcat-abc._mxcat._tcp.local.".to_owned();
+    bad.addresses = vec![Ipv4Addr::new(127, 0, 0, 1), Ipv4Addr::new(8, 8, 8, 8)];
+    assert_eq!(parse_candidates(&bad), Err(MdnsError::InvalidMetadata));
+}
+
+#[test]
+fn collector_skips_local_dedupes_endpoints_and_caps_total() {
+    let mut collector = DiscoveryCollector::new(
+        Some("mxcat-local".to_owned()),
+        Some("mxcat-local-host.local.".to_owned()),
+        2,
+    );
+    let local_instance = announcement(
+        "mxcat-local._mxcat._tcp.local.",
+        "remote-host.local.",
+        19000,
+        Some("1"),
+        &[Ipv4Addr::new(10, 0, 0, 2)],
+    );
+    assert!(
+        collector
+            .push_announcement(&local_instance)
+            .unwrap()
+            .is_empty()
+    );
+    let local_host = announcement(
+        "mxcat-other._mxcat._tcp.local.",
+        "mxcat-local-host.local.",
+        19000,
+        Some("1"),
+        &[Ipv4Addr::new(10, 0, 0, 2)],
+    );
+    assert!(collector.push_announcement(&local_host).unwrap().is_empty());
+
+    let remote_a = announcement(
+        "mxcat-a._mxcat._tcp.local.",
+        "host-a.local.",
+        19000,
+        Some("1"),
+        &[Ipv4Addr::new(10, 0, 0, 2)],
+    );
+    let first = collector.push_announcement(&remote_a).unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(collector.total(), 1);
+    // Same endpoint reported again (even with a different instance) is deduped.
+    let duplicate = announcement(
+        "mxcat-b._mxcat._tcp.local.",
+        "host-b.local.",
+        19000,
+        Some("1"),
+        &[Ipv4Addr::new(10, 0, 0, 2)],
+    );
+    assert!(collector.push_announcement(&duplicate).unwrap().is_empty());
+    assert_eq!(collector.total(), 1);
+
+    let remote_b = announcement(
+        "mxcat-b._mxcat._tcp.local.",
+        "host-b.local.",
+        19000,
+        Some("1"),
+        &[Ipv4Addr::new(10, 0, 0, 3)],
+    );
+    assert_eq!(collector.push_announcement(&remote_b).unwrap().len(), 1);
+    assert_eq!(collector.total(), 2);
+    let remote_c = announcement(
+        "mxcat-c._mxcat._tcp.local.",
+        "host-c.local.",
+        19000,
+        Some("1"),
+        &[Ipv4Addr::new(10, 0, 0, 4)],
+    );
+    assert_eq!(
+        collector.push_announcement(&remote_c),
+        Err(MdnsError::CandidateLimitExceeded)
+    );
+    assert_eq!(collector.total(), 2);
+}
+
+fn offer(instance_byte: &str) -> DiscoveryOffer {
+    DiscoveryOffer {
+        service: ServiceName::new("foo").unwrap(),
+        port: Port::new(18080).unwrap(),
+        mode: ServiceMode::Exclusive,
+        availability: Availability::Available,
+        instance: InstanceId::new(&instance_byte.repeat(32)).unwrap(),
+    }
+}
+
+fn peer(fingerprint_byte: u8) -> VerifiedPeer {
+    VerifiedPeer {
+        name: "listener.mxcat.test".to_owned(),
+        fingerprint: Fingerprint::from_bytes([fingerprint_byte; 32]),
+    }
+}
+
+fn matched(endpoint: &str, instance_byte: &str, fingerprint_byte: u8) -> MdnsMatch {
+    MdnsMatch {
+        endpoint: endpoint.parse().unwrap(),
+        offer: offer(instance_byte),
+        peer: peer(fingerprint_byte),
+    }
+}
+
+#[test]
+fn trusted_match_selection_dedupes_same_listener_and_reports_ambiguity() {
+    assert_eq!(
+        select_single_trusted(Vec::new()),
+        Err(MdnsError::NoTrustedListener)
+    );
+
+    let one = matched("10.77.0.1:19000", "a", 1);
+    assert_eq!(select_single_trusted(vec![one.clone()]), Ok(one.clone()));
+
+    // Same listener instance and fingerprint seen on two endpoints is one match.
+    let same_listener_second_endpoint = matched("10.77.0.2:19000", "a", 1);
+    let selected = select_single_trusted(vec![one.clone(), same_listener_second_endpoint]).unwrap();
+    assert_eq!(selected.offer.instance, one.offer.instance);
+    assert_eq!(selected.peer.fingerprint, one.peer.fingerprint);
+
+    // Two distinct listeners produce AMBIGUOUS.
+    let distinct_instance = matched("10.77.0.3:19000", "b", 1);
+    assert_eq!(
+        select_single_trusted(vec![one.clone(), distinct_instance]),
+        Err(MdnsError::Ambiguous)
+    );
+    let distinct_fingerprint = matched("10.77.0.3:19000", "a", 2);
+    assert_eq!(
+        select_single_trusted(vec![one, distinct_fingerprint]),
+        Err(MdnsError::Ambiguous)
+    );
+}
+
+#[test]
+fn advertisement_metadata_has_only_v1_txt_and_no_service_name() {
+    let info = build_service_info(
+        "eth0",
+        Ipv4Addr::new(10, 77, 0, 1),
+        Port::new(19000).unwrap(),
+        "mxcat-0123456789abcdef",
+        "mxcat-fedcba9876543210.local.",
+    )
+    .unwrap();
+    assert_eq!(info.get_type(), SERVICE_TYPE);
+    assert_eq!(
+        info.get_fullname(),
+        "mxcat-0123456789abcdef._mxcat._tcp.local."
+    );
+    assert_eq!(info.get_hostname(), "mxcat-fedcba9876543210.local.");
+    assert_eq!(info.get_port(), 19000);
+    assert_eq!(
+        info.get_property_val_str(TXT_VERSION_KEY),
+        Some(TXT_VERSION_VALUE)
+    );
+    let properties = info.get_properties();
+    assert_eq!(properties.len(), 1);
+    assert_eq!(properties.iter().count(), 1);
+    let property = properties.iter().next().unwrap();
+    assert_eq!(property.key(), "v");
+    assert_eq!(property.val_str(), "1");
+
+    assert!(
+        build_service_info(
+            "eth0",
+            Ipv4Addr::new(10, 77, 0, 1),
+            Port::new(19000).unwrap(),
+            "bad.label",
+            "host.local."
+        )
+        .is_err()
+    );
+    assert!(
+        build_service_info(
+            "eth0",
+            Ipv4Addr::new(10, 77, 0, 1),
+            Port::new(19000).unwrap(),
+            "label",
+            "host.example"
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn missing_interface_fails_with_interface_diagnostic_and_no_daemon_start() {
+    let port = Port::new(19000).unwrap();
+    assert_eq!(
+        MdnsAdvertiser::start("mxcat-no-such-interface", port).err(),
+        Some(MdnsError::Interface(mxcat_local::InterfaceError::NotFound))
+    );
+    assert_eq!(
+        MdnsBrowser::start("mxcat-no-such-interface").err(),
+        Some(MdnsError::Interface(mxcat_local::InterfaceError::NotFound))
+    );
+    assert_eq!(
+        mxcat_local::interface_ipv4("mxcat-no-such-interface"),
+        Err(mxcat_local::InterfaceError::NotFound)
+    );
+}
+
+#[test]
+fn scope_error_diagnostic_suggests_explicit_direct_mode() {
+    let text =
+        MdnsError::ScopeUnavailable("avahi_detected=true ipv4_bind_error=address in use".into())
+            .to_string();
+    assert!(text.contains("explicit direct signaling mode"));
+    assert!(text.contains("avahi_detected=true"));
+    assert!(text.contains("address in use"));
+    let ambiguous = MdnsError::Ambiguous.to_string();
+    assert!(ambiguous.contains("AMBIGUOUS"));
+    assert!(ambiguous.contains("explicit direct mode"));
+}
+
+#[test]
+fn collector_filters_outside_lab_subnet_before_candidate_accounting() {
+    let subnet = MdnsIpv4Subnet::new(Ipv4Addr::new(10, 77, 1, 0), 24).expect("subnet");
+    let mut collector = DiscoveryCollector::new(None, None, 1).with_subnet(subnet);
+    let outside = announcement(
+        "mxcat-outside._mxcat._tcp.local.",
+        "outside-host.local.",
+        19000,
+        Some("1"),
+        &[Ipv4Addr::new(10, 77, 2, 5)],
+    );
+    assert!(collector.push_announcement(&outside).unwrap().is_empty());
+    assert_eq!(collector.total(), 0);
+
+    let mixed = announcement(
+        "mxcat-inside._mxcat._tcp.local.",
+        "inside-host.local.",
+        19000,
+        Some("1"),
+        &[Ipv4Addr::new(10, 77, 2, 9), Ipv4Addr::new(10, 77, 1, 9)],
+    );
+    let candidates = collector.push_announcement(&mixed).unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(
+        candidates[0].endpoint,
+        SocketAddr::from(([10, 77, 1, 9], 19000))
+    );
+    assert_eq!(collector.total(), 1);
+
+    // Once the single subnet-matching candidate budget is consumed, another
+    // outside-subnet announcement is ignored without a limit error.
+    let outside_again = announcement(
+        "mxcat-outside2._mxcat._tcp.local.",
+        "outside2-host.local.",
+        19000,
+        Some("1"),
+        &[Ipv4Addr::new(10, 77, 3, 4)],
+    );
+    assert!(
+        collector
+            .push_announcement(&outside_again)
+            .unwrap()
+            .is_empty()
+    );
+}

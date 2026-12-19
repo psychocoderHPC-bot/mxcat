@@ -13,15 +13,18 @@ an application binary.
 
 The lockfile was generated with Rust 1.100.1 (`cargo generate-lockfile`) in
 T2a and updated in T2b for the bundled SQLite feature and the feasibility
-crate. The current `Cargo.lock` uses format version 4 and contains 513 package
-entries: the 8 workspace crates plus 505 external crates. T2b's update added
-only the `cc` build dependency to `libsqlite3-sys` and the
-`mxcat-feasibility` workspace package; later milestones added the CLI
-completion/man-page crates `clap_complete` 4.6.12, `clap_mangen` 0.3.4 and
-`roff` 1.1.1, plus a workspace path edge from `mxcat-matrix` to
-`mxcat-protocol`. No pinned external backend version changed. Every external
-package comes from the crates.io registry. There are no git, path-external,
-vendored or local-registry dependencies.
+crate. The current `Cargo.lock` uses format version 4 and contains 519 package
+entries: 9 workspace packages (eight `mxcat-*` crates plus
+`mxcat-feasibility`) and 510 external crates. T2b's update added only the `cc`
+build dependency to `libsqlite3-sys` and the `mxcat-feasibility` workspace
+package; later milestones added the CLI completion/man-page crates
+`clap_complete` 4.6.12, `clap_mangen` 0.3.4 and `roff` 1.1.1, a workspace
+path edge from `mxcat-matrix` to `mxcat-protocol`, and the local signaling
+addition: the `mxcat-local` workspace crate plus `flume` 0.12.0,
+`if-addrs` 0.15.0, `mdns-sd` 0.23.1, `socket-pktinfo` 0.4.3, and `spin`
+0.9.9 for the optional Linux mDNS adapter. No pinned external backend
+version changed. Every external package comes from the crates.io registry.
+There are no git, path-external, vendored or local-registry dependencies.
 
 Package counts differ by view because Cargo metadata includes target-specific
 and optional lock entries, while `cargo tree` shows the selected host graph.
@@ -32,7 +35,7 @@ current lockfile has 513 entries:
 
 | View | Packages | Notes |
 |---|---:|---|
-| `Cargo.lock` | 513 | current: 8 workspace crates + 505 crates.io packages (T2b measured 510) |
+| `Cargo.lock` | 519 | current: 9 workspace packages + 510 crates.io packages (T2b measured 513 entries) |
 | `cargo metadata --locked` | 84 | T2b snapshot: default features, all target platforms |
 | `cargo metadata --locked --all-features` | 510 | T2b snapshot: optional backends and feasibility probe enabled |
 | `cargo metadata --locked --all-features --filter-platform aarch64-linux-android` | 465 | T2b resolution only; Android compile probe result below |
@@ -97,6 +100,25 @@ workspace `matrix-sdk`, `webrtc` and `tokio` declarations. It adds no external
 packages to the lockfile.
 
 ## Feature decisions
+
+### Local signaling transport
+
+`mxcat-local` is an original MPL-2.0 workspace crate dedicated to
+Matrix-free local signaling. Its default feature set is empty; the optional
+`mdns` feature is Linux-only and enables `mdns-sd = 0.23.1` with
+`default-features = false` and `features = ["async"]`. The crate uses the
+workspace `tokio`, `serde`, `serde_json`, `thiserror`, `getrandom`, `hex`,
+`sha2`, and `rustls` declarations plus `tokio-rustls = 0.26.6`,
+`rustls-pki-types = 1.16.0`, `x509-parser = 0.18.1`, and the existing
+`nix = 0.31.4` (`net`, `user`). Its tests use `rcgen = 0.14.12` as a
+dev-dependency for temporary identities; no Go dependency or second crypto
+backend is introduced. The repository's disposable OpenSSL fixture scripts
+under `tests/local-signaling/` generate keys and certificates only at runtime
+under temporary directories and commit no key material. Local modes reject
+inherited Matrix STUN/TURN defaults, and no Matrix credential or public
+infrastructure lookup is needed. The default-off `mxcat-cli` `local-signaling` feature enables
+`mxcat-runtime/local-signaling` and wires the local CLI/runtime tests and CI
+jobs documented in [Local signaling](local-signaling.md).
 
 ### Matrix SDK
 
@@ -532,6 +554,19 @@ runs validation from the workspace root:
 - `reuse`: pinned REUSE 6.3.0 `reuse lint`.
 - `deny`: pinned cargo-deny 0.22.3 `cargo deny check` for the main workspace and
   the separate `fuzz/` workspace.
+- `local-signaling-off`: Linux feature-off build, fixture/A1/feature-off
+  rejection harness, locked/offline local crate tests, and sanitized summary.
+- `local-signaling-on`: Linux feature-on detection/build/tests (`mxcat-cli`
+  and runtime local-signaling integration tests) and direct loopback matrix;
+  emits an explicit SKIP summary only when the `local-signaling` feature is
+  absent at the revision.
+- `local-signaling-mdns`: `mxcat-local --features mdns` tests and a
+  socket-gated mDNS smoke with explicit SKIP when multicast/interface/Avahi
+  scope or a feature-on binary is unavailable.
+- `local-signaling-netns` and `local-signaling-podman`: isolated Runbook B/C
+  skeleton jobs, disabled by default and gated by repository variables with
+  explicit SKIP reasons for missing privileges, tools, pinned image digests,
+  or a feature-on binary.
 
 ### Linux arm64 cross-build and protocol fuzzing
 

@@ -68,6 +68,32 @@ The approval records the verified device key's short fingerprint once per instal
 
 Credential storage and approval records live in the profile state directory; credentials are in the encrypted file store and approval/policy/audit metadata are separate private files (`approvals.json`, `policies.json`, `audit.json`). A daemon owns the Matrix session and single filtered sync loop for the profile; the CLI attaches over a private local socket and cannot supply a different account or store. See [Credential storage and passphrase unlock](#credential-storage-and-passphrase-unlock).
 
+## Local disposable mTLS identity (Matrix-free tests)
+
+Local `direct` and `mdns` signaling modes do not authenticate a Matrix user
+and do not use Matrix login, device verification, mxcat approval, or Matrix
+key stores. They use a separate disposable private CA and per-role
+certificates for lab trust. Each peer reads `ca.pem`, `cert.pem`, `key.pem`,
+and `peer-name` from its own `0700` directory with `0600` private keys and
+regular files; symlinks, unsafe modes, foreign owners, expired or missing
+certificates, wrong EKU, and wrong SANs fail closed. The client verifies the
+listener certificate and DNS SAN while using that name for SNI even when
+dialing a numeric address; the listener explicitly verifies the connector SAN
+against its peer-name list in addition to chain validation. TLS requires ALPN
+`mxcat-signal/1`, and local grants use the `local-mtls-v1` method bound to the
+verified certificate public-key fingerprint. A local principal is a distinct
+verified kind and cannot be converted into a Matrix device ID or a
+`device-v1` grant.
+
+Certificates are valid for one day, the CA private key is removed after
+issuance, and the fixture CA is trusted only through the peer's `ca.pem`,
+never the machine trust store. A new CA or peer identity starts a new test
+generation. Fixture generation and checks are in `tests/local-signaling/`;
+no private keys or certificates are committed. The local CLI/runtime
+integration is implemented behind the default-off `local-signaling` feature;
+isolated private-IP, Podman, namespace, and mDNS labs remain gated or pending;
+see [Local signaling](local-signaling.md).
+
 ## Element compatibility
 
 An ordinary Matrix client such as Element can verify a new device through standard Matrix cross-signing SAS or QR flows. Matrix sign-in approval happens on the provider's browser approval page, which may require SSO and is separate from cross-signing verification. An ordinary Matrix client cannot interpret a custom mxcat authorization prompt.

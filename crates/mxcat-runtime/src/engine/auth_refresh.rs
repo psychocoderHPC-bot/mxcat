@@ -202,6 +202,28 @@ pub(crate) enum RefreshNoticeKind {
 pub(crate) struct RefreshCoordinator {
     in_flight: Option<u64>,
     next_token: u64,
+    waiters: usize,
+}
+
+/// Registration guard for a caller waiting on the in-flight refresh owner.
+/// Counts the caller until the wait branch completes so tests can prove every
+/// participant is queued behind the owner before releasing a backend gate.
+struct RefreshWaiter<'a> {
+    inner: &'a EngineInner,
+    notice_rx: tokio::sync::watch::Receiver<Option<RefreshNotice>>,
+}
+
+impl Drop for RefreshWaiter<'_> {
+    fn drop(&mut self) {
+        let mut coordinator = self
+            .inner
+            .refresh_coordinator
+            .lock()
+            .expect("refresh coordinator mutex poisoned");
+        coordinator.waiters = coordinator.waiters.saturating_sub(1);
+        drop(coordinator);
+        self.inner.refresh_waiter_notify.notify_waiters();
+    }
 }
 
 enum SnapshotCheck {
@@ -376,13 +398,23 @@ impl EngineInner {
     fn try_acquire_refresh_owner(
         &self,
         snapshot: RefreshSnapshot,
-    ) -> Result<RefreshOwnerGuard<'_>, tokio::sync::watch::Receiver<Option<RefreshNotice>>> {
+    ) -> Result<RefreshOwnerGuard<'_>, RefreshWaiter<'_>> {
         let mut coordinator = self
             .refresh_coordinator
             .lock()
             .expect("refresh coordinator mutex poisoned");
         if coordinator.in_flight.is_some() {
-            return Err(self.refresh_notice.subscribe());
+            // Subscribe to the notice channel while holding the coordinator
+            // lock so an owner completion cannot be missed between observing
+            // `in_flight` and registering for the wakeup.
+            let waiter = RefreshWaiter {
+                inner: self,
+                notice_rx: self.refresh_notice.subscribe(),
+            };
+            coordinator.waiters += 1;
+            drop(coordinator);
+            self.refresh_waiter_notify.notify_waiters();
+            return Err(waiter);
         }
         coordinator.next_token = coordinator.next_token.wrapping_add(1);
         let token = coordinator.next_token;
@@ -393,6 +425,35 @@ impl EngineInner {
             snapshot,
             finished: false,
         })
+    }
+
+    /// Number of callers currently registered as waiters on an in-flight
+    /// refresh owner.
+    pub(crate) fn refresh_waiters(&self) -> usize {
+        self.refresh_coordinator
+            .lock()
+            .expect("refresh coordinator mutex poisoned")
+            .waiters
+    }
+
+    /// Wait until at least `minimum` callers are registered as refresh waiters.
+    pub(crate) async fn wait_until_refresh_waiters(
+        &self,
+        minimum: usize,
+        timeout: Duration,
+    ) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.refresh_waiter_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.refresh_waiters() >= minimum {
+                return true;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return self.refresh_waiters() >= minimum;
+            }
+        }
     }
 
     fn credentials_snapshot(&self) -> Result<Option<StoredCredentials>, EngineError> {
@@ -578,6 +639,28 @@ impl EngineInner {
         &self,
         store: &Arc<dyn StateStore>,
     ) -> Result<StoredCredentials, EngineError> {
+        self.refresh_session_with_store_inner(store, None).await
+    }
+
+    /// Scheduler-initiated refresh. When another refresh installs a newer
+    /// credential generation between the scheduler's due decision and this
+    /// caller acquiring ownership, re-check the new deadline and skip a
+    /// redundant backend call if the new credentials are not due yet.
+    async fn refresh_session_with_store_scheduled(
+        &self,
+        store: &Arc<dyn StateStore>,
+        expected: RefreshSnapshot,
+        policy: RefreshPolicy,
+    ) -> Result<StoredCredentials, EngineError> {
+        self.refresh_session_with_store_inner(store, Some((expected, policy)))
+            .await
+    }
+
+    async fn refresh_session_with_store_inner(
+        &self,
+        store: &Arc<dyn StateStore>,
+        scheduled: Option<(RefreshSnapshot, RefreshPolicy)>,
+    ) -> Result<StoredCredentials, EngineError> {
         if store.is_locked() {
             return Err(EngineError::StoreLocked(
                 "profile store is locked; passphrase required".into(),
@@ -589,13 +672,13 @@ impl EngineInner {
         let observed = RefreshSnapshot::new(initial.1, &initial.0);
         loop {
             match self.try_acquire_refresh_owner(observed) {
-                Err(mut notice_rx) => {
-                    if notice_rx.changed().await.is_err() {
+                Err(mut waiter) => {
+                    if waiter.notice_rx.changed().await.is_err() {
                         return Err(EngineError::Daemon(
                             "refresh coordinator stopped unexpectedly".into(),
                         ));
                     }
-                    let notice = notice_rx.borrow_and_update().clone();
+                    let notice = waiter.notice_rx.borrow_and_update().clone();
                     if let Some(RefreshNotice { kind }) = notice {
                         match kind {
                             RefreshNoticeKind::Completed { snapshot, result } => {
@@ -608,6 +691,7 @@ impl EngineInner {
                             RefreshNoticeKind::Invalidated => {}
                         }
                     }
+                    drop(waiter);
                     match self.credentials_snapshot_with_epoch()? {
                         Some((credentials, epoch)) => {
                             if RefreshSnapshot::new(epoch, &credentials) != observed {
@@ -631,6 +715,28 @@ impl EngineInner {
                         let result = Ok(current);
                         guard.finish(result.clone());
                         return result;
+                    }
+                    if let Some((expected, policy)) = scheduled
+                        && observed != expected
+                    {
+                        let now = self.now_ms();
+                        let deadline = refresh_deadline(
+                            current.saved_at_ms,
+                            current.access_token_expires_at_ms,
+                            now,
+                            policy,
+                        );
+                        if matches!(
+                            decide_refresh(now, deadline, None),
+                            RefreshAction::Wait { .. }
+                        ) {
+                            // A concurrent refresh installed newer credentials
+                            // after the scheduler decided to refresh. Drop the
+                            // owner without a result so waiting explicit callers
+                            // retry, and skip the redundant backend call.
+                            drop(guard);
+                            return Ok(current);
+                        }
                     }
                     let result = self.perform_refresh(store, current, observed).await;
                     guard.finish(result.clone());
@@ -928,7 +1034,9 @@ async fn scheduler_tick(
                 attempts = tracker.attempts,
                 "automatic OAuth access-token refresh starting"
             );
-            let result = inner.refresh_session_with_store(&store).await;
+            let result = inner
+                .refresh_session_with_store_scheduled(&store, snapshot, policy)
+                .await;
             let completed_at = inner.now_ms();
             match result {
                 Ok(credentials) => {

@@ -18,6 +18,7 @@ pub mod clock;
 pub mod daemon;
 pub mod engine;
 pub mod ipc;
+pub mod local_signaling;
 pub mod shutdown;
 pub mod store;
 
@@ -59,6 +60,11 @@ pub use ipc::{
     NetworkDisclosureInfo, ObservedCandidateInfo, PeerUidSource, RequestFrame, RequestId,
     ResponseFrame, SCOPE_WARNING, SasEmojiInfo, ServerFrame, StopSelectorWire, TurnModeWire,
     WirePath, decode_frame, encode_frame, read_frame_bytes, validate_feature_id, write_frame_body,
+};
+pub use local_signaling::{
+    FEATURE_LOCAL_SIGNALING_V1, LOCAL_SIGNALING_UNSUPPORTED_CODE, LocalConnectRequest,
+    LocalEngineRequest, LocalJobSpec, LocalJobStatus, LocalListenRequest, LocalSignalingSpecWire,
+    local_ice_policy, validate_local_discover,
 };
 pub use shutdown::{
     DEFAULT_IDLE_EXIT, DEFAULT_SHUTDOWN_TIMEOUT, IdleTimer, LogError, LogLevel, LogOptions,

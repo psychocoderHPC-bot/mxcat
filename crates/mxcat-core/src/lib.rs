@@ -14,8 +14,10 @@ pub mod auth;
 pub mod discovery;
 pub mod error;
 pub mod lease;
+pub mod local;
 pub mod machine;
 pub mod model;
+pub mod signaling;
 
 pub use auth::{
     Admission, AuthorizationMethod, AuthorizedSession, DenialCode, DeviceV1Authorizer,
@@ -31,6 +33,16 @@ pub use lease::{
     ControlPlaneGate, ControlPlaneState, Lease, LeaseCloseReason, LeaseConfig, LeaseState,
     MonotonicClock, MonotonicMs, Ping, PingNonce, Pong, PongOutcome,
 };
+pub use local::{
+    CertificateFingerprint, ChannelBinding, ExpectedPeerNames, IdentityDir, LOCAL_AUTH_METHOD,
+    LOCAL_CA_FILE, LOCAL_CERT_FILE, LOCAL_KEY_FILE, LOCAL_PEER_NAME_FILE, LOCAL_SHA256_HEX_LEN,
+    LocalAuthorizationMethod, LocalAuthorizer, LocalCertificateEvidence, LocalChannelProof,
+    LocalDiscoveryOffer, LocalDiscoveryOffers, LocalDiscoveryResolution, LocalListenerPolicy,
+    LocalPeerName, LocalPeerSummary, LocalRole, LocalSessionContext,
+    MAX_LOCAL_CERTIFICATE_DNS_NAMES, MAX_LOCAL_IDENTITY_PATH_BYTES, MAX_LOCAL_PEER_NAME_BYTES,
+    MAX_LOCAL_PEER_NAMES, Principal, PrincipalKind, UntrustedEndpoint, VerifiedCertificate,
+    verify_local_certificate,
+};
 pub use machine::{
     ActiveSession, AdmissionState, AuthorizerDecision, BUSY_RETRY_DELAY, CancelReason, CloseReason,
     Command, Completion, CompletionPayload, Effect, Event, INITIAL_RECEIVE_CREDIT_BYTES, Input,
@@ -42,4 +54,13 @@ pub use model::{
     Generation, IcePolicy, IpFamily, JobId, ListenSpec, Mode, Port, RequestId, ServiceName,
     SessionId, SourcePrefix, StunPolicy, StunUri, TargetEndpoint, TurnMode, VerifiedPeer,
     VerifiedSessionContext,
+};
+pub use signaling::{
+    DEFAULT_LOCAL_STARTUP_TIMEOUT, DirectSpec, LOCAL_ID_BYTES, LOCAL_ID_HEX_LEN,
+    LOCAL_RETRY_BACKOFF_MAX, LOCAL_RETRY_BACKOFF_MIN, LOCAL_TLS_HANDSHAKE_TIMEOUT,
+    MAX_CONCURRENT_LOCAL_PROBES, MAX_LOCAL_DISCOVERY_CANDIDATES, MAX_LOCAL_DISCOVERY_OFFERS,
+    MAX_MDNS_INSTANCE_LABEL_LEN, MAX_PENDING_LOCAL_HANDSHAKES, MDNS_DEFAULT_SIGNAL_PORT,
+    MDNS_HOST_SUFFIX, MDNS_INSTANCE_LABEL_DEFAULT_LEN, MDNS_SERVICE_TYPE, MDNS_TXT_VERSION,
+    MatrixSpec, MdnsSignalPort, MdnsSpec, PeerEndpoint, SIGNALING_ALPN, SignalBind, SignalingMode,
+    SignalingRole, SignalingSpec, resolve_local_ice_policy,
 };

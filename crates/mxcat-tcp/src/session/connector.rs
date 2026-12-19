@@ -118,6 +118,7 @@ struct ConnectorRuntime {
     tracker: TaskTracker,
     stop: StopController,
     interface_lookup: Arc<dyn InterfaceLookup>,
+    counters: Arc<super::SessionCounters>,
 }
 
 /// Running connector local listener after authorization and READY.
@@ -167,6 +168,7 @@ impl ConnectorSession {
             tracker: TaskTracker::new(),
             stop,
             interface_lookup: options.interface_lookup,
+            counters: Arc::new(super::SessionCounters::default()),
         });
         let accept = {
             let rt = Arc::clone(&runtime);
@@ -187,6 +189,16 @@ impl ConnectorSession {
     /// Actual local listening address.
     pub const fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// Accepted local TCP source connections after source-policy checks.
+    pub fn accepted_sources(&self) -> u64 {
+        self.runtime.counters.accepted()
+    }
+
+    /// Denied local TCP source connections rejected by source policy.
+    pub fn denied_sources(&self) -> u64 {
+        self.runtime.counters.denied()
     }
 
     /// Current open stream count.
@@ -312,9 +324,11 @@ async fn connector_accept_loop(rt: Arc<ConnectorRuntime>, listener: TcpListener)
                     rt.bind.apply_source_filter(peer.ip()),
                     SourceDecision::Denied
                 ) {
+                    rt.counters.inc_denied();
                     drop(socket);
                     continue;
                 }
+                rt.counters.inc_accepted();
                 let _ = socket.set_nodelay(true);
                 let initial_credit = rt.config.stream.initial_receive_window as usize;
                 match rt.state.admit_connector(initial_credit) {

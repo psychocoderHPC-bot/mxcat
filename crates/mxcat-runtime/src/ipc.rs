@@ -27,6 +27,10 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::local_signaling::{
+    FEATURE_LOCAL_SIGNALING_V1, LocalConnectRequest, LocalListenRequest, LocalSignalingSpecWire,
+    validate_local_discover_with_test_harness,
+};
 use crate::store::{SecretText, StoreError};
 
 pub use mxcat_protocol::MAX_IPC_FRAME_BYTES;
@@ -629,6 +633,23 @@ pub enum IpcRequest {
         /// Connector specification.
         job: ConnectRequest,
     },
+    /// Discover one exact service through explicit local signaling.
+    LocalDiscover {
+        /// Exact service name.
+        name: String,
+        /// Explicit direct or mDNS signaling specification.
+        signaling: LocalSignalingSpecWire,
+    },
+    /// Register a persistent explicit local listener job.
+    LocalListen {
+        /// Local listener specification.
+        job: LocalListenRequest,
+    },
+    /// Register a foreground explicit local connector job.
+    LocalConnect {
+        /// Local connector specification.
+        job: LocalConnectRequest,
+    },
     /// Show job status.
     Status {
         /// Optional exact job filter.
@@ -706,6 +727,11 @@ impl IpcRequest {
                 FEATURE_FORWARDING_V1.to_owned(),
                 FEATURE_AUTHZ_DEVICE_V1.to_owned(),
             ],
+            Self::LocalListen { .. } | Self::LocalConnect { .. } => vec![
+                FEATURE_FORWARDING_V1.to_owned(),
+                FEATURE_LOCAL_SIGNALING_V1.to_owned(),
+            ],
+            Self::LocalDiscover { .. } => vec![FEATURE_LOCAL_SIGNALING_V1.to_owned()],
             Self::ApproverAdd { .. }
             | Self::ApproverList
             | Self::ApproverRemove { .. }
@@ -726,8 +752,16 @@ impl IpcRequest {
         }
     }
 
-    /// Validate fields before engine dispatch.
+    /// Validate fields before engine dispatch with the production policy.
     pub fn validate(&self) -> Result<(), IpcError> {
+        self.validate_with_local_test_harness(false)
+    }
+
+    /// Validate fields with the daemon's internal local test-harness policy.
+    pub(crate) fn validate_with_local_test_harness(
+        &self,
+        local_test_harness: bool,
+    ) -> Result<(), IpcError> {
         match self {
             Self::Login {
                 user,
@@ -783,6 +817,15 @@ impl IpcRequest {
             }
             Self::Listen { job } => job.validate()?,
             Self::Connect { job } => job.validate()?,
+            Self::LocalDiscover { name, signaling } => {
+                validate_local_discover_with_test_harness(name, signaling, local_test_harness)?;
+            }
+            Self::LocalListen { job } => {
+                job.validate_with_test_harness(local_test_harness)?;
+            }
+            Self::LocalConnect { job } => {
+                job.validate_with_test_harness(local_test_harness)?;
+            }
             Self::Status { job } => {
                 if let Some(job) = job {
                     validate_job_id(job)?;
@@ -1186,8 +1229,18 @@ pub struct DeviceInfo {
 pub struct DiscoveryOffer {
     /// Service name.
     pub service: String,
-    /// Owning device ID.
+    /// Legacy owning device or local listener SAN display name.
+    ///
+    /// For local signaling this carries the authenticated listener SAN for
+    /// schema compatibility; use `principal_kind` and `principal_fingerprint`
+    /// for local principal semantics.
     pub device: String,
+    /// Local principal kind (`local`) when the offer is local-signaling scoped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal_kind: Option<String>,
+    /// Verified local listener certificate fingerprint (hex) when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal_fingerprint: Option<String>,
     /// Offered service port.
     pub port: u16,
     /// Mode name.
@@ -1289,6 +1342,60 @@ pub struct JobInfo {
     /// Observed local ICE candidates; network details are owner-connection only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub observed_candidates: Vec<ObservedCandidateInfo>,
+    /// Signaling backend for explicit local jobs (`direct` or `mdns`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    /// Authenticated principal kind (`local`); Matrix jobs omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal_kind: Option<String>,
+    /// Bound or peer signaling endpoint; owner-connection only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signaling_endpoint: Option<String>,
+    /// Signaling port without address details.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signaling_port: Option<u16>,
+    /// Selected multicast interface for mDNS jobs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_interface: Option<String>,
+    /// Selected ICE interfaces.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ice_interfaces: Vec<String>,
+    /// Selected ICE pair local candidate type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_pair_local_type: Option<String>,
+    /// Selected ICE pair remote candidate type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_pair_remote_type: Option<String>,
+    /// Selected ICE pair local interface.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_pair_local_interface: Option<String>,
+    /// Selected ICE pair local address; owner-connection only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_pair_local_address: Option<String>,
+    /// Selected ICE pair remote address; owner-connection only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_pair_remote_address: Option<String>,
+    /// Effective downstream TCP bind address; owner-connection only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_tcp_bind: Option<String>,
+    /// Active local sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sessions: Option<u32>,
+    /// Accepted local sessions or accepted local TCP sources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted: Option<u64>,
+    /// Denied local sessions or denied local TCP sources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub denied: Option<u64>,
+    /// Listener OPEN requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_requests: Option<u64>,
+    /// Listener target dial attempts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_dials: Option<u64>,
+    /// Stable local error code, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_code: Option<String>,
 }
 
 /// One SAS emoji symbol in a verification prompt result.
@@ -2076,6 +2183,9 @@ pub struct IpcConnectionConfig {
     pub supported_features: Vec<String>,
     /// Event queue capacity for this connection.
     pub event_buffer: usize,
+    /// Daemon-internal local test-harness policy (never controlled by IPC).
+    #[doc(hidden)]
+    pub local_test_harness: bool,
 }
 
 impl Default for IpcConnectionConfig {
@@ -2086,6 +2196,7 @@ impl Default for IpcConnectionConfig {
                 .map(|feature| (*feature).to_owned())
                 .collect(),
             event_buffer: CONNECTION_EVENT_BUFFER,
+            local_test_harness: false,
         }
     }
 }
@@ -2227,7 +2338,10 @@ pub async fn serve_connection<H: IpcConnectionHandler>(
                     }
                     continue;
                 }
-                if let Err(error) = frame.request.validate() {
+                if let Err(error) = frame
+                    .request
+                    .validate_with_local_test_harness(config.local_test_harness)
+                {
                     let response = ResponseFrame {
                         protocol: IPC_PROTOCOL_VERSION,
                         id: frame.id.clone(),

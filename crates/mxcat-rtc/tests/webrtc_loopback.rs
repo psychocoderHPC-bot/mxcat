@@ -10,10 +10,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use mxcat_rtc::{
-    AdapterConfig, CandidateInit, CandidateOutcome, ChannelError, DtlsFingerprint, Generation,
-    IpFamily, LocalCandidateEvent, NetworkPolicy, PathKind, RemoteCandidate, RemoteDescription,
-    RtcConnectionState, RtcError, RtcSession, SIGNAL_VERSION, SdpType, SessionLimits,
-    SignalingEvent, StunOption, TurnCredentialProvider, TurnCredentials, TurnMode,
+    AdapterConfig, CandidateInit, CandidateKind, CandidateOutcome, ChannelError, DtlsFingerprint,
+    Generation, IpFamily, IpSubnet, LOCAL_POLICY_VIOLATION, LocalCandidateEvent,
+    LocalPolicyViolation, LocalRtcPolicy, NetworkPolicy, PathKind, RemoteCandidate,
+    RemoteDescription, RtcConnectionState, RtcError, RtcSession, SIGNAL_VERSION, SdpType,
+    SessionLimits, SignalingEvent, StunOption, TurnCredentialProvider, TurnCredentials, TurnMode,
     TurnProviderError,
 };
 
@@ -86,7 +87,30 @@ async fn deliver_candidates(
 
 async fn connect_pair(limits: SessionLimits) -> (RtcSession, RtcSession) {
     let (connector, listener) = make_pair(limits).await;
+    connect_sessions(connector, listener).await
+}
 
+fn loopback_local_rtc_policy(interface_name: Option<&str>) -> LocalRtcPolicy {
+    let subnet = IpSubnet::parse("127.0.0.1/32").unwrap();
+    LocalRtcPolicy::loopback_for_tests(
+        "127.0.0.1".parse().unwrap(),
+        interface_name.map(str::to_owned),
+        [subnet],
+        [subnet],
+    )
+    .unwrap()
+}
+
+fn loopback_local_config(generation: Generation, interface_name: Option<&str>) -> AdapterConfig {
+    let policy = NetworkPolicy::local(loopback_local_rtc_policy(interface_name)).unwrap();
+    AdapterConfig::new(generation, policy).with_ice_timeouts(
+        Some(Duration::from_secs(2)),
+        Some(Duration::from_secs(4)),
+        Some(Duration::from_secs(1)),
+    )
+}
+
+async fn connect_sessions(connector: RtcSession, listener: RtcSession) -> (RtcSession, RtcSession) {
     let offer = connector.create_offer().await.expect("offer");
     assert_eq!(offer.sdp_type, SdpType::Offer);
     assert_eq!(offer.version, SIGNAL_VERSION);
@@ -165,6 +189,87 @@ async fn connect_pair(limits: SessionLimits) -> (RtcSession, RtcSession) {
     connector.admit_streams().await.expect("admit connector");
     listener.admit_streams().await.expect("admit listener");
     (connector, listener)
+}
+
+async fn connect_local_sessions(
+    connector: RtcSession,
+    listener: RtcSession,
+) -> (RtcSession, RtcSession, Result<(), RtcError>) {
+    let offer = connector.create_offer().await.expect("offer");
+    let connector_candidates = collect_candidates(&connector).await.0;
+    for candidate in &connector_candidates {
+        let outcome = listener
+            .add_remote_candidate(&RemoteCandidate {
+                version: SIGNAL_VERSION,
+                generation: candidate.generation,
+                candidate: candidate.candidate.clone(),
+            })
+            .await
+            .expect("queue connector candidate on listener");
+        assert!(
+            matches!(
+                outcome,
+                CandidateOutcome::Queued | CandidateOutcome::Applied
+            ),
+            "unexpected candidate outcome {outcome:?}"
+        );
+    }
+    let offer_remote = RemoteDescription {
+        version: offer.version,
+        generation: offer.generation,
+        sdp_type: offer.sdp_type,
+        sdp: offer.sdp.clone(),
+    };
+    let answer = listener
+        .accept_remote_description(&offer_remote, &offer.fingerprint)
+        .await
+        .expect("accept offer")
+        .expect("listener answer");
+    let listener_candidates = collect_candidates(&listener).await.0;
+    for candidate in &listener_candidates {
+        let outcome = connector
+            .add_remote_candidate(&RemoteCandidate {
+                version: SIGNAL_VERSION,
+                generation: candidate.generation,
+                candidate: candidate.candidate.clone(),
+            })
+            .await
+            .expect("queue listener candidate on connector");
+        assert!(
+            matches!(
+                outcome,
+                CandidateOutcome::Queued | CandidateOutcome::Applied
+            ),
+            "unexpected candidate outcome {outcome:?}"
+        );
+    }
+    let answer_remote = RemoteDescription {
+        version: answer.version,
+        generation: answer.generation,
+        sdp_type: answer.sdp_type,
+        sdp: answer.sdp.clone(),
+    };
+    let reply = connector
+        .accept_remote_description(&answer_remote, &answer.fingerprint)
+        .await
+        .expect("accept answer");
+    assert!(reply.is_none());
+    let result = match tokio::time::timeout(TEST_TIMEOUT, connector.wait_connected()).await {
+        Ok(result) => result,
+        Err(_) => Err(RtcError::NoIcePath(
+            "local loopback connector timeout".to_owned(),
+        )),
+    };
+    let result = match result {
+        Ok(()) => match tokio::time::timeout(TEST_TIMEOUT, listener.wait_connected()).await {
+            Ok(result) => result,
+            Err(_) => Err(RtcError::NoIcePath(
+                "local loopback listener timeout".to_owned(),
+            )),
+        },
+        Err(error) => Err(error),
+    };
+    (connector, listener, result)
 }
 
 async fn wait_for_verified_direct(session: &RtcSession) -> mxcat_rtc::PathStats {
@@ -965,4 +1070,330 @@ async fn rtc_gathering_refuses_unconfirmed_stun_turn_before_provider_or_gather()
     .await
     .expect("host-only policy needs no confirmation");
     host_only.close().await.expect("close");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_strict_loopback_pair_host_evidence_or_prflx_rejection() {
+    let generation = Generation::new(91);
+    let connector = RtcSession::new_connector(loopback_local_config(generation, Some("lo")))
+        .await
+        .expect("local connector");
+    let listener = RtcSession::new_listener(loopback_local_config(generation, Some("lo")))
+        .await
+        .expect("local listener");
+    let (connector, listener, result) = connect_local_sessions(connector, listener).await;
+
+    match result {
+        Ok(()) => {
+            connector.admit_streams().await.expect("admit connector");
+            listener.admit_streams().await.expect("admit listener");
+            for session in [&connector, &listener] {
+                let stats = wait_for_verified_direct(session).await;
+                assert_eq!(stats.path, PathKind::Direct);
+                assert!(stats.verified);
+                assert_eq!(stats.local_candidate_type, Some(CandidateKind::Host));
+                assert_eq!(stats.remote_candidate_type, Some(CandidateKind::Host));
+                assert_eq!(stats.local_address.as_deref(), Some("127.0.0.1"));
+                assert_eq!(stats.remote_address.as_deref(), Some("127.0.0.1"));
+                assert!(stats.local_port.is_some());
+                assert!(stats.remote_port.is_some());
+                assert_eq!(stats.local_protocol.as_deref(), Some("udp"));
+                assert_eq!(stats.remote_protocol.as_deref(), Some("udp"));
+                assert_eq!(stats.local_interface.as_deref(), Some("lo"));
+                assert_eq!(stats.local_interface_address.as_deref(), Some("127.0.0.1"));
+                assert!(stats.selected_pair_id.is_some());
+            }
+            let (stream, accepted) = open_stream_pair(&connector, &listener, 7).await;
+            stream.send(b"local-policy-payload").await.expect("send");
+            let received = tokio::time::timeout(TEST_TIMEOUT, accepted.recv())
+                .await
+                .expect("recv timeout")
+                .expect("recv")
+                .expect("frame");
+            assert_eq!(&received[..], b"local-policy-payload");
+        }
+        Err(error) => {
+            // An authenticated inbound STUN check can create a peer-reflexive
+            // candidate inside the pinned stack before the remote host candidate
+            // is installed. Strict local mode must reject that selected path.
+            assert!(
+                matches!(
+                    error,
+                    RtcError::LocalPolicy(
+                        LocalPolicyViolation::PeerReflexiveRemotePath
+                            | LocalPolicyViolation::PeerReflexiveLocalPath
+                    )
+                ),
+                "unexpected local loopback failure: {error}"
+            );
+            assert!(error.to_string().starts_with(LOCAL_POLICY_VIOLATION));
+            assert!(
+                [&connector, &listener]
+                    .iter()
+                    .any(|session| session.connection_state() == RtcConnectionState::Failed)
+            );
+            assert!(connector.admit_streams().await.is_err());
+        }
+    }
+
+    let _ = connector.close().await;
+    let _ = listener.close().await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_strict_loopback_candidates_are_selected_interface_only() {
+    let generation = Generation::new(92);
+    let connector = RtcSession::new_connector(loopback_local_config(generation, Some("lo")))
+        .await
+        .expect("local connector");
+    let _offer = connector.create_offer().await.expect("offer");
+    let (candidates, complete) = collect_candidates(&connector).await;
+    assert!(complete);
+    assert!(!candidates.is_empty());
+    for candidate in candidates {
+        assert_eq!(candidate.candidate_type, CandidateKind::Host);
+        assert_eq!(candidate.observed_address().as_deref(), Some("127.0.0.1"));
+        assert_eq!(candidate.observed_protocol().as_deref(), Some("udp"));
+    }
+    connector.close().await.expect("close");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_strict_policy_rejects_non_host_and_disallowed_remote_candidates() {
+    let generation = Generation::new(93);
+    let listener = RtcSession::new_listener(loopback_local_config(generation, Some("lo")))
+        .await
+        .expect("local listener");
+
+    let allowed = CandidateInit {
+        candidate: "candidate:1 1 udp 2122260223 127.0.0.1 5000 typ host".to_owned(),
+        ..Default::default()
+    };
+    let outcome = listener
+        .add_remote_candidate(&RemoteCandidate {
+            version: SIGNAL_VERSION,
+            generation,
+            candidate: allowed,
+        })
+        .await
+        .expect("allowed candidate");
+    assert_eq!(outcome, CandidateOutcome::Queued);
+
+    for line in [
+        "candidate:2 1 udp 2122260223 127.0.0.1 5001 typ srflx",
+        "candidate:3 1 udp 2122260223 127.0.0.1 5002 typ prflx",
+        "candidate:4 1 udp 2122260223 127.0.0.1 5003 typ relay",
+        "candidate:5 1 udp 2122260223 10.77.0.2 5004 typ host",
+        "candidate:6 1 udp 2122260223 fd00::1 5005 typ host",
+        "candidate:7 1 udp 2122260223 host.local 5006 typ host",
+        "candidate:not-a-valid-candidate",
+    ] {
+        let outcome = listener
+            .add_remote_candidate(&RemoteCandidate {
+                version: SIGNAL_VERSION,
+                generation,
+                candidate: CandidateInit {
+                    candidate: line.to_owned(),
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap_or_else(|err| panic!("candidate should be dropped, not error: {line}: {err}"));
+        assert_eq!(outcome, CandidateOutcome::DroppedPolicy, "{line}");
+    }
+    listener.close().await.expect("close");
+}
+
+fn append_sdp_candidate(sdp: &str, candidate: &str) -> String {
+    let mut out = sdp.to_owned();
+    if !out.ends_with('\n') {
+        out.push_str("\r\n");
+    }
+    out.push_str(candidate);
+    if !out.ends_with('\n') {
+        out.push_str("\r\n");
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_strict_policy_rejects_disallowed_remote_sdp_candidates() {
+    let generation = Generation::new(94);
+    let connector = RtcSession::new_connector(loopback_local_config(generation, Some("lo")))
+        .await
+        .expect("connector");
+    let offer = connector.create_offer().await.expect("offer");
+    connector.close().await.expect("close connector");
+
+    let listener = RtcSession::new_listener(loopback_local_config(generation, Some("lo")))
+        .await
+        .expect("listener");
+
+    let cases = [
+        (
+            "a=candidate:1 1 udp 2122260223 127.0.0.1 5000 typ srflx",
+            "non_host",
+        ),
+        (
+            "a=candidate:2 1 udp 2122260223 127.0.0.1 5001 typ prflx",
+            "prflx",
+        ),
+        (
+            "a=candidate:3 1 udp 2122260223 10.77.0.2 5002 typ host",
+            "remote_subnet",
+        ),
+        ("a=candidate:bad", "malformed"),
+    ];
+    for (line, label) in cases {
+        let remote = RemoteDescription {
+            version: offer.version,
+            generation: offer.generation,
+            sdp_type: SdpType::Offer,
+            sdp: append_sdp_candidate(&offer.sdp, line),
+        };
+        let error = listener
+            .accept_remote_description(&remote, &offer.fingerprint)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{label} candidate must be rejected"));
+        match label {
+            "non_host" => assert!(
+                matches!(
+                    error,
+                    RtcError::LocalPolicy(LocalPolicyViolation::NonHostRemote(
+                        CandidateKind::ServerReflexive
+                    ))
+                ),
+                "{error}"
+            ),
+            "prflx" => assert!(
+                matches!(
+                    error,
+                    RtcError::LocalPolicy(LocalPolicyViolation::PeerReflexiveRemotePath)
+                ),
+                "{error}"
+            ),
+            "remote_subnet" => assert!(
+                matches!(
+                    error,
+                    RtcError::LocalPolicy(LocalPolicyViolation::RemoteAddressDisallowed(_))
+                ),
+                "{error}"
+            ),
+            "malformed" => assert!(
+                matches!(
+                    error,
+                    RtcError::LocalPolicy(LocalPolicyViolation::MalformedCandidateLine)
+                ),
+                "{error}"
+            ),
+            _ => unreachable!(),
+        }
+        assert!(
+            error.to_string().starts_with(LOCAL_POLICY_VIOLATION),
+            "{error}"
+        );
+    }
+
+    let allowed_line = "a=candidate:4 1 udp 2122260223 127.0.0.1 5003 typ host";
+    let allowed = RemoteDescription {
+        version: offer.version,
+        generation: offer.generation,
+        sdp_type: SdpType::Offer,
+        sdp: append_sdp_candidate(&offer.sdp, allowed_line),
+    };
+    let answer = listener
+        .accept_remote_description(&allowed, &offer.fingerprint)
+        .await
+        .expect("allowed host candidate SDP");
+    assert!(answer.is_some());
+    listener.close().await.expect("close");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_strict_policy_unverified_path_tears_down_with_typed_error() {
+    let generation = Generation::new(95);
+    let listener = RtcSession::new_listener(loopback_local_config(generation, Some("lo")))
+        .await
+        .expect("listener");
+    let error = listener
+        .path_stats()
+        .await
+        .expect_err("unverified local path must fail closed");
+    assert!(
+        matches!(
+            error,
+            RtcError::LocalPolicy(LocalPolicyViolation::MissingSelectedPair)
+        ),
+        "{error}"
+    );
+    assert!(error.to_string().starts_with(LOCAL_POLICY_VIOLATION));
+    assert_eq!(listener.connection_state(), RtcConnectionState::Failed);
+    assert!(matches!(
+        listener.admit_streams().await,
+        Err(RtcError::Closed)
+    ));
+    listener.close().await.expect("close");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_strict_policy_unsupported_enforcement_fails_build() {
+    let generation = Generation::new(96);
+    let non_strict = loopback_local_rtc_policy(Some("lo")).with_strict(false);
+    let policy = NetworkPolicy::local(non_strict).unwrap();
+    let error = match RtcSession::new_listener(AdapterConfig::new(generation, policy)).await {
+        Ok(_) => panic!("non-strict local policy must be unsupported"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(error, RtcError::LocalPolicyUnsupported(_)),
+        "{error}"
+    );
+    assert!(error.to_string().starts_with("LOCAL_POLICY_UNSUPPORTED"));
+
+    let policy = NetworkPolicy::local(loopback_local_rtc_policy(Some("lo"))).unwrap();
+    let error = match RtcSession::new_listener(
+        AdapterConfig::new(generation, policy).with_udp_bind_addrs(vec!["0.0.0.0:0".to_owned()]),
+    )
+    .await
+    {
+        Ok(_) => panic!("wildcard local bind must be unsupported"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(error, RtcError::LocalPolicyUnsupported(_)),
+        "{error}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn matrix_policy_sdp_candidate_filtering_is_preserved() {
+    let generation = Generation::new(97);
+    let policy = NetworkPolicy::new(StunOption::Disabled, TurnMode::Off, false, IpFamily::V4)
+        .expect("policy");
+    let connector = RtcSession::new_connector(AdapterConfig::loopback_for_tests(
+        generation,
+        policy.clone(),
+    ))
+    .await
+    .expect("connector");
+    let listener = RtcSession::new_listener(AdapterConfig::loopback_for_tests(generation, policy))
+        .await
+        .expect("listener");
+    let offer = connector.create_offer().await.expect("offer");
+    let remote = RemoteDescription {
+        version: offer.version,
+        generation: offer.generation,
+        sdp_type: SdpType::Offer,
+        sdp: append_sdp_candidate(
+            &offer.sdp,
+            "a=candidate:1 1 udp 2122260223 fd00::1 5000 typ host",
+        ),
+    };
+    let answer = listener
+        .accept_remote_description(&remote, &offer.fingerprint)
+        .await
+        .expect("Matrix family filter drops wrong-family SDP candidate without error");
+    assert!(answer.is_some());
+    connector.close().await.expect("close connector");
+    listener.close().await.expect("close listener");
 }

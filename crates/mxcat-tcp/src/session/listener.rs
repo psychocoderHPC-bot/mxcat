@@ -38,6 +38,7 @@ struct ListenerRuntime {
     cancel: CancellationToken,
     tracker: TaskTracker,
     stop: StopController,
+    counters: Arc<super::SessionCounters>,
 }
 
 /// Running listener stream handler for one authorized session generation.
@@ -110,6 +111,7 @@ impl ListenerSession {
             cancel,
             tracker: TaskTracker::new(),
             stop,
+            counters: Arc::new(super::SessionCounters::default()),
         });
         let accept = {
             let rt = Arc::clone(&runtime);
@@ -129,6 +131,16 @@ impl ListenerSession {
     /// Current open stream count.
     pub fn active_streams(&self) -> usize {
         self.runtime.state.active_streams()
+    }
+
+    /// Valid OPEN requests observed on accepted stream channels.
+    pub fn open_requests(&self) -> u64 {
+        self.runtime.counters.open_requests()
+    }
+
+    /// Target dial attempts started after authorization and source policy.
+    pub fn target_dials(&self) -> u64 {
+        self.runtime.counters.target_dials()
     }
 
     /// Session-level queue bytes currently reserved by open streams.
@@ -369,6 +381,7 @@ async fn run_listener_stream(
         let _ = channel.close().await;
         return Err(SessionError::Limit);
     }
+    rt.counters.inc_open_requests();
 
     if !authorized_now(&rt.session, &rt.permit, rt.generation, rt.expiry.as_deref()) {
         let live = rt.session.is_live()
@@ -404,6 +417,7 @@ async fn run_listener_stream(
         rt.generation,
     )
     .with_cancel(&rt.cancel);
+    rt.counters.inc_target_dials();
     match dial_pinned_target(&context).await {
         Ok(stream) => {
             let _ = stream.set_nodelay(true);

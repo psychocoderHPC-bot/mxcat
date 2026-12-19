@@ -12,7 +12,7 @@ repository.workspace = true
 
 [features]
 default = []
-webrtc-backend = ["dep:webrtc", "dep:tokio-util", "dep:tokio", "dep:bytes"]
+webrtc-backend = ["dep:webrtc", "dep:rtc", "dep:tokio-util", "dep:tokio", "dep:bytes"]
 
 [dependencies]
 bytes = { workspace = true, optional = true }
@@ -21,4 +21,5 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"], optional = true }
 tokio-util = { workspace = true, features = ["rt"], optional = true }
 tracing.workspace = true
+rtc = { version = "=0.21.4", default-features = false, optional = true }
 webrtc = { workspace = true, optional = true }

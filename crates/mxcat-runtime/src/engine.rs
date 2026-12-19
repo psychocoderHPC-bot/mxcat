@@ -57,7 +57,8 @@ pub use backend::{
 pub use control::{ControlError, ControlMessage};
 pub use rtc::{
     ManagedTurnProvider, RtcBackend, RtcChannel, RtcFuture, RtcPeer, RtcRole, RtcSessionRequest,
-    RtcStreamTransport, SharedRtcBackend, StreamByteStats, UnavailableRtcBackend, WebrtcBackend,
+    RtcStreamTransport, SelectedPathEvidence, SharedRtcBackend, StreamByteStats,
+    UnavailableRtcBackend, WebrtcBackend,
 };
 pub use sync::{
     DeviceUpdateStream, EventStream, FilteredSyncSource, SyncControl, SyncFailure, SyncFuture,
@@ -150,6 +151,18 @@ pub enum EngineError {
     /// Local socket failure.
     #[error("local socket failure: {0}")]
     LocalSocket(String),
+    /// Local signaling policy cannot be enforced or is unsupported.
+    #[error("local policy unsupported: {0}")]
+    LocalPolicyUnsupported(String),
+    /// Local signaling feature is not compiled into this build.
+    #[error("local signaling unsupported: {0}")]
+    LocalSignalingUnsupported(String),
+    /// Local end-to-end session requires an ICE interface selector.
+    #[error("ICE interface required: {0}")]
+    IceInterfaceRequired(String),
+    /// Strict local RTC selected-pair policy was violated.
+    #[error("local policy violation: {0}")]
+    LocalPolicyViolation(String),
     /// Authorization denied.
     #[error("authorization denied: {0}")]
     AuthDenied(String),
@@ -339,6 +352,34 @@ impl EngineError {
                 false,
                 "Choose an available local address and port, then retry.",
             ),
+            Self::LocalPolicyUnsupported(message) => ipc(
+                "LOCAL_POLICY_UNSUPPORTED",
+                message,
+                ExitStatus::AuthorizationDenied,
+                false,
+                "Use a supported local policy; local modes reject STUN/TURN, relay-only, Matrix trust substitution and unsupported authorization policies.",
+            ),
+            Self::LocalSignalingUnsupported(message) => ipc(
+                crate::local_signaling::LOCAL_SIGNALING_UNSUPPORTED_CODE,
+                message,
+                ExitStatus::AuthorizationDenied,
+                false,
+                "Rebuild mxcat with the `local-signaling` Cargo feature to use direct or mdns mode.",
+            ),
+            Self::IceInterfaceRequired(message) => ipc(
+                "ICE_INTERFACE_REQUIRED",
+                message,
+                ExitStatus::InvalidInput,
+                false,
+                "Pass --ice-interface IFNAME for a local end-to-end session.",
+            ),
+            Self::LocalPolicyViolation(message) => ipc(
+                "LOCAL_POLICY_VIOLATION",
+                message,
+                ExitStatus::AuthorizationDenied,
+                false,
+                "Use one selected private interface, host-only candidates and a permitted remote subnet; no raw TCP bridge fallback exists.",
+            ),
             Self::AuthDenied(message) => ipc(
                 "AUTH_DENIED",
                 message,
@@ -512,6 +553,7 @@ pub struct EngineInner {
     start_lock: tokio::sync::Mutex<()>,
     refresh_coordinator: Mutex<auth_refresh::RefreshCoordinator>,
     refresh_notice: tokio::sync::watch::Sender<Option<auth_refresh::RefreshNotice>>,
+    refresh_waiter_notify: tokio::sync::Notify,
     refresh_timer: Arc<dyn auth_refresh::AuthRefreshTimer>,
     refresh_policy: auth_refresh::AuthRefreshPolicy,
     auth_refresh_status: tokio::sync::watch::Sender<auth_refresh::AuthRefreshStatus>,
@@ -984,6 +1026,7 @@ impl RuntimeEngine {
                 start_lock: tokio::sync::Mutex::new(()),
                 refresh_coordinator: Mutex::new(auth_refresh::RefreshCoordinator::default()),
                 refresh_notice: tokio::sync::watch::channel(None).0,
+                refresh_waiter_notify: tokio::sync::Notify::new(),
                 refresh_timer: timer,
                 refresh_policy: policy,
                 auth_refresh_status: tokio::sync::watch::channel(
@@ -1049,6 +1092,22 @@ impl RuntimeEngine {
     #[doc(hidden)]
     pub async fn wait_for_credential_lock_waiter(&self, timeout: Duration) -> bool {
         self.inner.credential_lock.wait_until_waiting(timeout).await
+    }
+
+    /// Test hook: number of callers registered as waiters on an in-flight
+    /// automatic refresh owner.
+    #[doc(hidden)]
+    pub fn auth_refresh_waiters(&self) -> usize {
+        self.inner.refresh_waiters()
+    }
+
+    /// Test hook: wait until at least `minimum` callers are registered as
+    /// waiters on an in-flight automatic refresh owner.
+    #[doc(hidden)]
+    pub async fn wait_for_auth_refresh_waiters(&self, minimum: usize, timeout: Duration) -> bool {
+        self.inner
+            .wait_until_refresh_waiters(minimum, timeout)
+            .await
     }
 
     /// Test hook: number of operations queued on session_restore_lock.
@@ -1398,6 +1457,31 @@ impl EngineHandler for RuntimeEngine {
                     .send(actor::ActorMsg::ConnectionClosed { connection_id })
                     .await;
             }
+        })
+    }
+
+    fn local_signaling_available(&self) -> bool {
+        cfg!(feature = "local-signaling")
+    }
+
+    fn handle_local_request<'a>(
+        &'a self,
+        ctx: &'a EngineContext,
+        request: crate::local_signaling::LocalEngineRequest,
+    ) -> EngineFuture<'a, Result<IpcResult, IpcError>> {
+        Box::pin(async move { crate::local_signaling::handle_local_discover(ctx, request).await })
+    }
+
+    fn start_local_job<'a>(
+        &'a self,
+        ctx: &'a EngineContext,
+        job: JobContext,
+        spec: crate::local_signaling::LocalJobSpec,
+        cancel: CancellationToken,
+        events: JobEventSender,
+    ) -> EngineFuture<'a, Result<(), IpcError>> {
+        Box::pin(async move {
+            crate::local_signaling::run_local_job(ctx, job, spec, cancel, events).await
         })
     }
 }

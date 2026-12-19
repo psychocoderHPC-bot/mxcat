@@ -19,7 +19,7 @@ use clap::Parser;
 
 use crate::args::{
     ActionCommand, ApproverCommand, Cli, ConnectArgs, DiscoverArgs, ListenArgs, LogLevelArg,
-    ShellArg, StopArgs, TurnModeArg,
+    ShellArg, SignalingModeArg, StopArgs, TurnModeArg,
 };
 
 /// Stable error code for malformed endpoint, bind, CIDR or port syntax.
@@ -32,6 +32,14 @@ pub const SOURCE_POLICY_REQUIRED: &str = "SOURCE_POLICY_REQUIRED";
 pub const INVALID_ARGUMENT: &str = "INVALID_ARGUMENT";
 /// Stable error code for a malformed or out-of-range duration.
 pub const INVALID_DURATION: &str = "INVALID_DURATION";
+/// Stable error code for a local signaling specification rejected as unsupported.
+pub const INVALID_SPEC: &str = "INVALID_SPEC";
+/// Stable error code for local signaling policy rejection or substitution.
+pub const LOCAL_POLICY_UNSUPPORTED: &str = "LOCAL_POLICY_UNSUPPORTED";
+/// Stable error code when this binary lacks the local-signaling feature.
+pub const LOCAL_SIGNALING_UNSUPPORTED: &str = "LOCAL_SIGNALING_UNSUPPORTED";
+/// Stable error code when a local end-to-end session lacks an ICE interface.
+pub const ICE_INTERFACE_REQUIRED: &str = "ICE_INTERFACE_REQUIRED";
 
 /// Built-in profile name.
 pub const DEFAULT_PROFILE: &str = "default";
@@ -51,6 +59,108 @@ pub const DEFAULT_DISCOVERY_TIMEOUT_MS: u64 = 3_000;
 pub const DEFAULT_MAX_CLIENTS: u8 = 4;
 /// Middleware-free exclusive-mode client capacity.
 pub const EXCLUSIVE_MAX_CLIENTS: u8 = 1;
+/// Default local connect/discover startup deadline in milliseconds.
+pub const DEFAULT_STARTUP_TIMEOUT_MS: u64 = 15_000;
+/// Minimum accepted local startup deadline in milliseconds.
+pub const MIN_STARTUP_TIMEOUT_MS: u64 = 100;
+/// Maximum accepted local startup deadline in milliseconds (one hour).
+pub const MAX_STARTUP_TIMEOUT_MS: u64 = 3_600_000;
+/// Maximum local identity directory path bytes.
+const MAX_IDENTITY_DIR_BYTES: usize = 4096;
+
+/// Selected signaling backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SignalingMode {
+    /// Existing Matrix encrypted signaling backend.
+    Matrix,
+    /// Explicit authenticated direct local signaling.
+    Direct,
+    /// Interface-scoped mDNS discovery plus authenticated direct signaling.
+    Mdns,
+}
+
+impl SignalingMode {
+    /// Stable mode label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Matrix => "matrix",
+            Self::Direct => "direct",
+            Self::Mdns => "mdns",
+        }
+    }
+
+    /// Whether this is an explicit local signaling mode.
+    #[must_use]
+    pub const fn is_local(self) -> bool {
+        !matches!(self, Self::Matrix)
+    }
+}
+
+impl fmt::Display for SignalingMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Normalized signaling selection and local-only options.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignalingConfig {
+    /// Selected signaling backend.
+    pub mode: SignalingMode,
+    /// Canonical direct listener signaling bind `IP:PORT`.
+    pub signal_bind: Option<String>,
+    /// Canonical direct connector or discover peer `IP:PORT`.
+    pub peer: Option<String>,
+    /// Validated mDNS multicast interface.
+    pub signal_interface: Option<String>,
+    /// Numeric mDNS listener signaling port (0 requests an ephemeral port).
+    pub signal_port: Option<u16>,
+    /// Optional selected local ICE interface.
+    pub ice_interface: Option<String>,
+    /// Validated local identity directory path reference.
+    pub identity_dir: Option<String>,
+    /// Local connect or discover startup deadline.
+    pub startup_timeout: Option<DurationMs>,
+}
+
+impl SignalingConfig {
+    /// Default Matrix signaling with no local options.
+    #[must_use]
+    pub fn matrix() -> Self {
+        Self {
+            mode: SignalingMode::Matrix,
+            signal_bind: None,
+            peer: None,
+            signal_interface: None,
+            signal_port: None,
+            ice_interface: None,
+            identity_dir: None,
+            startup_timeout: None,
+        }
+    }
+
+    /// Whether this invocation selects local signaling.
+    #[must_use]
+    pub const fn is_local(&self) -> bool {
+        self.mode.is_local()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SignalingRole {
+    Listen,
+    Connect,
+    Discover,
+}
+
+fn convert_signaling_mode(value: SignalingModeArg) -> SignalingMode {
+    match value {
+        SignalingModeArg::Matrix => SignalingMode::Matrix,
+        SignalingModeArg::Direct => SignalingMode::Direct,
+        SignalingModeArg::Mdns => SignalingMode::Mdns,
+    }
+}
 
 /// Checked duration in integer milliseconds, matching the wire contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -467,6 +577,8 @@ pub enum Action {
 pub struct ParsedInvocation {
     /// Normalized action and its job specification.
     pub action: Action,
+    /// Normalized signaling backend and local-only options.
+    pub signaling: SignalingConfig,
     /// Explicit `-c/--config` path, if supplied.
     pub config: Option<PathBuf>,
     /// Selected profile name, defaulting to `default`.
@@ -482,15 +594,27 @@ pub struct ParsedInvocation {
 pub struct CliError {
     code: &'static str,
     message: String,
+    exit_status: i32,
 }
 
 impl CliError {
-    /// Construct an error with a stable code.
+    /// Construct an error with a stable code and the invalid-input exit status.
     #[must_use]
     pub fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
+            exit_status: 2,
+        }
+    }
+
+    /// Construct a local policy rejection with authorization-denied exit status.
+    #[must_use]
+    pub fn policy_unsupported(message: impl Into<String>) -> Self {
+        Self {
+            code: LOCAL_POLICY_UNSUPPORTED,
+            message: message.into(),
+            exit_status: 10,
         }
     }
 
@@ -506,10 +630,10 @@ impl CliError {
         &self.message
     }
 
-    /// Return the CLI invalid-input exit status.
+    /// Return the CLI exit status for this validation error.
     #[must_use]
     pub const fn exit_code(&self) -> i32 {
-        2
+        self.exit_status
     }
 }
 
@@ -654,7 +778,7 @@ pub fn normalize(cli: Cli) -> Result<ParsedInvocation, CliError> {
         no_color,
     };
 
-    let action = match action {
+    let (action, signaling) = match action {
         ActionCommand::Login(args) => {
             let user = validate_matrix_id(&args.user)?;
             let homeserver = args
@@ -662,60 +786,103 @@ pub fn normalize(cli: Cli) -> Result<ParsedInvocation, CliError> {
                 .as_deref()
                 .map(validate_homeserver_url)
                 .transpose()?;
-            Action::Login(LoginSpec {
-                user,
-                homeserver,
-                strict_isolation: args.strict_isolation,
-            })
+            (
+                Action::Login(LoginSpec {
+                    user,
+                    homeserver,
+                    strict_isolation: args.strict_isolation,
+                }),
+                SignalingConfig::matrix(),
+            )
         }
-        ActionCommand::Devices => Action::Devices,
-        ActionCommand::Trust(args) => Action::Trust {
-            device: validate_opaque_id(&args.device, "device ID")?,
-        },
-        ActionCommand::Revoke(args) => Action::Revoke {
-            device: validate_opaque_id(&args.device, "device ID")?,
-        },
-        ActionCommand::Verify(args) => Action::Verify {
-            device: validate_opaque_id(&args.device, "device ID")?,
-        },
-        ActionCommand::Discover(args) => Action::Discover(normalize_discover(args)?),
-        ActionCommand::Listen(args) => Action::Listen(normalize_listen(args)?),
-        ActionCommand::Connect(args) => Action::Connect(normalize_connect(args)?),
-        ActionCommand::Status => Action::Status,
-        ActionCommand::Stop(args) => Action::Stop {
-            selector: normalize_stop(args)?,
-        },
-        ActionCommand::Daemon => Action::Daemon,
-        ActionCommand::Logout => Action::Logout,
-        ActionCommand::Doctor(args) => Action::Doctor {
-            network: args.network,
-        },
-        ActionCommand::Completions(args) => Action::Completions {
-            shell: convert_shell(args.shell),
-        },
-        ActionCommand::Approver(args) => Action::Approver(match args.command {
-            ApproverCommand::Add(args) => ApproverAction::Add {
+        ActionCommand::Devices => (Action::Devices, SignalingConfig::matrix()),
+        ActionCommand::Trust(args) => (
+            Action::Trust {
                 device: validate_opaque_id(&args.device, "device ID")?,
             },
-            ApproverCommand::List => ApproverAction::List,
-            ApproverCommand::Remove(args) => ApproverAction::Remove {
+            SignalingConfig::matrix(),
+        ),
+        ActionCommand::Revoke(args) => (
+            Action::Revoke {
                 device: validate_opaque_id(&args.device, "device ID")?,
             },
-        }),
-        ActionCommand::RequestAccess(args) => Action::RequestAccess {
-            device: validate_opaque_id(&args.device, "device ID")?,
-        },
-        ActionCommand::Approvals => Action::Approvals,
-        ActionCommand::Approve(args) => Action::Approve {
-            request: validate_opaque_id(&args.request, "request ID")?,
-        },
-        ActionCommand::Deny(args) => Action::Deny {
-            request: validate_opaque_id(&args.request, "request ID")?,
-        },
+            SignalingConfig::matrix(),
+        ),
+        ActionCommand::Verify(args) => (
+            Action::Verify {
+                device: validate_opaque_id(&args.device, "device ID")?,
+            },
+            SignalingConfig::matrix(),
+        ),
+        ActionCommand::Discover(args) => {
+            let (spec, signaling) = normalize_discover(args)?;
+            (Action::Discover(spec), signaling)
+        }
+        ActionCommand::Listen(args) => {
+            let (job, signaling) = normalize_listen(args)?;
+            (Action::Listen(job), signaling)
+        }
+        ActionCommand::Connect(args) => {
+            let (job, signaling) = normalize_connect(args)?;
+            (Action::Connect(job), signaling)
+        }
+        ActionCommand::Status => (Action::Status, SignalingConfig::matrix()),
+        ActionCommand::Stop(args) => (
+            Action::Stop {
+                selector: normalize_stop(args)?,
+            },
+            SignalingConfig::matrix(),
+        ),
+        ActionCommand::Daemon => (Action::Daemon, SignalingConfig::matrix()),
+        ActionCommand::Logout => (Action::Logout, SignalingConfig::matrix()),
+        ActionCommand::Doctor(args) => (
+            Action::Doctor {
+                network: args.network,
+            },
+            SignalingConfig::matrix(),
+        ),
+        ActionCommand::Completions(args) => (
+            Action::Completions {
+                shell: convert_shell(args.shell),
+            },
+            SignalingConfig::matrix(),
+        ),
+        ActionCommand::Approver(args) => {
+            let action = match args.command {
+                ApproverCommand::Add(args) => ApproverAction::Add {
+                    device: validate_opaque_id(&args.device, "device ID")?,
+                },
+                ApproverCommand::List => ApproverAction::List,
+                ApproverCommand::Remove(args) => ApproverAction::Remove {
+                    device: validate_opaque_id(&args.device, "device ID")?,
+                },
+            };
+            (Action::Approver(action), SignalingConfig::matrix())
+        }
+        ActionCommand::RequestAccess(args) => (
+            Action::RequestAccess {
+                device: validate_opaque_id(&args.device, "device ID")?,
+            },
+            SignalingConfig::matrix(),
+        ),
+        ActionCommand::Approvals => (Action::Approvals, SignalingConfig::matrix()),
+        ActionCommand::Approve(args) => (
+            Action::Approve {
+                request: validate_opaque_id(&args.request, "request ID")?,
+            },
+            SignalingConfig::matrix(),
+        ),
+        ActionCommand::Deny(args) => (
+            Action::Deny {
+                request: validate_opaque_id(&args.request, "request ID")?,
+            },
+            SignalingConfig::matrix(),
+        ),
     };
 
     Ok(ParsedInvocation {
         action,
+        signaling,
         config,
         profile,
         profile_explicit,
@@ -723,8 +890,21 @@ pub fn normalize(cli: Cli) -> Result<ParsedInvocation, CliError> {
     })
 }
 
-fn normalize_discover(args: DiscoverArgs) -> Result<DiscoverSpec, CliError> {
-    let name = match (args.name_pos.as_deref(), args.name_opt.as_deref()) {
+fn normalize_discover(args: DiscoverArgs) -> Result<(DiscoverSpec, SignalingConfig), CliError> {
+    let DiscoverArgs {
+        name_pos,
+        name_opt,
+        discovery_timeout,
+        signaling,
+        signal_bind,
+        peer,
+        signal_interface,
+        signal_port,
+        ice_interface,
+        identity_dir,
+        startup_timeout,
+    } = args;
+    let name = match (name_pos.as_deref(), name_opt.as_deref()) {
         (Some(_), Some(_)) => {
             return Err(CliError::new(
                 INVALID_ARGUMENT,
@@ -734,27 +914,81 @@ fn normalize_discover(args: DiscoverArgs) -> Result<DiscoverSpec, CliError> {
         (Some(name), None) | (None, Some(name)) => Some(ServiceName::new(name)?),
         (None, None) => None,
     };
+    let signaling = normalize_signaling(
+        signaling,
+        signal_bind,
+        peer,
+        signal_interface,
+        signal_port,
+        ice_interface,
+        identity_dir,
+        startup_timeout,
+        SignalingRole::Discover,
+    )?;
+    if signaling.is_local() {
+        if name.is_none() {
+            return Err(CliError::new(
+                INVALID_ARGUMENT,
+                "local `discover` requires an exact service name",
+            ));
+        }
+        if discovery_timeout.is_some() {
+            return Err(CliError::new(
+                INVALID_ARGUMENT,
+                "`--discovery-timeout` is only valid for Matrix discovery; use `--startup-timeout` for local signaling",
+            ));
+        }
+    }
     let (discovery_timeout, discovery_timeout_explicit) = parse_duration_or_default(
-        args.discovery_timeout.as_deref(),
+        discovery_timeout.as_deref(),
         "--discovery-timeout",
         DEFAULT_DISCOVERY_TIMEOUT_MS,
         false,
     )?;
-    Ok(DiscoverSpec {
-        name,
-        discovery_timeout,
-        discovery_timeout_explicit,
-    })
+    Ok((
+        DiscoverSpec {
+            name,
+            discovery_timeout,
+            discovery_timeout_explicit,
+        },
+        signaling,
+    ))
 }
 
-fn normalize_listen(args: ListenArgs) -> Result<ListenerJob, CliError> {
-    if args.legacy.is_some() {
+fn normalize_listen(args: ListenArgs) -> Result<(ListenerJob, SignalingConfig), CliError> {
+    let ListenArgs {
+        name_pos,
+        name_opt,
+        legacy,
+        port,
+        target,
+        multi,
+        exclusive,
+        max_clients,
+        heartbeat,
+        timeout,
+        handshake_timeout,
+        stun,
+        no_stun,
+        turn,
+        relay_only,
+        ipv4,
+        ipv6,
+        signaling,
+        signal_bind,
+        peer,
+        signal_interface,
+        signal_port,
+        ice_interface,
+        identity_dir,
+        startup_timeout,
+    } = args;
+    if legacy.is_some() {
         return Err(legacy_syntax_error("listen"));
     }
-    let name =
-        require_exactly_one_name(args.name_pos.as_deref(), args.name_opt.as_deref(), "listen")?;
+    let name = require_exactly_one_name(name_pos.as_deref(), name_opt.as_deref(), "listen")?;
 
-    let target = match (args.target.as_deref(), args.port.as_deref()) {
+    let target = match (target.as_deref(), port.as_deref()) {
         (Some(_), Some(_)) => {
             return Err(CliError::new(
                 INVALID_ARGUMENT,
@@ -771,19 +1005,19 @@ fn normalize_listen(args: ListenArgs) -> Result<ListenerJob, CliError> {
         }
     };
 
-    if args.multi && args.exclusive {
+    if multi && exclusive {
         return Err(CliError::new(
             INVALID_ARGUMENT,
             "`--multi` and `--exclusive` cannot be used together",
         ));
     }
-    let mode = if args.multi {
+    let mode = if multi {
         ListenerMode::Multi
     } else {
         ListenerMode::Exclusive
     };
-    let mode_explicit = args.multi || args.exclusive;
-    let max_clients = match args.max_clients.as_deref() {
+    let mode_explicit = multi || exclusive;
+    let max_clients = match max_clients.as_deref() {
         Some(raw) => {
             if mode != ListenerMode::Multi {
                 return Err(CliError::new(
@@ -800,87 +1034,116 @@ fn normalize_listen(args: ListenArgs) -> Result<ListenerJob, CliError> {
     };
 
     let (heartbeat, heartbeat_explicit) = parse_duration_or_default(
-        args.heartbeat.as_deref(),
+        heartbeat.as_deref(),
         "--heartbeat",
         DEFAULT_HEARTBEAT_MS,
         false,
     )?;
-    let (timeout, timeout_explicit) = parse_duration_or_default(
-        args.timeout.as_deref(),
-        "--timeout",
-        DEFAULT_TIMEOUT_MS,
-        false,
-    )?;
+    let (timeout, timeout_explicit) =
+        parse_duration_or_default(timeout.as_deref(), "--timeout", DEFAULT_TIMEOUT_MS, false)?;
     let (handshake_timeout, handshake_timeout_explicit) = parse_duration_or_default(
-        args.handshake_timeout.as_deref(),
+        handshake_timeout.as_deref(),
         "--handshake-timeout",
         DEFAULT_HANDSHAKE_TIMEOUT_MS,
         false,
     )?;
     validate_timeout(timeout, heartbeat)?;
 
-    let ice = normalize_ice_policy(
-        args.stun,
-        args.no_stun,
-        args.turn,
-        args.relay_only,
-        args.ipv4,
-        args.ipv6,
+    let signaling = normalize_signaling(
+        signaling,
+        signal_bind,
+        peer,
+        signal_interface,
+        signal_port,
+        ice_interface,
+        identity_dir,
+        startup_timeout,
+        SignalingRole::Listen,
     )?;
+    let ice = if signaling.is_local() {
+        normalize_local_ice_policy(stun, no_stun, turn, relay_only, ipv4, ipv6)?
+    } else {
+        normalize_ice_policy(stun, no_stun, turn, relay_only, ipv4, ipv6)?
+    };
 
-    Ok(ListenerJob {
-        name,
-        target,
-        mode,
-        max_clients,
-        mode_explicit,
-        heartbeat,
-        heartbeat_explicit,
-        timeout,
-        timeout_explicit,
-        handshake_timeout,
-        handshake_timeout_explicit,
-        ice,
-    })
+    Ok((
+        ListenerJob {
+            name,
+            target,
+            mode,
+            max_clients,
+            mode_explicit,
+            heartbeat,
+            heartbeat_explicit,
+            timeout,
+            timeout_explicit,
+            handshake_timeout,
+            handshake_timeout_explicit,
+            ice,
+        },
+        signaling,
+    ))
 }
 
-fn normalize_connect(args: ConnectArgs) -> Result<ConnectJob, CliError> {
-    if args.legacy.is_some() {
+fn normalize_connect(args: ConnectArgs) -> Result<(ConnectJob, SignalingConfig), CliError> {
+    let ConnectArgs {
+        name_pos,
+        name_opt,
+        legacy,
+        port,
+        bind,
+        interface,
+        allow_from: allow_from_raw,
+        device: device_raw,
+        wait,
+        no_wait,
+        discovery_timeout,
+        stun,
+        no_stun,
+        turn,
+        relay_only,
+        ipv4,
+        ipv6,
+        signaling,
+        signal_bind,
+        peer,
+        signal_interface,
+        signal_port,
+        ice_interface,
+        identity_dir,
+        startup_timeout,
+    } = args;
+    if legacy.is_some() {
         return Err(legacy_syntax_error("connect"));
     }
-    let name = require_exactly_one_name(
-        args.name_pos.as_deref(),
-        args.name_opt.as_deref(),
-        "connect",
-    )?;
+    let name = require_exactly_one_name(name_pos.as_deref(), name_opt.as_deref(), "connect")?;
 
-    if args.bind.is_some() && args.interface.is_some() {
+    if bind.is_some() && interface.is_some() {
         return Err(CliError::new(
             INVALID_ARGUMENT,
             "`--bind` and `--interface` cannot be used together",
         ));
     }
-    if args.bind.is_some() && args.port.is_some() {
+    if bind.is_some() && port.is_some() {
         return Err(CliError::new(
             INVALID_ARGUMENT,
             "`--bind` already includes a port and conflicts with `-p/--port`",
         ));
     }
 
-    let allow_from = args
-        .allow_from
+    let allow_from = allow_from_raw
         .iter()
         .map(|raw| parse_source_prefix(raw))
         .collect::<Result<Vec<_>, _>>()?;
 
-    let (bind, bind_is_ipv4, bind_is_loopback) = if let Some(raw_bind) = args.bind.as_deref() {
+    let (bind_spec, bind_is_ipv4, bind_is_loopback) = if let Some(raw_bind) = bind.as_deref() {
         let parsed = parse_bind(raw_bind)?;
         (parsed.spec, parsed.is_ipv4, parsed.is_loopback)
-    } else if let Some(raw_iface) = args.interface.as_deref() {
+    } else if let Some(raw_iface) = interface.as_deref() {
         let iface = validate_interface(raw_iface)?;
-        let port = args.port.as_deref().map(parse_port).transpose()?;
+        let port = port.as_deref().map(parse_port).transpose()?;
         (BindSpec::Interface { name: iface, port }, true, false)
-    } else if let Some(raw_port) = args.port.as_deref() {
+    } else if let Some(raw_port) = port.as_deref() {
         let port = parse_port(raw_port)?;
         (BindSpec::Loopback { port: Some(port) }, true, true)
     } else {
@@ -914,51 +1177,414 @@ fn normalize_connect(args: ConnectArgs) -> Result<ConnectJob, CliError> {
         }
     }
 
-    let device = args
-        .device
+    let device = device_raw
         .as_deref()
         .map(|raw| validate_opaque_id(raw, "device ID"))
         .transpose()?;
 
-    if args.no_wait && args.wait.is_some() {
+    if no_wait && wait.is_some() {
         return Err(CliError::new(
             INVALID_ARGUMENT,
             "`--wait` and `--no-wait` cannot be used together",
         ));
     }
-    let (wait, wait_explicit) = if args.no_wait {
+    let (wait, wait_explicit) = if no_wait {
         (DurationMs::from_millis(0), true)
     } else {
-        parse_duration_or_default(args.wait.as_deref(), "--wait", DEFAULT_WAIT_MS, true)?
+        parse_duration_or_default(wait.as_deref(), "--wait", DEFAULT_WAIT_MS, true)?
     };
 
     let (discovery_timeout, discovery_timeout_explicit) = parse_duration_or_default(
-        args.discovery_timeout.as_deref(),
+        discovery_timeout.as_deref(),
         "--discovery-timeout",
         DEFAULT_DISCOVERY_TIMEOUT_MS,
         false,
     )?;
 
-    let ice = normalize_ice_policy(
-        args.stun,
-        args.no_stun,
-        args.turn,
-        args.relay_only,
-        args.ipv4,
-        args.ipv6,
+    let signaling = normalize_signaling(
+        signaling,
+        signal_bind,
+        peer,
+        signal_interface,
+        signal_port,
+        ice_interface,
+        identity_dir,
+        startup_timeout,
+        SignalingRole::Connect,
     )?;
+    if signaling.is_local() && device.is_some() {
+        return Err(CliError::policy_unsupported(
+            "local signaling does not use Matrix device trust; remove `--device`",
+        ));
+    }
+    let ice = if signaling.is_local() {
+        normalize_local_ice_policy(stun, no_stun, turn, relay_only, ipv4, ipv6)?
+    } else {
+        normalize_ice_policy(stun, no_stun, turn, relay_only, ipv4, ipv6)?
+    };
 
-    Ok(ConnectJob {
-        name,
-        bind,
-        allow_from,
-        device,
-        wait,
-        wait_explicit,
-        discovery_timeout,
-        discovery_timeout_explicit,
-        ice,
+    Ok((
+        ConnectJob {
+            name,
+            bind: bind_spec,
+            allow_from,
+            device,
+            wait,
+            wait_explicit,
+            discovery_timeout,
+            discovery_timeout_explicit,
+            ice,
+        },
+        signaling,
+    ))
+}
+
+fn normalize_local_ice_policy(
+    stun_raw: Vec<String>,
+    _no_stun: bool,
+    turn_raw: Option<TurnModeArg>,
+    relay_only: bool,
+    ipv4: bool,
+    ipv6: bool,
+) -> Result<IcePolicy, CliError> {
+    if ipv4 && ipv6 {
+        return Err(CliError::new(
+            INVALID_ARGUMENT,
+            "`-4/--ipv4` and `-6/--ipv6` cannot be used together",
+        ));
+    }
+    if relay_only {
+        return Err(CliError::policy_unsupported(
+            "local signaling rejects `--relay-only`",
+        ));
+    }
+    if !stun_raw.is_empty() {
+        return Err(CliError::policy_unsupported(
+            "local signaling rejects explicit `--stun` URIs; local modes use host ICE only",
+        ));
+    }
+    if matches!(turn_raw, Some(TurnModeArg::Matrix)) {
+        return Err(CliError::policy_unsupported(
+            "local signaling requires `--turn off`",
+        ));
+    }
+    let family = if ipv4 {
+        IceFamily::Ipv4
+    } else if ipv6 {
+        IceFamily::Ipv6
+    } else {
+        IceFamily::Auto
+    };
+    Ok(IcePolicy {
+        stun: Vec::new(),
+        stun_explicit: true,
+        turn: TurnMode::Off,
+        turn_explicit: true,
+        relay_only: false,
+        family,
+        family_explicit: ipv4 || ipv6,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn normalize_signaling(
+    mode: Option<SignalingModeArg>,
+    signal_bind: Option<String>,
+    peer: Option<String>,
+    signal_interface: Option<String>,
+    signal_port: Option<String>,
+    ice_interface: Option<String>,
+    identity_dir: Option<String>,
+    startup_timeout: Option<String>,
+    role: SignalingRole,
+) -> Result<SignalingConfig, CliError> {
+    let mode = mode
+        .map(convert_signaling_mode)
+        .unwrap_or(SignalingMode::Matrix);
+    if mode == SignalingMode::Matrix {
+        let local_option = [
+            ("--signal-bind", signal_bind.is_some()),
+            ("--peer", peer.is_some()),
+            ("--signal-interface", signal_interface.is_some()),
+            ("--signal-port", signal_port.is_some()),
+            ("--ice-interface", ice_interface.is_some()),
+            ("--identity-dir", identity_dir.is_some()),
+            ("--startup-timeout", startup_timeout.is_some()),
+        ]
+        .into_iter()
+        .find_map(|(name, present)| present.then_some(name));
+        if let Some(option) = local_option {
+            return Err(CliError::new(
+                INVALID_ARGUMENT,
+                format!("`{option}` is only valid with `--signaling direct` or `--signaling mdns`"),
+            ));
+        }
+        return Ok(SignalingConfig::matrix());
+    }
+
+    if role != SignalingRole::Listen && signal_bind.is_some() {
+        return Err(CliError::new(
+            INVALID_ARGUMENT,
+            "`--signal-bind` is only valid for a direct listener",
+        ));
+    }
+    if role == SignalingRole::Listen && peer.is_some() {
+        return Err(CliError::new(
+            INVALID_ARGUMENT,
+            "`--peer` is only valid for direct connect or discover",
+        ));
+    }
+    let m_dns_listener_port = mode == SignalingMode::Mdns && role == SignalingRole::Listen;
+    if signal_port.is_some() && !m_dns_listener_port {
+        return Err(CliError::new(
+            INVALID_ARGUMENT,
+            "`--signal-port` is only valid for an mDNS listener",
+        ));
+    }
+
+    let signal_bind = match mode {
+        SignalingMode::Direct if role == SignalingRole::Listen => {
+            let raw = signal_bind.as_deref().ok_or_else(|| {
+                CliError::new(
+                    INVALID_ARGUMENT,
+                    "`--signal-bind IP:PORT` is required for a direct listener",
+                )
+            })?;
+            Some(parse_signal_bind(raw)?)
+        }
+        SignalingMode::Direct => None,
+        SignalingMode::Mdns => {
+            if signal_bind.is_some() {
+                return Err(CliError::new(
+                    INVALID_ARGUMENT,
+                    "`--signal-bind` is only valid for a direct listener",
+                ));
+            }
+            None
+        }
+        SignalingMode::Matrix => unreachable!("matrix returned above"),
+    };
+
+    let peer = match mode {
+        SignalingMode::Direct if role != SignalingRole::Listen => {
+            let raw = peer.as_deref().ok_or_else(|| {
+                CliError::new(
+                    INVALID_ARGUMENT,
+                    "`--peer IP:PORT` is required for direct connect or discover",
+                )
+            })?;
+            Some(parse_signal_peer(raw)?)
+        }
+        SignalingMode::Direct => None,
+        SignalingMode::Mdns => {
+            if peer.is_some() {
+                return Err(CliError::new(
+                    INVALID_ARGUMENT,
+                    "`--peer` is only valid for direct connect or discover",
+                ));
+            }
+            None
+        }
+        SignalingMode::Matrix => unreachable!("matrix returned above"),
+    };
+
+    let signal_interface = match mode {
+        SignalingMode::Mdns => {
+            let raw = signal_interface.as_deref().ok_or_else(|| {
+                CliError::new(
+                    INVALID_ARGUMENT,
+                    "`--signal-interface IFNAME` is required for mDNS signaling",
+                )
+            })?;
+            Some(validate_interface(raw)?)
+        }
+        SignalingMode::Direct => {
+            if signal_interface.is_some() {
+                return Err(CliError::new(
+                    INVALID_ARGUMENT,
+                    "`--signal-interface` is only valid with `--signaling mdns`",
+                ));
+            }
+            None
+        }
+        SignalingMode::Matrix => unreachable!("matrix returned above"),
+    };
+
+    let signal_port = if m_dns_listener_port {
+        match signal_port.as_deref() {
+            Some(raw) => Some(parse_port_allow_zero(raw, "mDNS signal port")?),
+            None => Some(0),
+        }
+    } else {
+        None
+    };
+
+    let ice_interface = ice_interface
+        .as_deref()
+        .map(validate_interface)
+        .transpose()?;
+
+    let identity_dir = identity_dir
+        .as_deref()
+        .map(validate_identity_dir)
+        .transpose()?
+        .ok_or_else(|| {
+            CliError::new(
+                INVALID_ARGUMENT,
+                "`--identity-dir DIR` is required for direct or mdns signaling",
+            )
+        })?;
+
+    let startup_timeout = match role {
+        SignalingRole::Listen => {
+            if startup_timeout.is_some() {
+                return Err(CliError::new(
+                    INVALID_ARGUMENT,
+                    "`--startup-timeout` is only valid for local connect or discover",
+                ));
+            }
+            None
+        }
+        SignalingRole::Connect | SignalingRole::Discover => {
+            Some(match startup_timeout.as_deref() {
+                Some(raw) => {
+                    let timeout = parse_duration(raw, "--startup-timeout", false)?;
+                    validate_startup_timeout(timeout)?;
+                    timeout
+                }
+                None => DurationMs::from_millis(DEFAULT_STARTUP_TIMEOUT_MS),
+            })
+        }
+    };
+
+    Ok(SignalingConfig {
+        mode,
+        signal_bind,
+        peer,
+        signal_interface,
+        signal_port,
+        ice_interface,
+        identity_dir: Some(identity_dir),
+        startup_timeout,
+    })
+}
+
+fn validate_startup_timeout(timeout: DurationMs) -> Result<(), CliError> {
+    let ms = timeout.as_millis();
+    if !(MIN_STARTUP_TIMEOUT_MS..=MAX_STARTUP_TIMEOUT_MS).contains(&ms) {
+        return Err(CliError::new(
+            INVALID_DURATION,
+            format!(
+                "`--startup-timeout` must be between {MIN_STARTUP_TIMEOUT_MS}ms and {MAX_STARTUP_TIMEOUT_MS}ms"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_identity_dir(raw: &str) -> Result<String, CliError> {
+    if raw.is_empty()
+        || raw.len() > MAX_IDENTITY_DIR_BYTES
+        || raw.chars().any(|ch| ch == '\0' || ch.is_control())
+        || raw.trim() != raw
+    {
+        return Err(CliError::new(
+            INVALID_ARGUMENT,
+            "`--identity-dir` must be a non-empty directory path of at most 4096 bytes without control characters or surrounding whitespace",
+        ));
+    }
+    Ok(raw.to_owned())
+}
+
+fn parse_signal_bind(raw: &str) -> Result<String, CliError> {
+    let (host, port) = parse_host_and_port(raw, true, false, "signal bind", true)?;
+    let port = port.ok_or_else(|| {
+        CliError::new(
+            INVALID_ENDPOINT,
+            format!("signal bind {raw:?} requires an explicit :PORT"),
+        )
+    })?;
+    if port == 0 {
+        return Err(CliError::new(
+            INVALID_SPEC,
+            "signal bind port 0 is reserved for the daemon test harness and is not accepted by the production CLI; use an explicit nonzero port",
+        ));
+    }
+    let ip = match host {
+        ParsedHost::Ip(ip) => normalize_ip(ip),
+        ParsedHost::Dns(_) => {
+            return Err(CliError::new(
+                INVALID_ENDPOINT,
+                format!("signal bind {raw:?} requires a numeric IP address, not a host name"),
+            ));
+        }
+    };
+    if !application_ip_is_permitted(ip) {
+        return Err(CliError::new(
+            INVALID_ENDPOINT,
+            format!(
+                "signal bind address {ip} is not permitted; use a loopback or private RFC 1918 / IPv6 unique-local address (wildcards, multicast, broadcast and public addresses are rejected)"
+            ),
+        ));
+    }
+    Ok(format_socket_text(ip, port))
+}
+
+fn parse_signal_peer(raw: &str) -> Result<String, CliError> {
+    let (host, port) = parse_host_and_port(raw, true, false, "peer endpoint", false)?;
+    let port = port.ok_or_else(|| {
+        CliError::new(
+            INVALID_ENDPOINT,
+            format!("peer endpoint {raw:?} requires an explicit :PORT"),
+        )
+    })?;
+    let ip = match host {
+        ParsedHost::Ip(ip) => normalize_ip(ip),
+        ParsedHost::Dns(_) => {
+            return Err(CliError::new(
+                INVALID_ENDPOINT,
+                format!("peer endpoint {raw:?} requires a numeric IP address, not a host name"),
+            ));
+        }
+    };
+    if !application_ip_is_permitted(ip) {
+        return Err(CliError::new(
+            INVALID_ENDPOINT,
+            format!(
+                "peer endpoint address {ip} is not permitted; use a loopback or private RFC 1918 / IPv6 unique-local unicast address (wildcards, multicast, broadcast and public addresses are rejected)"
+            ),
+        ));
+    }
+    Ok(format_socket_text(ip, port))
+}
+
+fn format_socket_text(ip: IpAddr, port: u16) -> String {
+    match ip {
+        IpAddr::V6(addr) => format!("[{addr}]:{port}"),
+        IpAddr::V4(addr) => format!("{addr}:{port}"),
+    }
+}
+
+fn parse_port_allow_zero(raw: &str, what: &str) -> Result<u16, CliError> {
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(CliError::new(
+            INVALID_ENDPOINT,
+            format!("{what} {raw:?} must be a decimal integer in 0..=65535"),
+        ));
+    }
+    let value: u32 = raw.parse().map_err(|_| {
+        CliError::new(
+            INVALID_ENDPOINT,
+            format!("{what} {raw:?} must be a decimal integer in 0..=65535"),
+        )
+    })?;
+    if value > 65535 {
+        return Err(CliError::new(
+            INVALID_ENDPOINT,
+            format!("{what} {raw:?} must be a decimal integer in 0..=65535"),
+        ));
+    }
+    Ok(value as u16)
 }
 
 fn normalize_ice_policy(
@@ -1142,7 +1768,7 @@ fn validate_matrix_id(raw: &str) -> Result<String, CliError> {
     {
         return Err(invalid());
     }
-    parse_host_and_port(server, false, true, "Matrix server name").map_err(|error| {
+    parse_host_and_port(server, false, true, "Matrix server name", false).map_err(|error| {
         CliError::new(
             INVALID_ARGUMENT,
             format!("{}: {}", invalid(), error.message()),
@@ -1179,7 +1805,7 @@ fn validate_homeserver_url(raw: &str) -> Result<String, CliError> {
             "missing host or embedded credentials are not allowed",
         ));
     }
-    parse_host_and_port(authority, false, true, "homeserver URL").map_err(|error| {
+    parse_host_and_port(authority, false, true, "homeserver URL", false).map_err(|error| {
         CliError::new(
             INVALID_ARGUMENT,
             format!("{}: {}", invalid("bad authority"), error.message()),
@@ -1232,23 +1858,24 @@ fn convert_shell(value: ShellArg) -> Shell {
 }
 
 fn parse_port(raw: &str) -> Result<u16, CliError> {
-    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(CliError::new(
-            INVALID_ENDPOINT,
-            format!("port {raw:?} must be a decimal integer in 1..=65535"),
-        ));
-    }
-    let value: u32 = raw.parse().map_err(|_| {
+    parse_port_with(raw, false)
+}
+
+fn parse_port_with(raw: &str, allow_zero: bool) -> Result<u16, CliError> {
+    let range = if allow_zero { "0..=65535" } else { "1..=65535" };
+    let invalid = || {
         CliError::new(
             INVALID_ENDPOINT,
-            format!("port {raw:?} must be a decimal integer in 1..=65535"),
+            format!("port {raw:?} must be a decimal integer in {range}"),
         )
-    })?;
-    if !(1..=65535).contains(&value) {
-        return Err(CliError::new(
-            INVALID_ENDPOINT,
-            format!("port {raw:?} must be a decimal integer in 1..=65535"),
-        ));
+    };
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    let value: u32 = raw.parse().map_err(|_| invalid())?;
+    let minimum = if allow_zero { 0 } else { 1 };
+    if !(minimum..=65535).contains(&value) {
+        return Err(invalid());
     }
     Ok(value as u16)
 }
@@ -1390,6 +2017,7 @@ fn parse_host_and_port(
     require_port: bool,
     allow_dns: bool,
     context: &str,
+    allow_zero_port: bool,
 ) -> Result<(ParsedHost, Option<u16>), CliError> {
     if raw.is_empty() {
         return Err(CliError::new(
@@ -1466,7 +2094,7 @@ fn parse_host_and_port(
                 format!("{context} {raw:?} has an invalid port after the bracketed IPv6 address"),
             ));
         }
-        let port = parse_port(port_part)?;
+        let port = parse_port_with(port_part, allow_zero_port)?;
         return Ok((host, Some(port)));
     }
 
@@ -1516,7 +2144,7 @@ fn parse_host_and_port(
                     format!("{context} {raw:?} is missing a port after ':'"),
                 ));
             }
-            Some(parse_port(port)?)
+            Some(parse_port_with(port, allow_zero_port)?)
         }
         None => None,
     };
@@ -1626,7 +2254,7 @@ fn validate_dns_name(host: &str) -> Result<(), &'static str> {
 }
 
 fn parse_target(raw: &str) -> Result<TargetEndpoint, CliError> {
-    let (host, port) = parse_host_and_port(raw, true, true, "target")?;
+    let (host, port) = parse_host_and_port(raw, true, true, "target", false)?;
     let port = port.ok_or_else(|| {
         CliError::new(
             INVALID_ENDPOINT,
@@ -1654,7 +2282,7 @@ fn parse_target(raw: &str) -> Result<TargetEndpoint, CliError> {
 }
 
 fn parse_bind(raw: &str) -> Result<ParsedBind, CliError> {
-    let (host, port) = parse_host_and_port(raw, true, false, "bind")?;
+    let (host, port) = parse_host_and_port(raw, true, false, "bind", false)?;
     let port = port.ok_or_else(|| {
         CliError::new(
             INVALID_ENDPOINT,
@@ -1874,12 +2502,13 @@ pub(crate) fn parse_stun_uri(raw: &str) -> Result<StunEndpoint, CliError> {
     if rest.is_empty() {
         return Err(invalid("missing host and port"));
     }
-    let (host, port) = parse_host_and_port(rest, true, true, "STUN URI").map_err(|error| {
-        CliError::new(
-            INVALID_ENDPOINT,
-            format!("{}: {}", invalid("bad host or port"), error.message()),
-        )
-    })?;
+    let (host, port) =
+        parse_host_and_port(rest, true, true, "STUN URI", false).map_err(|error| {
+            CliError::new(
+                INVALID_ENDPOINT,
+                format!("{}: {}", invalid("bad host or port"), error.message()),
+            )
+        })?;
     let port = port.ok_or_else(|| invalid("missing port"))?;
     let port = NonZeroU16::new(port).ok_or_else(|| invalid("port must be in 1..=65535"))?;
     let host = match host {

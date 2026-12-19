@@ -341,3 +341,221 @@ jobs:
       - name: Check fuzz harness dependency policy
         working-directory: fuzz
         run: cargo deny check
+
+  local-signaling-off:
+    name: Local signaling (feature-off)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
+      - name: Build feature-off mxcat binary
+        run: cargo build -p mxcat-cli --locked --offline --bin mxcat
+      - name: Run fixture, A1 and feature-off rejection checks
+        run: |
+          bash scripts/local-signaling-matrix.sh --suite feature-off \
+            --bin-off target/debug/mxcat \
+            --feature-set "default-features (local-signaling off)" \
+            --out "$RUNNER_TEMP/local-signaling-off.json"
+      - name: Test local signaling crates with feature off
+        run: cargo test -p mxcat-core -p mxcat-protocol -p mxcat-local -p mxcat-rtc --locked --offline
+      - name: Record local signaling summary
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/local-signaling-off.json" ]; then
+            python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); print("Local signaling feature-off:", d["summary"])' \
+              "$RUNNER_TEMP/local-signaling-off.json" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  local-signaling-on:
+    name: Local signaling (feature-on, direct loopback)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
+      - name: Detect local-signaling feature
+        id: feature
+        run: |
+          if grep -Eq '^[[:space:]]*local-signaling[[:space:]]*=' crates/mxcat-cli/Cargo.toml; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+            echo "local-signaling feature is present in crates/mxcat-cli/Cargo.toml"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            message="SKIP: local-signaling feature is not present in crates/mxcat-cli/Cargo.toml at this revision"
+            echo "$message"
+            echo "$message" >> "$GITHUB_STEP_SUMMARY"
+            echo "::notice title=Local signaling feature-on SKIPPED::$message"
+          fi
+      - name: Build and test feature-on CLI
+        if: steps.feature.outputs.present == 'true'
+        run: |
+          cargo build -p mxcat-cli --features local-signaling --locked --offline --bin mxcat
+          cargo test -p mxcat-cli --features local-signaling --locked --offline
+          cargo test -p mxcat-runtime --features local-signaling,webrtc-backend --locked --offline --test local_signaling --test local_signaling_off
+      - name: Run direct loopback test matrix
+        if: steps.feature.outputs.present == 'true'
+        run: |
+          bash scripts/local-signaling-matrix.sh --suite loopback \
+            --bin target/debug/mxcat --require-cli \
+            --feature-set "local-signaling" \
+            --out "$RUNNER_TEMP/local-signaling-on.json"
+      - name: Record local signaling summary
+        if: always() && steps.feature.outputs.present == 'true'
+        run: |
+          if [ -f "$RUNNER_TEMP/local-signaling-on.json" ]; then
+            python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); print("Local signaling feature-on:", d["summary"])' \
+              "$RUNNER_TEMP/local-signaling-on.json" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  local-signaling-mdns:
+    name: Local signaling mDNS smoke (socket-gated)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
+      - name: Test mxcat-local mDNS feature
+        run: cargo test -p mxcat-local --features mdns --locked --offline
+      - name: Detect local-signaling feature
+        id: feature
+        run: |
+          if grep -Eq '^[[:space:]]*local-signaling[[:space:]]*=' crates/mxcat-cli/Cargo.toml; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            message="SKIP: local-signaling feature is not present in crates/mxcat-cli/Cargo.toml at this revision; socket-gated mDNS smoke requires a feature-on build"
+            echo "$message"
+            echo "$message" >> "$GITHUB_STEP_SUMMARY"
+            echo "::notice title=Local signaling mDNS SKIPPED::$message"
+          fi
+      - name: Run socket-gated mDNS matrix
+        if: steps.feature.outputs.present == 'true'
+        run: |
+          cargo build -p mxcat-cli --features local-signaling --locked --offline --bin mxcat
+          bash scripts/local-signaling-matrix.sh --suite mdns \
+            --bin target/debug/mxcat --require-cli \
+            --feature-set "local-signaling+mdns" \
+            --out "$RUNNER_TEMP/local-signaling-mdns.json"
+      - name: Record mDNS preflight and summary
+        if: always()
+        run: |
+          python3 tests/local-signaling/mdns_preflight.py --out "$RUNNER_TEMP/mdns-preflight.json" || true
+          if [ -f "$RUNNER_TEMP/local-signaling-mdns.json" ]; then
+            python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); print("Local signaling mDNS:", d["summary"])' \
+              "$RUNNER_TEMP/local-signaling-mdns.json" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  local-signaling-netns:
+    name: Local signaling Runbook B (isolated namespaces, gated)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install stable Rust toolchain (gated)
+        if: vars.MXCAT_RUN_LOCAL_SIGNALING_NETNS == '1'
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - name: Cache Cargo artifacts (gated)
+        if: vars.MXCAT_RUN_LOCAL_SIGNALING_NETNS == '1'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build feature-on binary when gated (gated)
+        if: vars.MXCAT_RUN_LOCAL_SIGNALING_NETNS == '1'
+        run: |
+          cargo fetch --locked
+          if grep -Eq '^[[:space:]]*local-signaling[[:space:]]*=' crates/mxcat-cli/Cargo.toml; then
+            cargo build -p mxcat-cli --features local-signaling --locked --offline --bin mxcat
+          else
+            echo "::notice title=Local signaling namespace SKIPPED::local-signaling CLI feature is not present"
+          fi
+      - name: Run isolated namespace matrix or explicit skip
+        env:
+          MXCAT_RUN_LOCAL_SIGNALING_NETNS: ${{ vars.MXCAT_RUN_LOCAL_SIGNALING_NETNS }}
+        run: |
+          args=(--suite netns --out "$RUNNER_TEMP/local-signaling-netns.json")
+          if [ "${MXCAT_RUN_LOCAL_SIGNALING_NETNS:-}" = "1" ]; then
+            args+=(--enable-privileged)
+          fi
+          if [ -x target/debug/mxcat ]; then
+            args+=(--bin target/debug/mxcat)
+          fi
+          bash scripts/local-signaling-matrix.sh "${args[@]}"
+          python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); print("Local signaling Runbook B:", d["summary"])' \
+            "$RUNNER_TEMP/local-signaling-netns.json" >> "$GITHUB_STEP_SUMMARY"
+
+  local-signaling-podman:
+    name: Local signaling Runbook C (rootless Podman, gated)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install stable Rust toolchain (gated)
+        if: vars.MXCAT_RUN_LOCAL_SIGNALING_PODMAN == '1'
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - name: Cache Cargo artifacts (gated)
+        if: vars.MXCAT_RUN_LOCAL_SIGNALING_PODMAN == '1'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build feature-on binary when gated (gated)
+        if: vars.MXCAT_RUN_LOCAL_SIGNALING_PODMAN == '1'
+        run: |
+          cargo fetch --locked
+          if grep -Eq '^[[:space:]]*local-signaling[[:space:]]*=' crates/mxcat-cli/Cargo.toml; then
+            cargo build -p mxcat-cli --features local-signaling --locked --offline --bin mxcat
+          else
+            echo "::notice title=Local signaling Podman SKIPPED::local-signaling CLI feature is not present"
+          fi
+      - name: Run rootless Podman matrix or explicit skip
+        env:
+          MXCAT_RUN_LOCAL_SIGNALING_PODMAN: ${{ vars.MXCAT_RUN_LOCAL_SIGNALING_PODMAN }}
+          MXCAT_LOCAL_SIGNALING_TEST_IMAGE: ${{ vars.MXCAT_LOCAL_SIGNALING_TEST_IMAGE }}
+          MXCAT_LOCAL_SIGNALING_TARGET_IMAGE: ${{ vars.MXCAT_LOCAL_SIGNALING_TARGET_IMAGE }}
+        run: |
+          args=(--suite podman --out "$RUNNER_TEMP/local-signaling-podman.json")
+          if [ "${MXCAT_RUN_LOCAL_SIGNALING_PODMAN:-}" = "1" ]; then
+            args+=(--enable-podman)
+          fi
+          if [ -x target/debug/mxcat ]; then
+            args+=(--bin target/debug/mxcat)
+          fi
+          bash scripts/local-signaling-matrix.sh "${args[@]}"
+          python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); print("Local signaling Runbook C:", d["summary"])' \
+            "$RUNNER_TEMP/local-signaling-podman.json" >> "$GITHUB_STEP_SUMMARY"

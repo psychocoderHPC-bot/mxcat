@@ -17,21 +17,25 @@ use std::time::Duration;
 
 use clap::Parser;
 use mxcat_runtime::{
-    ConnectRequest, Daemon, DaemonConfig, EngineHandler, IcePolicyWire, IpFamilyWire, IpcClient,
-    IpcEvent, IpcRequest, IpcResult, ListenerModeWire, LogError, LogLevel as RuntimeLogLevel,
-    LogOptions, ProfileStateStore, RuntimeEngine, SCOPE_WARNING, StateStore, StopSelectorWire,
-    TurnModeWire, UnlockablePassphraseKeyProvider, WirePath, init_logging,
+    ConnectRequest, Daemon, DaemonConfig, EngineHandler, FEATURE_LOCAL_SIGNALING_V1, IcePolicyWire,
+    IpFamilyWire, IpcClient, IpcEvent, IpcRequest, IpcResult, ListenerModeWire,
+    LocalConnectRequest, LocalListenRequest, LocalSignalingSpecWire, LogError,
+    LogLevel as RuntimeLogLevel, LogOptions, ProfilePaths, ProfileStateStore, RuntimeEngine,
+    SCOPE_WARNING, StateStore, StopSelectorWire, TurnModeWire, UnlockablePassphraseKeyProvider,
+    WirePath, init_logging,
 };
 
 use crate::args::Cli;
 use crate::cli::{
     Action, ApproverAction, BindSpec, ConnectJob, IceFamily, IcePolicy, ListenerJob, ListenerMode,
-    LogLevel as CliLogLevel, ServiceName, StopSelector, StunEndpoint, StunHost, StunScheme,
-    TargetEndpoint, TargetHost, TurnMode, normalize,
+    LogLevel as CliLogLevel, ServiceName, SignalingConfig, SignalingMode, StopSelector,
+    StunEndpoint, StunHost, StunScheme, TargetEndpoint, TargetHost, TurnMode, normalize,
 };
 use crate::client::{self, DaemonSpawnOptions};
 use crate::config::{ResolvedSettings, resolve_invocation};
-use crate::output::{EXIT_INTERRUPTED, EXIT_SUCCESS, ErrorEvent, Output, ReadyEvent, ResultEvent};
+use crate::output::{
+    EXIT_INTERRUPTED, EXIT_SUCCESS, ErrorEvent, LocalJobFields, Output, ReadyEvent, ResultEvent,
+};
 use crate::render::{self, CommandOutcome, OutputEvent};
 
 /// Execute the binary using the process arguments and environment.
@@ -79,6 +83,15 @@ where
         }
     };
 
+    if invocation.signaling.is_local() && !cfg!(feature = "local-signaling") {
+        let output = Output::detect(invocation.log.json, invocation.log.no_color);
+        let event = ErrorEvent::new(
+            "LOCAL_SIGNALING_UNSUPPORTED",
+            "local signaling is not enabled in this mxcat build; rebuild with the `local-signaling` Cargo feature",
+        );
+        return write_stderr_error(&output, &event);
+    }
+
     let resolved = match resolve_invocation(&invocation) {
         Ok(resolved) => resolved,
         Err(error) => {
@@ -108,6 +121,7 @@ where
         }
     }
 
+    let signaling = resolved.invocation.signaling.clone();
     let action = resolved.effective_action();
     let settings = resolved.settings;
     if let Action::Completions { shell } = &action {
@@ -141,7 +155,7 @@ where
     runtime.block_on(async move {
         match action {
             Action::Daemon => run_daemon(settings, output).await,
-            action => run_client_action(action, settings, output).await,
+            action => run_client_action(action, settings, signaling, output).await,
         }
     })
 }
@@ -238,7 +252,40 @@ async fn run_daemon(settings: ResolvedSettings, output: Output) -> i32 {
     }
 }
 
-async fn run_client_action(action: Action, settings: ResolvedSettings, output: Output) -> i32 {
+async fn ping_local_capability(
+    client: &mut IpcClient,
+    paths: &ProfilePaths,
+    spawn_options: &DaemonSpawnOptions,
+) -> Result<Vec<String>, mxcat_runtime::IpcError> {
+    let mut ping = client.call(IpcRequest::Ping).await;
+    if matches!(&ping, Err(error) if error.code == "IPC_FAILURE") {
+        // The daemon closes a connection after a protocol/feature rejection.
+        // Reconnect once and re-probe capabilities before any local request.
+        let reconnected = client::connect_or_start_daemon(
+            paths,
+            spawn_options,
+            client::DEFAULT_DAEMON_START_TIMEOUT,
+        )
+        .await?;
+        *client = reconnected;
+        ping = client.call(IpcRequest::Ping).await;
+    }
+    match ping? {
+        IpcResult::Pong {
+            supported_features, ..
+        } => Ok(supported_features),
+        other => Err(mxcat_runtime::IpcError::daemon_failure(format!(
+            "unexpected daemon health response: {other:?}"
+        ))),
+    }
+}
+
+async fn run_client_action(
+    action: Action,
+    settings: ResolvedSettings,
+    signaling: SignalingConfig,
+    output: Output,
+) -> i32 {
     let spawn_options = DaemonSpawnOptions {
         profile: settings.profile.clone(),
         config_path: if settings.config_explicit {
@@ -269,6 +316,28 @@ async fn run_client_action(action: Action, settings: ResolvedSettings, output: O
             return write_stderr_error(&output, &event);
         }
     };
+    let local_mode = signaling.is_local();
+    if local_mode {
+        match ping_local_capability(&mut client, &paths, &spawn_options).await {
+            Ok(supported_features)
+                if supported_features
+                    .iter()
+                    .any(|feature| feature == FEATURE_LOCAL_SIGNALING_V1) => {}
+            Ok(_) => {
+                let event = ErrorEvent::new(
+                    "LOCAL_SIGNALING_UNSUPPORTED",
+                    format!(
+                        "daemon does not advertise the {FEATURE_LOCAL_SIGNALING_V1} capability; rebuild the daemon with the `local-signaling` Cargo feature"
+                    ),
+                );
+                return write_stderr_error(&output, &event);
+            }
+            Err(error) => {
+                let event = render::error_event_from_ipc(&error);
+                return write_stderr_error(&output, &event);
+            }
+        }
+    }
 
     match action {
         Action::Login(spec) => {
@@ -293,20 +362,49 @@ async fn run_client_action(action: Action, settings: ResolvedSettings, output: O
             run_verify(&mut client, device, &output, settings.log.quiet).await
         }
         Action::Discover(spec) => {
-            let request = IpcRequest::Discover {
-                name: spec
+            if local_mode {
+                let name = spec
                     .name
                     .as_ref()
                     .map(ServiceName::as_str)
-                    .map(str::to_owned),
-                discovery_timeout_ms: Some(spec.discovery_timeout.as_millis()),
-            };
-            send_single(&mut client, request, &output).await
+                    .unwrap_or_default()
+                    .to_owned();
+                let request = IpcRequest::LocalDiscover {
+                    name,
+                    signaling: local_signaling_wire(&signaling, LocalWireRole::Discover),
+                };
+                match client.call(request).await {
+                    Ok(result) => emit_outcome(
+                        &output,
+                        render::render_ipc_result_with_signaling(result, Some(&signaling)),
+                    ),
+                    Err(error) => {
+                        let event = render::error_event_from_ipc(&error);
+                        write_stderr_error(&output, &event)
+                    }
+                }
+            } else {
+                let request = IpcRequest::Discover {
+                    name: spec
+                        .name
+                        .as_ref()
+                        .map(ServiceName::as_str)
+                        .map(str::to_owned),
+                    discovery_timeout_ms: Some(spec.discovery_timeout.as_millis()),
+                };
+                send_single(&mut client, request, &output).await
+            }
         }
         Action::Listen(job) => {
             let local_hint = Some(format!("port {}", job.target.port.get()));
-            let request = IpcRequest::Listen {
-                job: listen_request(&job),
+            let request = if local_mode {
+                IpcRequest::LocalListen {
+                    job: local_listen_request(&job, &signaling),
+                }
+            } else {
+                IpcRequest::Listen {
+                    job: listen_request(&job),
+                }
             };
             run_foreground(
                 &mut client,
@@ -315,12 +413,19 @@ async fn run_client_action(action: Action, settings: ResolvedSettings, output: O
                 &output,
                 settings.log.quiet,
                 settings.log.verbose,
+                local_mode.then_some(&signaling),
             )
             .await
         }
         Action::Connect(job) => {
-            let request = IpcRequest::Connect {
-                job: connect_request(&job),
+            let request = if local_mode {
+                IpcRequest::LocalConnect {
+                    job: local_connect_request(&job, &signaling),
+                }
+            } else {
+                IpcRequest::Connect {
+                    job: connect_request(&job),
+                }
             };
             run_foreground(
                 &mut client,
@@ -329,6 +434,7 @@ async fn run_client_action(action: Action, settings: ResolvedSettings, output: O
                 &output,
                 settings.log.quiet,
                 settings.log.verbose,
+                local_mode.then_some(&signaling),
             )
             .await
         }
@@ -900,19 +1006,37 @@ async fn run_foreground(
     output: &Output,
     quiet: bool,
     verbose: u8,
+    signaling: Option<&SignalingConfig>,
 ) -> i32 {
-    let accepted = match start_foreground_job(client, &mut request, |disclosure| {
-        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        async move { client::prompt_network_disclosure(&disclosure.render_text(), cancel).await }
-    })
-    .await
-    {
-        Ok(result) => result,
-        Err(event) => return write_stderr_error(output, &event),
+    let accepted = if signaling.is_some() {
+        // Local signaling jobs never prompt for Matrix store unlock or
+        // STUN/TURN disclosure consent; host-only local ICE needs no consent.
+        match client.call(request.clone()).await {
+            Ok(result) => result,
+            Err(error) => {
+                let event = render::error_event_from_ipc(&error);
+                return write_stderr_error(output, &event);
+            }
+        }
+    } else {
+        match start_foreground_job(client, &mut request, |disclosure| {
+            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            async move { client::prompt_network_disclosure(&disclosure.render_text(), cancel).await }
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(event) => return write_stderr_error(output, &event),
+        }
     };
     let (job, _name, _role) = match accepted {
         mxcat_runtime::IpcResult::JobAccepted { job, name, role } => (job, name, role),
-        other => return emit_outcome(output, render::render_ipc_result(other)),
+        other => {
+            return emit_outcome(
+                output,
+                render::render_ipc_result_with_signaling(other, signaling),
+            );
+        }
     };
 
     let mut attached = false;
@@ -962,7 +1086,16 @@ async fn run_foreground(
                     .unwrap_or_else(|| "-".to_owned());
                 let peer = peer.unwrap_or_else(|| "-".to_owned());
                 let path = path.unwrap_or_else(|| "-".to_owned());
-                let ready = ReadyEvent::new(event_job, name, local.clone(), peer, path);
+                let local_fields = match signaling {
+                    Some(config) => {
+                        Some(fetch_local_ready_fields(client, &event_job, config).await)
+                    }
+                    None => None,
+                };
+                let mut ready = ReadyEvent::new(event_job, name, local.clone(), peer, path);
+                if let Some(fields) = local_fields {
+                    ready = ready.with_local_fields(fields);
+                }
                 let text = output.ready_text(&ready);
                 if let Err(error) = emit_stdout(output, &text) {
                     return write_stderr_error(output, &error);
@@ -1126,6 +1259,144 @@ impl ForegroundSignals {
         {
             let _ = tokio::signal::ctrl_c().await;
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalWireRole {
+    Listen,
+    Connect,
+    Discover,
+}
+
+async fn fetch_local_ready_fields(
+    client: &mut IpcClient,
+    job: &str,
+    config: &SignalingConfig,
+) -> LocalJobFields {
+    if let Ok(IpcResult::Status { jobs }) = client
+        .call(IpcRequest::Status {
+            job: Some(job.to_owned()),
+        })
+        .await
+        && let Some(info) = jobs.into_iter().find(|info| info.job == job)
+        && let Some(fields) = LocalJobFields::from_job_info(&info)
+    {
+        return fields;
+    }
+    let ice_interfaces = config
+        .ice_interface
+        .clone()
+        .or_else(|| {
+            (config.mode == SignalingMode::Mdns)
+                .then(|| config.signal_interface.clone())
+                .flatten()
+        })
+        .into_iter()
+        .collect();
+    LocalJobFields {
+        backend: Some(config.mode.as_str().to_owned()),
+        principal_kind: Some("local".to_owned()),
+        signal_interface: config.signal_interface.clone(),
+        ice_interfaces,
+        ..LocalJobFields::default()
+    }
+}
+
+fn local_ice_policy_wire(ice: &IcePolicy) -> IcePolicyWire {
+    IcePolicyWire {
+        stun: Vec::new(),
+        no_stun: true,
+        turn: TurnModeWire::Off,
+        relay_only: false,
+        ip_family: match ice.family {
+            IceFamily::Auto => IpFamilyWire::Auto,
+            IceFamily::Ipv4 => IpFamilyWire::Ipv4,
+            IceFamily::Ipv6 => IpFamilyWire::Ipv6,
+        },
+        network_consent: false,
+    }
+}
+
+fn local_signaling_wire(config: &SignalingConfig, role: LocalWireRole) -> LocalSignalingSpecWire {
+    let startup_timeout_ms = match role {
+        LocalWireRole::Listen => None,
+        LocalWireRole::Connect | LocalWireRole::Discover => {
+            config.startup_timeout.map(|timeout| timeout.as_millis())
+        }
+    };
+    match config.mode {
+        SignalingMode::Direct => LocalSignalingSpecWire::Direct {
+            signal_bind: (role == LocalWireRole::Listen)
+                .then(|| config.signal_bind.clone())
+                .flatten(),
+            peer: (role != LocalWireRole::Listen)
+                .then(|| config.peer.clone())
+                .flatten(),
+            ice_interface: config.ice_interface.clone(),
+            identity_dir: config.identity_dir.clone().unwrap_or_default(),
+            startup_timeout_ms,
+            local_subnets: Vec::new(),
+            remote_subnets: Vec::new(),
+        },
+        SignalingMode::Mdns => LocalSignalingSpecWire::Mdns {
+            signal_interface: config.signal_interface.clone().unwrap_or_default(),
+            signal_port: (role == LocalWireRole::Listen)
+                .then_some(config.signal_port)
+                .flatten(),
+            ice_interface: config.ice_interface.clone(),
+            identity_dir: config.identity_dir.clone().unwrap_or_default(),
+            startup_timeout_ms,
+            lab_subnet: None,
+            local_subnets: Vec::new(),
+            remote_subnets: Vec::new(),
+        },
+        SignalingMode::Matrix => {
+            unreachable!("local signaling wire requests require direct or mdns mode")
+        }
+    }
+}
+
+fn local_listen_request(job: &ListenerJob, config: &SignalingConfig) -> LocalListenRequest {
+    LocalListenRequest {
+        name: job.name.as_str().to_owned(),
+        target: format_target(&job.target),
+        mode: match job.mode {
+            ListenerMode::Exclusive => ListenerModeWire::Exclusive,
+            ListenerMode::Multi => ListenerModeWire::Multi,
+        },
+        max_clients: Some(u16::from(job.max_clients)),
+        heartbeat_ms: job.heartbeat.as_millis(),
+        timeout_ms: job.timeout.as_millis(),
+        handshake_timeout_ms: job.handshake_timeout.as_millis(),
+        ice: local_ice_policy_wire(&job.ice),
+        signaling: local_signaling_wire(config, LocalWireRole::Listen),
+        authorization_method: None,
+    }
+}
+
+fn local_connect_request(job: &ConnectJob, config: &SignalingConfig) -> LocalConnectRequest {
+    let (bind, interface, port) = match &job.bind {
+        BindSpec::Loopback { port } => (None, None, *port),
+        BindSpec::Socket(addr) => (Some(addr.to_string()), None, None),
+        BindSpec::Interface { name, port } => (None, Some(name.clone()), *port),
+    };
+    LocalConnectRequest {
+        name: job.name.as_str().to_owned(),
+        bind,
+        interface,
+        port,
+        allow_from: job
+            .allow_from
+            .iter()
+            .map(|prefix| format!("{}/{}", prefix.addr, prefix.prefix_len))
+            .collect(),
+        device: job.device.clone(),
+        wait_ms: job.wait.as_millis(),
+        discovery_timeout_ms: job.discovery_timeout.as_millis(),
+        ice: local_ice_policy_wire(&job.ice),
+        signaling: local_signaling_wire(config, LocalWireRole::Connect),
+        authorization_method: None,
     }
 }
 

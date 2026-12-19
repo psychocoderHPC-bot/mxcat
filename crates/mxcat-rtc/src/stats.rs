@@ -168,6 +168,22 @@ pub struct SelectedPairSnapshot {
     pub remote_candidate_type: CandidateKind,
     /// Relay protocol when the local or remote candidate is relayed.
     pub relay_protocol: Option<RelayProtocol>,
+    /// Selected local candidate address.
+    pub local_address: Option<String>,
+    /// Selected local candidate port.
+    pub local_port: Option<u16>,
+    /// Selected local candidate protocol.
+    pub local_protocol: Option<String>,
+    /// Selected remote candidate address.
+    pub remote_address: Option<String>,
+    /// Selected remote candidate port.
+    pub remote_port: Option<u16>,
+    /// Selected remote candidate protocol.
+    pub remote_protocol: Option<String>,
+    /// Configured selected local interface name, when known.
+    pub local_interface: Option<String>,
+    /// Configured selected local interface address, when known.
+    pub local_interface_address: Option<String>,
 }
 
 /// Relay-only enforcement result for selected-path statistics.
@@ -209,6 +225,30 @@ pub struct PathStats {
     pub local_is_relay: bool,
     /// Whether the selected remote candidate is a relay.
     pub remote_is_relay: bool,
+    /// Selected local candidate address evidence.
+    #[serde(default)]
+    pub local_address: Option<String>,
+    /// Selected local candidate port evidence.
+    #[serde(default)]
+    pub local_port: Option<u16>,
+    /// Selected local candidate protocol evidence.
+    #[serde(default)]
+    pub local_protocol: Option<String>,
+    /// Selected remote candidate address evidence.
+    #[serde(default)]
+    pub remote_address: Option<String>,
+    /// Selected remote candidate port evidence.
+    #[serde(default)]
+    pub remote_port: Option<u16>,
+    /// Selected remote candidate protocol evidence.
+    #[serde(default)]
+    pub remote_protocol: Option<String>,
+    /// Configured local interface name used by the selected pair, when known.
+    #[serde(default)]
+    pub local_interface: Option<String>,
+    /// Configured local interface address used by the selected pair, when known.
+    #[serde(default)]
+    pub local_interface_address: Option<String>,
 }
 
 impl PathStats {
@@ -228,6 +268,14 @@ impl PathStats {
             selected_pair_id: None,
             local_is_relay: false,
             remote_is_relay: false,
+            local_address: None,
+            local_port: None,
+            local_protocol: None,
+            remote_address: None,
+            remote_port: None,
+            remote_protocol: None,
+            local_interface: None,
+            local_interface_address: None,
         }
     }
 
@@ -321,6 +369,48 @@ impl PathStats {
             }
         }
 
+        let mut evidence_mismatch = false;
+        let local_address = merge_evidence(
+            local.and_then(|candidate| candidate.address.clone()),
+            fallback.and_then(|info| info.local_address.clone()),
+            &mut evidence_mismatch,
+        );
+        let local_port = merge_evidence(
+            local.and_then(|candidate| candidate.port),
+            fallback.and_then(|info| info.local_port),
+            &mut evidence_mismatch,
+        );
+        let local_protocol = merge_evidence(
+            local
+                .map(|candidate| candidate.protocol.clone())
+                .filter(|protocol| !protocol.is_empty()),
+            fallback.and_then(|info| info.local_protocol.clone()),
+            &mut evidence_mismatch,
+        );
+        let remote_address = merge_evidence(
+            remote.and_then(|candidate| candidate.address.clone()),
+            fallback.and_then(|info| info.remote_address.clone()),
+            &mut evidence_mismatch,
+        );
+        let remote_port = merge_evidence(
+            remote.and_then(|candidate| candidate.port),
+            fallback.and_then(|info| info.remote_port),
+            &mut evidence_mismatch,
+        );
+        let remote_protocol = merge_evidence(
+            remote
+                .map(|candidate| candidate.protocol.clone())
+                .filter(|protocol| !protocol.is_empty()),
+            fallback.and_then(|info| info.remote_protocol.clone()),
+            &mut evidence_mismatch,
+        );
+        if evidence_mismatch {
+            return Self::unknown();
+        }
+        let local_interface = fallback.and_then(|info| info.local_interface.clone());
+        let local_interface_address =
+            fallback.and_then(|info| info.local_interface_address.clone());
+
         let round_trip_time = pair
             .current_round_trip_time
             .or(if pair.responses_received > 0 {
@@ -343,6 +433,14 @@ impl PathStats {
             selected_pair_id: Some(selected_id.to_owned()),
             local_is_relay: local_type.is_some_and(CandidateKind::is_relay),
             remote_is_relay: remote_type.is_some_and(CandidateKind::is_relay),
+            local_address,
+            local_port,
+            local_protocol,
+            remote_address,
+            remote_port,
+            remote_protocol,
+            local_interface,
+            local_interface_address,
         };
 
         let (Some(local_type), Some(remote_type)) = (local_type, remote_type) else {
@@ -363,6 +461,21 @@ impl PathStats {
             stats.path = PathKind::Unknown;
         }
         stats
+    }
+}
+
+fn merge_evidence<T: PartialEq>(
+    reported: Option<T>,
+    fallback: Option<T>,
+    mismatch: &mut bool,
+) -> Option<T> {
+    match (reported, fallback) {
+        (Some(reported), Some(fallback)) if reported != fallback => {
+            *mismatch = true;
+            Some(fallback)
+        }
+        (Some(reported), _) => Some(reported),
+        (None, fallback) => fallback,
     }
 }
 

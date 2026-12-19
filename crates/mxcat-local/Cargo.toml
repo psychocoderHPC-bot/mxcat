@@ -1,0 +1,53 @@
+# SPDX-FileCopyrightText: 2026 mxcat contributors
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "mxcat-local"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+mdns = ["dep:mdns-sd"]
+
+[dependencies]
+getrandom.workspace = true
+hex.workspace = true
+mxcat-protocol = { path = "../mxcat-protocol" }
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = [
+    "io-util",
+    "macros",
+    "net",
+    "rt",
+    "rt-multi-thread",
+    "sync",
+    "time",
+] }
+tokio-rustls.workspace = true
+x509-parser.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "=0.31.4", features = ["net", "user"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+mdns-sd = { version = "=0.23.1", default-features = false, features = [
+    "async",
+], optional = true }
+
+[dev-dependencies]
+rcgen = { version = "=0.14.12", default-features = false, features = [
+    "crypto",
+    "pem",
+    "ring",
+] }
+tokio = { workspace = true, features = ["test-util"] }

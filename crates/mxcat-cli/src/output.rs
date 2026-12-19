@@ -13,7 +13,7 @@ use std::fmt::Write as _;
 use std::io::{self, IsTerminal, Write};
 
 use clap::CommandFactory;
-use mxcat_runtime::ObservedCandidateInfo;
+use mxcat_runtime::{JobInfo, ObservedCandidateInfo};
 
 use crate::BINARY_NAME;
 use crate::args::Cli;
@@ -74,6 +74,9 @@ pub fn exit_status_for_error_code(code: &str) -> i32 {
         | "SOURCE_POLICY_REQUIRED"
         | "UNIMPLEMENTED_AUTH_FLAG"
         | "INVALID_SELECTOR"
+        | "INVALID_SPEC"
+        | "ICE_INTERFACE_REQUIRED"
+        | "PROTOCOL_ERROR"
         | "NETWORK_DISCLOSURE_REQUIRED"
         | "NETWORK_DISCLOSURE_DECLINED"
         | CONFIG_NOT_FOUND
@@ -109,7 +112,15 @@ pub fn exit_status_for_error_code(code: &str) -> i32 {
         | "SESSION_AUTHORIZATION_DENIED"
         | "AUTHORIZATION_METHOD_UNSUPPORTED"
         | "UNSUPPORTED_AUTH_METHOD"
+        | "AUTH_UNSUPPORTED"
         | "TOTP_UNSUPPORTED"
+        | "LOCAL_POLICY_UNSUPPORTED"
+        | "LOCAL_SIGNALING_UNSUPPORTED"
+        | "LOCAL_POLICY_VIOLATION"
+        | "UNSUPPORTED_FEATURE"
+        | "MISSING_REQUIRED_FEATURE"
+        | "UNAUTHORIZED_PEER"
+        | "IPC_VERSION_MISMATCH"
         | "VERIFICATION_DENIED"
         | "VERIFICATION_UNSUPPORTED"
         | "STRICT_ISOLATION_REFUSED"
@@ -235,6 +246,26 @@ pub fn recovery_for_error_code(code: &str) -> &'static str {
         "AUTHORIZATION_METHOD_UNSUPPORTED" | "UNSUPPORTED_AUTH_METHOD" | "TOTP_UNSUPPORTED" => {
             "Use the supported `device-v1` authorization method; v1 does not support TOTP or unknown required methods."
         }
+        "AUTH_UNSUPPORTED" => {
+            "Use the supported `local-mtls-v1` local authorization method; reserved TOTP options are unsupported in v1."
+        }
+        "LOCAL_POLICY_UNSUPPORTED" => {
+            "Local signaling modes use host ICE only: remove `--stun`, use `--turn off`, remove `--relay-only` and Matrix device/policy options."
+        }
+        "LOCAL_SIGNALING_UNSUPPORTED" => {
+            "Rebuild mxcat with the `local-signaling` Cargo feature to use direct or mdns signaling."
+        }
+        "LOCAL_POLICY_VIOLATION" => {
+            "Use one selected private interface, host-only candidates and permitted local/remote subnets; no raw TCP bridge fallback exists."
+        }
+        "ICE_INTERFACE_REQUIRED" => "Pass `--ice-interface IFNAME` for a local end-to-end session.",
+        "UNSUPPORTED_FEATURE" | "MISSING_REQUIRED_FEATURE" => {
+            "Upgrade or rebuild the mxcat daemon with the required capability feature (for local signaling, `signaling.local.v1`)."
+        }
+        "INVALID_SPEC" => "Correct the invalid option or value and retry.",
+        "PROTOCOL_ERROR" => {
+            "Retry the command; recreate the disposable local fixture if the peer or frame is malformed."
+        }
         "INTERRUPTED" | "CANCELLED" => {
             "The foreground command was interrupted; rerun it when ready."
         }
@@ -286,6 +317,222 @@ pub const fn color_enabled(json: bool, no_color: bool, is_tty: bool) -> bool {
     !json && !no_color && is_tty
 }
 
+/// Optional local-signaling metadata extracted from runtime job status.
+///
+/// Every field corresponds to an existing optional local signaling job field.
+/// Matrix jobs leave all fields unset, and serializers omit the entire set so
+/// the schema-1 Matrix job/ready shapes stay unchanged. Address-bearing fields
+/// are already redacted by the runtime for non-owner status connections.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalJobFields {
+    /// Signaling backend (`direct` or `mdns`).
+    pub backend: Option<String>,
+    /// Authenticated principal kind (`local`).
+    pub principal_kind: Option<String>,
+    /// Bound or peer signaling endpoint (owner-only).
+    pub signaling_endpoint: Option<String>,
+    /// Signaling port without address details.
+    pub signaling_port: Option<u16>,
+    /// Selected multicast interface for mDNS jobs.
+    pub signal_interface: Option<String>,
+    /// Selected ICE interfaces.
+    pub ice_interfaces: Vec<String>,
+    /// Selected ICE pair local candidate type.
+    pub selected_pair_local_type: Option<String>,
+    /// Selected ICE pair remote candidate type.
+    pub selected_pair_remote_type: Option<String>,
+    /// Selected ICE pair local interface.
+    pub selected_pair_local_interface: Option<String>,
+    /// Selected ICE pair local address (owner-only).
+    pub selected_pair_local_address: Option<String>,
+    /// Selected ICE pair remote address (owner-only).
+    pub selected_pair_remote_address: Option<String>,
+    /// Effective downstream TCP bind address (owner-only).
+    pub effective_tcp_bind: Option<String>,
+    /// Active local sessions.
+    pub sessions: Option<u32>,
+    /// Accepted local sessions or accepted local TCP sources.
+    pub accepted: Option<u64>,
+    /// Denied local sessions or denied local TCP sources.
+    pub denied: Option<u64>,
+    /// Listener OPEN requests.
+    pub open_requests: Option<u64>,
+    /// Listener target dial attempts.
+    pub target_dials: Option<u64>,
+    /// Stable last local error code, if any.
+    pub last_error_code: Option<String>,
+}
+
+impl LocalJobFields {
+    /// Build local fields from runtime job status, or `None` for Matrix jobs.
+    #[must_use]
+    pub fn from_job_info(job: &JobInfo) -> Option<Self> {
+        let fields = Self {
+            backend: job.backend.clone(),
+            principal_kind: job.principal_kind.clone(),
+            signaling_endpoint: job.signaling_endpoint.clone(),
+            signaling_port: job.signaling_port,
+            signal_interface: job.signal_interface.clone(),
+            ice_interfaces: job.ice_interfaces.clone(),
+            selected_pair_local_type: job.selected_pair_local_type.clone(),
+            selected_pair_remote_type: job.selected_pair_remote_type.clone(),
+            selected_pair_local_interface: job.selected_pair_local_interface.clone(),
+            selected_pair_local_address: job.selected_pair_local_address.clone(),
+            selected_pair_remote_address: job.selected_pair_remote_address.clone(),
+            effective_tcp_bind: job.effective_tcp_bind.clone(),
+            sessions: job.sessions,
+            accepted: job.accepted,
+            denied: job.denied,
+            open_requests: job.open_requests,
+            target_dials: job.target_dials,
+            last_error_code: job.last_error_code.clone(),
+        };
+        (!fields.is_empty()).then_some(fields)
+    }
+
+    /// Whether no local field is set.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.backend.is_none()
+            && self.principal_kind.is_none()
+            && self.signaling_endpoint.is_none()
+            && self.signaling_port.is_none()
+            && self.signal_interface.is_none()
+            && self.ice_interfaces.is_empty()
+            && self.selected_pair_local_type.is_none()
+            && self.selected_pair_remote_type.is_none()
+            && self.selected_pair_local_interface.is_none()
+            && self.selected_pair_local_address.is_none()
+            && self.selected_pair_remote_address.is_none()
+            && self.effective_tcp_bind.is_none()
+            && self.sessions.is_none()
+            && self.accepted.is_none()
+            && self.denied.is_none()
+            && self.open_requests.is_none()
+            && self.target_dials.is_none()
+            && self.last_error_code.is_none()
+    }
+
+    fn append_json_fields(&self, out: &mut String) {
+        append_opt_str_field(out, "backend", &self.backend);
+        append_opt_str_field(out, "principal_kind", &self.principal_kind);
+        append_opt_str_field(out, "signaling_endpoint", &self.signaling_endpoint);
+        append_opt_num_field(out, "signaling_port", self.signaling_port);
+        append_opt_str_field(out, "signal_interface", &self.signal_interface);
+        if !self.ice_interfaces.is_empty() {
+            let items = self
+                .ice_interfaces
+                .iter()
+                .map(|name| json_string(name))
+                .collect::<Vec<_>>()
+                .join(",");
+            out.push_str(&format!(r#","ice_interfaces":[{items}]"#));
+        }
+        append_opt_str_field(
+            out,
+            "selected_pair_local_type",
+            &self.selected_pair_local_type,
+        );
+        append_opt_str_field(
+            out,
+            "selected_pair_remote_type",
+            &self.selected_pair_remote_type,
+        );
+        append_opt_str_field(
+            out,
+            "selected_pair_local_interface",
+            &self.selected_pair_local_interface,
+        );
+        append_opt_str_field(
+            out,
+            "selected_pair_local_address",
+            &self.selected_pair_local_address,
+        );
+        append_opt_str_field(
+            out,
+            "selected_pair_remote_address",
+            &self.selected_pair_remote_address,
+        );
+        append_opt_str_field(out, "effective_tcp_bind", &self.effective_tcp_bind);
+        append_opt_num_field(out, "sessions", self.sessions);
+        append_opt_num_field(out, "accepted", self.accepted);
+        append_opt_num_field(out, "denied", self.denied);
+        append_opt_num_field(out, "open_requests", self.open_requests);
+        append_opt_num_field(out, "target_dials", self.target_dials);
+        append_opt_str_field(out, "last_error_code", &self.last_error_code);
+    }
+
+    fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(value) = &self.backend {
+            parts.push(format!("backend={value}"));
+        }
+        if let Some(value) = &self.principal_kind {
+            parts.push(format!("principal_kind={value}"));
+        }
+        if let Some(value) = &self.signaling_endpoint {
+            parts.push(format!("signaling_endpoint={value}"));
+        } else if let Some(port) = self.signaling_port {
+            parts.push(format!("signaling_port={port}"));
+        }
+        if let Some(value) = &self.signal_interface {
+            parts.push(format!("signal_interface={value}"));
+        }
+        if !self.ice_interfaces.is_empty() {
+            parts.push(format!("ice_interfaces={}", self.ice_interfaces.join(",")));
+        }
+        if let Some(value) = &self.selected_pair_local_type {
+            parts.push(format!("selected_pair_local_type={value}"));
+        }
+        if let Some(value) = &self.selected_pair_remote_type {
+            parts.push(format!("selected_pair_remote_type={value}"));
+        }
+        if let Some(value) = &self.selected_pair_local_interface {
+            parts.push(format!("selected_pair_local_interface={value}"));
+        }
+        if let Some(value) = &self.selected_pair_local_address {
+            parts.push(format!("selected_pair_local_address={value}"));
+        }
+        if let Some(value) = &self.selected_pair_remote_address {
+            parts.push(format!("selected_pair_remote_address={value}"));
+        }
+        if let Some(value) = &self.effective_tcp_bind {
+            parts.push(format!("effective_tcp_bind={value}"));
+        }
+        if let Some(value) = self.sessions {
+            parts.push(format!("sessions={value}"));
+        }
+        if let Some(value) = self.accepted {
+            parts.push(format!("accepted={value}"));
+        }
+        if let Some(value) = self.denied {
+            parts.push(format!("denied={value}"));
+        }
+        if let Some(value) = self.open_requests {
+            parts.push(format!("open_requests={value}"));
+        }
+        if let Some(value) = self.target_dials {
+            parts.push(format!("target_dials={value}"));
+        }
+        if let Some(value) = &self.last_error_code {
+            parts.push(format!("last_error_code={value}"));
+        }
+        parts.join(" ")
+    }
+}
+
+fn append_opt_str_field(out: &mut String, name: &str, value: &Option<String>) {
+    if let Some(value) = value {
+        out.push_str(&format!(",\"{name}\":{}", json_string(value)));
+    }
+}
+
+fn append_opt_num_field<T: std::fmt::Display>(out: &mut String, name: &str, value: Option<T>) {
+    if let Some(value) = value {
+        out.push_str(&format!(",\"{name}\":{value}"));
+    }
+}
+
 /// Local ready event emitted after the bound local socket is ready.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadyEvent {
@@ -299,6 +546,8 @@ pub struct ReadyEvent {
     pub peer: String,
     /// Selected path: direct, relay or unknown.
     pub path: String,
+    /// Optional local signaling fields; omitted for Matrix jobs.
+    pub local_fields: Option<Box<LocalJobFields>>,
 }
 
 impl ReadyEvent {
@@ -317,30 +566,56 @@ impl ReadyEvent {
             local: local.into(),
             peer: peer.into(),
             path: path.into(),
+            local_fields: None,
         }
+    }
+
+    /// Attach optional local signaling fields, omitting empty metadata.
+    #[must_use]
+    pub fn with_local_fields(mut self, fields: LocalJobFields) -> Self {
+        self.local_fields = (!fields.is_empty()).then(|| Box::new(fields));
+        self
     }
 
     /// Encode the exact v1 ready event as one newline-terminated JSON line.
     #[must_use]
     pub fn to_json_line(&self) -> String {
-        format!(
+        let mut out = format!(
             r#"{{"schema":{JSON_SCHEMA_VERSION},"event":"ready","job":{},"name":{},"local":{},"peer":{},"path":{}}}"#,
             json_string(&self.job),
             json_string(&self.name),
             json_string(&self.local),
             json_string(&self.peer),
             json_string(&self.path),
-        ) + "\n"
+        );
+        if let Some(local) = &self.local_fields
+            && !local.is_empty()
+        {
+            out.pop();
+            local.append_json_fields(&mut out);
+            out.push('}');
+        }
+        out.push('\n');
+        out
     }
 
     /// Render a human-readable ready message.
     #[must_use]
     pub fn render_human(&self, color: bool) -> String {
         let label = paint(color, "32", "ready");
-        format!(
-            "{label}: job {} name {} local {} peer {} path {}\n",
+        let mut out = format!(
+            "{label}: job {} name {} local {} peer {} path {}",
             self.job, self.name, self.local, self.peer, self.path
-        )
+        );
+        if let Some(local) = &self.local_fields {
+            let detail = local.describe();
+            if !detail.is_empty() {
+                out.push(' ');
+                out.push_str(&detail);
+            }
+        }
+        out.push('\n');
+        out
     }
 }
 
@@ -470,7 +745,7 @@ fn candidate_label(candidate: &ObservedCandidateInfo) -> String {
 }
 
 impl StatusJob {
-    fn to_json_object(&self) -> String {
+    fn to_json_object(&self, local: Option<&LocalJobFields>) -> String {
         let mut out = format!(
             r#"{{"job":{},"role":{},"name":{},"local_port":{},"service_port":{},"peer":{},"path":{},"state":{},"age_seconds":{},"streams":{},"bytes_in":{},"bytes_out":{}}}"#,
             json_string(&self.job),
@@ -496,6 +771,13 @@ impl StatusJob {
             out.pop();
             out.push_str(&format!(r#","observed_candidates":[{candidates}]}}"#));
         }
+        if let Some(local) = local
+            && !local.is_empty()
+        {
+            out.pop();
+            local.append_json_fields(&mut out);
+            out.push('}');
+        }
         out
     }
 }
@@ -505,13 +787,32 @@ impl StatusJob {
 pub struct StatusEvent {
     /// Local jobs in the selected profile.
     pub jobs: Vec<StatusJob>,
+    local: Vec<Option<LocalJobFields>>,
 }
 
 impl StatusEvent {
-    /// Construct a status event.
+    /// Construct a status event without local signaling fields.
     #[must_use]
     pub fn new(jobs: Vec<StatusJob>) -> Self {
-        Self { jobs }
+        let local = vec![None; jobs.len()];
+        Self { jobs, local }
+    }
+
+    /// Construct a status event with per-job optional local signaling fields.
+    #[must_use]
+    pub fn with_local(jobs: Vec<StatusJob>, local: Vec<Option<LocalJobFields>>) -> Self {
+        assert_eq!(
+            jobs.len(),
+            local.len(),
+            "local fields must match the status job count"
+        );
+        Self { jobs, local }
+    }
+
+    /// Borrow optional local signaling fields for one job index.
+    #[must_use]
+    pub fn local_fields(&self, index: usize) -> Option<&LocalJobFields> {
+        self.local.get(index).and_then(Option::as_ref)
     }
 
     /// Encode the status event as one newline-terminated JSON line.
@@ -527,7 +828,7 @@ impl StatusEvent {
             if index > 0 {
                 out.push(',');
             }
-            out.push_str(&job.to_json_object());
+            out.push_str(&job.to_json_object(self.local_fields(index)));
         }
         out.push_str("]}\n");
         out
@@ -539,13 +840,21 @@ impl StatusEvent {
         if self.jobs.is_empty() {
             return "No active jobs.\n".to_string();
         }
-        let header = paint(
-            color,
-            "1",
-            "JOB  ROLE  NAME  LOCAL_PORT  SERVICE_PORT  PEER  PATH  STATE  AGE_S  STREAMS  BYTES_IN  BYTES_OUT  OBSERVED_CANDIDATES",
-        );
+        let has_local = self
+            .local
+            .iter()
+            .any(|fields| fields.as_ref().is_some_and(|fields| !fields.is_empty()));
+        let base_header = "JOB  ROLE  NAME  LOCAL_PORT  SERVICE_PORT  PEER  PATH  STATE  AGE_S  STREAMS  BYTES_IN  BYTES_OUT  OBSERVED_CANDIDATES";
+        let header_text = if has_local {
+            format!(
+                "{base_header}  BACKEND  PRINCIPAL  SIGNALING  ICE  BIND  SESSIONS  ACCEPTED  DENIED  OPEN  DIALS  LAST_ERROR"
+            )
+        } else {
+            base_header.to_owned()
+        };
+        let header = paint(color, "1", &header_text);
         let mut out = format!("{header}\n");
-        for job in &self.jobs {
+        for (index, job) in self.jobs.iter().enumerate() {
             let local_port = job
                 .local_port
                 .map_or_else(|| "-".to_string(), |port| port.to_string());
@@ -563,8 +872,7 @@ impl StatusEvent {
                     .collect::<Vec<_>>()
                     .join(",")
             };
-            writeln!(
-                &mut out,
+            let mut row = format!(
                 "{}  {}  {}  {}  {}  {}  {}  {}  {}  {}  {}  {}  {}",
                 job.job,
                 job.role,
@@ -579,11 +887,53 @@ impl StatusEvent {
                 job.bytes_in,
                 job.bytes_out,
                 candidates,
-            )
-            .expect("writing to String cannot fail");
+            );
+            if has_local {
+                let fields = self.local_fields(index);
+                let backend = fields.and_then(|f| f.backend.as_deref()).unwrap_or("-");
+                let principal = fields
+                    .and_then(|f| f.principal_kind.as_deref())
+                    .unwrap_or("-");
+                let signaling = fields
+                    .and_then(|f| {
+                        f.signaling_endpoint
+                            .as_deref()
+                            .map(str::to_owned)
+                            .or_else(|| f.signaling_port.map(|port| port.to_string()))
+                    })
+                    .unwrap_or_else(|| "-".to_owned());
+                let ice = fields
+                    .map(|f| {
+                        if f.ice_interfaces.is_empty() {
+                            "-".to_owned()
+                        } else {
+                            f.ice_interfaces.join(",")
+                        }
+                    })
+                    .unwrap_or_else(|| "-".to_owned());
+                let bind = fields
+                    .and_then(|f| f.effective_tcp_bind.as_deref())
+                    .unwrap_or("-");
+                let sessions = opt_display(fields.and_then(|f| f.sessions));
+                let accepted = opt_display(fields.and_then(|f| f.accepted));
+                let denied = opt_display(fields.and_then(|f| f.denied));
+                let open = opt_display(fields.and_then(|f| f.open_requests));
+                let dials = opt_display(fields.and_then(|f| f.target_dials));
+                let last_error = fields
+                    .and_then(|f| f.last_error_code.as_deref())
+                    .unwrap_or("-");
+                row.push_str(&format!(
+                    "  {backend}  {principal}  {signaling}  {ice}  {bind}  {sessions}  {accepted}  {denied}  {open}  {dials}  {last_error}"
+                ));
+            }
+            writeln!(&mut out, "{row}").expect("writing to String cannot fail");
         }
         out
     }
+}
+
+fn opt_display<T: std::fmt::Display>(value: Option<T>) -> String {
+    value.map_or_else(|| "-".to_owned(), |value| value.to_string())
 }
 
 /// Successful command result event for user-visible results.
@@ -593,6 +943,10 @@ pub struct ResultEvent {
     pub action: String,
     /// Safe result message.
     pub message: String,
+    /// Optional signaling backend for local signaling results.
+    pub backend: Option<String>,
+    /// Optional authenticated principal kind for local signaling results.
+    pub principal_kind: Option<String>,
 }
 
 impl ResultEvent {
@@ -602,17 +956,39 @@ impl ResultEvent {
         Self {
             action: action.into(),
             message: message.into(),
+            backend: None,
+            principal_kind: None,
         }
+    }
+
+    /// Attach optional local signaling backend and principal metadata.
+    #[must_use]
+    pub fn with_local(
+        mut self,
+        backend: impl Into<String>,
+        principal_kind: impl Into<String>,
+    ) -> Self {
+        self.backend = Some(backend.into());
+        self.principal_kind = Some(principal_kind.into());
+        self
     }
 
     /// Encode the result event as one newline-terminated JSON line.
     #[must_use]
     pub fn to_json_line(&self) -> String {
-        format!(
+        let mut out = format!(
             r#"{{"schema":{JSON_SCHEMA_VERSION},"event":"result","action":{},"message":{}}}"#,
             json_string(&self.action),
             json_string(&self.message),
-        ) + "\n"
+        );
+        if self.backend.is_some() || self.principal_kind.is_some() {
+            out.pop();
+            append_opt_str_field(&mut out, "backend", &self.backend);
+            append_opt_str_field(&mut out, "principal_kind", &self.principal_kind);
+            out.push('}');
+        }
+        out.push('\n');
+        out
     }
 
     /// Render a human-readable result message.
@@ -813,11 +1189,34 @@ pub fn write_completion<W: Write>(out: &mut W, shell: Shell) -> io::Result<()> {
 }
 
 /// Generate the top-level man page from the shared command model.
+///
+/// The page includes the top-level options and subcommands plus each visible
+/// subcommand's option section so local signaling flags appear in `mxcat.1`.
 pub fn man_page() -> io::Result<Vec<u8>> {
     let cmd = Cli::command();
-    let man = clap_mangen::Man::new(cmd);
+    let man = clap_mangen::Man::new(cmd.clone());
     let mut buffer = Vec::new();
     man.render(&mut buffer)?;
+    for sub in cmd.get_subcommands().filter(|sub| !sub.is_hide_set()) {
+        let mut options = Vec::new();
+        clap_mangen::Man::new(sub.clone()).render_options_section(&mut options)?;
+        if options.is_empty() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&options).into_owned();
+        let body = text
+            .strip_prefix(".SH \"OPTIONS\"\n")
+            .or_else(|| text.strip_prefix(".SH OPTIONS\n"))
+            .unwrap_or(&text);
+        if body.trim().is_empty() {
+            continue;
+        }
+        buffer.extend_from_slice(format!(".SS \"{} options\"\n", sub.get_name()).as_bytes());
+        buffer.extend_from_slice(body.as_bytes());
+        if !body.ends_with('\n') {
+            buffer.push(b'\n');
+        }
+    }
     Ok(buffer)
 }
 

@@ -262,6 +262,8 @@ impl EngineHandler for MockEngine {
                             mxcat_runtime::DiscoveryOffer {
                                 service: "foo".into(),
                                 device: "WORK_ID".into(),
+                                principal_kind: None,
+                                principal_fingerprint: None,
                                 port: 4096,
                                 mode: "exclusive".into(),
                                 availability: "available".into(),
@@ -269,6 +271,8 @@ impl EngineHandler for MockEngine {
                             mxcat_runtime::DiscoveryOffer {
                                 service: "foo".into(),
                                 device: "HOME_ID".into(),
+                                principal_kind: None,
+                                principal_fingerprint: None,
                                 port: 4096,
                                 mode: "exclusive".into(),
                                 availability: "ambiguous".into(),
@@ -279,6 +283,8 @@ impl EngineHandler for MockEngine {
                         services: vec![mxcat_runtime::DiscoveryOffer {
                             service: "foo".into(),
                             device: "WORK_ID".into(),
+                                principal_kind: None,
+                                principal_fingerprint: None,
                             port: 4096,
                             mode: "exclusive".into(),
                             availability: "available".into(),
@@ -292,6 +298,8 @@ impl EngineHandler for MockEngine {
                             mxcat_runtime::DiscoveryOffer {
                                 service: "foo".into(),
                                 device: "WORK_ID".into(),
+                                principal_kind: None,
+                                principal_fingerprint: None,
                                 port: 4096,
                                 mode: "exclusive".into(),
                                 availability: "available".into(),
@@ -299,6 +307,8 @@ impl EngineHandler for MockEngine {
                             mxcat_runtime::DiscoveryOffer {
                                 service: "bar".into(),
                                 device: "HOME_ID".into(),
+                                principal_kind: None,
+                                principal_fingerprint: None,
                                 port: 8888,
                                 mode: "multi".into(),
                                 availability: "busy".into(),
