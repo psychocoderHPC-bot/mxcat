@@ -10,6 +10,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod auth;
 pub mod codec;
 pub mod fixtures;
 pub mod limits;
@@ -17,6 +18,7 @@ pub mod local;
 pub mod messages;
 pub mod sdp;
 
+pub use auth::{AuthMessage, AuthMessageKind, TotpCode};
 pub use codec::{
     CloseCode, CreditWindow, Frame, FrameOpcode, NegotiatedLimits, validate_data_credit,
     validate_window_update,

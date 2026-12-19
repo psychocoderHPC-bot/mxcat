@@ -120,6 +120,30 @@ infrastructure lookup is needed. The default-off `mxcat-cli` `local-signaling` f
 `mxcat-runtime/local-signaling` and wires the local CLI/runtime tests and CI
 jobs documented in [Local signaling](local-signaling.md).
 
+### TOTP authentication adapter
+
+`mxcat-totp` is an original MPL-2.0 workspace crate with no default features,
+used only by the optional TOTP milestone. Its direct dependencies are pinned
+in the workspace manifest: `totp-rs = 6.0.0` (`std`, `otpauth`, `zeroize`),
+`qrcode = 0.15.0` (`std`), `chacha20poly1305 = 0.11.0`, `argon2 = 0.6.0`,
+`hkdf = 0.13.0`, `secrecy = 0.10.3`, `zeroize = 1.9.2`,
+`data-encoding = 2.11.1`, `constant_time_eq = 0.4.2`, plus existing workspace
+`getrandom`, `sha2`, `serde`, `serde_json` and `thiserror` declarations. Its
+optional Linux-only `keyring` feature resolves `keyring = 4.2.0` with `v1`
+(and its `zbus`/`secret-service` Linux stack) only when enabled on a Linux
+target; Android-filtered metadata must exclude those packages while including
+`mxcat-totp`. `rqrr = 0.11.0` is a dev-dependency for local QR decoding in
+crate tests. No Go component is added. `mxcat-totp` remains independent of
+`mxcat-core`, `mxcat-runtime`, Matrix, terminal I/O and network code; runtime
+and CLI wiring of the optional TOTP feature is gated behind the non-default
+`totp-v1` Cargo feature and fails closed when disabled. The crate is
+covered by the existing workspace `minimum-rust`, `reuse`, `deny` and
+`android-arm64` jobs, and by the added `totp-v1-off`, `totp-v1-on`,
+`totp-v1-gates` and `totp-v1-leak-scan` jobs in `.github/workflows/ci.yml`.
+Synthetic fixtures under `tests/2fa/` commit no generated seeds, passphrases,
+URIs, QR images or keys. See [2FA authentication](2fa.md) and
+[2FA test infrastructure](../tests/2fa/README.md).
+
 ### Matrix SDK
 
 `mxcat-matrix` is the only crate that depends on `matrix-sdk`. Its manifest

@@ -20,12 +20,16 @@ use crate::model::{
     ChallengeHandle, DeviceId, DurationMs, Generation, PeerApproval, PeerVerification, SessionId,
     VerifiedSessionContext,
 };
+use crate::totp::{TOTP_AUTH_METHOD, TOTP_AUTHORIZATION_TIMEOUT, TotpBinding};
 
 /// The only authorization method supported in v1.
 pub const SUPPORTED_AUTH_METHOD: &str = "device-v1";
 
-/// Reserved TOTP identifiers that must be rejected rather than treated as
-/// no-ops in v1.
+/// Reserved TOTP identifiers that must not be accepted as service names or
+/// CLI no-ops before the runtime/CLI TOTP milestone lands.
+///
+/// `totp-v1` is a valid Matrix authorization method in the protocol/core
+/// contract layer; the remaining entries stay reserved flags/identifiers.
 pub const RESERVED_TOTP_IDENTIFIERS: [&str; 4] = ["2fa", "--2fa", "--2fa-stdin", "totp-v1"];
 
 /// Reserved critical authorization message types that fail closed in v1.
@@ -54,10 +58,14 @@ pub fn reject_reserved_auth_flag(flag: &str) -> CoreResult<()> {
 }
 
 /// Authorization method identifier.
-#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub enum AuthorizationMethod {
-    /// V1 verified and explicitly approved device method.
+    /// Default verified and explicitly approved Matrix device method.
+    #[default]
     DeviceV1,
+    /// Matrix TOTP factor method (`totp-v1`); required mode adds a verifier
+    /// challenge after the verified device/DTLS checks.
+    TotpV1,
     /// Any unknown, weaker or reserved method identifier, kept only so the
     /// authorizer can deny it explicitly.
     Unsupported(String),
@@ -66,29 +74,34 @@ pub enum AuthorizationMethod {
 impl AuthorizationMethod {
     /// Identifier string for `device-v1`.
     pub const DEVICE_V1_ID: &'static str = SUPPORTED_AUTH_METHOD;
+    /// Identifier string for `totp-v1`.
+    pub const TOTP_V1_ID: &'static str = TOTP_AUTH_METHOD;
 
     /// Parse an authorization method for local configuration or HELLO.
     ///
-    /// Reserved TOTP identifiers and unknown or weaker methods return
+    /// `device-v1` remains the default. `totp-v1` is accepted by the contract
+    /// layer; reserved flags and unknown weaker methods return
     /// [`CoreError`] with code `AUTH_UNSUPPORTED`.
     pub fn parse(value: &str) -> CoreResult<Self> {
-        validate_not_reserved_totp_identifier(value)?;
-        if value == Self::DEVICE_V1_ID {
-            Ok(Self::DeviceV1)
-        } else {
-            Err(CoreError::auth_unsupported(format!(
-                "authorization method `{value}` is not supported in v1"
-            )))
+        match value {
+            Self::DEVICE_V1_ID => Ok(Self::DeviceV1),
+            Self::TOTP_V1_ID => Ok(Self::TotpV1),
+            _ => {
+                validate_not_reserved_totp_identifier(value)?;
+                Err(CoreError::auth_unsupported(format!(
+                    "authorization method `{value}` is not supported"
+                )))
+            }
         }
     }
 
     /// Represent an identifier received from a peer so that the authorizer
     /// can record a denial instead of silently accepting or weakening it.
     pub fn from_identifier(value: &str) -> Self {
-        if value == Self::DEVICE_V1_ID {
-            Self::DeviceV1
-        } else {
-            Self::Unsupported(value.to_owned())
+        match value {
+            Self::DEVICE_V1_ID => Self::DeviceV1,
+            Self::TOTP_V1_ID => Self::TotpV1,
+            _ => Self::Unsupported(value.to_owned()),
         }
     }
 
@@ -96,13 +109,24 @@ impl AuthorizationMethod {
     pub fn as_str(&self) -> &str {
         match self {
             Self::DeviceV1 => Self::DEVICE_V1_ID,
+            Self::TotpV1 => Self::TOTP_V1_ID,
             Self::Unsupported(value) => value,
         }
     }
 
-    /// Whether this method is executable by v1.
+    /// Whether this method is executable by the contract layer.
     pub fn is_supported(&self) -> bool {
+        matches!(self, Self::DeviceV1 | Self::TotpV1)
+    }
+
+    /// Whether this is the default device-only method.
+    pub fn is_device_v1(&self) -> bool {
         matches!(self, Self::DeviceV1)
+    }
+
+    /// Whether this is the TOTP factor method.
+    pub fn is_totp_v1(&self) -> bool {
+        matches!(self, Self::TotpV1)
     }
 }
 
@@ -133,32 +157,41 @@ impl std::str::FromStr for AuthorizationMethod {
 pub enum AuthorizingControl {
     /// Handshake method list and negotiation confirmation.
     Hello,
+    /// Listener-to-connector TOTP challenge.
+    AuthChallenge,
+    /// Connector-to-listener TOTP response.
+    AuthResponse,
+    /// Generic listener-to-connector TOTP denial.
+    AuthDenied,
     /// Cancellation of the pending attempt.
     Cancel,
     /// Best-effort close of the attempted session.
     Close,
 }
 
-/// Whether a control type is one of the reserved critical authorization
-/// messages.
+/// Whether a control type is one of the critical authorization messages.
+///
+/// These types are never ignored or downgraded when unexpected; the contract
+/// layer classifies them explicitly and unsupported states fail closed.
 pub fn is_reserved_auth_control_type(message_type: &str) -> bool {
     RESERVED_AUTH_CONTROL_TYPES.contains(&message_type)
 }
 
 /// Classify a control message received in the `Authorizing` state.
 ///
-/// Reserved `AUTH_CHALLENGE`, `AUTH_RESPONSE` and `AUTH_DENIED` messages fail
-/// closed in v1, as does any unknown message type.
+/// `AUTH_CHALLENGE`, `AUTH_RESPONSE` and `AUTH_DENIED` are recognized TOTP
+/// contract messages. Unknown message types fail closed.
 pub fn classify_authorizing_control(message_type: &str) -> CoreResult<AuthorizingControl> {
-    if is_reserved_auth_control_type(message_type) {
-        return Err(CoreError::auth_unsupported(format!(
-            "reserved authorization control `{message_type}` is not executable in v1"
-        )));
-    }
     match message_type {
         "HELLO" => Ok(AuthorizingControl::Hello),
+        "AUTH_CHALLENGE" => Ok(AuthorizingControl::AuthChallenge),
+        "AUTH_RESPONSE" => Ok(AuthorizingControl::AuthResponse),
+        "AUTH_DENIED" => Ok(AuthorizingControl::AuthDenied),
         "CANCEL" | "cancel" => Ok(AuthorizingControl::Cancel),
         "CLOSE" | "close" => Ok(AuthorizingControl::Close),
+        _ if is_reserved_auth_control_type(message_type) => Err(CoreError::auth_unsupported(
+            format!("authorization control `{message_type}` is unsupported"),
+        )),
         _ => Err(CoreError::auth_denied(format!(
             "control message `{message_type}` is not permitted while authorizing"
         ))),
@@ -171,6 +204,7 @@ pub struct ListenerPolicy {
     required_method: AuthorizationMethod,
     approved_peers: BTreeSet<DeviceId>,
     pending_decision_timeout: DurationMs,
+    totp_binding: Option<TotpBinding>,
 }
 
 impl ListenerPolicy {
@@ -180,6 +214,7 @@ impl ListenerPolicy {
             required_method: AuthorizationMethod::DeviceV1,
             approved_peers: BTreeSet::new(),
             pending_decision_timeout: crate::model::DEFAULT_PENDING_DECISION_TIMEOUT,
+            totp_binding: None,
         }
     }
 
@@ -194,20 +229,46 @@ impl ListenerPolicy {
     }
 
     /// Parse the required method identifier from local listener state.
+    ///
+    /// `device-v1` remains the default. `totp-v1` requires sticky binding
+    /// metadata, so construct it with [`Self::totp_v1`].
     pub fn from_method_identifier(identifier: &str) -> CoreResult<Self> {
         let method = AuthorizationMethod::parse(identifier)?;
+        if method == AuthorizationMethod::TotpV1 {
+            return Err(CoreError::invalid_spec(
+                "totp-v1 listener policy requires sticky binding metadata",
+            ));
+        }
         Self::new(method)
     }
 
     /// Construct a listener policy and validate its required method.
     ///
-    /// Only `device-v1` is executable in v1; reserved, unknown and weaker
-    /// methods fail with `AUTH_UNSUPPORTED`.
+    /// `device-v1` is the default. `totp-v1` must be constructed with
+    /// [`Self::totp_v1`] so translate the binding metadata.
     pub fn new(required_method: AuthorizationMethod) -> CoreResult<Self> {
+        if required_method == AuthorizationMethod::TotpV1 {
+            return Err(CoreError::invalid_spec(
+                "totp-v1 listener policy requires sticky binding metadata",
+            ));
+        }
         let policy = Self {
             required_method,
             approved_peers: BTreeSet::new(),
             pending_decision_timeout: crate::model::DEFAULT_PENDING_DECISION_TIMEOUT,
+            totp_binding: None,
+        };
+        policy.validate()?;
+        Ok(policy)
+    }
+
+    /// Construct a TOTP listener policy bound to one service/profile.
+    pub fn totp_v1(binding: TotpBinding) -> CoreResult<Self> {
+        let policy = Self {
+            required_method: AuthorizationMethod::TotpV1,
+            approved_peers: BTreeSet::new(),
+            pending_decision_timeout: TOTP_AUTHORIZATION_TIMEOUT,
+            totp_binding: Some(binding),
         };
         policy.validate()?;
         Ok(policy)
@@ -254,18 +315,47 @@ impl ListenerPolicy {
         self.pending_decision_timeout
     }
 
+    /// Sticky TOTP binding metadata when TOTP is required.
+    pub const fn totp_binding(&self) -> Option<&TotpBinding> {
+        self.totp_binding.as_ref()
+    }
+
     /// Revalidate policy requirements.
     pub fn validate(&self) -> CoreResult<()> {
-        validate_not_reserved_totp_identifier(self.required_method.as_str())?;
-        if self.required_method != AuthorizationMethod::DeviceV1 {
-            return Err(CoreError::auth_unsupported(format!(
-                "listener policy method `{}` is not supported in v1",
-                self.required_method.as_str()
-            )));
+        match self.required_method {
+            AuthorizationMethod::DeviceV1 => {
+                if self.totp_binding.is_some() {
+                    return Err(CoreError::invalid_spec(
+                        "device-v1 listener policy cannot carry TOTP binding metadata",
+                    ));
+                }
+            }
+            AuthorizationMethod::TotpV1 => {
+                let binding = self.totp_binding.as_ref().ok_or_else(|| {
+                    CoreError::invalid_spec(
+                        "totp-v1 listener policy requires sticky binding metadata",
+                    )
+                })?;
+                binding.validate()?;
+            }
+            ref other => {
+                validate_not_reserved_totp_identifier(other.as_str())?;
+                return Err(CoreError::auth_unsupported(format!(
+                    "listener policy method `{}` is not supported",
+                    other.as_str()
+                )));
+            }
         }
         if self.pending_decision_timeout.is_zero() {
             return Err(CoreError::invalid_spec(
                 "pending decision deadline must be positive",
+            ));
+        }
+        if self.required_method == AuthorizationMethod::TotpV1
+            && self.pending_decision_timeout.as_millis() > TOTP_AUTHORIZATION_TIMEOUT.as_millis()
+        {
+            return Err(CoreError::invalid_spec(
+                "TOTP pending decision deadline must not exceed 60000 ms",
             ));
         }
         Ok(())
@@ -559,6 +649,11 @@ impl DeviceV1Authorizer {
     /// Construct an authorizer from validated listener-local policy.
     pub fn new(policy: ListenerPolicy) -> CoreResult<Self> {
         policy.validate()?;
+        if policy.required_method() != &AuthorizationMethod::DeviceV1 {
+            return Err(CoreError::auth_unsupported(
+                "device-v1 authorizer requires a device-v1 listener policy",
+            ));
+        }
         Ok(Self {
             policy,
             issued: BTreeMap::new(),
@@ -630,7 +725,10 @@ impl SessionAuthorizer for DeviceV1Authorizer {
         if context.validate().is_err() {
             return Self::deny(DenialCode::InvalidContext);
         }
-        if !context.method().is_supported() || context.method() != self.policy.required_method() {
+        if context.method() != &AuthorizationMethod::DeviceV1
+            || !context.method().is_supported()
+            || context.method() != self.policy.required_method()
+        {
             return Self::deny(DenialCode::UnsupportedMethod);
         }
         if !context.dtls_bound() {

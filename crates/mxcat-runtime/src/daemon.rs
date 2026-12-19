@@ -29,11 +29,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::clock::{MonotonicInstant, SystemSuspendClock};
 use crate::ipc::{
-    ConnectRequest, ConnectionContext, DEFAULT_SUPPORTED_FEATURES, EventSink, IPC_PROTOCOL_VERSION,
-    IpcClient, IpcConnectionConfig, IpcConnectionHandler, IpcError, IpcEvent, IpcRequest,
-    IpcResponse, IpcResult, IpcServer, IpcServerError, JobInfo, LinuxPeerUid, ListenRequest,
-    NetworkDisclosureInfo, ObservedCandidateInfo, PeerUidSource, RequestFrame, StopSelectorWire,
-    serve_connection,
+    ConnectRequest, ConnectionContext, DEFAULT_SUPPORTED_FEATURES, EventSink, HandlerReply,
+    IPC_PROTOCOL_VERSION, IpcClient, IpcConnectionConfig, IpcConnectionHandler, IpcError, IpcEvent,
+    IpcRequest, IpcResponse, IpcResult, IpcServer, IpcServerError, JobInfo, LinuxPeerUid,
+    ListenRequest, NetworkDisclosureInfo, ObservedCandidateInfo, PeerUidSource, PrivateFrame,
+    RequestFrame, StopSelectorWire, serve_connection,
 };
 use crate::local_signaling::{
     FEATURE_LOCAL_SIGNALING_V1, LocalEngineRequest, LocalJobSpec, LocalJobStatus,
@@ -47,6 +47,7 @@ use crate::store::{
     ProfilePaths, RestoredState, SecretKeyProvider, SecretText, StateStore, StoreError,
     current_uid, ensure_private_dir, validate_private_file,
 };
+use crate::totp::{FEATURE_AUTHZ_TOTP_V1, TOTP_AUTH_METHOD};
 
 /// Helper text only for an explicit systemd user service; the runtime does not
 /// install or write unit files. The daemon remains usable without systemd.
@@ -90,32 +91,46 @@ impl JobRole {
 pub enum JobSpec {
     /// Persistent listener job.
     Listen(ListenRequest),
+    /// Persistent listener job explicitly selecting TOTP (`--2fa`).
+    ListenTotp {
+        /// Listener specification.
+        request: ListenRequest,
+        /// Requested factor/profile name.
+        factor: Option<String>,
+    },
     /// Foreground connector job.
     Connect(ConnectRequest),
+    /// Foreground connector job with explicit `--2fa-stdin` policy.
+    ConnectTotp {
+        /// Connector specification.
+        request: ConnectRequest,
+        /// Whether the client reads one code from stdin after a challenge.
+        stdin: bool,
+    },
 }
 
 impl JobSpec {
     /// Role of this job.
     pub const fn role(&self) -> JobRole {
         match self {
-            Self::Listen(_) => JobRole::Listener,
-            Self::Connect(_) => JobRole::Connect,
+            Self::Listen(_) | Self::ListenTotp { .. } => JobRole::Listener,
+            Self::Connect(_) | Self::ConnectTotp { .. } => JobRole::Connect,
         }
     }
 
     /// Service name.
     pub fn name(&self) -> &str {
         match self {
-            Self::Listen(request) => &request.name,
-            Self::Connect(request) => &request.name,
+            Self::Listen(request) | Self::ListenTotp { request, .. } => &request.name,
+            Self::Connect(request) | Self::ConnectTotp { request, .. } => &request.name,
         }
     }
 
     /// Effective ICE policy carried by the job request.
     pub fn ice(&self) -> &crate::ipc::IcePolicyWire {
         match self {
-            Self::Listen(request) => &request.ice,
-            Self::Connect(request) => &request.ice,
+            Self::Listen(request) | Self::ListenTotp { request, .. } => &request.ice,
+            Self::Connect(request) | Self::ConnectTotp { request, .. } => &request.ice,
         }
     }
 
@@ -258,6 +273,104 @@ pub enum EngineCommand {
         /// Request ID.
         request: String,
     },
+    /// Start a TOTP profile enrollment.
+    TotpInit {
+        /// Factor/profile name.
+        name: String,
+        /// Optional issuer label.
+        issuer: Option<String>,
+        /// Optional account label.
+        account: Option<String>,
+    },
+    /// Cancel a pending enrollment/rotation.
+    TotpInitCancel {
+        /// Enrollment flow id.
+        enrollment_id: String,
+        /// Single-flow nonce.
+        nonce: String,
+    },
+    /// Confirm a pending enrollment.
+    TotpInitConfirm {
+        /// Enrollment flow id.
+        enrollment_id: String,
+        /// Single-flow nonce.
+        nonce: String,
+        /// Six-digit code.
+        code: SecretText,
+    },
+    /// List TOTP profiles and bindings.
+    TotpList,
+    /// Local TOTP verification test.
+    TotpVerify {
+        /// Factor/profile name.
+        name: String,
+        /// Six-digit code.
+        code: SecretText,
+    },
+    /// Stage a rotation or explicit recovery.
+    TotpRotateBegin {
+        /// Factor/profile name.
+        name: String,
+        /// Optional issuer label.
+        issuer: Option<String>,
+        /// Optional account label.
+        account: Option<String>,
+        /// Current authenticator code required for normal rotation.
+        current_code: Option<SecretText>,
+        /// Explicit recovery flag.
+        recovery: bool,
+        /// Explicit acknowledgement of the loss-of-authenticator recovery warning.
+        confirm_recovery: bool,
+        /// Optional vault reauthentication passphrase.
+        reauth: Option<SecretText>,
+    },
+    /// Confirm a staged rotation.
+    TotpRotateConfirm {
+        /// Enrollment flow id.
+        enrollment_id: String,
+        /// Single-flow nonce.
+        nonce: String,
+        /// Six-digit code from the new credential.
+        code: SecretText,
+    },
+    /// Remove an unbound profile.
+    TotpRemove {
+        /// Factor/profile name.
+        name: String,
+        /// Current six-digit code.
+        code: SecretText,
+        /// Explicit local confirmation.
+        confirmed: bool,
+    },
+    /// Explicitly bind a service on a stopped service.
+    TotpBind {
+        /// Service name.
+        service: String,
+        /// Factor name.
+        factor: String,
+        /// Optional reauthentication passphrase (omitted for OS keyring).
+        reauth: Option<SecretText>,
+    },
+    /// Explicitly unbind a service on a stopped service.
+    TotpUnbind {
+        /// Service name.
+        service: String,
+        /// Optional reauthentication passphrase (omitted for OS keyring).
+        reauth: Option<SecretText>,
+        /// Explicit local confirmation.
+        confirmed: bool,
+    },
+    /// Submit one connector prompt code.
+    TotpRespond {
+        /// Connector job ID.
+        job: String,
+        /// Prompt nonce.
+        nonce: String,
+        /// Six-digit code.
+        code: SecretText,
+    },
+    /// Cancel all jobs and drop unlocked vault keys.
+    Lock,
 }
 
 /// Engine invocation context. The state store capability is shared with the
@@ -306,6 +419,17 @@ pub trait EngineHandler: Send + Sync + 'static {
     /// Jobs/sessions are deliberately absent from [`RestoredState`].
     fn restore<'a>(&'a self, _state: RestoredState) -> EngineFuture<'a, Result<(), IpcError>> {
         Box::pin(async { Ok(()) })
+    }
+
+    /// Render a pending enrollment QR for private non-JSON delivery on the
+    /// requesting connection. Secret payload bytes never enter an IpcResult.
+    fn totp_enrollment_qr<'a>(
+        &'a self,
+        _ctx: &'a EngineContext,
+        _enrollment_id: String,
+        _nonce: String,
+    ) -> EngineFuture<'a, Result<SecretText, IpcError>> {
+        Box::pin(async { Err(unsupported_ipc_error()) })
     }
 
     /// Handle a non-job command.
@@ -425,6 +549,12 @@ impl JobEventSender {
     pub fn local_status(&self, status: LocalJobStatus) {
         let mut registry = self.registry.lock().unwrap();
         registry.update_local_status(&self.job_id, status);
+    }
+
+    /// Send one owner-only TOTP challenge prompt with no secret material.
+    pub fn totp_challenge(&self, service: &str, nonce: &str, remaining_ms: u64) {
+        let mut registry = self.registry.lock().unwrap();
+        registry.totp_challenge(&self.job_id, service, nonce, remaining_ms);
     }
 }
 
@@ -656,7 +786,7 @@ impl JobRegistry {
         };
         let cancel = CancellationToken::new();
         let (local_port, service_port, peer) = match spec {
-            JobSpec::Listen(request) => (
+            JobSpec::Listen(request) | JobSpec::ListenTotp { request, .. } => (
                 None,
                 request
                     .target
@@ -664,7 +794,9 @@ impl JobRegistry {
                     .and_then(|(_, port)| port.parse::<u16>().ok()),
                 None,
             ),
-            JobSpec::Connect(request) => (request.port, None, request.device.clone()),
+            JobSpec::Connect(request) | JobSpec::ConnectTotp { request, .. } => {
+                (request.port, None, request.device.clone())
+            }
         };
         self.jobs.insert(
             job_id.clone(),
@@ -882,6 +1014,31 @@ impl JobRegistry {
         Ok(())
     }
 
+    fn owner_of(&self, job_id: &str) -> Option<u64> {
+        self.jobs.get(job_id).map(|entry| entry.owner_connection_id)
+    }
+
+    fn has_active_name(&self, name: &str) -> bool {
+        self.jobs.values().any(|entry| entry.name == name)
+    }
+
+    fn totp_challenge(&mut self, job_id: &str, service: &str, nonce: &str, remaining_ms: u64) {
+        let Some(entry) = self.jobs.get_mut(job_id) else {
+            return;
+        };
+        let owner = entry.owner_connection_id;
+        let event = IpcEvent::TotpChallenge {
+            job: entry.job_id.clone(),
+            service: service.to_owned(),
+            method: TOTP_AUTH_METHOD.to_owned(),
+            nonce: nonce.to_owned(),
+            remaining_ms,
+        };
+        if let Some(sink) = entry.subscribers.get_mut(&owner) {
+            let _ = sink.try_send(event);
+        }
+    }
+
     fn detach(&mut self, job_id: &str, connection_id: u64) -> Result<(), IpcError> {
         let entry = self
             .jobs
@@ -1036,6 +1193,9 @@ impl DaemonConfig {
                     .collect();
                 if cfg!(feature = "local-signaling") {
                     features.push(FEATURE_LOCAL_SIGNALING_V1.to_owned());
+                }
+                if cfg!(feature = "totp-v1") {
+                    features.push(FEATURE_AUTHZ_TOTP_V1.to_owned());
                 }
                 features
             },
@@ -1484,10 +1644,40 @@ impl IpcConnectionHandler for DaemonHandler {
         &'a self,
         ctx: &'a ConnectionContext,
         frame: RequestFrame,
-    ) -> Pin<Box<dyn Future<Output = IpcResponse> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = HandlerReply> + Send + 'a>> {
         Box::pin(async move {
             self.state.activity.touch();
             let engine_ctx = self.state.engine_context(ctx);
+            let request_id = frame.id.clone();
+            if let IpcRequest::TotpEnrollmentQr {
+                enrollment_id,
+                nonce,
+            } = frame.request
+            {
+                let reply = match self
+                    .state
+                    .engine
+                    .totp_enrollment_qr(&engine_ctx, enrollment_id.clone(), nonce)
+                    .await
+                {
+                    Ok(qr) => match PrivateFrame::totp_enrollment_qr(
+                        request_id,
+                        enrollment_id.clone(),
+                        qr,
+                    ) {
+                        Ok(private) => HandlerReply {
+                            response: IpcResponse::Ok {
+                                result: IpcResult::TotpEnrollmentQr { enrollment_id },
+                            },
+                            private: Some(private),
+                        },
+                        Err(error) => HandlerReply::json(IpcResponse::Error { error }),
+                    },
+                    Err(error) => HandlerReply::json(IpcResponse::Error { error }),
+                };
+                self.state.activity.touch();
+                return reply;
+            }
             let result: Result<IpcResult, IpcError> = match frame.request {
                 IpcRequest::Ping => Ok(IpcResult::Pong {
                     server_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -1601,6 +1791,217 @@ impl IpcConnectionHandler for DaemonHandler {
                     self.handle_start_local_job(ctx, engine_ctx, LocalJobSpec::Connect(job))
                         .await
                 }
+                IpcRequest::ListenTotp { job, factor } => {
+                    self.handle_start_job(
+                        ctx,
+                        engine_ctx,
+                        JobSpec::ListenTotp {
+                            request: job,
+                            factor,
+                        },
+                    )
+                    .await
+                }
+                IpcRequest::ConnectTotp { job, stdin } => {
+                    self.handle_start_job(
+                        ctx,
+                        engine_ctx,
+                        JobSpec::ConnectTotp {
+                            request: job,
+                            stdin,
+                        },
+                    )
+                    .await
+                }
+                IpcRequest::TotpList => {
+                    self.state
+                        .engine
+                        .handle_command(&engine_ctx, EngineCommand::TotpList)
+                        .await
+                }
+                IpcRequest::TotpInit {
+                    name,
+                    issuer,
+                    account,
+                } => {
+                    self.state
+                        .engine
+                        .handle_command(
+                            &engine_ctx,
+                            EngineCommand::TotpInit {
+                                name,
+                                issuer,
+                                account,
+                            },
+                        )
+                        .await
+                }
+                IpcRequest::TotpInitCancel {
+                    enrollment_id,
+                    nonce,
+                } => {
+                    self.state
+                        .engine
+                        .handle_command(
+                            &engine_ctx,
+                            EngineCommand::TotpInitCancel {
+                                enrollment_id,
+                                nonce,
+                            },
+                        )
+                        .await
+                }
+                IpcRequest::TotpInitConfirm {
+                    enrollment_id,
+                    nonce,
+                    code,
+                } => {
+                    self.state
+                        .engine
+                        .handle_command(
+                            &engine_ctx,
+                            EngineCommand::TotpInitConfirm {
+                                enrollment_id,
+                                nonce,
+                                code,
+                            },
+                        )
+                        .await
+                }
+                IpcRequest::TotpVerify { name, code } => {
+                    self.state
+                        .engine
+                        .handle_command(&engine_ctx, EngineCommand::TotpVerify { name, code })
+                        .await
+                }
+                IpcRequest::TotpRotateBegin {
+                    name,
+                    issuer,
+                    account,
+                    current_code,
+                    recovery,
+                    confirm_recovery,
+                    reauth,
+                } => {
+                    self.state
+                        .engine
+                        .handle_command(
+                            &engine_ctx,
+                            EngineCommand::TotpRotateBegin {
+                                name,
+                                issuer,
+                                account,
+                                current_code,
+                                recovery,
+                                confirm_recovery,
+                                reauth,
+                            },
+                        )
+                        .await
+                }
+                IpcRequest::TotpRotateConfirm {
+                    enrollment_id,
+                    nonce,
+                    code,
+                } => {
+                    self.state
+                        .engine
+                        .handle_command(
+                            &engine_ctx,
+                            EngineCommand::TotpRotateConfirm {
+                                enrollment_id,
+                                nonce,
+                                code,
+                            },
+                        )
+                        .await
+                }
+                IpcRequest::TotpRemove {
+                    name,
+                    code,
+                    confirmed,
+                } => {
+                    self.state
+                        .engine
+                        .handle_command(
+                            &engine_ctx,
+                            EngineCommand::TotpRemove {
+                                name,
+                                code,
+                                confirmed,
+                            },
+                        )
+                        .await
+                }
+                IpcRequest::TotpBind {
+                    service,
+                    factor,
+                    reauth,
+                } => {
+                    if self.state.registry().has_active_name(&service) {
+                        Err(IpcError::invalid_request(
+                            "stop the service before changing its TOTP binding",
+                        ))
+                    } else {
+                        self.state
+                            .engine
+                            .handle_command(
+                                &engine_ctx,
+                                EngineCommand::TotpBind {
+                                    service,
+                                    factor,
+                                    reauth,
+                                },
+                            )
+                            .await
+                    }
+                }
+                IpcRequest::TotpUnbind {
+                    service,
+                    reauth,
+                    confirmed,
+                } => {
+                    if self.state.registry().has_active_name(&service) {
+                        Err(IpcError::invalid_request(
+                            "stop the service before changing its TOTP binding",
+                        ))
+                    } else {
+                        self.state
+                            .engine
+                            .handle_command(
+                                &engine_ctx,
+                                EngineCommand::TotpUnbind {
+                                    service,
+                                    reauth,
+                                    confirmed,
+                                },
+                            )
+                            .await
+                    }
+                }
+                IpcRequest::TotpRespond { job, nonce, code } => {
+                    if self.state.registry().owner_of(&job) != Some(ctx.connection_id) {
+                        Err(IpcError::from_core(&mxcat_core::CoreError::auth_denied(
+                            "TOTP prompt response is not scoped to this job owner",
+                        )))
+                    } else {
+                        self.state
+                            .engine
+                            .handle_command(
+                                &engine_ctx,
+                                EngineCommand::TotpRespond { job, nonce, code },
+                            )
+                            .await
+                    }
+                }
+                IpcRequest::Lock => {
+                    self.state.registry().cancel_all("lock");
+                    self.state.activity.touch();
+                    self.state
+                        .engine
+                        .handle_command(&engine_ctx, EngineCommand::Lock)
+                        .await
+                }
                 IpcRequest::Attach { job } => {
                     let result = self
                         .state
@@ -1652,7 +2053,9 @@ impl IpcConnectionHandler for DaemonHandler {
                             let config_path = match config_path {
                                 Some(path) => match path.to_path_buf() {
                                     Ok(path) => Some(path),
-                                    Err(error) => return IpcResponse::Error { error },
+                                    Err(error) => {
+                                        return HandlerReply::json(IpcResponse::Error { error });
+                                    }
                                 },
                                 None => None,
                             };
@@ -1678,10 +2081,10 @@ impl IpcConnectionHandler for DaemonHandler {
                 }
             };
             self.state.activity.touch();
-            match result {
+            HandlerReply::json(match result {
                 Ok(result) => IpcResponse::Ok { result },
                 Err(error) => IpcResponse::Error { error },
-            }
+            })
         })
     }
 

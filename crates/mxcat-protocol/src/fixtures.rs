@@ -39,6 +39,7 @@ pub const VALID_MESSAGE_FIXTURES: &[JsonFixture] = json_fixtures![
     ("busy", "messages/valid/busy.json"),
     ("reject", "messages/valid/reject.json"),
     ("grant", "messages/valid/grant.json"),
+    ("grant_totp", "messages/valid/grant_totp.json"),
     ("rtc_offer_inline", "messages/valid/rtc_offer_inline.json"),
     (
         "rtc_answer_fragment",
@@ -91,7 +92,6 @@ pub const INVALID_MESSAGE_FIXTURES: &[JsonFixture] = json_fixtures![
         "busy_with_address",
         "messages/invalid/busy_with_address.json"
     ),
-    ("grant_totp", "messages/invalid/grant_totp.json"),
     (
         "grant_unknown_method",
         "messages/invalid/grant_unknown_method.json"

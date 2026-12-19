@@ -438,6 +438,12 @@ impl EngineHandler for MockEngine {
                     device: None,
                     homeserver: None,
                 }),
+                _ => Err(ipc_error(
+                    "INVALID_REQUEST",
+                    "mock engine does not implement this command",
+                    ExitStatus::InvalidInput,
+                    "Correct the request and retry.",
+                )),
             }
         })
     }
@@ -494,6 +500,12 @@ impl EngineHandler for MockEngine {
                     cancel.cancelled().await;
                     Ok(())
                 }
+                JobSpec::ListenTotp { .. } | JobSpec::ConnectTotp { .. } => Err(ipc_error(
+                    "INVALID_REQUEST",
+                    "mock engine does not implement TOTP jobs",
+                    ExitStatus::InvalidInput,
+                    "Correct the request and retry.",
+                )),
             }
         })
     }

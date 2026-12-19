@@ -559,3 +559,261 @@ jobs:
           bash scripts/local-signaling-matrix.sh "${args[@]}"
           python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); print("Local signaling Runbook C:", d["summary"])' \
             "$RUNNER_TEMP/local-signaling-podman.json" >> "$GITHUB_STEP_SUMMARY"
+
+  totp-v1-off:
+    name: TOTP v1 feature-off contract and fixtures
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config perl
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
+      - name: Detect 2FA feature defaults and device-v1 default
+        id: features
+        run: |
+          mkdir -p "$RUNNER_TEMP/2fa-artifacts"
+          python3 tests/2fa/features.py --check-default-off \
+            --github-output "$GITHUB_OUTPUT" \
+            --out "$RUNNER_TEMP/2fa-artifacts/features.json"
+          python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); print("2FA features:", {k: d[k] for k in ("totp_v1_present", "totp_v1_default_on", "device_v1_default", "local_signaling_cli", "mxcat_totp_keyring_feature")})' \
+            "$RUNNER_TEMP/2fa-artifacts/features.json" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Check Android metadata gating for keyring Linux dependencies
+        run: |
+          cargo metadata --locked --all-features --filter-platform aarch64-linux-android --format-version 1 \
+            > "$RUNNER_TEMP/2fa-android-metadata.json"
+          python3 tests/2fa/metadata_gate.py \
+            --metadata "$RUNNER_TEMP/2fa-android-metadata.json" \
+            --label android-all-features \
+            --require mxcat-totp totp-rs qrcode argon2 chacha20poly1305 \
+            --forbid keyring zbus secret-service zbus-secret-service-keyring-store mdns-sd \
+            --out "$RUNNER_TEMP/2fa-artifacts/android-metadata-gate.json"
+          cargo metadata --locked --format-version 1 \
+            > "$RUNNER_TEMP/2fa-default-metadata.json"
+          python3 tests/2fa/metadata_gate.py \
+            --metadata "$RUNNER_TEMP/2fa-default-metadata.json" \
+            --label host-default \
+            --require mxcat-totp \
+            --forbid keyring zbus secret-service zbus-secret-service-keyring-store \
+            --out "$RUNNER_TEMP/2fa-artifacts/default-metadata-gate.json"
+      - name: Test core protocol, TOTP, runtime and CLI with feature-off defaults
+        run: |
+          cargo test -p mxcat-core -p mxcat-protocol -p mxcat-totp --locked
+          cargo test -p mxcat-runtime --locked
+          cargo test -p mxcat-cli --locked
+      - name: Build default and test local-signaling CLI combinations
+        run: |
+          mkdir -p "$RUNNER_TEMP/2fa-artifacts" "$RUNNER_TEMP/2fa-bin"
+          cargo build -p mxcat-cli --locked --bin mxcat
+          cp target/debug/mxcat "$RUNNER_TEMP/2fa-bin/mxcat-default"
+          if grep -Eq '^[[:space:]]*local-signaling[[:space:]]*=' crates/mxcat-cli/Cargo.toml; then
+            cargo test -p mxcat-cli --features local-signaling --locked
+            cargo build -p mxcat-cli --features local-signaling --locked --bin mxcat
+          else
+            echo "::notice title=local-signaling feature-off CLI SKIPPED::local-signaling feature is not present"
+          fi
+      - name: Run 2FA fixture matrix and leak checks
+        run: |
+          bin="$RUNNER_TEMP/2fa-bin/mxcat-default"
+          scripts/2fa-matrix.sh --suite all --crate-tests-passed \
+            --bin "$bin" \
+            --binary-revision "$(git rev-parse HEAD)" \
+            --binary-sha256 "$(sha256sum "$bin" | awk '{print $1}')" \
+            --out "$RUNNER_TEMP/2fa-artifacts/matrix-off.json"
+          python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); print("TOTP v1 feature-off matrix:", d["summary"])' \
+            "$RUNNER_TEMP/2fa-artifacts/matrix-off.json" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Scan sanitized artifacts and record feature-off summary
+        if: always()
+        run: |
+          if [ -d "$RUNNER_TEMP/2fa-artifacts" ]; then
+            python3 tests/2fa/leak-scan.py \
+              --dir "$RUNNER_TEMP/2fa-artifacts" \
+              --out "$RUNNER_TEMP/2fa-artifact-leak-scan.json"
+          fi
+
+  totp-v1-on:
+    name: TOTP v1 feature-on build and tests (feature-detected)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config perl
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
+      - name: Detect totp-v1 feature and default-off invariant
+        id: feature
+        run: |
+          mkdir -p "$RUNNER_TEMP/2fa-artifacts" "$RUNNER_TEMP/2fa-bin"
+          python3 tests/2fa/features.py --check-default-off \
+            --github-output "$GITHUB_OUTPUT" \
+            --out "$RUNNER_TEMP/2fa-artifacts/features-on.json"
+          present="$(python3 -c 'import json, sys; print("true" if json.load(open(sys.argv[1]))["totp_v1_present"] else "false")' "$RUNNER_TEMP/2fa-artifacts/features-on.json")"
+          cli="$(python3 -c 'import json, sys; print("true" if json.load(open(sys.argv[1]))["totp_v1_cli"] else "false")' "$RUNNER_TEMP/2fa-artifacts/features-on.json")"
+          runtime="$(python3 -c 'import json, sys; print("true" if json.load(open(sys.argv[1]))["totp_v1_runtime"] else "false")' "$RUNNER_TEMP/2fa-artifacts/features-on.json")"
+          echo "present=$present" >> "$GITHUB_OUTPUT"
+          echo "cli=$cli" >> "$GITHUB_OUTPUT"
+          echo "runtime=$runtime" >> "$GITHUB_OUTPUT"
+          if [ "$present" != "true" ]; then
+            message="SKIP: totp-v1 Cargo feature is not present in workspace crates at this revision"
+            echo "$message"
+            echo "$message" >> "$GITHUB_STEP_SUMMARY"
+            echo "::notice title=TOTP v1 feature-on SKIPPED::$message"
+          fi
+      - name: Test feature-on combinations
+        if: steps.feature.outputs.present == 'true'
+        run: |
+          cargo test -p mxcat-core -p mxcat-protocol --locked
+          cargo test -p mxcat-totp --all-features --locked
+          if [ "${{ steps.feature.outputs.cli }}" = "true" ]; then
+            cargo test -p mxcat-cli --features totp-v1 --locked
+            cargo test -p mxcat-cli --all-features --locked
+            if grep -Eq '^[[:space:]]*local-signaling[[:space:]]*=' crates/mxcat-cli/Cargo.toml; then
+              cargo test -p mxcat-cli --features totp-v1,local-signaling --locked
+            fi
+            cargo build -p mxcat-cli --all-features --locked --bin mxcat
+            cp target/debug/mxcat "$RUNNER_TEMP/2fa-bin/mxcat-all"
+          fi
+          if [ "${{ steps.feature.outputs.runtime }}" = "true" ]; then
+            cargo test -p mxcat-runtime --features totp-v1 --locked
+            cargo test -p mxcat-runtime --all-features --locked
+            if grep -Eq '^[[:space:]]*local-signaling[[:space:]]*=' crates/mxcat-runtime/Cargo.toml; then
+              cargo test -p mxcat-runtime --features totp-v1,local-signaling,webrtc-backend --locked
+            fi
+          fi
+      - name: Run 2FA feature-on matrix
+        if: steps.feature.outputs.present == 'true'
+        run: |
+          args=(--suite all --crate-tests-passed --runtime-cli-tests-passed --require-cli
+            --out "$RUNNER_TEMP/2fa-artifacts/matrix-on.json")
+          bin="$RUNNER_TEMP/2fa-bin/mxcat-all"
+          if [ -x "$bin" ]; then
+            args+=(--bin "$bin" \
+              --binary-revision "$(git rev-parse HEAD)" \
+              --binary-sha256 "$(sha256sum "$bin" | awk '{print $1}')")
+          fi
+          scripts/2fa-matrix.sh "${args[@]}"
+          python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); print("TOTP v1 feature-on matrix:", d["summary"])' \
+            "$RUNNER_TEMP/2fa-artifacts/matrix-on.json" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Record feature-on skip and fixture evidence
+        if: steps.feature.outputs.present != 'true'
+        run: |
+          scripts/2fa-matrix.sh --suite all \
+            --out "$RUNNER_TEMP/2fa-artifacts/matrix-on-skipped.json"
+          python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); print("TOTP v1 feature-on matrix (feature absent):", d["summary"])' \
+            "$RUNNER_TEMP/2fa-artifacts/matrix-on-skipped.json" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  totp-v1-gates:
+    name: TOTP v1 MSRV, REUSE and cargo-deny gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust 1.96.0 toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.96.0"
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        env:
+          RUSTUP_TOOLCHAIN: "1.96.0"
+      - name: Check and test TOTP contract, runtime and CLI crates on Rust 1.96.0
+        run: |
+          version="$(rustc +1.96.0 --version)"
+          echo "$version"
+          [[ "$version" == rustc\ 1.96.0\ * ]]
+          cargo +1.96.0 check -p mxcat-core -p mxcat-protocol -p mxcat-totp --locked
+          cargo +1.96.0 test -p mxcat-core -p mxcat-protocol -p mxcat-totp --locked
+          cargo +1.96.0 test -p mxcat-totp --all-features --locked
+          cargo +1.96.0 check -p mxcat-cli --features totp-v1 --locked
+          cargo +1.96.0 check -p mxcat-runtime --features totp-v1 --locked
+          cargo +1.96.0 test -p mxcat-cli --features totp-v1 --locked
+          cargo +1.96.0 test -p mxcat-runtime --features totp-v1 --locked
+      - name: Install Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install pinned REUSE tool
+        run: python -m pip install --disable-pip-version-check 'reuse[charset-normalizer]==6.3.0'
+      - name: Lint license metadata for 2FA fixtures and docs
+        run: reuse lint
+      - name: Install pinned cargo-deny
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/cargo-deny.tar.gz" \
+            https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz
+          echo "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c  $RUNNER_TEMP/cargo-deny.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/cargo-deny.tar.gz" -C "$RUNNER_TEMP"
+          sudo install -m 0755 "$RUNNER_TEMP/cargo-deny-0.22.3-x86_64-unknown-linux-musl/cargo-deny" /usr/local/bin/cargo-deny
+      - name: Check TOTP dependency policy
+        run: cargo deny check
+
+  totp-v1-leak-scan:
+    name: TOTP v1 synthetic fixture leak scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Run fixture self-checks, leak self-test and repository hygiene check
+        run: |
+          mkdir -p "$RUNNER_TEMP/2fa-artifacts"
+          tests/2fa/totp_fixture_selftest.py --out "$RUNNER_TEMP/2fa-artifacts/totp-fixture.json"
+          tests/2fa/private_input_harness.py --out "$RUNNER_TEMP/2fa-artifacts/private-input.json"
+          tests/2fa/policy_fixture_selftest.py --out "$RUNNER_TEMP/2fa-artifacts/policy-fixture.json"
+          tests/2fa/runbook_fixture_selftest.py --out "$RUNNER_TEMP/2fa-artifacts/runbook-fixture.json"
+          tests/2fa/provenance_selftest.py --out "$RUNNER_TEMP/2fa-artifacts/provenance-fixture.json"
+          tests/2fa/leak-scan.py --self-test --repo-check \
+            --out "$RUNNER_TEMP/2fa-artifacts/leak-scan.json"
+          scripts/2fa-matrix.sh --suite leak \
+            --out "$RUNNER_TEMP/2fa-artifacts/matrix-leak.json"
+      - name: Dry-run generator, generate sanitized fixture output and clean up
+        run: |
+          tests/2fa/generate-fixtures.sh --dry-run \
+            > "$RUNNER_TEMP/2fa-artifacts/generate-dry-run.json"
+          fixture_dir="$(mktemp -d "$RUNNER_TEMP/mxcat-2fa-fixture-XXXXXX")"
+          rmdir "$fixture_dir"
+          trap 'tests/2fa/cleanup-fixtures.sh "$fixture_dir" >/dev/null 2>&1 || true' EXIT
+          tests/2fa/generate-fixtures.sh --out "$fixture_dir" \
+            > "$RUNNER_TEMP/2fa-artifacts/generate-sanitized.json"
+          tests/2fa/cleanup-fixtures.sh "$fixture_dir"
+          trap - EXIT
+          python3 tests/2fa/leak-scan.py \
+            --dir "$RUNNER_TEMP/2fa-artifacts" \
+            --out "$RUNNER_TEMP/2fa-artifacts/leak-scan-artifacts.json"
+      - name: Record leak-scan summary
+        if: always()
+        run: |
+          python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); print("2FA leak scan:", d["status"], "findings", d["findings_count"])' \
+            "$RUNNER_TEMP/2fa-artifacts/leak-scan.json" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true

@@ -21,6 +21,7 @@ pub mod ipc;
 pub mod local_signaling;
 pub mod shutdown;
 pub mod store;
+pub mod totp;
 
 pub use clock::{
     MonotonicInstant, SUSPEND_WAKE_SLICE, SuspendAwareClock, SystemSuspendClock,
@@ -54,12 +55,13 @@ pub use ipc::{
     DEFAULT_SUPPORTED_FEATURES, DeviceInfo, DiscoveryOffer, DoctorCheck, EventFrame, EventSink,
     FEATURE_ATTACH_V1, FEATURE_AUTHZ_DEVICE_V1, FEATURE_ENROLLMENT_V1, FEATURE_FORWARDING_V1,
     FEATURE_LOGIN_DEVICE_CODE_V1, FEATURE_VERIFY_SAS_V1, FixedPeerUid, FrameReadError,
-    IPC_PROTOCOL_VERSION, IcePolicyWire, IpFamilyWire, IpcClient, IpcConnectionConfig,
-    IpcConnectionHandler, IpcError, IpcEvent, IpcRequest, IpcResponse, IpcResult, IpcServer,
-    IpcServerError, JobInfo, LinuxPeerUid, ListenRequest, ListenerModeWire, MAX_IPC_FRAME_BYTES,
-    NetworkDisclosureInfo, ObservedCandidateInfo, PeerUidSource, RequestFrame, RequestId,
-    ResponseFrame, SCOPE_WARNING, SasEmojiInfo, ServerFrame, StopSelectorWire, TurnModeWire,
-    WirePath, decode_frame, encode_frame, read_frame_bytes, validate_feature_id, write_frame_body,
+    HandlerReply, IPC_PROTOCOL_VERSION, IcePolicyWire, IpFamilyWire, IpcClient,
+    IpcConnectionConfig, IpcConnectionHandler, IpcError, IpcEvent, IpcRequest, IpcResponse,
+    IpcResult, IpcServer, IpcServerError, JobInfo, LinuxPeerUid, ListenRequest, ListenerModeWire,
+    MAX_IPC_FRAME_BYTES, NetworkDisclosureInfo, ObservedCandidateInfo, PRIVATE_FRAME_MAGIC,
+    PeerUidSource, PrivateFrame, RequestFrame, RequestId, ResponseFrame, SCOPE_WARNING,
+    SasEmojiInfo, ServerFrame, StopSelectorWire, TurnModeWire, WirePath, decode_frame,
+    encode_frame, read_frame_bytes, validate_feature_id, write_frame_body,
 };
 pub use local_signaling::{
     FEATURE_LOCAL_SIGNALING_V1, LOCAL_SIGNALING_UNSUPPORTED_CODE, LocalConnectRequest,
@@ -80,4 +82,9 @@ pub use store::{
     ServicePolicyRecord, ServicePolicyState, StateStore, StoreError, StoredCredentials,
     UnlockablePassphraseKeyProvider, atomic_write_private, current_uid, ensure_private_dir,
     open_private_log_file, resolve_paths, validate_private_file, validate_profile_name,
+};
+pub use totp::{
+    FEATURE_AUTHZ_TOTP_V1, TOTP_AUTH_METHOD, TOTP_POLICY_SCHEMA_VERSION, TotpBindingInfo,
+    TotpEnrollmentStarted, TotpListSummary, TotpProfileSummary, TotpRotateOutcome,
+    TotpRuntimeError, TotpService,
 };

@@ -12,7 +12,7 @@ Android support is a later milestone and is not implemented as an application in
 - Live Matrix device-code login, Element SAS verification, mutual trust, and TURN-relayed basics were verified on the earlier T12f/T13d live-test stack; T14 onward is covered by automated validation only, and final-binary live smoke is blocked by a locked local profile and deferred by the user. Public STUN direct traversal, live filtered-sync/enrollment delivery, live TURN expiry/refresh and relay-only, live systemd/OAuth/disclosure paths, two-host/one-hour performance, release tag/publication, and Android device behavior remain unverified in this environment. TURN pre-expiry refresh scheduling, filtered sync loop, login method selection, suspend-aware timers, and encrypted enrollment transport are wired and covered by Linux loopback/mock tests; loopback WebRTC/TCP and engine tests are verified on Linux.
 - Target architecture: Kotlin with Jetpack Compose and UniFFI, using a Rust library built for `arm64-v8a` plus `x86_64` emulator tests.
 - Priority: `connect` and device approval first. The app must reuse the same protocol fixtures and engine as Linux and interoperate with an unmodified released Linux listener; no such release exists yet.
-- v1 parity: the `device-v1` authorization boundary; TOTP remains deferred and reserved identifiers/flags are rejected until implemented.
+- v1 parity: the `device-v1` authorization boundary remains the default. Optional TOTP core/protocol contracts, the `mxcat-totp` crypto/vault crate, and feature-gated Linux runtime/CLI TOTP commands exist, while Android single-use lifecycle/callback handling remains pending; F14 and Android Keystore/backup rules are tracked in [2FA authentication](2fa.md).
 
 ## Architecture and library boundary
 
@@ -86,6 +86,7 @@ Required before claiming Android support:
 - Verify that reconnect after lease expiry closes old streams and requires fresh intent, and that an old session never transfers to another device.
 - Verify Keystore protection and backup/device-transfer exclusion; confirm a restored install needs fresh verification.
 - Confirm UI state, logs, notifications, and crash output contain no credentials, tokens, OTPs, SDP, raw payloads, or persistent private addresses.
+- For optional TOTP, exercise foreground/background, screen rotation, prompt dismissal, process termination and duplicate callback delivery (F14 in [2FA authentication](2fa.md)): no persisted code or seed, no duplicate submission, single-use callback, and explicit fresh recovery; none of this Android lifecycle behavior is implemented or executed yet.
 - Record device models, Android versions, target SDK, server versions, and measured battery/connectivity behavior with actual results. Mark unavailable hardware or provider checks as pending.
 
 See [Protocol v1](protocol-v1.md), [Authentication](authentication.md), and [Security](security.md) for the shared engine contract. All Android implementation and Android device verification remain pending; the arm64 workspace compile probe passed locally with NDK r27c and is repeated by the CI job. Live evidence elsewhere is limited to the earlier T12f/T13d stack, T14 onward is automated only, final-binary live smoke is blocked by a locked local profile and deferred by the user, and the external pending gates are tracked in [Testing](testing.md).

@@ -1,0 +1,1183 @@
+// SPDX-FileCopyrightText: 2026 mxcat contributors
+// SPDX-License-Identifier: MPL-2.0
+
+//! Versioned authenticated vault envelopes and atomic local storage.
+//!
+//! The vault uses a random 32-byte vault key, distinct HKDF-SHA256 subkeys for
+//! the `matrix` and `totp` namespaces, XChaCha20-Poly1305 authenticated
+//! encryption, and Argon2id v19 passphrase wrapping with a fresh salt per
+//! wrap. Vault envelopes are a new versioned format with their own AAD domain,
+//! separate from any legacy PBKDF2/HMAC store.
+//!
+//! The default passphrase parameters are Argon2id v19, `m_cost = 19456 KiB`,
+//! `t_cost = 2`, `p_cost = 1` (OWASP baseline). They are validated and bound
+//! into the wrapping AAD, so an envelope cannot silently downgrade them.
+//!
+//! The file store keeps owner-only permissions, writes artifacts atomically
+//! with fsync and rename, retains the previous encrypted envelope as a backup
+//! at the same protection level, and fails closed when a marker or generation
+//! indicates a restored backup or inconsistent state. It is not a substitute
+//! for a transactional database when several processes share one generation;
+//! the runtime serializes validation and callers must call the store before
+//! admitting a session.
+
+use std::fmt;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use argon2::{Algorithm as Argon2Algorithm, Argon2, Version as Argon2Version};
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{Key as AeadKey, XChaCha20Poly1305, XNonce};
+use hkdf::Hkdf;
+use secrecy::{ExposeSecret, SecretString};
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::error::VaultError;
+
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+
+/// Current vault envelope and marker schema version.
+pub const VAULT_SCHEMA_VERSION: u32 = 1;
+/// Argon2id version identifier (0x13).
+pub const ARGON2_VERSION: u32 = 0x13;
+/// Length of a random vault key, wrapping key and namespace subkey in bytes.
+pub const VAULT_KEY_LEN: usize = 32;
+/// Length of an Argon2id salt in bytes.
+pub const ARGON2_SALT_LEN: usize = 16;
+/// Length of an XChaCha20-Poly1305 nonce in bytes.
+pub const XNONCE_LEN: usize = 24;
+/// Length of a Poly1305 authentication tag in bytes.
+pub const AEAD_TAG_LEN: usize = 16;
+/// Maximum accepted artifact size for loading.
+pub const MAX_ARTIFACT_BYTES: usize = 16 * 1024 * 1024;
+
+const KEY_DERIVATION_SALT: &[u8] = b"mxcat.crypto.v1.hkdf.salt";
+const WRAP_KEY_DOMAIN: &[u8] = b"mxcat.crypto.v1.wrapped-key";
+const DATA_DOMAIN: &[u8] = b"mxcat.crypto.v1.data";
+const KEY_ARTIFACT: &str = "vault-key";
+
+/// Distinct key namespace inside the vault.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyNamespace {
+    /// Matrix credentials and SDK store material.
+    Matrix,
+    /// TOTP seeds, key generations and replay counters.
+    Totp,
+}
+
+impl KeyNamespace {
+    /// Stable namespace label used in envelopes and marker artifacts.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Matrix => "matrix",
+            Self::Totp => "totp",
+        }
+    }
+
+    fn hkdf_info(self) -> &'static [u8] {
+        match self {
+            Self::Matrix => b"mxcat.crypto.v1.data.matrix",
+            Self::Totp => b"mxcat.crypto.v1.data.totp",
+        }
+    }
+
+    fn artifact(self) -> &'static str {
+        self.as_str()
+    }
+}
+
+/// Supported key derivation algorithms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KdfAlgorithm {
+    /// Argon2id.
+    #[serde(rename = "argon2id")]
+    Argon2id,
+}
+
+/// Supported AEAD algorithms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AeadAlgorithm {
+    /// XChaCha20-Poly1305 with a 24-byte nonce.
+    #[serde(rename = "xchacha20poly1305")]
+    XChaCha20Poly1305,
+}
+
+/// Versioned Argon2id cost parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Argon2Params {
+    /// Memory cost in KiB.
+    pub m_cost_kib: u32,
+    /// Iteration count.
+    pub t_cost: u32,
+    /// Degree of parallelism.
+    pub p_cost: u32,
+}
+
+impl Argon2Params {
+    /// Recommended passphrase vault parameters (OWASP baseline).
+    pub const RECOMMENDED: Self = Self {
+        m_cost_kib: 19 * 1024,
+        t_cost: 2,
+        p_cost: 1,
+    };
+    /// Upper bound on memory cost accepted from stored envelopes (256 MiB).
+    pub const MAX_M_COST_KIB: u32 = 262_144;
+    /// Upper bound on iterations accepted from stored envelopes.
+    pub const MAX_T_COST: u32 = 16;
+    /// Upper bound on parallelism accepted from stored envelopes.
+    pub const MAX_P_COST: u32 = 16;
+
+    /// Return the recommended parameters.
+    pub const fn recommended() -> Self {
+        Self::RECOMMENDED
+    }
+
+    /// Validate the parameters against minimum recommended and maximum DoS
+    /// bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::InvalidKdfParams`] when any cost is outside the
+    /// accepted range.
+    pub fn validate(self) -> Result<(), VaultError> {
+        if self.m_cost_kib < Self::RECOMMENDED.m_cost_kib
+            || self.m_cost_kib > Self::MAX_M_COST_KIB
+            || self.t_cost < Self::RECOMMENDED.t_cost
+            || self.t_cost > Self::MAX_T_COST
+            || self.p_cost < 1
+            || self.p_cost > Self::MAX_P_COST
+            || self.m_cost_kib < self.p_cost.saturating_mul(8)
+        {
+            Err(VaultError::InvalidKdfParams)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn to_argon2(self) -> Result<Argon2<'static>, VaultError> {
+        self.validate()?;
+        let params = argon2::Params::new(
+            self.m_cost_kib,
+            self.t_cost,
+            self.p_cost,
+            Some(VAULT_KEY_LEN),
+        )
+        .map_err(|_| VaultError::InvalidKdfParams)?;
+        Ok(Argon2::new(
+            Argon2Algorithm::Argon2id,
+            Argon2Version::V0x13,
+            params,
+        ))
+    }
+}
+
+impl Default for Argon2Params {
+    fn default() -> Self {
+        Self::recommended()
+    }
+}
+
+/// Measure one recommended-parameter derivation with a fixed synthetic
+/// passphrase for calibration only.
+///
+/// The passphrase is public and must never be used as a real credential.
+///
+/// # Errors
+///
+/// Returns derivation errors.
+pub fn benchmark_recommended_derivation() -> Result<Duration, VaultError> {
+    let passphrase = SecretString::from("mxcat-benchmark-only-not-a-secret");
+    let salt = [0u8; ARGON2_SALT_LEN];
+    let mut output = Zeroizing::new([0u8; VAULT_KEY_LEN]);
+    let start = Instant::now();
+    derive_wrapping_key(&passphrase, &salt, Argon2Params::recommended(), &mut output)?;
+    Ok(start.elapsed())
+}
+
+fn derive_wrapping_key(
+    passphrase: &SecretString,
+    salt: &[u8; ARGON2_SALT_LEN],
+    params: Argon2Params,
+    output: &mut [u8; VAULT_KEY_LEN],
+) -> Result<(), VaultError> {
+    let argon = params.to_argon2()?;
+    argon
+        .hash_password_into(passphrase.expose_secret().as_bytes(), salt, output)
+        .map_err(|_| VaultError::DerivationFailed)
+}
+
+fn wrap_aad(generation: u64, params: Argon2Params, salt: &[u8; ARGON2_SALT_LEN]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(WRAP_KEY_DOMAIN.len() + 32);
+    aad.extend_from_slice(WRAP_KEY_DOMAIN);
+    aad.push(0);
+    aad.extend_from_slice(&VAULT_SCHEMA_VERSION.to_be_bytes());
+    aad.extend_from_slice(&ARGON2_VERSION.to_be_bytes());
+    aad.extend_from_slice(&params.m_cost_kib.to_be_bytes());
+    aad.extend_from_slice(&params.t_cost.to_be_bytes());
+    aad.extend_from_slice(&params.p_cost.to_be_bytes());
+    aad.extend_from_slice(&generation.to_be_bytes());
+    aad.extend_from_slice(salt);
+    aad
+}
+
+fn data_aad(namespace: KeyNamespace, generation: u64) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(DATA_DOMAIN.len() + 40);
+    aad.extend_from_slice(DATA_DOMAIN);
+    aad.push(0);
+    aad.extend_from_slice(&VAULT_SCHEMA_VERSION.to_be_bytes());
+    aad.extend_from_slice(namespace.as_str().as_bytes());
+    aad.push(0);
+    aad.extend_from_slice(&generation.to_be_bytes());
+    aad
+}
+
+fn decode_b64_exact(value: &str, len: usize) -> Result<Vec<u8>, ()> {
+    let bytes = data_encoding::BASE64
+        .decode(value.as_bytes())
+        .map_err(|_| ())?;
+    if bytes.len() != len {
+        return Err(());
+    }
+    Ok(bytes)
+}
+
+#[derive(Deserialize)]
+struct SchemaVersionPeek {
+    schema_version: u32,
+}
+
+/// Read only the schema version from a versioned JSON envelope or marker.
+///
+/// # Errors
+///
+/// Returns [`VaultError::InvalidEnvelope`] when the input is not a JSON object
+/// with an integer `schema_version`.
+pub fn detect_schema_version(bytes: &[u8]) -> Result<u32, VaultError> {
+    let peek: SchemaVersionPeek =
+        serde_json::from_slice(bytes).map_err(|_| VaultError::InvalidEnvelope)?;
+    Ok(peek.schema_version)
+}
+
+/// Vault key wrapped by an Argon2id passphrase key.
+///
+/// The envelope contains only public KDF metadata, a salt, a nonce and
+/// ciphertext. It has no plaintext key material and no passphrase field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WrappedVaultKey {
+    /// Envelope schema version.
+    pub schema_version: u32,
+    /// Monotonic wrapping generation (starts at 1).
+    pub generation: u64,
+    /// Key derivation algorithm.
+    pub kdf: KdfAlgorithm,
+    /// Key derivation algorithm version.
+    pub kdf_version: u32,
+    /// Key derivation cost parameters.
+    pub kdf_params: Argon2Params,
+    /// Base64-encoded fresh salt.
+    pub salt: String,
+    /// Authenticated encryption algorithm.
+    pub aead: AeadAlgorithm,
+    /// Base64-encoded nonce.
+    pub nonce: String,
+    /// Base64-encoded wrapped vault key ciphertext.
+    pub ciphertext: String,
+}
+
+impl WrappedVaultKey {
+    /// Wrap a vault key with a fresh Argon2id salt and fresh nonce.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::InvalidPassphrase`] for an empty passphrase,
+    /// [`VaultError::Randomness`] if OS randomness fails and derivation or
+    /// encryption errors otherwise.
+    pub fn wrap(
+        passphrase: &SecretString,
+        key: &VaultKey,
+        generation: u64,
+    ) -> Result<Self, VaultError> {
+        if passphrase.expose_secret().is_empty() {
+            return Err(VaultError::InvalidPassphrase);
+        }
+        if generation == 0 {
+            return Err(VaultError::InvalidGeneration);
+        }
+        let params = Argon2Params::recommended();
+        let mut salt = [0u8; ARGON2_SALT_LEN];
+        getrandom::fill(&mut salt).map_err(|_| VaultError::Randomness)?;
+        let mut nonce = [0u8; XNONCE_LEN];
+        getrandom::fill(&mut nonce).map_err(|_| VaultError::Randomness)?;
+
+        let mut derived = Zeroizing::new([0u8; VAULT_KEY_LEN]);
+        derive_wrapping_key(passphrase, &salt, params, &mut derived)?;
+        let aad = wrap_aad(generation, params, &salt);
+        let cipher = XChaCha20Poly1305::new(&AeadKey::from(*derived));
+        let ciphertext = cipher
+            .encrypt(
+                &XNonce::from(nonce),
+                Payload {
+                    msg: key.as_bytes().as_slice(),
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| VaultError::EncryptionFailed)?;
+
+        Ok(Self {
+            schema_version: VAULT_SCHEMA_VERSION,
+            generation,
+            kdf: KdfAlgorithm::Argon2id,
+            kdf_version: ARGON2_VERSION,
+            kdf_params: params,
+            salt: data_encoding::BASE64.encode(&salt),
+            aead: AeadAlgorithm::XChaCha20Poly1305,
+            nonce: data_encoding::BASE64.encode(&nonce),
+            ciphertext: data_encoding::BASE64.encode(&ciphertext),
+        })
+    }
+
+    /// Unwrap the vault key with the passphrase.
+    ///
+    /// Wrong passphrases and tampered ciphertexts return the same
+    /// [`VaultError::AuthenticationFailed`] error.
+    ///
+    /// # Errors
+    ///
+    /// Returns validation, derivation or authentication errors.
+    pub fn unwrap_key(&self, passphrase: &SecretString) -> Result<VaultKey, VaultError> {
+        self.validate_metadata()?;
+        let salt_vec =
+            decode_b64_exact(&self.salt, ARGON2_SALT_LEN).map_err(|()| VaultError::InvalidSalt)?;
+        let mut salt = [0u8; ARGON2_SALT_LEN];
+        salt.copy_from_slice(&salt_vec);
+        let nonce_vec =
+            decode_b64_exact(&self.nonce, XNONCE_LEN).map_err(|()| VaultError::InvalidNonce)?;
+        let mut nonce = [0u8; XNONCE_LEN];
+        nonce.copy_from_slice(&nonce_vec);
+        let ciphertext = data_encoding::BASE64
+            .decode(self.ciphertext.as_bytes())
+            .map_err(|_| VaultError::InvalidCiphertext)?;
+        if ciphertext.len() != VAULT_KEY_LEN + AEAD_TAG_LEN {
+            return Err(VaultError::InvalidCiphertext);
+        }
+
+        let mut derived = Zeroizing::new([0u8; VAULT_KEY_LEN]);
+        derive_wrapping_key(passphrase, &salt, self.kdf_params, &mut derived)?;
+        let aad = wrap_aad(self.generation, self.kdf_params, &salt);
+        let cipher = XChaCha20Poly1305::new(&AeadKey::from(*derived));
+        let mut plaintext = cipher
+            .decrypt(
+                &XNonce::from(nonce),
+                Payload {
+                    msg: &ciphertext,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| VaultError::AuthenticationFailed)?;
+        if plaintext.len() != VAULT_KEY_LEN {
+            plaintext.zeroize();
+            return Err(VaultError::AuthenticationFailed);
+        }
+        let mut key_bytes = [0u8; VAULT_KEY_LEN];
+        key_bytes.copy_from_slice(&plaintext);
+        plaintext.zeroize();
+        Ok(VaultKey::from_bytes(key_bytes))
+    }
+
+    fn validate_metadata(&self) -> Result<(), VaultError> {
+        if self.schema_version != VAULT_SCHEMA_VERSION {
+            return Err(VaultError::UnsupportedSchemaVersion(self.schema_version));
+        }
+        if self.generation == 0 {
+            return Err(VaultError::InvalidGeneration);
+        }
+        if !matches!(self.kdf, KdfAlgorithm::Argon2id) {
+            return Err(VaultError::UnsupportedKdfAlgorithm);
+        }
+        if self.kdf_version != ARGON2_VERSION {
+            return Err(VaultError::UnsupportedKdfVersion);
+        }
+        self.kdf_params.validate()?;
+        if !matches!(self.aead, AeadAlgorithm::XChaCha20Poly1305) {
+            return Err(VaultError::UnsupportedAead);
+        }
+        Ok(())
+    }
+
+    /// Serialize the envelope to JSON bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns validation or encoding errors.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, VaultError> {
+        self.validate_metadata()?;
+        serde_json::to_vec(self).map_err(|_| VaultError::InvalidEnvelope)
+    }
+
+    /// Parse and validate a versioned wrapped-key envelope.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::UnsupportedSchemaVersion`] for an unknown schema
+    /// version and [`VaultError::InvalidEnvelope`] for malformed input.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, VaultError> {
+        let version = detect_schema_version(bytes)?;
+        if version != VAULT_SCHEMA_VERSION {
+            return Err(VaultError::UnsupportedSchemaVersion(version));
+        }
+        let envelope: Self =
+            serde_json::from_slice(bytes).map_err(|_| VaultError::InvalidEnvelope)?;
+        envelope.validate_metadata()?;
+        Ok(envelope)
+    }
+}
+
+/// Versioned migration entry point for wrapped-key envelopes.
+///
+/// Version 1 is the only currently supported format; unknown versions fail
+/// closed.
+///
+/// # Errors
+///
+/// Propagates [`WrappedVaultKey::from_bytes`] errors.
+pub fn migrate_wrapped_key(bytes: &[u8]) -> Result<WrappedVaultKey, VaultError> {
+    WrappedVaultKey::from_bytes(bytes)
+}
+
+/// Random 32-byte vault key held in zeroizing memory.
+///
+/// `Debug` is redacted. The key derives distinct namespace subkeys with
+/// HKDF-SHA256 and never serializes or displays itself.
+pub struct VaultKey {
+    key: Zeroizing<[u8; VAULT_KEY_LEN]>,
+}
+
+impl VaultKey {
+    /// Generate a fresh vault key from the operating-system RNG.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::Randomness`] if OS randomness fails.
+    pub fn generate() -> Result<Self, VaultError> {
+        let mut key = [0u8; VAULT_KEY_LEN];
+        getrandom::fill(&mut key).map_err(|_| VaultError::Randomness)?;
+        Ok(Self {
+            key: Zeroizing::new(key),
+        })
+    }
+
+    pub(crate) fn from_bytes(bytes: [u8; VAULT_KEY_LEN]) -> Self {
+        Self {
+            key: Zeroizing::new(bytes),
+        }
+    }
+
+    pub(crate) fn as_bytes(&self) -> &[u8; VAULT_KEY_LEN] {
+        &self.key
+    }
+
+    fn derive_data_key(
+        &self,
+        namespace: KeyNamespace,
+    ) -> Result<Zeroizing<[u8; VAULT_KEY_LEN]>, VaultError> {
+        let hkdf = Hkdf::<Sha256>::new(Some(KEY_DERIVATION_SALT), &self.key[..]);
+        let mut output = Zeroizing::new([0u8; VAULT_KEY_LEN]);
+        hkdf.expand(namespace.hkdf_info(), &mut output[..])
+            .map_err(|_| VaultError::DerivationFailed)?;
+        Ok(output)
+    }
+
+    /// Seal plaintext for a namespace and generation with a fresh nonce.
+    ///
+    /// # Errors
+    ///
+    /// Returns randomness, derivation or encryption errors.
+    pub fn seal(
+        &self,
+        namespace: KeyNamespace,
+        generation: u64,
+        plaintext: &[u8],
+    ) -> Result<DataEnvelope, VaultError> {
+        if generation == 0 {
+            return Err(VaultError::InvalidGeneration);
+        }
+        let mut nonce = [0u8; XNONCE_LEN];
+        getrandom::fill(&mut nonce).map_err(|_| VaultError::Randomness)?;
+        let derived = self.derive_data_key(namespace)?;
+        let aad = data_aad(namespace, generation);
+        let cipher = XChaCha20Poly1305::new(&AeadKey::from(*derived));
+        let ciphertext = cipher
+            .encrypt(
+                &XNonce::from(nonce),
+                Payload {
+                    msg: plaintext,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| VaultError::EncryptionFailed)?;
+        Ok(DataEnvelope {
+            schema_version: VAULT_SCHEMA_VERSION,
+            namespace,
+            generation,
+            aead: AeadAlgorithm::XChaCha20Poly1305,
+            nonce: data_encoding::BASE64.encode(&nonce),
+            ciphertext: data_encoding::BASE64.encode(&ciphertext),
+        })
+    }
+
+    /// Authenticate and decrypt a data envelope.
+    ///
+    /// The envelope namespace and generation are bound into the AAD, and the
+    /// key is derived for the envelope namespace, so a Matrix envelope cannot
+    /// be opened for TOTP and vice versa.
+    ///
+    /// # Errors
+    ///
+    /// Returns validation, derivation or authentication errors.
+    pub fn open(&self, envelope: &DataEnvelope) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+        envelope.validate_metadata()?;
+        let nonce_vec =
+            decode_b64_exact(&envelope.nonce, XNONCE_LEN).map_err(|()| VaultError::InvalidNonce)?;
+        let mut nonce = [0u8; XNONCE_LEN];
+        nonce.copy_from_slice(&nonce_vec);
+        let ciphertext = data_encoding::BASE64
+            .decode(envelope.ciphertext.as_bytes())
+            .map_err(|_| VaultError::InvalidCiphertext)?;
+        if ciphertext.len() < AEAD_TAG_LEN {
+            return Err(VaultError::InvalidCiphertext);
+        }
+        let derived = self.derive_data_key(envelope.namespace)?;
+        let aad = data_aad(envelope.namespace, envelope.generation);
+        let cipher = XChaCha20Poly1305::new(&AeadKey::from(*derived));
+        let plaintext = cipher
+            .decrypt(
+                &XNonce::from(nonce),
+                Payload {
+                    msg: &ciphertext,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| VaultError::AuthenticationFailed)?;
+        Ok(Zeroizing::new(plaintext))
+    }
+}
+
+impl fmt::Debug for VaultKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("VaultKey([REDACTED])")
+    }
+}
+
+/// Authenticated encrypted data envelope for one namespace and generation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DataEnvelope {
+    /// Envelope schema version.
+    pub schema_version: u32,
+    /// Key namespace.
+    pub namespace: KeyNamespace,
+    /// Monotonic data generation (starts at 1).
+    pub generation: u64,
+    /// Authenticated encryption algorithm.
+    pub aead: AeadAlgorithm,
+    /// Base64-encoded nonce.
+    pub nonce: String,
+    /// Base64-encoded ciphertext with tag.
+    pub ciphertext: String,
+}
+
+impl DataEnvelope {
+    fn validate_metadata(&self) -> Result<(), VaultError> {
+        if self.schema_version != VAULT_SCHEMA_VERSION {
+            return Err(VaultError::UnsupportedSchemaVersion(self.schema_version));
+        }
+        if self.generation == 0 {
+            return Err(VaultError::InvalidGeneration);
+        }
+        if !matches!(self.aead, AeadAlgorithm::XChaCha20Poly1305) {
+            return Err(VaultError::UnsupportedAead);
+        }
+        Ok(())
+    }
+
+    /// Serialize the envelope to JSON bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns validation or encoding errors.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, VaultError> {
+        self.validate_metadata()?;
+        serde_json::to_vec(self).map_err(|_| VaultError::InvalidEnvelope)
+    }
+
+    /// Parse and validate a versioned data envelope.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::UnsupportedSchemaVersion`] for an unknown schema
+    /// version and [`VaultError::InvalidEnvelope`] for malformed input.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, VaultError> {
+        let version = detect_schema_version(bytes)?;
+        if version != VAULT_SCHEMA_VERSION {
+            return Err(VaultError::UnsupportedSchemaVersion(version));
+        }
+        let envelope: Self =
+            serde_json::from_slice(bytes).map_err(|_| VaultError::InvalidEnvelope)?;
+        envelope.validate_metadata()?;
+        Ok(envelope)
+    }
+}
+
+/// Versioned migration entry point for data envelopes.
+///
+/// Version 1 is the only currently supported format; unknown versions fail
+/// closed.
+///
+/// # Errors
+///
+/// Propagates [`DataEnvelope::from_bytes`] errors.
+pub fn migrate_data_envelope(bytes: &[u8]) -> Result<DataEnvelope, VaultError> {
+    DataEnvelope::from_bytes(bytes)
+}
+
+/// Passphrase-backed vault pairing the wrapped key envelope with the unlocked
+/// vault key.
+pub struct PassphraseVault {
+    key: VaultKey,
+    wrapped: WrappedVaultKey,
+}
+
+impl PassphraseVault {
+    /// Create a new random vault key and wrap it with a fresh Argon2id salt.
+    ///
+    /// # Errors
+    ///
+    /// Rejects empty passphrases and propagates randomness, derivation and
+    /// encryption errors.
+    pub fn create(passphrase: &SecretString) -> Result<Self, VaultError> {
+        let key = VaultKey::generate()?;
+        let wrapped = WrappedVaultKey::wrap(passphrase, &key, 1)?;
+        Ok(Self { key, wrapped })
+    }
+
+    /// Unlock a previous wrapped key envelope.
+    ///
+    /// # Errors
+    ///
+    /// Rejects empty passphrases and propagates envelope validation or
+    /// authentication errors. Wrong passphrases and tampering both return
+    /// [`VaultError::AuthenticationFailed`].
+    pub fn unlock(
+        passphrase: &SecretString,
+        wrapped: &WrappedVaultKey,
+    ) -> Result<Self, VaultError> {
+        if passphrase.expose_secret().is_empty() {
+            return Err(VaultError::InvalidPassphrase);
+        }
+        let key = wrapped.unwrap_key(passphrase)?;
+        Ok(Self {
+            key,
+            wrapped: wrapped.clone(),
+        })
+    }
+
+    /// Borrow the current wrapped key envelope.
+    pub fn wrapped(&self) -> &WrappedVaultKey {
+        &self.wrapped
+    }
+
+    /// Seal plaintext using the unlocked vault key.
+    ///
+    /// # Errors
+    ///
+    /// Propagates sealing errors.
+    pub fn seal_data(
+        &self,
+        namespace: KeyNamespace,
+        generation: u64,
+        plaintext: &[u8],
+    ) -> Result<DataEnvelope, VaultError> {
+        self.key.seal(namespace, generation, plaintext)
+    }
+
+    /// Open a data envelope using the unlocked vault key.
+    ///
+    /// # Errors
+    ///
+    /// Propagates opening errors.
+    pub fn open_data(&self, envelope: &DataEnvelope) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+        self.key.open(envelope)
+    }
+
+    /// Rewrap the same vault key with a new passphrase and higher generation.
+    ///
+    /// # Errors
+    ///
+    /// Rejects non-monotonic generations and propagates wrapping errors.
+    pub fn rewrap(
+        &self,
+        new_passphrase: &SecretString,
+        new_generation: u64,
+    ) -> Result<WrappedVaultKey, VaultError> {
+        if new_generation <= self.wrapped.generation {
+            return Err(VaultError::NonMonotonicGeneration);
+        }
+        WrappedVaultKey::wrap(new_passphrase, &self.key, new_generation)
+    }
+}
+
+/// Versioned marker stored next to an artifact to detect restored backups.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoreMarker {
+    /// Marker schema version.
+    pub schema_version: u32,
+    /// Artifact label the marker belongs to.
+    pub artifact: String,
+    /// Highest committed generation.
+    pub generation: u64,
+}
+
+struct LoadedArtifact {
+    current: Vec<u8>,
+    backup: Option<Vec<u8>>,
+    marker: StoreMarker,
+}
+
+/// Loaded data envelope together with its verified marker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredData {
+    /// Decrypted-later data envelope.
+    pub envelope: DataEnvelope,
+    /// Verified rollback marker.
+    pub marker: StoreMarker,
+}
+
+/// Loaded wrapped-key envelope together with its verified marker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredWrappedKey {
+    /// Wrapped vault key envelope.
+    pub wrapped: WrappedVaultKey,
+    /// Verified rollback marker.
+    pub marker: StoreMarker,
+}
+
+/// Owner-only atomic file store for encrypted vault artifacts.
+pub struct VaultStore {
+    root: PathBuf,
+}
+
+impl VaultStore {
+    /// Open or create a vault store directory.
+    ///
+    /// A new directory is created with mode 0700. An existing directory must
+    /// already be owner-only and must not be a symlink.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::InvalidPath`] for a non-directory or symlink,
+    /// [`VaultError::InsecurePermissions`] for wider permissions and I/O errors
+    /// on failure.
+    pub fn open(root: impl Into<PathBuf>) -> Result<Self, VaultError> {
+        let root = root.into();
+        match fs::symlink_metadata(&root) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return Err(VaultError::InvalidPath);
+                }
+                #[cfg(unix)]
+                if metadata.permissions().mode() & 0o077 != 0 {
+                    return Err(VaultError::InsecurePermissions);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let mut builder = DirBuilder::new();
+                builder.recursive(true);
+                #[cfg(unix)]
+                builder.mode(0o700);
+                builder.create(&root).map_err(VaultError::Io)?;
+                #[cfg(unix)]
+                fs::set_permissions(&root, fs::Permissions::from_mode(0o700))
+                    .map_err(VaultError::Io)?;
+            }
+            Err(error) => return Err(VaultError::Io(error)),
+        }
+        Ok(Self { root })
+    }
+
+    /// Store root directory.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn current_path(&self, artifact: &str) -> PathBuf {
+        self.root.join(format!("{artifact}.vault"))
+    }
+
+    fn backup_path(&self, artifact: &str) -> PathBuf {
+        self.root.join(format!("{artifact}.vault.bak"))
+    }
+
+    fn marker_path(&self, artifact: &str) -> PathBuf {
+        self.root.join(format!("{artifact}.vault.meta"))
+    }
+
+    fn path_exists(path: &Path) -> Result<bool, VaultError> {
+        match fs::symlink_metadata(path) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(VaultError::Io(error)),
+        }
+    }
+
+    fn check_private_file(path: &Path) -> Result<(), VaultError> {
+        let metadata = fs::symlink_metadata(path).map_err(VaultError::Io)?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(VaultError::InvalidPath);
+        }
+        #[cfg(unix)]
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err(VaultError::InsecurePermissions);
+        }
+        Ok(())
+    }
+
+    fn read_private_bytes(path: &Path) -> Result<Vec<u8>, VaultError> {
+        Self::check_private_file(path)?;
+        let metadata = fs::metadata(path).map_err(VaultError::Io)?;
+        if metadata.len() > MAX_ARTIFACT_BYTES as u64 {
+            return Err(VaultError::InvalidEnvelope);
+        }
+        fs::read(path).map_err(VaultError::Io)
+    }
+
+    fn sync_dir(path: &Path) -> Result<(), VaultError> {
+        #[cfg(unix)]
+        {
+            let dir = File::open(path).map_err(VaultError::Io)?;
+            dir.sync_all().map_err(VaultError::Io)?;
+        }
+        #[cfg(not(unix))]
+        let _ = path;
+        Ok(())
+    }
+
+    fn atomic_write(&self, path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
+        let parent = path.parent().ok_or(VaultError::InvalidPath)?;
+        let mut suffix = [0u8; 8];
+        getrandom::fill(&mut suffix).map_err(|_| VaultError::Randomness)?;
+        let tmp_name = format!(
+            ".tmp-{}-{}",
+            std::process::id(),
+            data_encoding::BASE64URL_NOPAD.encode(&suffix)
+        );
+        let tmp_path = parent.join(tmp_name);
+        {
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            options.mode(0o600);
+            let mut file = options.open(&tmp_path).map_err(VaultError::Io)?;
+            let result = (|| -> Result<(), VaultError> {
+                file.write_all(bytes).map_err(VaultError::Io)?;
+                file.sync_all().map_err(VaultError::Io)?;
+                Ok(())
+            })();
+            if let Err(error) = result {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(error);
+            }
+        }
+        if let Err(error) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(VaultError::Io(error));
+        }
+        Self::sync_dir(parent)?;
+        Ok(())
+    }
+
+    fn parse_marker(bytes: &[u8], expected_artifact: &str) -> Result<StoreMarker, VaultError> {
+        let version = detect_schema_version(bytes)?;
+        if version != VAULT_SCHEMA_VERSION {
+            return Err(VaultError::UnsupportedSchemaVersion(version));
+        }
+        let marker: StoreMarker =
+            serde_json::from_slice(bytes).map_err(|_| VaultError::InvalidEnvelope)?;
+        if marker.schema_version != VAULT_SCHEMA_VERSION || marker.generation == 0 {
+            return Err(VaultError::InvalidEnvelope);
+        }
+        if marker.artifact != expected_artifact {
+            return Err(VaultError::StoreInconsistent);
+        }
+        Ok(marker)
+    }
+
+    fn read_marker_if_present(&self, artifact: &str) -> Result<Option<StoreMarker>, VaultError> {
+        let marker_path = self.marker_path(artifact);
+        if !Self::path_exists(&marker_path)? {
+            return Ok(None);
+        }
+        let bytes = Self::read_private_bytes(&marker_path)?;
+        Ok(Some(Self::parse_marker(&bytes, artifact)?))
+    }
+
+    fn load_artifact(&self, artifact: &str) -> Result<Option<LoadedArtifact>, VaultError> {
+        let current_path = self.current_path(artifact);
+        let backup_path = self.backup_path(artifact);
+        let marker_path = self.marker_path(artifact);
+        let marker_exists = Self::path_exists(&marker_path)?;
+        let current_exists = Self::path_exists(&current_path)?;
+        let backup_exists = Self::path_exists(&backup_path)?;
+        if !marker_exists {
+            if current_exists || backup_exists {
+                return Err(VaultError::StoreInconsistent);
+            }
+            return Ok(None);
+        }
+        if !current_exists {
+            return Err(VaultError::StoreInconsistent);
+        }
+        let marker_bytes = Self::read_private_bytes(&marker_path)?;
+        let marker = Self::parse_marker(&marker_bytes, artifact)?;
+        let current = Self::read_private_bytes(&current_path)?;
+        let backup = if backup_exists {
+            Some(Self::read_private_bytes(&backup_path)?)
+        } else {
+            None
+        };
+        Ok(Some(LoadedArtifact {
+            current,
+            backup,
+            marker,
+        }))
+    }
+
+    fn commit_atomic(
+        &self,
+        artifact: &str,
+        bytes: &[u8],
+        generation: u64,
+    ) -> Result<StoreMarker, VaultError> {
+        if generation == 0 {
+            return Err(VaultError::InvalidGeneration);
+        }
+        let current_path = self.current_path(artifact);
+        let backup_path = self.backup_path(artifact);
+        let marker_path = self.marker_path(artifact);
+        let existing_marker = self.read_marker_if_present(artifact)?;
+        let current_exists = Self::path_exists(&current_path)?;
+        let backup_exists = Self::path_exists(&backup_path)?;
+        match &existing_marker {
+            Some(marker) => {
+                if generation <= marker.generation {
+                    return Err(VaultError::NonMonotonicGeneration);
+                }
+                if !current_exists {
+                    return Err(VaultError::StoreInconsistent);
+                }
+            }
+            None => {
+                if current_exists || backup_exists {
+                    return Err(VaultError::StoreInconsistent);
+                }
+                if generation != 1 {
+                    return Err(VaultError::NonMonotonicGeneration);
+                }
+            }
+        }
+        let previous = if current_exists {
+            Some(Self::read_private_bytes(&current_path)?)
+        } else {
+            None
+        };
+        if let Some(old) = &previous {
+            self.atomic_write(&backup_path, old)?;
+        }
+        self.atomic_write(&current_path, bytes)?;
+        let marker = StoreMarker {
+            schema_version: VAULT_SCHEMA_VERSION,
+            artifact: artifact.to_string(),
+            generation,
+        };
+        let marker_bytes = serde_json::to_vec(&marker).map_err(|_| VaultError::InvalidEnvelope)?;
+        if let Err(error) = self.atomic_write(&marker_path, &marker_bytes) {
+            if let Some(old) = &previous {
+                let _ = self.atomic_write(&current_path, old);
+            } else {
+                let _ = fs::remove_file(&current_path);
+            }
+            return Err(error);
+        }
+        Ok(marker)
+    }
+
+    /// Load a data envelope for a namespace after marker and backup rollback
+    /// checks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::RollbackDetected`] when the stored envelope is
+    /// older than its marker, [`VaultError::StoreInconsistent`] for missing or
+    /// inconsistent files, and validation or I/O errors otherwise.
+    pub fn load_data(&self, namespace: KeyNamespace) -> Result<Option<StoredData>, VaultError> {
+        let Some(loaded) = self.load_artifact(namespace.artifact())? else {
+            return Ok(None);
+        };
+        let LoadedArtifact {
+            current,
+            backup,
+            marker,
+        } = loaded;
+        let envelope = DataEnvelope::from_bytes(&current)?;
+        if envelope.namespace != namespace {
+            return Err(VaultError::NamespaceMismatch);
+        }
+        if envelope.generation < marker.generation {
+            return Err(VaultError::RollbackDetected);
+        }
+        if envelope.generation > marker.generation {
+            return Err(VaultError::StoreInconsistent);
+        }
+        if let Some(backup_bytes) = backup {
+            let backup_envelope = DataEnvelope::from_bytes(&backup_bytes)?;
+            if backup_envelope.namespace != namespace
+                || backup_envelope.generation > marker.generation
+            {
+                return Err(VaultError::StoreInconsistent);
+            }
+        }
+        Ok(Some(StoredData { envelope, marker }))
+    }
+
+    /// Atomically store a data envelope, retaining the previous envelope as an
+    /// encrypted backup and committing the marker last.
+    ///
+    /// The write is rejected unless the generation advances monotonically and
+    /// the first generation is 1.
+    ///
+    /// # Errors
+    ///
+    /// Returns validation, non-monotonic, consistency, permission or I/O
+    /// errors.
+    pub fn store_data_atomic(&self, envelope: &DataEnvelope) -> Result<StoreMarker, VaultError> {
+        envelope.validate_metadata()?;
+        let bytes = envelope.to_bytes()?;
+        self.commit_atomic(envelope.namespace.artifact(), &bytes, envelope.generation)
+    }
+
+    /// Roll back a data artifact one generation to its retained backup.
+    ///
+    /// This is used when a commit spans this store and an external rollback
+    /// anchor: if writing the anchor fails or an interrupted commit leaves the
+    /// anchor one generation behind, the newly stored envelope and marker are
+    /// reverted so the anchored generation stays usable. A generation-1
+    /// artifact is removed because it has no backup and no prior data artifact
+    /// existed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::StoreInconsistent`] when the current artifact and
+    /// marker do not match `expected_generation` or the backup is missing or
+    /// does not hold the previous generation, and I/O or validation errors
+    /// otherwise.
+    pub fn rollback_data_generation(
+        &self,
+        namespace: KeyNamespace,
+        expected_generation: u64,
+    ) -> Result<(), VaultError> {
+        if expected_generation == 0 {
+            return Err(VaultError::InvalidGeneration);
+        }
+        let artifact = namespace.artifact();
+        let Some(loaded) = self.load_artifact(artifact)? else {
+            return Err(VaultError::StoreInconsistent);
+        };
+        if loaded.marker.generation != expected_generation {
+            return Err(VaultError::StoreInconsistent);
+        }
+        let current = DataEnvelope::from_bytes(&loaded.current)?;
+        if current.namespace != namespace || current.generation != expected_generation {
+            return Err(VaultError::StoreInconsistent);
+        }
+        let current_path = self.current_path(artifact);
+        let backup_path = self.backup_path(artifact);
+        let marker_path = self.marker_path(artifact);
+        let previous_generation = expected_generation - 1;
+        if previous_generation == 0 {
+            fs::remove_file(&current_path).map_err(VaultError::Io)?;
+            if Self::path_exists(&backup_path)? {
+                fs::remove_file(&backup_path).map_err(VaultError::Io)?;
+            }
+            fs::remove_file(&marker_path).map_err(VaultError::Io)?;
+            Self::sync_dir(&self.root)?;
+            return Ok(());
+        }
+        let backup_bytes = loaded.backup.ok_or(VaultError::StoreInconsistent)?;
+        let backup = DataEnvelope::from_bytes(&backup_bytes)?;
+        if backup.namespace != namespace || backup.generation != previous_generation {
+            return Err(VaultError::StoreInconsistent);
+        }
+        self.atomic_write(&current_path, &backup_bytes)?;
+        let marker = StoreMarker {
+            schema_version: VAULT_SCHEMA_VERSION,
+            artifact: artifact.to_string(),
+            generation: previous_generation,
+        };
+        let marker_bytes = serde_json::to_vec(&marker).map_err(|_| VaultError::InvalidEnvelope)?;
+        self.atomic_write(&marker_path, &marker_bytes)?;
+        Ok(())
+    }
+
+    /// Load a wrapped-key envelope after marker and backup rollback checks.
+    ///
+    /// # Errors
+    ///
+    /// Returns rollback, consistency, validation or I/O errors.
+    pub fn load_wrapped_key(&self) -> Result<Option<StoredWrappedKey>, VaultError> {
+        let Some(loaded) = self.load_artifact(KEY_ARTIFACT)? else {
+            return Ok(None);
+        };
+        let LoadedArtifact {
+            current,
+            backup,
+            marker,
+        } = loaded;
+        let wrapped = WrappedVaultKey::from_bytes(&current)?;
+        if wrapped.generation < marker.generation {
+            return Err(VaultError::RollbackDetected);
+        }
+        if wrapped.generation > marker.generation {
+            return Err(VaultError::StoreInconsistent);
+        }
+        if let Some(backup_bytes) = backup {
+            let backup_wrapped = WrappedVaultKey::from_bytes(&backup_bytes)?;
+            if backup_wrapped.generation > marker.generation {
+                return Err(VaultError::StoreInconsistent);
+            }
+        }
+        Ok(Some(StoredWrappedKey { wrapped, marker }))
+    }
+
+    /// Atomically store a wrapped-key envelope using the same marker and backup
+    /// rules as data envelopes.
+    ///
+    /// # Errors
+    ///
+    /// Returns validation, non-monotonic, consistency, permission or I/O
+    /// errors.
+    pub fn store_wrapped_key_atomic(
+        &self,
+        wrapped: &WrappedVaultKey,
+    ) -> Result<StoreMarker, VaultError> {
+        let bytes = wrapped.to_bytes()?;
+        self.commit_atomic(KEY_ARTIFACT, &bytes, wrapped.generation)
+    }
+}

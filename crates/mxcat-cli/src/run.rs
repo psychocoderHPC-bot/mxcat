@@ -13,23 +13,25 @@ use std::ffi::OsString;
 use std::io::{self, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use clap::Parser;
 use mxcat_runtime::{
-    ConnectRequest, Daemon, DaemonConfig, EngineHandler, FEATURE_LOCAL_SIGNALING_V1, IcePolicyWire,
-    IpFamilyWire, IpcClient, IpcEvent, IpcRequest, IpcResult, ListenerModeWire,
-    LocalConnectRequest, LocalListenRequest, LocalSignalingSpecWire, LogError,
-    LogLevel as RuntimeLogLevel, LogOptions, ProfilePaths, ProfileStateStore, RuntimeEngine,
-    SCOPE_WARNING, StateStore, StopSelectorWire, TurnModeWire, UnlockablePassphraseKeyProvider,
-    WirePath, init_logging,
+    ConnectRequest, Daemon, DaemonConfig, EngineHandler, FEATURE_AUTHZ_TOTP_V1,
+    FEATURE_LOCAL_SIGNALING_V1, IcePolicyWire, IpFamilyWire, IpcClient, IpcEvent, IpcRequest,
+    IpcResult, ListenerModeWire, LocalConnectRequest, LocalListenRequest, LocalSignalingSpecWire,
+    LogError, LogLevel as RuntimeLogLevel, LogOptions, ProfilePaths, ProfileStateStore,
+    RuntimeEngine, SCOPE_WARNING, SecretText, StateStore, StopSelectorWire, TOTP_AUTH_METHOD,
+    TurnModeWire, UnlockablePassphraseKeyProvider, WirePath, init_logging,
 };
 
 use crate::args::Cli;
 use crate::cli::{
     Action, ApproverAction, BindSpec, ConnectJob, IceFamily, IcePolicy, ListenerJob, ListenerMode,
     LogLevel as CliLogLevel, ServiceName, SignalingConfig, SignalingMode, StopSelector,
-    StunEndpoint, StunHost, StunScheme, TargetEndpoint, TargetHost, TurnMode, normalize,
+    StunEndpoint, StunHost, StunScheme, TargetEndpoint, TargetHost, TotpAction, TurnMode,
+    normalize,
 };
 use crate::client::{self, DaemonSpawnOptions};
 use crate::config::{ResolvedSettings, resolve_invocation};
@@ -37,6 +39,7 @@ use crate::output::{
     EXIT_INTERRUPTED, EXIT_SUCCESS, ErrorEvent, LocalJobFields, Output, ReadyEvent, ResultEvent,
 };
 use crate::render::{self, CommandOutcome, OutputEvent};
+use crate::totp::{self, TotpInputError};
 
 /// Execute the binary using the process arguments and environment.
 #[must_use]
@@ -280,12 +283,69 @@ async fn ping_local_capability(
     }
 }
 
+fn action_needs_totp(action: &Action) -> bool {
+    match action {
+        Action::Twofa(_) => true,
+        Action::Listen(job) => job.totp.is_some(),
+        Action::Connect(job) => job.totp.is_some() || job.totp_stdin,
+        _ => false,
+    }
+}
+
+fn action_needs_management_tty(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::Twofa(
+            TotpAction::Init { .. }
+                | TotpAction::Verify { .. }
+                | TotpAction::Rotate { .. }
+                | TotpAction::Remove { .. }
+                | TotpAction::Bind { .. }
+                | TotpAction::Unbind { .. }
+        ) | Action::Unlock
+    )
+}
+
+async fn ensure_totp_capability(
+    client: &mut IpcClient,
+    paths: &ProfilePaths,
+    spawn_options: &DaemonSpawnOptions,
+) -> Result<(), ErrorEvent> {
+    let supported = ping_local_capability(client, paths, spawn_options)
+        .await
+        .map_err(|error| render::error_event_from_ipc(&error))?;
+    if supported
+        .iter()
+        .any(|feature| feature == FEATURE_AUTHZ_TOTP_V1)
+    {
+        return Ok(());
+    }
+    let mut event = ErrorEvent::new(
+        "AUTH_UNSUPPORTED",
+        format!(
+            "daemon does not advertise the {FEATURE_AUTHZ_TOTP_V1} capability; rebuild the daemon with the `totp-v1` Cargo feature"
+        ),
+    );
+    event.recovery =
+        "Upgrade or rebuild the mxcat daemon with the `totp-v1` Cargo feature before using TOTP commands or `--2fa`/`--2fa-stdin`."
+            .to_owned();
+    Err(event)
+}
+
 async fn run_client_action(
     action: Action,
     settings: ResolvedSettings,
     signaling: SignalingConfig,
     output: Output,
 ) -> i32 {
+    let needs_totp = action_needs_totp(&action);
+    if action_needs_management_tty(&action) && !client::controlling_tty_available() {
+        let event = ErrorEvent::new(
+            totp::AUTH_INPUT_REQUIRED,
+            "a controlling terminal is required for local TOTP-QR, code, confirmation and passphrase input with echo disabled; for connections use `mxcat connect --2fa-stdin` with a protected pipe",
+        );
+        return write_stderr_error(&output, &event);
+    }
     let spawn_options = DaemonSpawnOptions {
         profile: settings.profile.clone(),
         config_path: if settings.config_explicit {
@@ -337,6 +397,12 @@ async fn run_client_action(
                 return write_stderr_error(&output, &event);
             }
         }
+    }
+
+    if needs_totp
+        && let Err(event) = ensure_totp_capability(&mut client, &paths, &spawn_options).await
+    {
+        return write_stderr_error(&output, &event);
     }
 
     match action {
@@ -401,6 +467,11 @@ async fn run_client_action(
                 IpcRequest::LocalListen {
                     job: local_listen_request(&job, &signaling),
                 }
+            } else if let Some(factor) = job.totp.clone() {
+                IpcRequest::ListenTotp {
+                    job: listen_request(&job),
+                    factor: Some(factor),
+                }
             } else {
                 IpcRequest::Listen {
                     job: listen_request(&job),
@@ -418,9 +489,16 @@ async fn run_client_action(
             .await
         }
         Action::Connect(job) => {
+            let totp_stdin = job.totp_stdin;
+            let explicit_totp = job.totp.is_some() || totp_stdin;
             let request = if local_mode {
                 IpcRequest::LocalConnect {
                     job: local_connect_request(&job, &signaling),
+                }
+            } else if explicit_totp {
+                IpcRequest::ConnectTotp {
+                    job: connect_request(&job),
+                    stdin: totp_stdin,
                 }
             } else {
                 IpcRequest::Connect {
@@ -430,7 +508,7 @@ async fn run_client_action(
             run_foreground(
                 &mut client,
                 request,
-                ForegroundKind::Connect,
+                ForegroundKind::Connect { totp_stdin },
                 &output,
                 settings.log.quiet,
                 settings.log.verbose,
@@ -449,6 +527,15 @@ async fn run_client_action(
             send_single(&mut client, IpcRequest::Stop { selector }, &output).await
         }
         Action::Logout => send_single(&mut client, IpcRequest::Logout, &output).await,
+        Action::Twofa(action) => run_totp_management(&mut client, action, &output).await,
+        Action::Lock => match client.call(IpcRequest::Lock).await {
+            Ok(result) => emit_outcome(&output, render::render_ipc_result(result)),
+            Err(error) => {
+                let event = render::error_event_from_ipc(&error);
+                write_stderr_error(&output, &event)
+            }
+        },
+        Action::Unlock => run_unlock(&mut client, &output).await,
         Action::Doctor { network } => {
             let config_path = if settings.config_explicit {
                 match settings
@@ -522,6 +609,508 @@ async fn call_with_unlock(
             };
             client.call(IpcRequest::Unlock { passphrase }).await?;
             client.call(request).await
+        }
+        other => other,
+    }
+}
+
+const MANAGEMENT_CODE_TIMEOUT: Duration = Duration::from_secs(300);
+
+fn input_error_event(error: TotpInputError) -> ErrorEvent {
+    ErrorEvent::new(error.code(), error.message())
+}
+
+async fn acquire_tty_code(prompt: String, timeout: Duration) -> Result<SecretText, ErrorEvent> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let result = tokio::task::spawn_blocking(move || {
+        totp::prompt_totp_code_tty_blocking(&prompt, timeout, &cancel)
+    })
+    .await
+    .map_err(|_| input_error_event(TotpInputError::Io))?;
+    match result {
+        Ok(Some(code)) => Ok(code),
+        Ok(None) => Err(input_error_event(TotpInputError::NoTerminal)),
+        Err(error) => Err(input_error_event(error)),
+    }
+}
+
+fn prompt_required_passphrase(prompt: &str) -> Result<SecretText, ErrorEvent> {
+    match client::prompt_passphrase(prompt) {
+        Ok(Some(passphrase)) if !passphrase.is_empty() => Ok(passphrase),
+        Ok(_) => Err(ErrorEvent::new(
+            totp::AUTH_INPUT_REQUIRED,
+            "a controlling terminal and a non-empty passphrase are required for local TOTP administration",
+        )),
+        Err(_) => Err(ErrorEvent::new(
+            totp::INVALID_REQUEST,
+            "failed to read the passphrase from the controlling terminal",
+        )),
+    }
+}
+
+enum AdminReauth {
+    /// OS-keyring reauthentication needs no passphrase; the daemon reopens the
+    /// existing keyring key and the request omits `reauth`.
+    Keyring,
+    /// Passphrase-backed vault reauthentication requires a non-empty passphrase.
+    Passphrase(SecretText),
+}
+
+async fn resolve_admin_reauth(client: &mut IpcClient) -> Result<AdminReauth, ErrorEvent> {
+    let result = client
+        .call(IpcRequest::TotpList)
+        .await
+        .map_err(|error| render::error_event_from_ipc(&error))?;
+    let IpcResult::TotpList { backend, .. } = result else {
+        return Err(ErrorEvent::new(
+            "INVALID_REQUEST",
+            "daemon returned an unexpected TOTP list response while checking the vault backend",
+        ));
+    };
+    match backend.as_str() {
+        "keyring" => Ok(AdminReauth::Keyring),
+        "passphrase" => {
+            let passphrase =
+                prompt_required_passphrase("Vault passphrase for local TOTP administration: ")?;
+            Ok(AdminReauth::Passphrase(passphrase))
+        }
+        _ => Err(ErrorEvent::new(
+            "AUTH_UNSUPPORTED",
+            "daemon reported an unsupported TOTP vault backend",
+        )),
+    }
+}
+
+async fn call_admin<F>(
+    client: &mut IpcClient,
+    reauth: &AdminReauth,
+    build: F,
+) -> Result<IpcResult, mxcat_runtime::IpcError>
+where
+    F: Fn(Option<&SecretText>) -> IpcRequest,
+{
+    match reauth {
+        AdminReauth::Passphrase(passphrase) => {
+            call_with_admin_unlock(client, passphrase, |reauth| build(Some(reauth))).await
+        }
+        AdminReauth::Keyring => client.call(build(None)).await,
+    }
+}
+
+fn prompt_required_confirmation(prompt: &str, unchanged: &str) -> Result<(), ErrorEvent> {
+    match client::prompt_local_confirmation(prompt) {
+        Ok(Some(true)) => Ok(()),
+        Ok(Some(false)) => Err(ErrorEvent::new(
+            "AUTH_DENIED",
+            format!("local confirmation was declined; {unchanged} was not changed"),
+        )),
+        Ok(None) => Err(ErrorEvent::new(
+            totp::AUTH_INPUT_REQUIRED,
+            "a controlling terminal is required for local administrative confirmation",
+        )),
+        Err(_) => Err(ErrorEvent::new(
+            totp::INVALID_REQUEST,
+            "failed to read local confirmation from the controlling terminal",
+        )),
+    }
+}
+
+async fn cancel_pending_enrollment(client: &mut IpcClient, enrollment_id: String, nonce: String) {
+    let _ = tokio::time::timeout(
+        Duration::from_secs(1),
+        client.call(IpcRequest::TotpInitCancel {
+            enrollment_id,
+            nonce,
+        }),
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finish_enrollment_flow(
+    client: &mut IpcClient,
+    enrollment_id: String,
+    nonce: String,
+    name: String,
+    expires_in_ms: u64,
+    rotate: bool,
+    warning: Option<String>,
+    output: &Output,
+) -> i32 {
+    let started = IpcResult::TotpEnrollmentStarted {
+        enrollment_id: enrollment_id.clone(),
+        nonce: String::new(),
+        name: name.clone(),
+        expires_in_ms,
+        warning: None,
+    };
+    let status = emit_outcome(output, render::render_ipc_result(started));
+    if status != 0 {
+        cancel_pending_enrollment(client, enrollment_id, nonce).await;
+        return status;
+    }
+
+    if let Some(warning) = warning
+        && let Err(error) = totp::write_warning_tty(&warning)
+    {
+        cancel_pending_enrollment(client, enrollment_id, nonce).await;
+        let event = if error.is_no_terminal() {
+            ErrorEvent::new(totp::AUTH_INPUT_REQUIRED, error.message())
+        } else {
+            input_error_event(error)
+        };
+        return write_stderr_error(output, &event);
+    }
+
+    let qr = match client
+        .call_with_private(IpcRequest::TotpEnrollmentQr {
+            enrollment_id: enrollment_id.clone(),
+            nonce: nonce.clone(),
+        })
+        .await
+    {
+        Ok((result, private)) => {
+            match totp::validate_private_enrollment_qr(result, private, &enrollment_id) {
+                Ok(private) => private,
+                Err(message) => {
+                    cancel_pending_enrollment(client, enrollment_id, nonce).await;
+                    let event = ErrorEvent::new(totp::INVALID_REQUEST, message);
+                    return write_stderr_error(output, &event);
+                }
+            }
+        }
+        Err(error) => {
+            cancel_pending_enrollment(client, enrollment_id, nonce).await;
+            let event = render::error_event_from_ipc(&error);
+            return write_stderr_error(output, &event);
+        }
+    };
+    if let Err(error) = totp::write_enrollment_qr_tty(qr.payload()) {
+        drop(qr);
+        cancel_pending_enrollment(client, enrollment_id, nonce).await;
+        let event = if error.is_no_terminal() {
+            ErrorEvent::new(totp::AUTH_INPUT_REQUIRED, error.message())
+        } else {
+            input_error_event(error)
+        };
+        return write_stderr_error(output, &event);
+    }
+    drop(qr);
+
+    let timeout = Duration::from_millis(expires_in_ms.clamp(1, 300_000));
+    let code = match acquire_tty_code(
+        format!("Authenticator code for {name} [input hidden]: "),
+        timeout,
+    )
+    .await
+    {
+        Ok(code) => code,
+        Err(event) => {
+            cancel_pending_enrollment(client, enrollment_id, nonce).await;
+            return write_stderr_error(output, &event);
+        }
+    };
+
+    let request = if rotate {
+        IpcRequest::TotpRotateConfirm {
+            enrollment_id: enrollment_id.clone(),
+            nonce: nonce.clone(),
+            code,
+        }
+    } else {
+        IpcRequest::TotpInitConfirm {
+            enrollment_id: enrollment_id.clone(),
+            nonce: nonce.clone(),
+            code,
+        }
+    };
+    match client.call(request).await {
+        Ok(result) => emit_outcome(output, render::render_ipc_result(result)),
+        Err(error) => {
+            cancel_pending_enrollment(client, enrollment_id, nonce).await;
+            let event = render::error_event_from_ipc(&error);
+            write_stderr_error(output, &event)
+        }
+    }
+}
+
+async fn run_totp_management(client: &mut IpcClient, action: TotpAction, output: &Output) -> i32 {
+    match action {
+        TotpAction::Init {
+            name,
+            issuer,
+            account,
+        } => {
+            let started = match call_with_unlock(
+                client,
+                IpcRequest::TotpInit {
+                    name,
+                    issuer,
+                    account,
+                },
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(error) => {
+                    let event = render::error_event_from_ipc(&error);
+                    return write_stderr_error(output, &event);
+                }
+            };
+            match started {
+                IpcResult::TotpEnrollmentStarted {
+                    enrollment_id,
+                    nonce,
+                    name,
+                    expires_in_ms,
+                    warning,
+                } => {
+                    finish_enrollment_flow(
+                        client,
+                        enrollment_id,
+                        nonce,
+                        name,
+                        expires_in_ms,
+                        false,
+                        warning,
+                        output,
+                    )
+                    .await
+                }
+                other => emit_outcome(output, render::render_ipc_result(other)),
+            }
+        }
+        TotpAction::List => match client.call(IpcRequest::TotpList).await {
+            Ok(result) => {
+                let warning = match &result {
+                    IpcResult::TotpList {
+                        clock_jump_warning, ..
+                    } => clock_jump_warning.clone(),
+                    _ => None,
+                };
+                let status = emit_outcome(output, render::render_ipc_result(result));
+                if status == 0
+                    && let Some(warning) = warning
+                {
+                    let event = ResultEvent::new("warning", warning);
+                    let text = output.result_text(&event);
+                    if let Err(error) = emit_stdout(output, &text) {
+                        return write_stderr_error(output, &error);
+                    }
+                }
+                status
+            }
+            Err(error) => {
+                let event = render::error_event_from_ipc(&error);
+                write_stderr_error(output, &event)
+            }
+        },
+        TotpAction::Verify { name } => {
+            let code = match acquire_tty_code(
+                format!("Authenticator code for {name} [input hidden]: "),
+                MANAGEMENT_CODE_TIMEOUT,
+            )
+            .await
+            {
+                Ok(code) => code,
+                Err(event) => return write_stderr_error(output, &event),
+            };
+            match call_with_unlock(client, IpcRequest::TotpVerify { name, code }).await {
+                Ok(result) => emit_outcome(output, render::render_ipc_result(result)),
+                Err(error) => {
+                    let event = render::error_event_from_ipc(&error);
+                    write_stderr_error(output, &event)
+                }
+            }
+        }
+        TotpAction::Rotate {
+            name,
+            issuer,
+            account,
+            recovery,
+        } => {
+            let reauth = match resolve_admin_reauth(client).await {
+                Ok(reauth) => reauth,
+                Err(event) => return write_stderr_error(output, &event),
+            };
+            let current_code = if recovery {
+                None
+            } else {
+                match acquire_tty_code(
+                    format!("Current authenticator code for {name} [input hidden]: "),
+                    MANAGEMENT_CODE_TIMEOUT,
+                )
+                .await
+                {
+                    Ok(code) => Some(code),
+                    Err(event) => return write_stderr_error(output, &event),
+                }
+            };
+            let started = match call_admin(client, &reauth, |admin_reauth| {
+                totp::rotate_begin_request(
+                    &name,
+                    issuer.as_deref(),
+                    account.as_deref(),
+                    recovery,
+                    current_code.as_ref(),
+                    admin_reauth,
+                )
+            })
+            .await
+            {
+                Ok(result) => result,
+                Err(error) => {
+                    let event = render::error_event_from_ipc(&error);
+                    return write_stderr_error(output, &event);
+                }
+            };
+            match started {
+                IpcResult::TotpEnrollmentStarted {
+                    enrollment_id,
+                    nonce,
+                    name,
+                    expires_in_ms,
+                    warning,
+                } => {
+                    finish_enrollment_flow(
+                        client,
+                        enrollment_id,
+                        nonce,
+                        name,
+                        expires_in_ms,
+                        true,
+                        warning,
+                        output,
+                    )
+                    .await
+                }
+                other => emit_outcome(output, render::render_ipc_result(other)),
+            }
+        }
+        TotpAction::Remove { name } => {
+            if let Err(event) = prompt_required_confirmation(
+                &format!("Remove TOTP profile {name}? [y/N] "),
+                "TOTP profile",
+            ) {
+                return write_stderr_error(output, &event);
+            }
+            let code = match acquire_tty_code(
+                format!("Authenticator code for {name} [input hidden]: "),
+                MANAGEMENT_CODE_TIMEOUT,
+            )
+            .await
+            {
+                Ok(code) => code,
+                Err(event) => return write_stderr_error(output, &event),
+            };
+            match call_with_unlock(
+                client,
+                IpcRequest::TotpRemove {
+                    name,
+                    code,
+                    confirmed: true,
+                },
+            )
+            .await
+            {
+                Ok(result) => emit_outcome(output, render::render_ipc_result(result)),
+                Err(error) => {
+                    let event = render::error_event_from_ipc(&error);
+                    write_stderr_error(output, &event)
+                }
+            }
+        }
+        TotpAction::Bind { service, factor } => {
+            let reauth = match resolve_admin_reauth(client).await {
+                Ok(reauth) => reauth,
+                Err(event) => return write_stderr_error(output, &event),
+            };
+            match call_admin(client, &reauth, |admin_reauth| IpcRequest::TotpBind {
+                service: service.as_str().to_owned(),
+                factor: factor.clone(),
+                reauth: admin_reauth.map(|value| SecretText::new(value.expose().to_owned())),
+            })
+            .await
+            {
+                Ok(result) => emit_outcome(output, render::render_ipc_result(result)),
+                Err(error) => {
+                    let event = render::error_event_from_ipc(&error);
+                    write_stderr_error(output, &event)
+                }
+            }
+        }
+        TotpAction::Unbind { service } => {
+            if let Err(event) = prompt_required_confirmation(
+                &format!("Unbind service {service} from its TOTP factor? [y/N] "),
+                "service binding",
+            ) {
+                return write_stderr_error(output, &event);
+            }
+            let reauth = match resolve_admin_reauth(client).await {
+                Ok(reauth) => reauth,
+                Err(event) => return write_stderr_error(output, &event),
+            };
+            match call_admin(client, &reauth, |admin_reauth| IpcRequest::TotpUnbind {
+                service: service.as_str().to_owned(),
+                reauth: admin_reauth.map(|value| SecretText::new(value.expose().to_owned())),
+                confirmed: true,
+            })
+            .await
+            {
+                Ok(result) => emit_outcome(output, render::render_ipc_result(result)),
+                Err(error) => {
+                    let event = render::error_event_from_ipc(&error);
+                    write_stderr_error(output, &event)
+                }
+            }
+        }
+    }
+}
+
+async fn run_unlock(client: &mut IpcClient, output: &Output) -> i32 {
+    let passphrase = match client::prompt_passphrase("Profile store and TOTP vault passphrase: ") {
+        Ok(Some(passphrase)) if !passphrase.is_empty() => passphrase,
+        Ok(_) => {
+            let event = ErrorEvent::new(
+                totp::AUTH_INPUT_REQUIRED,
+                "a controlling terminal and a non-empty passphrase are required to unlock the profile and TOTP vault",
+            );
+            return write_stderr_error(output, &event);
+        }
+        Err(_) => {
+            let event = ErrorEvent::new(
+                totp::INVALID_REQUEST,
+                "failed to read the passphrase from the controlling terminal",
+            );
+            return write_stderr_error(output, &event);
+        }
+    };
+    match client.call(IpcRequest::Unlock { passphrase }).await {
+        Ok(result) => emit_outcome(output, render::render_ipc_result(result)),
+        Err(error) => {
+            let event = render::error_event_from_ipc(&error);
+            write_stderr_error(output, &event)
+        }
+    }
+}
+
+async fn call_with_admin_unlock<F>(
+    client: &mut IpcClient,
+    admin_passphrase: &SecretText,
+    build: F,
+) -> Result<IpcResult, mxcat_runtime::IpcError>
+where
+    F: Fn(&SecretText) -> IpcRequest,
+{
+    match client.call(build(admin_passphrase)).await {
+        Err(error) if error.code == "STORE_LOCKED" => {
+            let unlock_passphrase = SecretText::new(admin_passphrase.expose().to_owned());
+            client
+                .call(IpcRequest::Unlock {
+                    passphrase: unlock_passphrase,
+                })
+                .await?;
+            client.call(build(admin_passphrase)).await
         }
         other => other,
     }
@@ -912,7 +1501,7 @@ async fn run_verify(client: &mut IpcClient, device: String, output: &Output, qui
 
 enum ForegroundKind {
     Listen { local_hint: Option<String> },
-    Connect,
+    Connect { totp_stdin: bool },
 }
 
 impl ForegroundKind {
@@ -925,6 +1514,8 @@ fn set_network_consent(request: &mut IpcRequest, consent: bool) {
     match request {
         IpcRequest::Listen { job } => job.ice.network_consent = consent,
         IpcRequest::Connect { job } => job.ice.network_consent = consent,
+        IpcRequest::ListenTotp { job, .. } => job.ice.network_consent = consent,
+        IpcRequest::ConnectTotp { job, .. } => job.ice.network_consent = consent,
         _ => {}
     }
 }
@@ -999,6 +1590,28 @@ where
     }
 }
 
+async fn interrupt_foreground(
+    client: &mut IpcClient,
+    job: &str,
+    attached: bool,
+    kind: &ForegroundKind,
+    output: &Output,
+) -> i32 {
+    if attached {
+        let _ = tokio::time::timeout(Duration::from_secs(1), client::detach(client, job)).await;
+    }
+    let message = if kind.is_listener() {
+        format!(
+            "interrupted; detached from listener job {job}; the listener remains active in the daemon"
+        )
+    } else {
+        format!("interrupted; connector job {job} was cancelled")
+    };
+    let mut event = ErrorEvent::new("INTERRUPTED", message);
+    event.exit_status = EXIT_INTERRUPTED;
+    write_stderr_error(output, &event)
+}
+
 async fn run_foreground(
     client: &mut IpcClient,
     mut request: IpcRequest,
@@ -1054,17 +1667,7 @@ async fn run_foreground(
     loop {
         let next = tokio::select! {
             () = signals.recv() => {
-                if attached {
-                    let _ = tokio::time::timeout(Duration::from_secs(1), client::detach(client, &job)).await;
-                }
-                let message = if kind.is_listener() {
-                    format!("interrupted; detached from listener job {job}; the listener remains active in the daemon")
-                } else {
-                    format!("interrupted; connector job {job} was cancelled")
-                };
-                let mut event = ErrorEvent::new("INTERRUPTED", message);
-                event.exit_status = EXIT_INTERRUPTED;
-                return write_stderr_error(output, &event);
+                return interrupt_foreground(client, &job, attached, &kind, output).await;
             }
             event = client.next_event() => event,
         };
@@ -1081,7 +1684,7 @@ async fn run_foreground(
                 let local = local
                     .or_else(|| match &kind {
                         ForegroundKind::Listen { local_hint } => local_hint.clone(),
-                        ForegroundKind::Connect => None,
+                        ForegroundKind::Connect { .. } => None,
                     })
                     .unwrap_or_else(|| "-".to_owned());
                 let peer = peer.unwrap_or_else(|| "-".to_owned());
@@ -1100,7 +1703,7 @@ async fn run_foreground(
                 if let Err(error) = emit_stdout(output, &text) {
                     return write_stderr_error(output, &error);
                 }
-                if matches!(kind, ForegroundKind::Connect) {
+                if matches!(kind, ForegroundKind::Connect { .. }) {
                     emit_lan_warning(&local, output);
                 }
                 ready_seen = true;
@@ -1180,6 +1783,88 @@ async fn run_foreground(
                     let text = output.result_text(&event);
                     if let Err(error) = emit_stdout(output, &text) {
                         return write_stderr_error(output, &error);
+                    }
+                }
+            }
+            Ok(IpcEvent::TotpChallenge {
+                job: challenge_job,
+                service,
+                method,
+                nonce,
+                remaining_ms,
+            }) => {
+                if !matches!(kind, ForegroundKind::Connect { .. }) {
+                    let event = ErrorEvent::new(
+                        totp::INVALID_REQUEST,
+                        "unexpected TOTP challenge for a non-connect job",
+                    );
+                    return write_stderr_error(output, &event);
+                }
+                if challenge_job != job {
+                    let event = ErrorEvent::new(
+                        "AUTH_DENIED",
+                        "TOTP challenge does not belong to the active job",
+                    );
+                    return write_stderr_error(output, &event);
+                }
+                if method != TOTP_AUTH_METHOD {
+                    let event = ErrorEvent::new(
+                        "AUTH_UNSUPPORTED",
+                        format!("unsupported TOTP challenge method; expected {TOTP_AUTH_METHOD}"),
+                    );
+                    return write_stderr_error(output, &event);
+                }
+                let use_stdin = matches!(kind, ForegroundKind::Connect { totp_stdin: true });
+                let timeout = Duration::from_millis(remaining_ms.clamp(1, 60_000));
+                let cancel = Arc::new(AtomicBool::new(false));
+                let prompt_text = format!(
+                    "Additional verification required for {service}\nAuthenticator code [input hidden]: "
+                );
+                let block_cancel = cancel.clone();
+                let mut handle = tokio::task::spawn_blocking(move || {
+                    if use_stdin {
+                        totp::read_stdin_totp_blocking(timeout, &block_cancel).map(Some)
+                    } else {
+                        totp::prompt_totp_code_tty_blocking(&prompt_text, timeout, &block_cancel)
+                    }
+                });
+                let answer = tokio::select! {
+                    result = &mut handle => result.map_err(|_| TotpInputError::Io).and_then(|result| result),
+                    () = signals.recv() => {
+                        cancel.store(true, Ordering::SeqCst);
+                        let _ = tokio::time::timeout(Duration::from_secs(1), &mut handle).await;
+                        return interrupt_foreground(client, &job, attached, &kind, output).await;
+                    }
+                };
+                let code = match answer {
+                    Ok(Some(code)) => code,
+                    Ok(None) => {
+                        let event = input_error_event(TotpInputError::NoTerminal);
+                        return write_stderr_error(output, &event);
+                    }
+                    Err(TotpInputError::Canceled) => {
+                        return interrupt_foreground(client, &job, attached, &kind, output).await;
+                    }
+                    Err(error) => {
+                        let event = input_error_event(error);
+                        return write_stderr_error(output, &event);
+                    }
+                };
+                match client
+                    .call(IpcRequest::TotpRespond {
+                        job: challenge_job,
+                        nonce,
+                        code,
+                    })
+                    .await
+                {
+                    Ok(IpcResult::TotpResponded { .. }) => {}
+                    Ok(other) => {
+                        return emit_outcome(output, render::render_ipc_result(other));
+                    }
+                    Err(error) => {
+                        let event = render::error_event_from_ipc(&error);
+                        return write_stderr_error(output, &event);
                     }
                 }
             }
