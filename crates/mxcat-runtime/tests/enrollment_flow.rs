@@ -364,6 +364,25 @@ async fn remote_approver_flow_over_encrypted_enrollment_events() {
         }
     }
 
+    // Delegated approval must reject an unverified requester, as seen for a
+    // same-account device whose own profile only has SDK local self-trust.
+    trio.hub.set_verified("NEW", false);
+    let unverified_requester = trio
+        .admin
+        .client
+        .call(IpcRequest::Approve {
+            request: admin_prompt.request.clone(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(unverified_requester.code, "AUTH_DENIED");
+    assert!(
+        unverified_requester
+            .message
+            .contains("no longer Matrix-verified")
+    );
+    trio.hub.set_verified("NEW", true);
+
     trio.admin
         .client
         .call(IpcRequest::Approve {
