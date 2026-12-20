@@ -419,6 +419,29 @@ fn parse_canonical_ipv4(input: &str) -> Option<Ipv4Addr> {
     Some(Ipv4Addr::from(octets))
 }
 
+fn looks_numeric_host(host: &str) -> bool {
+    if host
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || byte == b'.')
+    {
+        return true;
+    }
+    host.split('.').all(|label| {
+        if label.is_empty() {
+            return false;
+        }
+        if label.bytes().all(|byte| byte.is_ascii_digit()) {
+            return true;
+        }
+        let hex = label
+            .strip_prefix("0x")
+            .or_else(|| label.strip_prefix("0X"));
+        hex.is_some_and(|rest| {
+            !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+    })
+}
+
 fn validate_dns_host(host: &str) -> CoreResult<()> {
     if host.is_empty() || host.len() > 253 || !host.is_ascii() {
         return Err(CoreError::invalid_spec(
@@ -430,10 +453,7 @@ fn validate_dns_host(host: &str) -> CoreResult<()> {
             "DNS host must not end with a trailing dot",
         ));
     }
-    if host
-        .bytes()
-        .all(|byte| byte.is_ascii_digit() || byte == b'.')
-    {
+    if looks_numeric_host(host) {
         return Err(CoreError::invalid_spec(
             "ambiguous or malformed numeric host",
         ));
@@ -546,10 +566,7 @@ impl TargetEndpoint {
                 kind: EndpointKind::Literal(SocketAddr::new(ip, port.get())),
             });
         }
-        if host
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || byte == b'.')
-        {
+        if looks_numeric_host(host) {
             return Err(CoreError::invalid_spec(
                 "ambiguous or malformed numeric host",
             ));
@@ -566,6 +583,7 @@ impl TargetEndpoint {
     /// Construct a validated literal target endpoint.
     pub fn from_literal(addr: SocketAddr) -> CoreResult<Self> {
         let ip = validate_application_addr(addr.ip())?;
+        Port::new(addr.port())?;
         Ok(Self {
             kind: EndpointKind::Literal(SocketAddr::new(ip, addr.port())),
         })
@@ -585,10 +603,10 @@ impl TargetEndpoint {
     /// Target port.
     pub fn port(&self) -> Port {
         match &self.kind {
-            EndpointKind::Literal(addr) => match NonZeroU16::new(addr.port()) {
-                Some(port) => Port(port),
-                None => Port(NonZeroU16::MIN),
-            },
+            EndpointKind::Literal(addr) => Port(
+                NonZeroU16::new(addr.port())
+                    .expect("validated literal target port must be non-zero"),
+            ),
             EndpointKind::Dns { port, .. } => *port,
         }
     }
@@ -773,11 +791,14 @@ impl BindSpec {
     }
 
     /// Whether the bind targets loopback only.
+    ///
+    /// The Linux `lo` interface is treated as loopback before it is resolved
+    /// so loopback source-policy rules apply consistently.
     pub fn is_loopback(&self) -> bool {
         match &self.kind {
             BindKind::Loopback { .. } => true,
             BindKind::Literal(addr) => addr.ip().is_loopback(),
-            BindKind::Interface { .. } => false,
+            BindKind::Interface { name, .. } => name.as_str() == "lo",
         }
     }
 
@@ -1215,10 +1236,7 @@ fn parse_stun_uri(input: &str) -> CoreResult<String> {
     if let Some(v4) = parse_canonical_ipv4(host) {
         return Ok(format!("stun:{v4}:{}", port.get()));
     }
-    if host
-        .bytes()
-        .all(|byte| byte.is_ascii_digit() || byte == b'.')
-    {
+    if looks_numeric_host(host) {
         return Err(CoreError::invalid_spec(
             "ambiguous or malformed numeric STUN host",
         ));

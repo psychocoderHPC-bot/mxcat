@@ -369,6 +369,43 @@ fn model_endpoint_bind_and_source_policy_validation() {
     assert_eq!(dns.as_literal(), None);
     assert!(TargetEndpoint::parse("localhost:8080").is_ok());
 
+    let port80 = Port::new(80).unwrap();
+    for numeric in [
+        "0x7f000001",
+        "0X7F000001",
+        "0x7f.0.0.1",
+        "2130706433",
+        "127.0.0.1",
+        "127.0.0.01",
+    ] {
+        assert!(
+            TargetEndpoint::from_dns(numeric, port80).is_err(),
+            "numeric DNS target {numeric:?} must fail"
+        );
+    }
+    for numeric in [
+        "0x7f000001",
+        "0X7F000001",
+        "0x7f.0.0.1",
+        "2130706433",
+        "127.0.0.01",
+    ] {
+        assert!(
+            TargetEndpoint::parse(&format!("{numeric}:80")).is_err(),
+            "numeric target {numeric:?} must fail"
+        );
+    }
+    assert!(TargetEndpoint::from_dns("host.example", port80).is_ok());
+    assert!(TargetEndpoint::from_literal("127.0.0.1:0".parse().unwrap()).is_err());
+    assert!(TargetEndpoint::from_literal("[::1]:0".parse().unwrap()).is_err());
+    assert_eq!(
+        TargetEndpoint::from_literal("127.0.0.1:4096".parse().unwrap())
+            .unwrap()
+            .port()
+            .get(),
+        4096
+    );
+
     for invalid in [
         "",
         "127.0.0.1",
@@ -474,10 +511,19 @@ fn model_endpoint_bind_and_source_policy_validation() {
     assert!(lan_bind.validate_source_policy(&[source]).is_ok());
     assert!(lan_bind.validate_source_policy(&[ula]).is_err());
     let interface = BindSpec::interface("eth0", None).unwrap();
+    assert!(!interface.is_loopback());
     assert_eq!(interface.family(), IpFamily::V4);
     assert!(interface.validate_source_policy(&[]).is_err());
     assert!(interface.validate_source_policy(&[source]).is_ok());
     assert!(interface.validate_source_policy(&[ula]).is_err());
+    let loopback_interface = BindSpec::interface("lo", None).unwrap();
+    assert!(loopback_interface.is_loopback());
+    assert!(loopback_interface.validate_source_policy(&[]).is_ok());
+    assert!(
+        loopback_interface
+            .validate_source_policy(&[source])
+            .is_err()
+    );
 
     let name = ServiceName::new("foo").unwrap();
     let mut connect = ConnectSpec::new(name.clone(), BindSpec::default()).unwrap();

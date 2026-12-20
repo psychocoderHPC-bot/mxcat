@@ -22,7 +22,10 @@ use mxcat_protocol::{
     RequestId as ProtoRequestId, ServiceMode, ServiceName, SessionId as ProtoSessionId,
     TimestampMs,
 };
-use mxcat_tcp::{EndpointSelectors, parse_allow_from, resolve_connect_bind, resolve_listen_target};
+use mxcat_tcp::{
+    EndpointSelectors, parse_allow_from, resolve_connect_bind, resolve_listen_target,
+    validate_source_policy,
+};
 
 use super::EngineError;
 use crate::ipc::{
@@ -791,6 +794,7 @@ pub fn connect_request_to_spec(request: &ConnectRequest) -> Result<ConnectSpec, 
     let bind = resolve_connect_bind(&selectors).map_err(EngineError::Tcp)?;
     let sources = parse_allow_from(request.allow_from.iter().map(String::as_str))
         .map_err(EngineError::Tcp)?;
+    validate_source_policy(&bind, &sources).map_err(EngineError::Tcp)?;
     let ice = ice_policy_from_wire(&request.ice)?;
     let peer = request
         .device
