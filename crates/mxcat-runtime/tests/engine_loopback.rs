@@ -4904,6 +4904,14 @@ async fn remote_terminal_sas_failure_revokes_after_client_disconnect_without_pol
             })
         })
         .await;
+        wait_until(Duration::from_secs(3), || async {
+            store.load_device_trust().is_ok_and(|trust| {
+                trust
+                    .get("CONNECTOR1")
+                    .is_some_and(|record| record.verification_reset && !record.verified)
+            })
+        })
+        .await;
         let trust = store.load_device_trust().unwrap();
         let record = trust.get("CONNECTOR1").expect("persisted trust reset");
         assert!(record.verification_reset);
