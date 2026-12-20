@@ -315,8 +315,12 @@ fn public_enrollment_state_machine_contract() {
     );
     // Non-transitive and revocation.
     assert_eq!(manager.list_approvers().len(), 1);
+    let other = DeviceId::parse("SECOND").unwrap();
+    let other_key = DeviceKey::parse("second-key").unwrap();
+    directory.update_device(other.clone(), None, Some(other_key.clone()), false, false);
+    directory.mark_verified(&other, &other_key, true).unwrap();
     let second = manager
-        .request_access(&directory, &requester, &admin, 500)
+        .request_access(&directory, &other, &admin, 500)
         .unwrap();
     let removal = manager.remove_approver(&mut directory, &admin);
     assert_eq!(removal.cancelled_requests, vec![second.request_id.clone()]);

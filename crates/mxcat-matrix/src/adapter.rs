@@ -216,7 +216,9 @@ pub enum EnrollmentError {
     InvalidRole,
     #[error("requester device is not known and verified")]
     RequesterNotVerified,
-    #[error("approver device is not an approved trusted mxcat device")]
+    #[error("requester device is already approved")]
+    RequesterAlreadyApproved,
+    #[error("approver device is not a locally directly approved trusted mxcat device")]
     ApproverNotTrusted,
     #[error("named approver is not in the approver list")]
     ApproverNotAuthorized,
@@ -349,7 +351,8 @@ impl EnrollmentManager {
         self.closed.insert(request_id.clone(), state);
     }
 
-    /// Explicitly designates an already trusted mxcat device as approver.
+    /// Explicitly designates an already trusted, locally directly approved
+    /// mxcat device as approver.
     pub fn add_approver(
         &mut self,
         directory: &DeviceDirectory,
@@ -365,7 +368,7 @@ impl EnrollmentManager {
             .key
             .as_ref()
             .ok_or(EnrollmentError::ApproverNotTrusted)?;
-        if !record.is_approved_with_key(key) {
+        if !record.is_locally_approved_with_key(key) {
             return Err(EnrollmentError::ApproverNotTrusted);
         }
         self.approvers.insert(device_id.clone(), key.clone());
@@ -460,6 +463,9 @@ impl EnrollmentManager {
             .filter(|key| requester_record.is_verified_with_key(key))
             .ok_or(EnrollmentError::RequesterNotVerified)?
             .clone();
+        if requester_record.is_approved_with_key(&requester_key) {
+            return Err(EnrollmentError::RequesterAlreadyApproved);
+        }
         let approver_pinned = self
             .approvers
             .get(approver_device)
@@ -467,7 +473,7 @@ impl EnrollmentManager {
         let approver_record = directory
             .get(approver_device)
             .ok_or(EnrollmentError::ApproverKeyChanged)?;
-        if !approver_record.is_approved_with_key(approver_pinned) {
+        if !approver_record.is_locally_approved_with_key(approver_pinned) {
             return Err(EnrollmentError::ApproverKeyChanged);
         }
         let approver_key = approver_pinned.clone();
@@ -615,7 +621,7 @@ impl EnrollmentManager {
         let approver_record = directory
             .get(authorizing_device)
             .ok_or(EnrollmentError::ApproverKeyChanged)?;
-        if !approver_record.is_approved_with_key(authorizing_key) {
+        if !approver_record.is_locally_approved_with_key(authorizing_key) {
             return Err(EnrollmentError::ApproverKeyChanged);
         }
         let requester_record = directory
@@ -850,7 +856,8 @@ impl MatrixAdapter {
         )
     }
 
-    /// Updates a device record and cancels affected enrollment attempts.
+    /// Updates a device record, removes approver authority on approval-affecting
+    /// changes, revokes derived grants and cancels affected enrollment attempts.
     pub fn update_device(
         &mut self,
         device_id: DeviceId,
@@ -859,24 +866,35 @@ impl MatrixAdapter {
         verified_by_matrix: bool,
         cross_signed_by_owner: bool,
     ) -> DeviceUpdate {
-        let update = self.directory.update_device(
+        let mut update = self.directory.update_device(
             device_id,
             label,
             key,
             verified_by_matrix,
             cross_signed_by_owner,
         );
+        if update.cancels_attempts()
+            && let Some(device_id) = update.device_id.clone()
+        {
+            self.enrollment
+                .remove_approver(&mut self.directory, &device_id);
+        }
         let _ = self.enrollment.handle_device_update(&update);
+        update.epoch = self.directory.epoch();
         update
     }
 
-    /// Revokes a Matrix session and cancels affected enrollment attempts.
+    /// Revokes a Matrix session, removes approver authority, revokes derived
+    /// grants and cancels affected enrollment attempts.
     pub fn revoke_matrix_session(
         &mut self,
         device_id: &DeviceId,
     ) -> Result<DeviceUpdate, IdentityError> {
-        let update = self.directory.revoke_matrix_session(device_id)?;
+        let mut update = self.directory.revoke_matrix_session(device_id)?;
+        self.enrollment
+            .remove_approver(&mut self.directory, device_id);
         let _ = self.enrollment.handle_device_update(&update);
+        update.epoch = self.directory.epoch();
         Ok(update)
     }
 
@@ -912,10 +930,13 @@ impl MatrixAdapter {
             Ok(update) => Ok(update),
             Err(error) => {
                 if matches!(error, IdentityError::VerificationFailed) {
+                    self.enrollment
+                        .remove_approver(&mut self.directory, device_id);
                     let update = DeviceUpdate {
                         device_id: Some(device_id.clone()),
                         verification_reset: true,
                         approval_removed: true,
+                        epoch: self.directory.epoch(),
                         ..DeviceUpdate::default()
                     };
                     let _ = self.enrollment.handle_device_update(&update);
@@ -940,8 +961,20 @@ impl MatrixAdapter {
     }
 
     /// Local approval revocation, distinct from Matrix session revocation.
+    /// Removes approver authority, revokes derived grants and cancels pending
+    /// enrollment attempts involving the device.
     pub fn revoke_trust(&mut self, device_id: &DeviceId) -> Result<bool, IdentityError> {
-        self.directory.revoke_trust(device_id)
+        let had = self.directory.revoke_trust(device_id)?;
+        self.enrollment
+            .remove_approver(&mut self.directory, device_id);
+        let update = DeviceUpdate {
+            device_id: Some(device_id.clone()),
+            approval_removed: true,
+            epoch: self.directory.epoch(),
+            ..DeviceUpdate::default()
+        };
+        let _ = self.enrollment.handle_device_update(&update);
+        Ok(had)
     }
 }
 
@@ -1205,8 +1238,20 @@ mod tests {
             )
             .unwrap();
         assert!(directory.is_approved_with_key(&new_pc, &new_key));
+        let pending_device = DeviceId::parse("PENDING").unwrap();
+        let pending_key = DeviceKey::parse("pending-key").unwrap();
+        directory.update_device(
+            pending_device.clone(),
+            None,
+            Some(pending_key.clone()),
+            false,
+            false,
+        );
+        directory
+            .mark_verified(&pending_device, &pending_key, true)
+            .unwrap();
         let third = manager
-            .request_access(&directory, &new_pc, &admin, 5_000)
+            .request_access(&directory, &pending_device, &admin, 5_000)
             .unwrap();
         let removal = manager.remove_approver(&mut directory, &admin);
         assert_eq!(removal.cancelled_requests, vec![third.request_id.clone()]);
@@ -1443,5 +1488,388 @@ mod tests {
         assert!(!directory.is_approved_with_key(&device, &key));
         directory.trust_device(&device, &key, 20).unwrap();
         assert!(directory.is_approved_with_key(&device, &key));
+    }
+
+    struct DelegatedFixture {
+        adapter: MatrixAdapter,
+        admin: DeviceId,
+        admin_key: DeviceKey,
+        peer: DeviceId,
+        peer_key: DeviceKey,
+        requester: DeviceId,
+        requester_key: DeviceKey,
+        pending: RequestId,
+    }
+
+    fn delegated_fixture() -> DelegatedFixture {
+        let user = UserId::parse("@alice:example.org").unwrap();
+        let local = DeviceId::parse("WORK").unwrap();
+        let admin = DeviceId::parse("ADMIN").unwrap();
+        let peer = DeviceId::parse("PEER").unwrap();
+        let requester = DeviceId::parse("NEWPC").unwrap();
+        let admin_key = DeviceKey::parse("admin-key").unwrap();
+        let peer_key = DeviceKey::parse("peer-key").unwrap();
+        let requester_key = DeviceKey::parse("requester-key").unwrap();
+        let mut adapter = MatrixAdapter::new(
+            user,
+            local,
+            7,
+            EnrollmentConfig::default(),
+            Box::new(SequenceRandom::new(1)),
+        );
+        for (id, key) in [
+            (&admin, &admin_key),
+            (&peer, &peer_key),
+            (&requester, &requester_key),
+        ] {
+            adapter.update_device(id.clone(), None, Some(key.clone()), false, false);
+            adapter.directory.mark_verified(id, key, true).unwrap();
+        }
+        adapter.trust_device(&admin, &admin_key, 1).unwrap();
+        adapter
+            .enrollment
+            .add_approver(&adapter.directory, &admin)
+            .unwrap();
+        let peer_request = adapter
+            .enrollment
+            .request_access(&adapter.directory, &peer, &admin, 100)
+            .unwrap();
+        adapter
+            .enrollment
+            .approve(
+                &mut adapter.directory,
+                &peer_request.request_id,
+                &admin,
+                &admin_key,
+                true,
+                200,
+            )
+            .unwrap();
+        assert!(adapter.directory.is_approved_with_key(&peer, &peer_key));
+        let pending = adapter
+            .enrollment
+            .request_access(&adapter.directory, &requester, &admin, 300)
+            .unwrap()
+            .request_id;
+        DelegatedFixture {
+            adapter,
+            admin,
+            admin_key,
+            peer,
+            peer_key,
+            requester,
+            requester_key,
+            pending,
+        }
+    }
+
+    fn assert_revoked(fixture: &mut DelegatedFixture) {
+        assert!(
+            !fixture
+                .adapter
+                .directory
+                .is_approved_with_key(&fixture.peer, &fixture.peer_key)
+        );
+        assert!(
+            !fixture
+                .adapter
+                .directory
+                .is_approved_with_key(&fixture.admin, &fixture.admin_key)
+        );
+        assert!(
+            !fixture
+                .adapter
+                .directory
+                .is_approved_with_key(&fixture.requester, &fixture.requester_key)
+        );
+        assert!(fixture.adapter.enrollment.list_approvers().is_empty());
+        assert_eq!(fixture.adapter.enrollment.pending_count(), 0);
+        let pending = fixture.pending.clone();
+        let approval = fixture.adapter.enrollment.approve(
+            &mut fixture.adapter.directory,
+            &pending,
+            &fixture.admin,
+            &fixture.admin_key,
+            true,
+            500,
+        );
+        assert_eq!(approval, Err(EnrollmentError::Cancelled));
+    }
+
+    #[test]
+    fn session_update_verification_and_revoke_paths_remove_approver_authority_and_derived_grants() {
+        let mut fixture = delegated_fixture();
+        fixture
+            .adapter
+            .revoke_matrix_session(&fixture.admin)
+            .unwrap();
+        assert_revoked(&mut fixture);
+
+        let mut fixture = delegated_fixture();
+        let replacement = DeviceKey::parse("admin-replacement-key").unwrap();
+        let update = fixture.adapter.update_device(
+            fixture.admin.clone(),
+            None,
+            Some(replacement),
+            true,
+            false,
+        );
+        assert!(update.key_changed);
+        assert!(update.approval_removed);
+        assert_revoked(&mut fixture);
+
+        let mut fixture = delegated_fixture();
+        assert!(matches!(
+            fixture
+                .adapter
+                .mark_verified(&fixture.admin, &fixture.admin_key, false),
+            Err(IdentityError::VerificationFailed)
+        ));
+        assert_revoked(&mut fixture);
+
+        let mut fixture = delegated_fixture();
+        assert!(fixture.adapter.revoke_trust(&fixture.admin).unwrap());
+        assert_revoked(&mut fixture);
+    }
+
+    #[test]
+    fn delegated_device_cannot_be_added_or_act_as_approver() {
+        let user = UserId::parse("@alice:example.org").unwrap();
+        let local = DeviceId::parse("WORK").unwrap();
+        let root = DeviceId::parse("ROOT").unwrap();
+        let delegated = DeviceId::parse("DELEGATED").unwrap();
+        let requester = DeviceId::parse("NEWPC").unwrap();
+        let root_key = DeviceKey::parse("root-key").unwrap();
+        let delegated_key = DeviceKey::parse("delegated-key").unwrap();
+        let requester_key = DeviceKey::parse("requester-key").unwrap();
+        let mut adapter = MatrixAdapter::new(
+            user,
+            local,
+            9,
+            EnrollmentConfig::default(),
+            Box::new(SequenceRandom::new(1)),
+        );
+        for (id, key) in [
+            (&root, &root_key),
+            (&delegated, &delegated_key),
+            (&requester, &requester_key),
+        ] {
+            adapter.update_device(id.clone(), None, Some(key.clone()), false, false);
+            adapter.directory.mark_verified(id, key, true).unwrap();
+        }
+        adapter.trust_device(&root, &root_key, 1).unwrap();
+        adapter
+            .enrollment
+            .add_approver(&adapter.directory, &root)
+            .unwrap();
+        adapter.trust_device(&delegated, &delegated_key, 1).unwrap();
+        adapter
+            .enrollment
+            .add_approver(&adapter.directory, &delegated)
+            .unwrap();
+        let pending = adapter
+            .enrollment
+            .request_access(&adapter.directory, &requester, &delegated, 100)
+            .unwrap();
+        // Simulate a legacy/stale approver pin whose device is now delegated.
+        adapter.directory.revoke_trust(&delegated).unwrap();
+        adapter
+            .directory
+            .apply_delegated_grant(
+                &delegated,
+                &delegated_key,
+                root.clone(),
+                RequestId::from_bytes([5u8; 16]),
+                150,
+            )
+            .unwrap();
+        assert!(matches!(
+            adapter.directory.get(&delegated).unwrap().approval,
+            ApprovalState::DelegatedApproved { .. }
+        ));
+        assert_eq!(
+            adapter
+                .enrollment
+                .add_approver(&adapter.directory, &delegated),
+            Err(EnrollmentError::ApproverNotTrusted)
+        );
+        assert_eq!(
+            adapter.enrollment.approve(
+                &mut adapter.directory,
+                &pending.request_id,
+                &delegated,
+                &delegated_key,
+                true,
+                200
+            ),
+            Err(EnrollmentError::ApproverKeyChanged)
+        );
+        assert!(
+            !adapter
+                .directory
+                .is_approved_with_key(&requester, &requester_key)
+        );
+        assert_eq!(
+            adapter
+                .enrollment
+                .request_access(&adapter.directory, &requester, &delegated, 300),
+            Err(EnrollmentError::ApproverKeyChanged)
+        );
+    }
+
+    #[test]
+    fn delegated_approval_is_not_transitive_and_root_removal_revokes_chain() {
+        let (mut directory, mut manager, admin, peer, admin_key, peer_key) = setup();
+        let leaf = DeviceId::parse("LEAF").unwrap();
+        let leaf_key = DeviceKey::parse("leaf-key").unwrap();
+        directory.update_device(leaf.clone(), None, Some(leaf_key.clone()), false, false);
+        directory.mark_verified(&leaf, &leaf_key, true).unwrap();
+        let first = manager
+            .request_access(&directory, &peer, &admin, 100)
+            .unwrap();
+        manager
+            .approve(
+                &mut directory,
+                &first.request_id,
+                &admin,
+                &admin_key,
+                true,
+                200,
+            )
+            .unwrap();
+        assert!(matches!(
+            directory.get(&peer).unwrap().approval,
+            ApprovalState::DelegatedApproved { .. }
+        ));
+        assert_eq!(
+            manager.add_approver(&directory, &peer),
+            Err(EnrollmentError::ApproverNotTrusted)
+        );
+        assert_eq!(
+            manager.request_access(&directory, &leaf, &peer, 300),
+            Err(EnrollmentError::ApproverNotAuthorized)
+        );
+        directory
+            .apply_delegated_grant(
+                &leaf,
+                &leaf_key,
+                peer.clone(),
+                RequestId::from_bytes([6u8; 16]),
+                350,
+            )
+            .unwrap();
+        let removal = manager.remove_approver(&mut directory, &admin);
+        assert_eq!(removal.revoked_grants, 2);
+        assert!(!directory.is_approved_with_key(&peer, &peer_key));
+        assert!(!directory.is_approved_with_key(&leaf, &leaf_key));
+        assert!(manager.list_approvers().is_empty());
+    }
+
+    #[test]
+    fn delegated_approval_preserves_prior_local_approval() {
+        let (mut directory, mut manager, admin, peer, admin_key, peer_key) = setup();
+        directory.trust_device(&peer, &peer_key, 50).unwrap();
+        assert_eq!(
+            manager.request_access(&directory, &peer, &admin, 100),
+            Err(EnrollmentError::RequesterAlreadyApproved)
+        );
+        let pending_device = DeviceId::parse("PENDING").unwrap();
+        let pending_key = DeviceKey::parse("pending-key").unwrap();
+        directory.update_device(
+            pending_device.clone(),
+            None,
+            Some(pending_key.clone()),
+            false,
+            false,
+        );
+        directory
+            .mark_verified(&pending_device, &pending_key, true)
+            .unwrap();
+        let pending = manager
+            .request_access(&directory, &pending_device, &admin, 200)
+            .unwrap();
+        directory
+            .trust_device(&pending_device, &pending_key, 250)
+            .unwrap();
+        manager
+            .approve(
+                &mut directory,
+                &pending.request_id,
+                &admin,
+                &admin_key,
+                true,
+                300,
+            )
+            .unwrap();
+        assert!(matches!(
+            directory.get(&pending_device).unwrap().approval,
+            ApprovalState::LocalApproved { .. }
+        ));
+        let removal = manager.remove_approver(&mut directory, &admin);
+        assert_eq!(removal.revoked_grants, 0);
+        assert!(directory.is_approved_with_key(&peer, &peer_key));
+        assert!(directory.is_approved_with_key(&pending_device, &pending_key));
+    }
+
+    #[test]
+    fn revoke_trust_cancels_pending_requester_and_approver_attempts() {
+        let user = UserId::parse("@alice:example.org").unwrap();
+        let local = DeviceId::parse("WORK").unwrap();
+        let admin = DeviceId::parse("ADMIN").unwrap();
+        let requester = DeviceId::parse("NEWPC").unwrap();
+        let admin_key = DeviceKey::parse("admin-key").unwrap();
+        let requester_key = DeviceKey::parse("requester-key").unwrap();
+        let mut adapter = MatrixAdapter::new(
+            user,
+            local,
+            13,
+            EnrollmentConfig::default(),
+            Box::new(SequenceRandom::new(1)),
+        );
+        for (id, key) in [(&admin, &admin_key), (&requester, &requester_key)] {
+            adapter.update_device(id.clone(), None, Some(key.clone()), false, false);
+            adapter.directory.mark_verified(id, key, true).unwrap();
+        }
+        adapter.trust_device(&admin, &admin_key, 1).unwrap();
+        adapter
+            .enrollment
+            .add_approver(&adapter.directory, &admin)
+            .unwrap();
+        let pending = adapter
+            .enrollment
+            .request_access(&adapter.directory, &requester, &admin, 100)
+            .unwrap();
+        assert!(!adapter.revoke_trust(&requester).unwrap());
+        assert_eq!(adapter.enrollment.pending_count(), 0);
+        assert_eq!(
+            adapter.enrollment.approve(
+                &mut adapter.directory,
+                &pending.request_id,
+                &admin,
+                &admin_key,
+                true,
+                200
+            ),
+            Err(EnrollmentError::Cancelled)
+        );
+        assert_eq!(adapter.enrollment.list_approvers().len(), 1);
+        let pending = adapter
+            .enrollment
+            .request_access(&adapter.directory, &requester, &admin, 300)
+            .unwrap();
+        assert!(adapter.revoke_trust(&admin).unwrap());
+        assert_eq!(adapter.enrollment.pending_count(), 0);
+        assert_eq!(
+            adapter.enrollment.approve(
+                &mut adapter.directory,
+                &pending.request_id,
+                &admin,
+                &admin_key,
+                true,
+                400
+            ),
+            Err(EnrollmentError::Cancelled)
+        );
+        assert!(adapter.enrollment.list_approvers().is_empty());
     }
 }
