@@ -878,7 +878,8 @@ async fn run_discover_only_listener(
                             break;
                         }
                         if envelope.service != service {
-                            let Ok(mut reject) = Envelope::new(EnvelopeKind::Reject, service.clone())
+                            let Ok(mut reject) =
+                                Envelope::new(EnvelopeKind::Reject, envelope.service.clone())
                             else {
                                 break;
                             };
@@ -2330,7 +2331,7 @@ async fn connect_with_busy_wait(
     loop {
         let now = tokio::time::Instant::now();
         let attempt_deadline = if endpoint_seen {
-            startup_deadline.max(busy_deadline)
+            busy_deadline
         } else {
             startup_deadline
         };
@@ -2357,6 +2358,9 @@ async fn connect_with_busy_wait(
                     return Err(EngineError::Busy("local busy wait budget elapsed".into()));
                 }
                 tokio::time::sleep(delay).await;
+            }
+            Err(LocalError::Timeout("startup")) if endpoint_seen => {
+                return Err(EngineError::Busy("local busy wait budget elapsed".into()));
             }
             Err(error) => return Err(map_local_error(error, "connect")),
         }
