@@ -18,8 +18,8 @@ use super::{EngineError, proto::now_ms};
 use crate::ipc::ApprovalRequestInfo;
 use crate::store::{
     ApprovalState, ApprovedDevice, ApproverRecord, AuditDecision, AuditLog, AuditRecord,
-    DeviceTrustRecord, DeviceTrustState, RestoredState, ServicePolicyRecord, ServicePolicyState,
-    StoredCredentials,
+    DeviceTrustRecord, DeviceTrustState, EnrollmentReplayRecord, EnrollmentReplayState,
+    RestoredState, ServicePolicyRecord, ServicePolicyState, StoredCredentials,
 };
 
 /// Maximum pending delegated enrollment requests.
@@ -30,8 +30,14 @@ pub const ENROLLMENT_EXPIRY_MS: u64 = 120_000;
 pub const ENROLLMENT_RATE_WINDOW_MS: u64 = 60_000;
 /// Maximum enrollment requests per requester per window.
 pub const ENROLLMENT_RATE_MAX: usize = 5;
-/// Minimum authenticated enrollment-message deduplication window (2 minutes).
-pub const ENROLLMENT_DEDUP_MS: u64 = 120_000;
+/// Minimum authenticated enrollment-message deduplication window.
+///
+/// Covers the 120 s enrollment TTL plus 10 s clock skew plus a 10 s margin.
+pub const ENROLLMENT_DEDUP_MS: u64 = mxcat_protocol::DEDUP_WINDOW_MS;
+const _: () = assert!(
+    ENROLLMENT_DEDUP_MS
+        >= mxcat_protocol::MAX_ENROLLMENT_TTL_MS + mxcat_protocol::MAX_CLOCK_SKEW_MS
+);
 /// Bounded enrollment deduplication cache capacity.
 pub const ENROLLMENT_DEDUP_CAPACITY: usize = 2048;
 /// Bounded closed-request memory for single-use decisions.
@@ -99,6 +105,15 @@ pub struct TrustChangeOutcome {
     pub approvals_changed: bool,
     /// Whether audit entries were recorded for cancellations/revocations.
     pub audit_changed: bool,
+}
+
+/// Result of checking one authenticated enrollment message against the
+/// consumed-ID cache. A newly accepted message carries the bounded snapshot
+/// that must be persisted fail-closed before side effects.
+#[derive(Debug, Clone)]
+pub enum EnrollmentReplayCheckResult {
+    Replay,
+    Accepted(EnrollmentReplayState),
 }
 
 /// Restored credentials, approvals, policies and live local bindings.
@@ -339,14 +354,14 @@ impl AuthState {
         had_credentials
     }
 
-    /// Clear session-bound pending enrollment requests, prompts and replay
-    /// caches (used by logout under the approval gate).
+    /// Clear session-bound pending enrollment requests, prompts and rate
+    /// windows (used by logout under the approval gate). Consumed enrollment
+    /// message IDs remain retained for their replay window.
     pub fn clear_transient_enrollment_state(&mut self) {
         self.pending_requests.clear();
         self.requester_prompts.clear();
         self.outgoing_requests.clear();
         self.enrollment_rates.clear();
-        self.enrollment_seen.clear();
     }
 
     /// Whether the device currently has an explicit verification Reset marker.
@@ -546,7 +561,7 @@ impl AuthState {
     }
 
     /// Whether an authenticated enrollment message id was already seen inside
-    /// the two-minute deduplication window. Returns true for a replay.
+    /// the deduplication window. Returns true for a replay.
     pub fn check_enrollment_replay(
         &mut self,
         sender_device: &str,
@@ -554,6 +569,26 @@ impl AuthState {
         message_id: &str,
         now: u64,
     ) -> bool {
+        matches!(
+            self.check_enrollment_replay_state(
+                sender_device,
+                sender_key_fingerprint,
+                message_id,
+                now
+            ),
+            EnrollmentReplayCheckResult::Replay
+        )
+    }
+
+    /// Checks and records an authenticated enrollment message id, returning
+    /// the bounded replay-state snapshot for durable persistence when new.
+    pub fn check_enrollment_replay_state(
+        &mut self,
+        sender_device: &str,
+        sender_key_fingerprint: &str,
+        message_id: &str,
+        now: u64,
+    ) -> EnrollmentReplayCheckResult {
         self.enrollment_seen.retain(|_, expires| *expires > now);
         let key = (
             sender_device.to_owned(),
@@ -561,7 +596,7 @@ impl AuthState {
             message_id.to_owned(),
         );
         if self.enrollment_seen.contains_key(&key) {
-            return true;
+            return EnrollmentReplayCheckResult::Replay;
         }
         while self.enrollment_seen.len() >= ENROLLMENT_DEDUP_CAPACITY {
             let Some(oldest) = self
@@ -576,7 +611,56 @@ impl AuthState {
         }
         self.enrollment_seen
             .insert(key, now.saturating_add(ENROLLMENT_DEDUP_MS));
-        false
+        EnrollmentReplayCheckResult::Accepted(self.enrollment_replay_snapshot())
+    }
+
+    /// Bounded snapshot of live consumed enrollment message IDs.
+    #[must_use]
+    pub fn enrollment_replay_snapshot(&self) -> EnrollmentReplayState {
+        EnrollmentReplayState {
+            schema_version: crate::store::STATE_SCHEMA_VERSION,
+            entries: self
+                .enrollment_seen
+                .iter()
+                .map(
+                    |((sender_device, sender_key_fingerprint, message_id), expires_at_ms)| {
+                        EnrollmentReplayRecord {
+                            sender_device: sender_device.clone(),
+                            sender_key_fingerprint: sender_key_fingerprint.clone(),
+                            message_id: message_id.clone(),
+                            expires_at_ms: *expires_at_ms,
+                        }
+                    },
+                )
+                .collect(),
+        }
+    }
+
+    /// Installs persisted consumed enrollment message IDs, pruning expired
+    /// entries against `now`. Returns whether expired entries were removed.
+    pub fn install_enrollment_replay(
+        &mut self,
+        replay: EnrollmentReplayState,
+        now: u64,
+    ) -> Result<bool, EngineError> {
+        replay.validate().map_err(EngineError::Storage)?;
+        let _total = replay.entries.len();
+        self.enrollment_seen.clear();
+        let mut live = 0usize;
+        for entry in replay.entries {
+            if entry.expires_at_ms > now {
+                self.enrollment_seen.insert(
+                    (
+                        entry.sender_device,
+                        entry.sender_key_fingerprint,
+                        entry.message_id,
+                    ),
+                    entry.expires_at_ms,
+                );
+                live += 1;
+            }
+        }
+        Ok(live != _total)
     }
 
     /// Mark a request id as consumed with a terminal label (single-use).
@@ -2799,5 +2883,42 @@ mod tests {
         );
         // Unprotected services still build the device-v1 policy.
         assert!(state.listener_policy("unprotected").is_ok());
+    }
+
+    #[test]
+    fn enrollment_replay_retains_130s_window_and_restores_persisted_ids() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let start = 10_000;
+        let boundary =
+            start + mxcat_protocol::MAX_ENROLLMENT_TTL_MS + mxcat_protocol::MAX_CLOCK_SKEW_MS;
+        let mut state = AuthState::new();
+        assert!(!state.check_enrollment_replay("PEER", "fingerprint", id, start));
+        assert!(
+            state.check_enrollment_replay("PEER", "fingerprint", id, boundary),
+            "replay at 130s boundary must still be rejected by dedup"
+        );
+        let snapshot = state.enrollment_replay_snapshot();
+        snapshot.validate().unwrap();
+        assert_eq!(snapshot.entries.len(), 1);
+
+        // A restarted state restores persisted consumed IDs and rejects replay.
+        let mut restored = AuthState::new();
+        assert!(
+            !restored
+                .install_enrollment_replay(snapshot.clone(), boundary)
+                .unwrap()
+        );
+        assert!(restored.check_enrollment_replay("PEER", "fingerprint", id, boundary));
+
+        // Expired persisted entries are cleaned on restore, not kept forever.
+        let mut expired = AuthState::new();
+        let after_expiry = start + ENROLLMENT_DEDUP_MS + 1;
+        assert!(
+            expired
+                .install_enrollment_replay(snapshot, after_expiry)
+                .unwrap()
+        );
+        assert!(!expired.check_enrollment_replay("PEER", "fingerprint", id, after_expiry));
+        assert_eq!(expired.enrollment_replay_snapshot().entries.len(), 1);
     }
 }

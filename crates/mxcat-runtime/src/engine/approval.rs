@@ -20,7 +20,9 @@ use tokio::sync::Notify;
 
 use super::EngineError;
 use super::backend::SharedBackend;
-use crate::store::{ApprovalState, AuditLog, DeviceTrustState, StateStore, StoreError};
+use crate::store::{
+    ApprovalState, AuditLog, DeviceTrustState, EnrollmentReplayState, StateStore, StoreError,
+};
 
 struct WaitRegistration<'a> {
     gate: &'a ApprovalGate,
@@ -182,6 +184,23 @@ pub(crate) fn persist_audit(
     };
     if let Err(error) = store.save_audit_log(audit) {
         let detail = format!("failed to persist enrollment audit log: {error}");
+        return Err(gate.fail(detail, Some(store)));
+    }
+    Ok(())
+}
+
+/// Persist consumed enrollment replay state or poison the gate and fail
+/// closed before enrollment side effects proceed.
+pub(crate) fn persist_enrollment_replay(
+    gate: &ApprovalGate,
+    store: Option<&dyn StateStore>,
+    replay: &EnrollmentReplayState,
+) -> Result<(), EngineError> {
+    let Some(store) = store else {
+        return Ok(());
+    };
+    if let Err(error) = store.save_enrollment_replay(replay) {
+        let detail = format!("failed to persist enrollment replay state: {error}");
         return Err(gate.fail(detail, Some(store)));
     }
     Ok(())

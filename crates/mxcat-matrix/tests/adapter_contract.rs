@@ -87,7 +87,7 @@ fn assert_display(error: impl Display, needle: &str) {
 fn public_filter_and_privacy_guard_contract() {
     assert_eq!(
         PRIVACY_FILTER_JSON,
-        r#"{"room":{"rooms":[],"include_leave":false},"presence":{"types":[]}}"#
+        r#"{"presence":{"types":[]},"account_data":{"types":[]},"room":{"rooms":[]}}"#
     );
     validate_privacy_filter_json(PRIVACY_FILTER_JSON).unwrap();
     let plan = SyncSettingsPlan::filtered();

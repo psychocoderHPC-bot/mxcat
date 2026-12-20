@@ -45,6 +45,8 @@ pub const APPROVALS_FILE: &str = "approvals.json";
 pub const POLICIES_FILE: &str = "policies.json";
 /// Bounded enrollment audit log file name.
 pub const AUDIT_FILE: &str = "audit.json";
+/// Durable bounded consumed-enrollment replay cache file name.
+pub const ENROLLMENT_REPLAY_FILE: &str = "enrollment_replay.json";
 /// Device trust continuity metadata file name (keys, verification, resets).
 pub const DEVICE_TRUST_FILE: &str = "device_trust.json";
 /// Persistent profile account binding independent of credential deletion.
@@ -56,6 +58,8 @@ pub const APPROVALS_POISON_FILE: &str = "approvals.poison";
 pub const CREDENTIALS_REVOKED_FILE: &str = "credentials.revoked";
 /// Maximum retained audit records in the bounded in-profile audit log.
 pub const MAX_AUDIT_RECORDS: usize = 512;
+/// Maximum retained consumed-enrollment replay records.
+pub const MAX_ENROLLMENT_REPLAY_RECORDS: usize = 2048;
 /// Maximum retained device trust continuity records.
 pub const MAX_DEVICE_TRUST_RECORDS: usize = 4096;
 /// Diagnostics log file name used by helper text.
@@ -91,6 +95,10 @@ pub enum StoreError {
     /// Underlying filesystem error with a non-secret message.
     #[error("storage I/O error: {0}")]
     Io(String),
+    /// Atomic replacement installed the new entry but directory sync failed and
+    /// rollback could not be proven. Callers must treat the write as committed.
+    #[error("atomic replacement committed but directory sync failed: {0}")]
+    CommittedAfterSyncFailure(String),
     /// No protected key material is available; no plaintext fallback exists.
     #[error("secret key provider unavailable: {0}")]
     KeyProviderUnavailable(String),
@@ -149,6 +157,9 @@ impl From<MatrixStoreError> for StoreError {
             }
             MatrixStoreError::Unavailable(message) => Self::KeyProviderUnavailable(message),
             MatrixStoreError::Io(message) => Self::Io(message),
+            MatrixStoreError::CommittedAfterSyncFailure(message) => {
+                Self::CommittedAfterSyncFailure(message)
+            }
         }
     }
 }
@@ -552,20 +563,45 @@ fn sync_dir(path: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// Atomically write a private file: temp file with mode 0600 in the same
-/// directory, `fsync`, rename and directory `fsync`. Symlinks and unsafe
-/// targets are refused.
-pub fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AtomicSyncPolicy {
+    /// Restore the previous entry (or remove the new entry) when post-rename
+    /// parent-directory fsync fails.
+    Rollback,
+    /// Keep the newly renamed entry on sync failure so fail-closed markers
+    /// stay visible, and return a committed error.
+    KeepCommitted,
+}
+
+fn sync_dir_with<F>(path: &Path, sync_parent: &mut F) -> Result<(), StoreError>
+where
+    F: FnMut(&Path) -> Result<(), StoreError>,
+{
+    sync_parent(path)
+}
+
+fn atomic_write_private_impl<F>(
+    path: &Path,
+    bytes: &[u8],
+    policy: AtomicSyncPolicy,
+    sync_parent: &mut F,
+) -> Result<(), StoreError>
+where
+    F: FnMut(&Path) -> Result<(), StoreError>,
+{
     let parent = path.parent().ok_or(StoreError::InvalidMetadata("parent"))?;
+    validate_safe_absolute_path(parent)?;
+    crate::store::check_ancestors_no_symlink(parent)?;
     let parent_meta = fs::symlink_metadata(parent)?;
     validate_private_dir_meta(&parent_meta)?;
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        validate_private_file(&meta)?;
-    } else if let Err(err) = fs::symlink_metadata(path)
-        && err.kind() != std::io::ErrorKind::NotFound
-    {
-        return Err(err.into());
-    }
+    let target_exists = match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            validate_private_file(&meta)?;
+            true
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => return Err(err.into()),
+    };
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -574,11 +610,11 @@ pub fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), StoreError>
         return Err(StoreError::InvalidMetadata("file name"));
     }
     let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let suffix = hex::encode(random_suffix());
     let tmp = parent.join(format!(
-        ".tmp-{}-{}-{}-{name}",
+        ".tmp-{}-{}-{suffix}-{name}",
         std::process::id(),
         counter,
-        hex::encode(random_suffix()),
     ));
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -588,19 +624,104 @@ pub fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), StoreError>
         options.mode(0o600);
     }
     let mut file = options.open(&tmp)?;
-    let result = (|| -> Result<(), StoreError> {
+    let write_result = (|| -> Result<(), StoreError> {
         set_mode(&tmp, 0o600)?;
         file.write_all(bytes)?;
         file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp, path)?;
-        sync_dir(parent)?;
         Ok(())
     })();
-    if result.is_err() {
+    drop(file);
+    if let Err(error) = write_result {
         let _ = fs::remove_file(&tmp);
+        return Err(error);
     }
-    result
+    let backup_path = if target_exists {
+        let backup = parent.join(format!(
+            ".tmp-bak-{}-{}-{suffix}-{name}",
+            std::process::id(),
+            counter,
+        ));
+        if let Err(error) = fs::hard_link(path, &backup) {
+            let _ = fs::remove_file(&tmp);
+            return Err(error.into());
+        }
+        Some(backup)
+    } else {
+        None
+    };
+    if let Err(error) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        if let Some(backup) = &backup_path {
+            let _ = fs::remove_file(backup);
+        }
+        return Err(error.into());
+    }
+    let sync_result = sync_dir_with(parent, sync_parent)
+        .or_else(|first| sync_dir_with(parent, sync_parent).map_err(|_| first));
+    if sync_result.is_ok() {
+        if let Some(backup) = backup_path {
+            let _ = fs::remove_file(backup);
+        }
+        return Ok(());
+    }
+    let sync_error = sync_result.expect_err("sync failure checked");
+    match policy {
+        AtomicSyncPolicy::KeepCommitted => {
+            if let Some(backup) = backup_path {
+                let _ = fs::remove_file(backup);
+            }
+            Err(StoreError::CommittedAfterSyncFailure(
+                sync_error.to_string(),
+            ))
+        }
+        AtomicSyncPolicy::Rollback => {
+            let rollback_result = match &backup_path {
+                Some(backup) => fs::rename(backup, path),
+                None => match fs::remove_file(path) {
+                    Ok(()) => Ok(()),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(err) => Err(err),
+                },
+            };
+            if rollback_result.is_ok() {
+                let _ = sync_dir_with(parent, sync_parent);
+                if let Some(backup) = &backup_path {
+                    let _ = fs::remove_file(backup);
+                }
+                Err(sync_error)
+            } else {
+                let rollback_error = rollback_result.expect_err("rollback failure checked");
+                if let Some(backup) = &backup_path {
+                    let _ = fs::remove_file(backup);
+                }
+                Err(StoreError::CommittedAfterSyncFailure(format!(
+                    "post-rename directory sync failed ({sync_error}); rollback failed ({rollback_error})"
+                )))
+            }
+        }
+    }
+}
+
+/// Atomically write a private file: temp file with mode 0600 in the same
+/// directory, `fsync`, optional backup, rename and directory `fsync` with one
+/// durable retry. Persistent post-rename sync failure restores the previous
+/// entry (or removes the new entry) before returning an error, so callers do
+/// not observe a failed save while new content is live. If rollback itself
+/// fails, [`StoreError::CommittedAfterSyncFailure`] reports that the new
+/// entry is committed and visible. Symlinks and unsafe targets are refused.
+pub fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+    let mut sync_parent = sync_dir;
+    atomic_write_private_impl(path, bytes, AtomicSyncPolicy::Rollback, &mut sync_parent)
+}
+
+fn atomic_write_private_keep_committed(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+    let mut sync_parent = sync_dir;
+    atomic_write_private_impl(
+        path,
+        bytes,
+        AtomicSyncPolicy::KeepCommitted,
+        &mut sync_parent,
+    )
 }
 
 fn random_suffix() -> [u8; 8] {
@@ -612,6 +733,92 @@ fn random_suffix() -> [u8; 8] {
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0);
     value.to_be_bytes()
+}
+
+/// Bounded durable consumed-enrollment replay state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnrollmentReplayState {
+    /// State schema version.
+    pub schema_version: u32,
+    /// Consumed enrollment message deduplication records.
+    pub entries: Vec<EnrollmentReplayRecord>,
+}
+
+impl Default for EnrollmentReplayState {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl EnrollmentReplayState {
+    /// Empty replay state with the current schema version.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            schema_version: STATE_SCHEMA_VERSION,
+            entries: Vec::new(),
+        }
+    }
+
+    /// Validate schema, bounds, identifiers and duplicate entries.
+    pub fn validate(&self) -> Result<(), StoreError> {
+        if self.schema_version != STATE_SCHEMA_VERSION {
+            return Err(StoreError::UnsupportedSchema(self.schema_version));
+        }
+        if self.entries.len() > MAX_ENROLLMENT_REPLAY_RECORDS {
+            return Err(StoreError::InvalidMetadata("enrollment replay entry count"));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for entry in &self.entries {
+            let valid_device = !entry.sender_device.is_empty()
+                && entry.sender_device.len() <= 255
+                && !entry.sender_device.chars().any(char::is_control);
+            let valid_fingerprint = !entry.sender_key_fingerprint.is_empty()
+                && entry.sender_key_fingerprint.len() <= 255
+                && !entry
+                    .sender_key_fingerprint
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace());
+            let valid_message_id = mxcat_matrix::is_lowercase_hex_32(&entry.message_id);
+            if !valid_device || !valid_fingerprint || !valid_message_id || entry.expires_at_ms == 0
+            {
+                return Err(StoreError::InvalidMetadata("enrollment replay entry"));
+            }
+            if !seen.insert((
+                entry.sender_device.as_str(),
+                entry.sender_key_fingerprint.as_str(),
+                entry.message_id.as_str(),
+            )) {
+                return Err(StoreError::InvalidMetadata(
+                    "duplicate enrollment replay entry",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove entries expired at or before `now_ms`; returns whether anything
+    /// was removed.
+    pub fn prune_expired(&mut self, now_ms: u64) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|entry| entry.expires_at_ms > now_ms);
+        self.entries.len() != before
+    }
+}
+
+/// One consumed authenticated enrollment message identifier.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnrollmentReplayRecord {
+    /// Authenticated sender device identifier.
+    pub sender_device: String,
+    /// Short fingerprint of the authenticated sender key binding.
+    pub sender_key_fingerprint: String,
+    /// Logical enrollment message identifier (128-bit lowercase hex).
+    pub message_id: String,
+    /// Wall-clock expiry in milliseconds.
+    pub expires_at_ms: u64,
 }
 
 /// Open a private append-only diagnostic log file. Refuses symlinks, foreign
@@ -1580,6 +1787,14 @@ pub trait StateStore: Send + Sync {
     fn save_account_binding(&self, binding: &AccountBinding) -> Result<(), StoreError> {
         binding.validate()
     }
+    /// Load durable consumed-enrollment replay state.
+    fn load_enrollment_replay(&self) -> Result<EnrollmentReplayState, StoreError> {
+        Ok(EnrollmentReplayState::empty())
+    }
+    /// Persist durable consumed-enrollment replay state atomically.
+    fn save_enrollment_replay(&self, replay: &EnrollmentReplayState) -> Result<(), StoreError> {
+        replay.validate()
+    }
     /// Durable poison reason when approval persistence previously failed.
     fn approval_poison_reason(&self) -> Result<Option<String>, StoreError> {
         Ok(None)
@@ -1736,6 +1951,10 @@ impl ProfileStateStore {
         self.root.join(ACCOUNT_BINDING_FILE)
     }
 
+    fn enrollment_replay_path(&self) -> PathBuf {
+        self.root.join(ENROLLMENT_REPLAY_FILE)
+    }
+
     fn read_json<T: DeserializeOwned>(&self, path: &Path) -> Result<Option<T>, StoreError> {
         let Some(bytes) = read_private_bytes(path)? else {
             return Ok(None);
@@ -1747,7 +1966,10 @@ impl ProfileStateStore {
 
     fn write_json<T: Serialize>(&self, path: &Path, value: &T) -> Result<(), StoreError> {
         let bytes = serde_json::to_vec(value).map_err(|_| StoreError::Corrupt)?;
-        atomic_write_private(path, &bytes)
+        match atomic_write_private(path, &bytes) {
+            Ok(()) | Err(StoreError::CommittedAfterSyncFailure(_)) => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     fn approval_poison_path(&self) -> PathBuf {
@@ -1914,6 +2136,27 @@ impl StateStore for ProfileStateStore {
         self.write_json(&self.account_binding_path(), binding)
     }
 
+    fn load_enrollment_replay(&self) -> Result<EnrollmentReplayState, StoreError> {
+        if let Some(reason) = self.approval_poison_reason()? {
+            return Err(StoreError::ApprovalStatePoisoned(reason));
+        }
+        let Some(state) =
+            self.read_json::<EnrollmentReplayState>(&self.enrollment_replay_path())?
+        else {
+            return Ok(EnrollmentReplayState::empty());
+        };
+        state.validate()?;
+        Ok(state)
+    }
+
+    fn save_enrollment_replay(&self, replay: &EnrollmentReplayState) -> Result<(), StoreError> {
+        if let Some(reason) = self.approval_poison_reason()? {
+            return Err(StoreError::ApprovalStatePoisoned(reason));
+        }
+        replay.validate()?;
+        self.write_json(&self.enrollment_replay_path(), replay)
+    }
+
     fn approval_poison_reason(&self) -> Result<Option<String>, StoreError> {
         let Some(bytes) = read_private_bytes(&self.approval_poison_path())? else {
             return Ok(None);
@@ -1932,7 +2175,7 @@ impl StateStore for ProfileStateStore {
         while end > 0 && !reason.is_char_boundary(end) {
             end -= 1;
         }
-        atomic_write_private(&self.approval_poison_path(), &reason.as_bytes()[..end])
+        atomic_write_private_keep_committed(&self.approval_poison_path(), &reason.as_bytes()[..end])
     }
 
     fn credentials_revoked_reason(&self) -> Result<Option<String>, StoreError> {
@@ -1953,7 +2196,10 @@ impl StateStore for ProfileStateStore {
         while end > 0 && !reason.is_char_boundary(end) {
             end -= 1;
         }
-        atomic_write_private(&self.credentials_revoked_path(), &reason.as_bytes()[..end])
+        atomic_write_private_keep_committed(
+            &self.credentials_revoked_path(),
+            &reason.as_bytes()[..end],
+        )
     }
 
     fn clear_credentials_revoked(&self) -> Result<(), StoreError> {
@@ -1991,6 +2237,7 @@ struct MemoryState {
     policies: ServicePolicyState,
     audit_log: AuditLog,
     device_trust: DeviceTrustState,
+    enrollment_replay: EnrollmentReplayState,
     approval_poison: Option<String>,
     credentials_revoked: Option<String>,
 }
@@ -2112,6 +2359,24 @@ impl StateStore for MemoryStateStore {
         Ok(())
     }
 
+    fn load_enrollment_replay(&self) -> Result<EnrollmentReplayState, StoreError> {
+        let guard = self.inner.lock().unwrap();
+        if let Some(reason) = guard.approval_poison.clone() {
+            return Err(StoreError::ApprovalStatePoisoned(reason));
+        }
+        Ok(guard.enrollment_replay.clone())
+    }
+
+    fn save_enrollment_replay(&self, replay: &EnrollmentReplayState) -> Result<(), StoreError> {
+        let mut guard = self.inner.lock().unwrap();
+        if let Some(reason) = guard.approval_poison.clone() {
+            return Err(StoreError::ApprovalStatePoisoned(reason));
+        }
+        replay.validate()?;
+        guard.enrollment_replay = replay.clone();
+        Ok(())
+    }
+
     fn approval_poison_reason(&self) -> Result<Option<String>, StoreError> {
         Ok(self.inner.lock().unwrap().approval_poison.clone())
     }
@@ -2152,4 +2417,85 @@ pub fn profile_paths_map(
         map.insert((*profile).to_owned(), env.resolve(profile)?);
     }
     Ok(map)
+}
+
+#[cfg(test)]
+mod atomic_write_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn private_test_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mxcat-store-atomic-{label}-{}-{}",
+            std::process::id(),
+            hex::encode(random_suffix())
+        ));
+        fs::create_dir(&dir).unwrap();
+        set_mode(&dir, 0o700).unwrap();
+        ensure_private_dir(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn atomic_write_retries_rolls_back_and_reports_committed() {
+        let dir = private_test_dir("semantics");
+        let target = dir.join("approvals.json");
+        atomic_write_private(&target, b"old").unwrap();
+
+        // One-shot directory fsync failure is retried and succeeds.
+        let calls = Cell::new(0usize);
+        let mut sync = |_path: &Path| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                Err(StoreError::Io("injected sync failure".into()))
+            } else {
+                Ok(())
+            }
+        };
+        atomic_write_private_impl(&target, b"retried", AtomicSyncPolicy::Rollback, &mut sync)
+            .unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"retried");
+        assert!(calls.get() >= 2);
+
+        // Persistent post-rename sync failure restores old content.
+        let mut sync = |_path: &Path| Err(StoreError::Io("injected sync failure".into()));
+        let error = atomic_write_private_impl(
+            &target,
+            b"rolled-back",
+            AtomicSyncPolicy::Rollback,
+            &mut sync,
+        )
+        .unwrap_err();
+        assert!(matches!(error, StoreError::Io(_)));
+        assert_eq!(fs::read(&target).unwrap(), b"retried");
+
+        // Rollback failure reports committed after the new entry was installed.
+        let mut sync = |parent: &Path| {
+            if let Ok(entries) = fs::read_dir(parent) {
+                for entry in entries.flatten() {
+                    if entry.file_name().to_string_lossy().starts_with(".tmp-bak-") {
+                        let _ = fs::remove_file(entry.path());
+                    }
+                }
+            }
+            Err(StoreError::Io("injected sync failure".into()))
+        };
+        let error =
+            atomic_write_private_impl(&target, b"committed", AtomicSyncPolicy::Rollback, &mut sync)
+                .unwrap_err();
+        assert!(matches!(error, StoreError::CommittedAfterSyncFailure(_)));
+        assert_eq!(fs::read(&target).unwrap(), b"committed");
+
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temporary files leaked: {leftovers:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -985,3 +985,88 @@ fn credential_revocation_marker_fails_closed_and_clears_on_delete_or_login() {
         "REVOKED-TOKEN"
     );
 }
+
+#[test]
+fn enrollment_replay_state_is_bounded_validated_atomic_and_rejects_symlinks() {
+    use mxcat_runtime::store::STATE_SCHEMA_VERSION;
+    use mxcat_runtime::{
+        ENROLLMENT_REPLAY_FILE, EnrollmentReplayRecord, EnrollmentReplayState,
+        MAX_ENROLLMENT_REPLAY_RECORDS,
+    };
+
+    let env = TestEnv::new();
+    let paths = env.paths("replay");
+    let store = ProfileStateStore::open(&paths, Arc::new(FastKeyProvider)).unwrap();
+    let valid = EnrollmentReplayState {
+        schema_version: STATE_SCHEMA_VERSION,
+        entries: vec![EnrollmentReplayRecord {
+            sender_device: "PEER".into(),
+            sender_key_fingerprint: "fingerprint".into(),
+            message_id: "0123456789abcdef0123456789abcdef".into(),
+            expires_at_ms: 1_000,
+        }],
+    };
+    store.save_enrollment_replay(&valid).unwrap();
+    assert_eq!(store.load_enrollment_replay().unwrap(), valid);
+    let path = paths.profile_state_dir.join(ENROLLMENT_REPLAY_FILE);
+    assert_eq!(file_mode(&path), 0o600);
+
+    atomic_write_private(&path, b"{not-json").unwrap();
+    assert_eq!(store.load_enrollment_replay(), Err(StoreError::Corrupt));
+
+    let unknown = serde_json::json!({
+        "schema_version": STATE_SCHEMA_VERSION,
+        "entries": [],
+        "extra": true
+    });
+    atomic_write_private(&path, &serde_json::to_vec(&unknown).unwrap()).unwrap();
+    assert_eq!(store.load_enrollment_replay(), Err(StoreError::Corrupt));
+
+    let duplicate = EnrollmentReplayState {
+        schema_version: STATE_SCHEMA_VERSION,
+        entries: vec![valid.entries[0].clone(), valid.entries[0].clone()],
+    };
+    assert!(matches!(
+        store.save_enrollment_replay(&duplicate),
+        Err(StoreError::InvalidMetadata(_))
+    ));
+    let bad_id = EnrollmentReplayState {
+        schema_version: STATE_SCHEMA_VERSION,
+        entries: vec![EnrollmentReplayRecord {
+            message_id: "NOTHEX".into(),
+            ..valid.entries[0].clone()
+        }],
+    };
+    assert!(matches!(
+        store.save_enrollment_replay(&bad_id),
+        Err(StoreError::InvalidMetadata(_))
+    ));
+    let oversized = EnrollmentReplayState {
+        schema_version: STATE_SCHEMA_VERSION,
+        entries: (0..=MAX_ENROLLMENT_REPLAY_RECORDS)
+            .map(|index| EnrollmentReplayRecord {
+                sender_device: format!("PEER{index}"),
+                ..valid.entries[0].clone()
+            })
+            .collect(),
+    };
+    assert!(matches!(
+        store.save_enrollment_replay(&oversized),
+        Err(StoreError::InvalidMetadata(_))
+    ));
+
+    fs::remove_file(&path).unwrap();
+    let outside = env.base.join("outside-replay.json");
+    fs::write(&outside, serde_json::to_vec(&valid).unwrap()).unwrap();
+    set_mode(&outside, 0o600);
+    symlink(&outside, &path).unwrap();
+    assert_eq!(store.load_enrollment_replay(), Err(StoreError::Symlink));
+    assert_eq!(
+        store.save_enrollment_replay(&valid),
+        Err(StoreError::Symlink)
+    );
+    assert_eq!(
+        fs::read(&outside).unwrap(),
+        serde_json::to_vec(&valid).unwrap()
+    );
+}
