@@ -173,6 +173,7 @@ enum VerifyMode {
     StoreLockedThenHoldUnlock,
     StoreLockedPoll,
     InteractivePrompt,
+    ImmediateCompletion,
     PromptReady,
 }
 
@@ -300,6 +301,7 @@ fn spawn_fake_verify_server_with_mode(
                             VerifyMode::Normal
                             | VerifyMode::StoreLockedPoll
                             | VerifyMode::InteractivePrompt
+                            | VerifyMode::ImmediateCompletion
                             | VerifyMode::PromptReady => IpcResponse::Ok {
                                 result: IpcResult::VerifyWaiting {
                                     device,
@@ -317,6 +319,7 @@ fn spawn_fake_verify_server_with_mode(
                             | VerifyMode::HoldVerify
                             | VerifyMode::StoreLockedPoll
                             | VerifyMode::InteractivePrompt
+                            | VerifyMode::ImmediateCompletion
                             | VerifyMode::PromptReady => IpcResponse::Ok {
                                 result: IpcResult::Unlocked {
                                     user: None,
@@ -349,7 +352,10 @@ fn spawn_fake_verify_server_with_mode(
                                 IpcResponse::Ok {
                                     result: IpcResult::VerifyPromptReady { device },
                                 }
-                            } else if matches!(mode, VerifyMode::InteractivePrompt) {
+                            } else if matches!(
+                                mode,
+                                VerifyMode::InteractivePrompt | VerifyMode::ImmediateCompletion
+                            ) {
                                 if responds == 0 {
                                     IpcResponse::Ok {
                                         result: IpcResult::VerifyPrompt {
@@ -396,7 +402,22 @@ fn spawn_fake_verify_server_with_mode(
                             guard.responds += 1;
                             guard.confirmations.push(confirm);
                             drop(guard);
-                            if matches!(mode, VerifyMode::InteractivePrompt) {
+                            if matches!(mode, VerifyMode::ImmediateCompletion) {
+                                if confirm {
+                                    IpcResponse::Ok {
+                                        result: IpcResult::VerifyCompleted { device },
+                                    }
+                                } else {
+                                    IpcResponse::Error {
+                                        error: mxcat_runtime::IpcError::new(
+                                            "VERIFICATION_MISMATCH",
+                                            "SAS symbols did not match",
+                                            mxcat_core::ExitStatus::AuthorizationDenied,
+                                            false,
+                                        ),
+                                    }
+                                }
+                            } else if matches!(mode, VerifyMode::InteractivePrompt) {
                                 if confirm {
                                     IpcResponse::Ok {
                                         result: IpcResult::VerifyWaiting {
@@ -631,6 +652,53 @@ fn verify_cli_pty_interactive_prompt_confirm_true_and_no_json_symbol_leak() {
     assert!(
         guard.include_symbols.iter().all(|include| *include),
         "controlling terminal must request SAS symbols"
+    );
+    drop(guard);
+    server.abort();
+    let _ = std::fs::remove_file(socket);
+}
+
+#[test]
+fn verify_cli_pty_immediate_done_response_completes_without_another_poll() {
+    let env = TestEnv::new();
+    let rt = build_rt();
+    let (socket, state, server) =
+        spawn_fake_verify_server_with_mode(&rt, &env, "default", VerifyMode::ImmediateCompletion);
+    let mut session = PtySession::spawn(
+        &env,
+        &["--json", "verify", "--device", "ELEMENT_DEVICE"],
+        &[],
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            session.output_text().contains("Matches the other device?")
+        }),
+        "SAS prompt was not rendered on the controlling terminal: {}",
+        session.output_text()
+    );
+    session.write_input("y\n");
+    let result = session.finish(Duration::from_secs(5));
+    assert_eq!(result.status, Some(0), "output: {}", result.output);
+    assert!(
+        result.echo_enabled_after,
+        "terminal echo was not restored after immediate completion"
+    );
+    assert!(
+        result
+            .output
+            .lines()
+            .map(str::trim)
+            .any(|line| line.contains("\"action\":\"verify\"")),
+        "missing verify completion event: {}",
+        result.output
+    );
+    assert_json_lines_hide_sas_symbols(&result.output);
+    let guard = state.lock().unwrap();
+    assert_eq!(guard.responds, 1);
+    assert_eq!(guard.confirmations, vec![true]);
+    assert_eq!(
+        guard.polls, 1,
+        "immediate VerifyCompleted must not poll again"
     );
     drop(guard);
     server.abort();

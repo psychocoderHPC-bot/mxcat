@@ -152,7 +152,7 @@ pub enum ActorMsg {
         connection_id: u64,
         device: String,
         confirm: bool,
-        reply: oneshot::Sender<Result<VerificationOutcome, EngineError>>,
+        reply: oneshot::Sender<Result<VerificationView, EngineError>>,
     },
     VerificationCancel {
         connection_id: u64,
@@ -1244,7 +1244,7 @@ impl Actor {
         connection_id: u64,
         device: String,
         confirm: bool,
-        reply: oneshot::Sender<Result<VerificationOutcome, EngineError>>,
+        reply: oneshot::Sender<Result<VerificationView, EngineError>>,
     ) {
         let Some(entry) = self.verifications.get(&connection_id) else {
             let _ = reply.send(Err(EngineError::NotFound(
@@ -1272,6 +1272,8 @@ impl Actor {
             )));
             return;
         }
+        let expected_key_fingerprint = entry.expected_key_fingerprint.clone();
+        let started_reset = entry.started_reset;
         let (ack_tx, ack_rx) = oneshot::channel();
         if entry
             .decisions
@@ -1287,10 +1289,15 @@ impl Actor {
             return;
         }
         tokio::spawn(async move {
-            let result = ack_rx.await.unwrap_or_else(|_| {
+            let outcome = ack_rx.await.unwrap_or_else(|_| {
                 Err(EngineError::Daemon(
                     "verification task stopped before replying".into(),
                 ))
+            });
+            let result = outcome.map(|outcome| VerificationView {
+                outcome,
+                expected_key_fingerprint,
+                started_reset,
             });
             let _ = reply.send(result);
         });

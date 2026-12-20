@@ -918,6 +918,7 @@ struct HubState {
     verification_counter: u64,
     list_devices_calls: usize,
     list_devices_calls_by_device: BTreeMap<String, usize>,
+    list_devices_errors: BTreeMap<String, String>,
     list_devices_gates: VecDeque<ListDevicesGate>,
     verification_cancel_gates: VecDeque<ListDevicesGate>,
 }
@@ -966,6 +967,7 @@ impl LoopbackHub {
                 verification_counter: 0,
                 list_devices_calls: 0,
                 list_devices_calls_by_device: BTreeMap::new(),
+                list_devices_errors: BTreeMap::new(),
                 list_devices_gates: VecDeque::new(),
                 verification_cancel_gates: VecDeque::new(),
             }),
@@ -1274,6 +1276,29 @@ impl LoopbackHub {
             .unwrap()
             .verification_start_errors
             .insert(device.to_owned(), error);
+    }
+
+    pub fn set_list_devices_error(&self, device: &str, message: Option<&str>) {
+        let mut guard = self.inner.lock().unwrap();
+        match message {
+            Some(message) => {
+                guard
+                    .list_devices_errors
+                    .insert(device.to_owned(), message.to_owned());
+            }
+            None => {
+                guard.list_devices_errors.remove(device);
+            }
+        }
+    }
+
+    fn list_devices_error(&self, device_id: &str) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap()
+            .list_devices_errors
+            .get(device_id)
+            .cloned()
     }
 
     pub fn set_verification_mismatch_error(&self, device: &str, message: Option<&str>) {
@@ -1815,6 +1840,9 @@ impl MatrixBackend for LoopbackBackend {
             if let Some(block) = hub.take_list_devices_gate(&device_id) {
                 block.entered.add_permits(1);
                 let _permit = block.release.acquire().await;
+            }
+            if let Some(message) = hub.list_devices_error(&device_id) {
+                return Err(EngineError::Backend(message));
             }
             Ok(snapshot)
         })

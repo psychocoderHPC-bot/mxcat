@@ -131,33 +131,6 @@ async fn wait_for_prompt(client: &mut IpcClient, device: &str) -> (Vec<SasEmojiI
     }
 }
 
-async fn poll_until_completed(client: &mut IpcClient, device: &str) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        match client
-            .call(IpcRequest::VerifyPoll {
-                device: device.to_owned(),
-                include_symbols: false,
-            })
-            .await
-        {
-            Ok(IpcResult::VerifyCompleted { .. }) => return,
-            Ok(
-                IpcResult::VerifyWaiting { .. }
-                | IpcResult::VerifyPrompt { .. }
-                | IpcResult::VerifyPromptReady { .. },
-            ) => {}
-            Ok(other) => panic!("unexpected verification poll result: {other:?}"),
-            Err(error) => panic!("verification poll failed: {error}"),
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for verification completion"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
-
 async fn wait_for_poll_error(client: &mut IpcClient, device: &str) -> mxcat_runtime::IpcError {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
@@ -234,14 +207,31 @@ async fn successful_sas_prompt_requires_explicit_confirm_and_refreshes_devices()
         })
         .await
         .unwrap();
-    assert!(matches!(response, IpcResult::VerifyWaiting { .. }));
+    assert!(matches!(
+        response,
+        IpcResult::VerifyCompleted { ref device } if device == "ELEMENT1"
+    ));
     assert_eq!(runtime.hub.verification_confirm_calls("ELEMENT1"), 1);
     assert_eq!(runtime.hub.verification_mismatch_calls("ELEMENT1"), 0);
-    poll_until_completed(&mut runtime.client, "ELEMENT1").await;
     assert!(
         runtime.hub.list_devices_calls() > refreshes_before,
         "device directory must be refreshed after verification completes"
     );
+    let store = runtime.env.store(&runtime.env.paths("verify"));
+    let trust = store.load_device_trust().unwrap();
+    let record = trust.get("ELEMENT1").expect("persisted trust record");
+    assert!(record.verified);
+    assert!(!record.verification_reset);
+    assert_eq!(runtime.hub.active_verification_count(), 0);
+    let cleared = runtime
+        .client
+        .call(IpcRequest::VerifyPoll {
+            device: "ELEMENT1".into(),
+            include_symbols: false,
+        })
+        .await
+        .expect_err("completed verification must clear the active entry");
+    assert_eq!(cleared.code, "NOT_FOUND");
     runtime.shutdown().await;
 }
 
@@ -292,7 +282,7 @@ async fn explicit_sas_verification_clears_reset_and_persists() {
         .await
         .unwrap();
     let _ = wait_for_prompt(&mut runtime.client, "ELEMENT1").await;
-    runtime
+    let response = runtime
         .client
         .call(IpcRequest::VerifyRespond {
             device: "ELEMENT1".into(),
@@ -300,7 +290,10 @@ async fn explicit_sas_verification_clears_reset_and_persists() {
         })
         .await
         .unwrap();
-    poll_until_completed(&mut runtime.client, "ELEMENT1").await;
+    assert!(matches!(
+        response,
+        IpcResult::VerifyCompleted { ref device } if device == "ELEMENT1"
+    ));
     let trust_state = store.load_device_trust().unwrap();
     let record = trust_state.get("ELEMENT1").expect("persisted trust record");
     assert!(record.verified);
@@ -373,10 +366,12 @@ async fn cross_signed_unverified_target_starts_sas_without_auto_confirm_or_acces
         })
         .await
         .unwrap();
-    assert!(matches!(response, IpcResult::VerifyWaiting { .. }));
+    assert!(matches!(
+        response,
+        IpcResult::VerifyCompleted { ref device } if device == "CROSSSIGNED1"
+    ));
     assert_eq!(runtime.hub.verification_confirm_calls("CROSSSIGNED1"), 1);
     assert_eq!(runtime.hub.verification_mismatch_calls("CROSSSIGNED1"), 0);
-    poll_until_completed(&mut runtime.client, "CROSSSIGNED1").await;
     match runtime.client.call(IpcRequest::Devices).await.unwrap() {
         IpcResult::Devices { devices } => {
             let device = devices
@@ -769,7 +764,7 @@ async fn gated_cancel_and_replacement_ignores_stale_driver_cancellation() {
         "stale cancellation must not fail the replacement flow: {ready:?}"
     );
     assert_eq!(runtime.hub.verification_cancel_calls("ELEMENT1"), 1);
-    runtime
+    let response = runtime
         .client
         .call(IpcRequest::VerifyRespond {
             device: "ELEMENT2".into(),
@@ -777,7 +772,10 @@ async fn gated_cancel_and_replacement_ignores_stale_driver_cancellation() {
         })
         .await
         .unwrap();
-    poll_until_completed(&mut runtime.client, "ELEMENT2").await;
+    assert!(matches!(
+        response,
+        IpcResult::VerifyCompleted { ref device } if device == "ELEMENT2"
+    ));
     runtime.shutdown().await;
 }
 
@@ -877,18 +875,25 @@ async fn key_rotation_between_prompt_and_done_cannot_verify_new_key() {
     let rotated_key = "curve-key-ELEMENT1-rotated-during-sas";
     let rotated_fp = key_fingerprint(rotated_key);
     runtime.hub.set_device_key("ELEMENT1", rotated_key, false);
-    let response = runtime
+    let error = runtime
         .client
         .call(IpcRequest::VerifyRespond {
             device: "ELEMENT1".into(),
             confirm: true,
         })
         .await
-        .unwrap();
-    assert!(matches!(response, IpcResult::VerifyWaiting { .. }));
-    let error = wait_for_poll_error(&mut runtime.client, "ELEMENT1").await;
+        .expect_err("rotated key must fail completion");
     assert_eq!(error.code, "TRUST_REQUIRED");
     assert_eq!(error.exit_code(), 3);
+    let cleared = runtime
+        .client
+        .call(IpcRequest::VerifyPoll {
+            device: "ELEMENT1".into(),
+            include_symbols: false,
+        })
+        .await
+        .expect_err("failed completion must clear the active entry");
+    assert_eq!(cleared.code, "NOT_FOUND");
 
     let store = runtime.env.store(&runtime.env.paths("verify"));
     let trust = store.load_device_trust().unwrap();
@@ -1055,6 +1060,96 @@ async fn approved_peer_poll_cancelled_denied_revokes_approver_and_derived_grant(
     let error = wait_for_poll_error(&mut runtime.client, "ELEMENT1").await;
     assert_eq!(error.code, "VERIFICATION_DENIED");
     assert_approver_failure_revoked(&mut runtime).await;
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn immediate_done_confirmation_returns_completed_persists_and_clears_entry() {
+    let mut runtime = VerifyEnv::new("verify-immediate-done", Duration::from_secs(30)).await;
+    runtime.hub.script_verification_polls(
+        "ELEMENT1",
+        vec![VerificationStatus::Prompt(sample_sas_prompt())],
+    );
+    runtime
+        .client
+        .call(IpcRequest::Verify {
+            device: "ELEMENT1".into(),
+        })
+        .await
+        .unwrap();
+    let _ = wait_for_prompt(&mut runtime.client, "ELEMENT1").await;
+    let response = runtime
+        .client
+        .call(IpcRequest::VerifyRespond {
+            device: "ELEMENT1".into(),
+            confirm: true,
+        })
+        .await
+        .expect("immediate done confirm must complete");
+    assert!(matches!(
+        response,
+        IpcResult::VerifyCompleted { ref device } if device == "ELEMENT1"
+    ));
+    let store = runtime.env.store(&runtime.env.paths("verify"));
+    let trust = store.load_device_trust().unwrap();
+    let record = trust.get("ELEMENT1").expect("persisted trust record");
+    assert!(record.verified);
+    assert!(!record.verification_reset);
+    assert_eq!(
+        record.key.as_deref(),
+        Some("curve-key-ELEMENT1"),
+        "verified key must match the flow-start key binding"
+    );
+    assert_eq!(runtime.hub.active_verification_count(), 0);
+    let cleared = runtime
+        .client
+        .call(IpcRequest::VerifyPoll {
+            device: "ELEMENT1".into(),
+            include_symbols: false,
+        })
+        .await
+        .expect_err("completed verification must clear the active entry");
+    assert_eq!(cleared.code, "NOT_FOUND");
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn injected_refresh_error_during_done_completion_clears_active_entry() {
+    let mut runtime = VerifyEnv::new("verify-done-refresh-error", Duration::from_secs(30)).await;
+    runtime.hub.script_verification_polls(
+        "ELEMENT1",
+        vec![VerificationStatus::Prompt(sample_sas_prompt())],
+    );
+    runtime
+        .client
+        .call(IpcRequest::Verify {
+            device: "ELEMENT1".into(),
+        })
+        .await
+        .unwrap();
+    let _ = wait_for_prompt(&mut runtime.client, "ELEMENT1").await;
+    runtime
+        .hub
+        .set_list_devices_error(OWN, Some("injected refresh failure"));
+    let error = runtime
+        .client
+        .call(IpcRequest::VerifyRespond {
+            device: "ELEMENT1".into(),
+            confirm: true,
+        })
+        .await
+        .expect_err("refresh error must fail completion");
+    assert_eq!(error.code, "MATRIX_BACKEND_FAILURE");
+    assert_eq!(runtime.hub.active_verification_count(), 0);
+    let cleared = runtime
+        .client
+        .call(IpcRequest::VerifyPoll {
+            device: "ELEMENT1".into(),
+            include_symbols: false,
+        })
+        .await
+        .expect_err("failed completion must clear the active entry");
+    assert_eq!(cleared.code, "NOT_FOUND");
     runtime.shutdown().await;
 }
 

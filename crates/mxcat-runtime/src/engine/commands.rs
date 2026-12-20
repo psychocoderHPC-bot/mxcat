@@ -1525,6 +1525,89 @@ async fn finish_verification(actor_tx: &mpsc::Sender<ActorMsg>, connection_id: u
         .await;
 }
 
+struct VerificationFinishGuard<'a> {
+    actor_tx: &'a mpsc::Sender<ActorMsg>,
+    connection_id: u64,
+    finished: bool,
+}
+
+impl<'a> VerificationFinishGuard<'a> {
+    fn new(actor_tx: &'a mpsc::Sender<ActorMsg>, connection_id: u64) -> Self {
+        Self {
+            actor_tx,
+            connection_id,
+            finished: false,
+        }
+    }
+
+    async fn finish(mut self) {
+        finish_verification(self.actor_tx, self.connection_id).await;
+        self.finished = true;
+    }
+}
+
+impl Drop for VerificationFinishGuard<'_> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let message = ActorMsg::VerificationFinish {
+            connection_id: self.connection_id,
+        };
+        match self.actor_tx.try_send(message) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(message)) => {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let actor_tx = self.actor_tx.clone();
+                    handle.spawn(async move {
+                        let _ = actor_tx.send(message).await;
+                    });
+                }
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {}
+        }
+    }
+}
+
+async fn complete_done_verification(
+    inner: &Arc<EngineInner>,
+    actor_tx: &mpsc::Sender<ActorMsg>,
+    ctx: &EngineContext,
+    device: &str,
+    verification_id: &str,
+    expected_key_fingerprint: &str,
+    started_reset: bool,
+) -> Result<IpcResult, EngineError> {
+    let finish = VerificationFinishGuard::new(actor_tx, ctx.connection_id);
+    let completion = async {
+        refresh_devices(inner, ctx).await?;
+        complete_explicit_verification(inner, ctx, device, expected_key_fingerprint, started_reset)
+            .await?;
+        refresh_devices(inner, ctx).await?;
+        Ok::<(), EngineError>(())
+    }
+    .await;
+    match completion {
+        Ok(()) => {
+            finish.finish().await;
+            Ok(IpcResult::VerifyCompleted {
+                device: device.to_owned(),
+            })
+        }
+        Err(error) => {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                inner
+                    .backend
+                    .verification_cancel(verification_id.to_owned()),
+            )
+            .await;
+            drop(finish);
+            Err(error)
+        }
+    }
+}
+
 fn snapshot_error(snapshot: &VerificationSnapshot) -> Option<EngineError> {
     status_error(&snapshot.status)
 }
@@ -1729,38 +1812,16 @@ async fn verify_poll(
                 }
             }
             VerificationStatus::Done => {
-                let verification_id = snapshot.verification_id.clone();
-                let completion = async {
-                    refresh_devices(inner, ctx).await?;
-                    complete_explicit_verification(
-                        inner,
-                        ctx,
-                        device,
-                        &view.expected_key_fingerprint,
-                        view.started_reset,
-                    )
-                    .await?;
-                    refresh_devices(inner, ctx).await?;
-                    Ok::<(), EngineError>(())
-                }
-                .await;
-                match completion {
-                    Ok(()) => {
-                        finish_verification(actor_tx, ctx.connection_id).await;
-                        Ok(IpcResult::VerifyCompleted {
-                            device: device.to_owned(),
-                        })
-                    }
-                    Err(error) => {
-                        let _ = tokio::time::timeout(
-                            std::time::Duration::from_secs(2),
-                            inner.backend.verification_cancel(verification_id),
-                        )
-                        .await;
-                        finish_verification(actor_tx, ctx.connection_id).await;
-                        Err(error)
-                    }
-                }
+                complete_done_verification(
+                    inner,
+                    actor_tx,
+                    ctx,
+                    device,
+                    &snapshot.verification_id,
+                    &view.expected_key_fingerprint,
+                    view.started_reset,
+                )
+                .await
             }
             VerificationStatus::Cancelled { .. } | VerificationStatus::TimedOut => {
                 let error = status_error(&snapshot.status).unwrap_or_else(|| {
@@ -1784,7 +1845,7 @@ async fn verify_poll(
 }
 
 async fn verify_respond(
-    _inner: &Arc<EngineInner>,
+    inner: &Arc<EngineInner>,
     actor_tx: &mpsc::Sender<ActorMsg>,
     ctx: &EngineContext,
     device: &str,
@@ -1805,21 +1866,9 @@ async fn verify_respond(
         .await
         .map_err(|_| EngineError::Daemon("engine actor stopped".into()))?;
     match result {
-        Ok(VerificationOutcome::Failed(failure)) => {
-            let error = failure.into_engine_error();
-            let revoke_result = if verification_failure_revokes(&error) {
-                Some(revoke_after_failed_verification(actor_tx, ctx.connection_id, device).await)
-            } else {
-                None
-            };
-            finish_verification(actor_tx, ctx.connection_id).await;
-            if let Some(result) = revoke_result {
-                result?;
-            }
-            Err(error)
-        }
-        Ok(VerificationOutcome::Snapshot(snapshot)) => {
-            if let Some(error) = snapshot_error(&snapshot) {
+        Ok(view) => match view.outcome {
+            VerificationOutcome::Failed(failure) => {
+                let error = failure.into_engine_error();
                 let revoke_result = if verification_failure_revokes(&error) {
                     Some(
                         revoke_after_failed_verification(actor_tx, ctx.connection_id, device).await,
@@ -1831,13 +1880,42 @@ async fn verify_respond(
                 if let Some(result) = revoke_result {
                     result?;
                 }
-                return Err(error);
+                Err(error)
             }
-            Ok(IpcResult::VerifyWaiting {
-                device: device.to_owned(),
-                state: status_label(&snapshot.status).to_owned(),
-            })
-        }
+            VerificationOutcome::Snapshot(snapshot) => {
+                if let Some(error) = snapshot_error(&snapshot) {
+                    let revoke_result = if verification_failure_revokes(&error) {
+                        Some(
+                            revoke_after_failed_verification(actor_tx, ctx.connection_id, device)
+                                .await,
+                        )
+                    } else {
+                        None
+                    };
+                    finish_verification(actor_tx, ctx.connection_id).await;
+                    if let Some(result) = revoke_result {
+                        result?;
+                    }
+                    return Err(error);
+                }
+                if matches!(&snapshot.status, VerificationStatus::Done) {
+                    return complete_done_verification(
+                        inner,
+                        actor_tx,
+                        ctx,
+                        device,
+                        &snapshot.verification_id,
+                        &view.expected_key_fingerprint,
+                        view.started_reset,
+                    )
+                    .await;
+                }
+                Ok(IpcResult::VerifyWaiting {
+                    device: device.to_owned(),
+                    state: status_label(&snapshot.status).to_owned(),
+                })
+            }
+        },
         Err(error) => {
             let revoke_result = if verification_failure_revokes(&error) {
                 Some(revoke_after_failed_verification(actor_tx, ctx.connection_id, device).await)
