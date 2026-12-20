@@ -1166,10 +1166,15 @@ async fn terminal_revocation_fails_closed_and_requires_login() {
             .wait_for_blocked_is_locked(Duration::from_secs(3)),
         "scheduler must process the post-revocation timer wake"
     );
-    assert_eq!(fixture.backend.calls(), 1);
+    let backend = fixture.backend.clone();
     fixture.controlled.release_blocked_is_locked();
     let report = fixture.shutdown().await;
     assert_eq!(report.remaining_tasks, 0);
+    assert_eq!(
+        backend.calls(),
+        1,
+        "post-revocation timer wake must not call the backend after the tick completes"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
