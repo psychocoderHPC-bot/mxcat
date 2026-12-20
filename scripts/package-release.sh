@@ -24,11 +24,20 @@ Options:
   --output-dir DIR        Same as positional OUTPUT_DIR
   --source-ref REF        Git ref to package; defaults to tag v<version>
   --binary PATH           Use an existing Linux release mxcat binary instead
-                          of building one
+                          of building one (cannot inspect its Cargo features;
+                          pass matching --features or --all-features)
   --binary-sha256 HEX     Require the existing binary to have this SHA-256
   --build                 Build target/release/mxcat with cargo (default)
   --target TRIPLE         Linux release target (default:
                           x86_64-unknown-linux-gnu)
+  --features FEATURES     Build and package with the given Cargo features
+                          (comma- or space-separated list); forwarded to the
+                          binary build, man page generation, dependency
+                          metadata/tree and notice graph. With --binary, pass
+                          the features the supplied binary was built with so
+                          the man page and notices match it
+  --all-features          Build and package with all Cargo features; forwarded
+                          like --features and mutually exclusive with it
   --runner COMMAND        Run the binary through an emulator/runner for the
                           --version/--help checks (for example
                           "qemu-aarch64-static -L /usr/aarch64-linux-gnu").
@@ -56,9 +65,10 @@ release ref, including the project LICENSE and LICENSES/MPL-2.0.txt. The
 target-specific binary archive contains bin/mxcat, share/man/man1/mxcat.1,
 README, docs/release.md, and the license/notice bundle. The target-specific
 licenses archive and THIRD-PARTY-NOTICES file contain the dependency license
-bundle for that target. The man page is generated through
-mxcat_cli::output::man_page() by the mxcat-cli example rather than a
-hand-written template.
+bundle for that target and selected feature set. The man page is generated
+through mxcat_cli::output::man_page() by the mxcat-cli example rather than a
+hand-written template. Use a separate output directory per target and feature
+set; target-specific names include only the target triple.
 EOF
 }
 
@@ -89,6 +99,8 @@ force=0
 dry_run=0
 target="x86_64-unknown-linux-gnu"
 runner_arg=""
+features_arg=""
+all_features=0
 declare -a positional=()
 
 while (($# > 0)); do
@@ -168,6 +180,19 @@ while (($# > 0)); do
             runner_arg="${1#*=}"
             shift
             ;;
+        --features)
+            (($# >= 2)) || die "--features requires an argument"
+            features_arg="$2"
+            shift 2
+            ;;
+        --features=*)
+            features_arg="${1#*=}"
+            shift
+            ;;
+        --all-features)
+            all_features=1
+            shift
+            ;;
         --allow-dirty)
             allow_dirty=1
             shift
@@ -218,10 +243,26 @@ fi
 if [[ -n "$binary_sha256" && -z "$binary_arg" ]]; then
     die "--binary-sha256 requires --binary"
 fi
+if [[ "$all_features" == 1 && -n "$features_arg" ]]; then
+    die "--features and --all-features are mutually exclusive"
+fi
+if [[ -n "$features_arg" && -z "${features_arg//[[:space:]]/}" ]]; then
+    die "--features requires a non-empty feature list"
+fi
 if [[ ! "$target" =~ ^(x86_64|aarch64)-[a-z0-9_]+-linux-(gnu|musl)$ ]]; then
     die "invalid target '$target': expected a Linux triple matching ^(x86_64|aarch64)-<vendor>-linux-(gnu|musl)$"
 fi
 arch="${target%%-*}"
+declare -a feature_args=()
+if [[ "$all_features" == 1 ]]; then
+    feature_args=(--all-features)
+    feature_label="all-features"
+elif [[ -n "$features_arg" ]]; then
+    feature_args=(--features "$features_arg")
+    feature_label="$features_arg"
+else
+    feature_label="default"
+fi
 
 need_tool git
 need_tool python3
@@ -304,6 +345,9 @@ fi
 build_mode=1
 if [[ -n "$binary_arg" ]]; then
     build_mode=0
+    if [[ -n "$binary_arg" && ( -n "$features_arg" || "$all_features" == 1 ) ]]; then
+        log "using supplied binary with feature selection '$feature_label'; the script cannot inspect binary features, so this selection must match how the binary was built"
+    fi
     [[ -f "$binary_arg" ]] || die "existing binary not found: $binary_arg"
     [[ ! -L "$binary_arg" ]] || die "existing binary must not be a symbolic link: $binary_arg"
     [[ -r "$binary_arg" ]] || die "existing binary is not readable: $binary_arg"
@@ -327,9 +371,13 @@ if [[ "$dry_run" == 1 ]]; then
     printf '  version: %s\n' "$version"
     printf '  source ref: %s (commit %s, tag: %s)\n' "$source_ref" "$commit" "${exact_tag:-none}"
     printf '  target: %s (%s)\n' "$target" "$arch"
+    printf '  features: %s\n' "$feature_label"
     printf '  output dir: %s\n' "$output_dir"
     if [[ "$build_mode" == 1 ]]; then
         printf '  binary: would run cargo build --release --locked -p mxcat-cli --bin mxcat'
+        if ((${#feature_args[@]} > 0)); then
+            printf ' %s' "${feature_args[@]}"
+        fi
         if [[ "$target" != "$host_target" ]]; then
             printf ' --target %s' "$target"
         fi
@@ -337,6 +385,8 @@ if [[ "$dry_run" == 1 ]]; then
     else
         printf '  binary: reuse %s (sha256 %s)\n' "$binary_input" "$actual_binary_sha"
     fi
+    printf '  man page: generated with feature selection %s\n' "$feature_label"
+    printf '  notices: cargo tree dependency graph with feature selection %s\n' "$feature_label"
     if [[ ${#runner_cmd[@]} -gt 0 ]]; then
         printf '  binary check: run through runner %s\n' "$runner_arg"
     elif [[ "$target" != "$host_target" ]]; then
@@ -352,7 +402,7 @@ fi
 
 if [[ "$build_mode" == 1 ]]; then
     target_dir="$(cd "$repo_root" && cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
-    build_cmd=(cargo build --release --locked -p mxcat-cli --bin mxcat)
+    build_cmd=(cargo build --release --locked -p mxcat-cli --bin mxcat "${feature_args[@]}")
     if [[ "$target" != "$host_target" ]]; then
         build_cmd+=(--target "$target")
         binary_input="$target_dir/$target/release/mxcat"
@@ -421,8 +471,8 @@ else
     log "skipping binary --version/--help checks: target $target does not match host target $host_target; pass --runner COMMAND to execute it through an emulator"
 fi
 
-log "generating man page through mxcat_cli::output::man_page()"
-(cd "$repo_root" && cargo run --locked --quiet --release -p mxcat-cli --example mxcat-man -- "$work/mxcat.1")
+log "generating man page through mxcat_cli::output::man_page() with features: $feature_label"
+(cd "$repo_root" && cargo run --locked --quiet --release -p mxcat-cli "${feature_args[@]}" --example mxcat-man -- "$work/mxcat.1")
 [[ -s "$work/mxcat.1" ]] || die "generated man page is empty"
 grep -q '^\.TH' "$work/mxcat.1" || die "generated man page lacks .TH header"
 grep -q 'mxcat' "$work/mxcat.1" || die "generated man page does not mention mxcat"
@@ -430,12 +480,13 @@ grep -q 'listen' "$work/mxcat.1" || die "generated man page does not mention lis
 grep -q 'connect' "$work/mxcat.1" || die "generated man page does not mention connect"
 grep -q 'completions' "$work/mxcat.1" || die "generated man page does not mention completions"
 
-log "reading locked release dependency metadata and license files"
-(cd "$repo_root" && cargo metadata --locked --format-version 1 > "$work/metadata.json")
-(cd "$repo_root" && cargo tree -p mxcat-cli --locked --target "$target" -e normal,build --prefix none --format '{p}' > "$work/tree.txt")
+log "reading locked release dependency metadata and license files with features: $feature_label"
+(cd "$repo_root" && cargo metadata --locked --format-version 1 "${feature_args[@]}" > "$work/metadata.json")
+(cd "$repo_root" && cargo tree -p mxcat-cli --locked --target "$target" -e normal,build "${feature_args[@]}" --prefix none --format '{p}' > "$work/tree.txt")
 
 python3 - "$repo_root" "$commit" "$version" "$target" "$source_archive" "$binary_archive" "$licenses_archive" \
-    "$notices_file" "$checksums_file" "$work/metadata.json" "$work/tree.txt" "$work/bundle" "$work/notes.txt" <<'PY'
+    "$notices_file" "$checksums_file" "$work/metadata.json" "$work/tree.txt" "$work/bundle" "$work/notes.txt" \
+    "$feature_label" <<'PY'
 import json
 import os
 import re
@@ -457,11 +508,21 @@ from pathlib import Path
     tree_path,
     bundle_arg,
     notes_path,
-) = sys.argv[1:14]
+    feature_label,
+) = sys.argv[1:15]
 
 repo = Path(repo)
 bundle = Path(bundle_arg)
 notes = Path(notes_path)
+if feature_label == "default":
+    feature_clause = ""
+    feature_description = "default features"
+elif feature_label == "all-features":
+    feature_clause = " --all-features"
+    feature_description = "all features"
+else:
+    feature_clause = f" --features {feature_label}"
+    feature_description = f"features {feature_label}"
 bundle.mkdir(parents=True, exist_ok=True)
 (bundle / "LICENSES").mkdir(exist_ok=True)
 
@@ -688,7 +749,8 @@ lines = []
 lines.append(f"# mxcat {version} third-party notices and license bundle")
 lines.append("")
 lines.append(
-    f"This bundle accompanies mxcat {version} built for `{target}` from source commit `{commit}`."
+    f"This bundle accompanies mxcat {version} built for `{target}` ({feature_description}) "
+    f"from source commit `{commit}`."
 )
 lines.append(
     f"Release files: `{source_archive}`, `{binary_archive}`, `{licenses_archive}`, "
@@ -742,8 +804,8 @@ lines.append("")
 lock_external_count = sum(1 for package in packages if package.get("source"))
 lines.append(
     "Inventory generated from `cargo tree -p mxcat-cli --locked --target "
-    f"{target} -e normal,build` (normal and build dependencies resolved from `Cargo.lock`; "
-    "dev-only and unselected optional/platform packages are excluded). "
+    f"{target} -e normal,build{feature_clause}` (normal and build dependencies resolved from "
+    "`Cargo.lock`; dev-only and unselected optional/platform packages are excluded). "
     f"{len(package_records)} external crates are included; `Cargo.lock` lists "
     f"{lock_external_count} external packages across all targets and optional features."
 )
@@ -789,6 +851,7 @@ notes.write_text(
             f"canonical_texts={','.join(sorted(texts))}",
             f"sqlite_version={sqlite_version or 'none'}",
             f"notice_files={len(notice_files)}",
+            f"features={feature_label}",
         ]
     )
     + "\n",
@@ -906,7 +969,7 @@ artifacts=(
 )
 
 log "release artifacts prepared in $output_abs"
-log "source commit $commit ($source_ref), binary sha256 $packaged_binary_sha"
+log "source commit $commit ($source_ref), features $feature_label, binary sha256 $packaged_binary_sha"
 if [[ -n "$exact_tag" ]]; then
     log "exact tag: $exact_tag"
 else

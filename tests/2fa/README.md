@@ -67,7 +67,10 @@ scripts/2fa-matrix.sh --suite all --out /tmp/mxcat-2fa-matrix.json
 
 `--bin PATH` requires explicit build provenance: `--binary-revision <commit-id>` and `--binary-sha256 <hash>`; an optional `--binary-tree <tree-id>` is checked against the revision. The runner verifies the binary SHA-256 against the file, resolves/checks the tree, rejects a binary revision or tree that differs from the workspace revision/tree, and records `binary_revision`/`binary_revision_tree`/`binary_sha256` from the supplied provenance plus separate `workspace_revision`/`workspace_revision_tree`, `workspace_dirty` (from `git status` and `git diff-index` against HEAD), and `binary_provenance` fields. A dirty workspace fails provenance even when the revision, tree, and SHA-256 match, so binaries built from uncommitted edits cannot be recorded as verified. Any hash, revision, tree, or cleanliness mismatch writes a FAIL `MISMATCH` artifact and exits nonzero; it never stamps the workspace HEAD onto an arbitrary binary. `provenance_selftest.py` exercises matching, mismatch, and dirty-workspace cases. Example:
 
+Build a feature-on binary before running the matrix with `--require-cli`:
+
 ```bash
+cargo build -p mxcat-cli --features totp-v1 --locked --bin mxcat
 bin=target/debug/mxcat
 scripts/2fa-matrix.sh --suite all --crate-tests-passed \
   --runtime-cli-tests-passed --require-cli \
