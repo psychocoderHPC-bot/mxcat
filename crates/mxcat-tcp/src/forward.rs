@@ -92,6 +92,7 @@ struct Shared {
     external: CancellationToken,
     expiry: Option<Arc<dyn SessionExpiry>>,
     graceful: AtomicBool,
+    transport_closed: mpsc::Sender<Frame>,
 }
 
 const TEARDOWN_FLUSH_TIMEOUT: Duration = Duration::from_millis(200);
@@ -207,6 +208,11 @@ impl OutboundControl {
     fn pop_next(&self) -> Option<Frame> {
         self.lock().pop_next()
     }
+
+    fn clear(&self) {
+        let mut pending = self.lock();
+        while pending.pop_next().is_some() {}
+    }
 }
 
 struct DataRequest {
@@ -314,21 +320,14 @@ async fn finish_outbound(
             Some(permit) => permit,
             None => match transport_out.clone().try_reserve_owned() {
                 Ok(permit) => permit,
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    shared.stop.cancel();
-                    return Err(ForwardError::TransportClosed);
-                }
+                Err(mpsc::error::TrySendError::Closed(_)) => return Ok(()),
                 Err(mpsc::error::TrySendError::Full(sender)) => {
                     if sending_reset {
                         match tokio::time::timeout(TEARDOWN_FLUSH_TIMEOUT, sender.reserve_owned())
                             .await
                         {
                             Ok(Ok(permit)) => permit,
-                            Ok(Err(_)) => {
-                                shared.stop.cancel();
-                                return Err(ForwardError::TransportClosed);
-                            }
-                            Err(_) => return Ok(()),
+                            Ok(Err(_)) | Err(_) => return Ok(()),
                         }
                     } else {
                         let reserved = tokio::select! {
@@ -338,10 +337,7 @@ async fn finish_outbound(
                         };
                         match reserved {
                             Ok(permit) => permit,
-                            Err(_) => {
-                                shared.stop.cancel();
-                                return Err(ForwardError::TransportClosed);
-                            }
+                            Err(_) => return Ok(()),
                         }
                     }
                 }
@@ -364,13 +360,14 @@ async fn outbound_pump(
     transport_out: mpsc::Sender<Frame>,
 ) -> Result<(), ForwardError> {
     let reserve_control_slot = transport_out.max_capacity() > 1;
+    let mut outbound_closed = false;
     let mut control_permit = if reserve_control_slot {
         match transport_out.clone().try_reserve_owned() {
             Ok(permit) => Some(permit),
             Err(mpsc::error::TrySendError::Full(_)) => None,
             Err(mpsc::error::TrySendError::Closed(_)) => {
-                shared.stop.cancel();
-                return Err(ForwardError::TransportClosed);
+                outbound_closed = true;
+                None
             }
         }
     } else {
@@ -386,6 +383,23 @@ async fn outbound_pump(
         if shared.stop.is_cancelled() {
             return finish_outbound(shared, control, &transport_out, control_permit).await;
         }
+        if outbound_closed {
+            control.clear();
+            drop(pending_data.take());
+            if !data_closed {
+                tokio::select! {
+                    biased;
+                    () = shared.stop.cancelled() => continue,
+                    received = data_rx.recv() => match received {
+                        Some(request) => drop(request),
+                        None => data_closed = true,
+                    },
+                }
+            } else {
+                shared.stop.cancelled().await;
+            }
+            continue;
+        }
 
         if control.has_pending() {
             let permit = match control_permit.take() {
@@ -394,8 +408,8 @@ async fn outbound_pump(
                     ReserveOutcome::Permit(permit) => permit,
                     ReserveOutcome::Stopped => continue,
                     ReserveOutcome::Closed => {
-                        shared.stop.cancel();
-                        return Err(ForwardError::TransportClosed);
+                        outbound_closed = true;
+                        continue;
                     }
                 },
             };
@@ -411,10 +425,7 @@ async fn outbound_pump(
                 match transport_out.clone().try_reserve_owned() {
                     Ok(permit) => control_permit = Some(permit),
                     Err(mpsc::error::TrySendError::Full(_)) => {}
-                    Err(mpsc::error::TrySendError::Closed(_)) => {
-                        shared.stop.cancel();
-                        return Err(ForwardError::TransportClosed);
-                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => outbound_closed = true,
                 }
             }
             continue;
@@ -424,10 +435,7 @@ async fn outbound_pump(
             match transport_out.clone().try_reserve_owned() {
                 Ok(permit) => control_permit = Some(permit),
                 Err(mpsc::error::TrySendError::Full(_)) => {}
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    shared.stop.cancel();
-                    return Err(ForwardError::TransportClosed);
-                }
+                Err(mpsc::error::TrySendError::Closed(_)) => outbound_closed = true,
             }
         }
 
@@ -446,8 +454,8 @@ async fn outbound_pump(
                     }
                     ReserveOutcome::Stopped => continue,
                     ReserveOutcome::Closed => {
-                        shared.stop.cancel();
-                        return Err(ForwardError::TransportClosed);
+                        outbound_closed = true;
+                        continue;
                     }
                 }
             }
@@ -456,8 +464,8 @@ async fn outbound_pump(
                 DataPermitOutcome::Permit(permit) => permit,
                 DataPermitOutcome::Stopped | DataPermitOutcome::ControlReady => continue,
                 DataPermitOutcome::Closed => {
-                    shared.stop.cancel();
-                    return Err(ForwardError::TransportClosed);
+                    outbound_closed = true;
+                    continue;
                 }
             };
             if shared.external.is_cancelled() || shared.stop.is_cancelled() {
@@ -486,10 +494,6 @@ async fn outbound_pump(
         tokio::select! {
             biased;
             () = shared.stop.cancelled() => continue,
-            _ = transport_out.closed() => {
-                shared.stop.cancel();
-                return Err(ForwardError::TransportClosed);
-            }
             received = data_rx.recv(), if !data_closed => match received {
                 Some(request) => pending_data = Some(request),
                 None => data_closed = true,
@@ -726,6 +730,7 @@ where
         external: cancel,
         expiry,
         graceful: AtomicBool::new(false),
+        transport_closed: transport_out.clone(),
     };
     shared.check_expiry()?;
 
@@ -896,6 +901,10 @@ async fn tcp_to_transport<R: AsyncRead + Unpin>(
             let read_result = tokio::select! {
                 biased;
                 () = shared.stop.cancelled() => return shared.stop_result(),
+                _ = shared.transport_closed.closed() => {
+                    shared.stop.cancel();
+                    return Err(ForwardError::TransportClosed);
+                }
                 _ = &mut window_notified => continue,
                 _ = &mut session_notified => continue,
                 _ = &mut daemon_notified => continue,
@@ -942,6 +951,10 @@ async fn tcp_to_transport<R: AsyncRead + Unpin>(
             tokio::select! {
                 biased;
                 () = shared.stop.cancelled() => return shared.stop_result(),
+                _ = shared.transport_closed.closed() => {
+                    shared.stop.cancel();
+                    return Err(ForwardError::TransportClosed);
+                }
                 _ = &mut window_notified => {}
                 _ = &mut session_notified => {}
                 _ = &mut daemon_notified => {}
@@ -957,6 +970,10 @@ async fn tcp_to_transport<R: AsyncRead + Unpin>(
             let read_result = tokio::select! {
                 biased;
                 () = shared.stop.cancelled() => return shared.stop_result(),
+                _ = shared.transport_closed.closed() => {
+                    shared.stop.cancel();
+                    return Err(ForwardError::TransportClosed);
+                }
                 result = tcp_read.read(&mut buf[..read_limit]) => result,
             };
             shared.check_expiry()?;
@@ -1091,6 +1108,10 @@ async fn transport_to_tcp<W: AsyncWrite + Unpin>(
                 let shutdown_result = tokio::select! {
                     biased;
                     () = shared.stop.cancelled() => return shared.stop_result(),
+                    _ = shared.transport_closed.closed() => {
+                        shared.stop.cancel();
+                        return Err(ForwardError::TransportClosed);
+                    }
                     result = tcp_write.shutdown() => result,
                 };
                 if let Err(error) = shutdown_result {
@@ -1136,12 +1157,20 @@ async fn transport_to_tcp<W: AsyncWrite + Unpin>(
                 () = shared.stop.cancelled() => return shared.stop_result(),
                 result = tcp_write.write(write_data) => DownlinkStep::Wrote(result),
                 frame = transport_in.recv(), if can_read => DownlinkStep::Frame(frame),
+                _ = shared.transport_closed.closed() => {
+                    shared.stop.cancel();
+                    return Err(ForwardError::TransportClosed);
+                }
             }
         } else {
             tokio::select! {
                 biased;
                 () = shared.stop.cancelled() => return shared.stop_result(),
                 frame = transport_in.recv() => DownlinkStep::Frame(frame),
+                _ = shared.transport_closed.closed() => {
+                    shared.stop.cancel();
+                    return Err(ForwardError::TransportClosed);
+                }
             }
         };
         shared.check_expiry()?;
