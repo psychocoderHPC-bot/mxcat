@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
 mod common;
-mod engine_common;
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
@@ -10,8 +9,8 @@ use std::time::Duration;
 
 use common::*;
 use mxcat_runtime::{
-    DaemonConfig, DaemonError, DaemonExitReason, IpcClient, IpcRequest, IpcResult, JobRegistry,
-    JobSpec, ProfileStateStore, StateStore, StopResolution, connect_or_start,
+    DaemonConfig, DaemonError, DaemonExitReason, IpcClient, IpcRequest, IpcResult, JobInfo,
+    JobRegistry, JobSpec, ProfileStateStore, StateStore, StopResolution, connect_or_start,
     resolve_stop_selector, try_connect,
 };
 use tokio::task::JoinHandle;
@@ -24,15 +23,23 @@ fn is_job_accepted(result: IpcResult) -> (String, String, String) {
     }
 }
 
-async fn job_names(client: &mut IpcClient) -> Vec<String> {
+async fn status_jobs(client: &mut IpcClient) -> Vec<JobInfo> {
     match client
         .call(IpcRequest::Status { job: None })
         .await
         .expect("status")
     {
-        IpcResult::Status { jobs } => jobs.into_iter().map(|job| job.name).collect(),
+        IpcResult::Status { jobs } => jobs,
         other => panic!("expected status, got {other:?}"),
     }
+}
+
+async fn job_names(client: &mut IpcClient) -> Vec<String> {
+    status_jobs(client)
+        .await
+        .into_iter()
+        .map(|job| job.name)
+        .collect()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -152,43 +159,53 @@ async fn client_disconnect_cancels_connect_job_but_keeps_listener() {
     let config = DaemonConfig::new(paths.clone()).unwrap();
     let cancel = CancellationToken::new();
     let handle = spawn_daemon(config, engine.clone(), env.store(&paths), cancel.clone()).await;
-    let mut listener_client = ready_client(&paths).await;
+    let mut owner = ready_client(&paths).await;
 
-    let listen = listener_client
+    let listen = owner
         .call(IpcRequest::Listen {
             job: listen_request("foo", "127.0.0.1:4096"),
         })
         .await
         .unwrap();
-    let (listener_job, _, _) = is_job_accepted(listen);
-
-    let mut connect_client = ready_client(&paths).await;
-    connect_client
+    let (listener_job, _, listener_role) = is_job_accepted(listen);
+    assert_eq!(listener_role, "listener");
+    let connect = owner
         .call(IpcRequest::Connect {
             job: connect_request("bar", "127.0.0.1:8080"),
         })
         .await
         .unwrap();
+    let (_, _, connect_role) = is_job_accepted(connect);
+    assert_eq!(connect_role, "connect");
     wait_until(|| engine.running_jobs() == 2).await;
-    assert_eq!(job_names(&mut listener_client).await.len(), 2);
+    assert_eq!(job_names(&mut owner).await.len(), 2);
 
-    drop(connect_client);
+    // Both jobs are owned by the same connection. Dropping it must cancel the
+    // connector while leaving the persistent listener alive in status/engine.
+    let mut observer = ready_client(&paths).await;
+    drop(owner);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
-        let names = job_names(&mut listener_client).await;
-        if names == vec!["foo".to_owned()] {
+        let jobs = status_jobs(&mut observer).await;
+        if jobs.len() == 1 {
+            assert_eq!(jobs[0].job, listener_job);
+            assert_eq!(jobs[0].name, "foo");
+            assert_eq!(jobs[0].role, "listener");
             break;
         }
+        let last_status: Vec<String> = jobs
+            .iter()
+            .map(|job| format!("{}:{}:{}", job.job, job.name, job.role))
+            .collect();
         assert!(
             tokio::time::Instant::now() < deadline,
-            "connect job was not cancelled on disconnect: {names:?}"
+            "listener did not survive disconnect with connector cancelled: {last_status:?}"
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     wait_until(|| engine.running_jobs() == 1).await;
 
     // Attach/detach is available on the surviving listener.
-    let mut observer = ready_client(&paths).await;
     let attached = observer
         .call(IpcRequest::Attach {
             job: listener_job.clone(),
@@ -211,12 +228,10 @@ async fn client_disconnect_cancels_connect_job_but_keeps_listener() {
         .unwrap_err();
     assert_eq!(missing.code, "NOT_FOUND");
 
-    assert_eq!(
-        job_names(&mut listener_client).await,
-        vec!["foo".to_owned()]
-    );
+    assert_eq!(job_names(&mut observer).await, vec!["foo".to_owned()]);
     cancel.cancel();
     let report = handle.await.unwrap().unwrap();
+    assert_eq!(report.reason, DaemonExitReason::ShutdownRequested);
     assert_eq!(report.stopped_jobs, 1);
     wait_until(|| engine.running_jobs() == 0).await;
 }
@@ -652,8 +667,8 @@ async fn account_binding_and_logout_keep_policy_and_approvals() {
         cancel.clone(),
     )
     .await;
-    let mut client = ready_client(&paths).await;
-    let mismatch = client
+    let mut client_a = ready_client(&paths).await;
+    let mismatch = client_a
         .call(IpcRequest::Login {
             user: "@other:example.org".into(),
             homeserver: None,
@@ -665,7 +680,7 @@ async fn account_binding_and_logout_keep_policy_and_approvals() {
         .unwrap_err();
     assert_eq!(mismatch.code, "ACCOUNT_MISMATCH");
     assert_eq!(mismatch.exit_code(), 2);
-    let same = client
+    let same = client_a
         .call(IpcRequest::Login {
             user: "@test:example.org".into(),
             homeserver: None,
@@ -676,14 +691,23 @@ async fn account_binding_and_logout_keep_policy_and_approvals() {
         .await
         .unwrap();
     assert!(matches!(same, IpcResult::LoginStarted { .. }));
-    client
+    client_a
         .call(IpcRequest::Listen {
             job: listen_request("foo", "127.0.0.1:4096"),
         })
         .await
         .unwrap();
-    wait_until(|| engine.running_jobs() == 1).await;
-    let logout = client.call(IpcRequest::Logout).await.unwrap();
+    client_a
+        .call(IpcRequest::Connect {
+            job: connect_request("bar", "127.0.0.1:8080"),
+        })
+        .await
+        .unwrap();
+    wait_until(|| engine.running_jobs() == 2).await;
+
+    // Logout from a different connection must cancel jobs owned by client A.
+    let mut client_b = ready_client(&paths).await;
+    let logout = client_b.call(IpcRequest::Logout).await.unwrap();
     match logout {
         IpcResult::LoggedOut {
             remote_invalidation_incomplete,
@@ -691,7 +715,8 @@ async fn account_binding_and_logout_keep_policy_and_approvals() {
         other => panic!("expected LoggedOut, got {other:?}"),
     }
     wait_until(|| engine.running_jobs() == 0).await;
-    assert!(job_names(&mut client).await.is_empty());
+    assert!(job_names(&mut client_a).await.is_empty());
+    assert!(job_names(&mut client_b).await.is_empty());
 
     let reopened = ProfileStateStore::open(&paths, Arc::new(FastKeyProvider)).unwrap();
     assert!(reopened.load_credentials().unwrap().is_none());
@@ -712,15 +737,13 @@ async fn logout_does_not_delete_credentials_saved_after_engine_logout() {
             .unwrap();
     }
     let base = env.store(&paths);
-    let controlled = engine_common::ControlledStore::new(base.clone());
-    controlled.set_fail_delete_credentials(true);
     let engine = Arc::new(MockEngine::new());
     engine.set_logout_replacement(sample_credentials("NEW-FRESH-TOKEN"));
     let cancel = CancellationToken::new();
     let handle = spawn_daemon(
         DaemonConfig::new(paths.clone()).unwrap(),
         engine.clone(),
-        controlled.clone(),
+        base.clone(),
         cancel.clone(),
     )
     .await;
@@ -744,5 +767,5 @@ async fn logout_does_not_delete_credentials_saved_after_engine_logout() {
     cancel.cancel();
     let report = handle.await.unwrap().unwrap();
     assert_eq!(report.remaining_tasks, 0);
-    let _ = (engine, controlled, env);
+    let _ = (engine, env);
 }

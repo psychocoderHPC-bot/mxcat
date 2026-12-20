@@ -588,10 +588,7 @@ fn redact_ipv6(line: &str) -> String {
                 .iter()
                 .position(|b| *b == b']')
                 .map(|offset| index + 1 + offset)
-            && bytes[index + 1..close].contains(&b':')
-            && bytes[index + 1..close].iter().all(|b| {
-                b.is_ascii_hexdigit() || matches!(b, b':' | b'.' | b'%' | b'a'..=b'f' | b'A'..=b'F')
-            })
+            && std::str::from_utf8(&bytes[index + 1..close]).is_ok_and(is_ipv6_literal)
         {
             out.extend_from_slice(b"[<redacted-ip>]");
             index = close + 1;
@@ -617,24 +614,28 @@ fn redact_ipv6(line: &str) -> String {
 }
 
 fn redact_ipv6_token(token: &str) -> String {
-    let colons = token.bytes().filter(|b| *b == b':').count();
-    let has_hex_letter = token
-        .bytes()
-        .any(|b| matches!(b, b'a'..=b'f' | b'A'..=b'F'));
-    let looks_ipv6 = token.contains("::")
-        && token
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.' | b'%'));
-    let looks_full_ipv6 = colons >= 2
-        && token
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.' | b'%'))
-        && (has_hex_letter || token.contains("::"));
-    if looks_ipv6 || looks_full_ipv6 {
+    if is_ipv6_literal(token) {
         "<redacted-ip>".to_owned()
     } else {
         token.to_owned()
     }
+}
+
+fn is_ipv6_literal(token: &str) -> bool {
+    let address = match token.split_once('%') {
+        Some((address, zone)) => {
+            if zone.is_empty()
+                || !zone
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            {
+                return false;
+            }
+            address
+        }
+        None => token,
+    };
+    address.parse::<std::net::Ipv6Addr>().is_ok()
 }
 
 fn redact_long_tokens(line: &str) -> String {
