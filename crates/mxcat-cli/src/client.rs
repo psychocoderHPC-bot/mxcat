@@ -8,11 +8,12 @@
 //! the ping/attach/detach requests used by foreground commands. It performs
 //! no network activity and never reads or logs secret credentials.
 
+use std::ffi::OsString;
 use std::io::{self, IsTerminal, Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use mxcat_core::ExitStatus;
@@ -139,13 +140,13 @@ pub fn build_daemon_command(executable: &Path, options: &DaemonSpawnOptions) -> 
     let mut command = Command::new(executable);
     command.arg("--profile").arg(&options.profile);
     if let Some(config_path) = &options.config_path {
-        command.arg("--config").arg(config_path);
+        command.arg(attached_option("--config=", config_path.as_os_str()));
     }
     if let Some(level) = options.log_level {
         command.arg("--log-level").arg(level.as_str());
     }
     if let Some(log_file) = &options.log_file {
-        command.arg("--log-file").arg(log_file);
+        command.arg(attached_option("--log-file=", log_file.as_os_str()));
     }
     command.arg("daemon");
     command
@@ -153,6 +154,25 @@ pub fn build_daemon_command(executable: &Path, options: &DaemonSpawnOptions) -> 
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     command
+}
+
+/// Join a long option name and its path value into one argument so clap does
+/// not interpret leading-dash path values as separate options.
+fn attached_option(option: &str, value: &std::ffi::OsStr) -> OsString {
+    let mut argument = OsString::from(option);
+    argument.push(value);
+    argument
+}
+
+/// Wait on a spawned daemon child in a detached thread so it is reaped if it
+/// exits while the foreground CLI is still alive. The returned handle is
+/// primarily useful for tests; production callers discard it.
+fn spawn_child_reaper(
+    mut child: Child,
+) -> io::Result<std::thread::JoinHandle<io::Result<std::process::ExitStatus>>> {
+    std::thread::Builder::new()
+        .name("mxcat-daemon-reaper".to_owned())
+        .spawn(move || child.wait())
 }
 
 fn spawn_daemon_process(options: &DaemonSpawnOptions) -> Result<(), DaemonError> {
@@ -167,12 +187,13 @@ fn spawn_daemon_process(options: &DaemonSpawnOptions) -> Result<(), DaemonError>
     // process-group signals aimed at the foreground CLI (Ctrl+C, SIGINT,
     // SIGTERM) do not tear down the shared profile daemon.
     command.process_group(0);
-    let _child = command.spawn().map_err(|error| {
+    let child = command.spawn().map_err(|error| {
         DaemonError::Io(format!(
             "failed to start the profile daemon: {}",
             error.kind()
         ))
     })?;
+    let _ = spawn_child_reaper(child);
     Ok(())
 }
 
@@ -652,4 +673,74 @@ pub async fn prompt_local_confirmation_async(
         prompt_tty_confirmation(&prompt, &cancel)
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::ffi::OsStringExt;
+
+    #[test]
+    fn build_daemon_command_attaches_leading_dash_paths() {
+        let options = DaemonSpawnOptions {
+            profile: "work".to_owned(),
+            config_path: Some(PathBuf::from("-leading.toml")),
+            log_level: Some(LogLevel::Info),
+            log_file: Some(PathBuf::from("-leading.log")),
+        };
+        let command = build_daemon_command(Path::new("/usr/bin/mxcat"), &options);
+        let args: Vec<OsString> = command.get_args().map(OsString::from).collect();
+        assert_eq!(
+            args,
+            vec![
+                OsString::from("--profile"),
+                OsString::from("work"),
+                OsString::from("--config=-leading.toml"),
+                OsString::from("--log-level"),
+                OsString::from("info"),
+                OsString::from("--log-file=-leading.log"),
+                OsString::from("daemon"),
+            ]
+        );
+
+        let argv = std::iter::once(OsString::from("mxcat")).chain(args);
+        let invocation =
+            crate::cli::parse_invocation_from(argv).expect("auto-start argv must parse");
+        assert_eq!(invocation.config, Some(PathBuf::from("-leading.toml")));
+        assert_eq!(invocation.log.log_file, Some(PathBuf::from("-leading.log")));
+    }
+
+    #[test]
+    fn build_daemon_command_preserves_non_utf8_paths() {
+        let config = OsString::from_vec(b"-cfg-\xff.toml".to_vec());
+        let log_file = OsString::from_vec(b"-log-\xfe.txt".to_vec());
+        let options = DaemonSpawnOptions {
+            profile: "work".to_owned(),
+            config_path: Some(PathBuf::from(config.clone())),
+            log_level: None,
+            log_file: Some(PathBuf::from(log_file.clone())),
+        };
+        let command = build_daemon_command(Path::new("/usr/bin/mxcat"), &options);
+        let args: Vec<OsString> = command.get_args().map(OsString::from).collect();
+        let mut expected_config = OsString::from("--config=");
+        expected_config.push(&config);
+        let mut expected_log = OsString::from("--log-file=");
+        expected_log.push(&log_file);
+        assert!(args.contains(&expected_config), "args: {args:?}");
+        assert!(args.contains(&expected_log), "args: {args:?}");
+    }
+
+    #[test]
+    fn spawned_daemon_child_is_reaped() {
+        let child = Command::new("sh")
+            .args(["-c", "exit 7"])
+            .spawn()
+            .expect("spawn short-lived child");
+        let reaper = spawn_child_reaper(child).expect("spawn reaper thread");
+        let status = reaper
+            .join()
+            .expect("join reaper thread")
+            .expect("wait child");
+        assert_eq!(status.code(), Some(7));
+    }
 }
