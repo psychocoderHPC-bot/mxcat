@@ -250,7 +250,7 @@ pub enum RefreshOutcome {
 ///
 /// Deadlines mirror `mxcat-matrix::turn::TurnLease` so refresh happens before
 /// expiry and expired credentials are rejected before any future allocation.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct TurnCredentialsLease {
     /// In-memory credentials passed to the RTC adapter.
     pub credentials: mxcat_rtc::TurnCredentials,
@@ -260,6 +260,17 @@ pub struct TurnCredentialsLease {
     pub expires_at_ms: u64,
     /// Timestamp when a refresh should be attempted before expiry.
     pub refresh_at_ms: u64,
+}
+
+impl std::fmt::Debug for TurnCredentialsLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TurnCredentialsLease")
+            .field("credentials", &self.credentials)
+            .field("issued_at_ms", &self.issued_at_ms)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .field("refresh_at_ms", &self.refresh_at_ms)
+            .finish()
+    }
 }
 
 impl TurnCredentialsLease {

@@ -184,6 +184,27 @@ fn turn_lease(
     TurnCredentialsLease::from_deadlines(credentials, now_ms, expires_at_ms, refresh_at_ms)
 }
 
+#[test]
+fn turn_credentials_lease_debug_redacts_username_and_secrets() {
+    let lease = turn_lease(1_000, 61_000, 46_000, "lease-user");
+    let debug = format!("{lease:?}");
+    assert!(debug.contains("redacted"), "{debug}");
+    assert!(!debug.contains("lease-user"), "{debug}");
+    assert!(!debug.contains("secret-lease-user"), "{debug}");
+    let credentials = mxcat_rtc::TurnCredentials::new(
+        ["turn:uri-user:uri-pass@turn.example.org:3478"],
+        "lease-user",
+        "secret-lease-user",
+        Duration::from_secs(60),
+    );
+    let lease = TurnCredentialsLease::new(credentials, 1_000);
+    let debug = format!("{lease:?}");
+    assert!(!debug.contains("uri-user"), "{debug}");
+    assert!(!debug.contains("uri-pass"), "{debug}");
+    assert!(!debug.contains("lease-user"), "{debug}");
+    assert!(!debug.contains("secret-lease-user"), "{debug}");
+}
+
 fn matrix_stun_ice() -> IcePolicyWire {
     IcePolicyWire {
         stun: vec!["stun:stun.internal.example:3478".to_owned()],

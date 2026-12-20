@@ -543,6 +543,9 @@ pub fn render_ipc_result_with_signaling(
         IpcResult::Detached { job } => {
             CommandOutcome::result("detach", format!("detached from job {job}"))
         }
+        IpcResult::LanWarningAcked { job } => {
+            CommandOutcome::result("warning", format!("acknowledged LAN warning for job {job}"))
+        }
         IpcResult::TotpEnrollmentStarted {
             enrollment_id,
             name,

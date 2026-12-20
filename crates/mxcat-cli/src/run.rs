@@ -1759,6 +1759,7 @@ async fn run_foreground(
 
     let mut signals = ForegroundSignals::install();
     let mut ready_seen = false;
+    let mut lan_warning_seen = false;
     loop {
         let next = tokio::select! {
             () = signals.recv() => {
@@ -1768,6 +1769,36 @@ async fn run_foreground(
         };
 
         match next {
+            Ok(IpcEvent::LanWarning {
+                job: warning_job,
+                effective_bind: _,
+                warning,
+            }) => {
+                if warning_job != job || !matches!(kind, ForegroundKind::Connect { .. }) {
+                    let event = ErrorEvent::new(
+                        "INVALID_REQUEST",
+                        "LAN-sharing warning does not belong to the active connector job",
+                    );
+                    return write_stderr_error(output, &event);
+                }
+                if let Err(error) = emit_warning_text(&warning, output) {
+                    return error.into_status(output);
+                }
+                lan_warning_seen = true;
+                match client
+                    .call(IpcRequest::LanWarningAck { job: warning_job })
+                    .await
+                {
+                    Ok(IpcResult::LanWarningAcked { .. }) => {}
+                    Ok(other) => {
+                        return emit_outcome(output, render::render_ipc_result(other));
+                    }
+                    Err(error) => {
+                        let event = render::error_event_from_ipc(&error);
+                        return write_stderr_error(output, &event);
+                    }
+                }
+            }
             Ok(IpcEvent::Ready {
                 job: event_job,
                 name,
@@ -1799,6 +1830,7 @@ async fn run_foreground(
                     return error.into_status(output);
                 }
                 if matches!(kind, ForegroundKind::Connect { .. })
+                    && !lan_warning_seen
                     && let Err(error) = emit_lan_warning(&local, output)
                 {
                     return error.into_status(output);
@@ -1988,11 +2020,15 @@ fn emit_lan_warning(local: &str, output: &Output) -> Result<(), StdoutError> {
     let warning = format!(
         "LAN sharing warning: this connector socket is reachable from other devices on the local network. Those devices share this workstation's authorized mxcat session and are not individually authenticated by mxcat; rely on source filtering, host firewall rules, application authentication and application TLS. Effective bind: {addr}."
     );
+    emit_warning_text(&warning, output)
+}
+
+fn emit_warning_text(warning: &str, output: &Output) -> Result<(), StdoutError> {
     if output.json() {
-        let event = ResultEvent::new("warning", warning);
+        let event = ResultEvent::new("warning", warning.to_owned());
         emit_stdout(output, &output.result_text(&event))
     } else {
-        crate::output::write_prompt(&warning).map_err(StdoutError::from_io)
+        crate::output::write_prompt(warning).map_err(StdoutError::from_io)
     }
 }
 

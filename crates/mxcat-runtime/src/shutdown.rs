@@ -350,8 +350,66 @@ pub fn redact_log_line(line: &str) -> String {
     }
     text = redact_ipv4(&text);
     text = redact_ipv6(&text);
+    text = redact_uri_userinfo_line(&text);
     text = redact_long_tokens(&text);
     text
+}
+
+fn redact_uri_userinfo_line(line: &str) -> String {
+    const SCHEMES: &[&str] = &["stuns", "stun", "turns", "turn", "https", "http"];
+    let bytes = line.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let mut matched = false;
+        for scheme in SCHEMES {
+            let scheme_bytes = scheme.as_bytes();
+            let end = index + scheme_bytes.len();
+            if end > bytes.len()
+                || !eq_ignore_ascii_case_at(bytes, index, scheme_bytes)
+                || (index > 0 && is_token_byte(bytes[index - 1]))
+                || bytes.get(end) != Some(&b':')
+            {
+                continue;
+            }
+            let mut authority_start = end + 1;
+            if bytes.get(authority_start) == Some(&b'/')
+                && bytes.get(authority_start + 1) == Some(&b'/')
+            {
+                authority_start += 2;
+            }
+            let mut authority_end = authority_start;
+            while authority_end < bytes.len() {
+                let byte = bytes[authority_end];
+                if byte.is_ascii_whitespace()
+                    || matches!(
+                        byte,
+                        b'/' | b'?' | b'#' | b',' | b';' | b'"' | b'\'' | b'}' | b']' | b')' | b'>'
+                    )
+                {
+                    break;
+                }
+                authority_end += 1;
+            }
+            if let Some(at) = bytes[authority_start..authority_end]
+                .iter()
+                .rposition(|byte| *byte == b'@')
+            {
+                out.extend_from_slice(&bytes[index..authority_start]);
+                out.extend_from_slice(b"<redacted>@");
+                out.extend_from_slice(&bytes[authority_start + at + 1..authority_end]);
+                index = authority_end;
+                matched = true;
+                break;
+            }
+        }
+        if matched {
+            continue;
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn eq_ignore_ascii_case_at(bytes: &[u8], start: usize, needle: &[u8]) -> bool {

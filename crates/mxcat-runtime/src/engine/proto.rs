@@ -785,10 +785,8 @@ pub fn connect_request_to_spec(request: &ConnectRequest) -> Result<ConnectSpec, 
         .map(core::DeviceId::new)
         .transpose()
         .map_err(EngineError::Core)?;
-    let mut spec = ConnectSpec::new(name, bind).map_err(EngineError::Core)?;
+    let mut spec = ConnectSpec::new_with_sources(name, bind, sources).map_err(EngineError::Core)?;
     spec = spec
-        .with_allowed_sources(sources)
-        .map_err(EngineError::Core)?
         .with_peer(peer)
         .map_err(EngineError::Core)?
         .with_wait(CoreDurationMs::from_millis(request.wait_ms))

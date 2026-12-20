@@ -28,6 +28,36 @@ pub const LOCAL_POLICY_UNSUPPORTED: &str = "LOCAL_POLICY_UNSUPPORTED";
 /// Stable error token reported when a strict local policy is violated.
 pub const LOCAL_POLICY_VIOLATION: &str = "LOCAL_POLICY_VIOLATION";
 
+fn redact_uri_userinfo(uri: &str) -> String {
+    let Some(colon) = uri.find(':') else {
+        return uri.to_owned();
+    };
+    let scheme = &uri[..colon];
+    if scheme.is_empty()
+        || !scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return uri.to_owned();
+    }
+    let mut authority_start = colon + 1;
+    if uri[authority_start..].starts_with("//") {
+        authority_start += 2;
+    }
+    let authority_end = uri[authority_start..]
+        .find(['/', '?', '#'])
+        .map_or(uri.len(), |offset| authority_start + offset);
+    let authority = &uri[authority_start..authority_end];
+    let Some(at) = authority.rfind('@') else {
+        return uri.to_owned();
+    };
+    format!(
+        "{}<redacted>@{}",
+        &uri[..authority_start],
+        &uri[authority_start + at + 1..]
+    )
+}
+
 /// Policy and configuration validation errors.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum PolicyError {
@@ -145,27 +175,28 @@ pub struct StunServer {
 impl StunServer {
     /// Parse `stun:host:port` or `stun:[ipv6]:port`.
     pub fn parse(uri: &str) -> Result<Self, PolicyError> {
-        validate_ascii_uri(uri, |_reason| PolicyError::InvalidStunUri(uri.to_owned()))?;
+        let safe_uri = redact_uri_userinfo(uri);
+        validate_ascii_uri(uri, |_reason| PolicyError::InvalidStunUri(safe_uri.clone()))?;
         let rest = if let Some(rest) = uri.strip_prefix("stun:") {
             rest
         } else {
-            return Err(PolicyError::UnsupportedStunScheme(uri.to_owned()));
+            return Err(PolicyError::UnsupportedStunScheme(safe_uri));
         };
         if rest.contains('@') {
-            return Err(PolicyError::StunCredentialsNotAllowed(uri.to_owned()));
+            return Err(PolicyError::StunCredentialsNotAllowed(safe_uri));
         }
         if rest.is_empty() {
-            return Err(PolicyError::InvalidStunUri(uri.to_owned()));
+            return Err(PolicyError::InvalidStunUri(safe_uri));
         }
         if rest.contains('/') || rest.contains('?') || rest.contains('#') || rest.contains('%') {
-            return Err(PolicyError::InvalidStunUri(uri.to_owned()));
+            return Err(PolicyError::InvalidStunUri(safe_uri));
         }
         let (host, port) = parse_host_port(rest, true).map_err(|err| match err {
-            HostPortError::MissingPort => PolicyError::StunMissingPort(uri.to_owned()),
-            HostPortError::InvalidPort => PolicyError::InvalidPort(uri.to_owned()),
-            _ => PolicyError::InvalidStunHost(uri.to_owned()),
+            HostPortError::MissingPort => PolicyError::StunMissingPort(safe_uri.clone()),
+            HostPortError::InvalidPort => PolicyError::InvalidPort(safe_uri.clone()),
+            _ => PolicyError::InvalidStunHost(safe_uri.clone()),
         })?;
-        let port = port.ok_or_else(|| PolicyError::StunMissingPort(uri.to_owned()))?;
+        let port = port.ok_or(PolicyError::StunMissingPort(safe_uri))?;
         Ok(Self {
             uri: uri.to_owned(),
             host,
@@ -935,7 +966,7 @@ impl NetworkPolicy {
         for server in &stun_servers {
             if !server.host.matches_family(ip_family) {
                 return Err(PolicyError::StunFamilyUnsupported {
-                    uri: server.uri.clone(),
+                    uri: redact_uri_userinfo(&server.uri),
                     family: ip_family,
                 });
             }
@@ -1203,7 +1234,7 @@ impl NetworkPolicy {
             let turn = ParsedTurnUri::parse(uri)?;
             if !turn.host.matches_family(self.ip_family) {
                 return Err(PolicyError::TurnFamilyUnsupported {
-                    uri: uri.clone(),
+                    uri: redact_uri_userinfo(uri),
                     family: self.ip_family,
                 });
             }
@@ -1298,9 +1329,14 @@ pub struct TurnCredentials {
 
 impl fmt::Debug for TurnCredentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let urls: Vec<String> = self
+            .urls
+            .iter()
+            .map(|uri| redact_uri_userinfo(uri))
+            .collect();
         f.debug_struct("TurnCredentials")
-            .field("urls", &self.urls)
-            .field("username", &self.username)
+            .field("urls", &urls)
+            .field("username", &"<redacted>")
             .field("password", &"<redacted>")
             .field("ttl", &self.ttl)
             .finish()
@@ -1385,7 +1421,7 @@ impl fmt::Debug for ValidatedTurnCredentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ValidatedTurnCredentials")
             .field("uris", &self.uris)
-            .field("username", &self.username)
+            .field("username", &"<redacted>")
             .field("password", &"<redacted>")
             .field("ttl", &self.ttl)
             .finish()
@@ -1431,9 +1467,14 @@ pub struct IceServerSpec {
 
 impl fmt::Debug for IceServerSpec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let urls: Vec<String> = self
+            .urls
+            .iter()
+            .map(|uri| redact_uri_userinfo(uri))
+            .collect();
         f.debug_struct("IceServerSpec")
-            .field("urls", &self.urls)
-            .field("username", &self.username)
+            .field("urls", &urls)
+            .field("username", &"<redacted>")
             .field("credential", &"<redacted>")
             .finish()
     }
@@ -1552,7 +1593,7 @@ pub enum TurnTransport {
     Tcp,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct ParsedTurnUri {
     raw: String,
     scheme: TurnScheme,
@@ -1562,24 +1603,38 @@ struct ParsedTurnUri {
     tls: bool,
 }
 
+impl fmt::Debug for ParsedTurnUri {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ParsedTurnUri")
+            .field("raw", &redact_uri_userinfo(&self.raw))
+            .field("scheme", &self.scheme)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("transport", &self.transport)
+            .field("tls", &self.tls)
+            .finish()
+    }
+}
+
 impl ParsedTurnUri {
     fn parse(uri: &str) -> Result<Self, PolicyError> {
+        let safe_uri = redact_uri_userinfo(uri);
         validate_ascii_uri(uri, |reason| {
-            PolicyError::InvalidTurnUri(uri.to_owned(), reason)
+            PolicyError::InvalidTurnUri(safe_uri.clone(), reason)
         })?;
         let (rest, scheme, tls) = if let Some(rest) = uri.strip_prefix("turns:") {
             (rest, TurnScheme::Turns, true)
         } else if let Some(rest) = uri.strip_prefix("turn:") {
             (rest, TurnScheme::Turn, false)
         } else {
-            return Err(PolicyError::UnsupportedTurnScheme(uri.to_owned()));
+            return Err(PolicyError::UnsupportedTurnScheme(safe_uri));
         };
         if rest.contains('@') {
-            return Err(PolicyError::TurnCredentialsNotAllowed(uri.to_owned()));
+            return Err(PolicyError::TurnCredentialsNotAllowed(safe_uri));
         }
         if rest.contains('/') || rest.contains('#') || rest.contains('%') {
             return Err(PolicyError::InvalidTurnUri(
-                uri.to_owned(),
+                safe_uri,
                 "unexpected path, fragment or zone identifier".to_owned(),
             ));
         }
@@ -1588,7 +1643,7 @@ impl ParsedTurnUri {
             Some((authority, query)) => {
                 if query.contains('?') {
                     return Err(PolicyError::InvalidTurnUri(
-                        uri.to_owned(),
+                        safe_uri,
                         "multiple query separators".to_owned(),
                     ));
                 }
@@ -1603,27 +1658,27 @@ impl ParsedTurnUri {
             (Some(query), _) => {
                 let Some(value) = query.strip_prefix("transport=") else {
                     return Err(PolicyError::UnsupportedTurnTransport {
-                        uri: uri.to_owned(),
+                        uri: safe_uri,
                         transport: query.to_owned(),
                     });
                 };
                 if value.contains('&') || value.is_empty() {
                     return Err(PolicyError::UnsupportedTurnTransport {
-                        uri: uri.to_owned(),
+                        uri: safe_uri,
                         transport: query.to_owned(),
                     });
                 }
                 match value {
                     "udp" => {
                         if tls {
-                            return Err(PolicyError::TurnTlsDowngrade(uri.to_owned()));
+                            return Err(PolicyError::TurnTlsDowngrade(safe_uri));
                         }
                         TurnTransport::Udp
                     }
                     "tcp" => TurnTransport::Tcp,
                     other => {
                         return Err(PolicyError::UnsupportedTurnTransport {
-                            uri: uri.to_owned(),
+                            uri: safe_uri,
                             transport: other.to_owned(),
                         });
                     }
@@ -1632,8 +1687,8 @@ impl ParsedTurnUri {
         };
 
         let (host, port) = parse_host_port(authority, false).map_err(|err| match err {
-            HostPortError::InvalidPort => PolicyError::InvalidPort(uri.to_owned()),
-            _ => PolicyError::InvalidTurnUri(uri.to_owned(), "invalid host".to_owned()),
+            HostPortError::InvalidPort => PolicyError::InvalidPort(safe_uri.clone()),
+            _ => PolicyError::InvalidTurnUri(safe_uri.clone(), "invalid host".to_owned()),
         })?;
 
         Ok(Self {
