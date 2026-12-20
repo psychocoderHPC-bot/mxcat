@@ -37,8 +37,8 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    LocalEngineRequest, LocalJobSpec, LocalJobStatus, ResolvedLocalSpec, resolve_local_connect,
-    resolve_local_discover, resolve_local_listen, unsupported_ipc_error,
+    LocalEngineRequest, LocalJobSpec, LocalJobStatus, LocalSignalingSpecWire, ResolvedLocalSpec,
+    resolve_local_connect, resolve_local_discover, resolve_local_listen, unsupported_ipc_error,
 };
 use crate::clock::{SuspendAwareClock, SystemSuspendClock};
 use crate::daemon::{EngineContext, JobContext, JobEventSender};
@@ -1656,6 +1656,7 @@ async fn run_listener_job(
     if discovery_only {
         return run_discover_only_listener(base.clone(), resolved, cancel, status, events).await;
     }
+    require_webrtc_backend()?;
     let (_local_policy, network_policy) = build_rtc_policy(&resolved)?;
     let spec = proto::listen_request_to_spec(&base)?;
     let spec = ListenSpecBuilder::with_ice(spec, resolved.ice.clone())?;
@@ -2471,6 +2472,7 @@ async fn run_connector_job(
     status: StatusReporter,
     events: JobEventSender,
 ) -> Result<(), EngineError> {
+    require_webrtc_backend()?;
     let (_local_policy, network_policy) = build_rtc_policy(&resolved)?;
     let base_spec = proto::connect_request_to_spec(&base)?;
     let connect_spec = base_spec
@@ -2728,11 +2730,28 @@ pub(crate) async fn handle_discover(
     })
 }
 
+fn requires_rtc_session(spec: &LocalJobSpec) -> bool {
+    match spec {
+        LocalJobSpec::Connect(_) => true,
+        LocalJobSpec::Listen(request) => !matches!(
+            &request.signaling,
+            LocalSignalingSpecWire::Direct {
+                ice_interface: None,
+                ..
+            }
+        ),
+    }
+}
+
 pub(crate) fn validate_job_admission(
     ctx: &EngineContext,
     spec: &LocalJobSpec,
 ) -> Result<(), EngineError> {
-    validate_service_admission(ctx, spec.name(), matches!(spec, LocalJobSpec::Listen(_)))
+    validate_service_admission(ctx, spec.name(), matches!(spec, LocalJobSpec::Listen(_)))?;
+    if requires_rtc_session(spec) {
+        require_webrtc_backend()?;
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_service_admission(

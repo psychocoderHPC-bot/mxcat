@@ -5,8 +5,9 @@
 //!
 //! The binding marker and rollback anchor are nonsecret files under the
 //! config directory. Even builds without `totp-v1` and local-signaling paths
-//! must inspect them before accepting a listener, so a missing policy record
-//! or a downgrade cannot bypass a persisted TOTP binding.
+//! must inspect them and persisted vault artifacts before accepting a
+//! listener, so a missing policy record or a downgrade cannot bypass a
+//! persisted TOTP binding.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -15,13 +16,18 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use super::{TOTP_VAULT_SCHEMA_VERSION, TotpRuntimeError};
-use crate::store::{ProfilePaths, validate_private_file};
+use crate::store::{ProfilePaths, validate_private_dir, validate_private_file};
 
 const ANCHOR_DIR: &str = "totp-anchors";
 const MARKER_SCHEMA_VERSION: u32 = 1;
 const BACKEND_MARKER_SCHEMA_VERSION: u32 = 1;
 const BACKEND_KEYRING: &str = "keyring";
+const VAULT_DIR: &str = "totp";
+const VAULT_KEY_ARTIFACT: &str = "vault-key";
+const TOTP_DATA_ARTIFACT: &str = "totp";
+const VAULT_LOCK_FILE: &str = "totp.lock";
 const MAX_METADATA_BYTES: u64 = 1024 * 1024;
+const MAX_VAULT_ARTIFACT_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Result of validating listener metadata before policy mutation or acceptance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +62,34 @@ struct BackendMarker {
     backend: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoreMarkerMetadata {
+    schema_version: u32,
+    artifact: String,
+    generation: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct DataEnvelopeMetadata {
+    schema_version: u32,
+    namespace: String,
+    generation: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct WrappedKeyMetadata {
+    schema_version: u32,
+    generation: u64,
+}
+
+#[derive(Debug, Default)]
+struct VaultInspection {
+    wrapped_key_generation: Option<u64>,
+    data_generation: Option<u64>,
+    any_artifact: bool,
+}
+
 fn anchor_root(paths: &ProfilePaths) -> &Path {
     paths
         .config_path
@@ -77,17 +111,144 @@ fn backend_marker_path(anchor_path: &Path) -> PathBuf {
     anchor_path.with_extension("backend")
 }
 
-fn read_private_file(path: &Path) -> Result<Option<Vec<u8>>, TotpRuntimeError> {
+fn read_private_file_limited(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Option<Vec<u8>>, TotpRuntimeError> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(TotpRuntimeError::Storage),
     };
     validate_private_file(&meta).map_err(|_| TotpRuntimeError::Storage)?;
-    if meta.len() > MAX_METADATA_BYTES {
+    if meta.len() > max_bytes {
         return Err(TotpRuntimeError::Storage);
     }
     Ok(Some(fs::read(path).map_err(|_| TotpRuntimeError::Storage)?))
+}
+
+fn read_private_file(path: &Path) -> Result<Option<Vec<u8>>, TotpRuntimeError> {
+    read_private_file_limited(path, MAX_METADATA_BYTES)
+}
+
+fn path_exists(path: &Path) -> Result<bool, TotpRuntimeError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(TotpRuntimeError::Storage),
+    }
+}
+
+fn parse_envelope_generation(
+    bytes: &[u8],
+    artifact: &str,
+    is_data: bool,
+) -> Result<u64, TotpRuntimeError> {
+    if is_data {
+        let envelope: DataEnvelopeMetadata =
+            serde_json::from_slice(bytes).map_err(|_| TotpRuntimeError::Storage)?;
+        if envelope.schema_version != TOTP_VAULT_SCHEMA_VERSION {
+            return Err(TotpRuntimeError::Incompatible);
+        }
+        if envelope.namespace != artifact || envelope.generation == 0 {
+            return Err(TotpRuntimeError::Incompatible);
+        }
+        Ok(envelope.generation)
+    } else {
+        let envelope: WrappedKeyMetadata =
+            serde_json::from_slice(bytes).map_err(|_| TotpRuntimeError::Storage)?;
+        if envelope.schema_version != TOTP_VAULT_SCHEMA_VERSION {
+            return Err(TotpRuntimeError::Incompatible);
+        }
+        if envelope.generation == 0 {
+            return Err(TotpRuntimeError::Storage);
+        }
+        Ok(envelope.generation)
+    }
+}
+
+fn inspect_vault_artifact(
+    root: &Path,
+    artifact: &str,
+    is_data: bool,
+) -> Result<Option<u64>, TotpRuntimeError> {
+    let current_path = root.join(format!("{artifact}.vault"));
+    let backup_path = root.join(format!("{artifact}.vault.bak"));
+    let marker_path = root.join(format!("{artifact}.vault.meta"));
+    let Some(marker_bytes) = read_private_file_limited(&marker_path, MAX_VAULT_ARTIFACT_BYTES)?
+    else {
+        if path_exists(&current_path)? || path_exists(&backup_path)? {
+            return Err(TotpRuntimeError::Storage);
+        }
+        return Ok(None);
+    };
+    if !path_exists(&current_path)? {
+        return Err(TotpRuntimeError::Storage);
+    }
+    let marker: StoreMarkerMetadata =
+        serde_json::from_slice(&marker_bytes).map_err(|_| TotpRuntimeError::Storage)?;
+    if marker.schema_version != TOTP_VAULT_SCHEMA_VERSION {
+        return Err(TotpRuntimeError::Incompatible);
+    }
+    if marker.artifact != artifact || marker.generation == 0 {
+        return Err(TotpRuntimeError::Storage);
+    }
+    let current_bytes = read_private_file_limited(&current_path, MAX_VAULT_ARTIFACT_BYTES)?
+        .ok_or(TotpRuntimeError::Storage)?;
+    let current_generation = parse_envelope_generation(&current_bytes, artifact, is_data)?;
+    if current_generation < marker.generation {
+        return Err(TotpRuntimeError::Rollback);
+    }
+    if current_generation > marker.generation {
+        return Err(TotpRuntimeError::Storage);
+    }
+    if let Some(backup_bytes) = read_private_file_limited(&backup_path, MAX_VAULT_ARTIFACT_BYTES)? {
+        let backup_generation = parse_envelope_generation(&backup_bytes, artifact, is_data)?;
+        if backup_generation > marker.generation {
+            return Err(TotpRuntimeError::Storage);
+        }
+    }
+    Ok(Some(marker.generation))
+}
+
+fn inspect_vault_root(paths: &ProfilePaths) -> Result<VaultInspection, TotpRuntimeError> {
+    let root = paths.profile_state_dir.join(VAULT_DIR);
+    match fs::symlink_metadata(&root) {
+        Ok(_) => validate_private_dir(&root).map_err(|_| TotpRuntimeError::Storage)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(VaultInspection::default());
+        }
+        Err(_) => return Err(TotpRuntimeError::Storage),
+    }
+    for entry in fs::read_dir(&root).map_err(|_| TotpRuntimeError::Storage)? {
+        let entry = entry.map_err(|_| TotpRuntimeError::Storage)?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| TotpRuntimeError::Storage)?;
+        match name.as_str() {
+            VAULT_LOCK_FILE => {
+                let meta =
+                    fs::symlink_metadata(entry.path()).map_err(|_| TotpRuntimeError::Storage)?;
+                validate_private_file(&meta).map_err(|_| TotpRuntimeError::Storage)?;
+            }
+            "vault-key.vault"
+            | "vault-key.vault.bak"
+            | "vault-key.vault.meta"
+            | "totp.vault"
+            | "totp.vault.bak"
+            | "totp.vault.meta" => {}
+            _ => return Err(TotpRuntimeError::Storage),
+        }
+    }
+    let wrapped_key_generation = inspect_vault_artifact(&root, VAULT_KEY_ARTIFACT, false)?;
+    let data_generation = inspect_vault_artifact(&root, TOTP_DATA_ARTIFACT, true)?;
+    let any_artifact = wrapped_key_generation.is_some() || data_generation.is_some();
+    Ok(VaultInspection {
+        wrapped_key_generation,
+        data_generation,
+        any_artifact,
+    })
 }
 
 fn load_anchor_metadata(path: &Path) -> Result<Option<AnchorFileMetadata>, TotpRuntimeError> {
@@ -139,11 +300,13 @@ fn load_backend_marker(path: &Path) -> Result<Option<BackendMarker>, TotpRuntime
     Ok(Some(marker))
 }
 
-/// Validate the external TOTP marker/anchor/backend metadata for one service.
+/// Validate the external TOTP marker/anchor/backend metadata and persisted
+/// vault artifacts for one service.
 ///
-/// A marker naming the service, unreadable or inconsistent metadata, or a
-/// marker without its anchor fails closed. Callers must run this before
-/// writing a `device-v1` policy record or accepting a local listener.
+/// A marker naming the service, unreadable or inconsistent metadata, vault
+/// artifacts without their marker/anchor, or a marker/anchor without vault
+/// data fails closed. Callers must run this before writing a `device-v1`
+/// policy record or accepting a local listener.
 pub(crate) fn guard_listener_metadata(
     paths: &ProfilePaths,
     service: &str,
@@ -153,8 +316,33 @@ pub(crate) fn guard_listener_metadata(
     let marker = load_binding_marker(&marker_path(&anchor_path))?;
     let anchor = load_anchor_metadata(&anchor_path)?;
     let backend = load_backend_marker(&backend_marker_path(&anchor_path))?;
+    let vault = inspect_vault_root(paths)?;
 
     if marker.is_some() != anchor.is_some() {
+        return Err(TotpRuntimeError::Incompatible);
+    }
+    if backend.is_some() && vault.wrapped_key_generation.is_some() {
+        return Err(TotpRuntimeError::Incompatible);
+    }
+    let metadata_present = marker.is_some() && anchor.is_some();
+    if vault.any_artifact != metadata_present {
+        return Err(TotpRuntimeError::Incompatible);
+    }
+    if let Some(data_generation) = vault.data_generation {
+        let anchor = anchor.as_ref().ok_or(TotpRuntimeError::Incompatible)?;
+        if anchor.data_generation > data_generation {
+            return Err(TotpRuntimeError::Rollback);
+        }
+        if anchor.data_generation != data_generation {
+            return Err(TotpRuntimeError::Incompatible);
+        }
+        match (vault.wrapped_key_generation, anchor.wrapped_generation) {
+            (Some(generation), anchor_generation)
+                if generation > 0 && generation == anchor_generation => {}
+            (None, 0) => {}
+            _ => return Err(TotpRuntimeError::Incompatible),
+        }
+    } else if metadata_present {
         return Err(TotpRuntimeError::Incompatible);
     }
     if let Some(marker) = &marker
@@ -163,6 +351,9 @@ pub(crate) fn guard_listener_metadata(
         return Err(TotpRuntimeError::Incompatible);
     }
     Ok(ListenerMetadataGuard {
-        initialized: marker.is_some() || anchor.is_some() || backend.is_some(),
+        initialized: marker.is_some()
+            || anchor.is_some()
+            || backend.is_some()
+            || vault.any_artifact,
     })
 }

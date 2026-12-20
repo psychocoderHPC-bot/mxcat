@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 #![cfg(feature = "local-signaling")]
+#![cfg_attr(not(feature = "webrtc-backend"), allow(dead_code, unused_imports))]
 
 mod common;
 mod engine_common;
@@ -347,6 +348,44 @@ async fn spawn_echo_target() -> (u16, CancellationToken, JoinHandle<()>) {
     (port, cancel, task)
 }
 
+fn write_local_vault_artifacts(paths: &mxcat_runtime::ProfilePaths) {
+    use std::os::unix::fs::PermissionsExt;
+    let root = paths.profile_state_dir.join("totp");
+    std::fs::create_dir_all(&root).expect("totp vault dir");
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+        .expect("vault dir mode");
+    for (name, content) in [
+        (
+            "totp.vault",
+            serde_json::json!({
+                "schema_version": 1,
+                "namespace": "totp",
+                "generation": 1,
+                "aead": "xchacha20poly1305",
+                "nonce": "",
+                "ciphertext": ""
+            }),
+        ),
+        (
+            "totp.vault.meta",
+            serde_json::json!({
+                "schema_version": 1,
+                "artifact": "totp",
+                "generation": 1
+            }),
+        ),
+    ] {
+        let path = root.join(name);
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&content).expect("vault artifact JSON"),
+        )
+        .expect("write vault artifact");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .expect("vault file mode");
+    }
+}
+
 fn write_totp_binding_metadata(paths: &mxcat_runtime::ProfilePaths, service: &str) {
     use std::os::unix::fs::PermissionsExt;
     let anchor_root = paths.config_path.parent().expect("config root");
@@ -586,6 +625,7 @@ async fn spawn_method_scripted_server(
     (address, handle)
 }
 
+#[cfg(feature = "webrtc-backend")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn runtime_grant_frame_uses_local_mtls_v1_and_rejects_foreign_methods() {
     let lab = lab::Lab::new();
@@ -690,6 +730,7 @@ async fn runtime_grant_frame_uses_local_mtls_v1_and_rejects_foreign_methods() {
     let _ = target_task.await;
 }
 
+#[cfg(feature = "webrtc-backend")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn local_direct_loopback_forwarding_status_redaction_and_reconnect() {
     let lab = lab::Lab::new();
@@ -1014,30 +1055,33 @@ async fn local_direct_discovery_only_listener_and_ice_required() {
 
     // A full connector with an ICE interface gets ICE_INTERFACE_REQUIRED when
     // the discovery-only listener rejects its reservation.
-    let reserve_attempt = local_connect(
-        &lab.connector_dir,
-        direct_signal(
-            false,
-            None,
-            Some(addr.to_string()),
-            Some("lo"),
+    #[cfg(feature = "webrtc-backend")]
+    {
+        let reserve_attempt = local_connect(
             &lab.connector_dir,
-            true,
-        ),
-        Some(format!("127.0.0.1:{}", free_port())),
-    );
-    let _ = accepted_job(
-        client_daemon
-            .call(IpcRequest::LocalConnect {
-                job: reserve_attempt,
-            })
-            .await,
-    );
-    let error = wait_ended_error(&mut client_daemon.client, Duration::from_secs(5)).await;
-    assert_eq!(error.code, "ICE_INTERFACE_REQUIRED");
-    let still = listener_daemon.jobs().await;
-    assert_eq!(still[0].state, "listening");
-    assert_eq!(still[0].accepted, Some(0));
+            direct_signal(
+                false,
+                None,
+                Some(addr.to_string()),
+                Some("lo"),
+                &lab.connector_dir,
+                true,
+            ),
+            Some(format!("127.0.0.1:{}", free_port())),
+        );
+        let _ = accepted_job(
+            client_daemon
+                .call(IpcRequest::LocalConnect {
+                    job: reserve_attempt,
+                })
+                .await,
+        );
+        let error = wait_ended_error(&mut client_daemon.client, Duration::from_secs(5)).await;
+        assert_eq!(error.code, "ICE_INTERFACE_REQUIRED");
+        let still = listener_daemon.jobs().await;
+        assert_eq!(still[0].state, "listening");
+        assert_eq!(still[0].accepted, Some(0));
+    }
 
     listener_daemon
         .call(IpcRequest::Stop {
@@ -1187,6 +1231,7 @@ async fn mdns_lab_subnet_outside_signal_interface_rejected_before_browse() {
     daemon.shutdown().await;
 }
 
+#[cfg(feature = "webrtc-backend")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn local_mode_runs_with_locked_store_and_no_matrix_credentials_access() {
     use mxcat_runtime::{ProfileStateStore, StateStore, UnlockablePassphraseKeyProvider};
@@ -1309,6 +1354,7 @@ async fn local_mode_runs_with_locked_store_and_no_matrix_credentials_access() {
     let _ = target_task.await;
 }
 
+#[cfg(feature = "webrtc-backend")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn local_remote_subnet_policy_violation_rejects_peer_and_listener_stays_available() {
     let lab = lab::Lab::new();
@@ -1380,6 +1426,7 @@ async fn local_remote_subnet_policy_violation_rejects_peer_and_listener_stays_av
     let _ = target_task.await;
 }
 
+#[cfg(feature = "webrtc-backend")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn production_daemon_rejects_test_harness_fields_loopback_policy_and_port_zero() {
     let lab = lab::Lab::new();
@@ -1658,6 +1705,7 @@ async fn stop_cancels_authenticated_discovery_only_connection_tasks() {
     let _ = target_task.await;
 }
 
+#[cfg(feature = "webrtc-backend")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stop_cancels_full_listener_granted_session_tasks() {
     let lab = lab::Lab::new();
@@ -1727,6 +1775,7 @@ async fn stop_cancels_full_listener_granted_session_tasks() {
     let _ = target_task.await;
 }
 
+#[cfg(feature = "webrtc-backend")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn configured_listener_timing_applies_to_grant_handshake_heartbeat_and_lease() {
     let lab = lab::Lab::new();
@@ -1841,6 +1890,7 @@ async fn configured_listener_timing_applies_to_grant_handshake_heartbeat_and_lea
     let _ = target_task.await;
 }
 
+#[cfg(feature = "webrtc-backend")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ready_event_redacts_owner_bind_from_observer_attached_before_ready() {
     let lab = lab::Lab::new();
@@ -2450,6 +2500,7 @@ async fn mdns_connector_first_listener_appearing_after_half_startup_succeeds() {
     let _ = target_task.await;
 }
 
+#[cfg(feature = "webrtc-backend")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn direct_startup_timeout_and_bind_conflict_map_to_typed_errors() {
     let lab = lab::Lab::new();
@@ -2549,6 +2600,7 @@ async fn direct_startup_timeout_and_bind_conflict_map_to_typed_errors() {
     daemon.shutdown().await;
 }
 
+#[cfg(feature = "webrtc-backend")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn busy_wait_budget_maps_to_busy_when_occupied_listener_stops() {
     let lab = lab::Lab::new();
@@ -2682,6 +2734,7 @@ async fn busy_wait_budget_maps_to_busy_when_occupied_listener_stops() {
     let _ = target_task.await;
 }
 
+#[cfg(feature = "webrtc-backend")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn direct_busy_wait_budget_starts_when_busy_response_appears() {
     let lab = lab::Lab::new();
@@ -2842,6 +2895,154 @@ async fn local_listener_rejects_bound_totp_marker_with_missing_or_empty_policy()
     let _ = target_task.await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_listener_rejects_vault_artifacts_without_marker_anchor_and_policy() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let lab = lab::Lab::new();
+    let env = common::TestEnv::new();
+    let (target_port, target_cancel, target_task) = spawn_echo_target().await;
+
+    for (tag, write_empty_policy) in [("vault-missing", false), ("vault-empty", true)] {
+        let profile = format!("local-{tag}");
+        let paths = env.paths(&profile);
+        paths.prepare_state().expect("prepare profile state");
+        let policies_path = paths.profile_state_dir.join("policies.json");
+        if write_empty_policy {
+            std::fs::write(
+                &policies_path,
+                serde_json::to_vec(&serde_json::json!({"schema_version": 1, "policies": []}))
+                    .expect("policies json"),
+            )
+            .expect("empty policy write");
+            std::fs::set_permissions(&policies_path, std::fs::Permissions::from_mode(0o600))
+                .expect("policy mode");
+        }
+        write_local_vault_artifacts(&paths);
+        let policy_before = std::fs::read(&policies_path).ok();
+        let mut daemon = DaemonHandle::start(&env, &profile).await;
+        let error = daemon
+            .call(IpcRequest::LocalListen {
+                job: local_listen(
+                    &lab.listener_dir,
+                    direct_signal(
+                        true,
+                        Some("127.0.0.1:0".into()),
+                        None,
+                        None,
+                        &lab.listener_dir,
+                        true,
+                    ),
+                    target_port,
+                ),
+            })
+            .await
+            .expect_err("vault artifacts without marker/anchor must reject local listener");
+        assert_eq!(error.code, "LOCAL_POLICY_UNSUPPORTED", "{error:?}");
+        match policy_before {
+            Some(before) => assert_eq!(
+                std::fs::read(&policies_path).expect("policies kept"),
+                before,
+                "failed local listener must not rewrite policies"
+            ),
+            None => assert!(
+                !policies_path.exists(),
+                "failed local listener must not create a policy"
+            ),
+        }
+        daemon.shutdown().await;
+    }
+    target_cancel.cancel();
+    let _ = target_task.await;
+}
+
+#[cfg(not(feature = "webrtc-backend"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_without_webrtc_backend_rejects_full_sessions_before_listening() {
+    let lab = lab::Lab::new();
+    let env = common::TestEnv::new();
+    let (target_port, target_cancel, target_task) = spawn_echo_target().await;
+    let mut daemon = DaemonHandle::start(&env, "local-no-webrtc").await;
+
+    let listen = local_listen(
+        &lab.listener_dir,
+        direct_signal(
+            true,
+            Some("127.0.0.1:0".into()),
+            None,
+            Some("lo"),
+            &lab.listener_dir,
+            true,
+        ),
+        target_port,
+    );
+    let error = daemon
+        .call(IpcRequest::LocalListen { job: listen })
+        .await
+        .expect_err("full local listen requires the webrtc-backend feature");
+    assert_eq!(error.code, "LOCAL_SIGNALING_UNSUPPORTED", "{error:?}");
+    assert!(error.message.contains("webrtc-backend"), "{error:?}");
+    assert!(
+        daemon.jobs().await.is_empty(),
+        "rejected full listener must not create a job before listening"
+    );
+
+    let connect = local_connect(
+        &lab.connector_dir,
+        direct_signal(
+            false,
+            None,
+            Some("127.0.0.1:19000".into()),
+            Some("lo"),
+            &lab.connector_dir,
+            true,
+        ),
+        Some(format!("127.0.0.1:{}", free_port())),
+    );
+    let error = daemon
+        .call(IpcRequest::LocalConnect { job: connect })
+        .await
+        .expect_err("full local connect requires the webrtc-backend feature");
+    assert_eq!(error.code, "LOCAL_SIGNALING_UNSUPPORTED", "{error:?}");
+    assert!(
+        daemon.jobs().await.is_empty(),
+        "rejected full connector must not create a job"
+    );
+
+    // Discovery-only direct listeners still work without the WebRTC backend.
+    let discovery = local_listen(
+        &lab.listener_dir,
+        direct_signal(
+            true,
+            Some("127.0.0.1:0".into()),
+            None,
+            None,
+            &lab.listener_dir,
+            true,
+        ),
+        target_port,
+    );
+    let job = accepted_job(
+        daemon
+            .call(IpcRequest::LocalListen { job: discovery })
+            .await,
+    );
+    let status = daemon
+        .wait_job(&job, |job| job.signaling_endpoint.is_some())
+        .await;
+    assert_eq!(status.state, "listening");
+    daemon
+        .call(IpcRequest::Stop {
+            selector: StopSelectorWire::Job { job: job.clone() },
+        })
+        .await
+        .expect("stop discovery-only listener");
+    daemon.wait_job_gone(&job).await;
+    daemon.shutdown().await;
+    target_cancel.cancel();
+    let _ = target_task.await;
+}
+
 #[cfg(feature = "totp-v1")]
 fn local_totp_code_for(seed: [u8; 20], unix_secs: u64) -> String {
     use totp_rs::{Algorithm, Builder, Secret};
@@ -2917,7 +3118,7 @@ async fn local_fetch_private_qr(
         .to_owned()
 }
 
-#[cfg(feature = "totp-v1")]
+#[cfg(all(feature = "totp-v1", feature = "webrtc-backend"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn local_listen_and_totp_bind_are_serialized() {
     use mxcat_runtime::{SecretKeyProvider, SecretText, StateStore};
@@ -3090,4 +3291,135 @@ async fn local_listen_and_totp_bind_are_serialized() {
     daemon.shutdown().await;
     target_cancel.cancel();
     let _ = target_task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn active_session_split_frame_receive_is_cancellation_safe() {
+    use mxcat_local::direct::{DirectListener, ListenerConfig, ServiceConfig};
+
+    let lab = lab::Lab::new();
+    let service = mxcat_protocol::ServiceName::new("foo").expect("service name");
+    let mut listener = DirectListener::bind(ListenerConfig::new(
+        &lab.listener_dir,
+        "127.0.0.1:0".parse().expect("bind addr"),
+        ServiceConfig::new(
+            service.clone(),
+            mxcat_protocol::Port::new(18080).expect("port"),
+            mxcat_protocol::ServiceMode::Exclusive,
+        ),
+    ))
+    .await
+    .expect("direct listener");
+    let address = listener.local_addr();
+
+    let identity = mxcat_local::Identity::load(&lab.connector_dir).expect("connector identity");
+    let (connector, server_name, expected) =
+        mxcat_local::tls::build_client_tls(&identity).expect("client tls");
+    let tcp = TcpStream::connect(address).await.expect("raw connect");
+    let (mut stream, _peer) =
+        mxcat_local::tls::connect_tls(&connector, &server_name, &expected, tcp)
+            .await
+            .expect("raw tls");
+
+    let discover = mxcat_local::Envelope::discover(service.clone()).expect("discover");
+    let discover_bytes = mxcat_local::encode_envelope(&discover).expect("discover bytes");
+    mxcat_local::write_frame(&mut stream, &discover_bytes)
+        .await
+        .expect("discover frame");
+    let offer_payload = mxcat_local::read_frame(&mut stream)
+        .await
+        .expect("offer frame");
+    let offer = mxcat_local::decode_envelope(&offer_payload).expect("offer envelope");
+    let mut reserve =
+        mxcat_local::Envelope::new(mxcat_local::EnvelopeKind::Reserve, service.clone())
+            .expect("reserve envelope");
+    reserve.request_id = Some(mxcat_protocol::RequestId::from(offer.id.clone()));
+    reserve.instance = offer.instance.clone();
+    reserve.attempt = Some(mxcat_local::fresh_attempt_id().expect("attempt"));
+    let reserve_bytes = mxcat_local::encode_envelope(&reserve).expect("reserve bytes");
+    mxcat_local::write_frame(&mut stream, &reserve_bytes)
+        .await
+        .expect("reserve frame");
+    let grant_payload = mxcat_local::read_frame(&mut stream)
+        .await
+        .expect("grant frame");
+    let grant = mxcat_local::decode_envelope(&grant_payload).expect("grant envelope");
+    assert_eq!(grant.kind, mxcat_local::EnvelopeKind::Grant);
+
+    let mut session = tokio::time::timeout(Duration::from_secs(2), listener.accept_session())
+        .await
+        .expect("accept timeout")
+        .expect("accept session");
+
+    let fingerprint = mxcat_protocol::DtlsFingerprint::new(
+        mxcat_protocol::FingerprintAlgorithm::Sha256,
+        &(0..32).map(|_| "AB").collect::<Vec<_>>().join(":"),
+    )
+    .expect("fingerprint");
+    let mut first =
+        mxcat_local::Envelope::new(mxcat_local::EnvelopeKind::RtcOffer, service.clone())
+            .expect("offer envelope");
+    first.session = Some(session.session_id().clone());
+    first.attempt = Some(session.attempt_id().clone());
+    first.dtls_fingerprints = Some(vec![fingerprint]);
+    first.sdp = Some(mxcat_protocol::SdpText::new("v=0\r\ns=mxcat\r\n").expect("sdp"));
+    let first_payload = mxcat_local::encode_envelope(&first).expect("encode first");
+    let mut frame = Vec::with_capacity(4 + first_payload.len());
+    frame.extend_from_slice(&(u32::try_from(first_payload.len()).expect("len")).to_be_bytes());
+    frame.extend_from_slice(&first_payload);
+    let (prefix, body) = frame.split_at(4);
+    let prefix = prefix.to_vec();
+    let body = body.to_vec();
+
+    let mut second =
+        mxcat_local::Envelope::new(mxcat_local::EnvelopeKind::IceDone, service.clone())
+            .expect("ice done envelope");
+    second.session = Some(session.session_id().clone());
+    second.attempt = Some(session.attempt_id().clone());
+    second.ice_generation = Some(mxcat_protocol::IceGeneration::new(1));
+    let second_payload = mxcat_local::encode_envelope(&second).expect("encode second");
+    let writer = tokio::spawn(async move {
+        stream.write_all(&prefix).await.expect("prefix write");
+        stream.flush().await.expect("prefix flush");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        stream.write_all(&body).await.expect("body write");
+        stream.flush().await.expect("body flush");
+        mxcat_local::write_frame(&mut stream, &second_payload)
+            .await
+            .expect("second frame");
+        stream
+    });
+
+    let mut next_tick = tokio::time::Instant::now() + Duration::from_millis(40);
+    let mut ticks = 0u32;
+    let received = loop {
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(next_tick) => {
+                next_tick += Duration::from_millis(40);
+                ticks += 1;
+                assert!(ticks < 100, "split frame did not complete");
+            }
+            result = session.recv() => break result.expect("fragmented offer must parse"),
+        }
+    };
+    assert_eq!(received.kind, mxcat_local::EnvelopeKind::RtcOffer);
+    assert!(ticks >= 1, "40ms stats tick must race the partial frame");
+    let next = session
+        .recv()
+        .await
+        .expect("next envelope after split frame");
+    assert_eq!(next.kind, mxcat_local::EnvelopeKind::IceDone);
+    assert!(
+        !session.is_closed(),
+        "session must stay active after split frame"
+    );
+    assert_eq!(listener.status().active_sessions, 1);
+
+    let _stream = tokio::time::timeout(Duration::from_secs(2), writer)
+        .await
+        .expect("writer completion")
+        .expect("writer task");
+    let _ = session.close().await;
+    listener.shutdown().await;
 }

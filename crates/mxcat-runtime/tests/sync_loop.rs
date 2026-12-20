@@ -35,6 +35,7 @@ struct MockState {
     started: bool,
     start_calls: usize,
     start_failure: Option<SyncFailure>,
+    event_stream_closed_on_start: bool,
     device_stream_closed_on_start: bool,
     first_sync_after_start: Option<bool>,
     plans: Vec<SyncSettingsPlan>,
@@ -81,6 +82,7 @@ impl MockSource {
                 started: false,
                 start_calls: 0,
                 start_failure: None,
+                event_stream_closed_on_start: false,
                 device_stream_closed_on_start: false,
                 first_sync_after_start: None,
                 plans: Vec::new(),
@@ -106,6 +108,10 @@ impl MockSource {
         self.state.lock().unwrap().start_failure = Some(failure);
     }
 
+    fn close_event_stream_on_start(&self) {
+        self.state.lock().unwrap().event_stream_closed_on_start = true;
+    }
+
     fn close_device_stream_on_start(&self) {
         self.state.lock().unwrap().device_stream_closed_on_start = true;
     }
@@ -126,7 +132,7 @@ impl MockSource {
 impl FilteredSyncSource for MockSource {
     fn start<'a>(&'a self) -> SyncFuture<'a, SyncSubscriptions> {
         Box::pin(async move {
-            let (events, device_updates, closed) = {
+            let (events, device_updates, events_closed, device_closed) = {
                 let mut state = self.state.lock().unwrap();
                 state.started = true;
                 state.start_calls += 1;
@@ -136,11 +142,16 @@ impl FilteredSyncSource for MockSource {
                 (
                     state.event_rx.take().unwrap(),
                     state.device_rx.take().unwrap(),
+                    state.event_stream_closed_on_start,
                     state.device_stream_closed_on_start,
                 )
             };
-            let events = receiver_stream(events);
-            let device_updates = if closed {
+            let events = if events_closed {
+                futures_util::stream::empty().boxed()
+            } else {
+                receiver_stream(events)
+            };
+            let device_updates = if device_closed {
                 futures_util::stream::empty().boxed()
             } else {
                 receiver_stream(device_updates)
@@ -560,6 +571,29 @@ async fn device_update_subscription_failure_stops_sync_fail_closed() {
         0,
         "sync must not start without subscriptions"
     );
+    assert_eq!(source.state.lock().unwrap().start_calls, 1);
+}
+
+#[tokio::test]
+async fn ended_event_stream_stops_sync_fail_closed() {
+    let source = MockSource::new(vec![ScriptedSync::Pending]);
+    source.close_event_stream_on_start();
+    let (tx, mut rx) = mpsc::channel(16);
+    let handle = spawn_filtered_sync(source.clone(), tx, CancellationToken::new(), test_timing());
+    let event = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .expect("ended event stream timeout")
+        .expect("event present");
+    assert!(matches!(
+        event,
+        SyncLoopEvent::Control(SyncControl::Failed {
+            reason: SyncFailure::Terminal(_)
+        })
+    ));
+    tokio::time::timeout(Duration::from_secs(1), handle.wait())
+        .await
+        .expect("ended event stream loop did not stop");
+    assert_eq!(source.sync_calls(), 1);
     assert_eq!(source.state.lock().unwrap().start_calls, 1);
 }
 
