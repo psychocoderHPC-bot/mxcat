@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: 2026 mxcat contributors -->
 <!-- SPDX-License-Identifier: MPL-2.0 -->
 
-# mxcat
+![mxcat logo](docs/logo/mxcat-log.svg)
 
 Encrypted TCP tunneling between machines you control.
 

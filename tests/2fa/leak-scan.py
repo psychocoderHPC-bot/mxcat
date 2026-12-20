@@ -200,7 +200,8 @@ def repo_check(root: Path, vectors: dict[str, Any]) -> list[dict[str, Any]]:
         suffix = Path(rel).suffix.lower()
         base = Path(rel).name.lower()
         if rel.startswith("tests/2fa/") or rel.startswith("examples/2fa/") or rel.startswith("docs/"):
-            if suffix in {".pem", ".key", ".p12", ".pfx", ".enc", ".png", ".svg", ".ppm", ".pgm"}:
+            logo_asset = rel.startswith("docs/logo/") and suffix in {".png", ".svg"}
+            if not logo_asset and suffix in {".pem", ".key", ".p12", ".pfx", ".enc", ".png", ".svg", ".ppm", ".pgm"}:
                 findings.append({"path": rel, "category": "committed_secret_or_image_extension"})
             if base in {"passphrase", "passphrase.txt", "vault-key", "wrapped-key", "otpauth-uri.txt"}:
                 findings.append({"path": rel, "category": "committed_secret_filename"})
@@ -326,12 +327,17 @@ def self_test(markers: dict[str, Any], vectors: dict[str, Any], root: Path) -> t
         (repo_root / "docs").mkdir(parents=True, mode=0o700)
         (repo_root / "docs" / "fake.png").write_bytes(b"not-a-real-image")
         (repo_root / "docs" / "key.pem").write_text("not-a-real-key\n", encoding="utf-8")
+        (repo_root / "docs" / "logo").mkdir(mode=0o700)
+        (repo_root / "docs" / "logo" / "logo.png").write_bytes(b"not-a-real-image")
+        (repo_root / "docs" / "logo" / "logo.svg").write_text("<svg/>\n", encoding="utf-8")
+        (repo_root / "docs" / "logo" / "key.pem").write_text("not-a-real-key\n", encoding="utf-8")
         subprocess.check_call(["git", "init", "-q", str(repo_root)])
         repo_hits = repo_check(repo_root, vectors)
         hits = {(item["path"], item["category"]) for item in repo_hits}
         expected_hits = {
             ("docs/fake.png", "committed_secret_or_image_extension"),
             ("docs/key.pem", "committed_secret_or_image_extension"),
+            ("docs/logo/key.pem", "committed_secret_or_image_extension"),
         }
         missing_hits = sorted(expected_hits - hits)
         unexpected_hits = sorted(hits - expected_hits)
