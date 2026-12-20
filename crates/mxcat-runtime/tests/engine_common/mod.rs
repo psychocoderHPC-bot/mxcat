@@ -120,6 +120,7 @@ pub struct ControlledStore {
     fail_audit_load: AtomicBool,
     fail_device_trust_save: AtomicBool,
     fail_service_policy_save: AtomicBool,
+    fail_account_binding_save: AtomicBool,
     fail_delete_credentials: AtomicBool,
     fail_mark_credentials_revoked: AtomicBool,
     block: Arc<(Mutex<ControlledStoreBlock>, Condvar)>,
@@ -141,6 +142,7 @@ impl ControlledStore {
             fail_audit_load: AtomicBool::new(false),
             fail_device_trust_save: AtomicBool::new(false),
             fail_service_policy_save: AtomicBool::new(false),
+            fail_account_binding_save: AtomicBool::new(false),
             fail_delete_credentials: AtomicBool::new(false),
             fail_mark_credentials_revoked: AtomicBool::new(false),
             block: Arc::new((Mutex::new(ControlledStoreBlock::default()), Condvar::new())),
@@ -230,6 +232,10 @@ impl ControlledStore {
 
     pub fn set_fail_service_policy_save(&self, fail: bool) {
         self.fail_service_policy_save.store(fail, Ordering::SeqCst);
+    }
+
+    pub fn set_fail_account_binding_save(&self, fail: bool) {
+        self.fail_account_binding_save.store(fail, Ordering::SeqCst);
     }
 
     pub fn arm_block_next_approval_save(&self) {
@@ -644,6 +650,11 @@ impl StateStore for ControlledStore {
         &self,
         binding: &mxcat_runtime::AccountBinding,
     ) -> Result<(), StoreError> {
+        if self.fail_account_binding_save.load(Ordering::SeqCst) {
+            return Err(StoreError::Io(
+                "injected account binding save failure".into(),
+            ));
+        }
         self.inner.save_account_binding(binding)
     }
 

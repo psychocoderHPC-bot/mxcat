@@ -14,6 +14,8 @@ use mxcat_matrix::identity::{
 };
 
 use super::EngineError;
+use super::backend::InstalledSession;
+use crate::store::{SecretText, StoredCredentials};
 
 const BROWSER_PKCE_POLL_MS: u64 = 1_000;
 const SLOW_DOWN_INCREMENT_MS: u64 = 5_000;
@@ -59,6 +61,16 @@ enum PendingLoginKind {
     },
 }
 
+/// Coherent prior credentials and live backend session captured before a
+/// re-login attempt so a rejected candidate cannot destroy the prior session.
+#[derive(Clone)]
+pub struct PriorLoginSession {
+    /// Stored credentials that were live before the re-login attempt.
+    pub credentials: StoredCredentials,
+    /// Exact backend session installed for those credentials.
+    pub session: InstalledSession,
+}
+
 /// One pending interactive login flow held by the daemon.
 pub struct PendingLogin {
     /// Opaque flow identifier used by poll/cancel requests.
@@ -79,6 +91,12 @@ pub struct PendingLogin {
     /// Daemon connection that started this pending flow, if any. The flow is
     /// cancelled on disconnect so an unacknowledged start cannot linger.
     pub owner_connection_id: Option<u64>,
+    /// Coherent prior credentials/session to preserve if only the new login
+    /// candidate is rejected.
+    pub prior_session: Option<PriorLoginSession>,
+    /// Passphrase supplied for this login flow, retained only while pending so
+    /// a rejected candidate can reattach the prior encrypted session.
+    pub restore_passphrase: Option<SecretText>,
     kind: PendingLoginKind,
 }
 
@@ -119,6 +137,8 @@ impl PendingLogin {
             state,
             preserve_existing_session: false,
             owner_connection_id: None,
+            prior_session: None,
+            restore_passphrase: None,
             kind: PendingLoginKind::DeviceCode(flow),
         })
     }
@@ -152,6 +172,8 @@ impl PendingLogin {
             state,
             preserve_existing_session: false,
             owner_connection_id: None,
+            prior_session: None,
+            restore_passphrase: None,
             kind: PendingLoginKind::BrowserPkce {
                 verification_uri,
                 interval_ms: interval,
