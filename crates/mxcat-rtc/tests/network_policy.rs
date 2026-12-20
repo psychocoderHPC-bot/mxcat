@@ -183,6 +183,63 @@ fn family_filter_rejects_incompatible_literals_and_remote_addresses() {
 }
 
 #[test]
+fn ipv4_mapped_ipv6_literals_normalize_for_stun_turn_and_remote_candidates() {
+    let mapped = "::ffff:203.0.113.5";
+    let v4 = NetworkPolicy::new(StunOption::Disabled, TurnMode::Off, false, IpFamily::V4).unwrap();
+    let v6 = NetworkPolicy::new(StunOption::Disabled, TurnMode::Off, false, IpFamily::V6).unwrap();
+    assert!(v4.allows_address_family(Some(mapped)));
+    assert!(!v6.allows_address_family(Some(mapped)));
+    assert!(v4.allows_remote_candidate_kind(CandidateKind::Host, Some(mapped)));
+    assert!(
+        v6.check_remote_candidate(CandidateKind::Host, Some(mapped))
+            .is_err()
+    );
+
+    let mapped_stun = StunServer::parse("stun:[::ffff:203.0.113.5]:3478").unwrap();
+    assert_eq!(
+        mapped_stun.host(),
+        &IceHost::V4("203.0.113.5".parse().unwrap())
+    );
+    assert!(mapped_stun.host().matches_family(IpFamily::V4));
+    assert!(!mapped_stun.host().matches_family(IpFamily::V6));
+    assert!(matches!(
+        NetworkPolicy::from_stun_uris(
+            ["stun:[::ffff:203.0.113.5]:3478"],
+            TurnMode::Off,
+            false,
+            IpFamily::V6,
+        ),
+        Err(PolicyError::StunFamilyUnsupported { .. })
+    ));
+    assert!(
+        NetworkPolicy::from_stun_uris(
+            ["stun:[::ffff:203.0.113.5]:3478"],
+            TurnMode::Off,
+            false,
+            IpFamily::V4,
+        )
+        .is_ok()
+    );
+
+    let turn_policy =
+        NetworkPolicy::new(StunOption::Disabled, TurnMode::Matrix, false, IpFamily::V6).unwrap();
+    assert!(matches!(
+        turn_policy.validate_turn_credentials(&turn_credentials(&[
+            "turn:[::ffff:203.0.113.5]:3478?transport=udp"
+        ])),
+        Err(PolicyError::TurnFamilyUnsupported { .. })
+    ));
+    let turn_policy_v4 =
+        NetworkPolicy::new(StunOption::Disabled, TurnMode::Matrix, false, IpFamily::V4).unwrap();
+    let validated = turn_policy_v4
+        .validate_turn_credentials(&turn_credentials(&[
+            "turn:[::ffff:203.0.113.5]:3478?transport=udp",
+        ]))
+        .expect("mapped TURN literal is normalized to IPv4");
+    assert!(!validated.has_tls());
+}
+
+#[test]
 fn turn_modes_and_relay_only_rules() {
     assert_eq!("off".parse::<TurnMode>().unwrap(), TurnMode::Off);
     assert_eq!("matrix".parse::<TurnMode>().unwrap(), TurnMode::Matrix);
@@ -218,22 +275,28 @@ fn turn_uri_validation_and_no_tls_downgrade() {
     let valid = policy
         .validate_turn_credentials(&turn_credentials(&[
             "turn:turn.example.org:3478?transport=udp",
-            "turns:turn.example.org:5349?transport=tcp",
+            "TURN:turn.example.org:3478?TRANSPORT=UDP",
         ]))
         .unwrap();
     assert_eq!(
         valid.uris(),
         vec![
             "turn:turn.example.org:3478?transport=udp",
-            "turns:turn.example.org:5349?transport=tcp"
+            "TURN:turn.example.org:3478?TRANSPORT=UDP"
         ]
     );
-    assert!(valid.has_tls());
+    assert!(!valid.has_tls());
     let spec = valid.ice_server_spec();
-    assert_eq!(spec.urls[1], "turns:turn.example.org:5349?transport=tcp");
+    assert_eq!(spec.urls[1], "TURN:turn.example.org:3478?TRANSPORT=UDP");
     assert_eq!(spec.username, "turn-user");
     assert_eq!(spec.credential, "turn-secret");
 
+    assert!(matches!(
+        policy.validate_turn_credentials(&turn_credentials(&[
+            "turns:turn.example.org:5349?transport=tcp"
+        ])),
+        Err(PolicyError::TurnTlsUnsupported(_))
+    ));
     assert!(matches!(
         policy.validate_turn_credentials(&turn_credentials(&[
             "turns:turn.example.org:5349?transport=udp"
@@ -286,7 +349,7 @@ fn matrix_turn_off_never_calls_provider_or_adds_defaults() {
     let provider = Arc::new(CountingProvider {
         calls: AtomicUsize::new(0),
         result: Ok(turn_credentials(&[
-            "turns:turn.example.org:5349?transport=tcp",
+            "turn:turn.example.org:3478?transport=udp",
         ])),
     });
     let policy = NetworkPolicy::from_stun_uris(
@@ -330,7 +393,7 @@ fn matrix_turn_success_adds_authenticated_relay_without_stun_downgrade() {
     let provider = Arc::new(CountingProvider {
         calls: AtomicUsize::new(0),
         result: Ok(turn_credentials(&[
-            "turns:turn.example.org:5349?transport=tcp",
+            "turn:turn.example.org:3478?transport=udp",
         ])),
     });
     let policy = NetworkPolicy::from_stun_uris(
@@ -347,10 +410,45 @@ fn matrix_turn_success_adds_authenticated_relay_without_stun_downgrade() {
     assert_eq!(resolved.servers[0].urls, vec!["stun:internal.example:3478"]);
     assert_eq!(
         resolved.servers[1].urls,
-        vec!["turns:turn.example.org:5349?transport=tcp"]
+        vec!["turn:turn.example.org:3478?transport=udp"]
     );
     assert_eq!(resolved.servers[1].username, "turn-user");
     assert_eq!(resolved.servers[1].credential, "turn-secret");
+}
+
+#[test]
+fn matrix_turn_rejects_tls_uri_with_explicit_policy_error_and_warns_in_ordinary_mode() {
+    let policy = NetworkPolicy::from_stun_uris(
+        ["stun:internal.example:3478"],
+        TurnMode::Matrix,
+        false,
+        IpFamily::Any,
+    )
+    .unwrap();
+    let provider = Arc::new(CountingProvider {
+        calls: AtomicUsize::new(0),
+        result: Ok(turn_credentials(&[
+            "turns:turn.example.org:5349?transport=tcp",
+        ])),
+    });
+    let resolved = policy.resolve_ice_servers(Some(provider.as_ref())).unwrap();
+    assert!(!resolved.uses_relay());
+    assert_eq!(resolved.servers.len(), 1);
+    assert_eq!(resolved.servers[0].urls, vec!["stun:internal.example:3478"]);
+    assert_eq!(resolved.warnings.len(), 1);
+    assert!(
+        resolved.warnings[0].contains("turns:")
+            && resolved.warnings[0].contains("does not support"),
+        "{}",
+        resolved.warnings[0]
+    );
+
+    let relay_only =
+        NetworkPolicy::new(StunOption::Disabled, TurnMode::Matrix, true, IpFamily::Any).unwrap();
+    assert!(matches!(
+        relay_only.resolve_ice_servers(Some(provider.as_ref())),
+        Err(PolicyError::TurnTlsUnsupported(_))
+    ));
 }
 
 #[test]
@@ -387,10 +485,23 @@ fn relay_only_suppresses_stun_and_fails_closed() {
     let invalid = Arc::new(CountingProvider {
         calls: AtomicUsize::new(0),
         result: Ok(turn_credentials(&[
+            "turns:relay.example.org:5349?transport=tcp",
+        ])),
+    });
+    assert!(matches!(
+        policy.resolve_ice_servers(Some(invalid.as_ref())),
+        Err(PolicyError::TurnTlsUnsupported(_))
+    ));
+    let downgraded = Arc::new(CountingProvider {
+        calls: AtomicUsize::new(0),
+        result: Ok(turn_credentials(&[
             "turns:relay.example.org:5349?transport=udp",
         ])),
     });
-    assert!(policy.resolve_ice_servers(Some(invalid.as_ref())).is_err());
+    assert!(matches!(
+        policy.resolve_ice_servers(Some(downgraded.as_ref())),
+        Err(PolicyError::TurnTlsDowngrade(_))
+    ));
 }
 
 #[test]
@@ -418,7 +529,7 @@ fn local_stun_policy_is_preserved_when_matrix_turn_refresh_fails() {
     let working = Arc::new(CountingProvider {
         calls: AtomicUsize::new(0),
         result: Ok(turn_credentials(&[
-            "turns:turn.example.org:5349?transport=tcp",
+            "turn:turn.example.org:3478?transport=udp",
         ])),
     });
     let resolved = policy.resolve_ice_servers(Some(working.as_ref())).unwrap();
@@ -476,6 +587,78 @@ fn credentials_debug_is_redacted() {
     assert!(!stun_text.contains("stun-user"));
     assert!(!stun_text.contains("stun-pass"));
     assert!(stun_text.contains("<redacted>@stun.example.org"));
+
+    // Unsupported schemes and non-ASCII failures happen before the '@' credential
+    // check; Display and Debug must still redact URI userinfo.
+    for uri in [
+        "https://uri-user:uri-pass@turn.example.org:3478",
+        "turn:üser:üpass@turn.example.org:3478",
+        "TURN:üser:üpass@turn.example.org:3478?transport=UDP",
+    ] {
+        let error = policy
+            .validate_turn_credentials(&turn_credentials(&[uri]))
+            .expect_err("URI must be rejected");
+        let text = format!("{error} {error:?}");
+        assert!(!text.contains("uri-user"), "{uri}: {text}");
+        assert!(!text.contains("uri-pass"), "{uri}: {text}");
+        assert!(!text.contains("üser"), "{uri}: {text}");
+        assert!(!text.contains("üpass"), "{uri}: {text}");
+        assert!(
+            text.contains("<redacted>@turn.example.org"),
+            "{uri}: {text}"
+        );
+    }
+    for uri in [
+        "https://stun-user:stun-pass@stun.example.org:3478",
+        "stun:üser:üpass@stun.example.org:3478",
+    ] {
+        let error = NetworkPolicy::new(
+            StunOption::replacement([uri]),
+            TurnMode::Off,
+            false,
+            IpFamily::Any,
+        )
+        .expect_err("STUN URI must be rejected");
+        let text = format!("{error} {error:?}");
+        assert!(!text.contains("stun-user"), "{uri}: {text}");
+        assert!(!text.contains("stun-pass"), "{uri}: {text}");
+        assert!(!text.contains("üser"), "{uri}: {text}");
+        assert!(!text.contains("üpass"), "{uri}: {text}");
+        assert!(
+            text.contains("<redacted>@stun.example.org"),
+            "{uri}: {text}"
+        );
+    }
+
+    let resolved_provider = Arc::new(CountingProvider {
+        calls: AtomicUsize::new(0),
+        result: Ok(turn_credentials(&[
+            "turn:turn.example.org:3478?transport=udp",
+        ])),
+    });
+    let resolved = policy
+        .resolve_ice_servers(Some(resolved_provider.as_ref()))
+        .unwrap();
+    let resolved_debug = format!("{resolved:?}");
+    assert!(!resolved_debug.contains("turn-user"), "{resolved_debug}");
+    assert!(!resolved_debug.contains("turn-secret"), "{resolved_debug}");
+
+    let failing_provider = Arc::new(CountingProvider {
+        calls: AtomicUsize::new(0),
+        result: Err(TurnProviderError::new(
+            "relay failed for turn:uri-user:uri-pass@turn.example.org:3478?transport=udp",
+        )),
+    });
+    let resolved = policy
+        .resolve_ice_servers(Some(failing_provider.as_ref()))
+        .unwrap();
+    let warning_text = format!("{:?} {:?}", resolved.warnings, resolved);
+    assert!(!warning_text.contains("uri-user"), "{warning_text}");
+    assert!(!warning_text.contains("uri-pass"), "{warning_text}");
+    assert!(
+        warning_text.contains("<redacted>@turn.example.org"),
+        "{warning_text}"
+    );
 }
 
 #[test]

@@ -31,7 +31,7 @@ pub enum TurnTransport {
 }
 
 /// Parsed, validated TURN URI.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TurnUri {
     raw: String,
     scheme: TurnScheme,
@@ -39,6 +39,42 @@ pub struct TurnUri {
     port: u16,
     transport: TurnTransport,
     tls_required: bool,
+}
+
+fn redact_uri_userinfo(uri: &str) -> String {
+    let Some((scheme, rest)) = uri.split_once(':') else {
+        return uri.to_owned();
+    };
+    let (prefix, authority_and_rest) = if let Some(after) = rest.strip_prefix("//") {
+        (format!("{scheme}://"), after)
+    } else {
+        (format!("{scheme}:"), rest)
+    };
+    let authority_end = authority_and_rest
+        .find(['/', '?', '#'])
+        .unwrap_or(authority_and_rest.len());
+    let authority = &authority_and_rest[..authority_end];
+    let Some(at) = authority.rfind('@') else {
+        return uri.to_owned();
+    };
+    format!(
+        "{prefix}<redacted>@{}{}",
+        &authority[at + 1..],
+        &authority_and_rest[authority_end..]
+    )
+}
+
+impl fmt::Debug for TurnUri {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TurnUri")
+            .field("raw", &redact_uri_userinfo(&self.raw))
+            .field("scheme", &self.scheme)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("transport", &self.transport)
+            .field("tls_required", &self.tls_required)
+            .finish()
+    }
 }
 
 impl TurnUri {
@@ -250,7 +286,7 @@ impl fmt::Debug for TurnCredentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TurnCredentials")
             .field("username", &"<redacted>")
-            .field("password", &self.password)
+            .field("password", &"<redacted>")
             .field("uris", &self.uris)
             .field("ttl_ms", &self.ttl_ms)
             .finish()
@@ -546,6 +582,9 @@ mod tests {
         assert_eq!(ipv6.host(), "2001:db8::1");
         assert_eq!(ipv6.port(), 3478);
         assert_eq!(ipv6.transport(), TurnTransport::Tcp);
+        let mixed_case = TurnUri::parse("TURN:turn.example.org:3478?TRANSPORT=TCP").unwrap();
+        assert_eq!(mixed_case.scheme(), TurnScheme::Turn);
+        assert_eq!(mixed_case.transport(), TurnTransport::Tcp);
         // Never accept UDP downgrade for turns:.
         assert_eq!(
             TurnUri::parse("turns:turn.example.org:5349?transport=udp"),
@@ -619,6 +658,60 @@ mod tests {
             .ttl_ms(),
             60_000
         );
+    }
+
+    #[test]
+    fn turn_uri_and_lease_debug_redact_username_and_uri_userinfo() {
+        let uri = TurnUri {
+            raw: "turns:uri-user:uri-pass@turn.example.org:5349?transport=tcp".to_owned(),
+            scheme: TurnScheme::Turns,
+            host: "turn.example.org".to_owned(),
+            port: 5349,
+            transport: TurnTransport::Tcp,
+            tls_required: true,
+        };
+        let uri_debug = format!("{uri:?}");
+        assert!(!uri_debug.contains("uri-user"), "{uri_debug}");
+        assert!(!uri_debug.contains("uri-pass"), "{uri_debug}");
+        assert!(
+            uri_debug.contains("<redacted>@turn.example.org"),
+            "{uri_debug}"
+        );
+
+        let credentials = TurnCredentials {
+            username: "lease-user".to_owned(),
+            password: SecretString::new("lease-secret".to_owned()),
+            uris: vec![uri],
+            ttl_ms: 120_000,
+        };
+        let credentials_debug = format!("{credentials:?}");
+        assert!(
+            !credentials_debug.contains("lease-user"),
+            "{credentials_debug}"
+        );
+        assert!(
+            !credentials_debug.contains("lease-secret"),
+            "{credentials_debug}"
+        );
+        assert!(
+            !credentials_debug.contains("uri-user"),
+            "{credentials_debug}"
+        );
+        assert!(
+            !credentials_debug.contains("uri-pass"),
+            "{credentials_debug}"
+        );
+        assert!(
+            credentials_debug.contains("<redacted>@turn.example.org"),
+            "{credentials_debug}"
+        );
+
+        let lease = TurnLease::new(credentials, 1_000);
+        let lease_debug = format!("{lease:?}");
+        assert!(!lease_debug.contains("lease-user"), "{lease_debug}");
+        assert!(!lease_debug.contains("lease-secret"), "{lease_debug}");
+        assert!(!lease_debug.contains("uri-user"), "{lease_debug}");
+        assert!(!lease_debug.contains("uri-pass"), "{lease_debug}");
     }
 
     #[test]

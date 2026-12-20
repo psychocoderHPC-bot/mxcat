@@ -3,11 +3,12 @@
 
 #![cfg(feature = "webrtc-backend")]
 
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use bytes::Bytes;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use mxcat_rtc::{
     AdapterConfig, CandidateInit, CandidateKind, CandidateOutcome, ChannelError, DtlsFingerprint,
@@ -517,6 +518,36 @@ async fn family_filter_drops_remote_candidate_of_wrong_family() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn family_filter_normalizes_mapped_remote_candidates_in_adapter() {
+    for (family, expected) in [
+        (IpFamily::V4, CandidateOutcome::Queued),
+        (IpFamily::V6, CandidateOutcome::DroppedPolicy),
+    ] {
+        let generation = Generation::new(2);
+        let policy =
+            NetworkPolicy::new(StunOption::Disabled, TurnMode::Off, false, family).unwrap();
+        let listener =
+            RtcSession::new_listener(AdapterConfig::loopback_for_tests(generation, policy))
+                .await
+                .expect("listener");
+        let outcome = listener
+            .add_remote_candidate(&RemoteCandidate {
+                version: SIGNAL_VERSION,
+                generation,
+                candidate: CandidateInit {
+                    candidate: "candidate:1 1 udp 2122260223 ::ffff:203.0.113.5 5000 typ host"
+                        .to_owned(),
+                    ..Default::default()
+                },
+            })
+            .await
+            .expect("mapped candidate");
+        assert_eq!(outcome, expected, "family {family:?}");
+        listener.close().await.expect("close");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sdp_and_fingerprint_validation_rejects_bad_input() {
     let listener = RtcSession::new_listener(AdapterConfig::loopback_for_tests(
         Generation::new(5),
@@ -998,6 +1029,155 @@ async fn ordinary_matrix_turn_warning_continues_but_relay_only_fails_closed() {
     assert!(matches!(error, RtcError::RelayRequired(_)));
     assert_eq!(relay_only.connection_state(), RtcConnectionState::Failed);
     relay_only.close().await.expect("close relay-only");
+}
+
+struct RefreshTurnProvider {
+    stage: AtomicUsize,
+    capture: SocketAddr,
+}
+
+impl TurnCredentialProvider for RefreshTurnProvider {
+    fn credentials(&self) -> Result<TurnCredentials, TurnProviderError> {
+        match self.stage.load(Ordering::SeqCst) {
+            0 => Ok(TurnCredentials::new(
+                ["turn:127.0.0.1:9?transport=udp"],
+                "initial-turn-user",
+                "initial-turn-secret",
+                Duration::from_secs(600),
+            )),
+            1 => Ok(TurnCredentials::new(
+                [format!("turn:{}?transport=udp", self.capture)],
+                "refresh-turn-user-2",
+                "refresh-turn-secret-2",
+                Duration::from_secs(600),
+            )),
+            _ => Err(TurnProviderError::new("refreshed credentials unavailable")),
+        }
+    }
+}
+
+fn stun_attr(buf: &mut Vec<u8>, typ: u16, value: &[u8]) {
+    buf.extend_from_slice(&typ.to_be_bytes());
+    buf.extend_from_slice(&(value.len() as u16).to_be_bytes());
+    buf.extend_from_slice(value);
+    buf.resize(buf.len().next_multiple_of(4), 0);
+}
+
+fn stun_allocate_challenge(request: &[u8]) -> Vec<u8> {
+    assert!(request.len() >= 20, "truncated STUN request");
+    let mut attrs = Vec::new();
+    // ERROR-CODE: 401 Unauthorized.
+    stun_attr(&mut attrs, 0x0009, &[0, 0, 4, 1]);
+    stun_attr(&mut attrs, 0x0014, b"mxcat-test");
+    stun_attr(&mut attrs, 0x0015, b"mxcat-refresh-nonce");
+    let mut response = Vec::with_capacity(20 + attrs.len());
+    response.extend_from_slice(&0x0113u16.to_be_bytes());
+    response.extend_from_slice(&(attrs.len() as u16).to_be_bytes());
+    response.extend_from_slice(&0x2112A442u32.to_be_bytes());
+    response.extend_from_slice(&request[8..20]);
+    response.extend_from_slice(&attrs);
+    response
+}
+
+fn stun_username(datagram: &[u8]) -> Option<&[u8]> {
+    if datagram.len() < 20 || u32::from_be_bytes(datagram[4..8].try_into().ok()?) != 0x2112_A442 {
+        return None;
+    }
+    let mut offset = 20;
+    while offset + 4 <= datagram.len() {
+        let typ = u16::from_be_bytes(datagram[offset..offset + 2].try_into().ok()?);
+        let len = usize::from(u16::from_be_bytes(
+            datagram[offset + 2..offset + 4].try_into().ok()?,
+        ));
+        let value_start = offset + 4;
+        let value_end = value_start.checked_add(len)?;
+        if value_end > datagram.len() {
+            return None;
+        }
+        if typ == 0x0006 {
+            return Some(&datagram[value_start..value_end]);
+        }
+        offset = value_start + len.div_ceil(4) * 4;
+    }
+    None
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turn_refresh_applies_new_credentials_and_server_list_to_driver() {
+    let capture = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("capture socket");
+    let capture_addr = capture.local_addr().expect("capture address");
+    let provider = Arc::new(RefreshTurnProvider {
+        stage: AtomicUsize::new(0),
+        capture: capture_addr,
+    });
+    let policy =
+        NetworkPolicy::new(StunOption::Disabled, TurnMode::Matrix, false, IpFamily::Any).unwrap();
+    let session = RtcSession::new_connector(
+        AdapterConfig::loopback_for_tests(Generation::new(301), policy)
+            .with_network_consent(true)
+            .with_turn_provider(provider.clone()),
+    )
+    .await
+    .expect("connector");
+    let _offer = session.create_offer().await.expect("offer");
+    provider.stage.store(1, Ordering::SeqCst);
+    session
+        .refresh_turn_credentials()
+        .await
+        .expect("refresh applies immediately");
+
+    let mut buf = [0u8; 2048];
+    let saw_refreshed_username = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (len, from) = capture.recv_from(&mut buf).await.expect("capture recv");
+            let datagram = &buf[..len];
+            if let Some(username) = stun_username(datagram) {
+                return username == b"refresh-turn-user-2";
+            }
+            let challenge = stun_allocate_challenge(datagram);
+            capture
+                .send_to(&challenge, from)
+                .await
+                .expect("send challenge");
+        }
+    })
+    .await
+    .expect("timed out waiting for refreshed TURN Allocate");
+    assert!(
+        saw_refreshed_username,
+        "refreshed credentials were not applied to the active driver/gatherer"
+    );
+    session.close().await.expect("close");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turn_refresh_empty_server_list_fails_closed_on_real_stack() {
+    let provider = Arc::new(RefreshTurnProvider {
+        stage: AtomicUsize::new(0),
+        capture: "127.0.0.1:9".parse().unwrap(),
+    });
+    let policy =
+        NetworkPolicy::new(StunOption::Disabled, TurnMode::Matrix, false, IpFamily::Any).unwrap();
+    let session = RtcSession::new_listener(
+        AdapterConfig::loopback_for_tests(Generation::new(302), policy)
+            .with_network_consent(true)
+            .with_turn_provider(provider.clone()),
+    )
+    .await
+    .expect("listener");
+    provider.stage.store(2, Ordering::SeqCst);
+    let error = session
+        .refresh_turn_credentials()
+        .await
+        .expect_err("empty replacement must fail closed");
+    assert!(
+        matches!(error, RtcError::TurnRefreshUnsupported(_)),
+        "{error}"
+    );
+    assert_eq!(session.connection_state(), RtcConnectionState::Failed);
+    session.close().await.expect("close");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

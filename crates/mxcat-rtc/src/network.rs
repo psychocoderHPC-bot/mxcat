@@ -28,34 +28,75 @@ pub const LOCAL_POLICY_UNSUPPORTED: &str = "LOCAL_POLICY_UNSUPPORTED";
 /// Stable error token reported when a strict local policy is violated.
 pub const LOCAL_POLICY_VIOLATION: &str = "LOCAL_POLICY_VIOLATION";
 
+fn is_uri_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.' | b'_')
+}
+
+/// Redact URI userinfo anywhere in a diagnostic string.
+///
+/// Policy errors and provider messages may contain a raw URI plus surrounding
+/// text. Scan for scheme-like tokens and replace the authority userinfo before
+/// the text can reach Display, Debug, IPC or logs.
+fn redact_uri_userinfo_text(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let ch = text[index..].chars().next().expect("valid char boundary");
+        if !ch.is_ascii_alphabetic() || (index > 0 && is_uri_token_byte(bytes[index - 1])) {
+            out.push(ch);
+            index += ch.len_utf8();
+            continue;
+        }
+        let mut scheme_end = index + 1;
+        while scheme_end < bytes.len()
+            && (bytes[scheme_end].is_ascii_alphanumeric()
+                || matches!(bytes[scheme_end], b'+' | b'-' | b'.'))
+        {
+            scheme_end += 1;
+        }
+        if scheme_end >= bytes.len() || bytes[scheme_end] != b':' {
+            out.push(ch);
+            index += ch.len_utf8();
+            continue;
+        }
+        let mut authority_start = scheme_end + 1;
+        if bytes.get(authority_start) == Some(&b'/')
+            && bytes.get(authority_start + 1) == Some(&b'/')
+        {
+            authority_start += 2;
+        }
+        let mut authority_end = authority_start;
+        while authority_end < bytes.len() {
+            let byte = bytes[authority_end];
+            if byte.is_ascii_whitespace()
+                || matches!(
+                    byte,
+                    b'/' | b'?' | b'#' | b',' | b';' | b'"' | b'\'' | b'}' | b']' | b')' | b'>'
+                )
+            {
+                break;
+            }
+            authority_end += 1;
+        }
+        if let Some(at) = bytes[authority_start..authority_end]
+            .iter()
+            .rposition(|byte| *byte == b'@')
+        {
+            out.push_str(&text[index..authority_start]);
+            out.push_str("<redacted>@");
+            out.push_str(&text[authority_start + at + 1..authority_end]);
+            index = authority_end;
+            continue;
+        }
+        out.push_str(&text[index..=scheme_end]);
+        index = scheme_end + 1;
+    }
+    out
+}
+
 fn redact_uri_userinfo(uri: &str) -> String {
-    let Some(colon) = uri.find(':') else {
-        return uri.to_owned();
-    };
-    let scheme = &uri[..colon];
-    if scheme.is_empty()
-        || !scheme
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-    {
-        return uri.to_owned();
-    }
-    let mut authority_start = colon + 1;
-    if uri[authority_start..].starts_with("//") {
-        authority_start += 2;
-    }
-    let authority_end = uri[authority_start..]
-        .find(['/', '?', '#'])
-        .map_or(uri.len(), |offset| authority_start + offset);
-    let authority = &uri[authority_start..authority_end];
-    let Some(at) = authority.rfind('@') else {
-        return uri.to_owned();
-    };
-    format!(
-        "{}<redacted>@{}",
-        &uri[..authority_start],
-        &uri[authority_start + at + 1..]
-    )
+    redact_uri_userinfo_text(uri)
 }
 
 /// Policy and configuration validation errors.
@@ -85,6 +126,8 @@ pub enum PolicyError {
     UnsupportedTurnTransport { uri: String, transport: String },
     #[error("TURN URI would downgrade TLS: {0:?}")]
     TurnTlsDowngrade(String),
+    #[error("TURN URI uses TLS (turns:), which the pinned WebRTC backend does not support: {0:?}")]
+    TurnTlsUnsupported(String),
     #[error("TURN credentials are missing: {0}")]
     TurnCredentialsMissing(String),
     #[error("TURN credentials are invalid: {0}")]
@@ -154,13 +197,20 @@ impl IceHost {
     /// A DNS name is not resolved here; the WebRTC stack resolves it later.
     /// Literal addresses of the wrong family are rejected before use.
     pub fn matches_family(&self, family: IpFamily) -> bool {
-        matches!(
-            (self, family),
-            (_, IpFamily::Any)
-                | (IceHost::Dns(_), _)
-                | (IceHost::V4(_), IpFamily::V4)
-                | (IceHost::V6(_), IpFamily::V6)
-        )
+        if family == IpFamily::Any {
+            return true;
+        }
+        match self {
+            IceHost::Dns(_) => true,
+            IceHost::V4(_) => family == IpFamily::V4,
+            IceHost::V6(address) => {
+                if address.to_ipv4_mapped().is_some() {
+                    family == IpFamily::V4
+                } else {
+                    family == IpFamily::V6
+                }
+            }
+        }
     }
 }
 
@@ -1190,17 +1240,19 @@ impl NetworkPolicy {
             IpFamily::Any => true,
             IpFamily::V4 => address
                 .and_then(|value| value.parse::<IpAddr>().ok())
-                .is_some_and(|ip| ip.is_ipv4()),
+                .is_some_and(|ip| normalize_ip(ip).is_ipv4()),
             IpFamily::V6 => address
                 .and_then(|value| value.parse::<IpAddr>().ok())
-                .is_some_and(|ip| ip.is_ipv6()),
+                .is_some_and(|ip| normalize_ip(ip).is_ipv6()),
         }
     }
 
     /// Validate Matrix-provided TURN credentials against this policy.
     ///
-    /// URI schemes, TLS, transport and literal address families are checked.
-    /// Original `turns:` URIs are preserved and never downgraded.
+    /// URI schemes, transport and literal address families are checked.
+    /// `turns:` requires a TLS-capable relayer; the pinned WebRTC backend does
+    /// not implement secure TURN, so TLS URIs are rejected explicitly instead
+    /// of being accepted and skipped during gathering.
     pub fn validate_turn_credentials(
         &self,
         credentials: &TurnCredentials,
@@ -1277,7 +1329,11 @@ impl NetworkPolicy {
             let result = match provider {
                 Some(provider) => provider
                     .credentials()
-                    .map_err(|err| PolicyError::TurnProviderUnavailable(err.to_string()))
+                    .map_err(|err| {
+                        PolicyError::TurnProviderUnavailable(redact_uri_userinfo_text(
+                            &err.to_string(),
+                        ))
+                    })
                     .and_then(|credentials| self.validate_turn_credentials(&credentials)),
                 None => Err(PolicyError::TurnProviderUnavailable(
                     "no Matrix TURN credential provider configured".to_owned(),
@@ -1369,10 +1425,10 @@ pub struct TurnProviderError {
 }
 
 impl TurnProviderError {
-    /// Create a provider error.
+    /// Create a provider error with URI userinfo redacted.
     pub fn new(message: impl Into<String>) -> Self {
         Self {
-            message: message.into(),
+            message: redact_uri_userinfo_text(&message.into()),
         }
     }
 }
@@ -1429,12 +1485,15 @@ impl fmt::Debug for ValidatedTurnCredentials {
 }
 
 impl ValidatedTurnCredentials {
-    /// Original URI strings, with `turns:` preserved.
+    /// Original validated URI strings.
     pub fn uris(&self) -> Vec<&str> {
         self.uris.iter().map(|uri| uri.raw.as_str()).collect()
     }
 
     /// Whether any URI uses TLS (`turns:`).
+    ///
+    /// Policy validation rejects `turns:` on the pinned backend, so validated
+    /// credentials currently always report `false`.
     pub fn has_tls(&self) -> bool {
         self.uris.iter().any(|uri| uri.tls)
     }
@@ -1622,10 +1681,13 @@ impl ParsedTurnUri {
         validate_ascii_uri(uri, |reason| {
             PolicyError::InvalidTurnUri(safe_uri.clone(), reason)
         })?;
-        let (rest, scheme, tls) = if let Some(rest) = uri.strip_prefix("turns:") {
-            (rest, TurnScheme::Turns, true)
-        } else if let Some(rest) = uri.strip_prefix("turn:") {
-            (rest, TurnScheme::Turn, false)
+        let Some((scheme_text, rest)) = uri.split_once(':') else {
+            return Err(PolicyError::UnsupportedTurnScheme(safe_uri));
+        };
+        let (scheme, tls) = if scheme_text.eq_ignore_ascii_case("turns") {
+            (TurnScheme::Turns, true)
+        } else if scheme_text.eq_ignore_ascii_case("turn") {
+            (TurnScheme::Turn, false)
         } else {
             return Err(PolicyError::UnsupportedTurnScheme(safe_uri));
         };
@@ -1656,19 +1718,23 @@ impl ParsedTurnUri {
             (None, true) => TurnTransport::Tcp,
             (None, false) => TurnTransport::Udp,
             (Some(query), _) => {
-                let Some(value) = query.strip_prefix("transport=") else {
+                let Some((key, value)) = query.split_once('=') else {
                     return Err(PolicyError::UnsupportedTurnTransport {
                         uri: safe_uri,
                         transport: query.to_owned(),
                     });
                 };
-                if value.contains('&') || value.is_empty() {
+                if !key.eq_ignore_ascii_case("transport")
+                    || value.contains('&')
+                    || value.contains('=')
+                    || value.is_empty()
+                {
                     return Err(PolicyError::UnsupportedTurnTransport {
                         uri: safe_uri,
                         transport: query.to_owned(),
                     });
                 }
-                match value {
+                match value.to_ascii_lowercase().as_str() {
                     "udp" => {
                         if tls {
                             return Err(PolicyError::TurnTlsDowngrade(safe_uri));
@@ -1676,15 +1742,18 @@ impl ParsedTurnUri {
                         TurnTransport::Udp
                     }
                     "tcp" => TurnTransport::Tcp,
-                    other => {
+                    _ => {
                         return Err(PolicyError::UnsupportedTurnTransport {
                             uri: safe_uri,
-                            transport: other.to_owned(),
+                            transport: value.to_owned(),
                         });
                     }
                 }
             }
         };
+        if tls {
+            return Err(PolicyError::TurnTlsUnsupported(safe_uri));
+        }
 
         let (host, port) = parse_host_port(authority, false).map_err(|err| match err {
             HostPortError::InvalidPort => PolicyError::InvalidPort(safe_uri.clone()),
@@ -1749,7 +1818,11 @@ fn parse_host_port(
             };
             Some(parse_port(port_text)?)
         };
-        return Ok((IceHost::V6(ipv6), port));
+        let host = ipv6
+            .to_ipv4_mapped()
+            .map(IceHost::V4)
+            .unwrap_or(IceHost::V6(ipv6));
+        return Ok((host, port));
     }
 
     if authority.contains('[') || authority.contains(']') {
