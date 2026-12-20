@@ -135,6 +135,67 @@ pub fn wait_for_socket(paths: &ProfilePaths, timeout: Duration) -> bool {
     false
 }
 
+/// Readiness budget for a freshly spawned all-features debug daemon binary.
+///
+/// Loading the large debug executable and starting the daemon under parallel
+/// integration-test load can exceed a few seconds on slow CI runners. This
+/// matches the readiness budget used by the runtime daemon tests.
+pub const DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn drain_child_pipe<R: std::io::Read>(pipe: Option<R>) -> String {
+    let Some(mut pipe) = pipe else {
+        return String::new();
+    };
+    let mut bytes = Vec::new();
+    let _ = pipe.read_to_end(&mut bytes);
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Wait until a spawned daemon child accepts IPC connections.
+///
+/// Socket readiness is polled together with child liveness: an early daemon
+/// exit fails immediately with its exit status and captured output, while a
+/// timeout kills and reaps the child and reports process, path and connect
+/// diagnostics instead of a bare readiness timeout.
+pub fn wait_for_daemon_child(
+    child: &mut std::process::Child,
+    paths: &ProfilePaths,
+    timeout: Duration,
+) -> Result<(), String> {
+    let started = Instant::now();
+    let deadline = started + timeout;
+    let mut last_connect_error = String::from("none");
+    loop {
+        if let Some(status) = child.try_wait().expect("poll daemon child") {
+            let stdout = drain_child_pipe(child.stdout.take());
+            let stderr = drain_child_pipe(child.stderr.take());
+            return Err(format!(
+                "daemon exited before socket readiness after {:?}: status={status}; socket_exists={}; lock_exists={}; last_connect_error={last_connect_error}; stdout={stdout:?}; stderr={stderr:?}",
+                started.elapsed(),
+                paths.socket_path.exists(),
+                paths.lock_path.exists(),
+            ));
+        }
+        match std::os::unix::net::UnixStream::connect(&paths.socket_path) {
+            Ok(_) => return Ok(()),
+            Err(error) => last_connect_error = error.to_string(),
+        }
+        if Instant::now() >= deadline {
+            let elapsed = started.elapsed();
+            let socket_exists = paths.socket_path.exists();
+            let lock_exists = paths.lock_path.exists();
+            let _ = child.kill();
+            let status = child.wait().ok();
+            let stdout = drain_child_pipe(child.stdout.take());
+            let stderr = drain_child_pipe(child.stderr.take());
+            return Err(format!(
+                "daemon socket not ready after {elapsed:?} (timeout {timeout:?}): status={status:?}; socket_exists={socket_exists}; lock_exists={lock_exists}; last_connect_error={last_connect_error}; stdout={stdout:?}; stderr={stderr:?}"
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 pub fn send_signal(pid: u32, signal: &str) {
     let status = Command::new("kill")
         .arg(format!("-{signal}"))

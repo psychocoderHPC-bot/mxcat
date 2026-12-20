@@ -315,10 +315,10 @@ fn foreground_daemon_ping_status_doctor_and_graceful_shutdown() {
         .spawn()
         .expect("spawn foreground daemon");
     let mut guard = PidGuard::new(child.id());
-    assert!(
-        wait_for_socket(&paths, Duration::from_secs(5)),
-        "daemon socket not ready"
-    );
+    if let Err(error) = wait_for_daemon_child(&mut child, &paths, DAEMON_READY_TIMEOUT) {
+        guard.disarm();
+        panic!("daemon socket not ready: {error}");
+    }
 
     let pong = rt.block_on(async {
         let mut client = IpcClient::connect(&paths.socket_path)
@@ -411,10 +411,10 @@ fn daemon_privacy_config_strict_isolation_is_authoritative_for_legacy_ipc_and_do
         .spawn()
         .expect("spawn foreground daemon");
     let mut guard = PidGuard::new(child.id());
-    assert!(
-        wait_for_socket(&paths, Duration::from_secs(5)),
-        "daemon socket not ready"
-    );
+    if let Err(error) = wait_for_daemon_child(&mut child, &paths, DAEMON_READY_TIMEOUT) {
+        guard.disarm();
+        panic!("daemon socket not ready: {error}");
+    }
 
     let raw_paths = paths.clone();
     let error = rt.block_on(async move {
