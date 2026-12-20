@@ -335,6 +335,13 @@ fn map_mdns_error(error: mxcat_local::mdns::MdnsError) -> EngineError {
         MdnsError::CandidateLimitExceeded => {
             EngineError::Protocol("mDNS candidate limit exceeded".into())
         }
+        MdnsError::SubnetMismatch => EngineError::LocalPolicyUnsupported(
+            "configured mDNS subnet does not contain selected interface IPv4 address".into(),
+        ),
+        MdnsError::Cancelled => EngineError::Core(CoreError::new(
+            core::ErrorCode::Interrupted,
+            "mDNS discovery cancelled",
+        )),
         MdnsError::NoTrustedListener => EngineError::Core(CoreError::local_discovery_timeout(
             "no trusted mDNS listener matched before the startup deadline",
         )),
@@ -1120,6 +1127,7 @@ async fn bind_direct_with_retry(config: ListenerConfig) -> Result<DirectListener
 #[cfg(target_os = "linux")]
 async fn start_mdns_advertiser(
     interface: &str,
+    interface_ipv4: Ipv4Addr,
     port: u16,
 ) -> Result<mxcat_local::mdns::MdnsAdvertiser, EngineError> {
     use mxcat_local::mdns::{MdnsAdvertiser, MdnsError};
@@ -1127,7 +1135,7 @@ async fn start_mdns_advertiser(
     let mut delay = Duration::from_millis(100);
     let mut last = None;
     for attempt in 0..3 {
-        match MdnsAdvertiser::start(interface, port) {
+        match MdnsAdvertiser::start_with_ipv4(interface, interface_ipv4, port) {
             Ok(advertiser) => return Ok(advertiser),
             Err(error @ MdnsError::Unavailable(_)) if attempt < 2 => {
                 last = Some(error);
@@ -1143,7 +1151,11 @@ async fn start_mdns_advertiser(
 }
 
 #[cfg(not(target_os = "linux"))]
-async fn start_mdns_advertiser(_interface: &str, _port: u16) -> Result<(), EngineError> {
+async fn start_mdns_advertiser(
+    _interface: &str,
+    _interface_ipv4: Ipv4Addr,
+    _port: u16,
+) -> Result<(), EngineError> {
     Err(EngineError::LocalSignalingUnsupported(
         "mDNS discovery is supported only on Linux".into(),
     ))
@@ -1812,7 +1824,16 @@ async fn run_listener_job(
             .signal_interface
             .as_ref()
             .ok_or_else(|| EngineError::LocalPolicyUnsupported("mDNS interface missing".into()))?;
-        match start_mdns_advertiser(interface.as_str(), local_addr.port()).await {
+        let bound_ipv4 = match local_addr.ip() {
+            IpAddr::V4(ip) => ip,
+            IpAddr::V6(_) => {
+                listener.shutdown().await;
+                return Err(EngineError::LocalPolicyUnsupported(
+                    "mDNS listener bound a non-IPv4 address".into(),
+                ));
+            }
+        };
+        match start_mdns_advertiser(interface.as_str(), bound_ipv4, local_addr.port()).await {
             Ok(advertiser) => Some(advertiser),
             Err(error) => {
                 listener.shutdown().await;
@@ -2434,8 +2455,11 @@ async fn mdns_discover_one(
     resolved: &ResolvedLocalSpec,
     service: &core::ServiceName,
     deadline: tokio::time::Instant,
+    cancel: &CancellationToken,
 ) -> Result<mxcat_local::mdns::MdnsMatch, EngineError> {
-    use mxcat_local::mdns::{MdnsDiscoveryConfig, MdnsIpv4Subnet, discover_mdns_scoped};
+    use mxcat_local::mdns::{
+        MdnsDiscoveryConfig, MdnsIpv4Subnet, discover_mdns_scoped_cancellable,
+    };
     let interface = resolved
         .signal_interface
         .as_ref()
@@ -2466,7 +2490,7 @@ async fn mdns_discover_one(
         },
         None => MdnsIpv4Subnet::for_interface(interface.as_str()).map_err(map_mdns_error)?,
     };
-    let found = discover_mdns_scoped(&config, Some(effective_subnet))
+    let found = discover_mdns_scoped_cancellable(&config, Some(effective_subnet), cancel)
         .await
         .map_err(map_mdns_error)?;
     match found.endpoint.ip() {
@@ -2644,7 +2668,9 @@ async fn run_connector_job(
                 // has an independent deadline so a listener appearing near the
                 // end of the discovery window can still be reached.
                 let discovery_deadline = startup_deadline;
-                let found = mdns_discover_one(&resolved, &core_service, discovery_deadline).await?;
+                let found =
+                    mdns_discover_one(&resolved, &core_service, discovery_deadline, &cancel)
+                        .await?;
                 status.update(|state| {
                     state.signaling_endpoint = Some(found.endpoint.to_string());
                     state.signaling_port = Some(found.endpoint.port());
@@ -2794,7 +2820,8 @@ pub(crate) async fn handle_discover(
         SignalingMode::Mdns => {
             #[cfg(target_os = "linux")]
             {
-                let found = mdns_discover_one(&resolved, &service, deadline)
+                let cancel = CancellationToken::new();
+                let found = mdns_discover_one(&resolved, &service, deadline, &cancel)
                     .await
                     .map_err(|error| error.to_ipc_error())?;
                 (

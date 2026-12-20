@@ -1786,11 +1786,11 @@ fn parse_signal_bind(raw: &str) -> Result<String, CliError> {
             ));
         }
     };
-    if !application_ip_is_permitted(ip) {
+    if !signal_ip_is_permitted(ip) {
         return Err(CliError::new(
             INVALID_ENDPOINT,
             format!(
-                "signal bind address {ip} is not permitted; use a loopback or private RFC 1918 / IPv6 unique-local address (wildcards, multicast, broadcast and public addresses are rejected)"
+                "signal bind address {ip} is not permitted; use a loopback, private RFC 1918 / IPv6 unique-local, or link-local address (wildcards, multicast, broadcast and public addresses are rejected)"
             ),
         ));
     }
@@ -1814,11 +1814,11 @@ fn parse_signal_peer(raw: &str) -> Result<String, CliError> {
             ));
         }
     };
-    if !application_ip_is_permitted(ip) {
+    if !signal_ip_is_permitted(ip) {
         return Err(CliError::new(
             INVALID_ENDPOINT,
             format!(
-                "peer endpoint address {ip} is not permitted; use a loopback or private RFC 1918 / IPv6 unique-local unicast address (wildcards, multicast, broadcast and public addresses are rejected)"
+                "peer endpoint address {ip} is not permitted; use a loopback, private RFC 1918 / IPv6 unique-local, or link-local unicast address (wildcards, multicast, broadcast and public addresses are rejected)"
             ),
         ));
     }
@@ -2324,6 +2324,28 @@ pub fn application_ip_is_permitted(ip: IpAddr) -> bool {
                 || (octets[0] == 192 && octets[1] == 168)
         }
         IpAddr::V6(v6) => v6.is_loopback() || (v6.octets()[0] & 0xfe) == 0xfc,
+    }
+}
+
+/// Return whether an IPv4 or IPv6 address is permitted for local direct
+/// signaling bind or peer endpoints. The local transport also permits
+/// link-local unicast addresses in addition to application endpoint ranges;
+/// IPv4-mapped IPv6 is normalized before the policy check.
+#[must_use]
+pub fn signal_ip_is_permitted(ip: IpAddr) -> bool {
+    match normalize_ip(ip) {
+        IpAddr::V4(v4) => {
+            !v4.is_unspecified()
+                && !v4.is_broadcast()
+                && !v4.is_multicast()
+                && (application_ip_is_permitted(IpAddr::V4(v4)) || v4.is_link_local())
+        }
+        IpAddr::V6(v6) => {
+            !v6.is_unspecified()
+                && !v6.is_multicast()
+                && (application_ip_is_permitted(IpAddr::V6(v6))
+                    || v6.octets()[0] == 0xfe && (v6.octets()[1] & 0xc0) == 0x80)
+        }
     }
 }
 

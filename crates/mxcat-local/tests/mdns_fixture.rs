@@ -11,10 +11,12 @@ use std::time::Duration;
 use mxcat_local::mdns::{
     DiscoveryCollector, MdnsAdvertiser, MdnsAnnouncement, MdnsBrowser, MdnsDiscoveryConfig,
     MdnsError, MdnsIpv4Subnet, MdnsMatch, SERVICE_TYPE, TXT_VERSION_KEY, TXT_VERSION_VALUE,
-    build_service_info, discover_mdns_scoped, parse_candidates, select_single_trusted,
+    build_service_info, discover_mdns_scoped, discover_mdns_scoped_cancellable, parse_candidates,
+    select_single_trusted,
 };
 use mxcat_local::{DiscoveryOffer, Fingerprint, VerifiedPeer};
 use mxcat_protocol::{Availability, InstanceId, Port, ServiceMode, ServiceName};
+use tokio_util::sync::CancellationToken;
 
 fn announcement(
     fullname: &str,
@@ -420,6 +422,127 @@ fn browser_and_advertiser_drop_shut_down_daemon_repeatedly() {
     assert!(
         after <= baseline + 2,
         "mDNS daemon threads leaked after repeated drop: before={baseline} after={after}"
+    );
+}
+
+#[tokio::test]
+async fn scoped_discovery_rejects_subnet_not_containing_interface_ipv4() {
+    let Some(interface) = eligible_mdns_interface() else {
+        return;
+    };
+    let Ok(interface_ip) = mxcat_local::interface_ipv4(&interface) else {
+        return;
+    };
+    let mut outside = MdnsIpv4Subnet::new(Ipv4Addr::new(10, 99, 0, 0), 24).expect("subnet");
+    if outside.contains(interface_ip) {
+        outside = MdnsIpv4Subnet::new(Ipv4Addr::new(10, 98, 0, 0), 24).expect("subnet");
+    }
+    assert!(!outside.contains(interface_ip));
+    let lab = common::Lab::new();
+    let config = MdnsDiscoveryConfig::new(
+        &interface,
+        &lab.connector_dir,
+        ServiceName::new("foo").unwrap(),
+        tokio::time::Instant::now() + Duration::from_secs(5),
+    );
+    let cancel = CancellationToken::new();
+    let started = std::time::Instant::now();
+    let error = discover_mdns_scoped_cancellable(&config, Some(outside), &cancel)
+        .await
+        .expect_err("mismatched subnet must be rejected");
+    assert_eq!(error, MdnsError::SubnetMismatch);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "subnet mismatch must fail before browsing: {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn production_advertiser_requires_selected_ipv4_in_daemon_membership() {
+    let Some(interface) = eligible_mdns_interface() else {
+        return;
+    };
+    let Ok(probe) = MdnsBrowser::start(&interface) else {
+        return;
+    };
+    drop(probe);
+    std::thread::sleep(Duration::from_millis(50));
+    let Ok(actual) = mxcat_local::interface_ipv4(&interface) else {
+        return;
+    };
+    let Ok(prefix) = mxcat_local::interface_ipv4_prefix(&interface) else {
+        return;
+    };
+    let host_bits = if prefix.prefix_len >= 32 {
+        0
+    } else {
+        (1u32 << (32 - prefix.prefix_len)) - 1
+    };
+    let network = u32::from(prefix.network);
+    let wrong = (1..=u32::min(host_bits, 64)).find_map(|offset| {
+        let candidate = Ipv4Addr::from(network | (offset & host_bits));
+        (candidate != actual && mxcat_local::is_private_ipv4(candidate)).then_some(candidate)
+    });
+    let Some(wrong) = wrong else {
+        return;
+    };
+    let port = Port::new(19000).unwrap();
+    let error = MdnsAdvertiser::start_with_ipv4(&interface, wrong, port)
+        .err()
+        .expect("advertiser must reject IPv4 absent from daemon membership");
+    assert!(matches!(error, MdnsError::ScopeUnavailable(_)), "{error:?}");
+    assert!(
+        error.to_string().contains("ipv4_membership_matches=false"),
+        "{error}"
+    );
+    let advertiser = MdnsAdvertiser::start_with_ipv4(&interface, actual, port)
+        .expect("advertiser accepts selected interface IPv4");
+    drop(advertiser);
+}
+
+#[tokio::test]
+async fn cancellation_token_stops_inflight_discovery_promptly_without_thread_leak() {
+    let Some(interface) = eligible_mdns_interface() else {
+        return;
+    };
+    let Ok(probe) = MdnsBrowser::start(&interface) else {
+        return;
+    };
+    drop(probe);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let Some(baseline) = live_thread_count() else {
+        return;
+    };
+    let lab = common::Lab::new();
+    let config = MdnsDiscoveryConfig::new(
+        &interface,
+        &lab.connector_dir,
+        ServiceName::new("foo").unwrap(),
+        tokio::time::Instant::now() + Duration::from_secs(30),
+    );
+    let cancel = CancellationToken::new();
+    let cancel_task = cancel.clone();
+    let task =
+        tokio::spawn(
+            async move { discover_mdns_scoped_cancellable(&config, None, &cancel_task).await },
+        );
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(!task.is_finished(), "discovery should still be in flight");
+    let started = std::time::Instant::now();
+    cancel.cancel();
+    let result = tokio::time::timeout(Duration::from_millis(800), task)
+        .await
+        .expect("cancellation must stop discovery promptly")
+        .expect("join discovery task");
+    let elapsed = started.elapsed();
+    assert_eq!(result, Err(MdnsError::Cancelled));
+    assert!(elapsed < Duration::from_millis(800), "{elapsed:?}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let after = live_thread_count().unwrap_or(baseline);
+    assert!(
+        after <= baseline + 2,
+        "cancelled mDNS discovery leaked daemon threads: before={baseline} after={after}"
     );
 }
 

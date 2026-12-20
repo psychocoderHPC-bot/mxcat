@@ -2304,13 +2304,13 @@ async fn mdns_runtime_advertise_discover_auth_ambiguity_and_cleanup() {
 async fn mdns_lab_subnet_filters_candidates_before_probe_and_keeps_counters() {
     let _serial = MDNS_TEST_SERIAL.lock().await;
     let (interface, interface_ip) = mdns_test_interface();
-    let lab_subnet = subnet24(interface_ip);
+    let interface_prefix =
+        mxcat_local::interface_ipv4_prefix(&interface).expect("interface prefix");
     let lab = lab::Lab::new();
     let env = common::TestEnv::new();
     let mut connector_daemon = DaemonHandle::start_production(&env, "mdns-subnet-connector").await;
 
-    // Fixture: a raw TCP listener that only counts accepted connections,
-    // advertised over mDNS on the real interface.
+    // Fixture: a raw TCP listener that only counts accepted connections.
     let dummy = TcpListener::bind((interface_ip, 0))
         .await
         .expect("bind dummy probe target");
@@ -2326,15 +2326,43 @@ async fn mdns_lab_subnet_filters_candidates_before_probe_and_keeps_counters() {
             drop(stream);
         }
     });
-    let advertiser = mxcat_local::mdns::MdnsAdvertiser::start(
+
+    // Configure a valid lab subnet containing the interface address, then
+    // advertise a synthetic same-link A record outside that subnet. The
+    // candidate must be filtered before any TCP/TLS probe.
+    let lab_subnet = format!("{interface_ip}/32");
+    let host_bits = if interface_prefix.prefix_len >= 32 {
+        0
+    } else {
+        (1u32 << (32 - interface_prefix.prefix_len)) - 1
+    };
+    let network = u32::from(interface_prefix.network);
+    let advertised_outside = (1..=u32::min(host_bits, 64)).find_map(|offset| {
+        let candidate = Ipv4Addr::from(network | (offset & host_bits));
+        (candidate != interface_ip
+            && candidate != interface_prefix.network
+            && !candidate.is_broadcast()
+            && mxcat_local::is_private_ipv4(candidate))
+        .then_some(candidate)
+    });
+    let Some(advertised_outside) = advertised_outside else {
+        accept_task.abort();
+        let _ = accept_task.await;
+        connector_daemon.shutdown().await;
+        return;
+    };
+    assert!(
+        !mxcat_local::mdns::MdnsIpv4Subnet::new(interface_ip, 32)
+            .expect("single-address subnet")
+            .contains(advertised_outside)
+    );
+
+    let outside_advertiser = mxcat_local::mdns::MdnsAdvertiser::fixture_advertise_ipv4(
         &interface,
+        advertised_outside,
         mxcat_protocol::Port::new(dummy_port).expect("fixture port"),
     )
-    .expect("start mDNS fixture advertiser");
-
-    // A mismatched lab subnet must filter the resolved candidate before any
-    // TCP/TLS probe, so no service name is sent and the fixture accepts nothing.
-    let outside_subnet = "10.99.0.0/24".to_owned();
+    .expect("start outside-subnet A-record fixture");
     let error = connector_daemon
         .call(IpcRequest::LocalDiscover {
             name: "foo".into(),
@@ -2343,22 +2371,31 @@ async fn mdns_lab_subnet_filters_candidates_before_probe_and_keeps_counters() {
                 None,
                 None,
                 &lab.connector_dir,
-                Some(1_500),
-                Some(outside_subnet),
+                Some(2_000),
+                Some(lab_subnet),
             ),
         })
         .await
-        .expect_err("outside-subnet advertisement must not produce a trusted match");
-    assert_eq!(error.code, "LOCAL_POLICY_UNSUPPORTED", "{error:?}");
-    assert!(error.message.contains("does not contain"), "{error:?}");
+        .expect_err("outside-lab-subnet A record must not produce a trusted match");
+    assert_eq!(error.code, "NO_RESPONSE", "{error:?}");
     assert_eq!(
         accepts.load(Ordering::SeqCst),
         0,
         "outside-subnet candidate must not be probed"
     );
+    let _ = outside_advertiser.shutdown().await;
 
-    // The matching lab subnet allows the probe; TLS then fails against the raw
-    // fixture, proving the filter is applied before the probe path.
+    // Positive control: the real interface A record is inside the valid lab
+    // subnet and reaches the probe path. Raw TCP cannot complete mTLS.
+    let advertiser = mxcat_local::mdns::MdnsAdvertiser::start(
+        &interface,
+        mxcat_protocol::Port::new(dummy_port).expect("fixture port"),
+    )
+    .expect("start mDNS fixture advertiser");
+    let matching_subnet = format!(
+        "{}/{}",
+        interface_prefix.network, interface_prefix.prefix_len
+    );
     let error = connector_daemon
         .call(IpcRequest::LocalDiscover {
             name: "foo".into(),
@@ -2367,8 +2404,8 @@ async fn mdns_lab_subnet_filters_candidates_before_probe_and_keeps_counters() {
                 None,
                 None,
                 &lab.connector_dir,
-                Some(1_500),
-                Some(lab_subnet),
+                Some(2_000),
+                Some(matching_subnet),
             ),
         })
         .await
@@ -2382,6 +2419,55 @@ async fn mdns_lab_subnet_filters_candidates_before_probe_and_keeps_counters() {
     let _ = advertiser.shutdown().await;
     accept_task.abort();
     let _ = accept_task.await;
+    connector_daemon.shutdown().await;
+}
+
+#[cfg(feature = "webrtc-backend")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a multicast-capable private IPv4 interface and working mDNS sockets"]
+async fn mdns_connector_stop_cancels_inflight_discovery_promptly() {
+    let _serial = MDNS_TEST_SERIAL.lock().await;
+    let (interface, _interface_ip) = mdns_test_interface();
+    let lab = lab::Lab::new();
+    let env = common::TestEnv::new();
+    let mut connector_daemon = DaemonHandle::start_production(&env, "mdns-cancel-connector").await;
+    let downstream_port = free_port();
+    let connect = local_connect(
+        &lab.connector_dir,
+        mdns_spec(
+            &interface,
+            Some(&interface),
+            None,
+            &lab.connector_dir,
+            Some(30_000),
+            None,
+        ),
+        Some(format!("127.0.0.1:{downstream_port}")),
+    );
+    let connector_job = accepted_job(
+        connector_daemon
+            .call(IpcRequest::LocalConnect { job: connect })
+            .await,
+    );
+    connector_daemon
+        .wait_job(&connector_job, |job| job.state == "discovering")
+        .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let started = std::time::Instant::now();
+    connector_daemon
+        .call(IpcRequest::Stop {
+            selector: StopSelectorWire::Job {
+                job: connector_job.clone(),
+            },
+        })
+        .await
+        .expect("stop in-flight mDNS discovery");
+    connector_daemon.wait_job_gone(&connector_job).await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "in-flight mDNS discovery cancellation took {elapsed:?}"
+    );
     connector_daemon.shutdown().await;
 }
 
