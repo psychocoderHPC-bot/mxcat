@@ -17,7 +17,7 @@ pub const BACKENDS_ENABLED: bool = cfg!(feature = "backends");
 #[cfg(feature = "backends")]
 pub mod probe {
     use std::collections::BTreeMap;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -96,14 +96,40 @@ pub mod probe {
         std::env::temp_dir().join(format!("mxcat-feasibility-{}-{nanos}", std::process::id()))
     }
 
-    async fn matrix_probe() -> Result<(PathBuf, String, usize), String> {
-        let sqlite_path = temporary_store_path();
-        std::fs::create_dir_all(&sqlite_path)
-            .map_err(|error| format!("create sqlite probe directory: {error}"))?;
+    fn create_private_store(path: &Path) -> std::io::Result<()> {
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(path)
+    }
 
+    struct TempStore {
+        path: PathBuf,
+    }
+
+    impl TempStore {
+        fn create() -> Result<Self, String> {
+            let path = temporary_store_path();
+            create_private_store(&path)
+                .map_err(|error| format!("create sqlite probe directory: {error}"))?;
+            Ok(Self { path })
+        }
+    }
+
+    impl Drop for TempStore {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    async fn matrix_probe() -> Result<(TempStore, String, usize), String> {
+        let store = TempStore::create()?;
         let client = Client::builder()
             .homeserver_url("https://example.invalid")
-            .sqlite_store(&sqlite_path, None)
+            .sqlite_store(&store.path, None)
             .build()
             .await
             .map_err(|error| format!("build matrix-sdk client: {error}"))?;
@@ -115,7 +141,7 @@ pub mod probe {
         let _encryption = client.encryption();
         drop(client);
 
-        Ok((sqlite_path, homeserver, room_count))
+        Ok((store, homeserver, room_count))
     }
 
     async fn webrtc_probe() -> Result<(usize, bool, String), String> {
@@ -169,11 +195,12 @@ pub mod probe {
 
     /// Compile, link, and initialize both pinned backends without network I/O.
     pub async fn run() -> Result<ProbeReport, String> {
-        let (sqlite_path, homeserver, room_count) = matrix_probe().await?;
+        let (store, homeserver, room_count) = matrix_probe().await?;
         let (data_channel_send_buffer_limit, offer_created, data_channel_id) =
             webrtc_probe().await?;
 
-        let _ = std::fs::remove_dir_all(&sqlite_path);
+        let sqlite_path = store.path.clone();
+        drop(store);
 
         Ok(ProbeReport {
             sqlite_path,
@@ -187,7 +214,7 @@ pub mod probe {
 
     #[cfg(test)]
     mod tests {
-        use super::run;
+        use super::{TempStore, run};
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn links_and_initializes_pinned_backends() {
@@ -196,6 +223,38 @@ pub mod probe {
             assert_eq!(report.room_count, 0);
             assert_eq!(report.data_channel_send_buffer_limit, 128 * 1024);
             assert!(report.offer_created);
+            assert!(
+                !report.sqlite_path.exists(),
+                "temporary sqlite store must be removed after a successful probe"
+            );
+        }
+
+        #[test]
+        fn temporary_store_is_private_and_removed_on_error() {
+            let store = TempStore::create().expect("create temporary store");
+            assert!(store.path.is_dir());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&store.path)
+                    .expect("temporary store metadata")
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o700, "temporary store must be created privately");
+            }
+            let store_path = store.path.clone();
+
+            fn fail_with_store(_store: TempStore) -> Result<(), String> {
+                Err("injected probe failure".to_owned())
+            }
+
+            let outcome = fail_with_store(store);
+            assert!(outcome.is_err());
+            assert!(
+                !store_path.exists(),
+                "temporary sqlite store must be removed on an error path"
+            );
         }
     }
 }

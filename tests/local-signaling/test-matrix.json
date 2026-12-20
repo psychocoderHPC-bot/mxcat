@@ -7,7 +7,8 @@
     "SKIP": "not executed with explicit reason such as missing privilege, tooling, socket, or an unimplemented automated runner harness"
   },
   "reporting": {
-    "required_fields": ["case", "status", "reason", "binary_revision", "binary_revision_tree", "binary_sha256", "binary_off_sha256", "feature_set", "os", "tool_versions"],
+    "required_fields": ["case", "status", "reason", "workspace_revision", "workspace_revision_tree", "binary_revision", "binary_revision_tree", "binary_sha256", "binary_provenance", "binary_off_sha256", "feature_set", "os", "tool_versions"],
+    "provenance_policy": "binary_revision/binary_revision_tree/binary_sha256 are explicit caller-supplied values verified against the workspace and binary bytes; workspace_revision/workspace_revision_tree record the checkout HEAD",
     "artifact_policy": "sanitized JSON only; no private keys, raw SDP, credentials, or user traffic"
   },
   "host_capability_facts": {

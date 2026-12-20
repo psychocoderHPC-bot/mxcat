@@ -87,7 +87,19 @@ def scan_directory(root: Path, markers: dict[str, Any]) -> tuple[list[dict[str, 
     if not root.exists():
         findings.append({"path": str(root), "category": "missing_scan_root"})
         return findings, scanned
-    for dirpath, dirnames, filenames in os.walk(root):
+    if not root.is_dir():
+        findings.append({"path": str(root), "category": "not_a_directory"})
+        return findings, scanned
+
+    def on_walk_error(exc: OSError) -> None:
+        bad_path = getattr(exc, "filename", None) or str(root)
+        try:
+            rel_bad = str(Path(bad_path).relative_to(root))
+        except ValueError:
+            rel_bad = str(bad_path)
+        findings.append({"path": rel_bad, "category": "unreadable_directory"})
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=on_walk_error):
         dirnames.sort()
         for filename in sorted(filenames):
             path = Path(dirpath) / filename
@@ -255,7 +267,50 @@ def self_test(markers: dict[str, Any], vectors: dict[str, Any], root: Path) -> t
                 "unexpected_findings": unexpected_hits,
             }
         )
-    return all(item["status"] == "PASS" for item in findings), findings
+
+        file_root = base / "not-a-directory.txt"
+        file_root.write_text("plain file, not a scan root\n", encoding="utf-8")
+        file_findings, file_scanned = scan_directory(file_root, markers)
+        file_categories = {item["category"] for item in file_findings}
+        findings.append(
+            {
+                "case": "file-root-rejected",
+                "status": "PASS"
+                if "not_a_directory" in file_categories and file_scanned == 0
+                else "FAIL",
+                "detected_categories": sorted(file_categories),
+            }
+        )
+
+        unreadable = base / "unreadable-root"
+        closed = unreadable / "closed"
+        closed.mkdir(parents=True, mode=0o700)
+        (closed / "hidden.log").write_text("synthetic hidden artifact\n", encoding="utf-8")
+        os.chmod(closed, 0)
+        try:
+            if os.geteuid() == 0:
+                findings.append(
+                    {
+                        "case": "unreadable-directory-finding",
+                        "status": "SKIP",
+                        "reason": "running as root; directory permissions cannot force a walk error",
+                    }
+                )
+            else:
+                unreadable_findings, _ = scan_directory(unreadable, markers)
+                unreadable_categories = {item["category"] for item in unreadable_findings}
+                findings.append(
+                    {
+                        "case": "unreadable-directory-finding",
+                        "status": "PASS"
+                        if "unreadable_directory" in unreadable_categories
+                        else "FAIL",
+                        "detected_categories": sorted(unreadable_categories),
+                    }
+                )
+        finally:
+            os.chmod(closed, 0o700)
+    return all(item["status"] != "FAIL" for item in findings), findings
 
 
 def main() -> int:

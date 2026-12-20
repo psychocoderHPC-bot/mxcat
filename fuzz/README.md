@@ -27,7 +27,10 @@ payload, field, and frame limits.
 `corpus/<target>/` contains original MPL-2.0 seed inputs copied from the
 committed `crates/mxcat-protocol/fixtures` valid service/enrollment JSON
 fixtures and the byte values in the valid frame trace. No upstream example,
-real account, secret, or private identifier is included.
+real account, secret, or private identifier is included. `tests/fuzz_corpus_selftest.py`
+checks that every registered `VALID_MESSAGE_FIXTURES` and
+`VALID_ENROLLMENT_FIXTURES` entry has a matching JSON corpus seed; the CI
+fuzz job runs it before fuzzing.
 
 ## Local commands
 

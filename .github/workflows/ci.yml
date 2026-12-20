@@ -55,6 +55,8 @@ jobs:
           fi
       - name: Build release binary
         run: cargo build --release --locked -p mxcat-cli --bin mxcat
+      - name: Run release packaging target validation self-test
+        run: bash tests/scripts/package-release-selftest.sh
 
   minimum-rust:
     name: Minimum supported Rust (1.96.0)
@@ -161,6 +163,8 @@ jobs:
       - name: Install pinned cargo-fuzz
         # Explicit +nightly overrides rust-toolchain.toml channel = stable.
         run: cargo +nightly install cargo-fuzz --version 0.13.2 --locked
+      - name: Check fuzz seed corpus against valid fixtures
+        run: python3 tests/fuzz_corpus_selftest.py
       - name: Check fuzz harness formatting
         run: cargo +nightly fmt --manifest-path fuzz/Cargo.toml -- --check
       - name: Check fuzz harness manifest
@@ -183,6 +187,8 @@ jobs:
       - name: Check documentation
         # Also validates local Markdown links and heading anchors.
         run: bash scripts/check-docs.sh
+      - name: Run check-docs self-test
+        run: bash tests/scripts/check_docs_selftest.sh
       - name: Check Markdown links with lychee
         run: |
           curl -fsSL -o "$RUNNER_TEMP/lychee.tar.gz" \
@@ -439,6 +445,9 @@ jobs:
         run: |
           bash scripts/local-signaling-matrix.sh --suite loopback \
             --bin target/debug/mxcat --require-cli \
+            --binary-revision "$(git rev-parse HEAD)" \
+            --binary-tree "$(git rev-parse 'HEAD^{tree}')" \
+            --binary-sha256 "$(sha256sum target/debug/mxcat | awk '{print $1}')" \
             --feature-set "local-signaling" \
             --out "$RUNNER_TEMP/local-signaling-on.json"
       - name: Record local signaling summary
@@ -486,6 +495,9 @@ jobs:
           cargo build -p mxcat-cli --features local-signaling --locked --offline --bin mxcat
           bash scripts/local-signaling-matrix.sh --suite mdns \
             --bin target/debug/mxcat --require-cli \
+            --binary-revision "$(git rev-parse HEAD)" \
+            --binary-tree "$(git rev-parse 'HEAD^{tree}')" \
+            --binary-sha256 "$(sha256sum target/debug/mxcat | awk '{print $1}')" \
             --feature-set "local-signaling+mdns" \
             --out "$RUNNER_TEMP/local-signaling-mdns.json"
       - name: Record mDNS preflight and summary
@@ -533,6 +545,9 @@ jobs:
           fi
           if [ -x target/debug/mxcat ]; then
             args+=(--bin target/debug/mxcat)
+            args+=(--binary-revision "$(git rev-parse HEAD)")
+            args+=(--binary-tree "$(git rev-parse 'HEAD^{tree}')")
+            args+=(--binary-sha256 "$(sha256sum target/debug/mxcat | awk '{print $1}')")
           fi
           bash scripts/local-signaling-matrix.sh "${args[@]}"
           python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); print("Local signaling Runbook B:", d["summary"])' \
@@ -576,6 +591,9 @@ jobs:
           fi
           if [ -x target/debug/mxcat ]; then
             args+=(--bin target/debug/mxcat)
+            args+=(--binary-revision "$(git rev-parse HEAD)")
+            args+=(--binary-tree "$(git rev-parse 'HEAD^{tree}')")
+            args+=(--binary-sha256 "$(sha256sum target/debug/mxcat | awk '{print $1}')")
           fi
           bash scripts/local-signaling-matrix.sh "${args[@]}"
           python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); print("Local signaling Runbook C:", d["summary"])' \
@@ -815,6 +833,8 @@ jobs:
           tests/2fa/policy_fixture_selftest.py --out "$RUNNER_TEMP/2fa-artifacts/policy-fixture.json"
           tests/2fa/runbook_fixture_selftest.py --out "$RUNNER_TEMP/2fa-artifacts/runbook-fixture.json"
           tests/2fa/provenance_selftest.py --out "$RUNNER_TEMP/2fa-artifacts/provenance-fixture.json"
+          tests/2fa/cleanup_fixtures_selftest.py --out "$RUNNER_TEMP/2fa-artifacts/cleanup-fixture.json"
+          tests/2fa/cli_surface_selftest.py --out "$RUNNER_TEMP/2fa-artifacts/cli-surface-fixture.json"
           tests/2fa/leak-scan.py --self-test --repo-check \
             --out "$RUNNER_TEMP/2fa-artifacts/leak-scan.json"
           scripts/2fa-matrix.sh --suite leak \

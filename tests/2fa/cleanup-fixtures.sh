@@ -9,7 +9,7 @@
 set -euo pipefail
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-repo_root="$(cd -- "$script_dir/../.." && pwd)"
+repo_root="$(cd -- "$script_dir/../.." && pwd -P)"
 
 usage() {
   cat <<'EOF'
@@ -63,8 +63,15 @@ case "$resolved/" in
     exit 2
     ;;
 esac
-if [ -L "$resolved/.mxcat-2fa-disposable-fixture" ] || [ ! -f "$resolved/.mxcat-2fa-disposable-fixture" ]; then
+marker="$resolved/.mxcat-2fa-disposable-fixture"
+if [ -L "$marker" ] || [ ! -f "$marker" ]; then
   echo "cleanup-fixtures: missing disposable-fixture marker; refusing deletion" >&2
+  exit 2
+fi
+first_line=""
+IFS= read -r first_line <"$marker" || true
+if [ "$first_line" != "mxcat 2fa disposable synthetic fixture" ]; then
+  echo "cleanup-fixtures: unrecognized disposable-fixture marker; refusing deletion" >&2
   exit 2
 fi
 rm -rf -- "$resolved"

@@ -59,7 +59,7 @@ scripts/package-release.sh --version 0.1.0 --source-ref HEAD --allow-untagged --
 
 Other options:
 
-- `--target TRIPLE` selects the Linux target (default `x86_64-unknown-linux-gnu`).
+- `--target TRIPLE` selects the Linux target (default `x86_64-unknown-linux-gnu`). Only `x86_64` or `aarch64` triples matching `<arch>-<vendor>-linux-gnu` or `<arch>-<vendor>-linux-musl` are accepted; malformed or non-Linux targets fail before artifacts are created.
 - `--runner COMMAND` runs the target binary through an emulator or compatibility runner for the `--version` and `--help` checks, for example `--runner "qemu-aarch64-static -L /usr/aarch64-linux-gnu"`. Commands are split on whitespace without shell evaluation.
 - `--allow-dirty` permits a dirty worktree for local preparation; archives still use the committed source ref, while build, man page, and notices use the worktree. Do not use this option for a release.
 - `--dry-run` validates arguments, source ref, version, and binary choice and prints the plan without building or writing files.

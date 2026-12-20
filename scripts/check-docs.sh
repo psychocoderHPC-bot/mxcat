@@ -59,10 +59,13 @@ for name in required_files:
     if not (root / name).is_file():
         fail(f"missing required documentation file: {name}")
 
+def is_excluded_source(path: Path) -> bool:
+    relative_parts = path.relative_to(root).parts
+    return ".git" in relative_parts or "target" in relative_parts
+
+
 markdown_files = sorted(
-    p
-    for p in root.rglob("*.md")
-    if ".git" not in p.parts and "target" not in p.parts
+    p for p in root.rglob("*.md") if p.is_file() and not is_excluded_source(p)
 )
 metadata_files = sorted(
     set(markdown_files)
@@ -245,28 +248,57 @@ if design_path is not None:
 else:
     notes.append("design document not available; skipped canonical command cross-check")
 
-# CLI verb contract checks in fenced code blocks.
-allowed_verbs = {
-    "login",
-    "devices",
-    "trust",
-    "revoke",
-    "discover",
-    "listen",
-    "connect",
-    "status",
-    "stop",
-    "daemon",
-    "logout",
-    "doctor",
-    "completions",
-    "approver",
-    "request-access",
-    "approvals",
-    "approve",
-    "deny",
+# CLI verb contract checks in fenced code blocks, derived from the clap model.
+args_model_path = root / "crates" / "mxcat-cli" / "src" / "args.rs"
+if not args_model_path.is_file():
+    fail(f"missing CLI argument model: {rel(args_model_path)}")
+    args_model_text = ""
+else:
+    args_model_text = args_model_path.read_text(encoding="utf-8")
+
+
+def derive_enum_verbs(enum_name: str) -> set[str]:
+    match = re.search(
+        r"pub enum " + re.escape(enum_name) + r"\s*\{(.*?)\n\}", args_model_text, re.S
+    )
+    if not match:
+        return set()
+    verbs: set[str] = set()
+    pending_name: str | None = None
+    for line in match.group(1).splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("//"):
+            continue
+        if stripped.startswith("#[command(name"):
+            name_match = re.search(r'name\s*=\s*"([^"]+)"', stripped)
+            if name_match:
+                pending_name = name_match.group(1)
+            continue
+        if stripped.startswith("#"):
+            continue
+        variant_match = re.match(r"([A-Z][A-Za-z0-9]*)\s*(?:\(|,|$)", stripped)
+        if not variant_match:
+            continue
+        variant = variant_match.group(1)
+        if pending_name is not None:
+            name = pending_name
+            pending_name = None
+        else:
+            name = re.sub(r"(?<!^)(?=[A-Z])", "-", variant).lower()
+        verbs.add(name)
+    return verbs
+
+
+allowed_verbs = derive_enum_verbs("ActionCommand")
+if not allowed_verbs:
+    fail("could not derive mxcat CLI verbs from ActionCommand in crates/mxcat-cli/src/args.rs")
+subcommand_verbs = {
+    "approver": derive_enum_verbs("ApproverCommand"),
+    "2fa": derive_enum_verbs("TwofaCommand"),
 }
-approver_subverbs = {"add", "list", "remove"}
+for command_name, derived in subcommand_verbs.items():
+    if not derived:
+        fail(f"could not derive {command_name} subcommands from crates/mxcat-cli/src/args.rs")
 global_value_opts = {"-c", "--config", "--profile", "--log-level", "--log-file"}
 shell_fence_langs = {"bash", "sh", "shell", "console"}
 
@@ -313,11 +345,11 @@ for path in markdown_files:
             for verb, rest in extract_mxcat_invocations(line):
                 if verb not in allowed_verbs:
                     fail(f"{rel(path)}:{line_no}: unknown mxcat command verb {verb!r}")
-                elif verb == "approver" and rest:
+                elif verb in subcommand_verbs:
                     sub = next((t for t in rest if not t.startswith("-")), None)
-                    if sub not in approver_subverbs:
+                    if sub is not None and sub not in subcommand_verbs[verb]:
                         fail(
-                            f"{rel(path)}:{line_no}: unknown approver subcommand {sub!r}"
+                            f"{rel(path)}:{line_no}: unknown {verb} subcommand {sub!r}"
                         )
 
 # Reject draft markers and unverified release-claim markers.
