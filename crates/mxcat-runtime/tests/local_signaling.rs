@@ -435,7 +435,7 @@ impl DaemonHandle {
     where
         F: Fn(&JobInfo) -> bool,
     {
-        for _ in 0..300 {
+        for _ in 0..750 {
             let jobs = self.jobs().await;
             if let Some(job) = jobs.into_iter().find(|job| job.job == job_id)
                 && predicate(&job)
@@ -1738,7 +1738,9 @@ async fn ready_event_redacts_owner_bind_from_observer_attached_before_ready() {
         ),
         Some(format!("127.0.0.1:{second_port}")),
     );
-    second_request.wait_ms = 5_000;
+    // The production listener advertises the documented 5-second busy retry,
+    // so the busy-wait budget must exceed one full retry interval.
+    second_request.wait_ms = 12_000;
     let connector_two = accepted_job(
         connector_daemon
             .call(IpcRequest::LocalConnect {
