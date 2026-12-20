@@ -851,6 +851,135 @@ timeout_seconds = 2
 }
 
 #[test]
+fn relay_only_uses_effective_turn_policy_after_resolution() {
+    let invocation = parse(&["listen", "foo", "-p", "4096", "--relay-only"]);
+    let temp = TempDir::new();
+    let config = temp.write_config("[ice]\nturn = \"matrix\"\n");
+
+    let from_toml = resolve(&invocation, &[(ENV_CONFIG, path_str(&config))]);
+    assert_eq!(from_toml.settings.ice.turn, TurnMode::Matrix);
+    assert!(from_toml.settings.ice.relay_only);
+    assert!(from_toml.settings.ice.stun.is_empty());
+    assert!(!from_toml.settings.ice.turn_explicit);
+
+    let from_env = resolve(&invocation, &[(ENV_TURN, "matrix")]);
+    assert_eq!(from_env.settings.ice.turn, TurnMode::Matrix);
+    assert!(from_env.settings.ice.relay_only);
+    assert!(from_env.settings.ice.stun.is_empty());
+
+    let connect = parse(&["connect", "foo", "-p", "8080", "--relay-only"]);
+    let connect_env = resolve(&connect, &[(ENV_TURN, "matrix")]);
+    assert_eq!(connect_env.settings.ice.turn, TurnMode::Matrix);
+    assert!(connect_env.settings.ice.relay_only);
+
+    let error = resolve_err(&invocation, &[]);
+    assert_eq!(error.code(), INVALID_SETTINGS);
+    let error = resolve_err(
+        &invocation,
+        &[(ENV_CONFIG, path_str(&config)), (ENV_TURN, "off")],
+    );
+    assert_eq!(error.code(), INVALID_SETTINGS);
+}
+
+#[test]
+fn one_sided_cli_timer_overrides_validate_after_resolution() {
+    let temp = TempDir::new();
+    let heartbeat_cli = parse(&["listen", "foo", "-p", "4096", "--heartbeat", "50s"]);
+    let long_timeout = temp.write_config("[session]\ntimeout_seconds = 200\n");
+    let resolved = resolve(&heartbeat_cli, &[(ENV_CONFIG, path_str(&long_timeout))]);
+    assert_eq!(resolved.settings.heartbeat.as_millis(), 50_000);
+    assert_eq!(resolved.settings.timeout.as_millis(), 200_000);
+    match resolved.effective_action() {
+        Action::Listen(job) => {
+            assert_eq!(job.heartbeat.as_millis(), 50_000);
+            assert_eq!(job.timeout.as_millis(), 200_000);
+            assert!(job.heartbeat_explicit);
+            assert!(!job.timeout_explicit);
+        }
+        other => panic!("unexpected action {other:?}"),
+    }
+    let env_resolved = resolve(&heartbeat_cli, &[(ENV_TIMEOUT, "200s")]);
+    assert_eq!(env_resolved.settings.heartbeat.as_millis(), 50_000);
+    assert_eq!(env_resolved.settings.timeout.as_millis(), 200_000);
+
+    let short_timeout = temp.write_config("[session]\ntimeout_seconds = 149\n");
+    let error = resolve_err(&heartbeat_cli, &[(ENV_CONFIG, path_str(&short_timeout))]);
+    assert_eq!(error.code(), INVALID_SETTINGS);
+
+    let timeout_cli = parse(&["listen", "foo", "-p", "4096", "--timeout", "40s"]);
+    let short_heartbeat = temp.write_config("[session]\nheartbeat_seconds = 10\n");
+    let resolved = resolve(&timeout_cli, &[(ENV_CONFIG, path_str(&short_heartbeat))]);
+    assert_eq!(resolved.settings.heartbeat.as_millis(), 10_000);
+    assert_eq!(resolved.settings.timeout.as_millis(), 40_000);
+    let long_heartbeat = temp.write_config("[session]\nheartbeat_seconds = 20\n");
+    let error = resolve_err(&timeout_cli, &[(ENV_CONFIG, path_str(&long_heartbeat))]);
+    assert_eq!(error.code(), INVALID_SETTINGS);
+
+    let error = resolve_err(&heartbeat_cli, &[]);
+    assert_eq!(error.code(), INVALID_SETTINGS);
+    let error = resolve_err(&timeout_cli, &[]);
+    assert_eq!(error.code(), INVALID_SETTINGS);
+}
+
+#[test]
+fn default_config_path_handles_empty_and_relative_xdg_bases() {
+    let invocation = parse(&["status"]);
+    let home = TempDir::new();
+    let expected = home.write_named(
+        ".config/mxcat/config.toml",
+        "[session]\nheartbeat_seconds = 13\ntimeout_seconds = 39\n",
+    );
+    let loaded = resolve(
+        &invocation,
+        &[("HOME", path_str(home.path())), ("XDG_CONFIG_HOME", "")],
+    );
+    assert!(loaded.settings.config_loaded);
+    assert_eq!(loaded.settings.config_path, Some(expected));
+    assert_eq!(loaded.settings.heartbeat.as_millis(), 13_000);
+
+    for (pairs, key) in [
+        (
+            vec![
+                ("HOME", path_str(home.path())),
+                ("XDG_CONFIG_HOME", "relative/config"),
+            ],
+            "XDG_CONFIG_HOME",
+        ),
+        (vec![("HOME", "relative/home")], "HOME"),
+    ] {
+        let error = resolve_err(&invocation, &pairs);
+        assert_eq!(error.code(), ENV_INVALID, "key {key}");
+        assert!(error.message().contains(key), "{key}: {error}");
+    }
+}
+
+#[test]
+fn malformed_toml_errors_do_not_echo_source_lines() {
+    let temp = TempDir::new();
+    let invocation = parse(&["status"]);
+    let marker = "SYNTHETIC_SECRET_TOKEN_7f3a";
+    for contents in [
+        format!("[ice]\nturn = \"{marker}\n"),
+        format!("[login]\ndevice_name = \"{marker}\n"),
+    ] {
+        let path = temp.write_named("malformed-secret.toml", &contents);
+        let error = resolve_err(&invocation, &[(ENV_CONFIG, path_str(&path))]);
+        assert_eq!(error.code(), CONFIG_INVALID);
+        assert!(
+            !error.message().contains(marker),
+            "source marker leaked: {error}"
+        );
+        assert!(
+            !error.to_string().contains(marker),
+            "source marker leaked: {error}"
+        );
+        assert!(error.message().contains("line "), "{error}");
+        assert!(error.message().contains("column "), "{error}");
+        assert!(error.message().contains("byte span "), "{error}");
+    }
+}
+
+#[test]
 fn secrets_are_never_read_from_environment() {
     let invocation = parse(&["listen", "foo", "-p", "4096"]);
     let secret = "super-secret-value-123";
