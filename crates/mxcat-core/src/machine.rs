@@ -2370,6 +2370,8 @@ impl SessionMachine {
                             && now < *deadline
                             && (reason == ReserveRefusal::StaleInstance
                                 || offer.generation() == generation)
+                            && offer.peer().device_id() == peer.device_id()
+                            && offer.peer().key_fingerprint() == peer.key_fingerprint()
                     )
             })
             .map(|attempt| attempt.attempt_id.clone())
@@ -2521,7 +2523,8 @@ impl SessionMachine {
                         } if *current == request_id
                                 && now < *deadline
                                 && offer.generation() == generation
-                                && offer.device_id() == peer.device_id()
+                                && offer.peer().device_id() == peer.device_id()
+                                && offer.peer().key_fingerprint() == peer.key_fingerprint()
                     )
             })
             .map(|attempt| attempt.attempt_id.clone())
@@ -2753,6 +2756,7 @@ impl SessionMachine {
             return Vec::new();
         }
         if peer.device_id() != reserved_peer.device_id()
+            || peer.key_fingerprint() != reserved_peer.key_fingerprint()
             || !peer.is_verified()
             || !peer.is_approved()
         {

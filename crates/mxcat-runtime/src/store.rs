@@ -34,6 +34,12 @@ pub const DEFAULT_PROFILE: &str = "default";
 pub const MAX_PROFILE_NAME_LEN: usize = 63;
 /// State schema version understood by this runtime.
 pub const STATE_SCHEMA_VERSION: u32 = 1;
+/// Approval metadata schema version. Version 1 stored only the 48-bit short
+/// display fingerprint, which is not an authorization binding; version 1
+/// approval files are discarded fail-closed on load and require fresh local
+/// trust/re-approval. New records persist version 2 with full SHA-256 key
+/// fingerprints.
+pub const APPROVALS_SCHEMA_VERSION: u32 = 2;
 /// Credential record schema version. Version 1 records without SDK OAuth
 /// state remain readable for migration; new records persist version 2.
 pub const CREDENTIALS_SCHEMA_VERSION: u32 = 2;
@@ -813,7 +819,7 @@ impl EnrollmentReplayState {
 pub struct EnrollmentReplayRecord {
     /// Authenticated sender device identifier.
     pub sender_device: String,
-    /// Short fingerprint of the authenticated sender key binding.
+    /// Full SHA-256 fingerprint of the authenticated sender key binding.
     pub sender_key_fingerprint: String,
     /// Logical enrollment message identifier (128-bit lowercase hex).
     pub message_id: String,
@@ -1081,7 +1087,9 @@ impl StoredCredentials {
 pub struct ApprovedDevice {
     /// Peer Matrix device identifier.
     pub device_id: String,
-    /// Pinned fingerprint or verified key identifier.
+    /// Full SHA-256 fingerprint (64 lowercase hex characters) of the pinned
+    /// verified peer device key. The short display fingerprint is never stored
+    /// or compared as an authorization binding.
     pub key_fingerprint: String,
     /// Optional approver device provenance for delegated enrollment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1096,7 +1104,8 @@ pub struct ApprovedDevice {
 pub struct ApproverRecord {
     /// Approver device identifier.
     pub device_id: String,
-    /// Pinned approver key fingerprint.
+    /// Full SHA-256 fingerprint (64 lowercase hex characters) of the pinned
+    /// verified approver device key.
     pub key_fingerprint: String,
     /// Granted wall time in milliseconds.
     pub granted_at_ms: u64,
@@ -1118,22 +1127,26 @@ impl ApprovalState {
     /// Empty schema-versioned state.
     pub fn empty() -> Self {
         Self {
-            schema_version: STATE_SCHEMA_VERSION,
+            schema_version: APPROVALS_SCHEMA_VERSION,
             approved_devices: Vec::new(),
             approvers: Vec::new(),
         }
     }
 
-    /// Validate schema and unique identifiers.
+    /// Validate schema, full SHA-256 key bindings and unique identifiers.
     pub fn validate(&self) -> Result<(), StoreError> {
-        if self.schema_version != STATE_SCHEMA_VERSION {
+        if self.schema_version != APPROVALS_SCHEMA_VERSION {
             return Err(StoreError::UnsupportedSchema(self.schema_version));
         }
         let mut seen = std::collections::BTreeSet::new();
         for device in &self.approved_devices {
             if device.device_id.is_empty()
                 || device.device_id.len() > 255
-                || device.key_fingerprint.is_empty()
+                || !is_full_sha256_fingerprint(&device.key_fingerprint)
+                || device
+                    .delegated_by
+                    .as_ref()
+                    .is_some_and(|id| id.is_empty() || id.len() > 255)
                 || !seen.insert(device.device_id.as_str())
             {
                 return Err(StoreError::InvalidMetadata("approved device"));
@@ -1143,7 +1156,7 @@ impl ApprovalState {
         for approver in &self.approvers {
             if approver.device_id.is_empty()
                 || approver.device_id.len() > 255
-                || approver.key_fingerprint.is_empty()
+                || !is_full_sha256_fingerprint(&approver.key_fingerprint)
                 || !approvers.insert(approver.device_id.as_str())
             {
                 return Err(StoreError::InvalidMetadata("approver"));
@@ -1151,6 +1164,13 @@ impl ApprovalState {
         }
         Ok(())
     }
+}
+
+fn is_full_sha256_fingerprint(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 impl Default for ApprovalState {
@@ -2060,6 +2080,16 @@ impl StateStore for ProfileStateStore {
         let Some(state) = self.read_json::<ApprovalState>(&self.approvals_path())? else {
             return Ok(ApprovalState::empty());
         };
+        if state.schema_version == STATE_SCHEMA_VERSION {
+            // Earlier records contained only the 48-bit short display
+            // fingerprint. It cannot serve as an exact key binding, so fail
+            // closed by discarding all legacy approvals/approvers and require
+            // fresh local trust and re-approval.
+            tracing::warn!(
+                "discarding legacy short-fingerprint approval records; local trust must be re-established"
+            );
+            return Ok(ApprovalState::empty());
+        }
         state.validate()?;
         Ok(state)
     }

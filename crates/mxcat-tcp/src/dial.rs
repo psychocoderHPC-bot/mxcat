@@ -536,10 +536,10 @@ mod tests {
         let generation = Generation::new(1).expect("generation");
         let session_id = SessionId::from_bytes([1; 16]);
         let device = DeviceId::new("device-a").expect("device id");
-        let mut policy = ListenerPolicy::device_v1();
-        policy.approve_peer(device.clone());
-        let mut authorizer = DeviceV1Authorizer::new(policy).expect("authorizer");
         let peer = VerifiedPeer::trusted(device, "sha256:0123456789abcdef").expect("peer");
+        let mut policy = ListenerPolicy::device_v1();
+        policy.approve_peer(peer.device_id().clone(), peer.key_fingerprint());
+        let mut authorizer = DeviceV1Authorizer::new(policy).expect("authorizer");
         let context = VerifiedSessionContext::new(
             session_id.clone(),
             generation,

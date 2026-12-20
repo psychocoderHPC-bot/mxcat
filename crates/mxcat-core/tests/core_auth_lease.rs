@@ -40,8 +40,10 @@ fn device_id(name: &str) -> DeviceId {
     DeviceId::new(name).expect("valid device id")
 }
 
+const TRUSTED_KEY: &str = "sha256:0123456789abcdef";
+
 fn trusted_peer(name: &str) -> VerifiedPeer {
-    VerifiedPeer::trusted(device_id(name), "sha256:0123456789abcdef").expect("valid peer")
+    VerifiedPeer::trusted(device_id(name), TRUSTED_KEY).expect("valid peer")
 }
 
 fn trusted_context(
@@ -61,7 +63,7 @@ fn trusted_context(
 
 fn authorizer_for(name: &str) -> DeviceV1Authorizer {
     let mut policy = ListenerPolicy::device_v1();
-    policy.approve_peer(device_id(name));
+    policy.approve_peer(device_id(name), TRUSTED_KEY);
     DeviceV1Authorizer::new(policy).expect("valid policy")
 }
 
@@ -923,8 +925,8 @@ fn auth_device_v1_denies_untrusted_contexts_and_revocation() {
     assert!(cap.is_live());
     let mut second_peer_authorizer = {
         let mut policy = ListenerPolicy::device_v1();
-        policy.approve_peer(device_id("HOME_ID"));
-        policy.approve_peer(device_id("WORK_ID"));
+        policy.approve_peer(device_id("HOME_ID"), TRUSTED_KEY);
+        policy.approve_peer(device_id("WORK_ID"), TRUSTED_KEY);
         DeviceV1Authorizer::new(policy).unwrap()
     };
     let first =

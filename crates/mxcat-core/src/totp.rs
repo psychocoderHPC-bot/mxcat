@@ -445,7 +445,7 @@ pub struct TotpListenerPolicy {
     schema_version: u32,
     required_method: AuthorizationMethod,
     binding: TotpBinding,
-    approved_peers: BTreeSet<DeviceId>,
+    approved_peers: BTreeMap<DeviceId, BTreeSet<String>>,
     pending_decision_timeout: DurationMs,
     max_attempts: u8,
 }
@@ -457,7 +457,7 @@ impl TotpListenerPolicy {
             schema_version: TOTP_POLICY_SCHEMA_VERSION,
             required_method: AuthorizationMethod::TotpV1,
             binding,
-            approved_peers: BTreeSet::new(),
+            approved_peers: BTreeMap::new(),
             pending_decision_timeout: TOTP_AUTHORIZATION_TIMEOUT,
             max_attempts: TOTP_MAX_ATTEMPTS_PER_SESSION,
         };
@@ -465,28 +465,41 @@ impl TotpListenerPolicy {
         Ok(policy)
     }
 
-    /// Replace the explicitly approved peer set.
-    pub fn with_approved_peers<I>(mut self, approved_peers: I) -> Self
+    /// Replace the explicitly approved peer set with exact `(device, full key
+    /// fingerprint)` bindings.
+    pub fn with_approved_peers<I, F>(mut self, approved_peers: I) -> Self
     where
-        I: IntoIterator<Item = DeviceId>,
+        I: IntoIterator<Item = (DeviceId, F)>,
+        F: Into<String>,
     {
-        self.approved_peers = approved_peers.into_iter().collect();
+        self.approved_peers.clear();
+        for (device_id, fingerprint) in approved_peers {
+            self.approve_peer(device_id, fingerprint);
+        }
         self
     }
 
-    /// Explicitly approve one verified device.
-    pub fn approve_peer(&mut self, device_id: DeviceId) {
-        self.approved_peers.insert(device_id);
+    /// Explicitly approve one device and its exact full key fingerprint.
+    pub fn approve_peer(&mut self, device_id: DeviceId, key_fingerprint: impl Into<String>) {
+        self.approved_peers
+            .entry(device_id)
+            .or_default()
+            .insert(key_fingerprint.into());
     }
 
-    /// Revoke explicit local approval for a peer.
+    /// Revoke explicit local approval for a peer and every key bound to it.
     pub fn revoke_peer(&mut self, device_id: &DeviceId) -> bool {
-        self.approved_peers.remove(device_id)
+        self.approved_peers.remove(device_id).is_some()
     }
 
-    /// Whether a peer is explicitly approved in local policy state.
-    pub fn is_peer_approved(&self, device_id: &DeviceId) -> bool {
-        self.approved_peers.contains(device_id)
+    /// Whether `(device_id, key_fingerprint)` is explicitly approved in local
+    /// policy state.
+    pub fn is_peer_approved(&self, device_id: &DeviceId, key_fingerprint: &str) -> bool {
+        !key_fingerprint.is_empty()
+            && self
+                .approved_peers
+                .get(device_id)
+                .is_some_and(|keys| keys.contains(key_fingerprint))
     }
 
     /// Policy schema version.
@@ -558,6 +571,17 @@ impl TotpListenerPolicy {
             return Err(CoreError::invalid_spec(
                 "TOTP session attempts must be between 1 and 3",
             ));
+        }
+        for (device_id, keys) in &self.approved_peers {
+            device_id.validate()?;
+            if keys.is_empty() {
+                return Err(CoreError::invalid_spec(
+                    "approved TOTP peer requires an exact key binding",
+                ));
+            }
+            for fingerprint in keys {
+                validate_token(fingerprint, "peer key binding", 512)?;
+            }
         }
         Ok(())
     }
@@ -1319,9 +1343,9 @@ impl TotpAuthorizer {
         self.policy.factor_generation()
     }
 
-    /// Approve a peer in local policy state.
-    pub fn approve_peer(&mut self, device_id: DeviceId) {
-        self.policy.approve_peer(device_id);
+    /// Approve a peer and exact key binding in local policy state.
+    pub fn approve_peer(&mut self, device_id: DeviceId, key_fingerprint: impl Into<String>) {
+        self.policy.approve_peer(device_id, key_fingerprint);
     }
 
     /// Begin authorization for one bound session and issue the first challenge.
@@ -1363,7 +1387,10 @@ impl TotpAuthorizer {
                 return Err(denied(DenialCode::UnknownPeer));
             }
         }
-        if !self.policy.is_peer_approved(peer.device_id()) {
+        if !self
+            .policy
+            .is_peer_approved(peer.device_id(), peer.key_fingerprint())
+        {
             return Err(denied(DenialCode::UnknownPeer));
         }
         if self.policy.binding().service() != &service {
@@ -1600,7 +1627,10 @@ impl TotpAuthorizer {
         {
             return Err(TotpRecheckFailure::PolicyChanged);
         }
-        if !self.policy.is_peer_approved(binding.peer_device()) {
+        if !self
+            .policy
+            .is_peer_approved(binding.peer_device(), binding.peer_key_fingerprint())
+        {
             return Err(TotpRecheckFailure::PeerUntrusted);
         }
         Ok(())
@@ -2316,7 +2346,7 @@ pub fn peer_satisfies_totp_policy(
     if !peer.is_approved() {
         return Err(denied(DenialCode::UnapprovedPeer));
     }
-    if !policy.is_peer_approved(peer.device_id()) {
+    if !policy.is_peer_approved(peer.device_id(), peer.key_fingerprint()) {
         return Err(denied(DenialCode::UnknownPeer));
     }
     Ok(())

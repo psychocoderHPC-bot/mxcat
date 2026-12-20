@@ -202,7 +202,7 @@ pub fn classify_authorizing_control(message_type: &str) -> CoreResult<Authorizin
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListenerPolicy {
     required_method: AuthorizationMethod,
-    approved_peers: BTreeSet<DeviceId>,
+    approved_peers: BTreeMap<DeviceId, BTreeSet<String>>,
     pending_decision_timeout: DurationMs,
     totp_binding: Option<TotpBinding>,
 }
@@ -212,19 +212,24 @@ impl ListenerPolicy {
     pub fn device_v1() -> Self {
         Self {
             required_method: AuthorizationMethod::DeviceV1,
-            approved_peers: BTreeSet::new(),
+            approved_peers: BTreeMap::new(),
             pending_decision_timeout: crate::model::DEFAULT_PENDING_DECISION_TIMEOUT,
             totp_binding: None,
         }
     }
 
-    /// Create the v1 policy with explicit pre-approved peers.
-    pub fn device_v1_with_peers<I>(approved_peers: I) -> Self
+    /// Create the v1 policy with explicit pre-approved `(device, full key
+    /// fingerprint)` bindings. A device ID without its exact key binding is
+    /// never approved.
+    pub fn device_v1_with_peers<I, F>(approved_peers: I) -> Self
     where
-        I: IntoIterator<Item = DeviceId>,
+        I: IntoIterator<Item = (DeviceId, F)>,
+        F: Into<String>,
     {
         let mut policy = Self::device_v1();
-        policy.approved_peers.extend(approved_peers);
+        for (device_id, fingerprint) in approved_peers {
+            policy.approve_peer(device_id, fingerprint);
+        }
         policy
     }
 
@@ -254,7 +259,7 @@ impl ListenerPolicy {
         }
         let policy = Self {
             required_method,
-            approved_peers: BTreeSet::new(),
+            approved_peers: BTreeMap::new(),
             pending_decision_timeout: crate::model::DEFAULT_PENDING_DECISION_TIMEOUT,
             totp_binding: None,
         };
@@ -266,7 +271,7 @@ impl ListenerPolicy {
     pub fn totp_v1(binding: TotpBinding) -> CoreResult<Self> {
         let policy = Self {
             required_method: AuthorizationMethod::TotpV1,
-            approved_peers: BTreeSet::new(),
+            approved_peers: BTreeMap::new(),
             pending_decision_timeout: TOTP_AUTHORIZATION_TIMEOUT,
             totp_binding: Some(binding),
         };
@@ -274,12 +279,17 @@ impl ListenerPolicy {
         Ok(policy)
     }
 
-    /// Replace the approved peer set.
-    pub fn with_approved_peers<I>(mut self, approved_peers: I) -> Self
+    /// Replace the approved peer set with exact `(device, full key
+    /// fingerprint)` bindings.
+    pub fn with_approved_peers<I, F>(mut self, approved_peers: I) -> Self
     where
-        I: IntoIterator<Item = DeviceId>,
+        I: IntoIterator<Item = (DeviceId, F)>,
+        F: Into<String>,
     {
-        self.approved_peers = approved_peers.into_iter().collect();
+        self.approved_peers.clear();
+        for (device_id, fingerprint) in approved_peers {
+            self.approve_peer(device_id, fingerprint);
+        }
         self
     }
 
@@ -290,19 +300,27 @@ impl ListenerPolicy {
         Ok(self)
     }
 
-    /// Explicitly approve one verified device key.
-    pub fn approve_peer(&mut self, device_id: DeviceId) {
-        self.approved_peers.insert(device_id);
+    /// Explicitly approve one device and its exact full key fingerprint.
+    pub fn approve_peer(&mut self, device_id: DeviceId, key_fingerprint: impl Into<String>) {
+        self.approved_peers
+            .entry(device_id)
+            .or_default()
+            .insert(key_fingerprint.into());
     }
 
-    /// Revoke explicit local approval for a peer.
+    /// Revoke explicit local approval for a peer and every key bound to it.
     pub fn revoke_peer(&mut self, device_id: &DeviceId) -> bool {
-        self.approved_peers.remove(device_id)
+        self.approved_peers.remove(device_id).is_some()
     }
 
-    /// Whether a peer is explicitly approved in local listener state.
-    pub fn is_peer_approved(&self, device_id: &DeviceId) -> bool {
-        self.approved_peers.contains(device_id)
+    /// Whether `(device_id, key_fingerprint)` is explicitly approved in local
+    /// listener state.
+    pub fn is_peer_approved(&self, device_id: &DeviceId, key_fingerprint: &str) -> bool {
+        !key_fingerprint.is_empty()
+            && self
+                .approved_peers
+                .get(device_id)
+                .is_some_and(|keys| keys.contains(key_fingerprint))
     }
 
     /// Required authorization method.
@@ -358,8 +376,33 @@ impl ListenerPolicy {
                 "TOTP pending decision deadline must not exceed 60000 ms",
             ));
         }
+        for (device_id, keys) in &self.approved_peers {
+            device_id.validate()?;
+            if keys.is_empty() {
+                return Err(CoreError::invalid_spec(
+                    "approved peer requires an exact key binding",
+                ));
+            }
+            for fingerprint in keys {
+                validate_key_binding(fingerprint)?;
+            }
+        }
         Ok(())
     }
+}
+
+fn validate_key_binding(fingerprint: &str) -> CoreResult<()> {
+    if fingerprint.is_empty()
+        || fingerprint.len() > 512
+        || fingerprint
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+    {
+        return Err(CoreError::invalid_spec(
+            "peer key binding must be non-empty printable token text",
+        ));
+    }
+    Ok(())
 }
 
 /// Session-scoped stream permit minted only from a live [`AuthorizedSession`].
@@ -636,6 +679,7 @@ struct IssuedSession {
     session: AuthorizedSession,
     generation: Generation,
     device_id: DeviceId,
+    key_fingerprint: String,
 }
 
 /// Fail-closed `device-v1` listener authorization policy.
@@ -665,9 +709,9 @@ impl DeviceV1Authorizer {
         &self.policy
     }
 
-    /// Approve a peer in local policy state.
-    pub fn approve_peer(&mut self, device_id: DeviceId) {
-        self.policy.approve_peer(device_id);
+    /// Approve a peer and exact key binding in local policy state.
+    pub fn approve_peer(&mut self, device_id: DeviceId, key_fingerprint: impl Into<String>) {
+        self.policy.approve_peer(device_id, key_fingerprint);
     }
 
     /// Revoke approval and invalidate every active capability for the peer.
@@ -745,7 +789,10 @@ impl SessionAuthorizer for DeviceV1Authorizer {
             PeerApproval::Unapproved => return Self::deny(DenialCode::UnapprovedPeer),
             PeerApproval::Unknown => return Self::deny(DenialCode::UnknownPeer),
         }
-        if !self.policy.is_peer_approved(peer.device_id()) {
+        if !self
+            .policy
+            .is_peer_approved(peer.device_id(), peer.key_fingerprint())
+        {
             return Self::deny(DenialCode::UnknownPeer);
         }
         let session_id = context.session_id().clone();
@@ -756,6 +803,7 @@ impl SessionAuthorizer for DeviceV1Authorizer {
             }
             if existing.generation == generation
                 && existing.device_id == *peer.device_id()
+                && existing.key_fingerprint == peer.key_fingerprint()
                 && existing.session.is_live()
             {
                 return Admission::Granted(existing.session.clone());
@@ -774,6 +822,7 @@ impl SessionAuthorizer for DeviceV1Authorizer {
                 session: session.clone(),
                 generation,
                 device_id: peer.device_id().clone(),
+                key_fingerprint: peer.key_fingerprint().to_owned(),
             },
         );
         Admission::Granted(session)

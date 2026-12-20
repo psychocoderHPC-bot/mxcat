@@ -28,7 +28,9 @@ use mxcat_rtc::{
 };
 use mxcat_runtime::engine::backend::BackendFuture;
 use mxcat_runtime::engine::rtc::RtcFuture;
-use mxcat_runtime::store::{ApprovalState, ApprovedDevice, AuditLog, StoredCredentials};
+use mxcat_runtime::store::{
+    APPROVALS_SCHEMA_VERSION, ApprovalState, ApprovedDevice, AuditLog, StoredCredentials,
+};
 use mxcat_runtime::{
     DirectoryDevice, EngineError, InboundEnrollment, InboundEvent, InboundProtocol, LoginStart,
     LoginStartRequest, MatrixBackend, OwnIdentity, PathEnv, ProfilePaths, ProfileStateStore,
@@ -745,7 +747,7 @@ pub fn approvals_and_approvers(
     approvers: &[(&str, &str)],
 ) -> ApprovalState {
     ApprovalState {
-        schema_version: 1,
+        schema_version: APPROVALS_SCHEMA_VERSION,
         approved_devices: peers
             .iter()
             .map(|(device, fingerprint)| ApprovedDevice {
@@ -780,6 +782,12 @@ pub fn device_v1_policy(service: &str) -> ServicePolicyRecord {
 pub fn key_fingerprint(device_key: &str) -> String {
     DeviceKey::parse(device_key)
         .expect("valid device key")
+        .full_fingerprint()
+}
+
+pub fn short_key_fingerprint(device_key: &str) -> String {
+    DeviceKey::parse(device_key)
+        .expect("valid device key")
         .short_fingerprint()
 }
 
@@ -804,7 +812,7 @@ fn loopback_protocol_event(
         .ok_or_else(|| EngineError::Backend("unknown loopback sender".into()))?;
     let key = DeviceKey::parse(&sender.key)
         .map_err(|_| EngineError::Backend("invalid loopback key".into()))?;
-    let fingerprint = key.short_fingerprint();
+    let fingerprint = key.full_fingerprint();
     let approved = guard
         .inbound_approval_overrides
         .get(sender_device)
@@ -1708,7 +1716,7 @@ impl LoopbackHub {
             .send(InboundEvent::Enrollment(InboundEnrollment {
                 sender_device: sender_device.to_owned(),
                 sender_key,
-                sender_key_fingerprint: key.short_fingerprint(),
+                sender_key_fingerprint: key.full_fingerprint(),
                 verified,
                 message: message.clone(),
             }))
@@ -2109,7 +2117,7 @@ impl MatrixBackend for LoopbackBackend {
                 .ok_or_else(|| EngineError::NotFound("target device is not known".into()))?;
             let fingerprint = DeviceKey::parse(&current.key)
                 .map_err(|error| EngineError::TrustRequired(error.to_string()))?
-                .short_fingerprint();
+                .full_fingerprint();
             if fingerprint != expected_key_fingerprint {
                 return Err(EngineError::TrustRequired(
                     "device key changed during verification; verification cannot restore trust"

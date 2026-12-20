@@ -62,7 +62,7 @@ fn listen_multi(service: &str, max_clients: u16) -> ListenSpec {
 fn authorizer_for(peers: &[VerifiedPeer]) -> DeviceV1Authorizer {
     let mut policy = ListenerPolicy::device_v1();
     for peer in peers {
-        policy.approve_peer(peer.device_id().clone());
+        policy.approve_peer(peer.device_id().clone(), peer.key_fingerprint().to_owned());
     }
     DeviceV1Authorizer::new(policy).expect("valid policy")
 }

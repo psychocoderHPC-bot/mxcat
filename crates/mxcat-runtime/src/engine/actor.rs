@@ -3333,9 +3333,9 @@ impl Actor {
             self.apply_authorization_denied(session_id, generation, core::DenialCode::PolicyDenied);
             return;
         };
-        let peers: Vec<core::DeviceId> = {
+        let peers: Vec<(core::DeviceId, String)> = {
             let auth = self.auth.lock().expect("auth mutex poisoned");
-            auth.approved_peer_ids()
+            auth.approved_peer_bindings()
         };
         let existing = self.totp_authorizers.remove(&service);
         let mut authorizer =
@@ -3616,11 +3616,14 @@ impl Actor {
 
     fn peer_fingerprint(&self, peer: &core::DeviceId) -> String {
         let auth = self.auth.lock().expect("auth mutex poisoned");
-        auth.approvals
-            .approved_devices
-            .iter()
-            .find(|device| device.device_id == peer.as_str())
-            .map(|device| device.key_fingerprint.clone())
+        if let Some(fingerprint) = auth.approved_key_fingerprint(peer.as_str()) {
+            return fingerprint.to_owned();
+        }
+        auth.devices
+            .get(peer.as_str())
+            .and_then(|device| device.key.as_deref())
+            .and_then(|key| mxcat_matrix::identity::DeviceKey::parse(key).ok())
+            .map(|key| key.full_fingerprint())
             .unwrap_or_else(|| "verified-peer".to_owned())
     }
 
@@ -4294,7 +4297,7 @@ impl Actor {
     ) -> Option<core::VerifiedPeer> {
         let approved = {
             let auth = self.auth.lock().expect("auth mutex poisoned");
-            auth.is_approved(device.as_str())
+            auth.is_approved_with_fingerprint(device.as_str(), fingerprint)
         };
         let approval = if approved {
             core::model::PeerApproval::Approved
@@ -4372,7 +4375,7 @@ impl Actor {
             auth.listener_policy(&service_name)
         };
         let policy = match stored_policy {
-            Ok(policy) => policy.with_approved_peers([peer.clone()]),
+            Ok(policy) => policy.with_approved_peers([(peer.clone(), fingerprint.clone())]),
             Err(error) => {
                 self.finish_job(&daemon_job_id, Err(error.to_ipc_error()));
                 return;
@@ -4690,18 +4693,19 @@ impl Actor {
             return;
         }
         let sender_device = inbound.sender_device.clone();
-        let sender_key_fingerprint = if !inbound.sender_key_fingerprint.is_empty() {
-            inbound.sender_key_fingerprint.clone()
-        } else {
-            inbound.sender_key.clone()
+        let Some(sender_key) = mxcat_matrix::identity::DeviceKey::parse(&inbound.sender_key).ok()
+        else {
+            log_inbound_protocol_drop(&inbound.message, &sender_device, "invalid_sender_key");
+            return;
         };
-        if sender_device.is_empty() || sender_key_fingerprint.is_empty() {
-            log_inbound_protocol_drop(&inbound.message, &sender_device, "missing_sender_identity");
+        let sender_key_fingerprint = sender_key.full_fingerprint();
+        if sender_device.is_empty() || inbound.sender_key_fingerprint != sender_key_fingerprint {
+            log_inbound_protocol_drop(&inbound.message, &sender_device, "sender_key_mismatch");
             return;
         }
         let local_approved = {
             let auth = self.auth.lock().expect("auth mutex poisoned");
-            auth.is_approved(&sender_device)
+            auth.is_approved_with_fingerprint(&sender_device, &sender_key_fingerprint)
         };
         let Ok(device) = core::DeviceId::new(&sender_device) else {
             log_inbound_protocol_drop(&inbound.message, &sender_device, "invalid_sender_device");
@@ -5664,7 +5668,7 @@ impl Actor {
         let key = self.backend.own_identity()?.device_key?;
         mxcat_matrix::identity::DeviceKey::parse(&key)
             .ok()
-            .map(|key| key.short_fingerprint())
+            .map(|key| key.full_fingerprint())
     }
 
     fn store_handle(&self) -> Option<Arc<dyn StateStore>> {
@@ -5690,6 +5694,12 @@ impl Actor {
             return;
         }
         if inbound.sender_device.is_empty() || inbound.sender_key_fingerprint.is_empty() {
+            return;
+        }
+        let Ok(sender_key) = mxcat_matrix::identity::DeviceKey::parse(&inbound.sender_key) else {
+            return;
+        };
+        if sender_key.full_fingerprint() != inbound.sender_key_fingerprint {
             return;
         }
         let own_device = {
@@ -5794,12 +5804,15 @@ impl Actor {
         else {
             return;
         };
-        let requester_fp = requester_key_parsed.short_fingerprint();
+        let requester_fp = requester_key_parsed.full_fingerprint();
         if requester_fp != inbound.sender_key_fingerprint {
             return;
         }
-        if let Ok(sender_key) = mxcat_matrix::identity::DeviceKey::parse(&inbound.sender_key)
-            && sender_key.short_fingerprint() != inbound.sender_key_fingerprint
+        let Ok(sender_key) = mxcat_matrix::identity::DeviceKey::parse(&inbound.sender_key) else {
+            return;
+        };
+        if sender_key != requester_key_parsed
+            || sender_key.full_fingerprint() != inbound.sender_key_fingerprint
         {
             return;
         }
@@ -5975,7 +5988,7 @@ impl Actor {
         else {
             return;
         };
-        let requester_fp = requester_key_parsed.short_fingerprint();
+        let requester_fp = requester_key_parsed.full_fingerprint();
         let Some(own_key_fp) = self.local_key_fingerprint() else {
             return;
         };
@@ -6248,7 +6261,7 @@ impl Actor {
             return;
         }
         if let Ok(sender_key) = mxcat_matrix::identity::DeviceKey::parse(&inbound.sender_key)
-            && sender_key.short_fingerprint() != inbound.sender_key_fingerprint
+            && sender_key.full_fingerprint() != inbound.sender_key_fingerprint
         {
             return;
         }
@@ -6306,7 +6319,7 @@ impl Actor {
                             .as_deref()
                             .and_then(|key| mxcat_matrix::identity::DeviceKey::parse(key).ok())
                             .is_some_and(|key| {
-                                key.short_fingerprint() == pending.requester_key_fingerprint
+                                key.full_fingerprint() == pending.requester_key_fingerprint
                             })
                 });
             if !requester_ok {
@@ -6357,7 +6370,7 @@ impl Actor {
                                 .as_deref()
                                 .and_then(|key| mxcat_matrix::identity::DeviceKey::parse(key).ok())
                                 .is_some_and(|key| {
-                                    key.short_fingerprint() == pending.approver_key_fingerprint
+                                    key.full_fingerprint() == pending.approver_key_fingerprint
                                 })
                     });
             if !approver_ok {
@@ -7164,7 +7177,7 @@ impl core::TotpAdmissionRecheck for RuntimeTotpRecheck {
                 if let Some(key) = &record.key {
                     let matches = mxcat_matrix::identity::DeviceKey::parse(key)
                         .ok()
-                        .is_some_and(|key| key.short_fingerprint() == peer_fingerprint);
+                        .is_some_and(|key| key.full_fingerprint() == peer_fingerprint);
                     if !matches {
                         return TotpRecheckOutcome::Rejected(TotpRecheckFailure::PeerUntrusted);
                     }
@@ -9521,7 +9534,7 @@ mod tests {
         let device = core::DeviceId::new("PEER1").unwrap();
         let policy = core::TotpListenerPolicy::new(binding)
             .unwrap()
-            .with_approved_peers([device.clone()]);
+            .with_approved_peers([(device.clone(), "old-fingerprint")]);
         let mut authorizer = core::TotpAuthorizer::new(policy).unwrap();
         let session = CoreSessionId::from_bytes([0x11; 16]);
         let challenge = ChallengeId::from_bytes([0x22; 16]);
@@ -9770,7 +9783,7 @@ mod tests {
                 .approved_devices
                 .push(crate::store::ApprovedDevice {
                     device_id: "OLD1".into(),
-                    key_fingerprint: old_key.short_fingerprint(),
+                    key_fingerprint: old_key.full_fingerprint(),
                     delegated_by: None,
                     approved_at_ms: 1,
                 });
@@ -9779,7 +9792,7 @@ mod tests {
                 .approved_devices
                 .push(crate::store::ApprovedDevice {
                     device_id: "NEW1".into(),
-                    key_fingerprint: new_key.short_fingerprint(),
+                    key_fingerprint: new_key.full_fingerprint(),
                     delegated_by: None,
                     approved_at_ms: 2,
                 });
@@ -9804,7 +9817,7 @@ mod tests {
         actor.handle_verification_started(
             1,
             "OLD1".into(),
-            old_key.short_fingerprint(),
+            old_key.full_fingerprint(),
             false,
             stub_verification_snapshot("OLD1", "flow-old"),
             CancellationToken::new(),
@@ -9821,7 +9834,7 @@ mod tests {
         actor.handle_verification_started(
             1,
             "NEW1".into(),
-            new_key.short_fingerprint(),
+            new_key.full_fingerprint(),
             false,
             stub_verification_snapshot("NEW1", "flow-new"),
             CancellationToken::new(),

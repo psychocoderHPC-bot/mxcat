@@ -375,7 +375,7 @@ pub struct InboundProtocol {
     pub sender_device: String,
     /// Authenticated sender key token.
     pub sender_key: String,
-    /// Short sender key fingerprint.
+    /// Full SHA-256 sender key fingerprint.
     pub sender_key_fingerprint: String,
     /// Matrix verification state for the sender key.
     pub verified: bool,
@@ -392,7 +392,7 @@ pub struct InboundEnrollment {
     pub sender_device: String,
     /// Authenticated sender key token.
     pub sender_key: String,
-    /// Short sender key fingerprint.
+    /// Full SHA-256 sender key fingerprint.
     pub sender_key_fingerprint: String,
     /// Matrix verification state for the sender key.
     pub verified: bool,
@@ -1586,7 +1586,7 @@ mod production {
                         && record
                             .key
                             .as_ref()
-                            .map(DeviceKey::short_fingerprint)
+                            .map(DeviceKey::full_fingerprint)
                             .as_deref()
                             == Some(fingerprint)
                 })
@@ -1657,7 +1657,7 @@ mod production {
                     continue;
                 };
                 let expected = approved_ids[device_id.as_str()];
-                if key.short_fingerprint() != expected {
+                if key.full_fingerprint() != expected {
                     continue;
                 }
                 if !record.approval.is_approved()
@@ -1713,7 +1713,7 @@ mod production {
         let key = record.key.as_ref().ok_or_else(|| {
             EngineError::TrustRequired("target device has no key during SAS verification".into())
         })?;
-        if key.short_fingerprint() != expected {
+        if key.full_fingerprint() != expected {
             return Err(EngineError::TrustRequired(
                 "device key changed during verification; verification cannot restore trust".into(),
             ));
@@ -3261,7 +3261,7 @@ mod production {
                                 let sender = decoded.sender;
                                 let sender_device = sender.device_id().as_str().to_owned();
                                 let sender_key = sender.key().as_str().to_owned();
-                                let sender_key_fingerprint = sender.key_fingerprint().to_owned();
+                                let sender_key_fingerprint = sender.key_sha256();
                                 return Ok(Some(InboundEvent::Enrollment(InboundEnrollment {
                                     sender_device,
                                     sender_key,
@@ -3318,7 +3318,7 @@ mod production {
                             return Ok(Some(InboundEvent::Protocol(InboundProtocol {
                                 sender_device: sender.device_id().as_str().to_owned(),
                                 sender_key: key.as_str().to_owned(),
-                                sender_key_fingerprint: sender.key_fingerprint().to_owned(),
+                                sender_key_fingerprint: sender.key_sha256(),
                                 verified: true,
                                 approved: sender.approved(),
                                 message,
@@ -3502,7 +3502,7 @@ mod production {
                 let key_fingerprint = live
                     .directory_snapshot()
                     .get(&device_id)
-                    .and_then(|record| record.key.as_ref().map(DeviceKey::short_fingerprint));
+                    .and_then(|record| record.key.as_ref().map(DeviceKey::full_fingerprint));
                 let mut verification = live
                     .sdk
                     .start_device_sas_verification(&live.own_user, &device_id)
@@ -3679,7 +3679,7 @@ mod production {
                 let key = record.key.ok_or_else(|| {
                     EngineError::TrustRequired("device has no key to verify".into())
                 })?;
-                if key.short_fingerprint() != expected_key_fingerprint {
+                if key.full_fingerprint() != expected_key_fingerprint {
                     return Err(EngineError::TrustRequired(
                         "device key changed during verification; verification cannot restore trust"
                             .into(),
@@ -4385,35 +4385,35 @@ mod production {
                 );
             }
             let mut approvals = ApprovalState {
-                schema_version: 1,
+                schema_version: crate::store::APPROVALS_SCHEMA_VERSION,
                 approved_devices: vec![
                     ApprovedDevice {
                         device_id: "ADMIN".into(),
-                        key_fingerprint: admin_key.short_fingerprint(),
+                        key_fingerprint: admin_key.full_fingerprint(),
                         delegated_by: None,
                         approved_at_ms: 1,
                     },
                     ApprovedDevice {
                         device_id: "A".into(),
-                        key_fingerprint: a_key.short_fingerprint(),
+                        key_fingerprint: a_key.full_fingerprint(),
                         delegated_by: Some("ADMIN".into()),
                         approved_at_ms: 1,
                     },
                     ApprovedDevice {
                         device_id: "B".into(),
-                        key_fingerprint: b_key.short_fingerprint(),
+                        key_fingerprint: b_key.full_fingerprint(),
                         delegated_by: Some("A".into()),
                         approved_at_ms: 1,
                     },
                     ApprovedDevice {
                         device_id: "LEGIT".into(),
-                        key_fingerprint: legit_key.short_fingerprint(),
+                        key_fingerprint: legit_key.full_fingerprint(),
                         delegated_by: Some("ADMIN".into()),
                         approved_at_ms: 1,
                     },
                     ApprovedDevice {
                         device_id: "MISSING".into(),
-                        key_fingerprint: missing_key.short_fingerprint(),
+                        key_fingerprint: missing_key.full_fingerprint(),
                         delegated_by: Some("ABSENT".into()),
                         approved_at_ms: 1,
                     },
@@ -4421,12 +4421,12 @@ mod production {
                 approvers: vec![
                     ApproverRecord {
                         device_id: "ADMIN".into(),
-                        key_fingerprint: admin_key.short_fingerprint(),
+                        key_fingerprint: admin_key.full_fingerprint(),
                         granted_at_ms: 1,
                     },
                     ApproverRecord {
                         device_id: "A".into(),
-                        key_fingerprint: a_key.short_fingerprint(),
+                        key_fingerprint: a_key.full_fingerprint(),
                         granted_at_ms: 1,
                     },
                 ],
@@ -4463,10 +4463,10 @@ mod production {
             let self_key = DeviceKey::parse("curve-key-self").unwrap();
             let peer = MatrixDeviceId::parse("PEER").unwrap();
             let old_key = DeviceKey::parse("curve-key-old").unwrap();
-            let old_fp = old_key.short_fingerprint();
+            let old_fp = old_key.full_fingerprint();
             let new_key = DeviceKey::parse("curve-key-new").unwrap();
             let approval = |fingerprint: &str| ApprovalState {
-                schema_version: 1,
+                schema_version: crate::store::APPROVALS_SCHEMA_VERSION,
                 approved_devices: vec![ApprovedDevice {
                     device_id: "PEER".to_owned(),
                     key_fingerprint: fingerprint.to_owned(),
@@ -4696,11 +4696,11 @@ mod production {
         fn approvals_refresh_only_for_matching_verified_keys() {
             let device_id = MatrixDeviceId::parse("PEER").unwrap();
             let key = DeviceKey::parse("curve-key-peer").unwrap();
-            let fingerprint = key.short_fingerprint();
+            let fingerprint = key.full_fingerprint();
             let mut directory = DeviceDirectory::new();
             directory.update_device(device_id.clone(), None, Some(key.clone()), true, false);
             let approvals = ApprovalState {
-                schema_version: 1,
+                schema_version: crate::store::APPROVALS_SCHEMA_VERSION,
                 approved_devices: vec![ApprovedDevice {
                     device_id: "PEER".into(),
                     key_fingerprint: fingerprint,
@@ -4839,7 +4839,7 @@ mod production {
             let (inner, live, base) = offline_production_live("SELF", 1).await;
             let peer = MatrixDeviceId::parse("PEER").unwrap();
             let key = DeviceKey::parse("curve-key-peer").unwrap();
-            let fingerprint = key.short_fingerprint();
+            let fingerprint = key.full_fingerprint();
             {
                 let mut directory = live.directory.lock().expect("directory mutex poisoned");
                 directory.update_device(peer.clone(), None, Some(key.clone()), false, false);
@@ -4881,7 +4881,7 @@ mod production {
         fn sas_binding_rejects_key_rotation_and_session_replacement() {
             let device = MatrixDeviceId::parse("PEER").unwrap();
             let key = DeviceKey::parse("curve-key-peer").unwrap();
-            let fingerprint = key.short_fingerprint();
+            let fingerprint = key.full_fingerprint();
             let mut directory = DeviceDirectory::new();
             directory.update_device(device.clone(), None, Some(key.clone()), false, false);
             validate_verification_binding_fields(
@@ -5009,7 +5009,7 @@ mod production {
             let (inner, live, base) = offline_production_live("SELF", 1).await;
             let peer = MatrixDeviceId::parse("PEER").unwrap();
             let key = DeviceKey::parse("curve-key-peer").unwrap();
-            let fingerprint = key.short_fingerprint();
+            let fingerprint = key.full_fingerprint();
             {
                 let mut directory = live.directory.lock().expect("directory mutex poisoned");
                 directory.update_device(peer.clone(), None, Some(key.clone()), true, false);
@@ -5018,7 +5018,7 @@ mod production {
                     .expect("verify peer");
             }
             let approved = ApprovalState {
-                schema_version: 1,
+                schema_version: crate::store::APPROVALS_SCHEMA_VERSION,
                 approved_devices: vec![ApprovedDevice {
                     device_id: "PEER".into(),
                     key_fingerprint: fingerprint,

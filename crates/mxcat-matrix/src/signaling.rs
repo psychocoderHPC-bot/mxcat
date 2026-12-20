@@ -313,10 +313,18 @@ impl AuthenticatedSender {
         &self.key
     }
 
-    /// Short key fingerprint for diagnostics.
+    /// Short key fingerprint for human-facing diagnostics only.
     #[must_use]
     pub fn key_fingerprint(&self) -> &str {
         &self.key_fingerprint
+    }
+
+    /// Full SHA-256 key fingerprint used for authorization, approval and
+    /// replay bindings. Sender authentication itself uses full [`DeviceKey`]
+    /// equality against the pinned verified directory key.
+    #[must_use]
+    pub fn key_sha256(&self) -> String {
+        self.key.full_fingerprint()
     }
 
     /// Whether the device currently holds mxcat approval.
@@ -363,7 +371,7 @@ impl DedupKey {
     pub fn new(peer_device_id: &DeviceId, peer_key: &DeviceKey, logical_id: &MessageId) -> Self {
         Self {
             peer_device_id: peer_device_id.as_str().to_owned(),
-            peer_key_fingerprint: peer_key.short_fingerprint(),
+            peer_key_fingerprint: peer_key.full_fingerprint(),
             logical_id: logical_id.as_str().to_owned(),
         }
     }
@@ -652,7 +660,7 @@ impl SignalingService {
     ) -> Result<(), RejectReason> {
         let key = DedupKey {
             peer_device_id: sender.device_id.as_str().to_owned(),
-            peer_key_fingerprint: sender.key.short_fingerprint(),
+            peer_key_fingerprint: sender.key_sha256(),
             logical_id: logical_id.to_owned(),
         };
         self.dedup.check_and_insert(key, now_ms)

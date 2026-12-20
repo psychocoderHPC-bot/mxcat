@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use mxcat_matrix::adapter::MatrixAdapter;
 use mxcat_matrix::identity::{
     DeviceDirectory, DeviceId as MatrixDeviceId, DeviceKey, RequestId as MatrixRequestId, UserId,
-    VerificationState,
+    VerificationState, short_display_fingerprint_from_sha256,
 };
 use sha2::{Digest, Sha256};
 
@@ -52,11 +52,11 @@ pub struct PendingApproval {
     pub requester_device: String,
     /// Requesting device key token.
     pub requester_key: String,
-    /// Short fingerprint of the requester key.
+    /// Full SHA-256 fingerprint of the requester key binding.
     pub requester_key_fingerprint: String,
     /// Named approver device id.
     pub approver_device: String,
-    /// Pinned short fingerprint of the named approver key.
+    /// Pinned full SHA-256 fingerprint of the named approver key.
     pub approver_key_fingerprint: String,
     /// Listener device that owns this request/confirmation.
     pub listener_device: String,
@@ -280,7 +280,7 @@ impl AuthState {
                             .key
                             .as_deref()
                             .and_then(|key| DeviceKey::parse(key).ok())
-                            .is_some_and(|key| key.short_fingerprint() == fingerprint)
+                            .is_some_and(|key| key.full_fingerprint() == fingerprint)
                 }
             }
         });
@@ -379,8 +379,8 @@ impl AuthState {
 
     /// Explicitly mark a device verified after a completed SAS confirmation.
     ///
-    /// `expected_key_fingerprint` is the key captured when the SAS flow
-    /// started. Completion fails closed with `TrustRequired` if the directory
+    /// `expected_key_fingerprint` is the full SHA-256 key fingerprint captured
+    /// when the SAS flow started. Completion fails closed with `TrustRequired` if the directory
     /// key rotated, a session was revoked, or a new Reset appeared during the
     /// flow; a Reset that already existed for the captured key at start is the
     /// fresh verification requested after rotation and may be cleared. Callers
@@ -408,7 +408,7 @@ impl AuthState {
         let key = record
             .key
             .ok_or_else(|| EngineError::TrustRequired("device has no key to verify".into()))?;
-        if key.short_fingerprint() != expected_key_fingerprint {
+        if key.full_fingerprint() != expected_key_fingerprint {
             return Err(EngineError::TrustRequired(
                 "device key changed during verification; verification cannot restore trust".into(),
             ));
@@ -477,6 +477,19 @@ impl AuthState {
             .collect()
     }
 
+    /// Approved peers with their exact full SHA-256 key bindings in core form.
+    pub fn approved_peer_bindings(&self) -> Vec<(mxcat_core::DeviceId, String)> {
+        self.approvals
+            .approved_devices
+            .iter()
+            .filter_map(|device| {
+                mxcat_core::DeviceId::new(&device.device_id)
+                    .ok()
+                    .map(|id| (id, device.key_fingerprint.clone()))
+            })
+            .collect()
+    }
+
     /// Whether a device has local approval.
     pub fn is_approved(&self, device_id: &str) -> bool {
         self.approvals
@@ -493,7 +506,7 @@ impl AuthState {
             .any(|approver| approver.device_id == device_id)
     }
 
-    /// Pinned approver key fingerprint when `device_id` is configured.
+    /// Pinned approver full SHA-256 key fingerprint when `device_id` is configured.
     pub fn approver_key_fingerprint(&self, device_id: &str) -> Option<&str> {
         self.approvals
             .approvers
@@ -502,7 +515,7 @@ impl AuthState {
             .map(|approver| approver.key_fingerprint.as_str())
     }
 
-    /// Pinned approved-peer key fingerprint when `device_id` has approval.
+    /// Pinned approved-peer full SHA-256 key fingerprint when `device_id` has approval.
     pub fn approved_key_fingerprint(&self, device_id: &str) -> Option<&str> {
         self.approvals
             .approved_devices
@@ -511,7 +524,8 @@ impl AuthState {
             .map(|device| device.key_fingerprint.as_str())
     }
 
-    /// Whether `device_id` holds local approval pinned to `fingerprint`.
+    /// Whether `device_id` holds local approval pinned to the full SHA-256
+    /// `fingerprint`.
     pub fn is_approved_with_fingerprint(&self, device_id: &str, fingerprint: &str) -> bool {
         !fingerprint.is_empty() && self.approved_key_fingerprint(device_id) == Some(fingerprint)
     }
@@ -537,7 +551,8 @@ impl AuthState {
             && self.is_root_approved_with_fingerprint(device_id, fingerprint)
     }
 
-    /// Local device key fingerprint from the live identity or device snapshot.
+    /// Local device full SHA-256 key fingerprint from the live identity or
+    /// device snapshot.
     pub fn own_key_fingerprint(&self) -> Option<String> {
         let device_id = self.own_device_id()?;
         let key = self
@@ -549,9 +564,7 @@ impl AuthState {
                     .get(&device_id)
                     .and_then(|device| device.key.as_deref())
             })?;
-        DeviceKey::parse(key)
-            .ok()
-            .map(|key| key.short_fingerprint())
+        DeviceKey::parse(key).ok().map(|key| key.full_fingerprint())
     }
 
     /// Record an audit decision in memory and return the bounded snapshot.
@@ -846,7 +859,7 @@ impl AuthState {
                 let Some(key) = record.key.clone() else {
                     continue;
                 };
-                if key.short_fingerprint() != approval.key_fingerprint {
+                if key.full_fingerprint() != approval.key_fingerprint {
                     continue;
                 }
                 if !record.approval.is_approved()
@@ -909,7 +922,7 @@ impl AuthState {
                                 .key
                                 .as_deref()
                                 .and_then(|key| DeviceKey::parse(key).ok())
-                                .is_some_and(|key| key.short_fingerprint() == fingerprint)
+                                .is_some_and(|key| key.full_fingerprint() == fingerprint)
                     })
             });
         let changed = !changed_ids.is_empty();
@@ -1148,7 +1161,7 @@ impl AuthState {
             }
         }
         Ok(mxcat_core::ListenerPolicy::device_v1_with_peers(
-            self.approved_peer_ids(),
+            self.approved_peer_bindings(),
         ))
     }
 
@@ -1234,7 +1247,7 @@ impl AuthState {
     /// authenticated directory snapshot.
     fn display_fingerprint(&self, device_id: &str) -> Option<String> {
         if let Some(fingerprint) = self.approved_key_fingerprint(device_id) {
-            return Some(fingerprint.to_owned());
+            return Some(display_short_fingerprint(fingerprint));
         }
         if let Some(key) = self
             .devices
@@ -1267,7 +1280,9 @@ impl AuthState {
                 account: account.clone(),
                 device_label: self.display_label(&request.requester_device),
                 device: request.requester_device.clone(),
-                fingerprint: Some(request.requester_key_fingerprint.clone()),
+                fingerprint: Some(display_short_fingerprint(
+                    &request.requester_key_fingerprint,
+                )),
                 expires_in_ms: Some(request.expires_at_ms.saturating_sub(now)),
                 confirmation_phrase: Some(request.confirmation_phrase.clone()),
             })
@@ -1280,7 +1295,7 @@ impl AuthState {
                     .display_fingerprint(&prompt.listener_device)
                     .or_else(|| {
                         (!prompt.approver_key_fingerprint.is_empty())
-                            .then(|| prompt.approver_key_fingerprint.clone())
+                            .then(|| display_short_fingerprint(&prompt.approver_key_fingerprint))
                     });
                 ApprovalRequestInfo {
                     request: prompt.request_id.clone(),
@@ -1543,6 +1558,13 @@ impl AuthState {
     }
 }
 
+/// Convert a stored full SHA-256 key fingerprint into the short display
+/// fingerprint. Values that are not a full fingerprint are not invented into a
+/// display string.
+pub(crate) fn display_short_fingerprint(full_sha256: &str) -> String {
+    short_display_fingerprint_from_sha256(full_sha256).unwrap_or_else(|| full_sha256.to_owned())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn confirmation_phrase(
     challenge: &str,
@@ -1650,7 +1672,7 @@ pub fn approver_record_for(
         DeviceKey::parse(key).map_err(|err| EngineError::InvalidRequest(err.to_string()))?;
     Ok(ApproverRecord {
         device_id: device.device_id.clone(),
-        key_fingerprint: parsed.short_fingerprint(),
+        key_fingerprint: parsed.full_fingerprint(),
         granted_at_ms: now,
     })
 }
@@ -1697,7 +1719,7 @@ mod tests {
             approved_at_ms: 10,
         };
         state.approvals = ApprovalState {
-            schema_version: 1,
+            schema_version: crate::store::APPROVALS_SCHEMA_VERSION,
             approved_devices: vec![
                 approved("PEER", None),
                 approved("ADMIN", None),
@@ -1815,12 +1837,12 @@ mod tests {
             device_key: None,
         });
         let peer_key = DeviceKey::parse("curve-key-peer").unwrap();
-        let peer_fp = peer_key.short_fingerprint();
+        let peer_fp = peer_key.full_fingerprint();
         let missing_key = DeviceKey::parse("curve-key-missing").unwrap();
         let changed_key = DeviceKey::parse("curve-key-changed").unwrap();
         let unverified_key = DeviceKey::parse("curve-key-unverified").unwrap();
         state.approvals = ApprovalState {
-            schema_version: 1,
+            schema_version: crate::store::APPROVALS_SCHEMA_VERSION,
             approved_devices: vec![
                 ApprovedDevice {
                     device_id: "PEER".to_owned(),
@@ -1830,7 +1852,7 @@ mod tests {
                 },
                 ApprovedDevice {
                     device_id: "MISSING".to_owned(),
-                    key_fingerprint: missing_key.short_fingerprint(),
+                    key_fingerprint: missing_key.full_fingerprint(),
                     delegated_by: None,
                     approved_at_ms: 1,
                 },
@@ -1842,7 +1864,7 @@ mod tests {
                 },
                 ApprovedDevice {
                     device_id: "UNVERIFIED".to_owned(),
-                    key_fingerprint: unverified_key.short_fingerprint(),
+                    key_fingerprint: unverified_key.full_fingerprint(),
                     delegated_by: None,
                     approved_at_ms: 1,
                 },
@@ -2070,7 +2092,7 @@ mod tests {
             "unchanged sync must not bump epoch while Reset persists"
         );
         restored
-            .mark_device_verified("PEER", &new_key.short_fingerprint(), true)
+            .mark_device_verified("PEER", &new_key.full_fingerprint(), true)
             .unwrap();
         assert_eq!(
             restored
@@ -2192,7 +2214,7 @@ mod tests {
             request_id: String::new(),
             requester_device: "NEW".to_owned(),
             requester_key: requester_key.as_str().to_owned(),
-            requester_key_fingerprint: requester_key.short_fingerprint(),
+            requester_key_fingerprint: requester_key.full_fingerprint(),
             approver_device: "WORK".to_owned(),
             approver_key_fingerprint: String::new(),
             listener_device: "WORK".to_owned(),
@@ -2362,7 +2384,16 @@ mod tests {
     fn restore_removes_grants_derived_from_reset_approver() {
         let mut state = AuthState::new();
         let admin_key = DeviceKey::parse("curve-key-ADMIN").unwrap();
-        let admin_fp = admin_key.short_fingerprint();
+        let admin_fp = admin_key.full_fingerprint();
+        let derived_fp = DeviceKey::parse("curve-key-DERIVED")
+            .unwrap()
+            .full_fingerprint();
+        let keep_fp = DeviceKey::parse("curve-key-KEEP")
+            .unwrap()
+            .full_fingerprint();
+        let keep_approver_fp = DeviceKey::parse("curve-key-KEEP_APPROVER")
+            .unwrap()
+            .full_fingerprint();
         let trust = DeviceTrustState {
             schema_version: 1,
             devices: vec![DeviceTrustRecord {
@@ -2373,7 +2404,7 @@ mod tests {
             }],
         };
         let approvals = ApprovalState {
-            schema_version: 1,
+            schema_version: crate::store::APPROVALS_SCHEMA_VERSION,
             approved_devices: vec![
                 ApprovedDevice {
                     device_id: "ADMIN".into(),
@@ -2383,19 +2414,19 @@ mod tests {
                 },
                 ApprovedDevice {
                     device_id: "DERIVED".into(),
-                    key_fingerprint: "derived-fp".into(),
+                    key_fingerprint: derived_fp,
                     delegated_by: Some("ADMIN".into()),
                     approved_at_ms: 1,
                 },
                 ApprovedDevice {
                     device_id: "KEEP".into(),
-                    key_fingerprint: "keep-fp".into(),
+                    key_fingerprint: keep_fp,
                     delegated_by: None,
                     approved_at_ms: 1,
                 },
                 ApprovedDevice {
                     device_id: "KEEP_APPROVER".into(),
-                    key_fingerprint: "keep-approver-fp".into(),
+                    key_fingerprint: keep_approver_fp.clone(),
                     delegated_by: None,
                     approved_at_ms: 1,
                 },
@@ -2408,7 +2439,7 @@ mod tests {
                 },
                 ApproverRecord {
                     device_id: "KEEP_APPROVER".into(),
-                    key_fingerprint: "keep-approver-fp".into(),
+                    key_fingerprint: keep_approver_fp,
                     granted_at_ms: 1,
                 },
             ],
@@ -2452,16 +2483,16 @@ mod tests {
             verification_reset: true,
         });
         state.approvals = ApprovalState {
-            schema_version: 1,
+            schema_version: crate::store::APPROVALS_SCHEMA_VERSION,
             approved_devices: vec![ApprovedDevice {
                 device_id: "DERIVED".into(),
-                key_fingerprint: derived_key.short_fingerprint(),
+                key_fingerprint: derived_key.full_fingerprint(),
                 delegated_by: Some("ADMIN".into()),
                 approved_at_ms: 1,
             }],
             approvers: vec![ApproverRecord {
                 device_id: "ADMIN".into(),
-                key_fingerprint: approver_key.short_fingerprint(),
+                key_fingerprint: approver_key.full_fingerprint(),
                 granted_at_ms: 1,
             }],
         };
@@ -2521,35 +2552,35 @@ mod tests {
                 credentials: None,
                 account_binding: None,
                 approvals: ApprovalState {
-                    schema_version: 1,
+                    schema_version: crate::store::APPROVALS_SCHEMA_VERSION,
                     approved_devices: vec![
                         ApprovedDevice {
                             device_id: "ADMIN".into(),
-                            key_fingerprint: admin_key.short_fingerprint(),
+                            key_fingerprint: admin_key.full_fingerprint(),
                             delegated_by: None,
                             approved_at_ms: 1,
                         },
                         ApprovedDevice {
                             device_id: "A".into(),
-                            key_fingerprint: a_key.short_fingerprint(),
+                            key_fingerprint: a_key.full_fingerprint(),
                             delegated_by: Some("ADMIN".into()),
                             approved_at_ms: 1,
                         },
                         ApprovedDevice {
                             device_id: "B".into(),
-                            key_fingerprint: b_key.short_fingerprint(),
+                            key_fingerprint: b_key.full_fingerprint(),
                             delegated_by: Some("A".into()),
                             approved_at_ms: 1,
                         },
                         ApprovedDevice {
                             device_id: "LEGIT".into(),
-                            key_fingerprint: legit_key.short_fingerprint(),
+                            key_fingerprint: legit_key.full_fingerprint(),
                             delegated_by: Some("ADMIN".into()),
                             approved_at_ms: 1,
                         },
                         ApprovedDevice {
                             device_id: "MISSING".into(),
-                            key_fingerprint: missing_key.short_fingerprint(),
+                            key_fingerprint: missing_key.full_fingerprint(),
                             delegated_by: Some("ABSENT".into()),
                             approved_at_ms: 1,
                         },
@@ -2557,12 +2588,12 @@ mod tests {
                     approvers: vec![
                         ApproverRecord {
                             device_id: "ADMIN".into(),
-                            key_fingerprint: admin_key.short_fingerprint(),
+                            key_fingerprint: admin_key.full_fingerprint(),
                             granted_at_ms: 1,
                         },
                         ApproverRecord {
                             device_id: "A".into(),
-                            key_fingerprint: a_key.short_fingerprint(),
+                            key_fingerprint: a_key.full_fingerprint(),
                             granted_at_ms: 1,
                         },
                     ],
@@ -2597,35 +2628,35 @@ mod tests {
         let legit_key = DeviceKey::parse("curve-key-LEGIT").unwrap();
         let unverified_key = DeviceKey::parse("curve-key-UNVERIFIED").unwrap();
         state.approvals = ApprovalState {
-            schema_version: 1,
+            schema_version: crate::store::APPROVALS_SCHEMA_VERSION,
             approved_devices: vec![
                 ApprovedDevice {
                     device_id: "ADMIN".into(),
-                    key_fingerprint: admin_key.short_fingerprint(),
+                    key_fingerprint: admin_key.full_fingerprint(),
                     delegated_by: None,
                     approved_at_ms: 1,
                 },
                 ApprovedDevice {
                     device_id: "A".into(),
-                    key_fingerprint: a_key.short_fingerprint(),
+                    key_fingerprint: a_key.full_fingerprint(),
                     delegated_by: Some("ADMIN".into()),
                     approved_at_ms: 1,
                 },
                 ApprovedDevice {
                     device_id: "B".into(),
-                    key_fingerprint: b_key.short_fingerprint(),
+                    key_fingerprint: b_key.full_fingerprint(),
                     delegated_by: Some("A".into()),
                     approved_at_ms: 1,
                 },
                 ApprovedDevice {
                     device_id: "LEGIT".into(),
-                    key_fingerprint: legit_key.short_fingerprint(),
+                    key_fingerprint: legit_key.full_fingerprint(),
                     delegated_by: Some("ADMIN".into()),
                     approved_at_ms: 1,
                 },
                 ApprovedDevice {
                     device_id: "UNVERIFIED".into(),
-                    key_fingerprint: unverified_key.short_fingerprint(),
+                    key_fingerprint: unverified_key.full_fingerprint(),
                     delegated_by: None,
                     approved_at_ms: 1,
                 },
@@ -2633,17 +2664,17 @@ mod tests {
             approvers: vec![
                 ApproverRecord {
                     device_id: "ADMIN".into(),
-                    key_fingerprint: admin_key.short_fingerprint(),
+                    key_fingerprint: admin_key.full_fingerprint(),
                     granted_at_ms: 1,
                 },
                 ApproverRecord {
                     device_id: "A".into(),
-                    key_fingerprint: a_key.short_fingerprint(),
+                    key_fingerprint: a_key.full_fingerprint(),
                     granted_at_ms: 1,
                 },
                 ApproverRecord {
                     device_id: "UNVERIFIED".into(),
-                    key_fingerprint: unverified_key.short_fingerprint(),
+                    key_fingerprint: unverified_key.full_fingerprint(),
                     granted_at_ms: 1,
                 },
             ],
@@ -2680,17 +2711,17 @@ mod tests {
         let b_key = DeviceKey::parse("curve-key-B").unwrap();
         let c_key = DeviceKey::parse("curve-key-C").unwrap();
         state.approvals = ApprovalState {
-            schema_version: 1,
+            schema_version: crate::store::APPROVALS_SCHEMA_VERSION,
             approved_devices: vec![
                 ApprovedDevice {
                     device_id: "ADMIN".into(),
-                    key_fingerprint: admin_key.short_fingerprint(),
+                    key_fingerprint: admin_key.full_fingerprint(),
                     delegated_by: None,
                     approved_at_ms: 1,
                 },
                 ApprovedDevice {
                     device_id: "A".into(),
-                    key_fingerprint: a_key.short_fingerprint(),
+                    key_fingerprint: a_key.full_fingerprint(),
                     delegated_by: Some("ADMIN".into()),
                     approved_at_ms: 1,
                 },
@@ -2698,12 +2729,12 @@ mod tests {
             approvers: vec![
                 ApproverRecord {
                     device_id: "ADMIN".into(),
-                    key_fingerprint: admin_key.short_fingerprint(),
+                    key_fingerprint: admin_key.full_fingerprint(),
                     granted_at_ms: 1,
                 },
                 ApproverRecord {
                     device_id: "A".into(),
-                    key_fingerprint: a_key.short_fingerprint(),
+                    key_fingerprint: a_key.full_fingerprint(),
                     granted_at_ms: 1,
                 },
             ],
@@ -2714,7 +2745,7 @@ mod tests {
                 request_id: String::new(),
                 requester_device: requester.to_owned(),
                 requester_key: key.as_str().to_owned(),
-                requester_key_fingerprint: key.short_fingerprint(),
+                requester_key_fingerprint: key.full_fingerprint(),
                 approver_device: approver.to_owned(),
                 approver_key_fingerprint: fp.to_owned(),
                 listener_device: "WORK".to_owned(),
@@ -2726,7 +2757,7 @@ mod tests {
             };
         let chained = state
             .insert_pending_request(
-                make_request("B", &b_key, "A", &a_key.short_fingerprint()),
+                make_request("B", &b_key, "A", &a_key.full_fingerprint()),
                 1_000,
             )
             .unwrap();
@@ -2745,7 +2776,7 @@ mod tests {
         assert!(!state.is_approved("C"));
         let legit = state
             .insert_pending_request(
-                make_request("B", &b_key, "ADMIN", &admin_key.short_fingerprint()),
+                make_request("B", &b_key, "ADMIN", &admin_key.full_fingerprint()),
                 1_000,
             )
             .unwrap();
@@ -2765,24 +2796,24 @@ mod tests {
         let peer_key = DeviceKey::parse("curve-key-PEER").unwrap();
         let mut state = state_with_own_identity();
         state.approvals = ApprovalState {
-            schema_version: 1,
+            schema_version: crate::store::APPROVALS_SCHEMA_VERSION,
             approved_devices: vec![
                 ApprovedDevice {
                     device_id: "ADMIN".into(),
-                    key_fingerprint: admin_key.short_fingerprint(),
+                    key_fingerprint: admin_key.full_fingerprint(),
                     delegated_by: None,
                     approved_at_ms: 1,
                 },
                 ApprovedDevice {
                     device_id: "PEER".into(),
-                    key_fingerprint: peer_key.short_fingerprint(),
+                    key_fingerprint: peer_key.full_fingerprint(),
                     delegated_by: None,
                     approved_at_ms: 1,
                 },
             ],
             approvers: vec![ApproverRecord {
                 device_id: "ADMIN".into(),
-                key_fingerprint: admin_key.short_fingerprint(),
+                key_fingerprint: admin_key.full_fingerprint(),
                 granted_at_ms: 1,
             }],
         };
@@ -2792,9 +2823,9 @@ mod tests {
                     request_id: String::new(),
                     requester_device: "PEER".into(),
                     requester_key: peer_key.as_str().to_owned(),
-                    requester_key_fingerprint: peer_key.short_fingerprint(),
+                    requester_key_fingerprint: peer_key.full_fingerprint(),
                     approver_device: "ADMIN".into(),
-                    approver_key_fingerprint: admin_key.short_fingerprint(),
+                    approver_key_fingerprint: admin_key.full_fingerprint(),
                     listener_device: "WORK".into(),
                     challenge: String::new(),
                     confirmation_phrase: String::new(),
@@ -2813,10 +2844,56 @@ mod tests {
             .find(|device| device.device_id == "PEER")
             .expect("local approval remains");
         assert!(grant.delegated_by.is_none());
-        assert_eq!(grant.key_fingerprint, peer_key.short_fingerprint());
+        assert_eq!(grant.key_fingerprint, peer_key.full_fingerprint());
         state.remove_approver("ADMIN", 1_300).unwrap();
         assert!(state.is_approved("PEER"));
         assert!(!state.is_approved("REQUESTER"));
+    }
+
+    #[test]
+    fn distinct_keys_with_forged_short_fingerprint_are_rejected() {
+        let key_a = DeviceKey::parse("curve-key-A").unwrap();
+        let key_b = DeviceKey::parse("curve-key-B").unwrap();
+        assert_ne!(key_a.as_str(), key_b.as_str());
+        let forged = ApprovalState {
+            schema_version: crate::store::APPROVALS_SCHEMA_VERSION,
+            approved_devices: vec![ApprovedDevice {
+                device_id: "PEER".into(),
+                key_fingerprint: key_a.short_fingerprint(),
+                delegated_by: None,
+                approved_at_ms: 1,
+            }],
+            approvers: Vec::new(),
+        };
+        assert!(forged.validate().is_err());
+
+        let mut state = AuthState::new();
+        state.approvals = ApprovalState {
+            schema_version: crate::store::APPROVALS_SCHEMA_VERSION,
+            approved_devices: vec![ApprovedDevice {
+                device_id: "PEER".into(),
+                key_fingerprint: key_a.full_fingerprint(),
+                delegated_by: None,
+                approved_at_ms: 1,
+            }],
+            approvers: Vec::new(),
+        };
+        // The short display fingerprint of key A is never an approval binding,
+        // and neither key A's full digest nor a fabricated short value approves
+        // the distinct key B.
+        assert!(!state.is_approved_with_fingerprint("PEER", &key_a.short_fingerprint()));
+        assert!(!state.is_approved_with_fingerprint("PEER", &key_b.full_fingerprint()));
+        assert!(state.is_approved_with_fingerprint("PEER", &key_a.full_fingerprint()));
+
+        let rotated = [DirectoryDevice {
+            device_id: "PEER".to_owned(),
+            label: None,
+            key: Some(key_b.as_str().to_owned()),
+            verified: true,
+            cross_signed_by_owner: false,
+        }];
+        assert!(state.reconcile_approvals(&rotated));
+        assert!(!state.is_approved("PEER"));
     }
 
     #[test]

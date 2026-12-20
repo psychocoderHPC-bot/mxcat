@@ -218,7 +218,7 @@ fn backend_own_key_fp(inner: &Arc<EngineInner>) -> Option<String> {
         .own_identity()
         .and_then(|identity| identity.device_key)
         .and_then(|key| DeviceKey::parse(&key).ok())
-        .map(|key| key.short_fingerprint())
+        .map(|key| key.full_fingerprint())
 }
 
 fn local_key_fingerprint(inner: &Arc<EngineInner>, auth: &AuthState) -> Option<String> {
@@ -1649,7 +1649,7 @@ async fn verify_start(
         .as_deref()
         .and_then(|key| DeviceKey::parse(key).ok())
     {
-        Some(key) => key.short_fingerprint(),
+        Some(key) => key.full_fingerprint(),
         None => {
             return Err(EngineError::TrustRequired(
                 "target device has no usable key for SAS verification".into(),
@@ -2015,7 +2015,7 @@ async fn devices(inner: &Arc<EngineInner>, ctx: &EngineContext) -> Result<IpcRes
             .approved_devices
             .iter()
             .find(|entry| entry.device_id == device.device_id)
-            .map(|entry| entry.key_fingerprint.clone())
+            .map(|entry| super::state::display_short_fingerprint(&entry.key_fingerprint))
             .or_else(|| {
                 device
                     .key
@@ -2066,7 +2066,7 @@ async fn trust(
         .ok_or_else(|| EngineError::TrustRequired("device has no verified key".into()))?;
     let key =
         DeviceKey::parse(key_text).map_err(|err| EngineError::InvalidRequest(err.to_string()))?;
-    let fingerprint = key.short_fingerprint();
+    let fingerprint = key.full_fingerprint();
     let now = proto::now_ms();
     let backend_fp = backend_own_key_fp(inner);
     let _operation = inner.approval_gate.lock().await?;
@@ -2938,7 +2938,7 @@ async fn verify_requester_fresh(
         .key
         .as_deref()
         .and_then(|key| DeviceKey::parse(key).ok())
-        .is_some_and(|key| key.short_fingerprint() == pending.requester_key_fingerprint);
+        .is_some_and(|key| key.full_fingerprint() == pending.requester_key_fingerprint);
     if !key_ok {
         return Err(EngineError::AuthDenied(
             "requesting device key changed since the access request".into(),

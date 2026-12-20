@@ -1774,7 +1774,9 @@ impl VerifiedPeer {
 
     /// Bound verified peer key fingerprint used for authorization bindings.
     ///
-    /// The value is printable token text and is redacted from `Debug` output.
+    /// The trusted adapter supplies the full SHA-256 key fingerprint (or an
+    /// equivalent exact key binding), never the short display fingerprint. The
+    /// value is printable token text and is redacted from `Debug` output.
     pub fn key_fingerprint(&self) -> &str {
         &self.key_fingerprint
     }

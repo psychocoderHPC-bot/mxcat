@@ -100,7 +100,7 @@ fn trusted_peer(name: &str) -> VerifiedPeer {
 
 fn authorizer_for(name: &str) -> DeviceV1Authorizer {
     let mut policy = ListenerPolicy::device_v1();
-    policy.approve_peer(device_id(name));
+    policy.approve_peer(device_id(name), "sha256:0123456789abcdef");
     DeviceV1Authorizer::new(policy).expect("valid listener policy")
 }
 

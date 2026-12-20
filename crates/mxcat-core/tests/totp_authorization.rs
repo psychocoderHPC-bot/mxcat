@@ -80,10 +80,12 @@ fn context(session_id: SessionId, method: AuthorizationMethod) -> VerifiedSessio
     VerifiedSessionContext::new(session_id, generation(7), peer(), true, method).expect("context")
 }
 
+const PEER_KEY: &str = "fingerprint-secret-token";
+
 fn policy() -> TotpListenerPolicy {
     TotpListenerPolicy::new(binding())
         .expect("policy")
-        .with_approved_peers([DeviceId::new("HOME_ID").expect("device")])
+        .with_approved_peers([(DeviceId::new("HOME_ID").expect("device"), PEER_KEY)])
 }
 
 fn new_authorizer() -> TotpAuthorizer {
@@ -316,7 +318,7 @@ fn totp_begin_binds_context_policy_and_connection_without_downgrade() {
 
     // Device-v1 policy/authorizer cannot be swapped or downgraded.
     let mut device_policy = ListenerPolicy::device_v1();
-    device_policy.approve_peer(DeviceId::new("HOME_ID").unwrap());
+    device_policy.approve_peer(DeviceId::new("HOME_ID").unwrap(), PEER_KEY);
     let mut device = DeviceV1Authorizer::new(device_policy).expect("device");
     assert!(matches!(
         mxcat_core::auth::SessionAuthorizer::begin(
