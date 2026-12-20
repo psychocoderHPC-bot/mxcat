@@ -24,6 +24,27 @@ pub fn mxcat_bin() -> &'static str {
     env!("CARGO_BIN_EXE_mxcat")
 }
 
+/// Build a stdout handle whose peer read direction is already shut down.
+///
+/// `pipe()` without `O_CLOEXEC` can leak the read end into processes spawned by
+/// sibling test threads if the test thread is preempted before closing it;
+/// such a leaked reader keeps the pipe writable and hides `BrokenPipe`. A
+/// socket pair whose peer is shut down for reading makes every write fail with
+/// `EPIPE` through shared socket state, regardless of descriptor inheritance.
+pub fn broken_stdout_stdio() -> std::process::Stdio {
+    use std::net::Shutdown;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::process::Stdio;
+
+    let (stdout, peer) = UnixStream::pair().expect("stdout socketpair");
+    peer.shutdown(Shutdown::Read)
+        .expect("shutdown stdout peer read direction");
+    drop(peer);
+    let stdout: OwnedFd = stdout.into();
+    Stdio::from(stdout)
+}
+
 pub struct TestEnv {
     pub base: PathBuf,
     pub home: PathBuf,
