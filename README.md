@@ -188,7 +188,7 @@ Precedence is command line, then `MXCAT_` environment overrides, then the select
 
 ## License
 
-mxcat is licensed under the Mozilla Public License 2.0 (`MPL-2.0`). The canonical license text is [LICENSES/MPL-2.0.txt](LICENSES/MPL-2.0.txt) and [LICENSE](LICENSE). Third-party dependencies retain their own licenses; see [dependencies](docs/dependencies.md). Source for a distributed binary must remain available under the MPL-2.0, and applicable upstream license texts and notices must accompany distributions.
+mxcat is licensed under the Mozilla Public License 2.0 (`MPL-2.0`). The canonical license text is [LICENSES/MPL-2.0.txt](LICENSES/MPL-2.0.txt); [LICENSE](LICENSE) is the project license pointer. Third-party dependencies retain their own licenses; see [dependencies](docs/dependencies.md). Source for a distributed binary must remain available under the MPL-2.0, and applicable upstream license texts and notices must accompany distributions.
 
 ## Contributing and security reporting
 
