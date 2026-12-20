@@ -9,7 +9,7 @@ mxcat uses Matrix-signaled authenticated WebRTC (DTLS DataChannels), with option
 
 ## Quick start
 
-Prerequisites: Linux at both ends, Rust stable (workspace MSRV 1.96), a C/C++ compiler, CMake, `pkg-config`, and `perl`; SQLite is built from the bundled source through `cc`. The optional local HTTP fixture also requires Python 3. You also need a Matrix account whose homeserver supports OAuth device authorization or browser PKCE in `auth_metadata` plus device verification. See [dependencies](docs/dependencies.md) and [getting started](docs/getting-started.md).
+Prerequisites: Linux at both ends, Rust stable (workspace MSRV 1.96), a C/C++ compiler, CMake, `pkg-config`, and `perl`; SQLite is built from the bundled source through `cc`. The optional local HTTP fixture also requires Python 3. You also need a Matrix account whose homeserver supports OAuth device authorization or browser PKCE in `auth_metadata` plus device verification, and an existing verified Element session for SAS verification. See [dependencies](docs/dependencies.md) and [getting started](docs/getting-started.md).
 
 **Build once on each machine:**
 
@@ -19,28 +19,39 @@ cd mxcat
 cargo build --release --locked -p mxcat-cli --bin mxcat
 ```
 
-**First use on each machine:** sign in, create the passphrase-encrypted profile store, and list devices. Verify the new Matrix device in an existing verified client such as Element before trusting a peer. The device name defaults to `mxcat on <hostname>` unless you pass `--device-name NAME` or set `[login] device_name` / `MXCAT_DEVICE_NAME`.
+**One-time setup on both machines (same Matrix account; each profile is a separate Matrix device):** run `login`, `verify`, and `devices` for each profile, then approve the peer's verified device ID with `trust`. `mxcat verify` starts outgoing SAS only: accept the request in Element, compare the symbols, and confirm. Element-initiated verification is not accepted. `trust` requires verified devices and fails with `TRUST_REQUIRED` otherwise. Use the Element session Device ID from Device overview for `ELEMENT_DEVICE_ID`, not the peer mxcat device ID.
 
 ```bash
-./target/release/mxcat login --user YOUR_MATRIX_ID
-./target/release/mxcat devices
+# terok machine: login, verify, and list devices
+./target/release/mxcat --profile terok login --user YOUR_MATRIX_ID
+./target/release/mxcat --profile terok verify --device ELEMENT_DEVICE_ID
+./target/release/mxcat --profile terok devices
+
+# remote machine: login, verify, and list devices
+./target/release/mxcat --profile remote login --user YOUR_MATRIX_ID
+./target/release/mxcat --profile remote verify --device ELEMENT_DEVICE_ID
+./target/release/mxcat --profile remote devices
+
+# each machine approves the peer's verified device ID
+./target/release/mxcat --profile terok trust --device REMOTE_DEVICE_ID
+./target/release/mxcat --profile remote trust --device TEROK_DEVICE_ID
 ```
 
-**Machine A** (service on `127.0.0.1:4096`; replace `HOME_ID` with Machine B's device ID from `devices`):
+**Forward raw TCP over the Matrix relay** (`--turn matrix` on both sides; `-p PORT` is shorthand for loopback `--target`/`--bind`):
 
 ```bash
-./target/release/mxcat trust --device HOME_ID
-./target/release/mxcat listen foo -p 4096
+# A: terok service listener -> remote connector; test on the remote machine
+./target/release/mxcat --profile terok listen web --target 127.0.0.1:8080 --turn matrix
+./target/release/mxcat --profile remote connect web --bind 127.0.0.1:18080 --turn matrix
+curl http://127.0.0.1:18080/
+
+# B: remote service listener -> terok connector; test on the terok machine
+./target/release/mxcat --profile remote listen ssh --target 127.0.0.1:22 --turn matrix
+./target/release/mxcat --profile terok connect ssh --bind 127.0.0.1:18022 --turn matrix
+ssh -p 18022 USER@127.0.0.1
 ```
 
-**Machine B** (client side; replace `WORK_ID` with Machine A's device ID):
-
-```bash
-./target/release/mxcat trust --device WORK_ID
-./target/release/mxcat connect foo -p 8080
-```
-
-On Machine B, open `http://127.0.0.1:8080/` after `connect` reports ready. To try the bundled synthetic fixture instead of a real service, run `./examples/local-http-demo.sh 4096` on Machine A and `curl --fail --silent --show-error http://127.0.0.1:8080/` on Machine B; the expected body is `mxcat-ok`. If direct UDP is blocked, add `--turn matrix` to both `listen` and `connect`. Read [getting started](docs/getting-started.md) for verification, recovery, and troubleshooting, and [CLI reference](docs/cli.md) for every command, option, exit code, and JSON event.
+Use `status` and `stop --name SERVICE` with the matching `--profile`, for example `./target/release/mxcat --profile remote status` and `./target/release/mxcat --profile remote stop --name web`. Add `--relay-only` on both sides to require a relayed path (live `--relay-only` use remains untested). See [getting started](docs/getting-started.md), [Authentication](docs/authentication.md), [Networking](docs/networking.md), [testing](docs/testing.md), and the [CLI reference](docs/cli.md) for details, troubleshooting, and every command and option.
 
 ## What mxcat provides
 
