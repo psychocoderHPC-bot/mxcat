@@ -20,6 +20,7 @@ struct PairSetup {
     hub: Arc<LoopbackHub>,
     listener_paths: mxcat_runtime::ProfilePaths,
     connector_paths: mxcat_runtime::ProfilePaths,
+    listener_engine: Arc<RuntimeEngine>,
     listener_cancel: CancellationToken,
     connector_cancel: CancellationToken,
     listener_handle: tokio::task::JoinHandle<
@@ -110,6 +111,7 @@ impl PairSetup {
             hub,
             listener_paths,
             connector_paths,
+            listener_engine,
             listener_cancel,
             connector_cancel,
             listener_handle,
@@ -518,33 +520,49 @@ impl BlockedTarget {
     }
 }
 
-async fn start_connect(client: &mut mxcat_runtime::IpcClient, bind_port: u16) -> String {
-    start_connect_with_wait(client, bind_port, 1_000).await
+async fn connect_ready(
+    client: &mut mxcat_runtime::IpcClient,
+    wait_ms: u64,
+) -> (String, Option<String>, Option<String>, Option<String>) {
+    let outcome = connect_job_with_bind_retry(client, Duration::from_secs(45), |bind| {
+        connect_request("foo", bind, wait_ms, 300)
+    })
+    .await;
+    match outcome {
+        ConnectAttemptOutcome::Ready {
+            job,
+            local,
+            peer,
+            path,
+        } => (job, local, peer, path),
+        ConnectAttemptOutcome::Ended { job, status, error } => {
+            panic!("connect job {job} ended with status {status} before ready event: {error:?}")
+        }
+    }
 }
 
-async fn start_connect_with_wait(
+async fn connect_ended(
     client: &mut mxcat_runtime::IpcClient,
-    bind_port: u16,
     wait_ms: u64,
-) -> String {
-    let request = ConnectRequest {
-        name: "foo".into(),
-        bind: Some(format!("127.0.0.1:{bind_port}")),
-        interface: None,
-        port: None,
-        allow_from: Vec::new(),
-        device: None,
-        wait_ms,
-        discovery_timeout_ms: 300,
-        ice: mxcat_runtime::IcePolicyWire {
-            stun: Vec::new(),
-            no_stun: true,
-            turn: mxcat_runtime::TurnModeWire::Off,
-            relay_only: false,
-            ip_family: mxcat_runtime::IpFamilyWire::Auto,
-            network_consent: false,
-        },
-    };
+    timeout: Duration,
+) -> mxcat_runtime::IpcError {
+    let outcome = connect_job_with_bind_retry(client, timeout, |bind| {
+        connect_request("foo", bind, wait_ms, 300)
+    })
+    .await;
+    match outcome {
+        ConnectAttemptOutcome::Ended { job, status, error } => error.unwrap_or_else(|| {
+            panic!("connect job {job} ended with status {status} without error")
+        }),
+        ConnectAttemptOutcome::Ready { job, .. } => {
+            panic!("connect job {job} became ready when failure was expected")
+        }
+    }
+}
+
+async fn start_connect_job(client: &mut mxcat_runtime::IpcClient, wait_ms: u64) -> String {
+    let bind_port = free_loopback_port().await;
+    let request = connect_request("foo", &format!("127.0.0.1:{bind_port}"), wait_ms, 300);
     match client
         .call(IpcRequest::Connect { job: request })
         .await
@@ -553,6 +571,43 @@ async fn start_connect_with_wait(
         IpcResult::JobAccepted { job, .. } => job,
         other => panic!("expected JobAccepted, got {other:?}"),
     }
+}
+
+async fn connect_ready_after_offer(
+    client: &mut mxcat_runtime::IpcClient,
+    engine: &RuntimeEngine,
+    clock: &ManualSuspendClock,
+    wait_ms: u64,
+) -> (String, Option<String>, Option<String>, Option<String>) {
+    const MAX_ATTEMPTS: usize = 16;
+    for attempt in 0..MAX_ATTEMPTS {
+        let baseline = engine.protocol_events_processed();
+        let job = start_connect_job(client, wait_ms).await;
+        wait_until(Duration::from_secs(5), || async {
+            engine.protocol_events_processed() > baseline
+        })
+        .await;
+        // Advance exactly once after the connector actor processed the offer;
+        // this expires the deterministic discovery collection window while the
+        // rest of the handshake stays on a frozen clock.
+        clock.advance_ms(300);
+        let outcome = wait_for_connect_attempt(client, &job, Duration::from_secs(45)).await;
+        match outcome {
+            ConnectAttemptOutcome::Ready {
+                job,
+                local,
+                peer,
+                path,
+            } => return (job, local, peer, path),
+            ConnectAttemptOutcome::Ended {
+                error: Some(error), ..
+            } if error.code == "ADDRESS_IN_USE" && attempt + 1 < MAX_ATTEMPTS => continue,
+            ConnectAttemptOutcome::Ended { job, status, error } => {
+                panic!("connect job {job} ended with status {status} before ready event: {error:?}")
+            }
+        }
+    }
+    unreachable!("connect bind retry attempts exhausted")
 }
 
 async fn establish_session(
@@ -564,15 +619,19 @@ async fn establish_session(
 ) -> (String, std::net::SocketAddr) {
     start_listen(listener_client, target_port, heartbeat_ms, timeout_ms).await;
     let _ = wait_for_job_state(listener_client, "listening").await;
-    let bind_port = free_loopback_port().await;
-    let connect_job = start_connect(connector_client, bind_port).await;
-    let (ready_job, local, peer, path) = wait_for_ready_event(connector_client, "connect").await;
-    assert_eq!(ready_job, connect_job);
+    let (ready_job, local, peer, path) = connect_ready(connector_client, 1_000).await;
     assert_eq!(peer.as_deref(), Some("LISTENER1"));
     assert_eq!(path.as_deref(), Some("direct"));
     let local = local.expect("local bind reported");
     let local_addr: std::net::SocketAddr = local.parse().expect("parse local addr");
     (ready_job, local_addr)
+}
+
+async fn wait_for_sync_control_processed(engine: &RuntimeEngine, expected: u64) {
+    wait_until(Duration::from_secs(3), || async {
+        engine.sync_controls_processed() >= expected
+    })
+    .await;
 }
 
 type EngineDaemonHandle =
@@ -583,6 +642,7 @@ struct MultiSetup {
     listener_paths: mxcat_runtime::ProfilePaths,
     listener_cancel: CancellationToken,
     listener_handle: EngineDaemonHandle,
+    connector_engines: Vec<Arc<RuntimeEngine>>,
     connectors: Vec<(
         mxcat_runtime::ProfilePaths,
         CancellationToken,
@@ -650,6 +710,7 @@ impl MultiSetup {
         )
         .await;
         let mut connectors = Vec::new();
+        let mut connector_engines = Vec::new();
         for (index, (device, key)) in connector_keys.into_iter().enumerate() {
             let paths = env.paths(&format!("connector-{index}"));
             {
@@ -671,6 +732,7 @@ impl MultiSetup {
                 monotonic_clock.clone(),
             ));
             let cancel = CancellationToken::new();
+            connector_engines.push(Arc::clone(&engine));
             let handle = spawn_engine_daemon(
                 DaemonConfig::new(paths.clone()).unwrap(),
                 engine,
@@ -685,6 +747,7 @@ impl MultiSetup {
             listener_paths,
             listener_cancel,
             listener_handle,
+            connector_engines,
             connectors,
         }
     }
@@ -736,30 +799,6 @@ impl mxcat_runtime::SuspendAwareClock for ManualSuspendClock {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn suspend_clock_jump_expires_lease_before_new_admission_and_blocks_stale_io() {
-    async fn advance_until_discovery_done(
-        clock: &ManualSuspendClock,
-        client: &mut mxcat_runtime::IpcClient,
-        job: &str,
-    ) {
-        loop {
-            let state = status_jobs(client)
-                .await
-                .into_iter()
-                .find(|job_info| job_info.job == job)
-                .map(|job_info| job_info.state);
-            match state.as_deref() {
-                Some("registered") | Some("starting") => {
-                    tokio::time::sleep(Duration::from_millis(2)).await;
-                }
-                Some("discovering") => {
-                    clock.advance_ms(100);
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-                _ => return,
-            }
-        }
-    }
-
     let clock = ManualSuspendClock::new(10_000_000);
     let setup = MultiSetup::new_with_monotonic_clock(clock.clone()).await;
     let mut listener_client = setup.listener_client().await;
@@ -784,8 +823,9 @@ async fn suspend_clock_jump_expires_lease_before_new_admission_and_blocks_stale_
             });
         }
     });
-    // Clock stepping stops as soon as discovery resolves, so the control
-    // handshake runs with a frozen clock and cannot expire on slow CI.
+    // Keep the manual clock frozen until the first session is ready; stepping
+    // it while discovery is asynchronous can consume the connect budget under
+    // load and make this test time out nondeterministically.
     start_listen_with_handshake(
         &mut listener_client,
         target_addr.port(),
@@ -800,11 +840,9 @@ async fn suspend_clock_jump_expires_lease_before_new_admission_and_blocks_stale_
 
     let mut connector1 = setup.connector_client(0).await;
     let mut connector2 = setup.connector_client(1).await;
-    let bind_port1 = free_loopback_port().await;
-    let job1 = start_connect_with_wait(&mut connector1, bind_port1, 60_000).await;
-    advance_until_discovery_done(&clock, &mut connector1, &job1).await;
-    let (ready1, local1, peer1, path1) = wait_for_ready_event(&mut connector1, "connect").await;
-    assert_eq!(ready1, job1);
+    let (job1, local1, peer1, path1) =
+        connect_ready_after_offer(&mut connector1, &setup.connector_engines[0], &clock, 60_000)
+            .await;
     assert_eq!(peer1.as_deref(), Some("LISTENER1"));
     assert_eq!(path1.as_deref(), Some("direct"));
     let old_addr: std::net::SocketAddr = local1.expect("connector1 local").parse().unwrap();
@@ -864,11 +902,9 @@ async fn suspend_clock_jump_expires_lease_before_new_admission_and_blocks_stale_
         Err(_) => panic!("stale connect attempt hung after suspend jump"),
     }
 
-    let bind_port2 = free_loopback_port().await;
-    let job2 = start_connect_with_wait(&mut connector2, bind_port2, 60_000).await;
-    advance_until_discovery_done(&clock, &mut connector2, &job2).await;
-    let (ready2, local2, peer2, path2) = wait_for_ready_event(&mut connector2, "connect").await;
-    assert_eq!(ready2, job2);
+    let (_job2, local2, peer2, path2) =
+        connect_ready_after_offer(&mut connector2, &setup.connector_engines[1], &clock, 60_000)
+            .await;
     assert_eq!(peer2.as_deref(), Some("LISTENER1"));
     assert_eq!(path2.as_deref(), Some("direct"));
     let new_addr: std::net::SocketAddr = local2.expect("connector2 local").parse().unwrap();
@@ -1181,17 +1217,11 @@ async fn multi_mode_two_connectors_no_cross_delivery_and_disconnect_isolation() 
 
     let mut connector1 = setup.connector_client(0).await;
     let mut connector2 = setup.connector_client(1).await;
-    let bind_port1 = free_loopback_port().await;
-    let job1 = start_connect(&mut connector1, bind_port1).await;
-    let (ready1, local1, peer1, path1) = wait_for_ready_event(&mut connector1, "connect").await;
-    assert_eq!(ready1, job1);
+    let (_job1, local1, peer1, path1) = connect_ready(&mut connector1, 1_000).await;
     assert_eq!(peer1.as_deref(), Some("LISTENER1"));
     assert_eq!(path1.as_deref(), Some("direct"));
     let local1: std::net::SocketAddr = local1.expect("connector1 local").parse().unwrap();
-    let bind_port2 = free_loopback_port().await;
-    let job2 = start_connect(&mut connector2, bind_port2).await;
-    let (ready2, local2, peer2, path2) = wait_for_ready_event(&mut connector2, "connect").await;
-    assert_eq!(ready2, job2);
+    let (_job2, local2, peer2, path2) = connect_ready(&mut connector2, 1_000).await;
     assert_eq!(peer2.as_deref(), Some("LISTENER1"));
     assert_eq!(path2.as_deref(), Some("direct"));
     let local2: std::net::SocketAddr = local2.expect("connector2 local").parse().unwrap();
@@ -1331,9 +1361,7 @@ async fn listener_survives_disconnect_and_connect_cancels() {
     let _ = wait_for_job_state(&mut listener_client, "listening").await;
 
     let mut connector_client = setup.connector_client().await;
-    let bind_port = free_loopback_port().await;
-    let _first_connect_job = start_connect(&mut connector_client, bind_port).await;
-    let (_job, local, _, _) = wait_for_ready_event(&mut connector_client, "connect").await;
+    let (_first_connect_job, local, _, _) = connect_ready(&mut connector_client, 1_000).await;
     let local_addr: std::net::SocketAddr = local.expect("local").parse().unwrap();
     drop(connector_client);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
@@ -1371,9 +1399,7 @@ async fn listener_survives_disconnect_and_connect_cancels() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     // A fresh connect job works against the same persistent listener.
-    let second_port = free_loopback_port().await;
-    let _second_job = start_connect(&mut second_client, second_port).await;
-    let (_job, local, _, _) = wait_for_ready_event(&mut second_client, "connect").await;
+    let (_second_job, local, _, _) = connect_ready(&mut second_client, 1_000).await;
     let second_addr: std::net::SocketAddr = local.expect("local").parse().unwrap();
     let mut app = tokio::net::TcpStream::connect(second_addr).await.unwrap();
     app.write_all(b"survives").await.unwrap();
@@ -1474,6 +1500,116 @@ async fn revoke_tears_down_active_session_and_persists_revocation() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn daemon_cancel_closes_live_session_and_open_app_stream() {
+    let setup = PairSetup::new(true).await;
+    let mut listener_client = setup.listener_client().await;
+    let mut connector_client = setup.connector_client().await;
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let target_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = target_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buffer = [0u8; 1024];
+                while let Ok(count) = stream.read(&mut buffer).await {
+                    if count == 0 {
+                        break;
+                    }
+                    if stream.write_all(&buffer[..count]).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    let (_connect_job, local_addr) = establish_session(
+        &mut listener_client,
+        &mut connector_client,
+        target_addr.port(),
+        500,
+        5_000,
+    )
+    .await;
+    let mut app = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::net::TcpStream::connect(local_addr),
+    )
+    .await
+    .expect("app connect timeout")
+    .expect("app connect local");
+    app.write_all(b"held-open").await.unwrap();
+    let mut echoed = [0u8; 9];
+    tokio::time::timeout(Duration::from_secs(3), app.read_exact(&mut echoed))
+        .await
+        .expect("echo timeout")
+        .expect("echo read");
+    assert_eq!(&echoed, b"held-open");
+    wait_for_job_streams(
+        "connector before daemon cancel",
+        &mut connector_client,
+        1,
+        Duration::from_secs(3),
+    )
+    .await;
+    wait_for_job_streams(
+        "listener before daemon cancel",
+        &mut listener_client,
+        1,
+        Duration::from_secs(3),
+    )
+    .await;
+
+    // Cancel the connector daemon token without issuing Stop.
+    setup.connector_cancel.cancel();
+    let connector_report = tokio::time::timeout(Duration::from_secs(10), setup.connector_handle)
+        .await
+        .expect("connector daemon shutdown timeout")
+        .expect("connector daemon join")
+        .expect("connector daemon shutdown");
+    assert_eq!(connector_report.remaining_tasks, 0);
+
+    let mut trailing = Vec::new();
+    match tokio::time::timeout(Duration::from_secs(3), app.read_to_end(&mut trailing)).await {
+        Ok(Ok(_)) => assert!(
+            trailing.is_empty(),
+            "daemon cancel forwarded bytes after closing the app stream"
+        ),
+        Ok(Err(_)) => {}
+        Err(_) => panic!("connector daemon cancel must close the local app stream"),
+    }
+    wait_for_job_streams(
+        "listener after connector daemon cancel",
+        &mut listener_client,
+        0,
+        Duration::from_secs(5),
+    )
+    .await;
+    assert!(
+        status_jobs(&mut listener_client)
+            .await
+            .iter()
+            .any(|job| job.name == "foo"),
+        "listener daemon must remain alive after connector cancellation"
+    );
+
+    // Cancel the listener daemon token too; no Stop command was used.
+    setup.listener_cancel.cancel();
+    let listener_report = tokio::time::timeout(Duration::from_secs(10), setup.listener_handle)
+        .await
+        .expect("listener daemon shutdown timeout")
+        .expect("listener daemon join")
+        .expect("listener daemon shutdown");
+    assert_eq!(listener_report.remaining_tasks, 0);
+    drop(listener_client);
+    drop(connector_client);
+    target_task.abort();
+    let _ = &setup.env;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn heartbeat_lease_deadline_releases_frozen_session() {
     let setup = PairSetup::new(true).await;
     let mut listener_client = setup.listener_client().await;
@@ -1535,11 +1671,7 @@ async fn unauthorized_peer_and_unknown_method_are_denied_before_tcp() {
     });
     start_listen(&mut listener_client, target_addr.port(), 100, 500).await;
     let _ = wait_for_job_state(&mut listener_client, "listening").await;
-    let bind_port = free_loopback_port().await;
-    let connect_job = start_connect(&mut connector_client, bind_port).await;
-    let error =
-        wait_for_job_ended(&mut connector_client, &connect_job, Duration::from_secs(4)).await;
-    let error = error.expect("unauthorized connect must fail");
+    let error = connect_ended(&mut connector_client, 1_000, Duration::from_secs(4)).await;
     assert_eq!(error.code, "NO_RESPONSE");
     assert_eq!(error.exit_code(), 4);
     assert_eq!(accepted.load(Ordering::SeqCst), 0);
@@ -1570,11 +1702,20 @@ async fn unauthorized_peer_and_unknown_method_are_denied_before_tcp() {
     });
     start_listen(&mut listener_client, target_addr.port(), 100, 500).await;
     let _ = wait_for_job_state(&mut listener_client, "listening").await;
-    let bind_port = free_loopback_port().await;
-    let connect_job = start_connect(&mut connector_client, bind_port).await;
-    let error =
-        wait_for_job_ended(&mut connector_client, &connect_job, Duration::from_secs(4)).await;
-    assert!(error.is_some(), "unsupported method must not reach READY");
+    let outcome =
+        connect_job_with_bind_retry(&mut connector_client, Duration::from_secs(4), |bind| {
+            connect_request("foo", bind, 1_000, 300)
+        })
+        .await;
+    match outcome {
+        ConnectAttemptOutcome::Ended { error: Some(_), .. } => {}
+        ConnectAttemptOutcome::Ended { job, error, .. } => panic!(
+            "unsupported method must not reach READY: job {job} ended without error: {error:?}"
+        ),
+        ConnectAttemptOutcome::Ready { job, .. } => {
+            panic!("unsupported method must not reach READY: job {job} became ready")
+        }
+    }
     assert_eq!(accepted.load(Ordering::SeqCst), 0);
     assert!(
         status_jobs(&mut listener_client)
@@ -1582,6 +1723,79 @@ async fn unauthorized_peer_and_unknown_method_are_denied_before_tcp() {
             .iter()
             .any(|job| job.name == "foo"),
         "listener survives unsupported authorization method"
+    );
+    target_task.abort();
+    setup.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inbound_unapproved_peer_is_denied_despite_local_approval_before_tcp() {
+    let setup = PairSetup::new(true).await;
+    setup.hub.set_inbound_approval("CONNECTOR1", false);
+    let mut listener_client = setup.listener_client().await;
+    let mut connector_client = setup.connector_client().await;
+    match listener_client.call(IpcRequest::Devices).await.unwrap() {
+        IpcResult::Devices { devices } => {
+            let peer = devices
+                .iter()
+                .find(|device| device.device_id == "CONNECTOR1")
+                .expect("connector listed on listener");
+            assert!(peer.approved, "listener must hold local approval for peer");
+        }
+        other => panic!("expected devices, got {other:?}"),
+    }
+    assert!(
+        setup
+            .hub
+            .approvals_synced_to("LISTENER1")
+            .is_some_and(|approvals| approvals
+                .approved_devices
+                .iter()
+                .any(|device| device.device_id == "CONNECTOR1")),
+        "listener approval must be synced to the backend"
+    );
+
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let accepted_clone = accepted.clone();
+    let target_task = tokio::spawn(async move {
+        while let Ok((_stream, _)) = target_listener.accept().await {
+            accepted_clone.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    start_listen(&mut listener_client, target_addr.port(), 100, 500).await;
+    let _ = wait_for_job_state(&mut listener_client, "listening").await;
+
+    let discovered = connector_client
+        .call(IpcRequest::Discover {
+            name: Some("foo".into()),
+            discovery_timeout_ms: Some(400),
+        })
+        .await
+        .unwrap();
+    match discovered {
+        IpcResult::Discovered { services } => {
+            assert!(
+                services.is_empty(),
+                "backend-unapproved Discover must not receive an offer: {services:?}"
+            );
+        }
+        other => panic!("expected discovered, got {other:?}"),
+    }
+    let error = connect_ended(&mut connector_client, 1_000, Duration::from_secs(4)).await;
+    assert_eq!(error.code, "NO_RESPONSE");
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        0,
+        "backend-unapproved Connect must not reach the target"
+    );
+    assert!(
+        status_jobs(&mut listener_client)
+            .await
+            .iter()
+            .any(|job| job.name == "foo"),
+        "listener survives unapproved inbound discovery"
     );
     target_task.abort();
     setup.shutdown().await;
@@ -1680,6 +1894,10 @@ async fn http_fixture_loads_assets_and_streams_over_loopback_session() {
         .await
         .expect("stream completion timeout")
         .expect("stream completion read");
+    wait_until(Duration::from_secs(3), || async {
+        fixture.stats.streams_finished.load(Ordering::SeqCst) == 1
+    })
+    .await;
     assert_eq!(
         fixture.stats.streams_finished.load(Ordering::SeqCst),
         1,
@@ -1851,6 +2069,10 @@ async fn websocket_echo_tabs_remain_independent_over_loopback_session() {
     .await
     .expect("paused stream completion timeout")
     .expect("paused stream completion read");
+    wait_until(Duration::from_secs(3), || async {
+        fixture.stats.streams_finished.load(Ordering::SeqCst) == 1
+    })
+    .await;
     assert_eq!(fixture.stats.streams_finished.load(Ordering::SeqCst), 1);
     let split = stream_received
         .windows(4)
@@ -2225,18 +2447,16 @@ async fn sync_failure_stops_admissions_until_trust_refresh() {
     let _ = wait_for_job_state(&mut listener_client, "listening").await;
 
     // Stop admissions with a sync failure.
+    let mut processed = setup.listener_engine.sync_controls_processed();
     setup.hub.deliver_sync_control(
         "LISTENER1",
         mxcat_runtime::SyncControl::Failed {
             reason: mxcat_runtime::SyncFailure::Transient("offline".into()),
         },
     );
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    let bind_port = free_loopback_port().await;
-    let failed_job = start_connect_with_wait(&mut connector_client, bind_port, 0).await;
-    let error = wait_for_job_ended(&mut connector_client, &failed_job, Duration::from_secs(3))
-        .await
-        .expect("connect during sync failure must fail");
+    processed += 1;
+    wait_for_sync_control_processed(&setup.listener_engine, processed).await;
+    let error = connect_ended(&mut connector_client, 0, Duration::from_secs(3)).await;
     assert_eq!(error.code, "BUSY");
     assert_eq!(error.exit_code(), 6);
 
@@ -2244,27 +2464,18 @@ async fn sync_failure_stops_admissions_until_trust_refresh() {
     setup
         .hub
         .deliver_sync_control("LISTENER1", mxcat_runtime::SyncControl::Restored);
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    let bind_port = free_loopback_port().await;
-    let still_blocked = start_connect_with_wait(&mut connector_client, bind_port, 0).await;
-    let error = wait_for_job_ended(
-        &mut connector_client,
-        &still_blocked,
-        Duration::from_secs(3),
-    )
-    .await
-    .expect("connect before trust refresh must fail");
+    processed += 1;
+    wait_for_sync_control_processed(&setup.listener_engine, processed).await;
+    let error = connect_ended(&mut connector_client, 0, Duration::from_secs(3)).await;
     assert_eq!(error.code, "BUSY");
 
     // Trust refresh completes and new admissions succeed.
     setup
         .hub
         .deliver_sync_control("LISTENER1", mxcat_runtime::SyncControl::TrustRefreshed);
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    let bind_port = free_loopback_port().await;
-    let _job = start_connect(&mut connector_client, bind_port).await;
-    let (_ready_job, _local, peer, _path) =
-        wait_for_ready_event(&mut connector_client, "connect").await;
+    processed += 1;
+    wait_for_sync_control_processed(&setup.listener_engine, processed).await;
+    let (_ready_job, _local, peer, _path) = connect_ready(&mut connector_client, 1_000).await;
     assert_eq!(peer.as_deref(), Some("LISTENER1"));
 
     let _ = listener_client
@@ -2327,11 +2538,7 @@ async fn rtc_path_property_loss_fails_connector_with_no_ice_path() {
         "CONNECTOR1",
         Some("relay-only property lost: selected path is not relayed"),
     );
-    let bind_port = free_loopback_port().await;
-    let connect_job = start_connect(&mut connector_client, bind_port).await;
-    let error = wait_for_job_ended(&mut connector_client, &connect_job, Duration::from_secs(3))
-        .await
-        .expect("RTC path property loss must end the connector job");
+    let error = connect_ended(&mut connector_client, 1_000, Duration::from_secs(3)).await;
     assert_eq!(error.code, "NO_ICE_PATH");
     assert!(
         error
@@ -2865,6 +3072,7 @@ async fn concurrent_trust_command_cannot_restore_revoked_approval() {
         ),
         LoopbackRtcBackend::new(hub.clone(), "LISTENER1"),
     ));
+    let engine_handle = Arc::clone(&engine);
     let cancel = CancellationToken::new();
     let handle = spawn_engine_daemon(
         DaemonConfig::new(paths.clone()).unwrap(),
@@ -2896,7 +3104,12 @@ async fn concurrent_trust_command_cannot_restore_revoked_approval() {
             changed_devices: Vec::new(),
         },
     );
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        engine_handle
+            .wait_for_approval_gate_waiter(Duration::from_secs(3))
+            .await,
+        "TrustChanged must queue on the approval gate before the blocked save releases"
+    );
     controlled.release_blocked_approval_save();
     let trust_result = trust_task.await.unwrap();
     assert!(
@@ -3054,36 +3267,32 @@ async fn trust_change_persistence_failure_poisons_and_stops_admissions() {
         .unwrap_err();
     assert_eq!(trust_error.code, "STORAGE_FAILURE");
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let bind_port = free_loopback_port().await;
-    let request = ConnectRequest {
-        name: "poisoned-probe".into(),
-        bind: Some(format!("127.0.0.1:{bind_port}")),
-        interface: None,
-        port: None,
-        allow_from: Vec::new(),
-        device: None,
-        wait_ms: 0,
-        discovery_timeout_ms: 300,
-        ice: mxcat_runtime::IcePolicyWire {
-            stun: Vec::new(),
-            no_stun: true,
-            turn: mxcat_runtime::TurnModeWire::Off,
-            relay_only: false,
-            ip_family: mxcat_runtime::IpFamilyWire::Auto,
-            network_consent: false,
-        },
+    let outcome =
+        connect_job_with_bind_retry(&mut client, Duration::from_secs(3), |bind| ConnectRequest {
+            name: "poisoned-probe".into(),
+            bind: Some(bind.to_owned()),
+            interface: None,
+            port: None,
+            allow_from: Vec::new(),
+            device: None,
+            wait_ms: 0,
+            discovery_timeout_ms: 300,
+            ice: mxcat_runtime::IcePolicyWire {
+                stun: Vec::new(),
+                no_stun: true,
+                turn: mxcat_runtime::TurnModeWire::Off,
+                relay_only: false,
+                ip_family: mxcat_runtime::IpFamilyWire::Auto,
+                network_consent: false,
+            },
+        })
+        .await;
+    let connect_error = match outcome {
+        ConnectAttemptOutcome::Ended {
+            error: Some(error), ..
+        } => error,
+        other => panic!("connect during poisoned approval state must end with error: {other:?}"),
     };
-    let failed_job = match client
-        .call(IpcRequest::Connect { job: request })
-        .await
-        .unwrap()
-    {
-        IpcResult::JobAccepted { job, .. } => job,
-        other => panic!("expected JobAccepted, got {other:?}"),
-    };
-    let connect_error = wait_for_job_ended(&mut client, &failed_job, Duration::from_secs(3))
-        .await
-        .expect("connect during poisoned approval state must end");
     assert_eq!(connect_error.code, "STORAGE_FAILURE");
     assert!(!connect_error.retryable);
     drop(client);
@@ -3211,11 +3420,7 @@ async fn pre_connected_ice_failure_maps_to_no_ice_path() {
         "CONNECTOR1",
         Some("ICE connection failed before a verified path was selected"),
     );
-    let bind_port = free_loopback_port().await;
-    let connect_job = start_connect(&mut connector_client, bind_port).await;
-    let error = wait_for_job_ended(&mut connector_client, &connect_job, Duration::from_secs(3))
-        .await
-        .expect("pre-connected ICE failure must end the connector job");
+    let error = connect_ended(&mut connector_client, 1_000, Duration::from_secs(3)).await;
     assert_eq!(error.code, "NO_ICE_PATH");
     assert!(
         error
@@ -3247,11 +3452,7 @@ async fn pre_connected_rtc_create_failure_maps_to_no_ice_path() {
         "CONNECTOR1",
         Some("relay-only requires an effective TURN relay"),
     );
-    let bind_port = free_loopback_port().await;
-    let connect_job = start_connect(&mut connector_client, bind_port).await;
-    let error = wait_for_job_ended(&mut connector_client, &connect_job, Duration::from_secs(3))
-        .await
-        .expect("pre-connected RTC create failure must end the connector job");
+    let error = connect_ended(&mut connector_client, 1_000, Duration::from_secs(3)).await;
     assert_eq!(error.code, "NO_ICE_PATH");
     assert!(
         error
@@ -3878,11 +4079,7 @@ async fn genuine_handshake_timeout_maps_to_negotiation_failed() {
     .await;
     let _ = wait_for_job_state(&mut listener_client, "listening").await;
     setup.hub.stall_wait_connected("CONNECTOR1");
-    let bind_port = free_loopback_port().await;
-    let connect_job = start_connect(&mut connector_client, bind_port).await;
-    let error = wait_for_job_ended(&mut connector_client, &connect_job, Duration::from_secs(3))
-        .await
-        .expect("genuine handshake timeout must end the connector job");
+    let error = connect_ended(&mut connector_client, 1_000, Duration::from_secs(3)).await;
     assert_eq!(
         error.code, "NEGOTIATION_FAILED",
         "handshake timeout must not be misclassified as NO_ICE_PATH: {error:?}"
@@ -3920,11 +4117,7 @@ async fn listener_buffers_early_candidates_and_preserves_order() {
     let target_addr = target_listener.local_addr().unwrap();
     start_listen(&mut listener_client, target_addr.port(), 100, 500).await;
     let _ = wait_for_job_state(&mut listener_client, "listening").await;
-    let bind_port = free_loopback_port().await;
-    let connect_job = start_connect(&mut connector_client, bind_port).await;
-    let (ready_job, _local, peer, _path) =
-        wait_for_ready_event(&mut connector_client, "connect").await;
-    assert_eq!(ready_job, connect_job);
+    let (_ready_job, _local, peer, _path) = connect_ready(&mut connector_client, 1_000).await;
     assert_eq!(peer.as_deref(), Some("LISTENER1"));
     let seen = setup.hub.remote_candidates_seen("LISTENER1");
     assert_eq!(

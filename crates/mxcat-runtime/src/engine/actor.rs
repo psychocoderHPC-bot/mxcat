@@ -506,6 +506,8 @@ pub struct Actor {
     store: Arc<Mutex<Option<Arc<dyn StateStore>>>>,
     enrollment_decision_fetches: Arc<AtomicU64>,
     enrollment_decision_processed: Arc<AtomicU64>,
+    sync_controls_processed: Arc<AtomicU64>,
+    protocol_events_processed: Arc<AtomicU64>,
     last_tick_ms: u64,
     machine: SessionMachine,
     jobs: BTreeMap<String, JobEntry>,
@@ -606,6 +608,8 @@ impl Actor {
         machine: SessionMachine,
         enrollment_decision_fetches: Arc<AtomicU64>,
         enrollment_decision_processed: Arc<AtomicU64>,
+        sync_controls_processed: Arc<AtomicU64>,
+        protocol_events_processed: Arc<AtomicU64>,
         totp: Arc<Mutex<Option<Arc<totp::TotpService>>>>,
         totp_clock_monitor: Arc<TotpClockMonitor>,
         totp_policy_lock: Arc<Mutex<()>>,
@@ -624,6 +628,8 @@ impl Actor {
             store,
             enrollment_decision_fetches,
             enrollment_decision_processed,
+            sync_controls_processed,
+            protocol_events_processed,
             last_tick_ms: 0,
             machine,
             jobs: BTreeMap::new(),
@@ -721,9 +727,16 @@ impl Actor {
                 reply,
             } => self.handle_discover(service, timeout_ms, reply),
             ActorMsg::Inbound(event) => match event {
-                InboundEvent::Protocol(event) => self.handle_inbound_protocol(event),
+                InboundEvent::Protocol(event) => {
+                    self.handle_inbound_protocol(event);
+                    self.protocol_events_processed
+                        .fetch_add(1, Ordering::SeqCst);
+                }
                 InboundEvent::Enrollment(event) => self.handle_inbound_enrollment(event).await,
-                InboundEvent::Sync(control) => self.handle_sync_control(control).await,
+                InboundEvent::Sync(control) => {
+                    self.handle_sync_control(control).await;
+                    self.sync_controls_processed.fetch_add(1, Ordering::SeqCst);
+                }
             },
             ActorMsg::InboundFailed(detail) => {
                 tracing::debug!(%detail, "signaling transport failed");

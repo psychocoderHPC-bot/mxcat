@@ -639,6 +639,8 @@ pub struct EngineInner {
     totp_purge_task: Mutex<Option<JoinHandle<()>>>,
     enrollment_decision_fetches: Arc<AtomicU64>,
     enrollment_decision_processed: Arc<AtomicU64>,
+    sync_controls_processed: Arc<AtomicU64>,
+    protocol_events_processed: Arc<AtomicU64>,
 }
 
 /// Credential/trust generation captured before an await that may attach a
@@ -994,6 +996,8 @@ impl EngineInner {
             mxcat_core::SessionMachine::with_request_namespace(namespace),
             self.enrollment_decision_fetches.clone(),
             self.enrollment_decision_processed.clone(),
+            self.sync_controls_processed.clone(),
+            self.protocol_events_processed.clone(),
             self.totp.clone(),
             self.totp_clock_monitor.clone(),
             self.totp_policy_lock.clone(),
@@ -1233,6 +1237,8 @@ impl RuntimeEngine {
                 totp_purge_task: Mutex::new(None),
                 enrollment_decision_fetches: Arc::new(AtomicU64::new(0)),
                 enrollment_decision_processed: Arc::new(AtomicU64::new(0)),
+                sync_controls_processed: Arc::new(AtomicU64::new(0)),
+                protocol_events_processed: Arc::new(AtomicU64::new(0)),
             }),
         }
     }
@@ -1333,6 +1339,18 @@ impl RuntimeEngine {
         self.inner
             .enrollment_decision_processed
             .load(Ordering::SeqCst)
+    }
+
+    /// Test hook: number of sync control events processed by the actor.
+    #[doc(hidden)]
+    pub fn sync_controls_processed(&self) -> u64 {
+        self.inner.sync_controls_processed.load(Ordering::SeqCst)
+    }
+
+    /// Test hook: number of inbound protocol events processed by the actor.
+    #[doc(hidden)]
+    pub fn protocol_events_processed(&self) -> u64 {
+        self.inner.protocol_events_processed.load(Ordering::SeqCst)
     }
 
     /// Access the shared inner handle for embedding/T9b wiring.
