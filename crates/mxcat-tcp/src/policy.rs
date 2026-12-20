@@ -105,6 +105,7 @@ pub struct LocalTargetDetail {
 #[derive(Clone, PartialEq, Eq)]
 pub struct PinnedConnectPlan {
     addresses: Vec<SocketAddr>,
+    generation: Generation,
     budget: Duration,
 }
 
@@ -112,6 +113,11 @@ impl PinnedConnectPlan {
     /// Pinned addresses eligible for connection attempts.
     pub fn addresses(&self) -> &[SocketAddr] {
         &self.addresses
+    }
+
+    /// Listener generation bound into this pin plan.
+    pub const fn generation(&self) -> Generation {
+        self.generation
     }
 
     /// Overall connection budget.
@@ -140,6 +146,7 @@ impl PinnedConnectPlan {
 impl fmt::Debug for PinnedConnectPlan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PinnedConnectPlan")
+            .field("generation", &self.generation)
             .field("address_count", &self.addresses.len())
             .field("budget", &self.budget)
             .finish()
@@ -276,6 +283,7 @@ impl PinnedTarget {
     pub fn connect_plan(&self) -> PinnedConnectPlan {
         PinnedConnectPlan {
             addresses: self.addresses.clone(),
+            generation: self.generation,
             budget: self.connect_budget,
         }
     }

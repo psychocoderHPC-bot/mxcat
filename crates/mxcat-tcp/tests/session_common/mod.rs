@@ -6,7 +6,8 @@
 #![allow(dead_code)]
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mxcat_core::model::{PeerApproval, PeerVerification};
@@ -17,8 +18,8 @@ use mxcat_core::{
 };
 use mxcat_protocol::codec::Frame;
 use mxcat_tcp::{
-    BoxFuture, EffectiveBind, InterfaceLookup, OsTargetResolver, PinnedTarget, StreamChannel,
-    StreamTransport, TargetPinConfig, TcpResult, TransportError, parse_allow_from,
+    BoxFuture, EffectiveBind, InterfaceLookup, OsTargetResolver, PinnedTarget, SessionExpiry,
+    StreamChannel, StreamTransport, TargetPinConfig, TcpResult, TransportError, parse_allow_from,
     parse_bind_endpoint, parse_target_endpoint, prepare_bind,
 };
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
@@ -75,6 +76,28 @@ impl InterfaceLookup for TestLookup {
             .lock()
             .expect("test lookup mutex poisoned")
             .clone())
+    }
+}
+
+pub struct ToggleExpiry {
+    expired: AtomicBool,
+}
+
+impl ToggleExpiry {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            expired: AtomicBool::new(false),
+        })
+    }
+
+    pub fn expire(&self) {
+        self.expired.store(true, Ordering::SeqCst);
+    }
+}
+
+impl SessionExpiry for ToggleExpiry {
+    fn is_expired(&self) -> bool {
+        self.expired.load(Ordering::SeqCst)
     }
 }
 

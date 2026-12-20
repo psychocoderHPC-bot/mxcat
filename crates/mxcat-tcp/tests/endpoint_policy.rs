@@ -717,6 +717,7 @@ fn e07_dns_resolution_pinning_and_generation_restart() {
     );
 
     let plan = pin.connect_plan();
+    assert_eq!(plan.generation(), generation1);
     assert_eq!(plan.budget(), Duration::from_secs(5));
     assert_eq!(plan.attempt(0, Duration::ZERO), Some(pin.addresses()[0]));
     assert_eq!(plan.attempt(1, Duration::ZERO), Some(pin.addresses()[1]));
