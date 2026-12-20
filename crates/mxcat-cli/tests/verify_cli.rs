@@ -172,6 +172,8 @@ enum VerifyMode {
     HoldVerify,
     StoreLockedThenHoldUnlock,
     StoreLockedPoll,
+    InteractivePrompt,
+    PromptReady,
 }
 
 struct VerifyServerState {
@@ -182,6 +184,7 @@ struct VerifyServerState {
     verify_seen: bool,
     unlock_seen: bool,
     include_symbols: Vec<bool>,
+    confirmations: Vec<bool>,
 }
 
 async fn hold_connection_until_disconnect(
@@ -246,6 +249,7 @@ fn spawn_fake_verify_server_with_mode(
         verify_seen: false,
         unlock_seen: false,
         include_symbols: Vec::new(),
+        confirmations: Vec::new(),
     }));
     let task_state = state.clone();
     let task = rt.spawn(async move {
@@ -293,7 +297,10 @@ fn spawn_fake_verify_server_with_mode(
                                     false,
                                 ),
                             },
-                            VerifyMode::Normal | VerifyMode::StoreLockedPoll => IpcResponse::Ok {
+                            VerifyMode::Normal
+                            | VerifyMode::StoreLockedPoll
+                            | VerifyMode::InteractivePrompt
+                            | VerifyMode::PromptReady => IpcResponse::Ok {
                                 result: IpcResult::VerifyWaiting {
                                     device,
                                     state: "requested".into(),
@@ -308,7 +315,9 @@ fn spawn_fake_verify_server_with_mode(
                             }
                             VerifyMode::Normal
                             | VerifyMode::HoldVerify
-                            | VerifyMode::StoreLockedPoll => IpcResponse::Ok {
+                            | VerifyMode::StoreLockedPoll
+                            | VerifyMode::InteractivePrompt
+                            | VerifyMode::PromptReady => IpcResponse::Ok {
                                 result: IpcResult::Unlocked {
                                     user: None,
                                     device: None,
@@ -324,6 +333,8 @@ fn spawn_fake_verify_server_with_mode(
                             guard.polls += 1;
                             guard.include_symbols.push(include_symbols);
                             let poll = guard.polls;
+                            let responds = guard.responds;
+                            let last_confirmation = guard.confirmations.last().copied();
                             drop(guard);
                             if matches!(mode, VerifyMode::StoreLockedPoll) {
                                 IpcResponse::Error {
@@ -333,6 +344,33 @@ fn spawn_fake_verify_server_with_mode(
                                         mxcat_core::ExitStatus::LoginOrTrustRequired,
                                         false,
                                     ),
+                                }
+                            } else if matches!(mode, VerifyMode::PromptReady) {
+                                IpcResponse::Ok {
+                                    result: IpcResult::VerifyPromptReady { device },
+                                }
+                            } else if matches!(mode, VerifyMode::InteractivePrompt) {
+                                if responds == 0 {
+                                    IpcResponse::Ok {
+                                        result: IpcResult::VerifyPrompt {
+                                            device,
+                                            emojis: sample_emojis(),
+                                            decimals: vec![12345, 54321, 11111],
+                                        },
+                                    }
+                                } else if last_confirmation == Some(true) {
+                                    IpcResponse::Ok {
+                                        result: IpcResult::VerifyCompleted { device },
+                                    }
+                                } else {
+                                    IpcResponse::Error {
+                                        error: mxcat_runtime::IpcError::new(
+                                            "VERIFICATION_MISMATCH",
+                                            "SAS symbols did not match",
+                                            mxcat_core::ExitStatus::AuthorizationDenied,
+                                            false,
+                                        ),
+                                    }
                                 }
                             } else if poll == 1 {
                                 IpcResponse::Ok {
@@ -353,15 +391,38 @@ fn spawn_fake_verify_server_with_mode(
                                 result: IpcResult::VerifyCancelled { device },
                             }
                         }
-                        IpcRequest::VerifyRespond { .. } => {
-                            state.lock().unwrap().responds += 1;
-                            IpcResponse::Error {
-                                error: mxcat_runtime::IpcError::new(
-                                    "VERIFICATION_UNSUPPORTED",
-                                    "unexpected confirmation without prompt",
-                                    mxcat_core::ExitStatus::AuthorizationDenied,
-                                    false,
-                                ),
+                        IpcRequest::VerifyRespond { device, confirm } => {
+                            let mut guard = state.lock().unwrap();
+                            guard.responds += 1;
+                            guard.confirmations.push(confirm);
+                            drop(guard);
+                            if matches!(mode, VerifyMode::InteractivePrompt) {
+                                if confirm {
+                                    IpcResponse::Ok {
+                                        result: IpcResult::VerifyWaiting {
+                                            device,
+                                            state: "confirmed".into(),
+                                        },
+                                    }
+                                } else {
+                                    IpcResponse::Error {
+                                        error: mxcat_runtime::IpcError::new(
+                                            "VERIFICATION_MISMATCH",
+                                            "SAS symbols did not match",
+                                            mxcat_core::ExitStatus::AuthorizationDenied,
+                                            false,
+                                        ),
+                                    }
+                                }
+                            } else {
+                                IpcResponse::Error {
+                                    error: mxcat_runtime::IpcError::new(
+                                        "VERIFICATION_UNSUPPORTED",
+                                        "unexpected confirmation without prompt",
+                                        mxcat_core::ExitStatus::AuthorizationDenied,
+                                        false,
+                                    ),
+                                }
                             }
                         }
                         other => IpcResponse::Error {
@@ -494,6 +555,152 @@ fn verify_cli_pty_store_locked_poll_signal_restores_echo_and_exits_130() {
         }),
         "verification was not cancelled after prompt interruption"
     );
+    server.abort();
+    let _ = std::fs::remove_file(socket);
+}
+
+fn assert_json_lines_hide_sas_symbols(output: &str) {
+    for line in output
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with('{'))
+    {
+        let value: serde_json::Value =
+            serde_json::from_str(line).unwrap_or_else(|err| panic!("invalid JSON {line:?}: {err}"));
+        let text = value.to_string();
+        for marker in ["🐶", "Dog", "12345", "54321", "11111"] {
+            assert!(
+                !text.contains(marker),
+                "JSON line leaked SAS material {marker:?}: {text}"
+            );
+        }
+    }
+}
+
+fn run_without_controlling_tty(env: &TestEnv, args: &[&str]) -> std::process::Output {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let mut command = Command::new(mxcat_bin());
+    env.configure_command(&mut command);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // SAFETY: setsid affects only the forked child before exec and detaches
+    // any inherited controlling terminal so /dev/tty cannot be opened.
+    unsafe {
+        command.pre_exec(|| {
+            nix::unistd::setsid().map_err(std::io::Error::from)?;
+            Ok(())
+        });
+    }
+    command.output().expect("run mxcat without tty")
+}
+
+#[test]
+fn verify_cli_pty_interactive_prompt_confirm_true_and_no_json_symbol_leak() {
+    let env = TestEnv::new();
+    let rt = build_rt();
+    let (socket, state, server) =
+        spawn_fake_verify_server_with_mode(&rt, &env, "default", VerifyMode::InteractivePrompt);
+    let mut session = PtySession::spawn(
+        &env,
+        &["--json", "verify", "--device", "ELEMENT_DEVICE"],
+        &[],
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            session.output_text().contains("Matches the other device?")
+        }),
+        "SAS prompt was not rendered on the controlling terminal: {}",
+        session.output_text()
+    );
+    assert_json_lines_hide_sas_symbols(&session.output_text());
+    session.write_input("y\n");
+    let result = session.finish(Duration::from_secs(5));
+    assert_eq!(result.status, Some(0), "output: {}", result.output);
+    assert!(
+        result.echo_enabled_after,
+        "terminal echo was not restored after SAS confirmation"
+    );
+    assert_json_lines_hide_sas_symbols(&result.output);
+    let guard = state.lock().unwrap();
+    assert_eq!(guard.responds, 1);
+    assert_eq!(guard.confirmations, vec![true]);
+    assert!(
+        guard.include_symbols.iter().all(|include| *include),
+        "controlling terminal must request SAS symbols"
+    );
+    drop(guard);
+    server.abort();
+    let _ = std::fs::remove_file(socket);
+}
+
+#[test]
+fn verify_cli_pty_interactive_prompt_confirm_false_submits_mismatch() {
+    let env = TestEnv::new();
+    let rt = build_rt();
+    let (socket, state, server) =
+        spawn_fake_verify_server_with_mode(&rt, &env, "default", VerifyMode::InteractivePrompt);
+    let mut session = PtySession::spawn(
+        &env,
+        &["--json", "verify", "--device", "ELEMENT_DEVICE"],
+        &[],
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            session.output_text().contains("Matches the other device?")
+        }),
+        "SAS prompt was not rendered on the controlling terminal: {}",
+        session.output_text()
+    );
+    session.write_input("n\n");
+    let result = session.finish(Duration::from_secs(5));
+    assert_eq!(result.status, Some(10), "output: {}", result.output);
+    assert!(
+        result.echo_enabled_after,
+        "terminal echo was not restored after SAS decline"
+    );
+    assert!(
+        result.output.contains("VERIFICATION_MISMATCH"),
+        "missing mismatch error: {}",
+        result.output
+    );
+    assert_json_lines_hide_sas_symbols(&result.output);
+    let guard = state.lock().unwrap();
+    assert_eq!(guard.responds, 1);
+    assert_eq!(guard.confirmations, vec![false]);
+    drop(guard);
+    server.abort();
+    let _ = std::fs::remove_file(socket);
+}
+
+#[test]
+fn verify_cli_without_controlling_tty_requires_interactive_confirmation() {
+    let env = TestEnv::new();
+    let rt = build_rt();
+    let (socket, state, server) =
+        spawn_fake_verify_server_with_mode(&rt, &env, "default", VerifyMode::PromptReady);
+    let output =
+        run_without_controlling_tty(&env, &["--json", "verify", "--device", "ELEMENT_DEVICE"]);
+    let (stdout, stderr) = output_text(&output);
+    assert_eq!(output.status.code(), Some(10), "stderr: {stderr}");
+    assert!(
+        stderr.contains("VERIFICATION_INTERACTIVE_REQUIRED"),
+        "stderr: {stderr}"
+    );
+    assert!(!stdout.contains("🐶"));
+    assert!(!stdout.contains("Dog"));
+    assert!(!stderr.contains("🐶"));
+    assert_json_lines_hide_sas_symbols(&stdout);
+    let guard = state.lock().unwrap();
+    assert_eq!(guard.responds, 0);
+    assert!(
+        guard.include_symbols.iter().all(|include| !*include),
+        "non-interactive poll must not request SAS symbols"
+    );
+    drop(guard);
     server.abort();
     let _ = std::fs::remove_file(socket);
 }

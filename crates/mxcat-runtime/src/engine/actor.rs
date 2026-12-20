@@ -36,7 +36,10 @@ use super::backend::{
     DirectoryDevice, InboundEnrollment, InboundEvent, InboundProtocol, SharedBackend,
     TurnCredentialsLease,
 };
-use super::backend::{VerificationOutcome, VerificationSnapshot, VerificationStatus};
+use super::backend::{
+    VerificationCancelKind, VerificationFailureKind, VerificationOutcome, VerificationSnapshot,
+    VerificationStatus,
+};
 use super::control::{ControlMessage, validate_binding};
 use super::rtc::{
     ManagedTurnProvider, RTC_MAX_DATA_PAYLOAD_BYTES, RtcPeer, RtcRole, RtcSessionRequest,
@@ -115,6 +118,8 @@ pub enum ActorMsg {
     VerificationStarted {
         connection_id: u64,
         device: String,
+        expected_key_fingerprint: String,
+        started_reset: bool,
         snapshot: VerificationSnapshot,
         cancel: CancellationToken,
         decisions_tx: mpsc::UnboundedSender<VerificationDecision>,
@@ -124,12 +129,14 @@ pub enum ActorMsg {
     },
     VerificationUpdate {
         connection_id: u64,
+        generation: u64,
+        device: String,
         outcome: VerificationOutcome,
     },
     VerificationQuery {
         connection_id: u64,
         device: String,
-        reply: oneshot::Sender<Result<VerificationOutcome, EngineError>>,
+        reply: oneshot::Sender<Result<VerificationView, EngineError>>,
     },
     VerificationRespond {
         connection_id: u64,
@@ -144,6 +151,11 @@ pub enum ActorMsg {
     },
     VerificationFinish {
         connection_id: u64,
+    },
+    VerificationRevoke {
+        connection_id: u64,
+        device: String,
+        reply: oneshot::Sender<Result<(), EngineError>>,
     },
     ConnectionClosed {
         connection_id: u64,
@@ -487,12 +499,45 @@ fn duration_millis_saturating(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
+/// Queryable state of one active verification flow.
+#[derive(Debug, Clone)]
+pub struct VerificationView {
+    /// Current observed outcome.
+    pub outcome: VerificationOutcome,
+    /// Target key fingerprint captured when the flow started.
+    pub expected_key_fingerprint: String,
+    /// Whether an explicit verification Reset already existed at flow start.
+    pub started_reset: bool,
+}
+
+fn verification_outcome_revokes(outcome: &VerificationOutcome) -> bool {
+    match outcome {
+        VerificationOutcome::Failed(failure) => matches!(
+            failure.kind,
+            VerificationFailureKind::Mismatch | VerificationFailureKind::Denied
+        ),
+        VerificationOutcome::Snapshot(snapshot) => matches!(
+            &snapshot.status,
+            VerificationStatus::Cancelled {
+                kind: VerificationCancelKind::Mismatch | VerificationCancelKind::Denied,
+                ..
+            }
+        ),
+    }
+}
+
 /// Engine actor owning mutable core/job/session state.
 struct ActiveVerification {
     device: String,
+    generation: u64,
+    expected_key_fingerprint: String,
+    started_reset: bool,
+    revocation_triggered: bool,
+    revocation_error: Option<EngineError>,
     outcome: VerificationOutcome,
     decisions: mpsc::UnboundedSender<VerificationDecision>,
     cancel: CancellationToken,
+    driver: tokio::task::JoinHandle<()>,
 }
 
 pub struct Actor {
@@ -523,6 +568,8 @@ pub struct Actor {
     grant_params: BTreeMap<CoreSessionId, GrantParams>,
     pending_discoveries: BTreeMap<String, PendingDiscovery>,
     verifications: BTreeMap<u64, ActiveVerification>,
+    verification_generations: BTreeMap<u64, u64>,
+    next_verification_generation: u64,
     totp: Arc<Mutex<Option<Arc<totp::TotpService>>>>,
     totp_authorizers: BTreeMap<core::ServiceName, core::TotpAuthorizer>,
     totp_pending: BTreeMap<CoreSessionId, TotpPendingRuntime>,
@@ -650,6 +697,8 @@ impl Actor {
             grant_params: BTreeMap::new(),
             pending_discoveries: BTreeMap::new(),
             verifications: BTreeMap::new(),
+            verification_generations: BTreeMap::new(),
+            next_verification_generation: 0,
             totp,
             totp_authorizers: BTreeMap::new(),
             totp_pending: BTreeMap::new(),
@@ -786,6 +835,8 @@ impl Actor {
             ActorMsg::VerificationStarted {
                 connection_id,
                 device,
+                expected_key_fingerprint,
+                started_reset,
                 snapshot,
                 cancel,
                 decisions_tx,
@@ -795,6 +846,8 @@ impl Actor {
             } => self.handle_verification_started(
                 connection_id,
                 device,
+                expected_key_fingerprint,
+                started_reset,
                 snapshot,
                 cancel,
                 decisions_tx,
@@ -804,11 +857,12 @@ impl Actor {
             ),
             ActorMsg::VerificationUpdate {
                 connection_id,
+                generation,
+                device,
                 outcome,
             } => {
-                if let Some(entry) = self.verifications.get_mut(&connection_id) {
-                    entry.outcome = outcome;
-                }
+                self.handle_verification_update(connection_id, generation, device, outcome)
+                    .await;
             }
             ActorMsg::VerificationQuery {
                 connection_id,
@@ -822,7 +876,11 @@ impl Actor {
                     Some(entry) if entry.device != device => Err(EngineError::InvalidRequest(
                         "device does not match the active verification request".into(),
                     )),
-                    Some(entry) => Ok(entry.outcome.clone()),
+                    Some(entry) => Ok(VerificationView {
+                        outcome: entry.outcome.clone(),
+                        expected_key_fingerprint: entry.expected_key_fingerprint.clone(),
+                        started_reset: entry.started_reset,
+                    }),
                 };
                 let _ = reply.send(result);
             }
@@ -846,18 +904,30 @@ impl Actor {
                         ))
                     }
                     Some(entry) => {
-                        entry.cancel.cancel();
+                        self.retire_verification(entry);
                         Ok(())
                     }
                 };
                 let _ = reply.send(result);
             }
             ActorMsg::VerificationFinish { connection_id } => {
-                self.verifications.remove(&connection_id);
+                if let Some(entry) = self.verifications.remove(&connection_id) {
+                    self.retire_verification(entry);
+                }
+            }
+            ActorMsg::VerificationRevoke {
+                connection_id,
+                device,
+                reply,
+            } => {
+                let result = self
+                    .handle_verification_revoke(connection_id, &device)
+                    .await;
+                let _ = reply.send(result);
             }
             ActorMsg::ConnectionClosed { connection_id } => {
                 if let Some(entry) = self.verifications.remove(&connection_id) {
-                    entry.cancel.cancel();
+                    self.retire_verification(entry);
                 }
                 let stale: Vec<String> = self
                     .connector_prompts
@@ -910,6 +980,8 @@ impl Actor {
         &mut self,
         connection_id: u64,
         device: String,
+        expected_key_fingerprint: String,
+        started_reset: bool,
         snapshot: VerificationSnapshot,
         cancel: CancellationToken,
         decisions_tx: mpsc::UnboundedSender<VerificationDecision>,
@@ -917,29 +989,213 @@ impl Actor {
         timeout_ms: u64,
         reply: oneshot::Sender<Result<(), EngineError>>,
     ) {
-        if let Some(old) = self.verifications.remove(&connection_id) {
-            old.cancel.cancel();
+        self.next_verification_generation = self.next_verification_generation.wrapping_add(1);
+        if self.next_verification_generation == 0 {
+            self.next_verification_generation = 1;
         }
-        let entry = ActiveVerification {
-            device,
-            outcome: VerificationOutcome::Snapshot(snapshot.clone()),
-            decisions: decisions_tx,
-            cancel: cancel.clone(),
-        };
-        self.verifications.insert(connection_id, entry);
+        let generation = self.next_verification_generation;
+        self.verification_generations
+            .insert(connection_id, generation);
+        while self.verification_generations.len() > 1024 {
+            let Some(oldest) = self.verification_generations.keys().next().copied() else {
+                break;
+            };
+            if oldest == connection_id {
+                break;
+            }
+            self.verification_generations.remove(&oldest);
+        }
+        if let Some(old) = self.verifications.remove(&connection_id) {
+            self.retire_verification(old);
+        }
         let backend = self.backend.clone();
         let tx = self.tx.clone();
-        tokio::spawn(run_verification_driver(
+        let driver = tokio::spawn(run_verification_driver(
             backend,
             tx,
             connection_id,
-            snapshot,
+            generation,
+            snapshot.clone(),
             decisions_rx,
-            cancel,
+            cancel.clone(),
             timeout_ms,
             self.monotonic_clock.clone(),
         ));
+        let entry = ActiveVerification {
+            device,
+            generation,
+            expected_key_fingerprint,
+            started_reset,
+            revocation_triggered: false,
+            revocation_error: None,
+            outcome: VerificationOutcome::Snapshot(snapshot),
+            decisions: decisions_tx,
+            cancel,
+            driver,
+        };
+        self.verifications.insert(connection_id, entry);
         let _ = reply.send(Ok(()));
+    }
+
+    fn retire_verification(&self, entry: ActiveVerification) {
+        let ActiveVerification { cancel, driver, .. } = entry;
+        cancel.cancel();
+        tokio::spawn(async move {
+            let _ = driver.await;
+        });
+    }
+
+    async fn handle_verification_update(
+        &mut self,
+        connection_id: u64,
+        generation: u64,
+        device: String,
+        outcome: VerificationOutcome,
+    ) {
+        if self.verification_generations.get(&connection_id).copied() != Some(generation) {
+            return;
+        }
+        let revokes = verification_outcome_revokes(&outcome);
+        let mut already_revoked = false;
+        let target_device = if let Some(entry) = self.verifications.get_mut(&connection_id) {
+            if entry.generation != generation {
+                return;
+            }
+            entry.outcome = outcome;
+            if revokes {
+                already_revoked = entry.revocation_triggered;
+                entry.revocation_triggered = true;
+            }
+            entry.device.clone()
+        } else {
+            device
+        };
+        if revokes && !already_revoked {
+            let result = self.revoke_after_failed_verification(&target_device).await;
+            match result {
+                Ok(()) => {}
+                Err(error) => {
+                    tracing::error!(
+                        %error,
+                        device = %target_device,
+                        "failed to revoke after terminal SAS verification failure"
+                    );
+                    if let Some(entry) = self.verifications.get_mut(&connection_id)
+                        && entry.generation == generation
+                    {
+                        entry.revocation_error = Some(error);
+                    }
+                }
+            }
+        }
+    }
+
+    async fn handle_verification_revoke(
+        &mut self,
+        connection_id: u64,
+        device: &str,
+    ) -> Result<(), EngineError> {
+        let entry_matches = self
+            .verifications
+            .get(&connection_id)
+            .is_some_and(|entry| entry.device == device);
+        if entry_matches {
+            let (already_revoked, stored_error) = {
+                let entry = self
+                    .verifications
+                    .get(&connection_id)
+                    .expect("matching verification entry disappeared");
+                (entry.revocation_triggered, entry.revocation_error.clone())
+            };
+            if already_revoked {
+                return match stored_error {
+                    Some(error) => Err(error),
+                    None => Ok(()),
+                };
+            }
+            if let Some(entry) = self.verifications.get_mut(&connection_id) {
+                entry.revocation_triggered = true;
+            }
+            let result = self.revoke_after_failed_verification(device).await;
+            if let Err(error) = &result
+                && let Some(entry) = self.verifications.get_mut(&connection_id)
+            {
+                entry.revocation_error = Some(error.clone());
+            }
+            return result;
+        }
+        self.revoke_after_failed_verification(device).await
+    }
+
+    /// Remove local trust, persist the Reset, stop admissions on persistence
+    /// failure, and always revoke core sessions for every affected device.
+    async fn revoke_after_failed_verification(&mut self, device: &str) -> Result<(), EngineError> {
+        let now = proto::now_ms();
+        let operation = self.approval_gate.lock_raw().await;
+        let (approvals, audit, trust_update, outcome) = {
+            let mut auth = self.auth.lock().expect("auth mutex poisoned");
+            let affected = BTreeSet::from([device.to_owned()]);
+            let outcome = auth.apply_trust_change(&affected, now);
+            let trust_update = if auth.take_device_trust_dirty() {
+                Some(auth.device_trust_snapshot())
+            } else {
+                None
+            };
+            (
+                auth.approvals.clone(),
+                auth.audit_log.clone(),
+                trust_update,
+                outcome,
+            )
+        };
+        let store = self.store_handle();
+        let mut failure: Option<EngineError> = None;
+        if outcome.approvals_changed
+            && let Err(error) =
+                approval::persist_approvals(&self.approval_gate, store.as_deref(), &approvals)
+            && failure.is_none()
+        {
+            failure = Some(error);
+        }
+        if outcome.audit_changed
+            && let Err(error) =
+                approval::persist_audit(&self.approval_gate, store.as_deref(), &audit)
+            && failure.is_none()
+        {
+            failure = Some(error);
+        }
+        if let Some(trust) = &trust_update
+            && let Err(error) =
+                approval::persist_device_trust(&self.approval_gate, store.as_deref(), trust)
+            && failure.is_none()
+        {
+            failure = Some(error);
+        }
+        if let Err(error) = approval::sync_approvals(
+            &self.approval_gate,
+            &self.backend,
+            store.as_deref(),
+            &approvals,
+        )
+        .await
+            && failure.is_none()
+        {
+            failure = Some(error);
+        }
+        drop(operation);
+        for revoked in outcome.revoked_devices {
+            if let Ok(core_device) = core::DeviceId::new(&revoked)
+                && let Err(error) = self.handle_core_command(CoreCommand::Revoke(core_device))
+            {
+                tracing::error!(%error, device = %revoked, "failed to revoke core sessions");
+            }
+        }
+        if let Some(error) = failure {
+            self.stop_admissions_for_approval_failure(&error);
+            Err(error)
+        } else {
+            Ok(())
+        }
     }
 
     fn handle_verification_respond(
@@ -1780,8 +2036,9 @@ impl Actor {
 
     fn cleanup_all(&mut self) {
         for (_, entry) in std::mem::take(&mut self.verifications) {
-            entry.cancel.cancel();
+            self.retire_verification(entry);
         }
+        self.verification_generations.clear();
         self.connector_prompts.clear();
         self.connector_prompt_by_session.clear();
         self.totp_connector_responded.clear();
@@ -9100,5 +9357,261 @@ mod tests {
             other => panic!("expected PolicyChanged denial, got {other:?}"),
         }
         assert_eq!(authorizer.live_session_count(), 0);
+    }
+
+    struct StubVerificationBackend;
+
+    impl crate::engine::backend::MatrixBackend for StubVerificationBackend {
+        fn start_login<'a>(
+            &'a self,
+            _request: crate::engine::backend::LoginStartRequest,
+        ) -> crate::engine::backend::BackendFuture<'a, crate::engine::backend::LoginStart> {
+            Box::pin(async {
+                Err(EngineError::BackendUnavailable(
+                    "stub backend login unavailable".into(),
+                ))
+            })
+        }
+
+        fn list_devices<'a>(
+            &'a self,
+        ) -> crate::engine::backend::BackendFuture<'a, Vec<DirectoryDevice>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn logout<'a>(&'a self) -> crate::engine::backend::BackendFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn send_protocol<'a>(
+            &'a self,
+            _recipient: &'a str,
+            _message: Message,
+        ) -> crate::engine::backend::BackendFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn send_enrollment<'a>(
+            &'a self,
+            _recipient: &'a str,
+            _message: EnrollmentMessage,
+        ) -> crate::engine::backend::BackendFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn next_inbound<'a>(
+            &'a self,
+        ) -> crate::engine::backend::BackendFuture<'a, Option<InboundEvent>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn turn_credentials<'a>(
+            &'a self,
+        ) -> crate::engine::backend::BackendFuture<'a, mxcat_rtc::TurnCredentials> {
+            Box::pin(async {
+                Err(EngineError::BackendUnavailable(
+                    "stub backend has no TURN credentials".into(),
+                ))
+            })
+        }
+
+        fn own_identity(&self) -> Option<crate::engine::backend::OwnIdentity> {
+            None
+        }
+    }
+
+    fn verification_test_actor(auth: Arc<Mutex<AuthState>>, tx: mpsc::Sender<ActorMsg>) -> Actor {
+        Actor::new(
+            Arc::new(StubVerificationBackend),
+            Arc::new(crate::engine::rtc::UnavailableRtcBackend),
+            auth,
+            Arc::new(ApprovalGate::new()),
+            CancellationToken::new(),
+            tx,
+            Arc::new(crate::engine::SystemClock),
+            Arc::new(crate::clock::SystemSuspendClock),
+            Arc::new(Mutex::new(None)),
+            mxcat_core::SessionMachine::with_seeds(
+                [0u8; 16],
+                mxcat_core::Generation::new(1).unwrap(),
+            ),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(Mutex::new(None)),
+            Arc::new(TotpClockMonitor::default()),
+            Arc::new(Mutex::new(())),
+            mxcat_tcp::DaemonQueueBudget::new(&StreamConfig::default())
+                .expect("default daemon budget"),
+        )
+    }
+
+    fn stub_verification_snapshot(device: &str, verification_id: &str) -> VerificationSnapshot {
+        VerificationSnapshot {
+            verification_id: verification_id.to_owned(),
+            device: device.to_owned(),
+            status: VerificationStatus::Requested,
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_verification_updates_are_ignored_and_terminal_failure_revokes() {
+        use crate::engine::backend::VerificationFailure;
+        let auth = Arc::new(Mutex::new(AuthState::new()));
+        let old_key = mxcat_matrix::identity::DeviceKey::parse("curve-key-OLD1").unwrap();
+        let new_key = mxcat_matrix::identity::DeviceKey::parse("curve-key-NEW1").unwrap();
+        {
+            let mut state = auth.lock().unwrap();
+            state
+                .approvals
+                .approved_devices
+                .push(crate::store::ApprovedDevice {
+                    device_id: "OLD1".into(),
+                    key_fingerprint: old_key.short_fingerprint(),
+                    delegated_by: None,
+                    approved_at_ms: 1,
+                });
+            state
+                .approvals
+                .approved_devices
+                .push(crate::store::ApprovedDevice {
+                    device_id: "NEW1".into(),
+                    key_fingerprint: new_key.short_fingerprint(),
+                    delegated_by: None,
+                    approved_at_ms: 2,
+                });
+            state.device_trust.upsert(crate::store::DeviceTrustRecord {
+                device_id: "OLD1".into(),
+                key: Some(old_key.as_str().to_owned()),
+                verified: true,
+                verification_reset: false,
+            });
+            state.device_trust.upsert(crate::store::DeviceTrustRecord {
+                device_id: "NEW1".into(),
+                key: Some(new_key.as_str().to_owned()),
+                verified: true,
+                verification_reset: false,
+            });
+        }
+        let (tx, _rx) = mpsc::channel(64);
+        let mut actor = verification_test_actor(auth.clone(), tx);
+
+        let (old_tx, old_rx) = mpsc::unbounded_channel();
+        let (old_reply_tx, old_reply_rx) = oneshot::channel();
+        actor.handle_verification_started(
+            1,
+            "OLD1".into(),
+            old_key.short_fingerprint(),
+            false,
+            stub_verification_snapshot("OLD1", "flow-old"),
+            CancellationToken::new(),
+            old_tx,
+            old_rx,
+            5_000,
+            old_reply_tx,
+        );
+        assert!(old_reply_rx.await.unwrap().is_ok());
+        let old_generation = actor.verifications.get(&1).unwrap().generation;
+
+        let (new_tx, new_rx) = mpsc::unbounded_channel();
+        let (new_reply_tx, new_reply_rx) = oneshot::channel();
+        actor.handle_verification_started(
+            1,
+            "NEW1".into(),
+            new_key.short_fingerprint(),
+            false,
+            stub_verification_snapshot("NEW1", "flow-new"),
+            CancellationToken::new(),
+            new_tx,
+            new_rx,
+            5_000,
+            new_reply_tx,
+        );
+        assert!(new_reply_rx.await.unwrap().is_ok());
+        let new_generation = actor.verifications.get(&1).unwrap().generation;
+        assert_ne!(old_generation, new_generation);
+
+        actor
+            .handle_verification_update(
+                1,
+                old_generation,
+                "OLD1".into(),
+                VerificationOutcome::Failed(VerificationFailure {
+                    kind: VerificationFailureKind::Mismatch,
+                    message: "stale mismatch".into(),
+                }),
+            )
+            .await;
+        actor
+            .handle_verification_update(
+                1,
+                old_generation,
+                "OLD1".into(),
+                VerificationOutcome::Failed(VerificationFailure {
+                    kind: VerificationFailureKind::Cancelled,
+                    message: "stale cancel".into(),
+                }),
+            )
+            .await;
+        {
+            let entry = actor.verifications.get(&1).unwrap();
+            assert_eq!(entry.generation, new_generation);
+            assert!(matches!(
+                &entry.outcome,
+                VerificationOutcome::Snapshot(snapshot) if snapshot.device == "NEW1"
+            ));
+        }
+        {
+            let state = auth.lock().unwrap();
+            assert!(
+                state
+                    .approvals
+                    .approved_devices
+                    .iter()
+                    .any(|device| device.device_id == "NEW1")
+            );
+            assert!(
+                state
+                    .approvals
+                    .approved_devices
+                    .iter()
+                    .any(|device| device.device_id == "OLD1")
+            );
+            assert!(!state.device_trust.is_reset("NEW1"));
+            assert!(!state.device_trust.is_reset("OLD1"));
+        }
+
+        actor
+            .handle_verification_update(
+                1,
+                new_generation,
+                "NEW1".into(),
+                VerificationOutcome::Failed(VerificationFailure {
+                    kind: VerificationFailureKind::Denied,
+                    message: "current denied".into(),
+                }),
+            )
+            .await;
+        let state = auth.lock().unwrap();
+        assert!(
+            state
+                .approvals
+                .approved_devices
+                .iter()
+                .all(|device| device.device_id != "NEW1"),
+            "terminal denial must remove the target approval without client polling"
+        );
+        assert!(
+            state
+                .approvals
+                .approved_devices
+                .iter()
+                .any(|device| device.device_id == "OLD1"),
+            "only the current flow target may be revoked"
+        );
+        assert!(state.device_trust.is_reset("NEW1"));
+        assert!(!state.device_trust.is_reset("OLD1"));
     }
 }

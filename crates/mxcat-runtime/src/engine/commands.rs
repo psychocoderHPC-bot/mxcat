@@ -18,7 +18,7 @@ use mxcat_protocol::EnrollmentKind;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use super::actor::{ActorMsg, CoreCommand};
+use super::actor::{ActorMsg, CoreCommand, VerificationView};
 use super::approval;
 use super::backend::{
     InstalledSession, LoginConfirmation, LoginPollOutcome, LoginStartRequest, RestoreFailure,
@@ -1504,7 +1504,7 @@ async fn query_verification(
     actor_tx: &mpsc::Sender<ActorMsg>,
     connection_id: u64,
     device: &str,
-) -> Result<VerificationOutcome, EngineError> {
+) -> Result<VerificationView, EngineError> {
     let (reply_tx, reply_rx) = oneshot::channel();
     actor_tx
         .send(ActorMsg::VerificationQuery {
@@ -1554,17 +1554,41 @@ async fn verify_start(
             EngineError::NotFound("target device is not known in this account".into())
         })?;
     if !target.verified && !target.cross_signed_by_owner {
-        return Err(EngineError::VerificationDenied(
+        let error = EngineError::VerificationDenied(
             "target device is not Matrix-verified or cross-signed by its owner; verify it in Element first"
                 .into(),
-        ));
+        );
+        revoke_after_failed_verification(actor_tx, ctx.connection_id, device).await?;
+        return Err(error);
     }
-    let initial = inner.backend.verification_start(device.to_owned()).await?;
+    let expected_key_fingerprint = match target
+        .key
+        .as_deref()
+        .and_then(|key| DeviceKey::parse(key).ok())
+    {
+        Some(key) => key.short_fingerprint(),
+        None => {
+            return Err(EngineError::TrustRequired(
+                "target device has no usable key for SAS verification".into(),
+            ));
+        }
+    };
+    let started_reset = {
+        let auth = inner.auth.lock().expect("auth mutex poisoned");
+        auth.device_verification_reset(device)
+    };
+    let initial = match inner.backend.verification_start(device.to_owned()).await {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            if verification_failure_revokes(&error) {
+                revoke_after_failed_verification(actor_tx, ctx.connection_id, device).await?;
+            }
+            return Err(error);
+        }
+    };
     if let Some(error) = snapshot_error(&initial) {
         if verification_failure_revokes(&error) {
-            let revoke_result =
-                revoke_after_failed_verification(inner, actor_tx, ctx, device).await;
-            revoke_result?;
+            revoke_after_failed_verification(actor_tx, ctx.connection_id, device).await?;
         }
         return Err(error);
     }
@@ -1575,6 +1599,8 @@ async fn verify_start(
         .send(ActorMsg::VerificationStarted {
             connection_id: ctx.connection_id,
             device: device.to_owned(),
+            expected_key_fingerprint,
+            started_reset,
             snapshot: initial.clone(),
             cancel,
             decisions_tx,
@@ -1597,6 +1623,8 @@ async fn complete_explicit_verification(
     inner: &Arc<EngineInner>,
     ctx: &EngineContext,
     device: &str,
+    expected_key_fingerprint: &str,
+    started_reset: bool,
 ) -> Result<(), EngineError> {
     let _operation = inner.approval_gate.lock().await?;
     {
@@ -1605,12 +1633,12 @@ async fn complete_explicit_verification(
     }
     inner
         .backend
-        .mark_device_verified(device.to_owned())
+        .mark_device_verified(device.to_owned(), expected_key_fingerprint.to_owned())
         .await?;
     let trust_update = {
         let mut auth = inner.auth.lock().expect("auth mutex poisoned");
         auth.credentials()?;
-        auth.mark_device_verified(device)?;
+        auth.mark_device_verified(device, expected_key_fingerprint, started_reset)?;
         if auth.take_device_trust_dirty() {
             Some(auth.device_trust_snapshot())
         } else {
@@ -1632,53 +1660,22 @@ fn verification_failure_revokes(error: &EngineError) -> bool {
 }
 
 async fn revoke_after_failed_verification(
-    inner: &Arc<EngineInner>,
     actor_tx: &mpsc::Sender<ActorMsg>,
-    ctx: &EngineContext,
+    connection_id: u64,
     device: &str,
 ) -> Result<(), EngineError> {
-    let now = proto::now_ms();
-    let _operation = inner.approval_gate.lock().await?;
-    let (approvals, audit, trust_update, outcome);
-    {
-        let mut auth = inner.auth.lock().expect("auth mutex poisoned");
-        let affected = BTreeSet::from([device.to_owned()]);
-        outcome = auth.apply_trust_change(&affected, now);
-        trust_update = if auth.take_device_trust_dirty() {
-            Some(auth.device_trust_snapshot())
-        } else {
-            None
-        };
-        approvals = auth.approvals.clone();
-        audit = auth.audit_log.clone();
-    }
-    if outcome.approvals_changed {
-        save_approvals(inner, ctx, &approvals)?;
-    }
-    if outcome.audit_changed {
-        save_audit(inner, ctx, &audit)?;
-    }
-    if let Some(trust) = &trust_update {
-        save_device_trust(inner, ctx, trust)?;
-    }
-    sync_approvals(inner, ctx, &approvals).await?;
-    drop(_operation);
-    for revoked in outcome.revoked_devices {
-        if let Ok(core_device) = CoreDeviceId::new(&revoked) {
-            let (reply_tx, reply_rx) = oneshot::channel();
-            if actor_tx
-                .send(ActorMsg::CoreCommand {
-                    command: CoreCommand::Revoke(core_device),
-                    reply: reply_tx,
-                })
-                .await
-                .is_ok()
-            {
-                let _ = reply_rx.await;
-            }
-        }
-    }
-    Ok(())
+    let (reply_tx, reply_rx) = oneshot::channel();
+    actor_tx
+        .send(ActorMsg::VerificationRevoke {
+            connection_id,
+            device: device.to_owned(),
+            reply: reply_tx,
+        })
+        .await
+        .map_err(|_| EngineError::Daemon("engine actor stopped".into()))?;
+    reply_rx
+        .await
+        .map_err(|_| EngineError::Daemon("engine actor stopped".into()))?
 }
 
 async fn verify_poll(
@@ -1689,12 +1686,12 @@ async fn verify_poll(
     include_symbols: bool,
 ) -> Result<IpcResult, EngineError> {
     let _matrix_device = validate_verify_device(device)?;
-    let outcome = query_verification(actor_tx, ctx.connection_id, device).await?;
-    match outcome {
+    let view = query_verification(actor_tx, ctx.connection_id, device).await?;
+    match view.outcome {
         VerificationOutcome::Failed(failure) => {
             let error = failure.into_engine_error();
             let revoke_result = if verification_failure_revokes(&error) {
-                Some(revoke_after_failed_verification(inner, actor_tx, ctx, device).await)
+                Some(revoke_after_failed_verification(actor_tx, ctx.connection_id, device).await)
             } else {
                 None
             };
@@ -1732,19 +1729,47 @@ async fn verify_poll(
                 }
             }
             VerificationStatus::Done => {
-                complete_explicit_verification(inner, ctx, device).await?;
-                let _ = refresh_devices(inner, ctx).await?;
-                finish_verification(actor_tx, ctx.connection_id).await;
-                Ok(IpcResult::VerifyCompleted {
-                    device: device.to_owned(),
-                })
+                let verification_id = snapshot.verification_id.clone();
+                let completion = async {
+                    refresh_devices(inner, ctx).await?;
+                    complete_explicit_verification(
+                        inner,
+                        ctx,
+                        device,
+                        &view.expected_key_fingerprint,
+                        view.started_reset,
+                    )
+                    .await?;
+                    refresh_devices(inner, ctx).await?;
+                    Ok::<(), EngineError>(())
+                }
+                .await;
+                match completion {
+                    Ok(()) => {
+                        finish_verification(actor_tx, ctx.connection_id).await;
+                        Ok(IpcResult::VerifyCompleted {
+                            device: device.to_owned(),
+                        })
+                    }
+                    Err(error) => {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            inner.backend.verification_cancel(verification_id),
+                        )
+                        .await;
+                        finish_verification(actor_tx, ctx.connection_id).await;
+                        Err(error)
+                    }
+                }
             }
             VerificationStatus::Cancelled { .. } | VerificationStatus::TimedOut => {
                 let error = status_error(&snapshot.status).unwrap_or_else(|| {
                     EngineError::VerificationCancelled("verification was cancelled".into())
                 });
                 let revoke_result = if verification_failure_revokes(&error) {
-                    Some(revoke_after_failed_verification(inner, actor_tx, ctx, device).await)
+                    Some(
+                        revoke_after_failed_verification(actor_tx, ctx.connection_id, device).await,
+                    )
                 } else {
                     None
                 };
@@ -1759,7 +1784,7 @@ async fn verify_poll(
 }
 
 async fn verify_respond(
-    inner: &Arc<EngineInner>,
+    _inner: &Arc<EngineInner>,
     actor_tx: &mpsc::Sender<ActorMsg>,
     ctx: &EngineContext,
     device: &str,
@@ -1783,7 +1808,7 @@ async fn verify_respond(
         Ok(VerificationOutcome::Failed(failure)) => {
             let error = failure.into_engine_error();
             let revoke_result = if verification_failure_revokes(&error) {
-                Some(revoke_after_failed_verification(inner, actor_tx, ctx, device).await)
+                Some(revoke_after_failed_verification(actor_tx, ctx.connection_id, device).await)
             } else {
                 None
             };
@@ -1796,7 +1821,9 @@ async fn verify_respond(
         Ok(VerificationOutcome::Snapshot(snapshot)) => {
             if let Some(error) = snapshot_error(&snapshot) {
                 let revoke_result = if verification_failure_revokes(&error) {
-                    Some(revoke_after_failed_verification(inner, actor_tx, ctx, device).await)
+                    Some(
+                        revoke_after_failed_verification(actor_tx, ctx.connection_id, device).await,
+                    )
                 } else {
                     None
                 };
@@ -1813,7 +1840,7 @@ async fn verify_respond(
         }
         Err(error) => {
             let revoke_result = if verification_failure_revokes(&error) {
-                Some(revoke_after_failed_verification(inner, actor_tx, ctx, device).await)
+                Some(revoke_after_failed_verification(actor_tx, ctx.connection_id, device).await)
             } else {
                 None
             };

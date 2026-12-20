@@ -748,9 +748,15 @@ pub trait MatrixBackend: Send + Sync {
     /// Mark a target device verified after the runtime observed an explicit
     /// SAS confirmation reach terminal `Done`.
     ///
-    /// Backends that keep no local pinned directory inherit a no-op; the
-    /// production backend clears its local Reset state for the current key.
-    fn mark_device_verified<'a>(&'a self, _device: String) -> BackendFuture<'a, ()> {
+    /// `expected_key_fingerprint` is the key captured when the SAS flow
+    /// started. Backends that keep a local pinned directory must refuse to
+    /// mark a device verified when its current key no longer matches. Backends
+    /// without a local directory inherit a no-op.
+    fn mark_device_verified<'a>(
+        &'a self,
+        _device: String,
+        _expected_key_fingerprint: String,
+    ) -> BackendFuture<'a, ()> {
         Box::pin(async { Ok(()) })
     }
 
@@ -1159,14 +1165,19 @@ impl MatrixBackend for ProductionMatrixBackend {
         }
     }
 
-    fn mark_device_verified<'a>(&'a self, device: String) -> BackendFuture<'a, ()> {
+    fn mark_device_verified<'a>(
+        &'a self,
+        device: String,
+        expected_key_fingerprint: String,
+    ) -> BackendFuture<'a, ()> {
         #[cfg(feature = "matrix-sdk")]
         {
-            self.inner.mark_device_verified(device)
+            self.inner
+                .mark_device_verified(device, expected_key_fingerprint)
         }
         #[cfg(not(feature = "matrix-sdk"))]
         {
-            let _ = device;
+            let _ = (device, expected_key_fingerprint);
             Box::pin(async { Ok(()) })
         }
     }
@@ -1599,6 +1610,19 @@ mod production {
         fail_next_install: AtomicBool,
         #[cfg(test)]
         install_failure_cleanups: AtomicU64,
+    }
+
+    /// Removes a verification flow from the production map even when the
+    /// caller returns early or is cancelled while awaiting the SDK.
+    struct VerificationFlowGuard<'a> {
+        inner: &'a ProductionInner,
+        verification_id: &'a str,
+    }
+
+    impl Drop for VerificationFlowGuard<'_> {
+        fn drop(&mut self) {
+            self.inner.remove_verification(self.verification_id);
+        }
     }
 
     impl ProductionInner {
@@ -3035,16 +3059,27 @@ mod production {
         ) -> BackendFuture<'a, VerificationSnapshot> {
             Box::pin(async move {
                 let entry = self.verification_entry(&verification_id)?;
-                let matrix_snapshot = {
-                    let mut verification = entry.handle.lock().await;
-                    verification
-                        .mismatch()
-                        .await
-                        .map_err(map_verification_error)?
+                let _guard = VerificationFlowGuard {
+                    inner: self,
+                    verification_id: &verification_id,
                 };
-                let snapshot = map_matrix_verification(&entry.device, matrix_snapshot);
-                self.remove_verification(&verification_id);
-                Ok(snapshot)
+                let result = {
+                    let mut verification = entry.handle.lock().await;
+                    verification.mismatch().await
+                };
+                match result {
+                    Ok(matrix_snapshot) => {
+                        let snapshot = map_matrix_verification(&entry.device, matrix_snapshot);
+                        self.remove_verification(&verification_id);
+                        Ok(snapshot)
+                    }
+                    Err(error) => {
+                        self.remove_verification(&verification_id);
+                        let mut verification = entry.handle.lock().await;
+                        let _ = verification.cancel().await;
+                        Err(map_verification_error(error))
+                    }
+                }
             })
         }
 
@@ -3063,7 +3098,11 @@ mod production {
             })
         }
 
-        pub fn mark_device_verified<'a>(&'a self, device: String) -> BackendFuture<'a, ()> {
+        pub fn mark_device_verified<'a>(
+            &'a self,
+            device: String,
+            expected_key_fingerprint: String,
+        ) -> BackendFuture<'a, ()> {
             Box::pin(async move {
                 let device_id = MatrixDeviceId::parse(&device).map_err(|err| {
                     EngineError::InvalidRequest(format!("invalid device id: {err}"))
@@ -3082,6 +3121,12 @@ mod production {
                 let key = record.key.ok_or_else(|| {
                     EngineError::TrustRequired("device has no key to verify".into())
                 })?;
+                if key.short_fingerprint() != expected_key_fingerprint {
+                    return Err(EngineError::TrustRequired(
+                        "device key changed during verification; verification cannot restore trust"
+                            .into(),
+                    ));
+                }
                 directory
                     .mark_verified(&device_id, &key, true)
                     .map_err(|err| EngineError::TrustRequired(err.to_string()))?;
@@ -3138,6 +3183,9 @@ mod production {
                 self.stop_sync().await;
                 self.cancel_pending_login().await;
                 self.live.lock().expect("live mutex poisoned").take();
+                if let Ok(mut verifications) = self.verifications.lock() {
+                    verifications.clear();
+                }
                 Ok(())
             })
         }
@@ -3329,6 +3377,9 @@ mod production {
             {
                 pending.cancel.cancel();
                 pending.task.abort();
+            }
+            if let Ok(mut verifications) = self.verifications.lock() {
+                verifications.clear();
             }
         }
     }

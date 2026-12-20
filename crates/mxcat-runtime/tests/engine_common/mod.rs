@@ -884,6 +884,7 @@ struct HubState {
     verifications: BTreeMap<String, LoopbackVerification>,
     verification_scripts: BTreeMap<String, VecDeque<VerificationStatus>>,
     verification_start_errors: BTreeMap<String, LoopbackVerificationStartError>,
+    verification_mismatch_errors: BTreeMap<String, String>,
     verification_confirm_calls: BTreeMap<String, usize>,
     verification_mismatch_calls: BTreeMap<String, usize>,
     verification_cancel_calls: BTreeMap<String, usize>,
@@ -891,6 +892,7 @@ struct HubState {
     list_devices_calls: usize,
     list_devices_calls_by_device: BTreeMap<String, usize>,
     list_devices_gates: VecDeque<ListDevicesGate>,
+    verification_cancel_gates: VecDeque<ListDevicesGate>,
 }
 
 impl LoopbackHub {
@@ -928,6 +930,7 @@ impl LoopbackHub {
                 verifications: BTreeMap::new(),
                 verification_scripts: BTreeMap::new(),
                 verification_start_errors: BTreeMap::new(),
+                verification_mismatch_errors: BTreeMap::new(),
                 verification_confirm_calls: BTreeMap::new(),
                 verification_mismatch_calls: BTreeMap::new(),
                 verification_cancel_calls: BTreeMap::new(),
@@ -935,6 +938,7 @@ impl LoopbackHub {
                 list_devices_calls: 0,
                 list_devices_calls_by_device: BTreeMap::new(),
                 list_devices_gates: VecDeque::new(),
+                verification_cancel_gates: VecDeque::new(),
             }),
         })
     }
@@ -1209,6 +1213,66 @@ impl LoopbackHub {
             .unwrap()
             .verification_start_errors
             .insert(device.to_owned(), error);
+    }
+
+    pub fn set_verification_mismatch_error(&self, device: &str, message: Option<&str>) {
+        let mut guard = self.inner.lock().unwrap();
+        match message {
+            Some(message) => {
+                guard
+                    .verification_mismatch_errors
+                    .insert(device.to_owned(), message.to_owned());
+            }
+            None => {
+                guard.verification_mismatch_errors.remove(device);
+            }
+        }
+    }
+
+    pub fn verification_status_for(&self, device: &str) -> Option<VerificationStatus> {
+        self.inner
+            .lock()
+            .unwrap()
+            .verifications
+            .values()
+            .find(|record| record.device == device)
+            .map(|record| record.status.clone())
+    }
+
+    pub fn active_verification_count(&self) -> usize {
+        self.inner.lock().unwrap().verifications.len()
+    }
+
+    pub fn block_next_verification_cancel(&self, device_id: &str) -> ListDevicesBlock {
+        let block = ListDevicesBlock {
+            entered: Arc::new(tokio::sync::Semaphore::new(0)),
+            release: Arc::new(tokio::sync::Semaphore::new(0)),
+        };
+        let gate = ListDevicesGate {
+            device_id: device_id.to_owned(),
+            block: ListDevicesBlock {
+                entered: Arc::clone(&block.entered),
+                release: Arc::clone(&block.release),
+            },
+        };
+        self.inner
+            .lock()
+            .unwrap()
+            .verification_cancel_gates
+            .push_back(gate);
+        block
+    }
+
+    fn take_verification_cancel_gate(&self, device_id: &str) -> Option<ListDevicesBlock> {
+        let mut guard = self.inner.lock().unwrap();
+        let index = guard
+            .verification_cancel_gates
+            .iter()
+            .position(|gate| gate.device_id == device_id)?;
+        guard
+            .verification_cancel_gates
+            .remove(index)
+            .map(|gate| gate.block)
     }
 
     pub fn verification_confirm_calls(&self, device: &str) -> usize {
@@ -1867,6 +1931,7 @@ impl MatrixBackend for LoopbackBackend {
                 ));
             }
             record.status = VerificationStatus::Done;
+            guard.verifications.remove(&verification_id);
             Ok(VerificationSnapshot {
                 verification_id,
                 device,
@@ -1890,6 +1955,9 @@ impl MatrixBackend for LoopbackBackend {
                 .verification_mismatch_calls
                 .entry(device.clone())
                 .or_default() += 1;
+            if let Some(message) = guard.verification_mismatch_errors.get(&device).cloned() {
+                return Err(EngineError::VerificationMismatch(message));
+            }
             let status = VerificationStatus::Cancelled {
                 kind: VerificationCancelKind::Mismatch,
                 reason: "SAS symbols did not match".into(),
@@ -1899,6 +1967,7 @@ impl MatrixBackend for LoopbackBackend {
                 .get_mut(&verification_id)
                 .ok_or_else(|| EngineError::NotFound("verification flow is not active".into()))?;
             record.status = status.clone();
+            guard.verifications.remove(&verification_id);
             Ok(VerificationSnapshot {
                 verification_id,
                 device,
@@ -1907,9 +1976,26 @@ impl MatrixBackend for LoopbackBackend {
         })
     }
 
-    fn mark_device_verified<'a>(&'a self, device: String) -> BackendFuture<'a, ()> {
+    fn mark_device_verified<'a>(
+        &'a self,
+        device: String,
+        expected_key_fingerprint: String,
+    ) -> BackendFuture<'a, ()> {
         Box::pin(async move {
             let mut guard = self.hub.inner.lock().unwrap();
+            let current = guard
+                .devices
+                .get(&device)
+                .ok_or_else(|| EngineError::NotFound("target device is not known".into()))?;
+            let fingerprint = DeviceKey::parse(&current.key)
+                .map_err(|error| EngineError::TrustRequired(error.to_string()))?
+                .short_fingerprint();
+            if fingerprint != expected_key_fingerprint {
+                return Err(EngineError::TrustRequired(
+                    "device key changed during verification; verification cannot restore trust"
+                        .into(),
+                ));
+            }
             let entry = guard
                 .devices
                 .get_mut(&device)
@@ -1920,20 +2006,26 @@ impl MatrixBackend for LoopbackBackend {
     }
 
     fn verification_cancel<'a>(&'a self, verification_id: String) -> BackendFuture<'a, ()> {
+        let hub = Arc::clone(&self.hub);
         Box::pin(async move {
-            let mut guard = self.hub.inner.lock().unwrap();
-            if let Some(device) = guard
-                .verifications
-                .get(&verification_id)
-                .map(|record| record.device.clone())
-            {
-                *guard.verification_cancel_calls.entry(device).or_default() += 1;
-                if let Some(record) = guard.verifications.get_mut(&verification_id) {
-                    record.status = VerificationStatus::Cancelled {
-                        kind: VerificationCancelKind::User,
-                        reason: "verification cancelled".into(),
-                    };
+            let device = {
+                let mut guard = hub.inner.lock().unwrap();
+                let entry = guard.verifications.remove(&verification_id);
+                if let Some(entry) = entry {
+                    *guard
+                        .verification_cancel_calls
+                        .entry(entry.device.clone())
+                        .or_default() += 1;
+                    Some(entry.device)
+                } else {
+                    None
                 }
+            };
+            if let Some(device) = device
+                && let Some(block) = hub.take_verification_cancel_gate(&device)
+            {
+                block.entered.add_permits(1);
+                let _permit = block.release.acquire().await;
             }
             Ok(())
         })

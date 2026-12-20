@@ -8,9 +8,10 @@ use std::time::Duration;
 
 use engine_common::*;
 use mxcat_runtime::{
-    DEFAULT_SUPPORTED_FEATURES, DaemonConfig, DaemonError, DaemonExitReport, FEATURE_FORWARDING_V1,
-    FEATURE_VERIFY_SAS_V1, IPC_PROTOCOL_VERSION, IpcClient, IpcRequest, IpcResult, RequestFrame,
-    RequestId, RuntimeEngine, SasEmojiInfo, VerificationCancelKind, VerificationStatus,
+    ApprovalState, ApprovedDevice, ApproverRecord, DEFAULT_SUPPORTED_FEATURES, DaemonConfig,
+    DaemonError, DaemonExitReport, FEATURE_FORWARDING_V1, FEATURE_VERIFY_SAS_V1,
+    IPC_PROTOCOL_VERSION, IpcClient, IpcRequest, IpcResult, RequestFrame, RequestId, RuntimeEngine,
+    SasEmojiInfo, VerificationCancelKind, VerificationStatus,
 };
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -29,6 +30,13 @@ struct VerifyEnv {
 
 impl VerifyEnv {
     async fn new(label: &str, timeout: Duration) -> Self {
+        Self::new_with(label, timeout, |_| {}).await
+    }
+
+    async fn new_with<F>(label: &str, timeout: Duration, seed: F) -> Self
+    where
+        F: FnOnce(&dyn mxcat_runtime::StateStore),
+    {
         let env = EngineEnv::new(label);
         let hub = LoopbackHub::new();
         hub.add_device(USER, OWN, OWN_KEY, Some("mxcat"), true);
@@ -65,6 +73,7 @@ impl VerifyEnv {
         {
             let store = env.store(&paths);
             store.save_credentials(&credentials_for(USER, OWN)).unwrap();
+            seed(store.as_ref());
         }
         let engine = Arc::new(RuntimeEngine::with_backends_verification_timeout(
             LoopbackBackend::new(hub.clone(), loopback_identity(USER, OWN, OWN_KEY)),
@@ -704,6 +713,349 @@ async fn client_disconnect_cancels_active_verification() {
     cancel.cancel();
     let report = handle.await.unwrap().unwrap();
     assert_eq!(report.remaining_tasks, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gated_cancel_and_replacement_ignores_stale_driver_cancellation() {
+    let mut runtime = VerifyEnv::new("verify-replace-cancel", Duration::from_secs(30)).await;
+    runtime
+        .hub
+        .script_verification_polls("ELEMENT1", vec![VerificationStatus::Accepted]);
+    runtime
+        .client
+        .call(IpcRequest::Verify {
+            device: "ELEMENT1".into(),
+        })
+        .await
+        .unwrap();
+    let block = runtime.hub.block_next_verification_cancel("ELEMENT1");
+    runtime
+        .client
+        .call(IpcRequest::VerifyCancel {
+            device: "ELEMENT1".into(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        block.wait_entered(Duration::from_secs(3)).await,
+        "old verification driver must reach backend cancellation"
+    );
+
+    runtime.hub.script_verification_polls(
+        "ELEMENT2",
+        vec![VerificationStatus::Prompt(sample_sas_prompt())],
+    );
+    runtime
+        .client
+        .call(IpcRequest::Verify {
+            device: "ELEMENT2".into(),
+        })
+        .await
+        .unwrap();
+    let _ = wait_for_prompt(&mut runtime.client, "ELEMENT2").await;
+    block.release();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let ready = runtime
+        .client
+        .call(IpcRequest::VerifyPoll {
+            device: "ELEMENT2".into(),
+            include_symbols: false,
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(ready, IpcResult::VerifyPromptReady { ref device } if device == "ELEMENT2"),
+        "stale cancellation must not fail the replacement flow: {ready:?}"
+    );
+    assert_eq!(runtime.hub.verification_cancel_calls("ELEMENT1"), 1);
+    runtime
+        .client
+        .call(IpcRequest::VerifyRespond {
+            device: "ELEMENT2".into(),
+            confirm: true,
+        })
+        .await
+        .unwrap();
+    poll_until_completed(&mut runtime.client, "ELEMENT2").await;
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mismatch_backend_error_cancels_flow_and_clears_active_map() {
+    let mut runtime = VerifyEnv::new("verify-mismatch-error", Duration::from_secs(30)).await;
+    runtime.hub.script_verification_polls(
+        "ELEMENT1",
+        vec![VerificationStatus::Prompt(sample_sas_prompt())],
+    );
+    runtime
+        .client
+        .call(IpcRequest::Verify {
+            device: "ELEMENT1".into(),
+        })
+        .await
+        .unwrap();
+    let _ = wait_for_prompt(&mut runtime.client, "ELEMENT1").await;
+    runtime
+        .hub
+        .set_verification_mismatch_error("ELEMENT1", Some("injected mismatch failure"));
+    let error = runtime
+        .client
+        .call(IpcRequest::VerifyRespond {
+            device: "ELEMENT1".into(),
+            confirm: false,
+        })
+        .await
+        .expect_err("mismatch backend error must fail");
+    assert_eq!(error.code, "VERIFICATION_MISMATCH");
+    assert_eq!(runtime.hub.verification_mismatch_calls("ELEMENT1"), 1);
+    assert!(
+        runtime.hub.verification_cancel_calls("ELEMENT1") >= 1,
+        "mismatch error must cancel the backend flow"
+    );
+    assert_eq!(
+        runtime.hub.active_verification_count(),
+        0,
+        "mismatch error must remove the active backend flow"
+    );
+
+    runtime
+        .hub
+        .set_verification_mismatch_error("ELEMENT2", Some("injected pre-prompt mismatch failure"));
+    runtime
+        .hub
+        .script_verification_polls("ELEMENT2", vec![VerificationStatus::Accepted]);
+    runtime
+        .client
+        .call(IpcRequest::Verify {
+            device: "ELEMENT2".into(),
+        })
+        .await
+        .unwrap();
+    let error = runtime
+        .client
+        .call(IpcRequest::VerifyRespond {
+            device: "ELEMENT2".into(),
+            confirm: false,
+        })
+        .await
+        .expect_err("pre-prompt mismatch backend error must fail");
+    assert_eq!(error.code, "VERIFICATION_MISMATCH");
+    assert_eq!(runtime.hub.verification_mismatch_calls("ELEMENT2"), 1);
+    assert!(
+        runtime.hub.verification_cancel_calls("ELEMENT2") >= 1,
+        "pre-prompt mismatch error must cancel the backend flow"
+    );
+    assert_eq!(runtime.hub.active_verification_count(), 0);
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn key_rotation_between_prompt_and_done_cannot_verify_new_key() {
+    let mut runtime = VerifyEnv::new("verify-rotate-during-sas", Duration::from_secs(30)).await;
+    runtime.client.call(IpcRequest::Devices).await.unwrap();
+    runtime
+        .client
+        .call(IpcRequest::Trust {
+            device: "ELEMENT1".into(),
+        })
+        .await
+        .expect("verified peer trusted before rotation");
+    runtime.hub.script_verification_polls(
+        "ELEMENT1",
+        vec![VerificationStatus::Prompt(sample_sas_prompt())],
+    );
+    runtime
+        .client
+        .call(IpcRequest::Verify {
+            device: "ELEMENT1".into(),
+        })
+        .await
+        .unwrap();
+    let _ = wait_for_prompt(&mut runtime.client, "ELEMENT1").await;
+
+    let rotated_key = "curve-key-ELEMENT1-rotated-during-sas";
+    let rotated_fp = key_fingerprint(rotated_key);
+    runtime.hub.set_device_key("ELEMENT1", rotated_key, false);
+    let response = runtime
+        .client
+        .call(IpcRequest::VerifyRespond {
+            device: "ELEMENT1".into(),
+            confirm: true,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(response, IpcResult::VerifyWaiting { .. }));
+    let error = wait_for_poll_error(&mut runtime.client, "ELEMENT1").await;
+    assert_eq!(error.code, "TRUST_REQUIRED");
+    assert_eq!(error.exit_code(), 3);
+
+    let store = runtime.env.store(&runtime.env.paths("verify"));
+    let trust = store.load_device_trust().unwrap();
+    let record = trust.get("ELEMENT1").expect("persisted trust record");
+    assert_eq!(record.key.as_deref(), Some(rotated_key));
+    assert!(!record.verified, "rotated key must not become verified");
+    assert!(record.verification_reset);
+    let approvals = store.load_approvals().unwrap();
+    assert!(
+        approvals
+            .approved_devices
+            .iter()
+            .all(|device| device.device_id != "ELEMENT1"),
+        "key rotation during SAS must remove the old-key approval"
+    );
+    let trust_error = runtime
+        .client
+        .call(IpcRequest::Trust {
+            device: "ELEMENT1".into(),
+        })
+        .await
+        .expect_err("rotated key must require fresh verification");
+    assert_eq!(trust_error.code, "TRUST_REQUIRED");
+    match runtime.client.call(IpcRequest::Devices).await.unwrap() {
+        IpcResult::Devices { devices } => {
+            let peer = devices
+                .iter()
+                .find(|device| device.device_id == "ELEMENT1")
+                .expect("peer listed");
+            assert!(!peer.verified);
+            assert!(!peer.approved);
+            assert_eq!(peer.fingerprint.as_deref(), Some(rotated_fp.as_str()));
+        }
+        other => panic!("unexpected devices result: {other:?}"),
+    }
+    runtime.shutdown().await;
+}
+
+fn seed_approver_with_derived_grant(store: &dyn mxcat_runtime::StateStore) {
+    let element1 = key_fingerprint("curve-key-ELEMENT1");
+    let element2 = key_fingerprint("curve-key-ELEMENT2");
+    store
+        .save_approvals(&ApprovalState {
+            schema_version: 1,
+            approved_devices: vec![
+                ApprovedDevice {
+                    device_id: "ELEMENT1".into(),
+                    key_fingerprint: element1.clone(),
+                    delegated_by: None,
+                    approved_at_ms: 10,
+                },
+                ApprovedDevice {
+                    device_id: "ELEMENT2".into(),
+                    key_fingerprint: element2,
+                    delegated_by: Some("ELEMENT1".into()),
+                    approved_at_ms: 11,
+                },
+            ],
+            approvers: vec![ApproverRecord {
+                device_id: "ELEMENT1".into(),
+                key_fingerprint: element1,
+                granted_at_ms: 10,
+            }],
+        })
+        .unwrap();
+}
+
+async fn assert_approver_failure_revoked(runtime: &mut VerifyEnv) {
+    let store = runtime.env.store(&runtime.env.paths("verify"));
+    let approvals = store.load_approvals().unwrap();
+    assert!(
+        approvals
+            .approved_devices
+            .iter()
+            .all(|device| device.device_id != "ELEMENT1" && device.device_id != "ELEMENT2"),
+        "failed verification must remove the approver and derived grants"
+    );
+    assert!(
+        approvals.approvers.is_empty(),
+        "failed verification must remove approver authority"
+    );
+    let trust = store.load_device_trust().unwrap();
+    let record = trust.get("ELEMENT1").expect("persisted trust record");
+    assert!(!record.verified);
+    assert!(record.verification_reset);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let synced =
+            runtime
+                .hub
+                .approvals_synced_to(OWN)
+                .is_some_and(|approvals| {
+                    approvals.approved_devices.iter().all(|device| {
+                        device.device_id != "ELEMENT1" && device.device_id != "ELEMENT2"
+                    }) && approvals.approvers.is_empty()
+                });
+        if synced {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "failed verification revocation must sync to the backend"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let trust_error = runtime
+        .client
+        .call(IpcRequest::Trust {
+            device: "ELEMENT1".into(),
+        })
+        .await
+        .expect_err("failed verification must keep the target Reset");
+    assert_eq!(trust_error.code, "TRUST_REQUIRED");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn approved_peer_start_time_denial_revokes_approver_and_derived_grant() {
+    let mut runtime = VerifyEnv::new_with(
+        "verify-start-denied-approved",
+        Duration::from_secs(30),
+        seed_approver_with_derived_grant,
+    )
+    .await;
+    runtime.client.call(IpcRequest::Devices).await.unwrap();
+    runtime.hub.set_verification_start_error(
+        "ELEMENT1",
+        LoopbackVerificationStartError::Denied("request denied".into()),
+    );
+    let error = runtime
+        .client
+        .call(IpcRequest::Verify {
+            device: "ELEMENT1".into(),
+        })
+        .await
+        .expect_err("start-time denial must fail");
+    assert_eq!(error.code, "VERIFICATION_DENIED");
+    assert_approver_failure_revoked(&mut runtime).await;
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn approved_peer_poll_cancelled_denied_revokes_approver_and_derived_grant() {
+    let mut runtime = VerifyEnv::new_with(
+        "verify-poll-denied-approved",
+        Duration::from_secs(30),
+        seed_approver_with_derived_grant,
+    )
+    .await;
+    runtime.client.call(IpcRequest::Devices).await.unwrap();
+    runtime.hub.script_verification_polls(
+        "ELEMENT1",
+        vec![VerificationStatus::Cancelled {
+            kind: VerificationCancelKind::Denied,
+            reason: "denied by the other device".into(),
+        }],
+    );
+    runtime
+        .client
+        .call(IpcRequest::Verify {
+            device: "ELEMENT1".into(),
+        })
+        .await
+        .unwrap();
+    let error = wait_for_poll_error(&mut runtime.client, "ELEMENT1").await;
+    assert_eq!(error.code, "VERIFICATION_DENIED");
+    assert_approver_failure_revoked(&mut runtime).await;
+    runtime.shutdown().await;
 }
 
 #[test]
