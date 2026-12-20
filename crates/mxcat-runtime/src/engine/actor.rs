@@ -508,6 +508,7 @@ pub struct Actor {
     enrollment_decision_processed: Arc<AtomicU64>,
     sync_controls_processed: Arc<AtomicU64>,
     protocol_events_processed: Arc<AtomicU64>,
+    heartbeat_pongs_processed: Arc<AtomicU64>,
     last_tick_ms: u64,
     machine: SessionMachine,
     jobs: BTreeMap<String, JobEntry>,
@@ -611,6 +612,7 @@ impl Actor {
         enrollment_decision_processed: Arc<AtomicU64>,
         sync_controls_processed: Arc<AtomicU64>,
         protocol_events_processed: Arc<AtomicU64>,
+        heartbeat_pongs_processed: Arc<AtomicU64>,
         totp: Arc<Mutex<Option<Arc<totp::TotpService>>>>,
         totp_clock_monitor: Arc<TotpClockMonitor>,
         totp_policy_lock: Arc<Mutex<()>>,
@@ -631,6 +633,7 @@ impl Actor {
             enrollment_decision_processed,
             sync_controls_processed,
             protocol_events_processed,
+            heartbeat_pongs_processed,
             last_tick_ms: 0,
             machine,
             jobs: BTreeMap::new(),
@@ -3674,6 +3677,8 @@ impl Actor {
                         }),
                         None,
                     );
+                    self.heartbeat_pongs_processed
+                        .fetch_add(1, Ordering::SeqCst);
                 }
             }
             SessionMsg::ControlClosed {

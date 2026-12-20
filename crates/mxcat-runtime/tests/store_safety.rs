@@ -6,6 +6,7 @@ mod common;
 use std::fs;
 use std::os::unix::fs::{FileTypeExt, symlink};
 use std::os::unix::net::UnixListener as StdUnixListener;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -540,6 +541,57 @@ fn xdg_defaults_and_profile_validation() {
         );
     }
     let _ = (CREDENTIALS_ENTRY, DaemonConfig::new(paths).unwrap());
+}
+
+#[test]
+fn empty_xdg_config_and_state_fall_back_and_relative_bases_are_refused() {
+    let env = TestEnv::new();
+    let home = env.env.home.as_ref().expect("home").clone();
+    let empty = PathEnv {
+        home: Some(home.clone()),
+        xdg_config_home: Some(PathBuf::new()),
+        xdg_state_home: Some(PathBuf::new()),
+        xdg_runtime_dir: env.env.xdg_runtime_dir.clone(),
+    };
+    let paths = empty.resolve("work").unwrap();
+    assert_eq!(paths.config_path, home.join(".config/mxcat/config.toml"));
+    assert_eq!(paths.state_root, home.join(".local/state/mxcat"));
+    assert_eq!(
+        paths.profile_state_dir,
+        home.join(".local/state/mxcat/work")
+    );
+
+    let relative_config = PathEnv {
+        xdg_config_home: Some(PathBuf::from("relative/config")),
+        ..empty.clone()
+    };
+    let error = relative_config.resolve("work").unwrap_err();
+    assert!(matches!(
+        error,
+        StoreError::EnvironmentUnavailable(ref message) if message.contains("XDG_CONFIG_HOME")
+    ));
+
+    let relative_state = PathEnv {
+        xdg_state_home: Some(PathBuf::from("relative/state")),
+        ..empty
+    };
+    let error = relative_state.resolve("work").unwrap_err();
+    assert!(matches!(
+        error,
+        StoreError::EnvironmentUnavailable(ref message) if message.contains("XDG_STATE_HOME")
+    ));
+
+    let relative_home = PathEnv {
+        home: Some(PathBuf::from("relative/home")),
+        xdg_config_home: None,
+        xdg_state_home: None,
+        xdg_runtime_dir: env.env.xdg_runtime_dir.clone(),
+    };
+    let error = relative_home.resolve("work").unwrap_err();
+    assert!(matches!(
+        error,
+        StoreError::EnvironmentUnavailable(ref message) if message.contains("HOME")
+    ));
 }
 
 #[test]

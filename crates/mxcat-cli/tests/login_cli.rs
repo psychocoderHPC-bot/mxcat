@@ -755,6 +755,10 @@ fn login_cli_rejects_cleartext_homeserver_before_daemon_activity() {
         "https://user:pass@matrix.example.org",
         "https://matrix.example.org/?x=1",
         "https://matrix.example.org/#frag",
+        "https://evil.example.com",
+        "https://notexample.org",
+        "https://example.org.evil.com",
+        "https://matrix.example.org.evil.com",
     ] {
         let output = env.run(&[
             "--json",
@@ -772,6 +776,23 @@ fn login_cli_rejects_cleartext_homeserver_before_daemon_activity() {
         assert_eq!(errors[0]["exit_status"].as_i64(), Some(2));
         assert_no_login_secret(&stderr);
     }
+    assert!(!paths.socket_path.exists());
+    assert!(!env.runtime_dir.join("mxcat").exists());
+}
+
+#[test]
+fn login_cli_rejects_oversized_matrix_id_before_daemon_activity() {
+    let env = TestEnv::new();
+    let paths = env.paths("default");
+    let oversized = format!("@{}:example.org", "a".repeat(243));
+    assert_eq!(oversized.len(), 256);
+    let output = env.run(&["--json", "login", "--user", &oversized]);
+    assert_eq!(output.status.code(), Some(2));
+    let (stdout, stderr) = output_text(&output);
+    assert!(stdout.is_empty());
+    let errors = json_lines(&stderr);
+    assert_eq!(errors[0]["code"].as_str(), Some("INVALID_ARGUMENT"));
+    assert_eq!(errors[0]["exit_status"].as_i64(), Some(2));
     assert!(!paths.socket_path.exists());
     assert!(!env.runtime_dir.join("mxcat").exists());
 }

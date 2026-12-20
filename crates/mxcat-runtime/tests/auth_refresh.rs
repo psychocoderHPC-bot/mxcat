@@ -23,8 +23,8 @@ use mxcat_runtime::{
     DaemonConfig, DaemonError, DaemonExitReport, DirectoryDevice, EngineContext, EngineError,
     InboundEvent, InstalledSession, IpcClient, IpcRequest, IpcResult, LoginConfirmation,
     LoginPollOutcome, LoginStart, LoginStartRequest, MatrixBackend, OwnIdentity, ProfilePaths,
-    ProfileStateStore, RefreshOutcome, RestoreOutcome, RestoreSessionRequest, RuntimeEngine,
-    SecretText, StateStore, StoredCredentials, UnavailableRtcBackend,
+    ProfileStateStore, RefreshOutcome, RestoreFuture, RestoreOutcome, RestoreSessionRequest,
+    RuntimeEngine, SecretText, StateStore, StoredCredentials, UnavailableRtcBackend,
 };
 use tokio::sync::{Barrier, Notify, Semaphore, watch};
 use tokio_util::sync::CancellationToken;
@@ -198,10 +198,7 @@ impl MatrixBackend for RefreshBackend {
         Box::pin(async { Ok(LoginPollOutcome::Pending) })
     }
 
-    fn restore_session<'a>(
-        &'a self,
-        _request: RestoreSessionRequest,
-    ) -> BackendFuture<'a, RestoreOutcome> {
+    fn restore_session<'a>(&'a self, _request: RestoreSessionRequest) -> RestoreFuture<'a> {
         Box::pin(async move {
             let mut state = self.state.lock().unwrap();
             let Some(identity) = state.identity.clone() else {
@@ -1464,6 +1461,110 @@ async fn direct_refresh_identity_mismatch_fails_closed() {
                 status,
                 AuthRefreshStatus::FailedClosed { reason, .. }
                     if reason.contains("changed account or device")
+            )
+        })
+        .await;
+    assert!(matches!(status, AuthRefreshStatus::FailedClosed { .. }));
+    let error = fixture
+        .engine
+        .refresh_session(&fixture.context())
+        .await
+        .expect_err("failed-closed session cannot refresh");
+    assert!(matches!(error, EngineError::LoginRequired(_)));
+    assert_eq!(fixture.backend.calls(), 1);
+    let report = fixture.shutdown().await;
+    assert_eq!(report.remaining_tasks, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_refresh_changed_homeserver_fails_closed() {
+    let mut fixture = Fixture::start(
+        "auth-refresh-homeserver-mismatch",
+        10_000,
+        short_policy(),
+        credentials("OLD-TOKEN", 10_000, Some(11_000)),
+    )
+    .await;
+    fixture
+        .wait_status(|status| matches!(status, AuthRefreshStatus::Scheduled { .. }))
+        .await;
+    let mut mismatched = credentials("CHANGED-HOMESERVER-TOKEN", 10_800, None);
+    mismatched.homeserver = "https://other.example.org".to_owned();
+    fixture.backend.push(RefreshOutcome::Refreshed {
+        confirmation: LoginConfirmation {
+            user_id: "@alice:example.org".into(),
+            device_id: "DEV1".into(),
+            is_guest: false,
+        },
+        credentials: mismatched,
+    });
+    let error = fixture
+        .engine
+        .refresh_session(&fixture.context())
+        .await
+        .expect_err("homeserver mismatch must fail closed");
+    assert!(matches!(error, EngineError::LoginAccountMismatch(_)));
+    assert_eq!(fixture.backend.calls(), 1);
+    assert!(fixture.backend.teardown_calls() >= 1);
+    assert!(fixture.store.load_credentials().unwrap().is_none());
+    let status = fixture
+        .wait_status(|status| {
+            matches!(
+                status,
+                AuthRefreshStatus::FailedClosed { reason, .. }
+                    if reason.contains("homeserver")
+            )
+        })
+        .await;
+    assert!(matches!(status, AuthRefreshStatus::FailedClosed { .. }));
+    let error = fixture
+        .engine
+        .refresh_session(&fixture.context())
+        .await
+        .expect_err("failed-closed session cannot refresh");
+    assert!(matches!(error, EngineError::LoginRequired(_)));
+    assert_eq!(fixture.backend.calls(), 1);
+    let report = fixture.shutdown().await;
+    assert_eq!(report.remaining_tasks, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_refresh_missing_oauth_session_fails_closed() {
+    let mut fixture = Fixture::start(
+        "auth-refresh-oauth-missing",
+        10_000,
+        short_policy(),
+        credentials("OLD-TOKEN", 10_000, Some(11_000)),
+    )
+    .await;
+    fixture
+        .wait_status(|status| matches!(status, AuthRefreshStatus::Scheduled { .. }))
+        .await;
+    let mut mismatched = credentials("MISSING-OAUTH-TOKEN", 10_800, None);
+    mismatched.oauth_session_json = None;
+    fixture.backend.push(RefreshOutcome::Refreshed {
+        confirmation: LoginConfirmation {
+            user_id: "@alice:example.org".into(),
+            device_id: "DEV1".into(),
+            is_guest: false,
+        },
+        credentials: mismatched,
+    });
+    let error = fixture
+        .engine
+        .refresh_session(&fixture.context())
+        .await
+        .expect_err("missing OAuth session must fail closed");
+    assert!(matches!(error, EngineError::LoginAccountMismatch(_)));
+    assert_eq!(fixture.backend.calls(), 1);
+    assert!(fixture.backend.teardown_calls() >= 1);
+    assert!(fixture.store.load_credentials().unwrap().is_none());
+    let status = fixture
+        .wait_status(|status| {
+            matches!(
+                status,
+                AuthRefreshStatus::FailedClosed { reason, .. }
+                    if reason.contains("OAuth")
             )
         })
         .await;

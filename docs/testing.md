@@ -99,42 +99,43 @@ mxcat stop --name foo
 Additional environment facts:
 
 - The workspace declares MSRV `rust-version = "1.96"` and CI pins Rust 1.96.0 for the `minimum-rust` job. `cargo +1.96.0 check --workspace --all-features --locked` passed on the validated tree.
-- The `android-arm64` CI job runs `cargo check --workspace --all-features --locked --target aarch64-linux-android` with NDK r27c. The same probe passed locally with NDK r27c during implementation; it is compile-only. Android-filtered metadata checks confirm `mxcat-totp`/`mxcat-runtime`/`mxcat-cli` are present and `keyring`, `zbus`, `secret-service`, `zbus-secret-service-keyring-store`, and `mdns-sd` are absent.
-- Host metadata checks keep `keyring`, `zbus`, and TOTP packages present in Linux host graphs and absent in Android graphs; default metadata keeps `totp-v1` and `local-signaling` off and `device-v1` as the core default.
+- The `android-arm64` CI job runs `cargo check --workspace --all-features --locked --target aarch64-linux-android` with NDK r27c. The same probe passed locally with NDK r27c during implementation; it is compile-only. The CI `android-all-features` metadata gate runs `cargo metadata --locked --all-features --filter-platform aarch64-linux-android` and requires `mxcat-totp`, `totp-rs`, `qrcode`, `argon2`, and `chacha20poly1305`, while forbidding `keyring`, `zbus`, `secret-service`, `zbus-secret-service-keyring-store`, and `mdns-sd`.
+- The CI `host-default` metadata gate runs `cargo metadata --locked --format-version 1` and requires `mxcat-totp` while forbidding `keyring`, `zbus`, `secret-service`, and `zbus-secret-service-keyring-store`. CI has no host all-features metadata gate, so keyring dependency presence in a host all-features graph is not gated. `tests/2fa/features.py --check-default-off` checks that `totp-v1` is not enabled by default, `device-v1` remains the core default, and the `mxcat-totp` `keyring` feature is not enabled by default; it records `local_signaling_cli` presence without asserting `local-signaling` default-off, and the TOTP feature-off CI job prints that presence value.
 - Running tests or login smokes from a PTY with a controlling terminal makes `/dev/tty` prompts wait; detached `setsid -w ... < /dev/null` runs avoid that test-harness artifact.
 - Non-fatal Cargo manifest warnings observed during validation do not fail clippy with `-D warnings` or required gates; CI treats the repository as submitted.
 
 ## Current validation summary
 
-### Integrated tree
+### Validated tree
 
-On the integrated current tree with IPv6 disabled and `e15` skipped:
+On commit `5834b59581e7da15d12b64c748b1bad5c1cd4790` (2026-12-20) with IPv6 loopback available and no `e15` skip, measured on Validation host A with a fresh isolated Cargo target directory (Rust 1.100.1). Wall times are single-run observations on a shared host and include compilation where required.
 
-| Check | Result |
-|---|---|
-| `cargo test --workspace --locked` | passed; 703 passed, 0 failed, 5 ignored |
-| `cargo test --workspace --all-features --locked` | passed; 789 passed, 0 failed, 8 ignored |
-| `cargo test -p mxcat-runtime --locked` | passed; 232 passed, 0 failed, 1 ignored |
-| `cargo test -p mxcat-runtime --features totp-v1 --locked` | passed; 272 passed, 0 failed, 1 ignored |
-| `cargo test -p mxcat-runtime --features totp-v1,local-signaling,webrtc-backend --locked` | passed; 288 passed, 0 failed, 4 ignored |
-| `cargo test -p mxcat-runtime --all-features --locked` | passed; 288 passed, 0 failed, 4 ignored |
-| `cargo test -p mxcat-cli --locked` / `--features totp-v1` / `--features local-signaling` / `--all-features` | passed; 72, 86, 76, 90 passed respectively, 0 failed |
-| `cargo test -p mxcat-totp --all-features --locked` | passed; 48 passed, 0 failed |
-| `cargo test -p mxcat-core --locked` / `-p mxcat-protocol --locked` | passed; 72 passed / 60 passed, 0 failed |
-| `cargo test -p mxcat-rtc --locked` / `--features webrtc-backend --locked` | passed; 39 passed / 58 passed, 0 failed |
-| `cargo test -p mxcat-matrix --features sdk --locked` | passed; 63 passed, 0 failed, 4 ignored |
-| all-features clippy `-D warnings`, `cargo fmt --all -- --check`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked` | passed |
-| `cargo deny check` root and `fuzz/` | passed; advisories/bans/licenses/sources ok; expected unmatched-allowance warnings in fuzz |
-| `reuse lint` | passed; 350/350 files with copyright/license metadata |
-| `bash scripts/check-docs.sh` | passed; 23 Markdown files, 33 metadata files |
-| gitleaks 8.30.1 `dir --no-banner --redact --exit-code 1 .` | passed; 0 leaks |
-| Android metadata and host metadata gates | passed; required TOTP packages present and Linux keyring/mDNS packages absent on Android |
-| fixture, leak, private-input, and provenance self-checks | passed; synthetic fixtures only, artifact leak scan 0 findings |
-| `git diff --check` | passed; clean worktree |
+| Check | Result | Wall time |
+|---|---|---|
+| `cargo test --workspace --locked` | passed; 797 passed, 0 failed, 5 ignored | 67 s |
+| `cargo test --workspace --all-features --locked` | passed; 900 passed, 0 failed, 8 ignored | 248 s |
+| `cargo test -p mxcat-runtime --locked` | passed; 265 passed, 0 failed, 1 ignored | 111 s |
+| `cargo test -p mxcat-runtime --features totp-v1 --locked` | passed; 317 passed, 0 failed, 1 ignored | 169 s |
+| `cargo test -p mxcat-runtime --features totp-v1,local-signaling,webrtc-backend --locked` | passed; 336 passed, 0 failed, 4 ignored | 123 s |
+| `cargo test -p mxcat-runtime --all-features --locked` | passed; 336 passed, 0 failed, 4 ignored | 45 s |
+| `cargo test -p mxcat-cli --locked` / `--features totp-v1` / `--features local-signaling` / `--all-features` | passed; 89, 104, 94, 109 passed respectively, 0 failed | 115 s, 114 s, 97 s, 101 s |
+| `cargo test -p mxcat-totp --all-features --locked` | passed; 48 passed, 0 failed | 23 s |
+| `cargo test -p mxcat-core --locked` / `-p mxcat-protocol --locked` | passed; 79 passed / 69 passed, 0 failed | 1 s / 6 s |
+| `cargo test -p mxcat-rtc --locked` / `--features webrtc-backend --locked` | passed; 41 passed / 69 passed, 0 failed | 6 s / 31 s |
+| `cargo test -p mxcat-matrix --features sdk --locked` | passed; 67 passed, 0 failed, 4 ignored | 123 s |
+| `cargo +1.96.0 check --workspace --all-features --locked` | passed | 90 s |
+| all-features clippy `-D warnings`, `cargo fmt --all -- --check`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked` | passed | 73 s, 2 s, 3 s |
+| `cargo deny check` root and `fuzz/` | passed; advisories/bans/licenses/sources ok; expected unmatched-allowance warnings in fuzz | 1 s / 1 s |
+| `reuse lint` | passed; 355/355 files with copyright/license metadata | 1 s |
+| `bash scripts/check-docs.sh` | passed; 23 Markdown files, 33 metadata files | 1 s |
+| CI secret scan (gitleaks 8.30.1) | passed in main push CI run `50572722639` on `5834b595` (20/20 jobs); local gitleaks binary was not installed on Validation host A | not rerun locally |
+| Android `android-all-features` and `host-default` metadata gates; `tests/2fa/features.py --check-default-off` | passed; Android requires `mxcat-totp`, `totp-rs`, `qrcode`, `argon2`, `chacha20poly1305` and forbids `keyring`, `zbus`, `secret-service`, `zbus-secret-service-keyring-store`, `mdns-sd`; host-default requires `mxcat-totp` and forbids `keyring`, `zbus`, `secret-service`, `zbus-secret-service-keyring-store`; no host all-features metadata gate; `features.py --check-default-off` verifies `totp-v1` and keyring default-off and `device-v1` default, while `local-signaling` default closure is reported only | <1 s |
+| local-signaling and 2FA fixture, leak, private-input, policy, runbook, and provenance self-checks | passed; synthetic fixtures only, repository leak scan 0 findings | 1–4 s |
+| `git diff --check` | passed; clean worktree | <1 s |
 
 The ignored default tests are the four live-gated `mxcat-matrix` stubs and the ignored loopback performance baseline. All-features adds three runtime mDNS integration tests that require a multicast-capable private IPv4 interface. No persistent failure was reproduced. Earlier validation attempts on short-lived branches are historical and superseded by this integrated summary.
 
-A post-merge CI run observed one timing-sensitive login Ctrl+C test failure while the preceding head CI run completed successfully; a separate fix branch was noted, so green main CI is not claimed here.
+The login foreground signal-handler fix merged in `1b2e71b` (from `4696d4c`), with regression test `login_cli_ctrl_c_during_login_start_is_not_lost` in `crates/mxcat-cli/tests/login_cli.rs`. Main push CI run `50572722639` on `5834b595` completed with 20 of 20 jobs successful. The timing-sensitive login Ctrl+C tests remain under observation for new failures.
 
 ### Live Matrix, relay, SSH, and network evidence
 
@@ -170,7 +171,7 @@ Live testing used fresh mxcat profiles on one Matrix account and an existing ver
 ### Release-binary checks
 
 - The older `v0.1.0` release binary built once on both validation hosts and passed an offline smoke (version/help, completions, man page, retired two-positional rejection, doctor/status JSON, strict-isolation refusal, external-STUN disclosure refusal, host-only `LOGIN_REQUIRED`, no leftover daemon or socket), but that binary and tag predate local signaling and TOTP.
-- Current-tree release binaries were built separately with surface checks for `--version`, `login --device-name`, feature-gated `2fa --help`, and local-signaling flags in `listen`/`connect --help`; they are staged outside git. A full current-tree live release smoke was blocked by a locked local profile and deferred. No GitHub Release is published; release asset upload is blocked, and the tag has not been moved.
+- A release binary built from `5834b595` during validation passed `--version`, `login --device-name`, `2fa --help`, and `listen --help` signaling-mode checks; earlier feature-enabled release builds also checked local-signaling flags in `listen`/`connect --help` and are staged outside git. A full current-tree live release smoke remains blocked by a locked local profile and deferred. No GitHub Release is published; release asset upload is blocked, and the tag has not been moved.
 
 ## Capability traceability
 
@@ -200,7 +201,7 @@ Status meanings: `PASS` means automated local/loopback/mock evidence covers the 
 5. **Suspend, queued client interrupt, and foreign local UID.** Deterministic simulated suspend coverage passes with the `CLOCK_BOOTTIME` suspend-aware clock, overdue-before-dispatch check, and TCP accept/forward expiry guards. Still required: suspend/resume a real Linux listener or client across lease expiry and confirm the expired session is discarded before I/O with no delayed connect. Run a second local UID attempt against the profile socket (mode `0600`, `SO_PEERCRED`) and inspect logs and file modes; current coverage uses injected peer-UID values plus same-UID `SO_PEERCRED`.
 6. **Real browser fixture.** Serve the local fixture through an authorized session and load it in a real browser, verifying static assets, progressive streaming updates, WebSocket echo, concurrent tabs, and independent socket teardown. The current loopback test uses a minimal RFC 6455 socket client and no browser.
 7. **Android, Linux arm64, fuzzing, and MSRV gates.** The Android compile probe command is `cargo check --workspace --all-features --locked --target aarch64-linux-android` with NDK r27c; it passed locally during implementation and the CI job repeats it. It was not rerun during final documentation checks, and Android runtime/JNI/APK tests remain outside this repository. Live Android Element X accepted an SAS request but stalled after start acceptance without SAS symbols (Chrome Element worked); that compatibility caveat remains pending. The TOTP matrix's five manual/external SKIPs and cross-host local-signaling labs remain pending or gated. Linux arm64 cross-build and protocol fuzz smoke ran locally; extended fuzzing campaigns remain pending.
-8. **IPv6 and transient timing.** On IPv6-disabled validation hosts, workspace runs use the documented `e15` skip; do not report the skip as IPv6 verification. Enable IPv6 loopback or use an IPv6-capable host and run `cargo test -p mxcat-tcp --locked e15_local_bind_address_in_use_and_ipv6_only --exact`. A timing-sensitive login Ctrl+C test was observed to fail once in a post-merge CI run and passed in other runs; keep it under observation and do not claim green main CI without a fresh run.
+8. **IPv6 and transient timing.** On IPv6-disabled validation hosts, workspace runs use the documented `e15` skip; do not report the skip as IPv6 verification. Enable IPv6 loopback or use an IPv6-capable host and run `cargo test -p mxcat-tcp --locked e15_local_bind_address_in_use_and_ipv6_only --exact`. The login foreground signal-handler fix merged in `1b2e71b` with regression test `login_cli_ctrl_c_during_login_start_is_not_lost`; main push CI run `50572722639` on `5834b595` completed successfully with 20 of 20 jobs. Keep the timing-sensitive login Ctrl+C tests under observation for new failures.
 9. **Release packaging and publication.** Packaging automation, the man-page example, the notice/license generator, and the procedure are prepared in `scripts/package-release.sh`, `crates/mxcat-cli/examples/mxcat-man.rs`, and [Release packaging](release.md). The existing v0.1.0 tag predates local signaling and TOTP; it was not moved, no new tag exists for the current tree, and no published GitHub Release or artifact exists because release asset upload is blocked. A live final-binary smoke remains pending. A controller-side version/tag decision and a working upload route are required.
 10. **Local signaling lab execution.** Feature-off rejection and direct loopback discovery execute with real binaries; production validation rejects client test-harness fields, port zero, and loopback ICE interfaces. Socket-gated real mDNS CLI smoke passed on an eligible private interface. Still pending or gated: namespace execution on an approved disposable VM/runner and rootless Podman/Podman DNS execution with pinned images; broader private-IP lab runs also remain pending. Loopback and same-host results cannot certify all WebRTC paths, and no Matrix-free pass substitutes for live Matrix verification.
 

@@ -47,6 +47,8 @@ pub const POLICIES_FILE: &str = "policies.json";
 pub const AUDIT_FILE: &str = "audit.json";
 /// Device trust continuity metadata file name (keys, verification, resets).
 pub const DEVICE_TRUST_FILE: &str = "device_trust.json";
+/// Persistent profile account binding independent of credential deletion.
+pub const ACCOUNT_BINDING_FILE: &str = "account_binding.json";
 /// Durable fail-closed poison marker written after approval persistence fails.
 pub const APPROVALS_POISON_FILE: &str = "approvals.poison";
 /// Durable fail-closed marker written when credential deletion fails during
@@ -169,10 +171,15 @@ impl PathEnv {
     /// Read the relevant XDG variables from the process environment. The
     /// caller owns the snapshot; no mutation happens.
     pub fn from_process_env() -> Self {
+        let non_empty = |key: &str| {
+            std::env::var_os(key)
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        };
         Self {
             home: std::env::var_os("HOME").map(PathBuf::from),
-            xdg_config_home: std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from),
-            xdg_state_home: std::env::var_os("XDG_STATE_HOME").map(PathBuf::from),
+            xdg_config_home: non_empty("XDG_CONFIG_HOME"),
+            xdg_state_home: non_empty("XDG_STATE_HOME"),
             xdg_runtime_dir: std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
         }
     }
@@ -189,11 +196,19 @@ impl PathEnv {
                     "HOME must point to an absolute directory".into(),
                 )
             })?;
-        let config_home = match &self.xdg_config_home {
+        let config_home = match self
+            .xdg_config_home
+            .as_deref()
+            .filter(|path| !path.as_os_str().is_empty())
+        {
             Some(path) => require_absolute(path, "XDG_CONFIG_HOME")?,
             None => home.join(".config"),
         };
-        let state_home = match &self.xdg_state_home {
+        let state_home = match self
+            .xdg_state_home
+            .as_deref()
+            .filter(|path| !path.as_os_str().is_empty())
+        {
             Some(path) => require_absolute(path, "XDG_STATE_HOME")?,
             None => home.join(".local/state"),
         };
@@ -1304,12 +1319,51 @@ impl Default for DeviceTrustState {
     }
 }
 
+/// Persistent profile binding to one Matrix account.
+///
+/// The record is stored separately from encrypted credentials so `logout`
+/// and locked startup still enforce the one-account-per-profile rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountBinding {
+    /// Schema version.
+    pub schema_version: u32,
+    /// Bound Matrix account identifier.
+    pub user_id: String,
+}
+
+impl AccountBinding {
+    /// Build a binding for one validated account identifier.
+    pub fn new(user_id: impl Into<String>) -> Self {
+        Self {
+            schema_version: STATE_SCHEMA_VERSION,
+            user_id: user_id.into(),
+        }
+    }
+
+    /// Validate schema version and Matrix user identifier.
+    pub fn validate(&self) -> Result<(), StoreError> {
+        if self.schema_version != STATE_SCHEMA_VERSION {
+            return Err(StoreError::UnsupportedSchema(self.schema_version));
+        }
+        if self.user_id.is_empty()
+            || self.user_id.len() > 255
+            || mxcat_matrix::identity::UserId::parse(&self.user_id).is_err()
+        {
+            return Err(StoreError::InvalidMetadata("account binding user"));
+        }
+        Ok(())
+    }
+}
+
 /// State restored at daemon startup. No session or job ownership is part of
 /// this record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestoredState {
     /// Restored credentials, if present and decryptable.
     pub credentials: Option<StoredCredentials>,
+    /// Restored persistent profile account binding, if recorded.
+    pub account_binding: Option<AccountBinding>,
     /// Restored approved devices and approvers.
     pub approvals: ApprovalState,
     /// Restored service policy metadata.
@@ -1518,6 +1572,14 @@ pub trait StateStore: Send + Sync {
     fn save_device_trust(&self, _trust: &DeviceTrustState) -> Result<(), StoreError> {
         Ok(())
     }
+    /// Load the persistent profile account binding, if present.
+    fn load_account_binding(&self) -> Result<Option<AccountBinding>, StoreError> {
+        Ok(None)
+    }
+    /// Persist the profile account binding atomically.
+    fn save_account_binding(&self, binding: &AccountBinding) -> Result<(), StoreError> {
+        binding.validate()
+    }
     /// Durable poison reason when approval persistence previously failed.
     fn approval_poison_reason(&self) -> Result<Option<String>, StoreError> {
         Ok(None)
@@ -1566,8 +1628,13 @@ pub trait StateStore: Send + Sync {
         if let Some(reason) = self.active_credentials_revoked_reason()? {
             return Err(StoreError::CredentialsRevoked(reason));
         }
+        let account_binding = self.load_account_binding()?;
+        if let Some(binding) = &account_binding {
+            binding.validate()?;
+        }
         Ok(RestoredState {
             credentials: self.load_credentials()?,
+            account_binding,
             approvals: self.load_approvals()?,
             policies: self.load_service_policies()?,
             audit_log: self.load_audit_log()?,
@@ -1663,6 +1730,10 @@ impl ProfileStateStore {
 
     fn device_trust_path(&self) -> PathBuf {
         self.root.join(DEVICE_TRUST_FILE)
+    }
+
+    fn account_binding_path(&self) -> PathBuf {
+        self.root.join(ACCOUNT_BINDING_FILE)
     }
 
     fn read_json<T: DeserializeOwned>(&self, path: &Path) -> Result<Option<T>, StoreError> {
@@ -1830,6 +1901,19 @@ impl StateStore for ProfileStateStore {
         self.write_json(&self.device_trust_path(), trust)
     }
 
+    fn load_account_binding(&self) -> Result<Option<AccountBinding>, StoreError> {
+        let Some(binding) = self.read_json::<AccountBinding>(&self.account_binding_path())? else {
+            return Ok(None);
+        };
+        binding.validate()?;
+        Ok(Some(binding))
+    }
+
+    fn save_account_binding(&self, binding: &AccountBinding) -> Result<(), StoreError> {
+        binding.validate()?;
+        self.write_json(&self.account_binding_path(), binding)
+    }
+
     fn approval_poison_reason(&self) -> Result<Option<String>, StoreError> {
         let Some(bytes) = read_private_bytes(&self.approval_poison_path())? else {
             return Ok(None);
@@ -1902,6 +1986,7 @@ pub struct MemoryStateStore {
 #[derive(Debug, Default)]
 struct MemoryState {
     credentials: Option<StoredCredentials>,
+    account_binding: Option<AccountBinding>,
     approvals: ApprovalState,
     policies: ServicePolicyState,
     audit_log: AuditLog,
@@ -2014,6 +2099,16 @@ impl StateStore for MemoryStateStore {
         }
         trust.validate()?;
         guard.device_trust = trust.clone();
+        Ok(())
+    }
+
+    fn load_account_binding(&self) -> Result<Option<AccountBinding>, StoreError> {
+        Ok(self.inner.lock().unwrap().account_binding.clone())
+    }
+
+    fn save_account_binding(&self, binding: &AccountBinding) -> Result<(), StoreError> {
+        binding.validate()?;
+        self.inner.lock().unwrap().account_binding = Some(binding.clone());
         Ok(())
     }
 

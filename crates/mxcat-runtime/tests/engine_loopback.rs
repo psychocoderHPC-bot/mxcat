@@ -21,6 +21,7 @@ struct PairSetup {
     listener_paths: mxcat_runtime::ProfilePaths,
     connector_paths: mxcat_runtime::ProfilePaths,
     listener_engine: Arc<RuntimeEngine>,
+    connector_engine: Arc<RuntimeEngine>,
     listener_cancel: CancellationToken,
     connector_cancel: CancellationToken,
     listener_handle: tokio::task::JoinHandle<
@@ -33,6 +34,17 @@ struct PairSetup {
 
 impl PairSetup {
     async fn new(listener_approves_connector: bool) -> Self {
+        Self::new_with_monotonic_clock(
+            listener_approves_connector,
+            Arc::new(mxcat_runtime::SystemSuspendClock),
+        )
+        .await
+    }
+
+    async fn new_with_monotonic_clock(
+        listener_approves_connector: bool,
+        monotonic_clock: Arc<dyn mxcat_runtime::SuspendAwareClock>,
+    ) -> Self {
         let env = EngineEnv::new("loopback");
         let hub = LoopbackHub::new();
         let listener_key = "curve-key-LISTENER1";
@@ -76,19 +88,23 @@ impl PairSetup {
                 .save_approvals(&approvals_for(&[("LISTENER1", &listener_fp)]))
                 .unwrap();
         }
-        let listener_engine = Arc::new(RuntimeEngine::with_backends(
+        let listener_engine = Arc::new(RuntimeEngine::with_backends_and_clocks(
             LoopbackBackend::new(
                 hub.clone(),
                 loopback_identity("@alice:example.org", "LISTENER1", listener_key),
             ),
             LoopbackRtcBackend::new(hub.clone(), "LISTENER1"),
+            Arc::new(mxcat_runtime::SystemClock),
+            monotonic_clock.clone(),
         ));
-        let connector_engine = Arc::new(RuntimeEngine::with_backends(
+        let connector_engine = Arc::new(RuntimeEngine::with_backends_and_clocks(
             LoopbackBackend::new(
                 hub.clone(),
                 loopback_identity("@alice:example.org", "CONNECTOR1", connector_key),
             ),
             LoopbackRtcBackend::new(hub.clone(), "CONNECTOR1"),
+            Arc::new(mxcat_runtime::SystemClock),
+            monotonic_clock,
         ));
         let listener_cancel = CancellationToken::new();
         let connector_cancel = CancellationToken::new();
@@ -112,6 +128,7 @@ impl PairSetup {
             listener_paths,
             connector_paths,
             listener_engine,
+            connector_engine,
             listener_cancel,
             connector_cancel,
             listener_handle,
@@ -608,6 +625,111 @@ async fn connect_ready_after_offer(
         }
     }
     unreachable!("connect bind retry attempts exhausted")
+}
+
+async fn wait_for_heartbeat_pong(
+    label: &str,
+    engine: &RuntimeEngine,
+    baseline: u64,
+    timeout: Duration,
+) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let processed = engine.heartbeat_pongs_processed();
+        if processed > baseline {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{label}: no heartbeat PONG processed (baseline {baseline}, observed {processed})"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn establish_session_with_manual_clock(
+    listener_client: &mut mxcat_runtime::IpcClient,
+    connector_client: &mut mxcat_runtime::IpcClient,
+    connector_engine: &RuntimeEngine,
+    clock: &ManualSuspendClock,
+    target_port: u16,
+    heartbeat_ms: u64,
+    timeout_ms: u64,
+) -> (String, std::net::SocketAddr) {
+    start_listen(listener_client, target_port, heartbeat_ms, timeout_ms).await;
+    let _ = wait_for_job_state(listener_client, "listening").await;
+    let (ready_job, local, peer, path) =
+        connect_ready_after_offer(connector_client, connector_engine, clock, 60_000).await;
+    assert_eq!(peer.as_deref(), Some("LISTENER1"));
+    assert_eq!(path.as_deref(), Some("direct"));
+    let local = local.expect("local bind reported");
+    let local_addr: std::net::SocketAddr = local.parse().expect("parse local addr");
+    (ready_job, local_addr)
+}
+
+async fn discover_after_offer_with_manual_clock(
+    client: &mut mxcat_runtime::IpcClient,
+    engine: &RuntimeEngine,
+    clock: &ManualSuspendClock,
+    service: Option<String>,
+    discovery_timeout_ms: u64,
+) -> IpcResult {
+    let baseline = engine.protocol_events_processed();
+    let call = client.call(IpcRequest::Discover {
+        name: service,
+        discovery_timeout_ms: Some(discovery_timeout_ms),
+    });
+    let advance = async {
+        wait_until(Duration::from_secs(5), || async {
+            engine.protocol_events_processed() > baseline
+        })
+        .await;
+        clock.advance_ms(discovery_timeout_ms);
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (result, ()) = tokio::join!(call, advance);
+        result
+    })
+    .await
+    .expect("discovery stalled under blocked streams")
+    .expect("discovery request failed")
+}
+
+async fn assert_job_active_streams(
+    label: &str,
+    client: &mut mxcat_runtime::IpcClient,
+    expected_streams: u32,
+) {
+    let jobs = tokio::time::timeout(Duration::from_secs(1), status_jobs(client))
+        .await
+        .unwrap_or_else(|_| panic!("{label} status stalled under blocked streams"));
+    let job = jobs
+        .iter()
+        .find(|job| job.name == "foo")
+        .unwrap_or_else(|| panic!("{label} job disappeared under blocked load"));
+    assert_eq!(
+        job.state, "active",
+        "{label} lease expired under blocked load"
+    );
+    assert_eq!(
+        job.streams, expected_streams,
+        "{label} stream count changed under blocked load"
+    );
+}
+
+fn record_writer_exit(first_exit: &Mutex<Option<String>>, detail: String) {
+    let mut guard = first_exit.lock().expect("writer exit mutex poisoned");
+    if guard.is_none() {
+        *guard = Some(detail);
+    }
+}
+
+fn writer_exit_detail(first_exit: &Mutex<Option<String>>) -> String {
+    first_exit
+        .lock()
+        .expect("writer exit mutex poisoned")
+        .clone()
+        .unwrap_or_else(|| "<no writer exit recorded>".to_owned())
 }
 
 async fn establish_session(
@@ -2092,16 +2214,37 @@ async fn websocket_echo_tabs_remain_independent_over_loopback_session() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn load_32_streams_blocked_receiver_keeps_control_responsive_and_cleans_up() {
-    let setup = PairSetup::new(true).await;
+    const HEARTBEAT_MS: u64 = 100;
+    const LEASE_TIMEOUT_MS: u64 = 500;
+    const HEARTBEAT_STEPS: u64 = 6;
+
+    let clock = ManualSuspendClock::new(10_000_000);
+    let setup = PairSetup::new_with_monotonic_clock(true, clock.clone()).await;
     let target = BlockedTarget::start().await;
     let mut listener_client = setup.listener_client().await;
     let mut connector_client = setup.connector_client().await;
-    let (_connect_job, local_addr) = establish_session(
+    let (_connect_job, local_addr) = establish_session_with_manual_clock(
         &mut listener_client,
         &mut connector_client,
+        &setup.connector_engine,
+        clock.as_ref(),
         target.addr.port(),
-        100,
-        500,
+        HEARTBEAT_MS,
+        LEASE_TIMEOUT_MS,
+    )
+    .await;
+
+    // Align the lease/heartbeat deadlines to a known manual-clock epoch while
+    // the session is idle. The manual clock stays frozen after this point, so
+    // CI scheduling pauses cannot expire the session between deterministic
+    // clock advances.
+    let pong_baseline = setup.listener_engine.heartbeat_pongs_processed();
+    clock.advance_ms(HEARTBEAT_MS);
+    wait_for_heartbeat_pong(
+        "initial lease alignment",
+        &setup.listener_engine,
+        pong_baseline,
+        Duration::from_secs(5),
     )
     .await;
 
@@ -2182,110 +2325,79 @@ async fn load_32_streams_blocked_receiver_keeps_control_responsive_and_cleans_up
     let total_written = Arc::new(AtomicU64::new(0));
     let writers_completed = Arc::new(AtomicUsize::new(0));
     let writers_exited = Arc::new(AtomicUsize::new(0));
+    let first_writer_exit = Arc::new(Mutex::new(None::<String>));
     let mut writers = Vec::new();
     for mut app in apps {
         let total_written = Arc::clone(&total_written);
         let writers_completed = Arc::clone(&writers_completed);
         let writers_exited = Arc::clone(&writers_exited);
+        let first_writer_exit = Arc::clone(&first_writer_exit);
         writers.push(tokio::spawn(async move {
             let chunk = vec![0xABu8; 16 * 1024];
             let target_bytes = 32 * 1024 * 1024usize;
             let mut written = 0usize;
             while written < target_bytes {
-                if app.write_all(&chunk).await.is_err() {
+                if let Err(error) = app.write_all(&chunk).await {
+                    record_writer_exit(
+                        &first_writer_exit,
+                        format!("write error: {} ({error})", error.kind()),
+                    );
                     writers_exited.fetch_add(1, Ordering::SeqCst);
                     return;
                 }
                 written += chunk.len();
                 total_written.fetch_add(chunk.len() as u64, Ordering::SeqCst);
             }
+            record_writer_exit(
+                &first_writer_exit,
+                format!("writer completed {target_bytes} bytes without receiver progress"),
+            );
             writers_completed.fetch_add(1, Ordering::SeqCst);
             writers_exited.fetch_add(1, Ordering::SeqCst);
         }));
     }
-    let mut last_written = 0u64;
-    let mut stable_samples = 0u8;
-    let stall_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    loop {
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        let current = total_written.load(Ordering::SeqCst);
-        if current > 0 && current == last_written {
-            stable_samples += 1;
-            if stable_samples >= 3 {
-                break;
-            }
-        } else {
-            last_written = current;
-            stable_samples = 0;
-        }
-        assert!(
-            tokio::time::Instant::now() < stall_deadline,
-            "blocked writers did not stabilize: accepted {current} bytes"
-        );
-        assert_eq!(
-            writers_exited.load(Ordering::SeqCst),
-            0,
-            "a writer exited while the receiver was blocked"
-        );
-    }
-    let stalled_bytes = total_written.load(Ordering::SeqCst);
-    assert!(
-        stalled_bytes > 0,
-        "no stream data was accepted before backpressure"
-    );
-    assert_eq!(writers_completed.load(Ordering::SeqCst), 0);
-    assert_eq!(writers_exited.load(Ordering::SeqCst), 0);
-    assert_eq!(
-        target.blocked.load(Ordering::SeqCst),
-        32,
-        "target accepted another stream under blocked load"
-    );
 
-    // Keep polling status beyond the 500 ms lease timeout (heartbeat 100 ms).
-    // The job must stay active with 32 streams and IPC/engine discovery must
-    // remain responsive.
-    let poll_start = tokio::time::Instant::now();
-    let mut polls = 0usize;
-    while poll_start.elapsed() < Duration::from_millis(1_200) {
-        let connector_jobs =
-            tokio::time::timeout(Duration::from_secs(1), status_jobs(&mut connector_client))
-                .await
-                .expect("connector status stalled under blocked streams");
-        let listener_jobs =
-            tokio::time::timeout(Duration::from_secs(1), status_jobs(&mut listener_client))
-                .await
-                .expect("listener status stalled under blocked streams");
-        for (label, jobs) in [("connector", &connector_jobs), ("listener", &listener_jobs)] {
-            let job = jobs
-                .iter()
-                .find(|job| job.name == "foo")
-                .unwrap_or_else(|| panic!("{label} job disappeared under blocked load"));
-            assert_eq!(
-                job.state, "active",
-                "{label} lease expired under blocked load"
-            );
-            assert_eq!(
-                job.streams, 32,
-                "{label} stream count changed under blocked load"
-            );
-        }
-        polls += 1;
-        tokio::time::sleep(Duration::from_millis(100)).await;
+    // Verify heartbeat responses keep the lease alive under blocked load by
+    // stepping the manual clock one heartbeat interval at a time. Six steps
+    // advance past the original 500 ms release deadline; every step requires a
+    // processed heartbeat PONG before the clock advances again, so scheduling
+    // pauses cannot substitute for real control traffic.
+    for step in 1..=HEARTBEAT_STEPS {
+        let heartbeat_baseline = setup.listener_engine.heartbeat_pongs_processed();
+        clock.advance_ms(HEARTBEAT_MS);
+        wait_for_heartbeat_pong(
+            &format!("heartbeat refresh step {step} under blocked load"),
+            &setup.listener_engine,
+            heartbeat_baseline,
+            Duration::from_secs(5),
+        )
+        .await;
     }
-    assert!(
-        polls >= 5,
-        "too few status polls completed under blocked load: {polls}"
-    );
-    let discovered = tokio::time::timeout(
-        Duration::from_secs(2),
-        connector_client.call(IpcRequest::Discover {
-            name: Some("foo".into()),
-            discovery_timeout_ms: Some(400),
-        }),
+    assert_job_active_streams(
+        "connector after lease heartbeat crossing",
+        &mut connector_client,
+        32,
     )
-    .await
-    .expect("discovery stalled under blocked streams")
-    .expect("discovery request failed");
+    .await;
+    assert_job_active_streams(
+        "listener after lease heartbeat crossing",
+        &mut listener_client,
+        32,
+    )
+    .await;
+
+    // Discovery offer must remain responsive while streams are blocked. The
+    // manual clock advances exactly by the requested discovery window after the
+    // connector actor observed the offer, staying below the refreshed release
+    // deadline.
+    let discovered = discover_after_offer_with_manual_clock(
+        &mut connector_client,
+        &setup.connector_engine,
+        clock.as_ref(),
+        Some("foo".into()),
+        100,
+    )
+    .await;
     match discovered {
         IpcResult::Discovered { services } => assert!(
             services
@@ -2295,15 +2407,100 @@ async fn load_32_streams_blocked_receiver_keeps_control_responsive_and_cleans_up
         ),
         other => panic!("expected discovered, got {other:?}"),
     }
-    assert_eq!(
-        writers_exited.load(Ordering::SeqCst),
-        0,
-        "writers progressed while the receiver stayed blocked"
-    );
+
+    // Wait for a genuine backpressure plateau. If progress resumes while
+    // status polls run (for example, kernel socket buffers drain under a
+    // scheduling burst), wait for the next plateau and repeat the control
+    // checks instead of treating an early quiet sample as permanent.
+    const PLATEAU_SAMPLES: u8 = 5;
+    const STATUS_POLLS: usize = 8;
+    let quiesce_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let stalled_bytes;
+    loop {
+        let mut last_written = total_written.load(Ordering::SeqCst);
+        let mut stable_samples = 0u8;
+        loop {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let current = total_written.load(Ordering::SeqCst);
+            assert_eq!(
+                writers_exited.load(Ordering::SeqCst),
+                0,
+                "a writer exited while the receiver was blocked (accepted {current} bytes, completed {}, exited {}, first exit: {})",
+                writers_completed.load(Ordering::SeqCst),
+                writers_exited.load(Ordering::SeqCst),
+                writer_exit_detail(&first_writer_exit),
+            );
+            if current > 0 && current == last_written {
+                stable_samples += 1;
+                if stable_samples >= PLATEAU_SAMPLES {
+                    break;
+                }
+            } else {
+                last_written = current;
+                stable_samples = 0;
+            }
+            assert!(
+                tokio::time::Instant::now() < quiesce_deadline,
+                "blocked writers did not stabilize: accepted {current} bytes, completed {}, exited {}, target_blocked {}, first exit: {}",
+                writers_completed.load(Ordering::SeqCst),
+                writers_exited.load(Ordering::SeqCst),
+                target.blocked.load(Ordering::SeqCst),
+                writer_exit_detail(&first_writer_exit),
+            );
+        }
+        let plateau_bytes = total_written.load(Ordering::SeqCst);
+        assert!(
+            plateau_bytes > 0,
+            "no stream data was accepted before backpressure"
+        );
+        assert_eq!(
+            target.blocked.load(Ordering::SeqCst),
+            32,
+            "target accepted another stream under blocked load"
+        );
+
+        for _ in 0..STATUS_POLLS {
+            assert_job_active_streams("connector", &mut connector_client, 32).await;
+            assert_job_active_streams("listener", &mut listener_client, 32).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            writers_exited.load(Ordering::SeqCst),
+            0,
+            "writers progressed while the receiver stayed blocked (accepted {} bytes, completed {}, exited {}, first exit: {})",
+            total_written.load(Ordering::SeqCst),
+            writers_completed.load(Ordering::SeqCst),
+            writers_exited.load(Ordering::SeqCst),
+            writer_exit_detail(&first_writer_exit),
+        );
+        let current = total_written.load(Ordering::SeqCst);
+        if current == plateau_bytes {
+            stalled_bytes = plateau_bytes;
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < quiesce_deadline,
+            "bytes continued to be accepted under blocked load: plateau {plateau_bytes}, current {current}, completed {}, exited {}, target_blocked {}, first exit: {}",
+            writers_completed.load(Ordering::SeqCst),
+            writers_exited.load(Ordering::SeqCst),
+            target.blocked.load(Ordering::SeqCst),
+            writer_exit_detail(&first_writer_exit),
+        );
+    }
     assert_eq!(
         stalled_bytes,
         total_written.load(Ordering::SeqCst),
         "bytes continued to be accepted under blocked load"
+    );
+    assert_eq!(
+        writers_completed.load(Ordering::SeqCst),
+        0,
+        "a writer completed while the receiver was blocked"
+    );
+    assert_eq!(
+        writers_exited.load(Ordering::SeqCst),
+        0,
+        "a writer exited while the receiver was blocked"
     );
 
     // Close blocked streams and release the target sockets. All stream state
@@ -4439,4 +4636,339 @@ async fn reserve_send_failure_cleans_attempt_and_allows_same_name_retry() {
     stop_named_job(&mut listener_client).await;
     drop(target_listener);
     setup.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sas_mismatch_tears_down_active_session_and_removes_approval() {
+    let setup = PairSetup::new(true).await;
+    let mut listener_client = setup.listener_client().await;
+    let mut connector_client = setup.connector_client().await;
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let target_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = target_listener.accept().await else {
+                break;
+            };
+            let mut buffer = [0u8; 1024];
+            while let Ok(count) = stream.read(&mut buffer).await {
+                if count == 0 {
+                    break;
+                }
+                let _ = stream.write_all(&buffer[..count]).await;
+            }
+        }
+    });
+    let (connect_job, local_addr) = establish_session(
+        &mut listener_client,
+        &mut connector_client,
+        target_addr.port(),
+        100,
+        500,
+    )
+    .await;
+    let mut app = tokio::net::TcpStream::connect(local_addr).await.unwrap();
+    app.write_all(b"held-open").await.unwrap();
+    let mut hello = [0u8; 9];
+    app.read_exact(&mut hello).await.unwrap();
+    assert_eq!(&hello, b"held-open");
+
+    setup.hub.script_verification_polls(
+        "CONNECTOR1",
+        vec![mxcat_runtime::VerificationStatus::Prompt(
+            sample_sas_prompt(),
+        )],
+    );
+    listener_client
+        .call(IpcRequest::Verify {
+            device: "CONNECTOR1".into(),
+        })
+        .await
+        .expect("verification start");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match listener_client
+            .call(IpcRequest::VerifyPoll {
+                device: "CONNECTOR1".into(),
+                include_symbols: false,
+            })
+            .await
+        {
+            Ok(IpcResult::VerifyPromptReady { .. }) => break,
+            Ok(IpcResult::VerifyWaiting { .. }) => {}
+            Ok(other) => panic!("unexpected verification poll: {other:?}"),
+            Err(error) => panic!("verification poll failed: {error:?}"),
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for SAS prompt"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mismatch = listener_client
+        .call(IpcRequest::VerifyRespond {
+            device: "CONNECTOR1".into(),
+            confirm: false,
+        })
+        .await
+        .expect_err("SAS mismatch must fail");
+    assert_eq!(mismatch.code, "VERIFICATION_MISMATCH");
+    assert_eq!(mismatch.exit_code(), 10);
+
+    let mut trailing = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), app.read_to_end(&mut trailing))
+        .await
+        .expect("SAS mismatch must close the active local socket")
+        .unwrap();
+    assert!(trailing.is_empty());
+    let error =
+        wait_for_job_ended(&mut connector_client, &connect_job, Duration::from_secs(3)).await;
+    assert!(
+        error.is_some(),
+        "SAS mismatch must end the active connector job"
+    );
+
+    let store = setup.env.store(&setup.listener_paths);
+    let approvals = store.load_approvals().unwrap();
+    assert!(
+        approvals
+            .approved_devices
+            .iter()
+            .all(|device| device.device_id != "CONNECTOR1")
+    );
+    let trust = store.load_device_trust().unwrap();
+    let record = trust.get("CONNECTOR1").expect("persisted trust reset");
+    assert!(record.verification_reset);
+    assert!(!record.verified);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let synced = setup
+            .hub
+            .approvals_synced_to("LISTENER1")
+            .is_some_and(|approvals| {
+                approvals
+                    .approved_devices
+                    .iter()
+                    .all(|device| device.device_id != "CONNECTOR1")
+            });
+        if synced {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "SAS failure approval removal must sync to the backend"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let devices = listener_client.call(IpcRequest::Devices).await.unwrap();
+    match devices {
+        IpcResult::Devices { devices } => {
+            let peer = devices
+                .iter()
+                .find(|device| device.device_id == "CONNECTOR1")
+                .expect("peer listed");
+            assert!(!peer.approved, "failed SAS must not preserve approval");
+        }
+        other => panic!("expected devices, got {other:?}"),
+    }
+    target_task.abort();
+    setup.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revoke_approver_removes_derived_grants_and_active_sessions_without_sync() {
+    let env = EngineEnv::new("loopback-revoke-approver");
+    let hub = LoopbackHub::new();
+    let listener_key = "curve-key-LISTENER1";
+    let connector_key = "curve-key-CONNECTOR1";
+    let admin_key = "curve-key-ADMIN1";
+    hub.add_device(
+        "@alice:example.org",
+        "LISTENER1",
+        listener_key,
+        Some("work"),
+        true,
+    );
+    hub.add_device(
+        "@alice:example.org",
+        "CONNECTOR1",
+        connector_key,
+        Some("home"),
+        true,
+    );
+    hub.add_device(
+        "@alice:example.org",
+        "ADMIN1",
+        admin_key,
+        Some("admin"),
+        true,
+    );
+    let listener_fp = key_fingerprint(listener_key);
+    let connector_fp = key_fingerprint(connector_key);
+    let admin_fp = key_fingerprint(admin_key);
+    let listener_paths = env.paths("listener");
+    let connector_paths = env.paths("connector");
+    {
+        let store = env.store(&listener_paths);
+        store
+            .save_credentials(&credentials_for("@alice:example.org", "LISTENER1"))
+            .unwrap();
+        store
+            .save_approvals(&mxcat_runtime::ApprovalState {
+                schema_version: 1,
+                approved_devices: vec![
+                    mxcat_runtime::ApprovedDevice {
+                        device_id: "ADMIN1".into(),
+                        key_fingerprint: admin_fp.clone(),
+                        delegated_by: None,
+                        approved_at_ms: 10,
+                    },
+                    mxcat_runtime::ApprovedDevice {
+                        device_id: "CONNECTOR1".into(),
+                        key_fingerprint: connector_fp.clone(),
+                        delegated_by: Some("ADMIN1".into()),
+                        approved_at_ms: 11,
+                    },
+                ],
+                approvers: vec![mxcat_runtime::ApproverRecord {
+                    device_id: "ADMIN1".into(),
+                    key_fingerprint: admin_fp.clone(),
+                    granted_at_ms: 10,
+                }],
+            })
+            .unwrap();
+    }
+    {
+        let store = env.store(&connector_paths);
+        store
+            .save_credentials(&credentials_for("@alice:example.org", "CONNECTOR1"))
+            .unwrap();
+        store
+            .save_approvals(&approvals_for(&[("LISTENER1", &listener_fp)]))
+            .unwrap();
+    }
+    let listener_engine = Arc::new(RuntimeEngine::with_backends(
+        LoopbackBackend::new(
+            hub.clone(),
+            loopback_identity("@alice:example.org", "LISTENER1", listener_key),
+        ),
+        LoopbackRtcBackend::new(hub.clone(), "LISTENER1"),
+    ));
+    let connector_engine = Arc::new(RuntimeEngine::with_backends(
+        LoopbackBackend::new(
+            hub.clone(),
+            loopback_identity("@alice:example.org", "CONNECTOR1", connector_key),
+        ),
+        LoopbackRtcBackend::new(hub.clone(), "CONNECTOR1"),
+    ));
+    let listener_cancel = CancellationToken::new();
+    let connector_cancel = CancellationToken::new();
+    let listener_handle = spawn_engine_daemon(
+        DaemonConfig::new(listener_paths.clone()).unwrap(),
+        listener_engine,
+        env.store(&listener_paths),
+        listener_cancel.clone(),
+    )
+    .await;
+    let connector_handle = spawn_engine_daemon(
+        DaemonConfig::new(connector_paths.clone()).unwrap(),
+        connector_engine,
+        env.store(&connector_paths),
+        connector_cancel.clone(),
+    )
+    .await;
+    let mut listener_client = ready_client(&listener_paths).await;
+    let mut connector_client = ready_client(&connector_paths).await;
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let target_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = target_listener.accept().await else {
+                break;
+            };
+            let mut buffer = [0u8; 1024];
+            while let Ok(count) = stream.read(&mut buffer).await {
+                if count == 0 {
+                    break;
+                }
+                let _ = stream.write_all(&buffer[..count]).await;
+            }
+        }
+    });
+    let (connect_job, local_addr) = establish_session(
+        &mut listener_client,
+        &mut connector_client,
+        target_addr.port(),
+        100,
+        500,
+    )
+    .await;
+    let mut app = tokio::net::TcpStream::connect(local_addr).await.unwrap();
+    app.write_all(b"held-open").await.unwrap();
+    let mut hello = [0u8; 9];
+    app.read_exact(&mut hello).await.unwrap();
+    assert_eq!(&hello, b"held-open");
+
+    let revoked = listener_client
+        .call(IpcRequest::Revoke {
+            device: "ADMIN1".into(),
+        })
+        .await
+        .expect("revoke approver");
+    assert!(matches!(revoked, IpcResult::Revoked { .. }));
+    let store = env.store(&listener_paths);
+    let approvals = store.load_approvals().unwrap();
+    assert!(
+        approvals
+            .approvers
+            .iter()
+            .all(|approver| approver.device_id != "ADMIN1"),
+        "revoking an approver must remove approver authority"
+    );
+    assert!(
+        approvals
+            .approved_devices
+            .iter()
+            .all(|device| device.device_id != "ADMIN1"
+                && device.delegated_by.as_deref() != Some("ADMIN1")),
+        "revoking an approver must remove derived grants immediately"
+    );
+    let mut trailing = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), app.read_to_end(&mut trailing))
+        .await
+        .expect("derived revocation must close the active local socket")
+        .unwrap();
+    assert!(trailing.is_empty());
+    let error =
+        wait_for_job_ended(&mut connector_client, &connect_job, Duration::from_secs(3)).await;
+    assert!(
+        error.is_some(),
+        "derived revocation must end the active connector job"
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let synced =
+            hub.approvals_synced_to("LISTENER1")
+                .is_some_and(|approvals| {
+                    approvals.approved_devices.iter().all(|device| {
+                        device.device_id != "CONNECTOR1" && device.device_id != "ADMIN1"
+                    }) && approvals.approvers.is_empty()
+                });
+        if synced {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "revoking an approver must sync sanitized approvals"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    target_task.abort();
+    listener_cancel.cancel();
+    connector_cancel.cancel();
+    let listener_report = listener_handle.await.unwrap().unwrap();
+    let connector_report = connector_handle.await.unwrap().unwrap();
+    assert_eq!(listener_report.remaining_tasks, 0);
+    assert_eq!(connector_report.remaining_tasks, 0);
+    let _ = env;
 }
