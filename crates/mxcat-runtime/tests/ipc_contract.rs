@@ -13,11 +13,12 @@ use std::time::Duration;
 use common::*;
 use mxcat_core::{CoreError, ErrorCode};
 use mxcat_runtime::{
-    ConnectRequest, DaemonConfig, DaemonExitReason, FEATURE_FORWARDING_V1, FixedPeerUid,
-    FrameReadError, IcePolicyWire, IpcClient, IpcError, IpcRequest, IpcResponse, IpcResult,
-    LinuxPeerUid, MAX_IPC_FRAME_BYTES, PRIVATE_REQUEST_MAGIC, PeerUidSource, PrivateRequestFrame,
-    RequestFrame, ResponseFrame, ServerFrame, WirePath, decode_frame, encode_frame,
-    read_frame_bytes, write_frame_body,
+    ConnectRequest, DaemonConfig, DaemonExitReason, FEATURE_FORWARDING_V1,
+    FEATURE_LOGIN_DEVICE_CODE_V1, FixedPeerUid, FrameReadError, IcePolicyWire, IpcClient, IpcError,
+    IpcRequest, IpcResponse, IpcResult, LinuxPeerUid, MAX_IPC_FRAME_BYTES, PRIVATE_REQUEST_MAGIC,
+    PeerUidSource, PrivateRequestFrame, RequestFrame, ResponseFrame, SecretText, ServerFrame,
+    WirePath, decode_client_request_frame, decode_frame, encode_frame, read_frame_bytes,
+    write_frame_body,
 };
 use mxcat_tcp::TcpError;
 use tokio::io::AsyncWriteExt;
@@ -226,6 +227,114 @@ async fn version_feature_and_missing_feature_fail_closed() {
 
     cancel.cancel();
     let _ = handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn private_request_envelope_is_validated_before_wire_dispatch() {
+    let env = TestEnv::new();
+    let paths = env.paths("default");
+    let config = DaemonConfig::new(paths.clone())
+        .unwrap()
+        .with_peer_uid_source(Arc::new(FixedPeerUid(
+            mxcat_runtime::current_uid().unwrap(),
+        )));
+    let engine = Arc::new(MockEngine::new());
+    let store = env.store(&paths);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let handle = spawn_daemon(config, engine.clone(), store, cancel.clone()).await;
+    let mut client = ready_client(&paths).await;
+
+    let secret = SecretText::new("SYNTHETIC-PRIVATE-SECRET");
+    let wrong_protocol = RequestFrame {
+        protocol: 2,
+        id: request_id("private-v2"),
+        required_features: vec![FEATURE_LOGIN_DEVICE_CODE_V1.to_owned()],
+        request: IpcRequest::Unlock {
+            passphrase: secret.clone(),
+        },
+    };
+    let error = client
+        .send_request(&wrong_protocol)
+        .await
+        .expect_err("wrong protocol must be rejected");
+    assert_eq!(error.code, "IPC_VERSION_MISMATCH");
+
+    let missing_feature = RequestFrame {
+        protocol: 1,
+        id: request_id("private-missing-feature"),
+        required_features: Vec::new(),
+        request: IpcRequest::Unlock {
+            passphrase: secret.clone(),
+        },
+    };
+    let error = client
+        .send_request(&missing_feature)
+        .await
+        .expect_err("missing mandatory feature must be rejected");
+    assert_eq!(error.code, "MISSING_REQUIRED_FEATURE");
+
+    let extra_feature = RequestFrame {
+        protocol: 1,
+        id: request_id("private-extra-feature"),
+        required_features: vec![
+            FEATURE_LOGIN_DEVICE_CODE_V1.to_owned(),
+            FEATURE_FORWARDING_V1.to_owned(),
+        ],
+        request: IpcRequest::Unlock {
+            passphrase: secret.clone(),
+        },
+    };
+    let error = client
+        .send_request(&extra_feature)
+        .await
+        .expect_err("non-mandatory feature must be rejected");
+    assert_eq!(error.code, "INVALID_REQUEST");
+
+    assert!(
+        engine.data().commands.is_empty(),
+        "invalid private envelopes must not reach server dispatch"
+    );
+    let pong = client
+        .call(IpcRequest::Ping)
+        .await
+        .expect("connection usable");
+    assert!(matches!(pong, IpcResult::Pong { .. }));
+    assert!(
+        engine
+            .data()
+            .commands
+            .iter()
+            .all(|command| !command.contains("Unlock"))
+    );
+
+    cancel.cancel();
+    let _ = handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn public_read_frame_bytes_returns_zeroizing_storage_for_private_login() {
+    let login = IpcRequest::Login {
+        user: "@alice:example.org".into(),
+        homeserver: None,
+        passphrase: Some(SecretText::new("SYNTHETIC-READ-SECRET")),
+        strict_isolation: true,
+        device_name: Some("mxcat@laptop".into()),
+    };
+    let id = request_id("private-login-read");
+    let private = PrivateRequestFrame::new(id.clone(), login.clone()).expect("private frame");
+    let body = private.encode_body().expect("encode private login");
+    let (mut writer, mut reader) = tokio::io::duplex(4096);
+    write_frame_body(&mut writer, &body)
+        .await
+        .expect("write private login");
+    drop(writer);
+    let received: zeroize::Zeroizing<Vec<u8>> = read_frame_bytes(&mut reader)
+        .await
+        .expect("read private login");
+    let frame = decode_client_request_frame(&received).expect("decode private login");
+    assert_eq!(frame.protocol, mxcat_runtime::IPC_PROTOCOL_VERSION);
+    assert_eq!(frame.id, id);
+    assert_eq!(frame.request, login);
 }
 
 #[tokio::test]
