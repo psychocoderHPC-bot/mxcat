@@ -111,9 +111,50 @@ Additional environment facts:
 
 ## Current validation summary
 
+### Current main validation summary
+
+On code main `25c34299a1c29b58860672b6a903f8be7b7b68ad` (tree `dc1410d016466c2f3ce2d3db676c5fd22b019d65`, 2026-12-20), with IPv6 loopback available and no `e15` skip, the final validation ran with Rust 1.100.1 on the computeMCP HAL validation host using a fresh isolated Cargo target directory (`/home/agent/mxcat-merge-batch10-target`, removed after validation), `CARGO_BUILD_JOBS=8`, and detached `setsid` runs. This table lists only checks rerun on the final main tree; default-features workspace, per-crate, MSRV, package-release, and live gates were not rerun in that batch.
+
+| Check | Result |
+|---|---|
+| `cargo test --workspace --all-features --locked` | passed; 1132 passed, 0 failed, 9 ignored (91 result lines; 143.4 s) |
+| `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` | passed (70.0 s) |
+| `cargo fmt --all -- --check` | passed (2.8 s) |
+| `reuse lint` | passed; 369/369 files compliant (1.2 s) |
+| `bash scripts/check-docs.sh` / `bash tests/scripts/check_docs_selftest.sh` | passed; 23 Markdown files, 34 metadata files (0.2 s) / selftest PASS (0.6 s) |
+| `python3 tests/fuzz_corpus_selftest.py` | passed (0.0 s) |
+| gitleaks 8.30.1 `dir --no-banner --redact --exit-code 1 .` | passed; 0 leaks (8.75 MB scanned, 1.5 s) |
+| `cargo build --release --workspace --all-features --locked` | passed (202.8 s) |
+| main push CI run `50651293904` on `25c34299` | 20/20 jobs successful (attempt 1, completed 2026-12-20T16:49:48Z) |
+| `git show --check --format=` / `git diff --check` on final main | clean |
+
+In this all-features run, 9 tests were ignored: the four live-gated `mxcat-matrix` stubs, the ignored loopback performance baseline, and four runtime mDNS integration tests gated behind `local-signaling` in `crates/mxcat-runtime/tests/local_signaling.rs`. Earlier default-features and per-crate results remain historical snapshots.
+
+The login foreground signal-handler fix merged in `1b2e71b` (from `4696d4c`), with regression test `login_cli_ctrl_c_during_login_start_is_not_lost` in `crates/mxcat-cli/tests/login_cli.rs`. Main push CI run `50651293904` on `25c34299` completed with 20 of 20 jobs successful. The timing-sensitive login Ctrl+C tests remain under observation for new failures.
+
+### Historical validation snapshot (commit `0c8ec606`)
+
+On code main `0c8ec6064289712f4dd2348b3593ed200b4e8394` (tree `e42b9c969717891ec309948e080879ec8bd784dc`, 2026-12-20), with IPv6 loopback available and no `e15` skip, measured with Rust 1.100.1 on Validation host A using a fresh isolated Cargo target directory (`/home/agent/mxcat-docs-eng-target`, removed after validation) and detached `setsid` runs. This table is a historical snapshot from main `0c8ec606`; the corresponding branch was rebased onto `0ca9c8d08fa27df350f7a35eb5ddae831e7a5b35`, whose delta from `0c8ec606` is documentation and CLI test-harness refactoring only (no product Rust crate or test-count change). It is superseded by the final main `25c34299` summary above and was not rerun on final main.
+
+| Check | Result |
+|---|---|
+| `cargo test --workspace --locked` | passed; 986 passed, 0 failed, 5 ignored (203 s) |
+| `cargo test --workspace --all-features --locked` | passed; 1123 passed, 0 failed, 9 ignored (238 s) |
+| `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` | passed (69 s) |
+| `cargo fmt --all -- --check` | passed (3 s) |
+| `reuse lint` | passed; 369/369 files with copyright/license metadata |
+| `bash scripts/check-docs.sh` / `bash tests/scripts/check_docs_selftest.sh` | passed; 23 Markdown files, 34 metadata files / selftest PASS |
+| gitleaks 8.30.1 `dir --no-banner --redact --exit-code 1 .` | passed; 0 leaks (~8.88 MB scanned) |
+| `bash tests/scripts/package-release-selftest.sh`, `scripts/package-release.sh` dry-run (default, `--features`, `--all-features`) and pre-release package builds | passed; default vs all-features notice bundles differ (385 vs 436 external crates) and all-features includes optional `totp-rs`, `qrcode`, `argon2`, `keyring`, `mdns-sd`, and `zbus`; checksums verified; `--binary --all-features` produced matching notices |
+| 2FA CLI-surface/feature/metadata selftests and local-signaling harness selftest | passed on the clean tree |
+| main push CI run `50629951068` on `0c8ec606` | 20/20 jobs successful |
+| `git diff --check` | passed before commit |
+
+For this historical snapshot, the ignored default tests were the four live-gated `mxcat-matrix` stubs and the ignored loopback performance baseline; all-features added four runtime mDNS integration tests (gated behind `local-signaling` in `crates/mxcat-runtime/tests/local_signaling.rs`), giving 9 ignored.
+
 ### Historical validation snapshot (commit `5834b595`)
 
-On commit `5834b59581e7da15d12b64c748b1bad5c1cd4790` (2026-12-20) with IPv6 loopback available and no `e15` skip, measured on Validation host A with a fresh isolated Cargo target directory (Rust 1.100.1). Wall times are single-run observations on a shared host and include compilation where required. This per-crate table is a historical snapshot from an earlier main; it is superseded by the current main summary below and was not rerun per crate on later commits.
+On commit `5834b59581e7da15d12b64c748b1bad5c1cd4790` (2026-12-20) with IPv6 loopback available and no `e15` skip, measured on Validation host A with a fresh isolated Cargo target directory (Rust 1.100.1). Wall times are single-run observations on a shared host and include compilation where required. This per-crate table is a historical snapshot from an earlier main; it is superseded by the later `0c8ec606` and final `25c34299` summaries above and was not rerun per crate on later commits.
 
 | Check | Result | Wall time |
 |---|---|---|
@@ -139,29 +180,6 @@ On commit `5834b59581e7da15d12b64c748b1bad5c1cd4790` (2026-12-20) with IPv6 loop
 | `git diff --check` | passed; clean worktree | <1 s |
 
 For this historical snapshot, the ignored default tests were the four live-gated `mxcat-matrix` stubs and the ignored loopback performance baseline; all-features added three runtime mDNS integration tests that require a multicast-capable private IPv4 interface. No persistent failure was reproduced in this historical snapshot. Earlier validation attempts on short-lived branches are superseded by the integrated summaries.
-
-### Current main validation summary
-
-On code main `0c8ec6064289712f4dd2348b3593ed200b4e8394` (tree `e42b9c969717891ec309948e080879ec8bd784dc`, 2026-12-20), with IPv6 loopback available and no `e15` skip, measured with Rust 1.100.1 on Validation host A using a fresh isolated Cargo target directory (`/home/agent/mxcat-docs-eng-target`, removed after validation) and detached `setsid` runs. This branch is rebased onto main `0ca9c8d08fa27df350f7a35eb5ddae831e7a5b35`, whose delta from `0c8ec606` is documentation and CLI test-harness refactoring only (no product Rust crate or test-count change).
-
-| Check | Result |
-|---|---|
-| `cargo test --workspace --locked` | passed; 986 passed, 0 failed, 5 ignored (203 s) |
-| `cargo test --workspace --all-features --locked` | passed; 1123 passed, 0 failed, 9 ignored (238 s) |
-| `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` | passed (69 s) |
-| `cargo fmt --all -- --check` | passed (3 s) |
-| `reuse lint` | passed; 369/369 files with copyright/license metadata |
-| `bash scripts/check-docs.sh` / `bash tests/scripts/check_docs_selftest.sh` | passed; 23 Markdown files, 34 metadata files / selftest PASS |
-| gitleaks 8.30.1 `dir --no-banner --redact --exit-code 1 .` | passed; 0 leaks (~8.88 MB scanned) |
-| `bash tests/scripts/package-release-selftest.sh`, `scripts/package-release.sh` dry-run (default, `--features`, `--all-features`) and pre-release package builds | passed; default vs all-features notice bundles differ (385 vs 436 external crates) and all-features includes optional `totp-rs`, `qrcode`, `argon2`, `keyring`, `mdns-sd`, and `zbus`; checksums verified; `--binary --all-features` produced matching notices |
-| 2FA CLI-surface/feature/metadata selftests and local-signaling harness selftest | passed on the clean tree |
-| main push CI run `50629951068` on `0c8ec606` | 20/20 jobs successful |
-| `git diff --check` | passed before commit |
-
-The ignored default tests are the four live-gated `mxcat-matrix` stubs and the ignored loopback performance baseline; all-features adds four runtime mDNS integration tests (gated behind `local-signaling` in `crates/mxcat-runtime/tests/local_signaling.rs`), giving 9 ignored.
-
-
-The login foreground signal-handler fix merged in `1b2e71b` (from `4696d4c`), with regression test `login_cli_ctrl_c_during_login_start_is_not_lost` in `crates/mxcat-cli/tests/login_cli.rs`. Main push CI run `50629951068` on `0c8ec606` completed with 20 of 20 jobs successful. The timing-sensitive login Ctrl+C tests remain under observation for new failures.
 
 ### Live Matrix, relay, SSH, and network evidence
 
@@ -197,7 +215,7 @@ Live testing used fresh mxcat profiles on one Matrix account and an existing ver
 ### Release-binary checks
 
 - The older `v0.1.0` release binary built once on both validation hosts and passed an offline smoke (version/help, completions, man page, retired two-positional rejection, doctor/status JSON, strict-isolation refusal, external-STUN disclosure refusal, host-only `LOGIN_REQUIRED`, no leftover daemon or socket), but that binary and tag predate local signaling and TOTP.
-- Current-tree release packaging was validated on the code tree at `0c8ec606` without publishing: default and `--all-features` packages (385 vs 436 external crates) produced distinct notice bundles containing the optional TOTP/local-signaling crates, verified binary `--version`/`--help`, deterministic archive layout, and passing `sha256sum -c`; the `--binary --all-features` path produced matching notices. A full current-tree live release smoke remains pending external credentials and a disposable unlocked profile. No GitHub Release is published; release asset upload is blocked, and the tag has not been moved.
+- Release packaging was validated on the earlier code tree at `0c8ec606` (historical; not rerun on final main `25c34299`) without publishing: default and `--all-features` packages (385 vs 436 external crates in that snapshot) produced distinct notice bundles containing the optional TOTP/local-signaling crates, verified binary `--version`/`--help`, deterministic archive layout, and passing `sha256sum -c`; the `--binary --all-features` path produced matching notices. A full current-tree live release smoke remains pending external credentials and a disposable unlocked profile. No GitHub Release is published; release asset upload is blocked, and the tag has not been moved.
 
 ## Capability traceability
 
@@ -227,7 +245,7 @@ Status meanings: `PASS` means automated local/loopback/mock evidence covers the 
 5. **Suspend, queued client interrupt, and foreign local UID.** Deterministic simulated suspend coverage passes with the `CLOCK_BOOTTIME` suspend-aware clock, overdue-before-dispatch check, and TCP accept/forward expiry guards. Still required: suspend/resume a real Linux listener or client across lease expiry and confirm the expired session is discarded before I/O with no delayed connect. Run a second local UID attempt against the profile socket (mode `0600`, `SO_PEERCRED`) and inspect logs and file modes; current coverage uses injected peer-UID values plus same-UID `SO_PEERCRED`.
 6. **Real browser fixture.** Serve the local fixture through an authorized session and load it in a real browser, verifying static assets, progressive streaming updates, WebSocket echo, concurrent tabs, and independent socket teardown. The current loopback test uses a minimal RFC 6455 socket client and no browser.
 7. **Android, Linux arm64, fuzzing, and MSRV gates.** The Android compile probe command is `cargo check --workspace --all-features --locked --target aarch64-linux-android` with NDK r27c; it passed locally during implementation and the CI job repeats it. It was not rerun during final documentation checks, and Android runtime/JNI/APK tests remain outside this repository. Live Android Element X accepted an SAS request but stalled after start acceptance without SAS symbols (Chrome Element worked); that compatibility caveat remains pending. The TOTP matrix's five manual/external SKIPs and cross-host local-signaling labs remain pending or gated. Linux arm64 cross-build and protocol fuzz smoke ran locally; extended fuzzing campaigns remain pending.
-8. **IPv6 and transient timing.** On IPv6-disabled validation hosts, workspace runs use the documented `e15` skip; do not report the skip as IPv6 verification. Enable IPv6 loopback or use an IPv6-capable host and run `cargo test -p mxcat-tcp --locked e15_local_bind_address_in_use_and_ipv6_only --exact`. The login foreground signal-handler fix merged in `1b2e71b` with regression test `login_cli_ctrl_c_during_login_start_is_not_lost`; main push CI run `50629951068` on `0c8ec606` completed successfully with 20 of 20 jobs. Keep the timing-sensitive login Ctrl+C tests under observation for new failures.
+8. **IPv6 and transient timing.** On IPv6-disabled validation hosts, workspace runs use the documented `e15` skip; do not report the skip as IPv6 verification. Enable IPv6 loopback or use an IPv6-capable host and run `cargo test -p mxcat-tcp --locked e15_local_bind_address_in_use_and_ipv6_only --exact`. The login foreground signal-handler fix merged in `1b2e71b` with regression test `login_cli_ctrl_c_during_login_start_is_not_lost`; main push CI run `50651293904` on `25c34299` completed successfully with 20 of 20 jobs. Keep the timing-sensitive login Ctrl+C tests under observation for new failures.
 9. **Release packaging and publication.** Packaging automation, the man-page example, the feature-set-aware notice/license generator, and the procedure are prepared in `scripts/package-release.sh`, `crates/mxcat-cli/examples/mxcat-man.rs`, and [Release packaging](release.md). Default and `--all-features` packaging produce distinct notice bundles with the matching optional crates, and both are validated for pre-release preparation; packaging itself never tags or publishes. The existing v0.1.0 tag predates local signaling and TOTP; it was not moved, no new tag exists for the current tree, and no published GitHub Release or artifact exists because release asset upload is still blocked. A live final-binary smoke remains pending external credentials. A controller-side version/tag decision and a working upload route are required.
 10. **Local signaling lab execution.** Feature-off rejection and direct loopback discovery execute with real binaries; production validation rejects client test-harness fields, port zero, and loopback ICE interfaces. Socket-gated real mDNS CLI smoke passed on an eligible private interface. Still pending or gated: namespace execution on an approved disposable VM/runner and rootless Podman/Podman DNS execution with pinned images; broader private-IP lab runs also remain pending. Loopback and same-host results cannot certify all WebRTC paths, and no Matrix-free pass substitutes for live Matrix verification.
 
