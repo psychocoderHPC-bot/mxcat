@@ -3508,10 +3508,31 @@ impl IpcServer {
     /// Accept the next connection from the expected UID. Untrusted peers are
     /// dropped without reading requests or sending data.
     pub async fn accept_verified(&self) -> io::Result<UnixStream> {
+        let cancel = CancellationToken::new();
+        match self.accept_verified_cancellable(&cancel).await? {
+            Some(stream) => Ok(stream),
+            None => unreachable!("uncancellable token never cancels"),
+        }
+    }
+
+    /// Accept the next connection from the expected UID while honoring
+    /// cancellation. Untrusted peers are dropped without reading requests or
+    /// sending data. Returns `Ok(None)` when cancellation is observed.
+    pub(crate) async fn accept_verified_cancellable(
+        &self,
+        cancel: &CancellationToken,
+    ) -> io::Result<Option<UnixStream>> {
         loop {
-            let (stream, _addr) = self.listener.accept().await?;
+            if cancel.is_cancelled() {
+                return Ok(None);
+            }
+            let (stream, _addr) = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Ok(None),
+                accepted = self.listener.accept() => accepted?,
+            };
             match self.peer_uid_source.peer_uid(&stream) {
-                Ok(uid) if uid == self.expected_uid => return Ok(stream),
+                Ok(uid) if uid == self.expected_uid => return Ok(Some(stream)),
                 Ok(uid) => {
                     tracing::warn!(
                         peer_uid = uid,
@@ -4283,6 +4304,32 @@ fn validate_event_protocol(frame: &EventFrame) -> Result<(), IpcError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn accept_verified_cancellable_stops_under_rejected_peer_backlog() {
+        let path = std::env::temp_dir().join(format!("mxcat-ipc-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).expect("bind listener");
+        let server = IpcServer {
+            listener,
+            socket_path: path.clone(),
+            expected_uid: 1000,
+            peer_uid_source: Arc::new(FixedPeerUid(2000)),
+        };
+        let mut clients = Vec::new();
+        for _ in 0..32 {
+            clients.push(UnixStream::connect(&path).await.expect("connect"));
+        }
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let result = server
+            .accept_verified_cancellable(&cancel)
+            .await
+            .expect("cancelled accept");
+        assert!(result.is_none());
+        drop(clients);
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn private_frame_is_non_json_bounded_and_debug_redacted() {
