@@ -94,7 +94,6 @@ The following examples are illustrative; field names follow the implemented prot
   "service": "foo",
   "request_id": "d8e2a55a2a5e4d61a8cf38a4eb8f8c11",
   "instance": "9b6a4e8f7c3d4a2e8f1b0c9d8e7f6a50",
-  "attempt": "1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f",
   "sent_ms": 1800000000620,
   "ttl_ms": 30000
 }
@@ -109,12 +108,11 @@ The following examples are illustrative; field names follow the implemented prot
   "service": "foo",
   "request_id": "6d1f4b8a9c2e4f73b5a1d0c8e7f6a543",
   "instance": "9b6a4e8f7c3d4a2e8f1b0c9d8e7f6a50",
-  "attempt": "1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f",
   "session": "aa11bb22cc33dd44ee55ff6677889900",
-  "auth_method": "device-v1",
-  "handshake_ms": 30000,
+  "authorization_method": "device-v1",
+  "handshake_limit_ms": 30000,
   "heartbeat_ms": 20000,
-  "timeout_ms": 120000,
+  "lease_timeout_ms": 120000,
   "sent_ms": 1800000000800,
   "ttl_ms": 30000
 }

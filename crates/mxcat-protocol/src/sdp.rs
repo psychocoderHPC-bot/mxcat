@@ -15,8 +15,9 @@ use sha2::{Digest, Sha256};
 
 use crate::ProtocolError;
 use crate::limits::{
-    MAX_INLINE_SDP_BYTES, MAX_SDP_BYTES, MAX_SDP_FRAGMENT_BYTES, validate_control_payload_len,
-    validate_sdp_fragment_count, validate_sdp_fragment_len, validate_sdp_len,
+    MAX_CONTROL_PAYLOAD_BYTES, MAX_INLINE_SDP_BYTES, MAX_SDP_BYTES, MAX_SDP_FRAGMENT_BYTES,
+    MAX_SDP_FRAGMENTS, validate_control_payload_len, validate_sdp_fragment_count,
+    validate_sdp_fragment_len, validate_sdp_len,
 };
 use crate::messages::{SessionId, TimestampMs, TransferId};
 
@@ -254,9 +255,10 @@ impl SdpFragment {
 
 /// Split validated SDP into one or more bounded fragments.
 ///
-/// The SDP is split into chunks of at most [`MAX_SDP_FRAGMENT_BYTES`]; the
+/// The SDP is split into chunks of at most [`MAX_SDP_FRAGMENT_BYTES`] that
+/// also fit [`MAX_CONTROL_PAYLOAD_BYTES`] after JSON string escaping; the
 /// total must already fit [`MAX_SDP_BYTES`] and at most
-/// [`MAX_SDP_FRAGMENTS`](crate::limits::MAX_SDP_FRAGMENTS) parts are produced. Limits are checked before any
+/// [`MAX_SDP_FRAGMENTS`] parts are produced. Limits are checked before any
 /// output allocation.
 pub fn fragment_sdp(
     transfer_id: TransferId,
@@ -264,15 +266,57 @@ pub fn fragment_sdp(
 ) -> Result<Vec<SdpFragment>, ProtocolError> {
     let bytes = sdp.as_str().as_bytes();
     validate_sdp_len(bytes.len())?;
-    let count = bytes.len().div_ceil(MAX_SDP_FRAGMENT_BYTES);
+    let digest = Sha256Digest::of(bytes);
+    let overhead = serde_json::to_vec(&SdpFragment {
+        transfer_id: transfer_id.clone(),
+        part_count: MAX_SDP_FRAGMENTS as u8,
+        part_index: 0,
+        data: String::new(),
+        sha256: digest.clone(),
+    })
+    .map_err(|_| ProtocolError::EncodingFailed)?
+    .len();
+    let data_budget =
+        MAX_CONTROL_PAYLOAD_BYTES
+            .checked_sub(overhead)
+            .ok_or(ProtocolError::Oversized {
+                what: "control payload",
+                size: overhead,
+                limit: MAX_CONTROL_PAYLOAD_BYTES,
+            })?;
+    let mut chunks = Vec::new();
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        let mut end = offset;
+        let mut escaped_len = 0usize;
+        while end < bytes.len() && end - offset < MAX_SDP_FRAGMENT_BYTES {
+            // SDP validation restricts characters to printable ASCII plus
+            // tab/CR/LF, so every byte is a UTF-8 boundary and each escaped
+            // character expands to at most two JSON bytes.
+            let cost = match bytes[end] {
+                b'"' | b'\\' | b'\t' | b'\r' | b'\n' => 2,
+                _ => 1,
+            };
+            if escaped_len + cost > data_budget {
+                break;
+            }
+            escaped_len += cost;
+            end += 1;
+        }
+        if end == offset {
+            return Err(ProtocolError::InvalidSdpFragment("empty"));
+        }
+        let data = std::str::from_utf8(&bytes[offset..end])
+            .map_err(|_| ProtocolError::InvalidSdpFragment("utf8"))?;
+        chunks.push(data);
+        offset = end;
+    }
+    let count = chunks.len();
     validate_sdp_fragment_count(count)?;
     let part_count =
         u8::try_from(count).map_err(|_| ProtocolError::InvalidSdpFragment("too_many_parts"))?;
-    let digest = Sha256Digest::of(bytes);
     let mut fragments = Vec::with_capacity(count);
-    for (index, chunk) in bytes.chunks(MAX_SDP_FRAGMENT_BYTES).enumerate() {
-        let data =
-            std::str::from_utf8(chunk).map_err(|_| ProtocolError::InvalidSdpFragment("utf8"))?;
+    for (index, data) in chunks.into_iter().enumerate() {
         let part_index =
             u8::try_from(index).map_err(|_| ProtocolError::InvalidSdpFragment("part_index"))?;
         fragments.push(SdpFragment::new(
@@ -313,7 +357,6 @@ pub fn decode_sdp_fragments(payloads: &[&[u8]]) -> Result<Vec<SdpFragment>, Prot
 /// are rejected. The output is assembled only after all sizes and indices have
 /// been validated.
 pub fn reassemble_sdp(fragments: &[SdpFragment]) -> Result<SdpText, ProtocolError> {
-    validate_sdp_fragment_count(fragments.len())?;
     let first = fragments
         .first()
         .ok_or(ProtocolError::InvalidSdpFragment("zero_part_count"))?;

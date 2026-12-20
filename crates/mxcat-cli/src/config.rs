@@ -1036,6 +1036,18 @@ fn env_duration(
     }
 }
 
+/// Honor `MXCAT_NO_COLOR` for early argument/config errors before full
+/// resolution. Malformed values are ignored here; normal resolution reports
+/// them as `ENV_INVALID`.
+#[must_use]
+pub fn early_no_color(explicit: bool) -> bool {
+    explicit
+        || std::env::var(ENV_NO_COLOR)
+            .ok()
+            .and_then(|raw| parse_env_bool(&raw))
+            .unwrap_or(false)
+}
+
 fn parse_env_bool(raw: &str) -> Option<bool> {
     match raw.to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Some(true),

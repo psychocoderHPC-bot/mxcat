@@ -68,7 +68,8 @@ where
             let json = raw_args.iter().any(|arg| arg.to_str() == Some("--json"));
             let no_color = raw_args
                 .iter()
-                .any(|arg| arg.to_str() == Some("--no-color"));
+                .any(|arg| arg.to_str() == Some("--no-color"))
+                || crate::config::early_no_color(false);
             let output = Output::detect(json, no_color);
             let event = ErrorEvent::new("INVALID_ARGUMENT", error.to_string().trim_end());
             return write_stderr_error(&output, &event);
@@ -80,14 +81,17 @@ where
     let invocation = match normalize(cli) {
         Ok(invocation) => invocation,
         Err(error) => {
-            let output = Output::detect(raw_json, raw_no_color);
+            let output = Output::detect(raw_json, crate::config::early_no_color(raw_no_color));
             let event = ErrorEvent::new(error.code(), error.message());
             return write_stderr_error(&output, &event);
         }
     };
 
     if invocation.signaling.is_local() && !cfg!(feature = "local-signaling") {
-        let output = Output::detect(invocation.log.json, invocation.log.no_color);
+        let output = Output::detect(
+            invocation.log.json,
+            crate::config::early_no_color(invocation.log.no_color),
+        );
         let event = ErrorEvent::new(
             "LOCAL_SIGNALING_UNSUPPORTED",
             "local signaling is not enabled in this mxcat build; rebuild with the `local-signaling` Cargo feature",
@@ -98,7 +102,10 @@ where
     let resolved = match resolve_invocation(&invocation) {
         Ok(resolved) => resolved,
         Err(error) => {
-            let output = Output::detect(invocation.log.json, invocation.log.no_color);
+            let output = Output::detect(
+                invocation.log.json,
+                crate::config::early_no_color(invocation.log.no_color),
+            );
             let event = ErrorEvent::new(error.code(), error.message());
             return write_stderr_error(&output, &event);
         }
@@ -131,14 +138,17 @@ where
         let mut stdout = io::stdout().lock();
         let result =
             crate::output::write_completion(&mut stdout, *shell).and_then(|()| stdout.flush());
-        if let Err(error) = result {
-            let event = ErrorEvent::new(
-                "OUTPUT_FAILURE",
-                format!("failed to write completion script: {}", error.kind()),
-            );
-            return write_stderr_error(&output, &event);
+        match result {
+            Ok(()) => return EXIT_SUCCESS,
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => return EXIT_SUCCESS,
+            Err(error) => {
+                let event = ErrorEvent::new(
+                    "OUTPUT_FAILURE",
+                    format!("failed to write completion script: {}", error.kind()),
+                );
+                return write_stderr_error(&output, &event);
+            }
         }
-        return EXIT_SUCCESS;
     }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -181,18 +191,37 @@ fn write_stderr_error(output: &Output, event: &ErrorEvent) -> i32 {
     event.exit_status
 }
 
-fn emit_stdout(_output: &Output, text: &str) -> Result<(), ErrorEvent> {
+enum StdoutError {
+    BrokenPipe,
+    Failure(ErrorEvent),
+}
+
+impl StdoutError {
+    fn from_io(error: io::Error) -> Self {
+        if error.kind() == io::ErrorKind::BrokenPipe {
+            Self::BrokenPipe
+        } else {
+            Self::Failure(ErrorEvent::new(
+                "OUTPUT_FAILURE",
+                format!("failed to write output: {}", error.kind()),
+            ))
+        }
+    }
+
+    fn into_status(self, output: &Output) -> i32 {
+        match self {
+            Self::BrokenPipe => EXIT_SUCCESS,
+            Self::Failure(event) => write_stderr_error(output, &event),
+        }
+    }
+}
+
+fn emit_stdout(_output: &Output, text: &str) -> Result<(), StdoutError> {
     let mut stdout = io::stdout().lock();
-    match stdout
+    stdout
         .write_all(text.as_bytes())
         .and_then(|()| stdout.flush())
-    {
-        Ok(()) => Ok(()),
-        Err(error) => Err(ErrorEvent::new(
-            "OUTPUT_FAILURE",
-            format!("failed to write output: {}", error.kind()),
-        )),
-    }
+        .map_err(StdoutError::from_io)
 }
 
 fn emit_outcome(output: &Output, outcome: CommandOutcome) -> i32 {
@@ -203,7 +232,7 @@ fn emit_outcome(output: &Output, outcome: CommandOutcome) -> i32 {
             OutputEvent::Result(event) => output.result_text(event),
         };
         if let Err(error) = emit_stdout(output, &text) {
-            return write_stderr_error(output, &error);
+            return error.into_status(output);
         }
     }
     let mut status = outcome.exit_status;
@@ -419,7 +448,9 @@ async fn run_client_action(
         }
         Action::Devices => send_single(&mut client, IpcRequest::Devices, &output).await,
         Action::Trust { device } => {
-            emit_privacy_warning(&output);
+            if let Err(error) = emit_privacy_warning(&output) {
+                return error.into_status(&output);
+            }
             send_single(&mut client, IpcRequest::Trust { device }, &output).await
         }
         Action::Revoke { device } => {
@@ -946,7 +977,7 @@ async fn run_totp_management(client: &mut IpcClient, action: TotpAction, output:
                     let event = ResultEvent::new("warning", warning);
                     let text = output.result_text(&event);
                     if let Err(error) = emit_stdout(output, &text) {
-                        return write_stderr_error(output, &error);
+                        return error.into_status(output);
                     }
                 }
                 status
@@ -1174,10 +1205,10 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn emit_privacy_warning(output: &Output) {
+fn emit_privacy_warning(output: &Output) -> Result<(), StdoutError> {
     let event = ResultEvent::new("warning", SCOPE_WARNING);
     let text = output.result_text(&event);
-    let _ = emit_stdout(output, &text);
+    emit_stdout(output, &text)
 }
 
 async fn run_login(
@@ -1195,7 +1226,9 @@ async fn run_login(
     // this before emitting the login start event also guarantees a signal sent
     // in response to that event is observed by the polling loop below.
     let mut signals = ForegroundSignals::install();
-    emit_privacy_warning(output);
+    if let Err(error) = emit_privacy_warning(output) {
+        return error.into_status(output);
+    }
     let passphrase = match prompt_passphrase_signal("Matrix profile store passphrase: ").await {
         Ok(passphrase) => passphrase,
         Err(event) if event.code == "INTERRUPTED" => {
@@ -1245,10 +1278,7 @@ async fn run_login(
                 }),
             )
             .await;
-            let mut event =
-                ErrorEvent::new("LOGIN_EXPIRED", "login expired before it was completed");
-            event.exit_status = i32::from(mxcat_core::ExitStatus::LoginOrTrustRequired.code());
-            event.recovery = "Run `mxcat login` again to obtain a fresh device code.".to_owned();
+            let event = ErrorEvent::new("LOGIN_EXPIRED", "login expired before it was completed");
             return write_stderr_error(output, &event);
         }
         let wait_ms = next_poll_ms
@@ -1275,10 +1305,7 @@ async fn run_login(
                 }),
             )
             .await;
-            let mut event =
-                ErrorEvent::new("LOGIN_EXPIRED", "login expired before it was completed");
-            event.exit_status = i32::from(mxcat_core::ExitStatus::LoginOrTrustRequired.code());
-            event.recovery = "Run `mxcat login` again to obtain a fresh device code.".to_owned();
+            let event = ErrorEvent::new("LOGIN_EXPIRED", "login expired before it was completed");
             return write_stderr_error(output, &event);
         }
         match client
@@ -1359,7 +1386,7 @@ fn emit_verify_waiting(output: &Output, state: &str) -> i32 {
     let text = output.result_text(&event);
     match emit_stdout(output, &text) {
         Ok(()) => EXIT_SUCCESS,
-        Err(error) => write_stderr_error(output, &error),
+        Err(error) => error.into_status(output),
     }
 }
 
@@ -1447,7 +1474,7 @@ async fn run_verify(client: &mut IpcClient, device: String, output: &Output, qui
                     );
                     let text = output.result_text(&event);
                     if let Err(error) = emit_stdout(output, &text) {
-                        return write_stderr_error(output, &error);
+                        return error.into_status(output);
                     }
                 }
                 let Some(preamble) = render::format_sas_prompt(&emojis, &decimals) else {
@@ -1769,10 +1796,12 @@ async fn run_foreground(
                 }
                 let text = output.ready_text(&ready);
                 if let Err(error) = emit_stdout(output, &text) {
-                    return write_stderr_error(output, &error);
+                    return error.into_status(output);
                 }
-                if matches!(kind, ForegroundKind::Connect { .. }) {
-                    emit_lan_warning(&local, output);
+                if matches!(kind, ForegroundKind::Connect { .. })
+                    && let Err(error) = emit_lan_warning(&local, output)
+                {
+                    return error.into_status(output);
                 }
                 ready_seen = true;
             }
@@ -1793,7 +1822,7 @@ async fn run_foreground(
                     let event = ResultEvent::new("job_state", message);
                     let text = output.result_text(&event);
                     if let Err(error) = emit_stdout(output, &text) {
-                        return write_stderr_error(output, &error);
+                        return error.into_status(output);
                     }
                 }
             }
@@ -1818,7 +1847,7 @@ async fn run_foreground(
                     );
                     let text = output.result_text(&event);
                     if let Err(error) = emit_stdout(output, &text) {
-                        return write_stderr_error(output, &error);
+                        return error.into_status(output);
                     }
                     return EXIT_SUCCESS;
                 }
@@ -1838,19 +1867,20 @@ async fn run_foreground(
                 expires_in_ms,
             }) => {
                 if !quiet {
-                    let expires = expires_in_ms.map_or_else(|| "-".to_owned(), |ms| ms.to_string());
                     let event = ResultEvent::new(
                         "approval_pending",
-                        format!(
-                            "request {request} account={} device_label={} device={device} fingerprint={} expires_in_ms={expires}",
-                            account.as_deref().unwrap_or("-"),
-                            device_label.as_deref().unwrap_or("-"),
-                            fingerprint.as_deref().unwrap_or("-"),
+                        render::approval_pending_message(
+                            &request,
+                            account.as_deref(),
+                            device_label.as_deref(),
+                            &device,
+                            fingerprint.as_deref(),
+                            expires_in_ms,
                         ),
                     );
                     let text = output.result_text(&event);
                     if let Err(error) = emit_stdout(output, &text) {
-                        return write_stderr_error(output, &error);
+                        return error.into_status(output);
                     }
                 }
             }
@@ -1948,21 +1978,21 @@ async fn run_foreground(
     }
 }
 
-fn emit_lan_warning(local: &str, output: &Output) {
+fn emit_lan_warning(local: &str, output: &Output) -> Result<(), StdoutError> {
     let Ok(addr) = local.parse::<SocketAddr>() else {
-        return;
+        return Ok(());
     };
     if addr.ip().is_loopback() {
-        return;
+        return Ok(());
     }
     let warning = format!(
         "LAN sharing warning: this connector socket is reachable from other devices on the local network. Those devices share this workstation's authorized mxcat session and are not individually authenticated by mxcat; rely on source filtering, host firewall rules, application authentication and application TLS. Effective bind: {addr}."
     );
     if output.json() {
         let event = ResultEvent::new("warning", warning);
-        let _ = emit_stdout(output, &output.result_text(&event));
+        emit_stdout(output, &output.result_text(&event))
     } else {
-        let _ = crate::output::write_prompt(&warning);
+        crate::output::write_prompt(&warning).map_err(StdoutError::from_io)
     }
 }
 

@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output as ProcessOutput};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use mxcat_core::ExitStatus;
@@ -159,7 +159,10 @@ pub fn wait_until<F: Fn() -> bool>(timeout: Duration, condition: F) -> bool {
     condition()
 }
 
-pub struct MockEngine;
+pub struct MockEngine {
+    login_calls: Arc<AtomicUsize>,
+    trust_calls: Arc<AtomicUsize>,
+}
 
 fn ipc_error(code: &str, message: &str, status: ExitStatus, recovery: &str) -> IpcError {
     let mut error = IpcError::new(code, message, status, false);
@@ -189,6 +192,7 @@ impl EngineHandler for MockEngine {
                     strict_isolation: _,
                     device_name: _,
                 } => {
+                    self.login_calls.fetch_add(1, Ordering::SeqCst);
                     if user == "@fail:example.org" {
                         return Err(ipc_error(
                             "MATRIX_BACKEND_UNAVAILABLE",
@@ -230,6 +234,7 @@ impl EngineHandler for MockEngine {
                     ],
                 }),
                 EngineCommand::Trust { device } => {
+                    self.trust_calls.fetch_add(1, Ordering::SeqCst);
                     if device == "UNVERIFIED" {
                         return Err(ipc_error(
                             "TRUST_REQUIRED",
@@ -527,6 +532,8 @@ impl EngineHandler for MockEngine {
 pub struct MockDaemon {
     pub paths: ProfilePaths,
     pub cancel: CancellationToken,
+    pub login_calls: Arc<AtomicUsize>,
+    pub trust_calls: Arc<AtomicUsize>,
     handle: JoinHandle<Result<DaemonExitReport, DaemonError>>,
 }
 
@@ -546,7 +553,12 @@ impl MockDaemon {
 pub fn start_mock_daemon(rt: &tokio::runtime::Runtime, env: &TestEnv, profile: &str) -> MockDaemon {
     let paths = env.paths(profile);
     let config = DaemonConfig::new(paths.clone()).expect("daemon config");
-    let engine: Arc<dyn EngineHandler> = Arc::new(MockEngine);
+    let login_calls = Arc::new(AtomicUsize::new(0));
+    let trust_calls = Arc::new(AtomicUsize::new(0));
+    let engine: Arc<dyn EngineHandler> = Arc::new(MockEngine {
+        login_calls: login_calls.clone(),
+        trust_calls: trust_calls.clone(),
+    });
     let store: Arc<dyn StateStore> = Arc::new(MemoryStateStore::new());
     let cancel = CancellationToken::new();
     let token = cancel.clone();
@@ -556,6 +568,8 @@ pub fn start_mock_daemon(rt: &tokio::runtime::Runtime, env: &TestEnv, profile: &
     MockDaemon {
         paths,
         cancel,
+        login_calls,
+        trust_calls,
         handle,
     }
 }
@@ -592,6 +606,62 @@ pub fn spawn_ambiguous_stop_server(
         }
     });
     (socket_path, task)
+}
+
+pub fn run_in_pty(
+    env: &TestEnv,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> (Option<i32>, String) {
+    use std::fs::File;
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let pty = nix::pty::openpty(None, None).expect("openpty");
+    let master = pty.master;
+    let slave_file = File::from(pty.slave);
+    let slave_in = slave_file.try_clone().expect("clone pty slave");
+    let slave_out = slave_file.try_clone().expect("clone pty slave");
+    let slave_err = slave_file.try_clone().expect("clone pty slave");
+    drop(slave_file);
+
+    let mut command = Command::new(mxcat_bin());
+    env.configure_command(&mut command);
+    for (key, value) in extra_env {
+        command.env(key, value);
+    }
+    command
+        .args(args)
+        .stdin(Stdio::from(slave_in))
+        .stdout(Stdio::from(slave_out))
+        .stderr(Stdio::from(slave_err));
+    let mut child = command.spawn().expect("spawn mxcat in pty");
+    drop(command);
+
+    let mut master_file = File::from(master);
+    let reader = std::thread::spawn(move || {
+        let mut collected = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match master_file.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(count) => collected.extend_from_slice(&chunk[..count]),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        collected
+    });
+    let status = wait_child(&mut child, Duration::from_secs(10));
+    if status.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let output = reader.join().unwrap_or_default();
+    (
+        status.and_then(|status| status.code()),
+        String::from_utf8_lossy(&output).into_owned(),
+    )
 }
 
 pub struct PidGuard {
