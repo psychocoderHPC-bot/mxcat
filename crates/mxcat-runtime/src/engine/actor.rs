@@ -6541,13 +6541,23 @@ impl core::TotpAdmissionRecheck for RuntimeTotpRecheck {
                 .auth
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if !auth.is_approved(binding.peer_device().as_str()) {
+            let peer_device = binding.peer_device().as_str();
+            let peer_fingerprint = binding.peer_key_fingerprint();
+            if !auth.is_approved_with_fingerprint(peer_device, peer_fingerprint) {
                 return TotpRecheckOutcome::Rejected(TotpRecheckFailure::PeerUntrusted);
             }
-            if let Some(record) = auth.device_trust.get(binding.peer_device().as_str())
-                && (record.verification_reset || !record.verified)
-            {
-                return TotpRecheckOutcome::Rejected(TotpRecheckFailure::PeerUntrusted);
+            if let Some(record) = auth.device_trust.get(peer_device) {
+                if record.verification_reset || !record.verified {
+                    return TotpRecheckOutcome::Rejected(TotpRecheckFailure::PeerUntrusted);
+                }
+                if let Some(key) = &record.key {
+                    let matches = mxcat_matrix::identity::DeviceKey::parse(key)
+                        .ok()
+                        .is_some_and(|key| key.short_fingerprint() == peer_fingerprint);
+                    if !matches {
+                        return TotpRecheckOutcome::Rejected(TotpRecheckFailure::PeerUntrusted);
+                    }
+                }
             }
             match auth.listener_required_method(self.service.as_str()) {
                 Ok(Some(method)) if method == TOTP_AUTH_METHOD => {}
@@ -8804,6 +8814,8 @@ async fn run_listener_driver(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "totp-v1")]
+    use mxcat_core::TotpDenialCause;
 
     #[test]
     fn session_config_fits_data_chunks_in_rtc_raw_frame_limit() {
@@ -8817,5 +8829,202 @@ mod tests {
             SessionConfig::default().stream.max_data_payload,
             mxcat_tcp::MAX_DATA_PAYLOAD
         );
+    }
+
+    #[cfg(feature = "totp-v1")]
+    struct ApprovingTestVerifier;
+
+    #[cfg(feature = "totp-v1")]
+    impl core::TotpVerifier for ApprovingTestVerifier {
+        fn verify_and_consume(
+            &mut self,
+            _request: &core::TotpVerificationRequest<'_>,
+        ) -> core::TotpVerificationOutcome {
+            core::TotpVerificationOutcome::Approved {
+                consumed: TotpConsumedStep::new(1),
+            }
+        }
+    }
+
+    #[cfg(feature = "totp-v1")]
+    fn dummy_totp_service() -> Arc<totp::TotpService> {
+        let base = std::path::PathBuf::from("/tmp/mxcat-recheck-test");
+        let paths = crate::store::ProfilePaths {
+            profile: "test".to_owned(),
+            config_path: base.join("config.toml"),
+            state_root: base.join("state"),
+            profile_state_dir: base.join("state/test"),
+            runtime_base: base.join("runtime"),
+            runtime_root: base.join("runtime/mxcat"),
+            runtime_dir: base.join("runtime/mxcat/test"),
+            socket_path: base.join("runtime/mxcat/test/socket"),
+            lock_path: base.join("runtime/mxcat/test/lock"),
+        };
+        Arc::new(totp::TotpService::new(paths))
+    }
+
+    #[cfg(feature = "totp-v1")]
+    fn begin_recheck_case(
+        approval_fingerprint: &str,
+        trust_record: Option<crate::store::DeviceTrustRecord>,
+        totp_policy: bool,
+        store: Option<Arc<dyn StateStore>>,
+    ) -> (
+        core::TotpAuthorizer,
+        RuntimeTotpRecheck,
+        CoreSessionId,
+        ChallengeId,
+    ) {
+        let service = core::ServiceName::new("opencode").unwrap();
+        let factor = core::TotpFactorName::new("work").unwrap();
+        let installation = core::TotpInstallationId::new("laptop-profile").unwrap();
+        let binding = core::TotpBinding::new(
+            service.clone(),
+            factor,
+            installation,
+            core::FactorGeneration::new(1).unwrap(),
+            core::PolicyGeneration::new(1).unwrap(),
+        )
+        .unwrap();
+        let device = core::DeviceId::new("PEER1").unwrap();
+        let policy = core::TotpListenerPolicy::new(binding)
+            .unwrap()
+            .with_approved_peers([device.clone()]);
+        let mut authorizer = core::TotpAuthorizer::new(policy).unwrap();
+        let session = CoreSessionId::from_bytes([0x11; 16]);
+        let challenge = ChallengeId::from_bytes([0x22; 16]);
+        let generation = CoreGeneration::new(1).unwrap();
+        let peer = core::VerifiedPeer::trusted(device, "old-fingerprint").unwrap();
+        let context = core::VerifiedSessionContext::new(
+            session.clone(),
+            generation,
+            peer,
+            true,
+            core::AuthorizationMethod::TotpV1,
+        )
+        .unwrap();
+        authorizer
+            .begin(
+                context,
+                service.clone(),
+                TotpConnectionId::from_bytes([0x33; 16]),
+                challenge.clone(),
+                core::lease::MonotonicMs::from_millis(0),
+            )
+            .unwrap();
+        let mut auth = AuthState::new();
+        auth.approvals
+            .approved_devices
+            .push(crate::store::ApprovedDevice {
+                device_id: "PEER1".to_owned(),
+                key_fingerprint: approval_fingerprint.to_owned(),
+                delegated_by: None,
+                approved_at_ms: 1,
+            });
+        if let Some(record) = trust_record {
+            auth.device_trust.upsert(record);
+        }
+        if totp_policy {
+            auth.install_policy_record(crate::store::ServicePolicyRecord {
+                schema_version: crate::store::STATE_SCHEMA_VERSION,
+                service: "opencode".to_owned(),
+                required_method: crate::totp::TOTP_AUTH_METHOD.to_owned(),
+                require_verified_device: true,
+            });
+        }
+        let recheck = RuntimeTotpRecheck {
+            auth: Arc::new(Mutex::new(auth)),
+            store,
+            service,
+            totp: dummy_totp_service(),
+            session_ok: true,
+            connection_ok: true,
+            generation_ok: true,
+            expected_generation: generation,
+            now_mono_ms: 0,
+        };
+        (authorizer, recheck, session, challenge)
+    }
+
+    #[cfg(feature = "totp-v1")]
+    fn respond_with_recheck(
+        authorizer: &mut core::TotpAuthorizer,
+        recheck: &mut RuntimeTotpRecheck,
+        session: CoreSessionId,
+        challenge: ChallengeId,
+    ) -> core::TotpResponseOutcome {
+        let response =
+            core::TotpResponse::new(session, challenge, TotpCode::parse("123456").unwrap())
+                .unwrap();
+        let mut verifier = ApprovingTestVerifier;
+        authorizer.respond(
+            &response,
+            core::lease::MonotonicMs::from_millis(1_000),
+            &mut verifier,
+            recheck,
+        )
+    }
+
+    #[test]
+    #[cfg(feature = "totp-v1")]
+    fn runtime_totp_recheck_rejects_changed_approval_fingerprint() {
+        let (mut authorizer, mut recheck, session, challenge) =
+            begin_recheck_case("new-fingerprint", None, false, None);
+        let outcome = respond_with_recheck(&mut authorizer, &mut recheck, session, challenge);
+        match outcome {
+            core::TotpResponseOutcome::Denied { cause, .. } => assert_eq!(
+                cause,
+                TotpDenialCause::RecheckRejected(TotpRecheckFailure::PeerUntrusted)
+            ),
+            other => panic!("expected PeerUntrusted denial, got {other:?}"),
+        }
+        assert_eq!(authorizer.pending_count(), 0);
+        assert_eq!(authorizer.live_session_count(), 0);
+    }
+
+    #[test]
+    #[cfg(feature = "totp-v1")]
+    fn runtime_totp_recheck_rejects_mismatched_trust_record_fingerprint() {
+        let record = crate::store::DeviceTrustRecord {
+            device_id: "PEER1".to_owned(),
+            key: Some("curve-key-CONNECTOR1-rotated".to_owned()),
+            verified: true,
+            verification_reset: false,
+        };
+        let (mut authorizer, mut recheck, session, challenge) =
+            begin_recheck_case("old-fingerprint", Some(record), false, None);
+        let outcome = respond_with_recheck(&mut authorizer, &mut recheck, session, challenge);
+        match outcome {
+            core::TotpResponseOutcome::Denied { cause, .. } => assert_eq!(
+                cause,
+                TotpDenialCause::RecheckRejected(TotpRecheckFailure::PeerUntrusted)
+            ),
+            other => panic!("expected PeerUntrusted denial, got {other:?}"),
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "totp-v1")]
+    fn runtime_totp_recheck_reports_policy_changed_when_binding_check_fails() {
+        let store = crate::store::MemoryStateStore::new();
+        let record = crate::store::ServicePolicyRecord {
+            schema_version: crate::store::STATE_SCHEMA_VERSION,
+            service: "opencode".to_owned(),
+            required_method: crate::totp::TOTP_AUTH_METHOD.to_owned(),
+            require_verified_device: true,
+        };
+        crate::store::StateStore::save_service_policy(&store, &record).expect("save policy");
+        let store: Arc<dyn StateStore> = Arc::new(store);
+        let (mut authorizer, mut recheck, session, challenge) =
+            begin_recheck_case("old-fingerprint", None, true, Some(store));
+        let outcome = respond_with_recheck(&mut authorizer, &mut recheck, session, challenge);
+        match outcome {
+            core::TotpResponseOutcome::Denied { cause, .. } => assert_eq!(
+                cause,
+                TotpDenialCause::RecheckRejected(TotpRecheckFailure::PolicyChanged)
+            ),
+            other => panic!("expected PolicyChanged denial, got {other:?}"),
+        }
+        assert_eq!(authorizer.live_session_count(), 0);
     }
 }
