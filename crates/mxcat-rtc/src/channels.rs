@@ -466,6 +466,67 @@ mod backend {
 
     use super::{ChannelConfig, ChannelError, ChannelKind};
 
+    enum BackendChannel {
+        WebRtc(Arc<dyn DataChannel>),
+        #[cfg(test)]
+        Fake(Arc<FakeDataChannel>),
+    }
+
+    impl BackendChannel {
+        async fn send(&self, data: BytesMut) -> Result<(), String> {
+            match self {
+                Self::WebRtc(dc) => dc.send(data).await.map_err(|err| err.to_string()),
+                #[cfg(test)]
+                Self::Fake(fake) => fake.send(data).await,
+            }
+        }
+
+        async fn poll(&self) -> Option<DataChannelEvent> {
+            match self {
+                Self::WebRtc(dc) => dc.poll().await,
+                #[cfg(test)]
+                Self::Fake(fake) => fake.poll().await,
+            }
+        }
+
+        async fn close(&self) -> Result<(), String> {
+            match self {
+                Self::WebRtc(dc) => dc.close().await.map_err(|err| err.to_string()),
+                #[cfg(test)]
+                Self::Fake(fake) => fake.close().await,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    struct FakeDataChannel {
+        events: Mutex<VecDeque<DataChannelEvent>>,
+    }
+
+    #[cfg(test)]
+    impl FakeDataChannel {
+        fn new(events: Vec<DataChannelEvent>) -> Self {
+            Self {
+                events: Mutex::new(events.into()),
+            }
+        }
+
+        async fn send(&self, _data: BytesMut) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn poll(&self) -> Option<DataChannelEvent> {
+            self.events
+                .lock()
+                .expect("fake data channel mutex poisoned")
+                .pop_front()
+        }
+
+        async fn close(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
     struct OutboundFrame {
         data: Bytes,
         _byte_permit: OwnedSemaphorePermit,
@@ -585,7 +646,7 @@ mod backend {
     struct ChannelInner {
         kind: ChannelKind,
         label: String,
-        dc: Arc<dyn DataChannel>,
+        dc: BackendChannel,
         config: ChannelConfig,
         cancel: CancellationToken,
         closed: AtomicBool,
@@ -653,8 +714,7 @@ mod backend {
                 let result = tokio::select! {
                     biased;
                     _ = self.cancel.cancelled() => Err(ChannelError::Closed),
-                    result = self.dc.send(payload) => result
-                        .map_err(|err| ChannelError::Backend(err.to_string())),
+                    result = self.dc.send(payload) => result.map_err(ChannelError::Backend),
                 };
                 drop(_byte_permit);
                 drop(_frame_permit);
@@ -688,19 +748,25 @@ mod backend {
                         }
                     }
                     DataChannelEvent::OnMessage(message) => {
-                        let data = Bytes::copy_from_slice(&message.data);
-                        if data.is_empty() {
+                        if message.is_string {
+                            self.fail(ChannelError::Protocol(
+                                "text DataChannel messages are not valid binary frames".to_owned(),
+                            ));
+                            break;
+                        }
+                        if message.data.is_empty() {
                             self.fail(ChannelError::EmptyFrame);
                             break;
                         }
-                        if data.len() > self.config.max_frame_bytes {
+                        if message.data.len() > self.config.max_frame_bytes {
                             let err = ChannelError::FrameTooLarge {
-                                size: data.len(),
+                                size: message.data.len(),
                                 max: self.config.max_frame_bytes,
                             };
                             self.fail(err);
                             break;
                         }
+                        let data = Bytes::copy_from_slice(&message.data);
                         if self.inbound.push(data).await.is_err() {
                             break;
                         }
@@ -856,6 +922,24 @@ mod backend {
         pub(crate) fn from_webrtc_with_lease(
             kind: ChannelKind,
             dc: Arc<dyn DataChannel>,
+            config: ChannelConfig,
+            lease: Option<Arc<dyn Any + Send + Sync>>,
+        ) -> Result<Self, ChannelError> {
+            Self::from_backend(kind, BackendChannel::WebRtc(dc), config, lease)
+        }
+
+        #[cfg(test)]
+        fn from_fake(
+            kind: ChannelKind,
+            dc: Arc<FakeDataChannel>,
+            config: ChannelConfig,
+        ) -> Result<Self, ChannelError> {
+            Self::from_backend(kind, BackendChannel::Fake(dc), config, None)
+        }
+
+        fn from_backend(
+            kind: ChannelKind,
+            dc: BackendChannel,
             config: ChannelConfig,
             lease: Option<Arc<dyn Any + Send + Sync>>,
         ) -> Result<Self, ChannelError> {
@@ -1029,6 +1113,115 @@ mod backend {
                     .load(Ordering::Relaxed),
                 self.handle.inner.buffered_low_hints.load(Ordering::Relaxed),
             )
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use bytes::BytesMut;
+        use webrtc::data_channel::{DataChannelEvent, RTCDataChannelMessage};
+
+        use super::{Channel, ChannelConfig, ChannelError, ChannelKind, FakeDataChannel};
+
+        fn binary_message(data: &[u8]) -> DataChannelEvent {
+            DataChannelEvent::OnMessage(RTCDataChannelMessage {
+                is_string: false,
+                data: BytesMut::from(data),
+            })
+        }
+
+        fn text_message(data: &[u8]) -> DataChannelEvent {
+            DataChannelEvent::OnMessage(RTCDataChannelMessage {
+                is_string: true,
+                data: BytesMut::from(data),
+            })
+        }
+
+        async fn recv_with_timeout(
+            channel: &Channel,
+        ) -> Result<Option<bytes::Bytes>, ChannelError> {
+            tokio::time::timeout(Duration::from_secs(1), channel.recv())
+                .await
+                .expect("channel recv timeout")
+        }
+
+        #[tokio::test]
+        async fn text_message_with_valid_frame_bytes_is_rejected_without_queueing() {
+            // OPEN with 16 KiB receive credit is a valid encoded frame if read as binary.
+            let fake = Arc::new(FakeDataChannel::new(vec![
+                text_message(&[1, 0, 0, 0x40, 0]),
+                binary_message(&[4, b'o', b'k']),
+            ]));
+            let channel =
+                Channel::from_fake(ChannelKind::Control, fake, ChannelConfig::default()).unwrap();
+            let err = recv_with_timeout(&channel)
+                .await
+                .expect_err("text message must be rejected");
+            assert!(matches!(err, ChannelError::Protocol(_)), "{err:?}");
+            assert_eq!(channel.inbound_queued_bytes(), 0);
+            assert!(channel.is_closed());
+        }
+
+        #[tokio::test]
+        async fn oversized_binary_message_is_rejected_without_copying_or_queueing() {
+            let config = ChannelConfig {
+                max_frame_bytes: 8,
+                ..ChannelConfig::default()
+            };
+            let fake = Arc::new(FakeDataChannel::new(vec![
+                binary_message(&[4; 64]),
+                binary_message(&[4, b'o', b'k']),
+            ]));
+            let channel = Channel::from_fake(ChannelKind::Stream { id: 1 }, fake, config).unwrap();
+            let err = recv_with_timeout(&channel)
+                .await
+                .expect_err("oversized message must be rejected");
+            assert_eq!(
+                err,
+                ChannelError::FrameTooLarge { size: 64, max: 8 },
+                "{err:?}"
+            );
+            assert_eq!(channel.inbound_queued_bytes(), 0);
+            assert!(channel.is_closed());
+        }
+
+        #[tokio::test]
+        async fn empty_binary_message_is_rejected_without_queueing() {
+            let fake = Arc::new(FakeDataChannel::new(vec![
+                binary_message(&[]),
+                binary_message(&[4, b'o', b'k']),
+            ]));
+            let channel = Channel::from_fake(
+                ChannelKind::Stream { id: 2 },
+                fake,
+                ChannelConfig::default(),
+            )
+            .unwrap();
+            let err = recv_with_timeout(&channel)
+                .await
+                .expect_err("empty message must be rejected");
+            assert_eq!(err, ChannelError::EmptyFrame, "{err:?}");
+            assert_eq!(channel.inbound_queued_bytes(), 0);
+            assert!(channel.is_closed());
+        }
+
+        #[tokio::test]
+        async fn bounded_binary_message_is_queued_once() {
+            let config = ChannelConfig {
+                max_frame_bytes: 8,
+                ..ChannelConfig::default()
+            };
+            let fake = Arc::new(FakeDataChannel::new(vec![binary_message(&[4, b'o', b'k'])]));
+            let channel = Channel::from_fake(ChannelKind::Stream { id: 3 }, fake, config).unwrap();
+            let frame = recv_with_timeout(&channel)
+                .await
+                .expect("recv")
+                .expect("frame");
+            assert_eq!(&frame[..], &[4, b'o', b'k']);
+            assert_eq!(channel.inbound_queued_bytes(), 0);
         }
     }
 }
