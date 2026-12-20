@@ -26,12 +26,13 @@ use mxcat_protocol::codec::{CloseCode, Frame, NegotiatedLimits};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
+use crate::budget::{DaemonQueueBudget, SessionBudgetGuard, SessionQueueBudget};
 use crate::dial::DialError;
 use crate::endpoint::TcpError;
 use crate::forward::ForwardError;
 use crate::stream_state::{
-    INITIAL_RECEIVE_WINDOW, MAX_STREAMS_PER_SESSION, QueueBudget, QueueBudgets, QueueLimitError,
-    QueueScope, StreamConfig, StreamStateError,
+    INITIAL_RECEIVE_WINDOW, MAX_STREAMS_PER_SESSION, QueueBudgets, QueueLimitError, StreamConfig,
+    StreamStateError,
 };
 use crate::transport::{MAX_STREAM_ID, MAX_TRACKED_STREAM_IDS, StreamChannel, TransportError};
 
@@ -255,34 +256,26 @@ struct StreamStateInner {
     max_streams: usize,
 }
 
-struct SharedBudgetState {
-    session: QueueBudget,
-    daemon: QueueBudget,
-}
-
 pub(crate) struct SessionStreamState {
     inner: Mutex<StreamStateInner>,
-    budgets: Mutex<SharedBudgetState>,
+    session_budget: Arc<SessionQueueBudget>,
     idle: Notify,
 }
 
 impl SessionStreamState {
     pub(crate) fn new(config: &StreamConfig) -> Result<Arc<Self>, SessionError> {
-        let session = QueueBudget::with_control_reserve(
-            QueueScope::Session,
-            config.session_queue_limit,
-            config.control_reserve,
-        )
-        .map_err(|error| {
-            SessionError::InvalidConfig(format!("invalid session queue limit: {error}"))
-        })?;
-        let daemon = QueueBudget::with_control_reserve(
-            QueueScope::Daemon,
-            config.daemon_queue_limit,
-            config.control_reserve,
-        )
-        .map_err(|error| {
+        let daemon = DaemonQueueBudget::new(config).map_err(|error| {
             SessionError::InvalidConfig(format!("invalid daemon queue limit: {error}"))
+        })?;
+        Self::new_with_daemon(config, daemon)
+    }
+
+    pub(crate) fn new_with_daemon(
+        config: &StreamConfig,
+        daemon: Arc<DaemonQueueBudget>,
+    ) -> Result<Arc<Self>, SessionError> {
+        let session_budget = SessionQueueBudget::new(config, daemon).map_err(|error| {
+            SessionError::InvalidConfig(format!("invalid session queue limit: {error}"))
         })?;
         Ok(Arc::new(Self {
             inner: Mutex::new(StreamStateInner {
@@ -291,27 +284,26 @@ impl SessionStreamState {
                 active: 0,
                 max_streams: config.max_streams_per_session,
             }),
-            budgets: Mutex::new(SharedBudgetState { session, daemon }),
+            session_budget,
             idle: Notify::new(),
         }))
+    }
+
+    pub(crate) fn session_budget(&self) -> Arc<SessionQueueBudget> {
+        Arc::clone(&self.session_budget)
     }
 
     fn reserve_budget(
         &self,
         inner: &mut StreamStateInner,
         amount: usize,
-    ) -> Result<(), AdmitError> {
-        let mut budgets = self.budgets.lock().expect("session budget mutex poisoned");
-        budgets
-            .session
-            .try_reserve(amount)
+    ) -> Result<SessionBudgetGuard, AdmitError> {
+        let guard = self
+            .session_budget
+            .reserve(amount)
             .map_err(|_| AdmitError::QueueLimit)?;
-        if budgets.daemon.try_reserve(amount).is_err() {
-            let _ = budgets.session.release(amount);
-            return Err(AdmitError::QueueLimit);
-        }
         inner.active += 1;
-        Ok(())
+        Ok(guard)
     }
 
     pub(crate) fn admit_connector(
@@ -328,7 +320,7 @@ impl SessionStreamState {
         if inner.next_id > MAX_STREAM_ID {
             return Err(AdmitError::IdSpaceExhausted);
         }
-        self.reserve_budget(&mut inner, initial_credit)?;
+        let reservation = self.reserve_budget(&mut inner, initial_credit)?;
         let id = inner.next_id;
         inner.next_id += 1;
         inner.seen.insert(id);
@@ -337,7 +329,7 @@ impl SessionStreamState {
             id,
             StreamSlot {
                 state: Arc::clone(self),
-                amount: initial_credit,
+                reservation: Some(reservation),
             },
         ))
     }
@@ -360,26 +352,16 @@ impl SessionStreamState {
         if inner.active >= inner.max_streams {
             return Err(AdmitError::StreamLimit);
         }
-        self.reserve_budget(&mut inner, initial_credit)?;
+        let reservation = self.reserve_budget(&mut inner, initial_credit)?;
         inner.seen.insert(id);
         drop(inner);
         Ok(StreamSlot {
             state: Arc::clone(self),
-            amount: initial_credit,
+            reservation: Some(reservation),
         })
     }
 
-    fn release(&self, amount: usize) {
-        {
-            let mut budgets = self.budgets.lock().expect("session budget mutex poisoned");
-            let session = budgets.session.release(amount);
-            let daemon = budgets.daemon.release(amount);
-            debug_assert!(
-                session.is_ok(),
-                "session budget release failed: {session:?}"
-            );
-            debug_assert!(daemon.is_ok(), "daemon budget release failed: {daemon:?}");
-        }
+    fn release_stream(&self) {
         {
             let mut inner = self
                 .inner
@@ -398,19 +380,11 @@ impl SessionStreamState {
     }
 
     pub(crate) fn session_reserved_bytes(&self) -> usize {
-        self.budgets
-            .lock()
-            .expect("session budget mutex poisoned")
-            .session
-            .used()
+        self.session_budget.session_used()
     }
 
     pub(crate) fn daemon_reserved_bytes(&self) -> usize {
-        self.budgets
-            .lock()
-            .expect("session budget mutex poisoned")
-            .daemon
-            .used()
+        self.session_budget.daemon_used()
     }
 
     pub(crate) async fn wait_idle(&self) {
@@ -428,12 +402,15 @@ impl SessionStreamState {
 
 pub(crate) struct StreamSlot {
     state: Arc<SessionStreamState>,
-    amount: usize,
+    reservation: Option<SessionBudgetGuard>,
 }
 
 impl Drop for StreamSlot {
     fn drop(&mut self) {
-        self.state.release(self.amount);
+        // Release session/daemon reservations before publishing active=0 so
+        // wait_idle observers never see zero active streams with bytes held.
+        drop(self.reservation.take());
+        self.state.release_stream();
     }
 }
 

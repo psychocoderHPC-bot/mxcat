@@ -24,9 +24,9 @@ use mxcat_protocol::{
     EnrollmentKind, EnrollmentMessage, IceBatchState, Message, MessageKind, PeerRole, TimestampMs,
 };
 use mxcat_tcp::{
-    ConnectorListener, ConnectorOptions, ConnectorSession, EffectiveBind, ListenerSession,
-    ListenerTargetPin, OsInterfaceLookup, OsTargetResolver, PinnedTarget, SessionConfig,
-    StreamConfig, bind_tcp_listener, prepare_bind,
+    ConnectorListener, ConnectorOptions, ConnectorSession, DaemonQueueBudget, EffectiveBind,
+    ListenerSession, ListenerTargetPin, OsInterfaceLookup, OsTargetResolver, PinnedTarget,
+    SessionConfig, StreamConfig, bind_tcp_listener, prepare_bind,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -278,6 +278,7 @@ pub enum SessionCmd {
         peer_ip: IpAddr,
         config: SessionConfig,
         expiry: Option<Arc<dyn mxcat_tcp::SessionExpiry>>,
+        daemon_budget: Arc<DaemonQueueBudget>,
     },
     SendPing {
         nonce: String,
@@ -296,6 +297,7 @@ pub enum SessionCmd {
         auth: AuthorizedSession,
         listener: ConnectorListener,
         config: SessionConfig,
+        daemon_budget: Arc<DaemonQueueBudget>,
     },
     /// Send one TOTP AUTH_CHALLENGE over the control channel.
     TotpChallenge {
@@ -529,6 +531,7 @@ pub struct Actor {
     totp_connector_responded: BTreeSet<CoreSessionId>,
     totp_clock_monitor: Arc<TotpClockMonitor>,
     totp_policy_lock: Arc<Mutex<()>>,
+    daemon_queue_budget: Arc<DaemonQueueBudget>,
 }
 
 fn totp_policy_record(service: &str) -> crate::store::ServicePolicyRecord {
@@ -616,6 +619,7 @@ impl Actor {
         totp: Arc<Mutex<Option<Arc<totp::TotpService>>>>,
         totp_clock_monitor: Arc<TotpClockMonitor>,
         totp_policy_lock: Arc<Mutex<()>>,
+        daemon_queue_budget: Arc<DaemonQueueBudget>,
     ) -> Self {
         let monotonic_origin_ms = monotonic_clock.now_millis();
         Self {
@@ -654,6 +658,7 @@ impl Actor {
             totp_connector_responded: BTreeSet::new(),
             totp_clock_monitor,
             totp_policy_lock,
+            daemon_queue_budget,
         }
     }
 
@@ -3249,6 +3254,7 @@ impl Actor {
             peer_ip: "127.0.0.1".parse().expect("loopback ip"),
             config: session_config(),
             expiry: Some(expiry),
+            daemon_budget: Arc::clone(&self.daemon_queue_budget),
         });
     }
 
@@ -4000,6 +4006,7 @@ impl Actor {
                     }
                 };
             let actor_tx = self.tx.clone();
+            let daemon_queue_budget = Arc::clone(&self.daemon_queue_budget);
             tokio::spawn(async move {
                 let acknowledged = tokio::select! {
                     biased;
@@ -4061,6 +4068,7 @@ impl Actor {
                         auth: auth_capability,
                         listener,
                         config: session_config(),
+                        daemon_budget: Arc::clone(&daemon_queue_budget),
                     })
                     .is_err()
                 {
@@ -4108,6 +4116,7 @@ impl Actor {
                 auth: auth_capability,
                 listener,
                 config: session_config(),
+                daemon_budget: Arc::clone(&self.daemon_queue_budget),
             });
         }
     }
@@ -7525,12 +7534,14 @@ async fn run_connector_driver(
                     biased;
                     () = cancel.cancelled() => break,
                     command = cmd_rx.recv() => match command {
-                        Some(SessionCmd::ConnectorReady { auth, listener, config }) => {
+                        Some(SessionCmd::ConnectorReady { auth, listener, config, daemon_budget }) => {
                             let transport: Arc<dyn mxcat_tcp::StreamTransport> =
                                 Arc::new(RtcStreamTransport::new(peer.clone(), stats.clone()));
-                            let options = ConnectorOptions::new(config).with_expiry_guard(
-                                Arc::clone(&expiry) as Arc<dyn mxcat_tcp::SessionExpiry>,
-                            );
+                            let options = ConnectorOptions::new(config)
+                                .with_expiry_guard(
+                                    Arc::clone(&expiry) as Arc<dyn mxcat_tcp::SessionExpiry>,
+                                )
+                                .with_daemon_budget(daemon_budget);
                             match ConnectorSession::new(
                                 transport,
                                 listener,
@@ -8370,6 +8381,7 @@ async fn run_listener_driver(
                     peer_ip,
                     config,
                     expiry,
+                    daemon_budget,
                 }) => {
                     tracing::debug!(
                         session_id = %session_id,
@@ -8386,6 +8398,7 @@ async fn run_listener_driver(
                         peer_ip,
                         config,
                         expiry,
+                        daemon_budget,
                     );
                 }
                 Some(SessionCmd::Close) | None => {
@@ -8568,8 +8581,17 @@ async fn run_listener_driver(
             },
         }
     };
-    let (max_streams, initial_receive_credit, auth, bind, pin, peer_ip, config, expiry) =
-        listener_ready;
+    let (
+        max_streams,
+        initial_receive_credit,
+        auth,
+        bind,
+        pin,
+        peer_ip,
+        config,
+        expiry,
+        daemon_budget,
+    ) = listener_ready;
     let ready =
         match ControlMessage::ready(&session_id, generation, max_streams, initial_receive_credit) {
             Ok(ready) => ready,
@@ -8641,8 +8663,16 @@ async fn run_listener_driver(
     let stats = Arc::new(StreamByteStats::default());
     let transport: Arc<dyn mxcat_tcp::StreamTransport> =
         Arc::new(RtcStreamTransport::new(peer.clone(), stats.clone()));
-    let session = match ListenerSession::new_with_expiry(
-        transport, auth, generation, bind, pin, peer_ip, config, expiry,
+    let session = match ListenerSession::new_with_expiry_and_daemon_budget(
+        transport,
+        auth,
+        generation,
+        bind,
+        pin,
+        peer_ip,
+        config,
+        expiry,
+        Some(daemon_budget),
     ) {
         Ok(session) => Arc::new(session),
         Err(error) => {

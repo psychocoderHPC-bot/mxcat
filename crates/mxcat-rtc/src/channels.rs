@@ -219,7 +219,11 @@ pub struct SessionLimits {
     pub per_stream_queue_bytes: usize,
     /// Per-session stream-queue byte budget.
     pub per_session_queue_bytes: usize,
-    /// Per-daemon application-queue byte budget (enforced by the runtime).
+    /// Per-daemon application-queue byte budget ceiling.
+    ///
+    /// The RTC session enforces per-stream reservations against
+    /// `per_session_queue_bytes`; the runtime shares a daemon-wide TCP queue
+    /// budget (64 MiB default) across all sessions in the daemon.
     pub per_daemon_queue_bytes: usize,
     /// Reserved budget for control traffic, independent of stream budgets.
     pub control_reserved_bytes: usize,

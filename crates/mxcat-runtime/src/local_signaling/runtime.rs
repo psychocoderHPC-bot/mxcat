@@ -8,7 +8,6 @@
 //! account lookup or TURN access occurs on these paths.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -28,9 +27,9 @@ use mxcat_protocol::{
 };
 use mxcat_rtc::{LocalRtcPolicy, NetworkPolicy, SessionLimits};
 use mxcat_tcp::{
-    ConnectorListener, ConnectorOptions, ConnectorSession, EffectiveBind, ListenerSession,
-    ListenerTargetPin, OsInterfaceLookup, OsTargetResolver, PinnedTarget, SessionConfig,
-    SessionExpiry, StreamConfig, TargetPinConfig, bind_tcp_listener, prepare_bind,
+    ConnectorListener, ConnectorOptions, ConnectorSession, DaemonQueueBudget, EffectiveBind,
+    ListenerSession, ListenerTargetPin, OsInterfaceLookup, OsTargetResolver, PinnedTarget,
+    SessionConfig, SessionExpiry, StreamConfig, TargetPinConfig, bind_tcp_listener, prepare_bind,
 };
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -82,30 +81,73 @@ impl StatusReporter {
 }
 
 struct LocalLeaseGuard {
-    deadline_ms: AtomicU64,
-    lease_timeout_ms: u64,
+    lease: Mutex<core::Lease>,
 }
 
 impl LocalLeaseGuard {
-    fn new(lease_timeout_ms: u64) -> Self {
-        let deadline = SystemSuspendClock
-            .now_millis()
-            .saturating_add(lease_timeout_ms);
-        Self {
-            deadline_ms: AtomicU64::new(deadline),
-            lease_timeout_ms,
+    fn new(
+        session_id: &core::SessionId,
+        generation: Generation,
+        heartbeat_ms: u64,
+        lease_timeout_ms: u64,
+    ) -> Result<Self, EngineError> {
+        let config = core::LeaseConfig::new(
+            core::DurationMs::from_millis(heartbeat_ms),
+            core::DurationMs::from_millis(lease_timeout_ms),
+        )
+        .map_err(EngineError::Core)?;
+        let now = Self::now();
+        let lease = core::Lease::activate(session_id.clone(), generation, config, now);
+        Ok(Self {
+            lease: Mutex::new(lease),
+        })
+    }
+
+    fn now() -> core::MonotonicMs {
+        core::MonotonicMs::from_millis(SystemSuspendClock.now_millis())
+    }
+
+    fn issue_ping(&self) -> Result<String, EngineError> {
+        let nonce = proto::random_hex_16()?;
+        let ping_nonce = core::PingNonce::parse(&nonce).map_err(EngineError::Core)?;
+        let mut lease = self.lease.lock().expect("local lease mutex poisoned");
+        let now = Self::now();
+        match lease.issue_ping(now, ping_nonce) {
+            Ok(Some(_)) => Ok(nonce),
+            Ok(None) => Err(EngineError::Negotiation(
+                "local session lease expired".into(),
+            )),
+            Err(error) => Err(EngineError::Core(error)),
         }
     }
 
-    fn refresh(&self) {
-        let deadline = SystemSuspendClock
-            .now_millis()
-            .saturating_add(self.lease_timeout_ms);
-        self.deadline_ms.fetch_max(deadline, Ordering::AcqRel);
+    /// Advance the lease only for an outstanding, unexpired nonce bound to the
+    /// active local session and generation. Duplicate, stale and cross-session
+    /// replies are ignored.
+    fn receive_pong(&self, session: &str, instance: &str, nonce: &str) -> bool {
+        let mut lease = self.lease.lock().expect("local lease mutex poisoned");
+        let expected_session = lease.session_id().clone();
+        let generation = lease.generation();
+        if expected_session.as_str() != session
+            || proto::generation_instance(generation).as_str() != instance
+        {
+            return false;
+        }
+        let Ok(ping_nonce) = core::PingNonce::parse(nonce) else {
+            return false;
+        };
+        let pong = core::Pong::new(expected_session, generation, ping_nonce);
+        let now = Self::now();
+        matches!(
+            lease.receive_pong(now, &pong),
+            core::PongOutcome::Accepted { .. }
+        )
     }
 
     fn expired(&self) -> bool {
-        SystemSuspendClock.now_millis() >= self.deadline_ms.load(Ordering::Acquire)
+        let mut lease = self.lease.lock().expect("local lease mutex poisoned");
+        let now = Self::now();
+        lease.refresh(now) == core::LeaseState::Closed
     }
 }
 
@@ -1012,6 +1054,7 @@ async fn start_mdns_advertiser(_interface: &str, _port: u16) -> Result<(), Engin
 
 #[derive(Clone)]
 struct ListenerSessionEnv {
+    daemon_budget: Arc<DaemonQueueBudget>,
     core_service: core::ServiceName,
     expected: ExpectedPeerNames,
     policy: LocalListenerPolicy,
@@ -1420,12 +1463,17 @@ async fn run_listener_session_inner(
     .map_err(|error| EngineError::Protocol(error.to_string()))?;
     send_control(&control, &ready).await?;
     peer.admit_streams().await?;
-    let expiry = Arc::new(LocalLeaseGuard::new(env.lease_timeout_ms));
+    let expiry = Arc::new(LocalLeaseGuard::new(
+        &core_session,
+        generation,
+        env.heartbeat_ms,
+        env.lease_timeout_ms,
+    )?);
     let stats = Arc::new(StreamByteStats::default());
     let transport: Arc<dyn mxcat_tcp::StreamTransport> =
         Arc::new(RtcStreamTransport::new(peer.clone(), stats.clone()));
     let tcp_session = Arc::new(
-        ListenerSession::new_with_expiry(
+        ListenerSession::new_with_expiry_and_daemon_budget(
             transport,
             capability.clone(),
             generation,
@@ -1434,6 +1482,7 @@ async fn run_listener_session_inner(
             "127.0.0.1".parse().expect("loopback"),
             session_config(),
             Some(Arc::clone(&expiry) as Arc<dyn SessionExpiry>),
+            Some(Arc::clone(&env.daemon_budget)),
         )
         .map_err(|error| EngineError::Negotiation(error.to_string()))?,
     );
@@ -1490,26 +1539,38 @@ async fn run_listener_session_inner(
                     Ok(message) => message,
                     Err(error) => break Err(EngineError::Protocol(error.to_string())),
                 };
-                if validate_binding(&message, &core_session, generation).is_err() {
-                    break Err(EngineError::Protocol("local control binding mismatch".into()));
-                }
-                match message {
-                    ControlMessage::Ping { nonce, .. } => {
-                        expiry.refresh();
-                        if let Ok(reply) = ControlMessage::heartbeat(true, &core_session, generation, &nonce) {
-                            let _ = send_control(&control, &reply).await;
-                        }
+                if let ControlMessage::Pong {
+                    session: message_session,
+                    instance: message_instance,
+                    nonce,
+                    ..
+                } = &message
+                {
+                    // Cross-session, duplicate, stale and expired PONG replies
+                    // are ignored without advancing this session's lease.
+                    let _ = expiry.receive_pong(message_session, message_instance, nonce);
+                } else {
+                    if validate_binding(&message, &core_session, generation).is_err() {
+                        break Err(EngineError::Protocol("local control binding mismatch".into()));
                     }
-                    ControlMessage::Pong { .. } => expiry.refresh(),
-                    ControlMessage::Close { .. } => break Ok(()),
-                    _ => break Err(EngineError::Protocol("unexpected local control message".into())),
+                    match message {
+                        ControlMessage::Ping { nonce, .. } => {
+                            // Answering a peer PING never advances our lease;
+                            // only a matching outstanding PONG does.
+                            if let Ok(reply) = ControlMessage::heartbeat(true, &core_session, generation, &nonce) {
+                                let _ = send_control(&control, &reply).await;
+                            }
+                        }
+                        ControlMessage::Close { .. } => break Ok(()),
+                        _ => break Err(EngineError::Protocol("unexpected local control message".into())),
+                    }
                 }
             }
             _ = heartbeat.tick() => {
                 if expiry.expired() {
                     break Err(EngineError::Negotiation("local session lease expired".into()));
                 }
-                let nonce = match proto::random_hex_16() {
+                let nonce = match expiry.issue_ping() {
                     Ok(nonce) => nonce,
                     Err(error) => break Err(error),
                 };
@@ -1564,6 +1625,7 @@ async fn run_listener_job(
     cancel: CancellationToken,
     status: StatusReporter,
     events: JobEventSender,
+    daemon_budget: Arc<DaemonQueueBudget>,
 ) -> Result<(), EngineError> {
     let discovery_only = resolved.mode == SignalingMode::Direct && resolved.ice_interface.is_none();
     if discovery_only {
@@ -1684,6 +1746,7 @@ async fn run_listener_job(
     let session_cancel = cancel.child_token();
     let tracker = TaskTracker::new();
     let env = ListenerSessionEnv {
+        daemon_budget,
         core_service: core_service.clone(),
         expected,
         policy,
@@ -1744,6 +1807,7 @@ impl ListenSpecBuilder {
 // Connector job and session are implemented below.
 
 struct ConnectorSessionEnv {
+    daemon_budget: Arc<DaemonQueueBudget>,
     expected: ExpectedPeerNames,
     policy: LocalListenerPolicy,
     connect_bind: core::BindSpec,
@@ -2111,12 +2175,18 @@ async fn run_connector_session_inner(
     }
     let bound = bind_tcp_listener(&effective).map_err(EngineError::Tcp)?;
     let listener = ConnectorListener::from_bound(bound).map_err(EngineError::Tcp)?;
-    let expiry = Arc::new(LocalLeaseGuard::new(env.lease_timeout_ms));
+    let expiry = Arc::new(LocalLeaseGuard::new(
+        &core_session,
+        generation,
+        env.heartbeat_ms,
+        env.lease_timeout_ms,
+    )?);
     let stats = Arc::new(StreamByteStats::default());
     let transport: Arc<dyn mxcat_tcp::StreamTransport> =
         Arc::new(RtcStreamTransport::new(peer.clone(), stats.clone()));
     let options = ConnectorOptions::new(session_config())
-        .with_expiry_guard(Arc::clone(&expiry) as Arc<dyn SessionExpiry>);
+        .with_expiry_guard(Arc::clone(&expiry) as Arc<dyn SessionExpiry>)
+        .with_daemon_budget(Arc::clone(&env.daemon_budget));
     let tcp_session = Arc::new(
         ConnectorSession::new(transport, listener, capability.clone(), generation, options)
             .map_err(|error| EngineError::Negotiation(error.to_string()))?,
@@ -2179,26 +2249,38 @@ async fn run_connector_session_inner(
                     Ok(message) => message,
                     Err(error) => break Err(EngineError::Protocol(error.to_string())),
                 };
-                if validate_binding(&message, &core_session, generation).is_err() {
-                    break Err(EngineError::Protocol("local control binding mismatch".into()));
-                }
-                match message {
-                    ControlMessage::Ping { nonce, .. } => {
-                        expiry.refresh();
-                        if let Ok(reply) = ControlMessage::heartbeat(true, &core_session, generation, &nonce) {
-                            let _ = send_control(&control, &reply).await;
-                        }
+                if let ControlMessage::Pong {
+                    session: message_session,
+                    instance: message_instance,
+                    nonce,
+                    ..
+                } = &message
+                {
+                    // Cross-session, duplicate, stale and expired PONG replies
+                    // are ignored without advancing this session's lease.
+                    let _ = expiry.receive_pong(message_session, message_instance, nonce);
+                } else {
+                    if validate_binding(&message, &core_session, generation).is_err() {
+                        break Err(EngineError::Protocol("local control binding mismatch".into()));
                     }
-                    ControlMessage::Pong { .. } => expiry.refresh(),
-                    ControlMessage::Close { .. } => break Ok(()),
-                    _ => break Err(EngineError::Protocol("unexpected local control message".into())),
+                    match message {
+                        ControlMessage::Ping { nonce, .. } => {
+                            // Answering a peer PING never advances our lease;
+                            // only a matching outstanding PONG does.
+                            if let Ok(reply) = ControlMessage::heartbeat(true, &core_session, generation, &nonce) {
+                                let _ = send_control(&control, &reply).await;
+                            }
+                        }
+                        ControlMessage::Close { .. } => break Ok(()),
+                        _ => break Err(EngineError::Protocol("unexpected local control message".into())),
+                    }
                 }
             }
             _ = heartbeat.tick() => {
                 if expiry.expired() {
                     break Err(EngineError::Negotiation("local session lease expired".into()));
                 }
-                let nonce = match proto::random_hex_16() {
+                let nonce = match expiry.issue_ping() {
                     Ok(nonce) => nonce,
                     Err(error) => break Err(error),
                 };
@@ -2361,6 +2443,7 @@ async fn run_connector_job(
     cancel: CancellationToken,
     status: StatusReporter,
     events: JobEventSender,
+    daemon_budget: Arc<DaemonQueueBudget>,
 ) -> Result<(), EngineError> {
     let (_local_policy, network_policy) = build_rtc_policy(&resolved)?;
     let base_spec = proto::connect_request_to_spec(&base)?;
@@ -2490,6 +2573,7 @@ async fn run_connector_job(
             .map(|addr| addr.port());
     });
     let env = ConnectorSessionEnv {
+        daemon_budget,
         expected,
         policy,
         connect_bind: connect_spec.bind.clone(),
@@ -2661,6 +2745,7 @@ pub(crate) async fn run_job(
     spec: LocalJobSpec,
     cancel: CancellationToken,
     events: JobEventSender,
+    daemon_budget: Arc<DaemonQueueBudget>,
 ) -> Result<(), IpcError> {
     let status = StatusReporter::new(events.clone(), spec.mode()?);
     let result = match spec {
@@ -2671,7 +2756,15 @@ pub(crate) async fn run_job(
             })?;
             let (base, resolved) = resolve_local_listen(&request, ctx.local_test_harness)?;
             let mode = resolved.mode;
-            let result = run_listener_job(base, resolved, cancel, status.clone(), events).await;
+            let result = run_listener_job(
+                base,
+                resolved,
+                cancel,
+                status.clone(),
+                events,
+                daemon_budget,
+            )
+            .await;
             if let Err(error) = &result {
                 status.set_error(error);
             }
@@ -2685,7 +2778,15 @@ pub(crate) async fn run_job(
                 error.to_ipc_error()
             })?;
             let (base, resolved) = resolve_local_connect(&request, ctx.local_test_harness)?;
-            let result = run_connector_job(base, resolved, cancel, status.clone(), events).await;
+            let result = run_connector_job(
+                base,
+                resolved,
+                cancel,
+                status.clone(),
+                events,
+                daemon_budget,
+            )
+            .await;
             if let Err(error) = &result {
                 status.set_error(error);
             }
@@ -2749,21 +2850,86 @@ mod tests {
         assert_eq!(auth.to_ipc_error().code, "AUTH_DENIED");
     }
 
+    fn lease_test_binding() -> (core::SessionId, Generation) {
+        let session = core::SessionId::new(&"11".repeat(16)).expect("test session id");
+        let generation = Generation::new(7).expect("test generation");
+        (session, generation)
+    }
+
     #[tokio::test]
-    async fn lease_guard_uses_configured_timeout_and_refresh() {
-        let guard = LocalLeaseGuard::new(120);
+    async fn lease_guard_accepts_only_outstanding_unexpired_matching_pongs() {
+        let (session, generation) = lease_test_binding();
+        let instance = proto::generation_instance(generation);
+        let guard = LocalLeaseGuard::new(&session, generation, 150, 450).expect("lease guard");
         assert!(!guard.expired());
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        guard.refresh();
-        tokio::time::sleep(Duration::from_millis(90)).await;
+
+        // Unsolicited, cross-session and wrong-generation PONGs are ignored.
+        let bogus = "22".repeat(16);
+        assert!(!guard.receive_pong(session.as_str(), instance.as_str(), &bogus));
+        let nonce = guard.issue_ping().expect("ping nonce");
+        assert!(!guard.receive_pong(&"33".repeat(16), instance.as_str(), &nonce));
+        assert!(!guard.receive_pong(session.as_str(), &"0".repeat(32), &nonce));
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
         assert!(
-            !guard.expired(),
-            "refresh must extend the configured lease timeout"
+            guard.receive_pong(session.as_str(), instance.as_str(), &nonce),
+            "outstanding matching PONG must advance the lease"
         );
-        tokio::time::sleep(Duration::from_millis(160)).await;
+        assert!(
+            !guard.receive_pong(session.as_str(), instance.as_str(), &nonce),
+            "duplicate PONG must be ignored"
+        );
+
+        // Past the original 300 ms deadline but within 300 ms of the accepted
+        // PONG. A duplicate/stale reply here must not extend the lease again.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!guard.expired(), "valid PONG must have extended the lease");
+        assert!(
+            !guard.receive_pong(session.as_str(), instance.as_str(), &nonce),
+            "stale duplicate PONG must be ignored"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(
             guard.expired(),
-            "configured lease timeout must expire without another refresh"
+            "lease must expire at its deadline without a fresh valid PONG"
+        );
+    }
+
+    #[tokio::test]
+    async fn lease_guard_rejects_expired_nonce_and_issuing_pings_does_not_refresh() {
+        let (session, generation) = lease_test_binding();
+        let instance = proto::generation_instance(generation);
+        let guard = LocalLeaseGuard::new(&session, generation, 150, 450).expect("lease guard");
+        let first = guard.issue_ping().expect("first ping");
+        tokio::time::sleep(Duration::from_millis(280)).await;
+        let second = guard.issue_ping().expect("second ping");
+        assert!(
+            guard.receive_pong(session.as_str(), instance.as_str(), &second),
+            "fresh nonce must advance the lease"
+        );
+        // The first nonce has expired (issued at t0, lifetime 300 ms) while the
+        // lease itself is still live due to the second PONG.
+        tokio::time::sleep(Duration::from_millis(240)).await;
+        assert!(!guard.expired());
+        assert!(
+            !guard.receive_pong(session.as_str(), instance.as_str(), &first),
+            "expired nonce must be ignored"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            guard.expired(),
+            "expired nonce must not have extended the lease"
+        );
+
+        // A fresh lease where only PINGs are issued expires on schedule:
+        // sending/issuing PINGs is not a lease refresh.
+        let (session, generation) = lease_test_binding();
+        let guard = LocalLeaseGuard::new(&session, generation, 150, 450).expect("lease guard");
+        let _ = guard.issue_ping().expect("ping");
+        tokio::time::sleep(Duration::from_millis(650)).await;
+        assert!(
+            guard.expired(),
+            "issuing PINGs alone must not refresh the lease"
         );
     }
 
