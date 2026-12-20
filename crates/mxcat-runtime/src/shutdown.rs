@@ -8,13 +8,12 @@ use std::future::Future;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use mxcat_core::{CoreError, ExitStatus};
 use mxcat_tcp::TcpError;
 use thiserror::Error;
-use tokio::sync::Notify;
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -142,18 +141,14 @@ pub fn spawn_signal_handler(shutdown: &Shutdown) {
 #[derive(Debug)]
 pub struct IdleTimer {
     timeout: Duration,
-    version: AtomicU64,
-    notify: Notify,
+    version: watch::Sender<u64>,
 }
 
 impl IdleTimer {
     /// Create an idle timer with the given timeout.
     pub fn new(timeout: Duration) -> Self {
-        Self {
-            timeout,
-            version: AtomicU64::new(0),
-            notify: Notify::new(),
-        }
+        let (version, _receiver) = watch::channel(0_u64);
+        Self { timeout, version }
     }
 
     /// Timeout configured for this timer.
@@ -163,8 +158,8 @@ impl IdleTimer {
 
     /// Mark activity, resetting the idle deadline.
     pub fn touch(&self) {
-        self.version.fetch_add(1, Ordering::SeqCst);
-        self.notify.notify_waiters();
+        self.version
+            .send_modify(|version| *version = version.wrapping_add(1));
     }
 
     /// Wait until `is_idle()` remains true without activity for the timeout,
@@ -173,20 +168,31 @@ impl IdleTimer {
     where
         F: Fn() -> bool + Send + Sync,
     {
+        let mut version = self.version.subscribe();
         loop {
-            let observed = self.version.load(Ordering::SeqCst);
+            let observed = *version.borrow_and_update();
             if !is_idle() {
                 tokio::select! {
-                    _ = self.notify.notified() => continue,
+                    changed = version.changed() => {
+                        if changed.is_err() {
+                            return false;
+                        }
+                        continue;
+                    }
                     _ = cancel.cancelled() => return false,
                 }
             }
             let sleep = tokio::time::sleep(self.timeout);
             tokio::pin!(sleep);
             tokio::select! {
-                _ = self.notify.notified() => continue,
+                changed = version.changed() => {
+                    if changed.is_err() {
+                        return false;
+                    }
+                    continue;
+                }
                 _ = &mut sleep => {
-                    if self.version.load(Ordering::SeqCst) == observed && is_idle() {
+                    if *version.borrow() == observed && is_idle() {
                         return true;
                     }
                 }
@@ -811,4 +817,60 @@ pub fn exit_code_for_tcp(error: &TcpError) -> i32 {
 /// Map an IPC error to its process exit status.
 pub fn exit_code_for_ipc(error: &IpcError) -> i32 {
     error.exit_code()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_timer_observes_touch_during_non_idle_predicate_check() {
+        let timer = IdleTimer::new(Duration::from_secs(60));
+        let cancel = CancellationToken::new();
+        let checks = AtomicUsize::new(0);
+        let wait = timer.wait_until_idle(
+            || {
+                if checks.fetch_add(1, Ordering::SeqCst) == 0 {
+                    // Simulate a concurrent accept/activity update landing
+                    // between reading the epoch and registering the wait.
+                    timer.touch();
+                    false
+                } else {
+                    true
+                }
+            },
+            &cancel,
+        );
+        let fired = tokio::time::timeout(Duration::from_secs(90), wait)
+            .await
+            .expect("touch during non-idle check must not be lost");
+        assert!(fired);
+        assert!(checks.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_timer_touch_resets_idle_deadline() {
+        let timer = IdleTimer::new(Duration::from_secs(60));
+        let cancel = CancellationToken::new();
+        let checks = AtomicUsize::new(0);
+        let wait = timer.wait_until_idle(
+            || {
+                checks.fetch_add(1, Ordering::SeqCst);
+                true
+            },
+            &cancel,
+        );
+        tokio::pin!(wait);
+        assert!(!tokio::select! {
+            fired = &mut wait => fired,
+            _ = tokio::time::sleep(Duration::from_secs(30)) => false,
+        });
+        timer.touch();
+        let fired = tokio::time::timeout(Duration::from_secs(90), wait)
+            .await
+            .expect("idle timeout after activity reset");
+        assert!(fired);
+    }
 }
