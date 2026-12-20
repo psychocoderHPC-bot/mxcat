@@ -268,19 +268,24 @@ fn free_port() -> u16 {
 
 static MDNS_TEST_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-fn mdns_test_interface() -> (String, Ipv4Addr) {
+fn mdns_available_interface() -> Option<(String, Ipv4Addr)> {
     let mut interfaces: Vec<String> = std::fs::read_dir("/sys/class/net")
-        .expect("read interfaces")
+        .ok()?
         .filter_map(|entry| entry.ok())
         .filter_map(|entry| entry.file_name().into_string().ok())
         .collect();
     interfaces.sort();
     for name in interfaces {
         if let Ok(ip) = mxcat_local::interface_ipv4(&name) {
-            return (name, ip);
+            return Some((name, ip));
         }
     }
-    panic!("no multicast-capable private IPv4 interface is available for mDNS fixture");
+    None
+}
+
+fn mdns_test_interface() -> (String, Ipv4Addr) {
+    mdns_available_interface()
+        .expect("no multicast-capable private IPv4 interface is available for mDNS fixture")
 }
 
 fn subnet24(ip: Ipv4Addr) -> String {
@@ -416,8 +421,15 @@ impl DaemonHandle {
     }
 
     async fn shutdown(self) {
+        let _ = self.shutdown_report().await;
+    }
+
+    async fn shutdown_report(self) -> Option<mxcat_runtime::DaemonExitReport> {
         self.cancel.cancel();
-        let _ = tokio::time::timeout(Duration::from_secs(3), self.task).await;
+        match tokio::time::timeout(Duration::from_secs(3), self.task).await {
+            Ok(Ok(Ok(report))) => Some(report),
+            _ => None,
+        }
     }
 
     async fn call(&mut self, request: IpcRequest) -> Result<IpcResult, IpcError> {
@@ -1143,6 +1155,39 @@ async fn local_mdns_policy_error_and_stored_matrix_policy_rejection() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mdns_lab_subnet_outside_signal_interface_rejected_before_browse() {
+    let Some((interface, interface_ip)) = mdns_available_interface() else {
+        return;
+    };
+    let lab = lab::Lab::new();
+    let env = common::TestEnv::new();
+    let mut daemon = DaemonHandle::start_production(&env, "mdns-subnet-outside").await;
+    let octets = interface_ip.octets();
+    let outside_subnet = if octets[0] == 10 && octets[1] == 99 {
+        "10.98.0.0/24".to_owned()
+    } else {
+        "10.99.0.0/24".to_owned()
+    };
+    let error = daemon
+        .call(IpcRequest::LocalDiscover {
+            name: "foo".into(),
+            signaling: mdns_spec(
+                &interface,
+                None,
+                None,
+                &lab.connector_dir,
+                Some(1_000),
+                Some(outside_subnet),
+            ),
+        })
+        .await
+        .expect_err("lab subnet outside signal interface must be rejected");
+    assert_eq!(error.code, "LOCAL_POLICY_UNSUPPORTED", "{error:?}");
+    assert!(error.message.contains("does not contain"), "{error:?}");
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn local_mode_runs_with_locked_store_and_no_matrix_credentials_access() {
     use mxcat_runtime::{ProfileStateStore, StateStore, UnlockablePassphraseKeyProvider};
 
@@ -1547,6 +1592,137 @@ async fn discovery_only_listener_bounds_pending_connections_and_cleans_up() {
     assert!(started.elapsed() < Duration::from_secs(1));
 
     daemon.shutdown().await;
+    target_cancel.cancel();
+    let _ = target_task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_cancels_authenticated_discovery_only_connection_tasks() {
+    let lab = lab::Lab::new();
+    let env = common::TestEnv::new();
+    let (target_port, target_cancel, target_task) = spawn_echo_target().await;
+    let mut daemon = DaemonHandle::start(&env, "local-discovery-cancel").await;
+    let listen = local_listen_with_timing(
+        direct_signal(
+            true,
+            Some("127.0.0.1:0".into()),
+            None,
+            None,
+            &lab.listener_dir,
+            true,
+        ),
+        target_port,
+        100,
+        30_000,
+        30_000,
+    );
+    let job = accepted_job(daemon.call(IpcRequest::LocalListen { job: listen }).await);
+    let status = daemon
+        .wait_job(&job, |job| job.signaling_endpoint.is_some())
+        .await;
+    let addr: SocketAddr = status.signaling_endpoint.unwrap().parse().unwrap();
+
+    let identity = mxcat_local::Identity::load(&lab.connector_dir).expect("connector identity");
+    let (connector, server_name, expected) =
+        mxcat_local::tls::build_client_tls(&identity).expect("client tls");
+    let tcp = TcpStream::connect(addr).await.expect("raw connect");
+    let (stream, peer) = mxcat_local::tls::connect_tls(&connector, &server_name, &expected, tcp)
+        .await
+        .expect("raw tls");
+    let mut channel = mxcat_local::SignalChannel::new(stream, peer).expect("signal channel");
+    let service = mxcat_protocol::ServiceName::new("foo").expect("service");
+    let discover = mxcat_local::Envelope::discover(service).expect("discover");
+    channel.send(&discover).await.expect("send discover");
+    let offer = channel.recv().await.expect("recv offer");
+    assert_eq!(offer.kind, mxcat_local::EnvelopeKind::Offer);
+
+    daemon
+        .call(IpcRequest::Stop {
+            selector: StopSelectorWire::Job { job: job.clone() },
+        })
+        .await
+        .expect("stop discovery-only listener");
+    daemon.wait_job_gone(&job).await;
+    let closed = tokio::time::timeout(Duration::from_secs(2), channel.recv())
+        .await
+        .expect("authenticated connection must close after Stop");
+    assert!(
+        closed.is_err(),
+        "stopped discovery-only listener still answered: {closed:?}"
+    );
+    let report = daemon.shutdown_report().await.expect("daemon report");
+    assert_eq!(report.remaining_tasks, 0);
+    assert!(!report.shutdown_timed_out);
+
+    target_cancel.cancel();
+    let _ = target_task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_cancels_full_listener_granted_session_tasks() {
+    let lab = lab::Lab::new();
+    let env = common::TestEnv::new();
+    let (target_port, target_cancel, target_task) = spawn_echo_target().await;
+    let mut daemon = DaemonHandle::start(&env, "local-full-cancel").await;
+    let listen = local_listen_with_timing(
+        direct_signal(
+            true,
+            Some("127.0.0.1:0".into()),
+            None,
+            Some("lo"),
+            &lab.listener_dir,
+            true,
+        ),
+        target_port,
+        20_000,
+        120_000,
+        30_000,
+    );
+    let job = accepted_job(daemon.call(IpcRequest::LocalListen { job: listen }).await);
+    let status = daemon
+        .wait_job(&job, |job| job.signaling_endpoint.is_some())
+        .await;
+    let addr: SocketAddr = status.signaling_endpoint.unwrap().parse().unwrap();
+
+    let identity = mxcat_local::Identity::load(&lab.connector_dir).expect("connector identity");
+    let (connector, server_name, expected) =
+        mxcat_local::tls::build_client_tls(&identity).expect("client tls");
+    let tcp = TcpStream::connect(addr).await.expect("raw connect");
+    let (stream, peer) = mxcat_local::tls::connect_tls(&connector, &server_name, &expected, tcp)
+        .await
+        .expect("raw tls");
+    let mut channel = mxcat_local::SignalChannel::new(stream, peer).expect("signal channel");
+    let service = mxcat_protocol::ServiceName::new("foo").expect("service");
+    let discover = mxcat_local::Envelope::discover(service.clone()).expect("discover");
+    channel.send(&discover).await.expect("send discover");
+    let offer = channel.recv().await.expect("recv offer");
+    let mut reserve =
+        mxcat_local::Envelope::new(mxcat_local::EnvelopeKind::Reserve, service).expect("reserve");
+    reserve.request_id = Some(mxcat_protocol::RequestId::from(offer.id.clone()));
+    reserve.instance = offer.instance.clone();
+    reserve.attempt = Some(mxcat_local::fresh_attempt_id().expect("attempt"));
+    channel.send(&reserve).await.expect("send reserve");
+    let grant = channel.recv().await.expect("recv grant");
+    assert_eq!(grant.kind, mxcat_local::EnvelopeKind::Grant);
+
+    daemon
+        .call(IpcRequest::Stop {
+            selector: StopSelectorWire::Job { job: job.clone() },
+        })
+        .await
+        .expect("stop full listener");
+    daemon.wait_job_gone(&job).await;
+    let closed = tokio::time::timeout(Duration::from_secs(2), channel.recv())
+        .await
+        .expect("granted session must close after Stop");
+    assert!(
+        closed.is_err(),
+        "stopped full listener session still alive: {closed:?}"
+    );
+    let report = daemon.shutdown_report().await.expect("daemon report");
+    assert_eq!(report.remaining_tasks, 0);
+    assert!(!report.shutdown_timed_out);
+
     target_cancel.cancel();
     let _ = target_task.await;
 }
@@ -2134,7 +2310,8 @@ async fn mdns_lab_subnet_filters_candidates_before_probe_and_keeps_counters() {
         })
         .await
         .expect_err("outside-subnet advertisement must not produce a trusted match");
-    assert_eq!(error.code, "NO_RESPONSE");
+    assert_eq!(error.code, "LOCAL_POLICY_UNSUPPORTED", "{error:?}");
+    assert!(error.message.contains("does not contain"), "{error:?}");
     assert_eq!(
         accepts.load(Ordering::SeqCst),
         0,
@@ -2342,6 +2519,31 @@ async fn direct_startup_timeout_and_bind_conflict_map_to_typed_errors() {
     let error = wait_ended_error(&mut daemon.client, Duration::from_secs(3)).await;
     assert_eq!(error.code, "LOCAL_SOCKET_FAILURE");
     assert!(error.message.contains("address already in use"));
+
+    // A discovery-only direct listener must map bind conflicts to the same
+    // LOCAL_SOCKET_FAILURE class.
+    let discovery_only = local_listen(
+        &lab.listener_dir,
+        direct_signal(
+            true,
+            Some(format!("127.0.0.1:{occupied_port}")),
+            None,
+            None,
+            &lab.listener_dir,
+            true,
+        ),
+        18080,
+    );
+    let _job = accepted_job(
+        daemon
+            .call(IpcRequest::LocalListen {
+                job: discovery_only,
+            })
+            .await,
+    );
+    let error = wait_ended_error(&mut daemon.client, Duration::from_secs(3)).await;
+    assert_eq!(error.code, "LOCAL_SOCKET_FAILURE");
+    assert!(error.message.contains("address already in use"));
     drop(occupied);
 
     daemon.shutdown().await;
@@ -2478,6 +2680,106 @@ async fn busy_wait_budget_maps_to_busy_when_occupied_listener_stops() {
     connector_daemon.shutdown().await;
     target_cancel.cancel();
     let _ = target_task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_busy_wait_budget_starts_when_busy_response_appears() {
+    let lab = lab::Lab::new();
+    let env = common::TestEnv::new();
+    let mut connector_daemon = DaemonHandle::start(&env, "local-busy-late-budget").await;
+    let identity = mxcat_local::Identity::load(&lab.listener_dir).expect("listener identity");
+    let acceptor = mxcat_local::tls::build_server_tls(&identity).expect("server tls");
+    let names = vec![lab.connector_san.clone()];
+    let raw = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind scripted busy server");
+    let addr = raw.local_addr().expect("scripted addr");
+    let server = tokio::spawn(async move {
+        let (tcp, _) = raw.accept().await.expect("accept connector");
+        // The busy endpoint appears/answers only after the configured busy
+        // wait window has already elapsed since the connector started.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let (mut stream, _) = mxcat_local::tls::accept_tls(&acceptor, tcp, &names)
+            .await
+            .expect("accept tls");
+        let payload = mxcat_local::read_frame(&mut stream)
+            .await
+            .expect("discover frame");
+        let discover = mxcat_local::decode_envelope(&payload).expect("discover envelope");
+        let mut busy =
+            mxcat_local::Envelope::new(mxcat_local::EnvelopeKind::Busy, discover.service.clone())
+                .expect("busy envelope");
+        busy.request_id = Some(mxcat_protocol::RequestId::from(discover.id.clone()));
+        busy.instance = Some(mxcat_local::fresh_instance_id().expect("instance"));
+        busy.reason = Some(mxcat_protocol::RefusalReason::Busy);
+        busy.retry_after_ms = Some(mxcat_protocol::DurationMs::from_millis(5_000));
+        let bytes = mxcat_local::encode_envelope(&busy).expect("busy bytes");
+        mxcat_local::write_frame(&mut stream, &bytes)
+            .await
+            .expect("busy frame");
+        let _ = stream.shutdown().await;
+    });
+
+    let mut connect = local_connect(
+        &lab.connector_dir,
+        direct_signal(
+            false,
+            None,
+            Some(addr.to_string()),
+            Some("lo"),
+            &lab.connector_dir,
+            true,
+        ),
+        Some(format!("127.0.0.1:{}", free_port())),
+    );
+    connect.wait_ms = 500;
+    if let LocalSignalingSpecWire::Direct {
+        startup_timeout_ms, ..
+    } = &mut connect.signaling
+    {
+        *startup_timeout_ms = Some(4_000);
+    }
+    let started = std::time::Instant::now();
+    let connector_job = accepted_job(
+        connector_daemon
+            .call(IpcRequest::LocalConnect { job: connect })
+            .await,
+    );
+    let error = tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            match connector_daemon
+                .client
+                .next_event()
+                .await
+                .expect("connector event")
+            {
+                IpcEvent::JobEnded {
+                    job,
+                    error: Some(error),
+                    ..
+                } if job == connector_job => break error,
+                IpcEvent::JobEnded {
+                    job, error: None, ..
+                } if job == connector_job => panic!("busy wait job ended without error"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for busy-wait job");
+    let elapsed = started.elapsed();
+    assert_eq!(error.code, "BUSY", "{error:?}");
+    // Busy response at ~700ms + full 500ms configured busy wait.
+    assert!(
+        elapsed >= Duration::from_millis(1_050),
+        "busy wait budget started before the busy endpoint appeared: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "busy wait exceeded configured budget: {elapsed:?}"
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+    connector_daemon.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

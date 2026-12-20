@@ -328,15 +328,21 @@ impl DiscoveryCollector {
                     _ => continue,
                 }
             }
-            if !self.seen_endpoints.insert(candidate.endpoint) {
+            if self.seen_endpoints.contains(&candidate.endpoint) {
                 continue;
             }
-            if self.total >= self.max_candidates {
-                return Err(MdnsError::CandidateLimitExceeded);
-            }
-            self.total += 1;
             fresh.push(candidate);
         }
+        // Check the whole batch before mutating collector state so a candidate
+        // overflow neither counts nor remembers earlier candidates that the
+        // caller discards on the error.
+        if self.total.saturating_add(fresh.len()) > self.max_candidates {
+            return Err(MdnsError::CandidateLimitExceeded);
+        }
+        for candidate in &fresh {
+            self.seen_endpoints.insert(candidate.endpoint);
+        }
+        self.total += fresh.len();
         Ok(fresh)
     }
 
@@ -424,6 +430,57 @@ fn random_label() -> Result<String, MdnsError> {
     let mut bytes = [0u8; 8];
     getrandom::fill(&mut bytes).map_err(|_| MdnsError::Unavailable("random label"))?;
     Ok(format!("mxcat-{}", hex::encode(bytes)))
+}
+
+/// RAII guard around one `mdns-sd` daemon. `mdns-sd` 0.23.1 does not shut its
+/// daemon thread and sockets down on drop, so every startup error path and
+/// dropped discovery future must send and await shutdown explicitly.
+struct MdnsDaemonGuard {
+    daemon: Option<ServiceDaemon>,
+}
+
+impl MdnsDaemonGuard {
+    fn new() -> Result<Self, MdnsError> {
+        ServiceDaemon::new()
+            .map(|daemon| Self {
+                daemon: Some(daemon),
+            })
+            .map_err(|_| MdnsError::Unavailable("daemon socket setup"))
+    }
+
+    fn daemon(&self) -> &ServiceDaemon {
+        self.daemon
+            .as_ref()
+            .expect("mDNS daemon guard must be active")
+    }
+
+    fn stop_browse(&self, service_type: &str) {
+        if let Some(daemon) = &self.daemon {
+            let _ = daemon.stop_browse(service_type);
+        }
+    }
+
+    fn unregister(&self, fullname: &str) {
+        if let Some(daemon) = &self.daemon
+            && let Ok(receiver) = daemon.unregister(fullname)
+        {
+            let _ = receiver.recv_timeout(Duration::from_secs(2));
+        }
+    }
+
+    fn shutdown(&mut self) {
+        if let Some(daemon) = self.daemon.take()
+            && let Ok(receiver) = daemon.shutdown()
+        {
+            let _ = receiver.recv_timeout(Duration::from_secs(2));
+        }
+    }
+}
+
+impl Drop for MdnsDaemonGuard {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 
 fn configure_scope(daemon: &ServiceDaemon, interface: &str) -> Result<(), MdnsError> {
@@ -524,7 +581,7 @@ pub fn build_service_info(
 
 /// Active mDNS advertisement with a unique random instance and host name.
 pub struct MdnsAdvertiser {
-    daemon: Option<ServiceDaemon>,
+    daemon: Option<MdnsDaemonGuard>,
     fullname: String,
     instance_label: String,
     hostname: String,
@@ -542,9 +599,8 @@ impl MdnsAdvertiser {
         let interface_ipv4 = interface_ipv4(interface)?;
         let instance_label = random_label()?;
         let hostname = format!("{}.local.", random_label()?);
-        let daemon =
-            ServiceDaemon::new().map_err(|_| MdnsError::Unavailable("daemon socket setup"))?;
-        configure_scope(&daemon, interface)?;
+        let daemon = MdnsDaemonGuard::new()?;
+        configure_scope(daemon.daemon(), interface)?;
         let info = build_service_info(
             interface,
             interface_ipv4,
@@ -554,12 +610,12 @@ impl MdnsAdvertiser {
         )?;
         let fullname = info.get_fullname().to_owned();
         daemon
+            .daemon()
             .register(info)
             .map_err(|_| MdnsError::Unavailable("service registration"))?;
-        let status = daemon_status(&daemon, interface, interface_ipv4)?;
+        let status = daemon_status(daemon.daemon(), interface, interface_ipv4)?;
         if !status.scoped_ok {
-            let _ = daemon.unregister(&fullname);
-            let _ = daemon.shutdown();
+            daemon.unregister(&fullname);
             return Err(status.scope_error());
         }
         Ok(Self {
@@ -605,7 +661,7 @@ impl MdnsAdvertiser {
             .daemon
             .as_ref()
             .ok_or(MdnsError::Unavailable("advertiser shut down"))?;
-        daemon_status(daemon, &self.interface, self.interface_ipv4)
+        daemon_status(daemon.daemon(), &self.interface, self.interface_ipv4)
     }
 
     fn shutdown_internal(&mut self) {
@@ -613,13 +669,9 @@ impl MdnsAdvertiser {
             return;
         }
         self.shutdown_done = true;
-        if let Some(daemon) = self.daemon.take() {
-            if let Ok(receiver) = daemon.unregister(&self.fullname) {
-                let _ = receiver.recv_timeout(Duration::from_secs(2));
-            }
-            if let Ok(receiver) = daemon.shutdown() {
-                let _ = receiver.recv_timeout(Duration::from_secs(2));
-            }
+        if let Some(mut daemon) = self.daemon.take() {
+            daemon.unregister(&self.fullname);
+            daemon.shutdown();
         }
     }
 
@@ -638,7 +690,7 @@ impl Drop for MdnsAdvertiser {
 
 /// Interface-scoped mDNS browser.
 pub struct MdnsBrowser {
-    daemon: ServiceDaemon,
+    daemon: MdnsDaemonGuard,
     receiver: mdns_sd::Receiver<ServiceEvent>,
     interface: String,
     interface_ipv4: Ipv4Addr,
@@ -648,15 +700,14 @@ impl MdnsBrowser {
     /// Start browsing `_mxcat._tcp.local.` on one selected interface only.
     pub fn start(interface: &str) -> Result<Self, MdnsError> {
         let interface_ipv4 = interface_ipv4(interface)?;
-        let daemon =
-            ServiceDaemon::new().map_err(|_| MdnsError::Unavailable("daemon socket setup"))?;
-        configure_scope(&daemon, interface)?;
+        let daemon = MdnsDaemonGuard::new()?;
+        configure_scope(daemon.daemon(), interface)?;
         let receiver = daemon
+            .daemon()
             .browse(SERVICE_TYPE)
             .map_err(|_| MdnsError::Unavailable("browse"))?;
-        let status = daemon_status(&daemon, interface, interface_ipv4)?;
+        let status = daemon_status(daemon.daemon(), interface, interface_ipv4)?;
         if !status.scoped_ok {
-            let _ = daemon.shutdown();
             return Err(status.scope_error());
         }
         Ok(Self {
@@ -669,14 +720,19 @@ impl MdnsBrowser {
 
     /// Current status and Avahi/scope diagnostics.
     pub fn status(&self) -> Result<MdnsStatus, MdnsError> {
-        daemon_status(&self.daemon, &self.interface, self.interface_ipv4)
+        daemon_status(self.daemon.daemon(), &self.interface, self.interface_ipv4)
     }
 
-    async fn shutdown_internal(self) {
-        let _ = self.daemon.stop_browse(SERVICE_TYPE);
-        if let Ok(receiver) = self.daemon.shutdown() {
-            let _ = receiver.recv_timeout(Duration::from_secs(2));
-        }
+    async fn shutdown_internal(mut self) {
+        self.daemon.stop_browse(SERVICE_TYPE);
+        self.daemon.shutdown();
+    }
+}
+
+impl Drop for MdnsBrowser {
+    fn drop(&mut self) {
+        self.daemon.stop_browse(SERVICE_TYPE);
+        self.daemon.shutdown();
     }
 }
 
@@ -839,6 +895,40 @@ mod tests {
         assert!(error.contains("Avahi"));
         assert!(error.contains("address in use"));
         assert!(error.contains("explicit direct signaling mode"));
+    }
+
+    fn live_thread_count() -> Option<usize> {
+        std::fs::read_dir("/proc/self/task")
+            .ok()
+            .map(|entries| entries.count())
+    }
+
+    #[test]
+    fn daemon_guard_shuts_down_on_error_and_drop_without_thread_leak() {
+        let Ok(mut probe) = MdnsDaemonGuard::new() else {
+            // mDNS daemon sockets are unavailable in this environment.
+            return;
+        };
+        probe.shutdown();
+        drop(probe);
+        std::thread::sleep(Duration::from_millis(50));
+        let Some(baseline) = live_thread_count() else {
+            return;
+        };
+        for _ in 0..8 {
+            let result: Result<(), MdnsError> = (|| {
+                let guard = MdnsDaemonGuard::new()?;
+                let _ = configure_scope(guard.daemon(), "mxcat-no-such-interface");
+                Err(MdnsError::Unavailable("injected startup failure"))
+            })();
+            assert!(result.is_err());
+        }
+        std::thread::sleep(Duration::from_millis(150));
+        let after = live_thread_count().unwrap_or(baseline);
+        assert!(
+            after <= baseline + 2,
+            "mDNS daemon threads leaked across failing startups: before={baseline} after={after}"
+        );
     }
 
     #[test]

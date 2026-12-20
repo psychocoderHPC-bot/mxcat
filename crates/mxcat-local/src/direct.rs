@@ -1601,10 +1601,19 @@ impl DirectClient {
         peer: SocketAddr,
         service: &ServiceName,
         tcp_budget: Duration,
+        expected_peer: Option<&VerifiedPeer>,
     ) -> LocalResult<Session> {
         let tcp = Self::connect_tcp(peer, tcp_budget).await?;
         let handshake = async {
             let (mut channel, peer_info) = self.connect_authenticated(tcp).await?;
+            if let Some(expected) = expected_peer
+                && (peer_info.fingerprint != expected.fingerprint
+                    || peer_info.name != expected.name)
+            {
+                return Err(LocalError::PeerRejected(
+                    "listener identity changed after discovery",
+                ));
+            }
             let offer = Self::discover_on_channel(&mut channel, service).await?;
             let offer_instance = offer
                 .instance
@@ -1686,13 +1695,12 @@ impl DirectClient {
             .map_err(|_| LocalError::Timeout("signaling handshake"))?
     }
 
-    /// Authenticate, discover the exact service, reserve and return the granted
-    /// signaling session. Transient connect failures retry with bounded backoff.
-    pub async fn connect(
+    async fn connect_inner(
         &self,
         peer: SocketAddr,
         service: &ServiceName,
         deadline: Instant,
+        expected_peer: Option<&VerifiedPeer>,
     ) -> LocalResult<Session> {
         validate_peer_endpoint(peer)?;
         let mut backoff = DirectBackoff::new();
@@ -1702,7 +1710,9 @@ impl DirectClient {
                 return Err(LocalError::Timeout("startup"));
             }
             let remaining = deadline.saturating_duration_since(now);
-            let attempt = self.connect_attempt(peer, service, remaining).await;
+            let attempt = self
+                .connect_attempt(peer, service, remaining, expected_peer)
+                .await;
             match attempt {
                 Ok(session) => return Ok(session),
                 Err(error) if is_transient_transport_error(&error) => {
@@ -1711,6 +1721,31 @@ impl DirectClient {
                 Err(error) => return Err(error),
             }
         }
+    }
+
+    /// Authenticate, discover the exact service, reserve and return the granted
+    /// signaling session. Transient connect failures retry with bounded backoff.
+    pub async fn connect(
+        &self,
+        peer: SocketAddr,
+        service: &ServiceName,
+        deadline: Instant,
+    ) -> LocalResult<Session> {
+        self.connect_inner(peer, service, deadline, None).await
+    }
+
+    /// Like [`Self::connect`], but require the authenticated listener certificate
+    /// to match the peer returned by a preceding discovery/probe before any
+    /// service name is sent or capacity is reserved.
+    pub async fn connect_pinned(
+        &self,
+        peer: SocketAddr,
+        service: &ServiceName,
+        deadline: Instant,
+        expected_peer: &VerifiedPeer,
+    ) -> LocalResult<Session> {
+        self.connect_inner(peer, service, deadline, Some(expected_peer))
+            .await
     }
 }
 

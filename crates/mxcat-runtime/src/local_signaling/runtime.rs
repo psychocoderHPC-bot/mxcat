@@ -33,8 +33,8 @@ use mxcat_tcp::{
     SessionExpiry, StreamConfig, TargetPinConfig, bind_tcp_listener, prepare_bind,
 };
 use tokio::net::TcpListener;
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
-use tokio_util::task::TaskTracker;
 
 use super::{
     LocalEngineRequest, LocalJobSpec, LocalJobStatus, ResolvedLocalSpec, resolve_local_connect,
@@ -78,6 +78,60 @@ impl StatusReporter {
     fn set_error(&self, error: &EngineError) {
         let code = error.to_ipc_error().code;
         self.update(|status| status.last_error_code = Some(code));
+    }
+}
+
+const LOCAL_SESSION_SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
+
+/// Cancels and tracks local listener connection/session tasks. Dropping the
+/// scope (including future cancellation) cancels every child token and aborts
+/// all tasks, so no orphaned tasks keep serving connections after Stop.
+struct SessionTaskScope {
+    cancel: CancellationToken,
+    tasks: JoinSet<()>,
+}
+
+impl SessionTaskScope {
+    fn new(cancel: CancellationToken) -> Self {
+        Self {
+            cancel,
+            tasks: JoinSet::new(),
+        }
+    }
+
+    fn child_token(&self) -> CancellationToken {
+        self.cancel.child_token()
+    }
+
+    fn spawn<F>(&mut self, future: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        self.tasks.spawn(future);
+    }
+
+    fn cancel(&self) {
+        self.cancel.cancel();
+    }
+
+    async fn shutdown(mut self) {
+        self.cancel.cancel();
+        let drained = tokio::time::timeout(LOCAL_SESSION_SHUTDOWN_GRACE, async {
+            while self.tasks.join_next().await.is_some() {}
+        })
+        .await
+        .is_ok();
+        if !drained {
+            self.tasks.abort_all();
+            while self.tasks.join_next().await.is_some() {}
+        }
+    }
+}
+
+impl Drop for SessionTaskScope {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        self.tasks.abort_all();
     }
 }
 
@@ -135,6 +189,18 @@ fn map_identity_error(error: mxcat_local::IdentityError) -> EngineError {
     EngineError::AuthDenied(format!("local identity validation failed: {error}"))
 }
 
+fn map_listen_io_kind(kind: std::io::ErrorKind) -> EngineError {
+    match kind {
+        std::io::ErrorKind::AddrInUse => {
+            EngineError::LocalSocket("local signaling bind failed: address already in use".into())
+        }
+        std::io::ErrorKind::PermissionDenied => {
+            EngineError::LocalSocket("local signaling bind failed: permission denied".into())
+        }
+        kind => EngineError::Network(format!("local signaling bind failed: {kind:?}")),
+    }
+}
+
 fn map_local_error(error: LocalError, context: &str) -> EngineError {
     match error {
         LocalError::Identity(error) => map_identity_error(error),
@@ -153,15 +219,7 @@ fn map_local_error(error: LocalError, context: &str) -> EngineError {
         LocalError::Timeout(what) => {
             EngineError::Negotiation(format!("local signaling timed out during {what}"))
         }
-        LocalError::Connect(kind) if context == "listen" => match kind {
-            std::io::ErrorKind::AddrInUse => EngineError::LocalSocket(
-                "local signaling bind failed: address already in use".into(),
-            ),
-            std::io::ErrorKind::PermissionDenied => {
-                EngineError::LocalSocket("local signaling bind failed: permission denied".into())
-            }
-            kind => EngineError::Network(format!("local signaling bind failed: {kind:?}")),
-        },
+        LocalError::Connect(kind) if context == "listen" => map_listen_io_kind(kind),
         LocalError::Connect(kind) => {
             EngineError::Network(format!("local signaling connect failed: {kind:?}"))
         }
@@ -384,6 +442,29 @@ fn resolve_effective_subnets(
     let local = parse_subnet_list(local_subnets, &default_local)?;
     let remote = parse_subnet_list(remote_subnets, &default_local)?;
     Ok((local, remote))
+}
+
+fn validate_mdns_signal_subnet(
+    interface_ip: Ipv4Addr,
+    lab_subnet: Option<core::SourcePrefix>,
+) -> Result<(), EngineError> {
+    if let Some(subnet) = lab_subnet
+        && !subnet.contains(IpAddr::V4(interface_ip))
+    {
+        return Err(EngineError::LocalPolicyUnsupported(format!(
+            "configured mDNS lab subnet {} does not contain selected signal interface address {}",
+            subnet, interface_ip
+        )));
+    }
+    Ok(())
+}
+
+fn mdns_signal_interface_ipv4(interface: &str) -> Result<Ipv4Addr, EngineError> {
+    mxcat_local::interface_ipv4(interface).map_err(|error| {
+        EngineError::LocalPolicyUnsupported(format!(
+            "mDNS interface `{interface}` is not usable: {error}; use explicit direct signaling mode"
+        ))
+    })
 }
 
 fn build_rtc_policy(
@@ -754,10 +835,10 @@ async fn run_discover_only_listener(
     let idle_timeout = Duration::from_millis(base.timeout_ms);
     let tcp = TcpListener::bind(bind)
         .await
-        .map_err(|error| EngineError::Network(format!("local listener bind failed: {error}")))?;
+        .map_err(|error| map_listen_io_kind(error.kind()))?;
     let local_addr = tcp
         .local_addr()
-        .map_err(|error| EngineError::Network(format!("local listener address failed: {error}")))?;
+        .map_err(|error| map_listen_io_kind(error.kind()))?;
     let port = ProtoPort::new(
         base.target
             .rsplit_once(':')
@@ -783,8 +864,7 @@ async fn run_discover_only_listener(
     let active_connections = Arc::new(tokio::sync::Semaphore::new(
         DISCOVERY_ONLY_MAX_ACTIVE_CONNECTIONS,
     ));
-    let connection_shutdown = CancellationToken::new();
-    let tracker = TaskTracker::new();
+    let mut scope = SessionTaskScope::new(CancellationToken::new());
     loop {
         tokio::select! {
             biased;
@@ -810,9 +890,9 @@ async fn run_discover_only_listener(
                 let names = allowed_names.clone();
                 let service = service.clone();
                 let instance = instance.clone();
-                let child_cancel = connection_shutdown.child_token();
+                let child_cancel = scope.child_token();
                 let task_status = status.clone();
-                tracker.spawn(async move {
+                scope.spawn(async move {
                     let _active_permit = active_permit;
                     let handshake = tokio::select! {
                         biased;
@@ -920,9 +1000,8 @@ async fn run_discover_only_listener(
             }
         }
     }
-    connection_shutdown.cancel();
-    tracker.close();
-    tracker.wait().await;
+    drop(tcp);
+    scope.shutdown().await;
     Ok(())
 }
 
@@ -1116,9 +1195,17 @@ async fn send_peer_event(
     Ok(())
 }
 
-async fn run_listener_session(session: Session, env: ListenerSessionEnv) {
+async fn run_listener_session(
+    session: Session,
+    env: ListenerSessionEnv,
+    cancel: CancellationToken,
+) {
     let mut guard = ListenerCountGuard::new(env.status.clone());
-    let result = run_listener_session_inner(session, &env, &mut guard).await;
+    let result = tokio::select! {
+        biased;
+        () = cancel.cancelled() => Ok(()),
+        result = run_listener_session_inner(session, &env, &mut guard) => result,
+    };
     if let Err(error) = result {
         if matches!(
             error,
@@ -1599,12 +1686,8 @@ async fn run_listener_job(
             let interface = resolved.signal_interface.as_ref().ok_or_else(|| {
                 EngineError::LocalPolicyUnsupported("mDNS interface missing".into())
             })?;
-            let ip = mxcat_local::interface_ipv4(interface.as_str()).map_err(|error| {
-                EngineError::LocalPolicyUnsupported(format!(
-                    "mDNS interface `{}` is not usable: {error}; use explicit direct signaling mode",
-                    interface.as_str()
-                ))
-            })?;
+            let ip = mdns_signal_interface_ipv4(interface.as_str())?;
+            validate_mdns_signal_subnet(ip, resolved.lab_subnet)?;
             let port = resolved.signal_port.map(|port| port.get()).unwrap_or(0);
             SocketAddr::new(IpAddr::V4(ip), port)
         }
@@ -1681,8 +1764,7 @@ async fn run_listener_job(
     events.ready(None, None, None);
     events.state("listening");
     let mut listener = listener;
-    let session_cancel = cancel.child_token();
-    let tracker = TaskTracker::new();
+    let mut scope = SessionTaskScope::new(cancel.child_token());
     let env = ListenerSessionEnv {
         core_service: core_service.clone(),
         expected,
@@ -1707,21 +1789,21 @@ async fn run_listener_job(
         match accepted {
             Ok(session) => {
                 let env = env.clone();
-                tracker.spawn(async move {
-                    run_listener_session(session, env).await;
+                let child_cancel = scope.child_token();
+                scope.spawn(async move {
+                    run_listener_session(session, env, child_cancel).await;
                 });
             }
             Err(LocalError::Shutdown) => break,
             Err(error) => {
-                session_cancel.cancel();
+                scope.cancel();
                 return Err(map_local_error(error, "listen"));
             }
         }
     }
-    session_cancel.cancel();
+    scope.cancel();
     listener.shutdown().await;
-    tracker.close();
-    let _ = tokio::time::timeout(Duration::from_secs(2), tracker.wait()).await;
+    scope.shutdown().await;
     #[cfg(target_os = "linux")]
     if let Some(advertiser) = advertiser.take() {
         let _ = advertiser.shutdown().await;
@@ -2257,6 +2339,8 @@ async fn mdns_discover_one(
         .signal_interface
         .as_ref()
         .ok_or_else(|| EngineError::LocalPolicyUnsupported("mDNS interface missing".into()))?;
+    let interface_ip = mdns_signal_interface_ipv4(interface.as_str())?;
+    validate_mdns_signal_subnet(interface_ip, resolved.lab_subnet)?;
     let config = MdnsDiscoveryConfig::new(
         interface.as_str(),
         resolved.identity_dir.as_path(),
@@ -2301,41 +2385,49 @@ async fn connect_with_busy_wait(
     service: &ProtoService,
     startup_deadline: tokio::time::Instant,
     wait_ms: u64,
+    expected_peer: Option<&mxcat_local::VerifiedPeer>,
 ) -> Result<Session, EngineError> {
-    let busy_deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
-    let mut endpoint_seen = false;
+    // The busy wait budget starts when the listener is first observed busy.
+    // Startup endpoint appearance and busy waiting are independent windows.
+    let mut busy_deadline: Option<tokio::time::Instant> = None;
     loop {
         let now = tokio::time::Instant::now();
-        let attempt_deadline = if endpoint_seen {
-            busy_deadline
-        } else {
-            startup_deadline
-        };
+        let attempt_deadline = busy_deadline.unwrap_or(startup_deadline);
         if now >= attempt_deadline {
-            if endpoint_seen {
+            if busy_deadline.is_some() {
                 return Err(EngineError::Busy("local busy wait budget elapsed".into()));
             }
             return Err(EngineError::Core(CoreError::local_discovery_timeout(
                 "local endpoint did not appear before the startup deadline",
             )));
         }
-        match client.connect(peer, service, attempt_deadline).await {
+        let connect_result = match expected_peer {
+            Some(expected) => {
+                client
+                    .connect_pinned(peer, service, attempt_deadline, expected)
+                    .await
+            }
+            None => client.connect(peer, service, attempt_deadline).await,
+        };
+        match connect_result {
             Ok(session) => return Ok(session),
             Err(LocalError::Busy { retry_after_ms }) => {
-                endpoint_seen = true;
-                if wait_ms == 0 || tokio::time::Instant::now() >= busy_deadline {
+                let deadline = *busy_deadline.get_or_insert_with(|| {
+                    tokio::time::Instant::now() + Duration::from_millis(wait_ms)
+                });
+                if wait_ms == 0 || tokio::time::Instant::now() >= deadline {
                     return Err(EngineError::Busy(format!(
                         "local listener is busy; retry after {retry_after_ms} ms"
                     )));
                 }
                 let delay = Duration::from_millis(retry_after_ms.max(1))
-                    .min(busy_deadline.saturating_duration_since(tokio::time::Instant::now()));
+                    .min(deadline.saturating_duration_since(tokio::time::Instant::now()));
                 if delay.is_zero() {
                     return Err(EngineError::Busy("local busy wait budget elapsed".into()));
                 }
                 tokio::time::sleep(delay).await;
             }
-            Err(LocalError::Timeout("startup")) if endpoint_seen => {
+            Err(LocalError::Timeout("startup")) if busy_deadline.is_some() => {
                 return Err(EngineError::Busy("local busy wait budget elapsed".into()));
             }
             Err(error) => return Err(map_local_error(error, "connect")),
@@ -2350,6 +2442,23 @@ fn check_mdns_generation(
     if session_instance != offer_instance {
         return Err(EngineError::Negotiation(
             "mDNS listener generation changed after discovery; retry discovery".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn check_mdns_identity(
+    session_instance: &mxcat_protocol::InstanceId,
+    offer_instance: &mxcat_protocol::InstanceId,
+    session_peer: &mxcat_local::VerifiedPeer,
+    discovered_peer: &mxcat_local::VerifiedPeer,
+) -> Result<(), EngineError> {
+    check_mdns_generation(session_instance, offer_instance)?;
+    if session_peer.fingerprint != discovered_peer.fingerprint
+        || session_peer.name != discovered_peer.name
+    {
+        return Err(EngineError::Negotiation(
+            "mDNS listener certificate changed after discovery; retry discovery".into(),
         ));
     }
     Ok(())
@@ -2420,6 +2529,7 @@ async fn run_connector_job(
                 &proto_service,
                 startup_deadline,
                 base.wait_ms,
+                None,
             )
             .await?
         }
@@ -2444,11 +2554,15 @@ async fn run_connector_job(
                     &proto_service,
                     handshake_deadline,
                     base.wait_ms,
+                    Some(&found.peer),
                 )
                 .await?;
-                if let Err(error) =
-                    check_mdns_generation(session.instance_id(), &found.offer.instance)
-                {
+                if let Err(error) = check_mdns_identity(
+                    session.instance_id(),
+                    &found.offer.instance,
+                    session.peer(),
+                    &found.peer,
+                ) {
                     let _ = session.close().await;
                     return Err(error);
                 }
@@ -2817,6 +2931,53 @@ mod tests {
         let error = check_mdns_generation(&first, &second).expect_err("stale generation");
         assert_eq!(error.to_ipc_error().code, "NEGOTIATION_FAILED");
         assert!(error.to_ipc_error().message.contains("generation changed"));
+    }
+
+    #[test]
+    fn mdns_lab_subnet_must_contain_signal_interface_address() {
+        let interface_ip = Ipv4Addr::new(10, 77, 1, 2);
+        assert!(validate_mdns_signal_subnet(interface_ip, None).is_ok());
+        let inside = core::SourcePrefix::parse("10.77.0.0/16").expect("inside prefix");
+        assert!(validate_mdns_signal_subnet(interface_ip, Some(inside)).is_ok());
+        let outside = core::SourcePrefix::parse("10.99.0.0/24").expect("outside prefix");
+        let error = validate_mdns_signal_subnet(interface_ip, Some(outside))
+            .expect_err("outside lab subnet must be rejected");
+        let ipc = error.to_ipc_error();
+        assert_eq!(ipc.code, "LOCAL_POLICY_UNSUPPORTED");
+        assert!(ipc.message.contains("does not contain"));
+    }
+
+    #[test]
+    fn mdns_identity_change_is_rejected_before_session_use() {
+        let first = mxcat_protocol::InstanceId::new(&"1".repeat(32)).expect("instance");
+        let second = mxcat_protocol::InstanceId::new(&"2".repeat(32)).expect("instance");
+        let discovered = mxcat_local::VerifiedPeer {
+            name: "listener.mxcat.test".to_owned(),
+            fingerprint: mxcat_local::Fingerprint::from_bytes([1u8; 32]),
+        };
+        let same = discovered.clone();
+        assert!(check_mdns_identity(&first, &first, &same, &discovered).is_ok());
+
+        let other_key = mxcat_local::VerifiedPeer {
+            name: "listener.mxcat.test".to_owned(),
+            fingerprint: mxcat_local::Fingerprint::from_bytes([2u8; 32]),
+        };
+        let error = check_mdns_identity(&first, &first, &other_key, &discovered)
+            .expect_err("different certificate fingerprint must be rejected");
+        assert_eq!(error.to_ipc_error().code, "NEGOTIATION_FAILED");
+        assert!(error.to_ipc_error().message.contains("certificate changed"));
+
+        let other_name = mxcat_local::VerifiedPeer {
+            name: "other.mxcat.test".to_owned(),
+            fingerprint: discovered.fingerprint,
+        };
+        let error = check_mdns_identity(&first, &first, &other_name, &discovered)
+            .expect_err("different peer name must be rejected");
+        assert_eq!(error.to_ipc_error().code, "NEGOTIATION_FAILED");
+
+        let stale = check_mdns_identity(&second, &first, &discovered, &discovered)
+            .expect_err("stale generation must be rejected");
+        assert_eq!(stale.to_ipc_error().code, "NEGOTIATION_FAILED");
     }
 
     #[test]

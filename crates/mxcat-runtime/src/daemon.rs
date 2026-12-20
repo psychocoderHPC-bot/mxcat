@@ -57,6 +57,9 @@ pub const SYSTEMD_USER_UNIT_HINT: &str = "[Unit]\nDescription=mxcat profile daem
 const LISTENER_JOB_PREFIX: &str = "l";
 /// Default job ID prefix for connectors.
 const CONNECTOR_JOB_PREFIX: &str = "c";
+/// Bounded graceful cleanup window for a cancelled local job before its
+/// future (and drop guards) are released.
+const LOCAL_JOB_CANCEL_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Boxed future used by the generic engine boundary.
 pub type EngineFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -1554,7 +1557,17 @@ impl DaemonHandler {
             let mut future =
                 engine.start_local_job(&engine_ctx, job_ctx, spec, cancel.clone(), events);
             let outcome = tokio::select! {
-                _ = cancel.cancelled() => None,
+                _ = cancel.cancelled() => {
+                    // Give the local job a bounded window to observe
+                    // cancellation and clean up (sessions, listeners, mDNS)
+                    // before its future and drop guards are released.
+                    let _ = tokio::time::timeout(
+                        LOCAL_JOB_CANCEL_CLEANUP_TIMEOUT,
+                        &mut future,
+                    )
+                    .await;
+                    None
+                }
                 result = &mut future => Some(result),
             };
             drop(future);
