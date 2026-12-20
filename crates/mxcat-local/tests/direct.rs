@@ -1180,3 +1180,100 @@ async fn client_rejects_unbound_reserve_busy_and_reject_responses() {
     assert!(matches!(err, LocalError::UnexpectedEnvelope(_)), "{err:?}");
     let _ = timeout(Duration::from_secs(1), server).await;
 }
+
+#[tokio::test]
+async fn pinned_connect_rejects_same_san_replayed_instance_with_different_key() {
+    let lab = Lab::new();
+    let listener = DirectListener::bind(config(&lab, ServiceMode::Exclusive))
+        .await
+        .unwrap();
+    let address = listener.local_addr();
+    let client = DirectClient::from_identity_dir(&lab.connector_dir).unwrap();
+    let (offer, expected_peer) = client
+        .discover_with_peer(address, &service("foo"), deadline(2000))
+        .await
+        .unwrap();
+    listener.shutdown().await;
+
+    let evil_dir = lab.root.join("evil-listener");
+    lab.ca.write_identity(
+        &evil_dir,
+        &lab.listener_san,
+        &[ExtendedKeyUsagePurpose::ServerAuth],
+        &[&lab.connector_san],
+        Validity::Valid,
+    );
+    let evil_identity = mxcat_local::Identity::load(&evil_dir).unwrap();
+    assert_ne!(evil_identity.fingerprint(), expected_peer.fingerprint);
+    let acceptor = mxcat_local::tls::build_server_tls(&evil_identity).unwrap();
+    let names = vec![lab.connector_san.clone()];
+    let raw = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let evil_addr = raw.local_addr().unwrap();
+    let expected_instance = offer.instance.clone();
+    let replay_instance = offer.instance.clone();
+    let service_name = service("foo");
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok(Ok((tcp, _))) = timeout(Duration::from_secs(3), raw.accept()).await else {
+                break;
+            };
+            let Ok(Ok((mut stream, _peer))) = timeout(
+                Duration::from_secs(2),
+                mxcat_local::tls::accept_tls(&acceptor, tcp, &names),
+            )
+            .await
+            else {
+                continue;
+            };
+            // The pinned connection must reject the certificate before sending
+            // any service name.
+            let Ok(payload) = mxcat_local::read_frame(&mut stream).await else {
+                continue;
+            };
+            let discover = mxcat_local::decode_envelope(&payload).unwrap();
+            assert_eq!(discover.kind, EnvelopeKind::Discover);
+            let mut offer_env = Envelope::new(EnvelopeKind::Offer, service_name.clone()).unwrap();
+            offer_env.request_id = Some(RequestId::from(discover.id.clone()));
+            offer_env.instance = Some(replay_instance.clone());
+            offer_env.port = Some(Port::new(18080).unwrap());
+            offer_env.mode = Some(ServiceMode::Exclusive);
+            offer_env.availability = Some(Availability::Available);
+            let bytes = mxcat_local::encode_envelope(&offer_env).unwrap();
+            mxcat_local::write_frame(&mut stream, &bytes).await.unwrap();
+            let payload = mxcat_local::read_frame(&mut stream).await.unwrap();
+            let reserve = mxcat_local::decode_envelope(&payload).unwrap();
+            assert_eq!(reserve.kind, EnvelopeKind::Reserve);
+            let mut grant = Envelope::new(EnvelopeKind::Grant, service_name.clone()).unwrap();
+            grant.request_id = Some(RequestId::from(reserve.id.clone()));
+            grant.instance = Some(replay_instance.clone());
+            grant.attempt = reserve.attempt.clone();
+            grant.session = Some(fresh_session_id().unwrap());
+            grant.auth_method = Some(mxcat_local::LocalAuthMethod::CertificateV1);
+            grant.handshake_limit_ms = Some(mxcat_protocol::DurationMs::from_millis(30_000));
+            grant.heartbeat_ms = Some(mxcat_protocol::DurationMs::from_millis(20_000));
+            grant.lease_timeout_ms = Some(mxcat_protocol::DurationMs::from_millis(120_000));
+            let bytes = mxcat_local::encode_envelope(&grant).unwrap();
+            mxcat_local::write_frame(&mut stream, &bytes).await.unwrap();
+        }
+    });
+
+    // Without pinning, a trusted certificate with the same SAN that replays the
+    // discovered instance is accepted.
+    let plain = client
+        .connect(evil_addr, &service("foo"), deadline(2000))
+        .await
+        .expect("unpinned replay connection");
+    assert_eq!(plain.instance_id(), &expected_instance);
+    assert_eq!(plain.peer().fingerprint, evil_identity.fingerprint());
+    drop(plain);
+
+    // Pinning to the probed certificate rejects the replayed instance.
+    let pinned = client
+        .connect_pinned(evil_addr, &service("foo"), deadline(2000), &expected_peer)
+        .await;
+    assert!(
+        matches!(pinned, Err(LocalError::PeerRejected(_))),
+        "pinned connect must reject a different key: {pinned:?}"
+    );
+    let _ = timeout(Duration::from_secs(3), server).await;
+}

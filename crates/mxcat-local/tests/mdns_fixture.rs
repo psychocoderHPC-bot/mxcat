@@ -3,12 +3,15 @@
 
 #![cfg(all(feature = "mdns", target_os = "linux"))]
 
+mod common;
+
 use std::net::{Ipv4Addr, SocketAddr};
+use std::time::Duration;
 
 use mxcat_local::mdns::{
-    DiscoveryCollector, MdnsAdvertiser, MdnsAnnouncement, MdnsBrowser, MdnsError, MdnsIpv4Subnet,
-    MdnsMatch, SERVICE_TYPE, TXT_VERSION_KEY, TXT_VERSION_VALUE, build_service_info,
-    parse_candidates, select_single_trusted,
+    DiscoveryCollector, MdnsAdvertiser, MdnsAnnouncement, MdnsBrowser, MdnsDiscoveryConfig,
+    MdnsError, MdnsIpv4Subnet, MdnsMatch, SERVICE_TYPE, TXT_VERSION_KEY, TXT_VERSION_VALUE,
+    build_service_info, discover_mdns_scoped, parse_candidates, select_single_trusted,
 };
 use mxcat_local::{DiscoveryOffer, Fingerprint, VerifiedPeer};
 use mxcat_protocol::{Availability, InstanceId, Port, ServiceMode, ServiceName};
@@ -316,5 +319,140 @@ fn collector_filters_outside_lab_subnet_before_candidate_accounting() {
             .push_announcement(&outside_again)
             .unwrap()
             .is_empty()
+    );
+}
+
+#[test]
+fn collector_candidate_overflow_does_not_mutate_seen_or_total() {
+    let mut collector = DiscoveryCollector::new(None, None, 2);
+    let first = announcement(
+        "mxcat-first._mxcat._tcp.local.",
+        "first-host.local.",
+        19000,
+        Some("1"),
+        &[Ipv4Addr::new(10, 0, 0, 2)],
+    );
+    assert_eq!(collector.push_announcement(&first).unwrap().len(), 1);
+    assert_eq!(collector.total(), 1);
+
+    // At cap-1, two fresh addresses must reject the whole batch without
+    // inserting either endpoint or advancing the total.
+    let overflow = announcement(
+        "mxcat-overflow._mxcat._tcp.local.",
+        "overflow-host.local.",
+        19000,
+        Some("1"),
+        &[Ipv4Addr::new(10, 0, 0, 3), Ipv4Addr::new(10, 0, 0, 4)],
+    );
+    assert_eq!(
+        collector.push_announcement(&overflow),
+        Err(MdnsError::CandidateLimitExceeded)
+    );
+    assert_eq!(collector.total(), 1);
+
+    // The rejected endpoints were not marked seen: the first one still fits
+    // and is returned as fresh in a later announcement.
+    let second = announcement(
+        "mxcat-second._mxcat._tcp.local.",
+        "second-host.local.",
+        19000,
+        Some("1"),
+        &[Ipv4Addr::new(10, 0, 0, 3)],
+    );
+    let fresh = collector.push_announcement(&second).unwrap();
+    assert_eq!(fresh.len(), 1);
+    assert_eq!(fresh[0].endpoint, SocketAddr::from(([10, 0, 0, 3], 19000)));
+    assert_eq!(collector.total(), 2);
+
+    // Duplicate endpoints still dedupe without a limit error at capacity.
+    let duplicate = announcement(
+        "mxcat-third._mxcat._tcp.local.",
+        "third-host.local.",
+        19000,
+        Some("1"),
+        &[Ipv4Addr::new(10, 0, 0, 2)],
+    );
+    assert!(collector.push_announcement(&duplicate).unwrap().is_empty());
+    assert_eq!(collector.total(), 2);
+}
+
+fn eligible_mdns_interface() -> Option<String> {
+    let mut interfaces: Vec<String> = std::fs::read_dir("/sys/class/net")
+        .ok()?
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect();
+    interfaces.sort();
+    interfaces
+        .into_iter()
+        .find(|name| mxcat_local::interface_ipv4(name).is_ok())
+}
+
+fn live_thread_count() -> Option<usize> {
+    std::fs::read_dir("/proc/self/task")
+        .ok()
+        .map(|entries| entries.count())
+}
+
+#[test]
+fn browser_and_advertiser_drop_shut_down_daemon_repeatedly() {
+    let Some(interface) = eligible_mdns_interface() else {
+        return;
+    };
+    let Ok(probe) = MdnsBrowser::start(&interface) else {
+        // mDNS sockets are unavailable in this environment.
+        return;
+    };
+    drop(probe);
+    std::thread::sleep(Duration::from_millis(50));
+    let Some(baseline) = live_thread_count() else {
+        return;
+    };
+    let port = Port::new(19000).unwrap();
+    for _ in 0..3 {
+        let browser = MdnsBrowser::start(&interface).expect("restart mDNS browser");
+        drop(browser);
+        let advertiser = MdnsAdvertiser::start(&interface, port).expect("start advertiser");
+        drop(advertiser);
+    }
+    std::thread::sleep(Duration::from_millis(150));
+    let after = live_thread_count().unwrap_or(baseline);
+    assert!(
+        after <= baseline + 2,
+        "mDNS daemon threads leaked after repeated drop: before={baseline} after={after}"
+    );
+}
+
+#[tokio::test]
+async fn cancelled_discovery_future_shuts_down_browser_daemon() {
+    let Some(interface) = eligible_mdns_interface() else {
+        return;
+    };
+    let Ok(probe) = MdnsBrowser::start(&interface) else {
+        return;
+    };
+    drop(probe);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let Some(baseline) = live_thread_count() else {
+        return;
+    };
+    let lab = common::Lab::new();
+    let config = MdnsDiscoveryConfig::new(
+        &interface,
+        &lab.connector_dir,
+        ServiceName::new("foo").unwrap(),
+        tokio::time::Instant::now() + Duration::from_secs(30),
+    );
+    let task = tokio::spawn(async move {
+        let _ = discover_mdns_scoped(&config, None).await;
+    });
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    task.abort();
+    let _ = task.await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let after = live_thread_count().unwrap_or(baseline);
+    assert!(
+        after <= baseline + 2,
+        "cancelled mDNS discovery leaked daemon threads: before={baseline} after={after}"
     );
 }
