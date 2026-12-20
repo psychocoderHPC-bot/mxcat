@@ -11,47 +11,46 @@ mxcat uses Matrix-signaled authenticated WebRTC (DTLS DataChannels), with option
 
 Prerequisites: Linux at both ends, Rust stable (workspace MSRV 1.96), a C/C++ compiler, CMake, `pkg-config`, and `perl`; SQLite is built from the bundled source through `cc`. The optional local HTTP fixture also requires Python 3. You also need a Matrix account whose homeserver supports OAuth device authorization or browser PKCE in `auth_metadata` plus device verification, and an existing verified Element session for SAS verification. See [dependencies](docs/dependencies.md) and [getting started](docs/getting-started.md).
 
-**Build once on each machine:**
+**Install once on each machine:**
 
 ```bash
 git clone https://github.com/psychocoderHPC-bot/mxcat.git
 cd mxcat
-cargo build --release --locked -p mxcat-cli --bin mxcat
+cargo install --path crates/mxcat-cli --locked
 ```
+
+Cargo installs `mxcat` to `$CARGO_HOME/bin` (default `~/.cargo/bin`), `$CARGO_INSTALL_ROOT/bin`, or `DIR/bin` with `--root DIR`; keep that directory on `PATH`. There is no crates.io package or prebuilt release, so install from the checkout. Optional features: add `--features totp-v1`, `--features local-signaling`, or `--features "totp-v1 local-signaling"` (or `--all-features`); see [Requirements and installation](#requirements-and-installation).
 
 **One-time setup on both machines (same Matrix account; each profile is a separate Matrix device):** run `login`, `verify`, and `devices` for each profile, then approve the peer's verified device ID with `trust`. `mxcat verify` starts outgoing SAS only: accept the request in Element, compare the symbols, and confirm. Element-initiated verification is not accepted. `trust` requires a Matrix-verified peer device and fails with `TRUST_REQUIRED` for unknown or unverified devices; it rejects the current device with `INVALID_REQUEST`. Use the Element session Device ID from Device overview for `ELEMENT_DEVICE_ID`, not the peer mxcat device ID.
 
 ```bash
 # terok machine: login, verify, and list devices
-./target/release/mxcat --profile terok login --user YOUR_MATRIX_ID
-./target/release/mxcat --profile terok verify --device ELEMENT_DEVICE_ID
-./target/release/mxcat --profile terok devices
-
+mxcat --profile terok login --user YOUR_MATRIX_ID
+mxcat --profile terok verify --device ELEMENT_DEVICE_ID
+mxcat --profile terok devices
 # remote machine: login, verify, and list devices
-./target/release/mxcat --profile remote login --user YOUR_MATRIX_ID
-./target/release/mxcat --profile remote verify --device ELEMENT_DEVICE_ID
-./target/release/mxcat --profile remote devices
-
+mxcat --profile remote login --user YOUR_MATRIX_ID
+mxcat --profile remote verify --device ELEMENT_DEVICE_ID
+mxcat --profile remote devices
 # each machine approves the peer's verified device ID
-./target/release/mxcat --profile terok trust --device REMOTE_DEVICE_ID
-./target/release/mxcat --profile remote trust --device TEROK_DEVICE_ID
+mxcat --profile terok trust --device REMOTE_DEVICE_ID
+mxcat --profile remote trust --device TEROK_DEVICE_ID
 ```
 
 **Forward raw TCP over the Matrix relay** (`--turn matrix` on both sides; `-p PORT` is shorthand for loopback `--target`/`--bind`):
 
 ```bash
 # A: terok service listener -> remote connector; test on the remote machine
-./target/release/mxcat --profile terok listen web --target 127.0.0.1:8080 --turn matrix
-./target/release/mxcat --profile remote connect web --bind 127.0.0.1:18080 --turn matrix
+mxcat --profile terok listen web --target 127.0.0.1:8080 --turn matrix
+mxcat --profile remote connect web --bind 127.0.0.1:18080 --turn matrix
 curl http://127.0.0.1:18080/
-
 # B: remote service listener -> terok connector; test on the terok machine
-./target/release/mxcat --profile remote listen ssh --target 127.0.0.1:22 --turn matrix
-./target/release/mxcat --profile terok connect ssh --bind 127.0.0.1:18022 --turn matrix
+mxcat --profile remote listen ssh --target 127.0.0.1:22 --turn matrix
+mxcat --profile terok connect ssh --bind 127.0.0.1:18022 --turn matrix
 ssh -p 18022 USER@127.0.0.1
 ```
 
-Use `status` and `stop --name SERVICE` with the matching `--profile`, for example `./target/release/mxcat --profile remote status` and `./target/release/mxcat --profile remote stop --name web`. Add `--relay-only` on both sides to require a relayed path (live `--relay-only` use remains untested). See [getting started](docs/getting-started.md), [Authentication](docs/authentication.md), [Networking](docs/networking.md), [testing](docs/testing.md), and the [CLI reference](docs/cli.md) for details, troubleshooting, and every command and option.
+Use `status` and `stop --name SERVICE` with the matching `--profile`, for example `mxcat --profile remote status` and `mxcat --profile remote stop --name web`. Add `--relay-only` on both sides to require a relayed path (live `--relay-only` use remains untested). See [getting started](docs/getting-started.md), [Authentication](docs/authentication.md), [Networking](docs/networking.md), [testing](docs/testing.md), and the [CLI reference](docs/cli.md) for details, troubleshooting, and every command and option.
 
 ## What mxcat provides
 
@@ -60,7 +59,7 @@ Use `status` and `stop --name SERVICE` with the matching `--profile`, for exampl
 - **Optional TURN relay.** `--turn matrix` uses authenticated homeserver-provided TURN credentials with pre-expiry refresh; `--relay-only` fails closed if a relayed path cannot be verified. Use `--turn matrix` on both peers when direct UDP fails.
 - **Optional local signaling.** The default-off `local-signaling` Cargo feature adds explicit `--signaling direct` and `--signaling mdns` modes with disposable mTLS identities, bounded direct frames, and host-only ICE. Matrix remains the default. See [Local signaling](docs/local-signaling.md).
 - **Optional TOTP.** The default-off `totp-v1` Cargo feature adds listener-side TOTP profiles, sticky service policy, and feature-gated CLI enrollment and challenge flows. Default builds use only `device-v1` and reject TOTP requests and flags. See [Optional TOTP](docs/2fa.md).
-- **Current scope.** Linux v1 at both endpoints. Optional TOTP is feature-gated and Android is a future milestone with no app or APK. There is no published GitHub release binary yet; build from source.
+- **Current scope.** Linux v1 at both endpoints. Optional TOTP is feature-gated and Android is a future milestone with no app or APK. There is no published GitHub release binary yet; install from source.
 
 ## Requirements and installation
 
@@ -70,16 +69,31 @@ Use `status` and `stop --name SERVICE` with the matching `--profile`, for exampl
 - A Matrix account on a homeserver that advertises OAuth device authorization or browser PKCE in `auth_metadata` and supports device verification. A working account does not authorize exposing a service; the network owner must permit the service and the selected STUN or TURN provider.
 - One independent Matrix device session per mxcat installation. Do not copy a session token or crypto store between machines.
 
-Build from source:
+Install from a checkout with Cargo. No crates.io package or prebuilt release binary exists yet.
 
 ```bash
 git clone https://github.com/psychocoderHPC-bot/mxcat.git
 cd mxcat
-cargo build --release --locked -p mxcat-cli --bin mxcat
-./target/release/mxcat --help
+cargo install --path crates/mxcat-cli --locked
+mxcat --help
 ```
 
-Installation is a copy of `target/release/mxcat` into a directory on your `PATH`, or invocation by path. The default build enables the production Matrix SDK and WebRTC backends through `mxcat-runtime` default features. No prebuilt release binaries, system packages, or crates.io publication exist. Local signaling and TOTP require separate non-default Cargo features.
+Cargo installs `mxcat` to `$CARGO_HOME/bin/mxcat` (default `~/.cargo/bin/mxcat`), `$CARGO_INSTALL_ROOT/bin/mxcat` when `CARGO_INSTALL_ROOT` is set, or `DIR/bin/mxcat` with `--root DIR`. Ensure that directory is on `PATH`. Remove the binary with `cargo uninstall mxcat-cli`. The default `mxcat-cli` feature set is empty and keeps the production Matrix SDK and WebRTC backends enabled through `mxcat-runtime`; install optional features explicitly:
+
+```bash
+cargo install --path crates/mxcat-cli --locked --features totp-v1
+cargo install --path crates/mxcat-cli --locked --features local-signaling
+cargo install --path crates/mxcat-cli --locked --features "totp-v1 local-signaling"
+# or: cargo install --path crates/mxcat-cli --locked --all-features
+```
+
+For contributors and packagers, a release build from the checkout remains available:
+
+```bash
+cargo build --release --locked -p mxcat-cli --bin mxcat
+```
+
+The build writes `target/release/mxcat`; invoke that path directly or copy it onto `PATH`. This in-tree build is separate from `cargo install`. No prebuilt release binaries, system packages, or crates.io publication exist. Local signaling and TOTP require their non-default Cargo features.
 
 ## Device verification and peer approval
 
