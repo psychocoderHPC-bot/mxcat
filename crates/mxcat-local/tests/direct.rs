@@ -20,6 +20,7 @@ use mxcat_protocol::{
     RefusalReason, RequestId, SdpText, ServiceMode, ServiceName,
 };
 use rcgen::ExtendedKeyUsagePurpose;
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Barrier;
 use tokio::time::{Instant, sleep, timeout};
@@ -767,6 +768,16 @@ async fn wrong_alpn_is_rejected_before_any_envelope() {
     listener.shutdown().await;
 }
 
+async fn raw_tls_stream(lab: &Lab, address: SocketAddr) -> tokio_rustls::TlsStream<TcpStream> {
+    let identity = mxcat_local::Identity::load(&lab.connector_dir).unwrap();
+    let (connector, server_name, expected) = mxcat_local::tls::build_client_tls(&identity).unwrap();
+    let tcp = TcpStream::connect(address).await.unwrap();
+    let (stream, _peer) = mxcat_local::tls::connect_tls(&connector, &server_name, &expected, tcp)
+        .await
+        .unwrap();
+    stream
+}
+
 async fn raw_tls_client(lab: &Lab, address: SocketAddr) -> SignalChannel {
     let identity = mxcat_local::Identity::load(&lab.connector_dir).unwrap();
     let (connector, server_name, expected) = mxcat_local::tls::build_client_tls(&identity).unwrap();
@@ -1276,4 +1287,218 @@ async fn pinned_connect_rejects_same_san_replayed_instance_with_different_key() 
         "pinned connect must reject a different key: {pinned:?}"
     );
     let _ = timeout(Duration::from_secs(3), server).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn active_session_recv_survives_split_frame_across_stats_tick() {
+    let lab = Lab::new();
+    let mut listener = DirectListener::bind(config(&lab, ServiceMode::Exclusive))
+        .await
+        .unwrap();
+    let address = listener.local_addr();
+    let mut stream = raw_tls_stream(&lab, address).await;
+
+    let svc = service("foo");
+    let discover = Envelope::discover(svc.clone()).unwrap();
+    let discover_bytes = mxcat_local::encode_envelope(&discover).unwrap();
+    mxcat_local::write_frame(&mut stream, &discover_bytes)
+        .await
+        .unwrap();
+    let offer_payload = mxcat_local::read_frame(&mut stream).await.unwrap();
+    let offer = mxcat_local::decode_envelope(&offer_payload).unwrap();
+    assert_eq!(offer.kind, EnvelopeKind::Offer);
+    let mut reserve = Envelope::new(EnvelopeKind::Reserve, svc.clone()).unwrap();
+    reserve.request_id = Some(RequestId::from(offer.id.clone()));
+    reserve.instance = offer.instance.clone();
+    reserve.attempt = Some(mxcat_local::fresh_attempt_id().unwrap());
+    let reserve_bytes = mxcat_local::encode_envelope(&reserve).unwrap();
+    mxcat_local::write_frame(&mut stream, &reserve_bytes)
+        .await
+        .unwrap();
+    let grant_payload = mxcat_local::read_frame(&mut stream).await.unwrap();
+    let grant = mxcat_local::decode_envelope(&grant_payload).unwrap();
+    assert_eq!(grant.kind, EnvelopeKind::Grant);
+
+    let mut listener_session = accept_session(&mut listener).await;
+    let first = rtc_offer(&listener_session);
+    let first_payload = mxcat_local::encode_envelope(&first).unwrap();
+    let mut frame = Vec::with_capacity(4 + first_payload.len());
+    frame.extend_from_slice(&(u32::try_from(first_payload.len()).unwrap()).to_be_bytes());
+    frame.extend_from_slice(&first_payload);
+    let (prefix, body) = frame.split_at(4);
+    let prefix = prefix.to_vec();
+    let body = body.to_vec();
+
+    let second = ice_message(&listener_session, EnvelopeKind::IceDone, 1);
+    let second_payload = mxcat_local::encode_envelope(&second).unwrap();
+    let writer = tokio::spawn(async move {
+        stream.write_all(&prefix).await.unwrap();
+        stream.flush().await.unwrap();
+        sleep(Duration::from_millis(150)).await;
+        stream.write_all(&body).await.unwrap();
+        stream.flush().await.unwrap();
+        mxcat_local::write_frame(&mut stream, &second_payload)
+            .await
+            .unwrap();
+        stream
+    });
+
+    let mut next_tick = Instant::now() + Duration::from_millis(40);
+    let mut ticks = 0u32;
+    let received = loop {
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(next_tick) => {
+                next_tick += Duration::from_millis(40);
+                ticks += 1;
+                assert!(ticks < 100, "split frame did not complete");
+            }
+            result = listener_session.recv() => break result.unwrap(),
+        }
+    };
+    assert_eq!(received.kind, EnvelopeKind::RtcOffer);
+    assert!(ticks >= 1, "stats tick must have raced the partial frame");
+    let next = listener_session.recv().await.unwrap();
+    assert_eq!(next.kind, EnvelopeKind::IceDone);
+    assert!(!listener_session.is_closed());
+    assert_eq!(listener.status().active_sessions, 1);
+
+    let mut stream = timeout(Duration::from_secs(2), writer)
+        .await
+        .expect("writer completion")
+        .unwrap();
+    let answer = rtc_answer(&listener_session);
+    listener_session.send(&answer).await.unwrap();
+    let answer_payload = mxcat_local::read_frame(&mut stream).await.unwrap();
+    let answer = mxcat_local::decode_envelope(&answer_payload).unwrap();
+    assert_eq!(answer.kind, EnvelopeKind::RtcAnswer);
+    assert_eq!(listener.status().active_sessions, 1);
+    let _ = listener_session.close().await;
+    listener.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blocked_peer_close_is_bounded_and_releases_capacity() {
+    let lab = Lab::new();
+    let mut listener = DirectListener::bind(config(&lab, ServiceMode::Exclusive))
+        .await
+        .unwrap();
+    let address = listener.local_addr();
+    let client = DirectClient::from_identity_dir(&lab.connector_dir).unwrap();
+    let _client_session = client
+        .connect(address, &service("foo"), deadline(2000))
+        .await
+        .unwrap();
+    let mut listener_session = accept_session(&mut listener).await;
+    assert_eq!(listener.status().active_sessions, 1);
+
+    let sdp_text = format!("v=0\r\n{}", "a=x\r\n".repeat(1700));
+    let sdp = SdpText::new(sdp_text).unwrap();
+    let fill_started = Instant::now();
+    let mut blocked = false;
+    while fill_started.elapsed() < Duration::from_secs(10) {
+        let mut answer = Envelope::new(EnvelopeKind::RtcAnswer, service("foo")).unwrap();
+        answer.session = Some(listener_session.session_id().clone());
+        answer.attempt = Some(listener_session.attempt_id().clone());
+        answer.dtls_fingerprints = Some(vec![fingerprint()]);
+        answer.sdp = Some(sdp.clone());
+        match timeout(Duration::from_millis(100), listener_session.send(&answer)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => panic!("unexpected send error while filling peer window: {err:?}"),
+            Err(_) => {
+                blocked = true;
+                break;
+            }
+        }
+    }
+    assert!(blocked, "peer connection window did not fill");
+
+    let started = Instant::now();
+    let result = timeout(Duration::from_secs(2), listener_session.close())
+        .await
+        .expect("close must return within the configured bound");
+    assert!(
+        matches!(
+            result,
+            Err(LocalError::Timeout(_)) | Err(LocalError::ConnectionClosed)
+        ),
+        "close envelope should fail boundedly: {result:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "close took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(listener.status().active_sessions, 0);
+    listener.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revocation_closes_idle_tls_pre_grant_and_frees_connection_capacity() {
+    let lab = Lab::new();
+    let mut cfg = config(&lab, ServiceMode::Exclusive);
+    cfg.max_sessions = 1;
+    cfg.handshake_limit_ms = 30_000;
+    let mut listener = DirectListener::bind(cfg).await.unwrap();
+    let address = listener.local_addr();
+    let mut idle = raw_tls_client(&lab, address).await;
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if listener.status().pending_handshakes == 0 {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("TLS handshake completion");
+    assert_eq!(listener.status().active_sessions, 0);
+
+    let identity = mxcat_local::Identity::load(&lab.connector_dir).unwrap();
+    let (connector, server_name, expected) = mxcat_local::tls::build_client_tls(&identity).unwrap();
+    let tcp = TcpStream::connect(address).await.unwrap();
+    let second = timeout(
+        Duration::from_secs(2),
+        mxcat_local::tls::connect_tls(&connector, &server_name, &expected, tcp),
+    )
+    .await
+    .expect("second TLS attempt must not hang");
+    assert!(
+        second.is_err(),
+        "idle pre-grant connection must hold the slot"
+    );
+    assert!(listener.status().pending_handshake_rejections >= 1);
+
+    let started = Instant::now();
+    listener.revoke(lab.connector_fingerprint);
+    let closed = timeout(Duration::from_secs(1), idle.recv())
+        .await
+        .expect("revoked idle connection must close promptly");
+    assert!(closed.is_err());
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "revocation wake took {:?}",
+        started.elapsed()
+    );
+
+    let other_dir = lab.root.join("connector-2");
+    lab.ca.write_identity(
+        &other_dir,
+        &lab.connector_san,
+        &[ExtendedKeyUsagePurpose::ClientAuth],
+        &[&lab.listener_san],
+        Validity::Valid,
+    );
+    let valid = DirectClient::from_identity_dir(&other_dir).unwrap();
+    let session = timeout(
+        Duration::from_secs(2),
+        valid.connect(address, &service("foo"), deadline(2000)),
+    )
+    .await
+    .expect("new valid connector after revocation")
+    .unwrap();
+    let mut listener_session = accept_session(&mut listener).await;
+    session.close().await.unwrap();
+    let _ = listener_session.recv().await.unwrap();
+    listener.shutdown().await;
 }

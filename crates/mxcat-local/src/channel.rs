@@ -3,13 +3,15 @@
 
 //! Authenticated direct signaling stream with bounded JSON envelopes.
 
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsStream;
 
 use crate::envelope::Envelope;
-use crate::error::{LocalError, LocalResult};
-use crate::frame::{decode_envelope, encode_envelope, read_frame, write_frame};
+use crate::error::{FrameError, LocalError, LocalResult};
+use crate::frame::{
+    LENGTH_PREFIX_BYTES, decode_envelope, encode_envelope, validate_length_prefix, write_frame,
+};
 use crate::identity::VerifiedPeer;
 use crate::tls::export_channel_binding;
 
@@ -18,6 +20,8 @@ pub struct SignalChannel {
     stream: TlsStream<TcpStream>,
     peer: VerifiedPeer,
     channel_binding: [u8; 32],
+    /// Decoded stream bytes retained across cancelled `recv` futures.
+    read_buf: Vec<u8>,
 }
 
 impl std::fmt::Debug for SignalChannel {
@@ -36,6 +40,7 @@ impl SignalChannel {
             stream,
             peer,
             channel_binding,
+            read_buf: Vec::new(),
         })
     }
 
@@ -57,9 +62,34 @@ impl SignalChannel {
     }
 
     /// Receive and validate one envelope frame.
+    ///
+    /// Partial frame bytes are retained in a persistent buffer, so dropping
+    /// this future on a `select!` branch that loses a race does not desynchronize
+    /// the stream: the next call resumes decoding the same frame.
     pub async fn recv(&mut self) -> LocalResult<Envelope> {
-        let payload = read_frame(&mut self.stream).await?;
-        decode_envelope(&payload)
+        loop {
+            if self.read_buf.len() >= LENGTH_PREFIX_BYTES {
+                let mut prefix = [0u8; LENGTH_PREFIX_BYTES];
+                prefix.copy_from_slice(&self.read_buf[..LENGTH_PREFIX_BYTES]);
+                let len = validate_length_prefix(prefix)?;
+                let total = LENGTH_PREFIX_BYTES + len;
+                if self.read_buf.len() >= total {
+                    let payload = self.read_buf[LENGTH_PREFIX_BYTES..total].to_vec();
+                    self.read_buf.drain(..total);
+                    return decode_envelope(&payload);
+                }
+            }
+            let mut chunk = [0u8; 4096];
+            let read = self
+                .stream
+                .read(&mut chunk)
+                .await
+                .map_err(|err| LocalError::Frame(FrameError::Io(err.kind())))?;
+            if read == 0 {
+                return Err(LocalError::ConnectionClosed);
+            }
+            self.read_buf.extend_from_slice(&chunk[..read]);
+        }
     }
 
     /// Send TLS close_notify and finish the write side.

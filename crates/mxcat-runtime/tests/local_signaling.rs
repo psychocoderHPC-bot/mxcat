@@ -3091,3 +3091,134 @@ async fn local_listen_and_totp_bind_are_serialized() {
     target_cancel.cancel();
     let _ = target_task.await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn active_session_split_frame_receive_is_cancellation_safe() {
+    use mxcat_local::direct::{DirectListener, ListenerConfig, ServiceConfig};
+
+    let lab = lab::Lab::new();
+    let service = mxcat_protocol::ServiceName::new("foo").expect("service name");
+    let mut listener = DirectListener::bind(ListenerConfig::new(
+        &lab.listener_dir,
+        "127.0.0.1:0".parse().expect("bind addr"),
+        ServiceConfig::new(
+            service.clone(),
+            mxcat_protocol::Port::new(18080).expect("port"),
+            mxcat_protocol::ServiceMode::Exclusive,
+        ),
+    ))
+    .await
+    .expect("direct listener");
+    let address = listener.local_addr();
+
+    let identity = mxcat_local::Identity::load(&lab.connector_dir).expect("connector identity");
+    let (connector, server_name, expected) =
+        mxcat_local::tls::build_client_tls(&identity).expect("client tls");
+    let tcp = TcpStream::connect(address).await.expect("raw connect");
+    let (mut stream, _peer) =
+        mxcat_local::tls::connect_tls(&connector, &server_name, &expected, tcp)
+            .await
+            .expect("raw tls");
+
+    let discover = mxcat_local::Envelope::discover(service.clone()).expect("discover");
+    let discover_bytes = mxcat_local::encode_envelope(&discover).expect("discover bytes");
+    mxcat_local::write_frame(&mut stream, &discover_bytes)
+        .await
+        .expect("discover frame");
+    let offer_payload = mxcat_local::read_frame(&mut stream)
+        .await
+        .expect("offer frame");
+    let offer = mxcat_local::decode_envelope(&offer_payload).expect("offer envelope");
+    let mut reserve =
+        mxcat_local::Envelope::new(mxcat_local::EnvelopeKind::Reserve, service.clone())
+            .expect("reserve envelope");
+    reserve.request_id = Some(mxcat_protocol::RequestId::from(offer.id.clone()));
+    reserve.instance = offer.instance.clone();
+    reserve.attempt = Some(mxcat_local::fresh_attempt_id().expect("attempt"));
+    let reserve_bytes = mxcat_local::encode_envelope(&reserve).expect("reserve bytes");
+    mxcat_local::write_frame(&mut stream, &reserve_bytes)
+        .await
+        .expect("reserve frame");
+    let grant_payload = mxcat_local::read_frame(&mut stream)
+        .await
+        .expect("grant frame");
+    let grant = mxcat_local::decode_envelope(&grant_payload).expect("grant envelope");
+    assert_eq!(grant.kind, mxcat_local::EnvelopeKind::Grant);
+
+    let mut session = tokio::time::timeout(Duration::from_secs(2), listener.accept_session())
+        .await
+        .expect("accept timeout")
+        .expect("accept session");
+
+    let fingerprint = mxcat_protocol::DtlsFingerprint::new(
+        mxcat_protocol::FingerprintAlgorithm::Sha256,
+        &(0..32).map(|_| "AB").collect::<Vec<_>>().join(":"),
+    )
+    .expect("fingerprint");
+    let mut first =
+        mxcat_local::Envelope::new(mxcat_local::EnvelopeKind::RtcOffer, service.clone())
+            .expect("offer envelope");
+    first.session = Some(session.session_id().clone());
+    first.attempt = Some(session.attempt_id().clone());
+    first.dtls_fingerprints = Some(vec![fingerprint]);
+    first.sdp = Some(mxcat_protocol::SdpText::new("v=0\r\ns=mxcat\r\n").expect("sdp"));
+    let first_payload = mxcat_local::encode_envelope(&first).expect("encode first");
+    let mut frame = Vec::with_capacity(4 + first_payload.len());
+    frame.extend_from_slice(&(u32::try_from(first_payload.len()).expect("len")).to_be_bytes());
+    frame.extend_from_slice(&first_payload);
+    let (prefix, body) = frame.split_at(4);
+    let prefix = prefix.to_vec();
+    let body = body.to_vec();
+
+    let mut second =
+        mxcat_local::Envelope::new(mxcat_local::EnvelopeKind::IceDone, service.clone())
+            .expect("ice done envelope");
+    second.session = Some(session.session_id().clone());
+    second.attempt = Some(session.attempt_id().clone());
+    second.ice_generation = Some(mxcat_protocol::IceGeneration::new(1));
+    let second_payload = mxcat_local::encode_envelope(&second).expect("encode second");
+    let writer = tokio::spawn(async move {
+        stream.write_all(&prefix).await.expect("prefix write");
+        stream.flush().await.expect("prefix flush");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        stream.write_all(&body).await.expect("body write");
+        stream.flush().await.expect("body flush");
+        mxcat_local::write_frame(&mut stream, &second_payload)
+            .await
+            .expect("second frame");
+        stream
+    });
+
+    let mut next_tick = tokio::time::Instant::now() + Duration::from_millis(40);
+    let mut ticks = 0u32;
+    let received = loop {
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(next_tick) => {
+                next_tick += Duration::from_millis(40);
+                ticks += 1;
+                assert!(ticks < 100, "split frame did not complete");
+            }
+            result = session.recv() => break result.expect("fragmented offer must parse"),
+        }
+    };
+    assert_eq!(received.kind, mxcat_local::EnvelopeKind::RtcOffer);
+    assert!(ticks >= 1, "40ms stats tick must race the partial frame");
+    let next = session
+        .recv()
+        .await
+        .expect("next envelope after split frame");
+    assert_eq!(next.kind, mxcat_local::EnvelopeKind::IceDone);
+    assert!(
+        !session.is_closed(),
+        "session must stay active after split frame"
+    );
+    assert_eq!(listener.status().active_sessions, 1);
+
+    let _stream = tokio::time::timeout(Duration::from_secs(2), writer)
+        .await
+        .expect("writer completion")
+        .expect("writer task");
+    let _ = session.close().await;
+    listener.shutdown().await;
+}

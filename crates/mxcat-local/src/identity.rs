@@ -18,6 +18,7 @@ use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use sha2::{Digest, Sha256};
 use x509_parser::extensions::GeneralName;
+use zeroize::Zeroizing;
 
 use crate::error::{IdentityError, LocalError, LocalResult};
 
@@ -239,39 +240,24 @@ pub fn verify_peer_certificate(
 }
 
 struct SecretKey {
-    kind: KeyKind,
-    bytes: Vec<u8>,
-}
-
-#[derive(Clone, Copy)]
-enum KeyKind {
-    Pkcs1,
-    Sec1,
-    Pkcs8,
+    key: Zeroizing<PrivateKeyDer<'static>>,
 }
 
 impl SecretKey {
     fn from_pem(pem: &[u8]) -> Result<Self, IdentityError> {
-        let key =
+        let key: PrivateKeyDer<'static> =
             PrivateKeyDer::from_pem_slice(pem).map_err(|_| IdentityError::InvalidPem(KEY_FILE))?;
-        let kind = match &key {
-            PrivateKeyDer::Pkcs1(_) => KeyKind::Pkcs1,
-            PrivateKeyDer::Sec1(_) => KeyKind::Sec1,
-            PrivateKeyDer::Pkcs8(_) => KeyKind::Pkcs8,
+        match &key {
+            PrivateKeyDer::Pkcs1(_) | PrivateKeyDer::Sec1(_) | PrivateKeyDer::Pkcs8(_) => {}
             _ => return Err(IdentityError::UnsupportedKey),
-        };
+        }
         Ok(Self {
-            kind,
-            bytes: key.secret_der().to_vec(),
+            key: Zeroizing::new(key),
         })
     }
 
     fn to_der(&self) -> PrivateKeyDer<'static> {
-        match self.kind {
-            KeyKind::Pkcs1 => rustls_pki_types::PrivatePkcs1KeyDer::from(self.bytes.clone()).into(),
-            KeyKind::Sec1 => rustls_pki_types::PrivateSec1KeyDer::from(self.bytes.clone()).into(),
-            KeyKind::Pkcs8 => rustls_pki_types::PrivatePkcs8KeyDer::from(self.bytes.clone()).into(),
-        }
+        self.key.clone_key()
     }
 }
 
@@ -281,11 +267,9 @@ impl fmt::Debug for SecretKey {
     }
 }
 
-impl Drop for SecretKey {
-    fn drop(&mut self) {
-        self.bytes.fill(0);
-    }
-}
+// The wrapped PrivateKeyDer implements zeroize::Zeroize using volatile writes;
+// Zeroizing invokes it on drop. Copies handed to rustls are owned by rustls.
+impl zeroize::ZeroizeOnDrop for SecretKey {}
 
 /// Validated local identity loaded from an identity directory.
 pub struct Identity {
@@ -334,7 +318,7 @@ impl Identity {
 
         let ca_bytes = read_identity_file(dir, CA_FILE, false)?;
         let cert_bytes = read_identity_file(dir, CERT_FILE, false)?;
-        let key_bytes = read_identity_file(dir, KEY_FILE, true)?;
+        let key_bytes = Zeroizing::new(read_identity_file(dir, KEY_FILE, true)?);
         let peer_bytes = read_identity_file(dir, PEER_NAME_FILE, false)?;
 
         let ca_certificates = CertificateDer::pem_slice_iter(&ca_bytes)
@@ -360,7 +344,7 @@ impl Identity {
         if !leaf.currently_valid {
             return Err(IdentityError::Expired);
         }
-        let key = SecretKey::from_pem(&key_bytes)?;
+        let key = SecretKey::from_pem(&key_bytes[..])?;
         let peer_names = parse_peer_names(&peer_bytes)?;
 
         Ok(Self {
@@ -522,6 +506,16 @@ mod tests {
         assert!(uid_matches(1000, 1000));
         assert!(!uid_matches(1000, 0));
         assert!(!uid_matches(0, 1000));
+    }
+
+    #[test]
+    fn secret_key_and_pem_buffers_use_zeroizing_wrappers() {
+        fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<SecretKey>();
+        assert_zeroize_on_drop::<Zeroizing<Vec<u8>>>();
+        let mut pem = Zeroizing::new(b"secret-key-material".to_vec());
+        zeroize::Zeroize::zeroize(&mut pem[..]);
+        assert!(pem.iter().all(|byte| *byte == 0));
     }
 
     #[test]

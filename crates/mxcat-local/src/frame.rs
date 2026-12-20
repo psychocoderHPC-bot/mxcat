@@ -20,6 +20,23 @@ pub const MAX_SIGNAL_FRAME_BYTES: usize = 32 * 1024;
 /// Logical control envelope ceiling (16 KiB).
 pub const MAX_LOGICAL_MESSAGE_BYTES: usize = mxcat_protocol::MAX_CONTROL_PAYLOAD_BYTES;
 
+/// Validate a four-byte length prefix and return the payload length.
+pub(crate) fn validate_length_prefix(
+    prefix: [u8; LENGTH_PREFIX_BYTES],
+) -> Result<usize, FrameError> {
+    let len = u32::from_be_bytes(prefix) as usize;
+    if len == 0 {
+        return Err(FrameError::ZeroLength);
+    }
+    if len > MAX_SIGNAL_FRAME_BYTES {
+        return Err(FrameError::TooLarge {
+            len,
+            max: MAX_SIGNAL_FRAME_BYTES,
+        });
+    }
+    Ok(len)
+}
+
 /// Read one bounded frame payload from an async stream.
 ///
 /// The declared length is validated before allocating the body buffer.
@@ -35,16 +52,7 @@ where
         }
         Err(err) => return Err(FrameError::Io(err.kind())),
     }
-    let len = u32::from_be_bytes(prefix) as usize;
-    if len == 0 {
-        return Err(FrameError::ZeroLength);
-    }
-    if len > MAX_SIGNAL_FRAME_BYTES {
-        return Err(FrameError::TooLarge {
-            len,
-            max: MAX_SIGNAL_FRAME_BYTES,
-        });
-    }
+    let len = validate_length_prefix(prefix)?;
     let mut payload = vec![0u8; len];
     match reader.read_exact(&mut payload).await {
         Ok(_) => Ok(payload),

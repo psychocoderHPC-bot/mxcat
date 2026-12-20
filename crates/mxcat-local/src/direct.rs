@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use rustls::pki_types::ServerName;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -280,6 +280,7 @@ struct SharedState {
     registry: Arc<SessionRegistry>,
     reservation_lock: StdMutex<()>,
     revoked: StdMutex<HashSet<Fingerprint>>,
+    revocation_tx: broadcast::Sender<Fingerprint>,
     connection_tasks: StdMutex<Vec<JoinHandle<()>>>,
     pending_rejections: AtomicU64,
     pending_handshakes: AtomicU64,
@@ -313,6 +314,7 @@ impl SharedState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(fingerprint);
+        let _ = self.revocation_tx.send(fingerprint);
         self.registry.cancel_fingerprint(fingerprint);
     }
 
@@ -416,6 +418,7 @@ impl DirectListener {
             lease_timeout_ms: config.lease_timeout_ms,
             busy_retry_ms: config.busy_retry_ms,
         };
+        let (revocation_tx, _) = broadcast::channel(64);
         let shared = Arc::new(SharedState {
             instance: instance.clone(),
             service: config.service.clone(),
@@ -426,6 +429,7 @@ impl DirectListener {
             registry,
             reservation_lock: StdMutex::new(()),
             revoked: StdMutex::new(HashSet::new()),
+            revocation_tx,
             connection_tasks: StdMutex::new(Vec::new()),
             pending_rejections: AtomicU64::new(0),
             pending_handshakes: AtomicU64::new(0),
@@ -598,34 +602,92 @@ async fn close_pre_grant(channel: &mut SignalChannel) {
     close_channel(channel).await;
 }
 
-async fn recv_pre_grant(
-    channel: &mut SignalChannel,
-    shutdown_rx: &mut watch::Receiver<bool>,
-    deadline: Instant,
-) -> LocalResult<Envelope> {
-    tokio::select! {
-        biased;
-        _ = wait_true(shutdown_rx) => Err(LocalError::Shutdown),
-        result = tokio::time::timeout_at(deadline, channel.recv()) => match result {
-            Ok(result) => result,
-            Err(_) => Err(LocalError::Timeout("grant handshake")),
-        },
+async fn wait_revoked(
+    shared: &SharedState,
+    revocation_rx: &mut broadcast::Receiver<Fingerprint>,
+    fingerprint: Fingerprint,
+) {
+    loop {
+        if shared.is_revoked(fingerprint) {
+            return;
+        }
+        match revocation_rx.recv().await {
+            Ok(revoked) if revoked == fingerprint => return,
+            Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => {
+                std::future::pending::<()>().await;
+            }
+        }
     }
 }
 
-async fn send_pre_grant(
-    channel: &mut SignalChannel,
-    shutdown_rx: &mut watch::Receiver<bool>,
+struct PreGrantContext<'a> {
+    shared: &'a SharedState,
+    shutdown_rx: &'a mut watch::Receiver<bool>,
+    revocation_rx: &'a mut broadcast::Receiver<Fingerprint>,
+    fingerprint: Fingerprint,
     deadline: Instant,
-    envelope: &Envelope,
-) -> LocalResult<()> {
-    tokio::select! {
-        biased;
-        _ = wait_true(shutdown_rx) => Err(LocalError::Shutdown),
-        result = tokio::time::timeout_at(deadline, channel.send(envelope)) => match result {
-            Ok(result) => result,
-            Err(_) => Err(LocalError::Timeout("grant handshake")),
-        },
+}
+
+impl PreGrantContext<'_> {
+    async fn recv(&mut self, channel: &mut SignalChannel) -> LocalResult<Envelope> {
+        let Self {
+            shared,
+            shutdown_rx,
+            revocation_rx,
+            fingerprint,
+            deadline,
+        } = self;
+        tokio::select! {
+            biased;
+            _ = wait_true(shutdown_rx) => Err(LocalError::Shutdown),
+            _ = wait_revoked(shared, revocation_rx, *fingerprint) => Err(LocalError::Revoked),
+            result = tokio::time::timeout_at(*deadline, channel.recv()) => match result {
+                Ok(result) => result,
+                Err(_) => Err(LocalError::Timeout("grant handshake")),
+            },
+        }
+    }
+
+    async fn send(&mut self, channel: &mut SignalChannel, envelope: &Envelope) -> LocalResult<()> {
+        let Self {
+            shared,
+            shutdown_rx,
+            revocation_rx,
+            fingerprint,
+            deadline,
+        } = self;
+        tokio::select! {
+            biased;
+            _ = wait_true(shutdown_rx) => Err(LocalError::Shutdown),
+            _ = wait_revoked(shared, revocation_rx, *fingerprint) => Err(LocalError::Revoked),
+            result = tokio::time::timeout_at(*deadline, channel.send(envelope)) => match result {
+                Ok(result) => result,
+                Err(_) => Err(LocalError::Timeout("grant handshake")),
+            },
+        }
+    }
+
+    async fn send_refusal(
+        &mut self,
+        channel: &mut SignalChannel,
+        request: &Envelope,
+        reason: RefusalReason,
+        retry_after_ms: Option<u64>,
+    ) -> LocalResult<()> {
+        let kind = if reason == RefusalReason::Busy {
+            EnvelopeKind::Busy
+        } else {
+            EnvelopeKind::Reject
+        };
+        let mut envelope = Envelope::new(kind, request.service.clone())?;
+        envelope.request_id = Some(RequestId::from(request.id.clone()));
+        envelope.instance = Some(self.shared.instance.clone());
+        envelope.reason = Some(reason);
+        if let Some(retry) = retry_after_ms {
+            envelope.retry_after_ms = Some(DurationMs::from_millis(retry));
+        }
+        self.send(channel, &envelope).await
     }
 }
 
@@ -648,6 +710,7 @@ async fn handle_connection(
     let Ok((stream, peer)) = accepted else {
         return;
     };
+    let mut revocation_rx = shared.revocation_tx.subscribe();
     if shared.is_revoked(peer.fingerprint) {
         return;
     }
@@ -660,9 +723,16 @@ async fn handle_connection(
         return;
     }
     let grant_deadline = Instant::now() + Duration::from_millis(shared.timers.handshake_limit_ms);
+    let mut pre_grant = PreGrantContext {
+        shared: shared.as_ref(),
+        shutdown_rx: &mut shutdown_rx,
+        revocation_rx: &mut revocation_rx,
+        fingerprint: peer.fingerprint,
+        deadline: grant_deadline,
+    };
     let mut seen_ids: HashSet<MessageId> = HashSet::new();
     loop {
-        let envelope = match recv_pre_grant(&mut channel, &mut shutdown_rx, grant_deadline).await {
+        let envelope = match pre_grant.recv(&mut channel).await {
             Ok(envelope) => envelope,
             Err(_) => {
                 close_pre_grant(&mut channel).await;
@@ -682,16 +752,9 @@ async fn handle_connection(
             return;
         }
         if envelope.service != shared.service.name {
-            let _ = send_refusal(
-                &mut channel,
-                &mut shutdown_rx,
-                grant_deadline,
-                &shared,
-                &envelope,
-                RefusalReason::NoSuchService,
-                None,
-            )
-            .await;
+            let _ = pre_grant
+                .send_refusal(&mut channel, &envelope, RefusalReason::NoSuchService, None)
+                .await;
             close_pre_grant(&mut channel).await;
             return;
         }
@@ -715,26 +778,16 @@ async fn handle_connection(
                 offer.port = Some(shared.service.port);
                 offer.mode = Some(shared.service.mode);
                 offer.availability = Some(availability);
-                if send_pre_grant(&mut channel, &mut shutdown_rx, grant_deadline, &offer)
-                    .await
-                    .is_err()
-                {
+                if pre_grant.send(&mut channel, &offer).await.is_err() {
                     close_pre_grant(&mut channel).await;
                     return;
                 }
             }
             EnvelopeKind::Reserve => {
                 if envelope.instance.as_ref() != Some(&shared.instance) {
-                    let _ = send_refusal(
-                        &mut channel,
-                        &mut shutdown_rx,
-                        grant_deadline,
-                        &shared,
-                        &envelope,
-                        RefusalReason::StaleInstance,
-                        None,
-                    )
-                    .await;
+                    let _ = pre_grant
+                        .send_refusal(&mut channel, &envelope, RefusalReason::StaleInstance, None)
+                        .await;
                     close_pre_grant(&mut channel).await;
                     return;
                 }
@@ -771,31 +824,22 @@ async fn handle_connection(
                         return;
                     }
                     ReserveOutcome::Duplicate => {
-                        let _ = send_refusal(
-                            &mut channel,
-                            &mut shutdown_rx,
-                            grant_deadline,
-                            &shared,
-                            &envelope,
-                            RefusalReason::Protocol,
-                            None,
-                        )
-                        .await;
+                        let _ = pre_grant
+                            .send_refusal(&mut channel, &envelope, RefusalReason::Protocol, None)
+                            .await;
                         close_pre_grant(&mut channel).await;
                         return;
                     }
                     ReserveOutcome::Busy => {
-                        if send_refusal(
-                            &mut channel,
-                            &mut shutdown_rx,
-                            grant_deadline,
-                            &shared,
-                            &envelope,
-                            RefusalReason::Busy,
-                            Some(shared.timers.busy_retry_ms),
-                        )
-                        .await
-                        .is_err()
+                        if pre_grant
+                            .send_refusal(
+                                &mut channel,
+                                &envelope,
+                                RefusalReason::Busy,
+                                Some(shared.timers.busy_retry_ms),
+                            )
+                            .await
+                            .is_err()
                         {
                             close_pre_grant(&mut channel).await;
                             return;
@@ -831,10 +875,7 @@ async fn handle_connection(
                 grant.heartbeat_ms = Some(DurationMs::from_millis(shared.timers.heartbeat_ms));
                 grant.lease_timeout_ms =
                     Some(DurationMs::from_millis(shared.timers.lease_timeout_ms));
-                if send_pre_grant(&mut channel, &mut shutdown_rx, grant_deadline, &grant)
-                    .await
-                    .is_err()
-                {
+                if pre_grant.send(&mut channel, &grant).await.is_err() {
                     shared.registry.remove_if(&session_id, &attempt);
                     close_pre_grant(&mut channel).await;
                     return;
@@ -878,30 +919,6 @@ async fn handle_connection(
             }
         }
     }
-}
-
-async fn send_refusal(
-    channel: &mut SignalChannel,
-    shutdown_rx: &mut watch::Receiver<bool>,
-    deadline: Instant,
-    shared: &SharedState,
-    request: &Envelope,
-    reason: RefusalReason,
-    retry_after_ms: Option<u64>,
-) -> LocalResult<()> {
-    let kind = if reason == RefusalReason::Busy {
-        EnvelopeKind::Busy
-    } else {
-        EnvelopeKind::Reject
-    };
-    let mut envelope = Envelope::new(kind, request.service.clone())?;
-    envelope.request_id = Some(RequestId::from(request.id.clone()));
-    envelope.instance = Some(shared.instance.clone());
-    envelope.reason = Some(reason);
-    if let Some(retry) = retry_after_ms {
-        envelope.retry_after_ms = Some(DurationMs::from_millis(retry));
-    }
-    send_pre_grant(channel, shutdown_rx, deadline, &envelope).await
 }
 
 async fn wait_true(rx: &mut watch::Receiver<bool>) {
@@ -1289,12 +1306,23 @@ impl Session {
     }
 
     /// Send a best-effort close envelope, finish TLS and release resources.
+    ///
+    /// The close envelope send is bounded; the TLS write budget is not allowed
+    /// to retain the session, registry capacity or cleanup entry indefinitely.
     pub async fn close(mut self) -> LocalResult<()> {
         if !self.closed {
-            let envelope = Envelope::new(EnvelopeKind::Close, self.service.clone())?;
-            let mut envelope = envelope;
-            envelope.session = Some(self.session.clone());
-            let send_result = self.channel.send(&envelope).await;
+            let send_result = match Envelope::new(EnvelopeKind::Close, self.service.clone()) {
+                Ok(mut envelope) => {
+                    envelope.session = Some(self.session.clone());
+                    match tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, self.channel.send(&envelope))
+                        .await
+                    {
+                        Ok(result) => result,
+                        Err(_) => Err(LocalError::Timeout("close")),
+                    }
+                }
+                Err(error) => Err(error),
+            };
             close_channel(&mut self.channel).await;
             self.fail_and_close();
             return send_result;
