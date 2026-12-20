@@ -838,6 +838,54 @@ async fn spawn_scripted_tls_server(
     (address, handle)
 }
 
+fn enable_abortive_close(tcp: &TcpStream) {
+    let linger = nix::libc::linger {
+        l_onoff: 1,
+        l_linger: 0,
+    };
+    nix::sys::socket::setsockopt(tcp, nix::sys::socket::sockopt::Linger, &linger)
+        .expect("set SO_LINGER abortive close");
+}
+
+#[tokio::test]
+async fn signal_channel_peer_reset_maps_to_connection_closed() {
+    let lab = Lab::new();
+    let listener_identity = mxcat_local::Identity::load(&lab.listener_dir).unwrap();
+    let acceptor = mxcat_local::tls::build_server_tls(&listener_identity).unwrap();
+    let names = vec![lab.connector_san.clone()];
+    let raw = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = raw.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (tcp, _) = raw.accept().await.unwrap();
+        enable_abortive_close(&tcp);
+        let (mut stream, _peer) = mxcat_local::tls::accept_tls(&acceptor, tcp, &names)
+            .await
+            .unwrap();
+        let payload = mxcat_local::read_frame(&mut stream).await.unwrap();
+        let discover = mxcat_local::decode_envelope(&payload).unwrap();
+        assert_eq!(discover.kind, EnvelopeKind::Discover);
+        // Drop with SO_LINGER(0) so the peer observes a TCP reset rather than
+        // a clean TLS close_notify.
+        drop(stream);
+    });
+
+    let mut channel = raw_tls_client(&lab, address).await;
+    let discover = Envelope::discover(service("foo")).unwrap();
+    channel.send(&discover).await.unwrap();
+    let error = timeout(Duration::from_secs(2), channel.recv())
+        .await
+        .expect("peer reset must wake recv")
+        .unwrap_err();
+    assert_eq!(
+        error,
+        LocalError::ConnectionClosed,
+        "peer reset must map to ConnectionClosed, not frame/protocol corruption"
+    );
+    let _ = timeout(Duration::from_secs(2), server)
+        .await
+        .expect("scripted server done");
+}
+
 #[tokio::test]
 async fn tls_exporter_channel_binding_is_unique_per_connection_and_matches_peers() {
     let lab = Lab::new();

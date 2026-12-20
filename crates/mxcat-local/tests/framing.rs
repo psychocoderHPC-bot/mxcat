@@ -130,6 +130,31 @@ async fn write_frame_rejects_empty_and_oversized_payload() {
     ));
 }
 
+#[tokio::test]
+async fn broken_pipe_frame_io_maps_to_connection_closed_but_corruption_stays_frame() {
+    use std::io::ErrorKind;
+
+    // Dropping the read half makes a frame write fail with BrokenPipe; that is
+    // a closed peer, not frame corruption.
+    let (mut writer, reader) = duplex(64);
+    drop(reader);
+    let envelope = Envelope::discover(service("foo")).unwrap();
+    let payload = encode_envelope(&envelope).unwrap();
+    let error = write_frame(&mut writer, &payload).await.unwrap_err();
+    assert_eq!(error, FrameError::Io(ErrorKind::BrokenPipe));
+    assert_eq!(LocalError::from(error), LocalError::ConnectionClosed);
+
+    // Frame corruption remains a frame/protocol error.
+    assert_eq!(
+        decode_envelope(&[0xff, 0xfe]).unwrap_err(),
+        LocalError::Frame(FrameError::InvalidUtf8)
+    );
+    assert!(matches!(
+        decode_envelope(b"{bad json").unwrap_err(),
+        LocalError::Protocol(_)
+    ));
+}
+
 #[test]
 fn decode_rejects_invalid_utf8_malformed_json_oversized_logical_and_unknown_fields() {
     assert!(matches!(

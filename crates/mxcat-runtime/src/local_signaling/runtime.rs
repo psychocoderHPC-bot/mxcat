@@ -19,7 +19,7 @@ use mxcat_core::{
 };
 use mxcat_local::direct::{DirectClient, DirectListener, ListenerConfig, ServiceConfig, Session};
 use mxcat_local::envelope::{Envelope, EnvelopeKind, EnvelopeRole, fresh_instance_id};
-use mxcat_local::{Identity, LocalError};
+use mxcat_local::{FrameError, Identity, LocalError};
 use mxcat_protocol::sdp::{SdpReassembler, SdpText};
 use mxcat_protocol::{
     Availability, IceCandidate, IceGeneration, Port as ProtoPort, RefusalReason, RequestId,
@@ -312,6 +312,11 @@ fn map_local_error(error: LocalError, context: &str) -> EngineError {
         )),
         LocalError::Mdns(message) => EngineError::LocalPolicyUnsupported(message),
         LocalError::Protocol(error) => EngineError::Protocol(error.to_string()),
+        LocalError::Frame(FrameError::Io(
+            std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::BrokenPipe,
+        )) => EngineError::Negotiation("local signaling connection closed".into()),
         LocalError::Frame(error) => EngineError::Protocol(error.to_string()),
     }
 }
@@ -3070,6 +3075,25 @@ mod tests {
         assert_eq!(ambiguous.to_ipc_error().code, "AMBIGUOUS");
         let auth = map_local_error(LocalError::PeerRejected("SAN"), "connect");
         assert_eq!(auth.to_ipc_error().code, "AUTH_DENIED");
+
+        let closed = map_local_error(LocalError::ConnectionClosed, "connect");
+        assert_eq!(closed.to_ipc_error().code, "NEGOTIATION_FAILED");
+        for kind in [
+            std::io::ErrorKind::UnexpectedEof,
+            std::io::ErrorKind::ConnectionReset,
+            std::io::ErrorKind::BrokenPipe,
+        ] {
+            let reset = map_local_error(LocalError::Frame(FrameError::Io(kind)), "connect");
+            assert_eq!(
+                reset.to_ipc_error().code,
+                "NEGOTIATION_FAILED",
+                "connection-close I/O kind {kind:?} must not be a protocol error"
+            );
+        }
+        let corrupt = map_local_error(LocalError::Frame(FrameError::InvalidUtf8), "connect");
+        assert_eq!(corrupt.to_ipc_error().code, "PROTOCOL_ERROR");
+        let malformed = map_local_error(LocalError::Frame(FrameError::ZeroLength), "connect");
+        assert_eq!(malformed.to_ipc_error().code, "PROTOCOL_ERROR");
     }
 
     fn lease_test_binding() -> (core::SessionId, Generation) {

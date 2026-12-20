@@ -670,6 +670,7 @@ pub struct EngineInner {
     totp_purge_task: Mutex<Option<JoinHandle<()>>>,
     enrollment_decision_fetches: Arc<AtomicU64>,
     enrollment_decision_processed: Arc<AtomicU64>,
+    enrollment_events_processed: Arc<AtomicU64>,
     sync_controls_processed: Arc<AtomicU64>,
     protocol_events_processed: Arc<AtomicU64>,
     heartbeat_pongs_processed: Arc<AtomicU64>,
@@ -1109,6 +1110,7 @@ impl EngineInner {
             mxcat_core::SessionMachine::with_seeds(namespace, listener_generation),
             self.enrollment_decision_fetches.clone(),
             self.enrollment_decision_processed.clone(),
+            self.enrollment_events_processed.clone(),
             self.sync_controls_processed.clone(),
             self.protocol_events_processed.clone(),
             self.heartbeat_pongs_processed.clone(),
@@ -1351,6 +1353,7 @@ impl RuntimeEngine {
             totp_purge_task: Mutex::new(None),
             enrollment_decision_fetches: Arc::new(AtomicU64::new(0)),
             enrollment_decision_processed: Arc::new(AtomicU64::new(0)),
+            enrollment_events_processed: Arc::new(AtomicU64::new(0)),
             sync_controls_processed: Arc::new(AtomicU64::new(0)),
             protocol_events_processed: Arc::new(AtomicU64::new(0)),
             heartbeat_pongs_processed: Arc::new(AtomicU64::new(0)),
@@ -1487,6 +1490,15 @@ impl RuntimeEngine {
     pub fn enrollment_decisions_processed(&self) -> u64 {
         self.inner
             .enrollment_decision_processed
+            .load(Ordering::SeqCst)
+    }
+
+    /// Test hook: number of inbound enrollment events handled by the actor,
+    /// including rejected, invalid, stale and replayed messages.
+    #[doc(hidden)]
+    pub fn enrollment_events_processed(&self) -> u64 {
+        self.inner
+            .enrollment_events_processed
             .load(Ordering::SeqCst)
     }
 

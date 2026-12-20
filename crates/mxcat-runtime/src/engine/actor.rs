@@ -564,6 +564,7 @@ pub struct Actor {
     store: Arc<Mutex<Option<Arc<dyn StateStore>>>>,
     enrollment_decision_fetches: Arc<AtomicU64>,
     enrollment_decision_processed: Arc<AtomicU64>,
+    enrollment_events_processed: Arc<AtomicU64>,
     sync_controls_processed: Arc<AtomicU64>,
     protocol_events_processed: Arc<AtomicU64>,
     heartbeat_pongs_processed: Arc<AtomicU64>,
@@ -672,6 +673,7 @@ impl Actor {
         machine: SessionMachine,
         enrollment_decision_fetches: Arc<AtomicU64>,
         enrollment_decision_processed: Arc<AtomicU64>,
+        enrollment_events_processed: Arc<AtomicU64>,
         sync_controls_processed: Arc<AtomicU64>,
         protocol_events_processed: Arc<AtomicU64>,
         heartbeat_pongs_processed: Arc<AtomicU64>,
@@ -694,6 +696,7 @@ impl Actor {
             store,
             enrollment_decision_fetches,
             enrollment_decision_processed,
+            enrollment_events_processed,
             sync_controls_processed,
             protocol_events_processed,
             heartbeat_pongs_processed,
@@ -819,7 +822,11 @@ impl Actor {
                     self.protocol_events_processed
                         .fetch_add(1, Ordering::SeqCst);
                 }
-                InboundEvent::Enrollment(event) => self.handle_inbound_enrollment(event).await,
+                InboundEvent::Enrollment(event) => {
+                    self.handle_inbound_enrollment(event).await;
+                    self.enrollment_events_processed
+                        .fetch_add(1, Ordering::SeqCst);
+                }
                 InboundEvent::Sync(control) => {
                     self.handle_sync_control(control).await;
                     self.sync_controls_processed.fetch_add(1, Ordering::SeqCst);
@@ -9749,6 +9756,7 @@ mod tests {
                 [0u8; 16],
                 mxcat_core::Generation::new(1).unwrap(),
             ),
+            Arc::new(AtomicU64::new(0)),
             Arc::new(AtomicU64::new(0)),
             Arc::new(AtomicU64::new(0)),
             Arc::new(AtomicU64::new(0)),
