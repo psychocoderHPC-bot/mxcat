@@ -881,6 +881,10 @@ async fn unlock(
     ctx: &EngineContext,
     passphrase: &SecretText,
 ) -> Result<IpcResult, EngineError> {
+    // The key-store unlock below holds credential_lock, which Lock also takes
+    // around both store.lock and TOTP.lock, so store and TOTP key state move
+    // as one atomic transition. The restore section keeps its existing
+    // session_restore_lock -> credential_lock serialization.
     let (credentials, snapshot) = {
         let _credential = inner.credential_lock.lock().await;
         ctx.store
@@ -2986,6 +2990,11 @@ async fn lock_command(
         .map_err(|_| EngineError::Daemon("engine actor stopped".into()))?;
     let _ = reply_rx.await;
     {
+        // Lock order: lifecycle_lock -> credential_lock -> totp_policy_lock ->
+        // store/TOTP inner locks. Holding credential_lock across both key-store
+        // changes makes store lock and TOTP key drop one atomic transition with
+        // respect to unlock.
+        let _credential = inner.credential_lock.lock().await;
         let _policy_guard = inner
             .totp_policy_lock
             .lock()
