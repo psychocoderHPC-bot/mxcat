@@ -613,6 +613,7 @@ pub fn spawn_ambiguous_stop_server(
     let listener = rt
         .block_on(async { tokio::net::UnixListener::bind(&socket_path) })
         .expect("bind fake ipc socket");
+    set_mode(&socket_path, 0o600);
     let task = rt.spawn(async move {
         use tokio::io::AsyncWriteExt;
         if let Ok((mut stream, _)) = listener.accept().await

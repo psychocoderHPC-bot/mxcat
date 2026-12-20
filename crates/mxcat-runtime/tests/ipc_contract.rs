@@ -3,6 +3,8 @@
 
 mod common;
 
+use std::fs;
+use std::os::unix::net::UnixListener as StdUnixListener;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -12,9 +14,9 @@ use common::*;
 use mxcat_core::{CoreError, ErrorCode};
 use mxcat_runtime::{
     DaemonConfig, DaemonExitReason, FEATURE_FORWARDING_V1, FixedPeerUid, FrameReadError, IpcClient,
-    IpcError, IpcRequest, IpcResponse, IpcResult, LinuxPeerUid, MAX_IPC_FRAME_BYTES, PeerUidSource,
-    RequestFrame, ResponseFrame, ServerFrame, WirePath, decode_frame, encode_frame,
-    read_frame_bytes, write_frame_body,
+    IpcError, IpcRequest, IpcResponse, IpcResult, LinuxPeerUid, MAX_IPC_FRAME_BYTES,
+    PRIVATE_REQUEST_MAGIC, PeerUidSource, PrivateRequestFrame, RequestFrame, ResponseFrame,
+    ServerFrame, WirePath, decode_frame, encode_frame, read_frame_bytes, write_frame_body,
 };
 use mxcat_tcp::TcpError;
 use tokio::io::AsyncWriteExt;
@@ -615,4 +617,158 @@ async fn generic_json_secret_requests_are_rejected_by_the_daemon() {
     }
     cancel.cancel();
     let _ = handle.await;
+}
+
+#[tokio::test]
+async fn client_rejects_unsafe_socket_identity_before_writing() {
+    let env = TestEnv::new();
+    let paths = env.paths("default");
+    paths.prepare_runtime().unwrap();
+    let uid = mxcat_runtime::current_uid().unwrap();
+
+    // A world-accessible socket is refused before the client connects.
+    let listener = StdUnixListener::bind(&paths.socket_path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    set_mode(&paths.socket_path, 0o666);
+    let error = IpcClient::connect(&paths.socket_path)
+        .await
+        .expect_err("0666 socket must be rejected");
+    assert_eq!(error.code, "IPC_FAILURE");
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "unsafe socket must not receive a connection"
+    );
+    drop(listener);
+    fs::remove_file(&paths.socket_path).unwrap();
+
+    // A shared/permissive XDG runtime base is refused even with private
+    // profile directories and a private socket.
+    let listener = StdUnixListener::bind(&paths.socket_path).unwrap();
+    set_mode(&paths.socket_path, 0o600);
+    set_mode(&paths.runtime_base, 0o755);
+    let error = IpcClient::connect(&paths.socket_path)
+        .await
+        .expect_err("shared runtime base must be rejected");
+    assert_eq!(error.code, "IPC_FAILURE");
+    set_mode(&paths.runtime_base, 0o700);
+    drop(listener);
+    fs::remove_file(&paths.socket_path).unwrap();
+
+    // Owner and peer credential mismatches are rejected fail-closed, while
+    // the legitimate same-user path still connects.
+    let listener = StdUnixListener::bind(&paths.socket_path).unwrap();
+    set_mode(&paths.socket_path, 0o600);
+    let error = IpcClient::connect_with_security(
+        &paths.socket_path,
+        uid,
+        Arc::new(FixedPeerUid(uid.wrapping_add(1))),
+    )
+    .await
+    .expect_err("foreign peer uid must be rejected");
+    assert_eq!(error.code, "IPC_FAILURE");
+    let error = IpcClient::connect_with_security(
+        &paths.socket_path,
+        uid.wrapping_add(1),
+        Arc::new(FixedPeerUid(uid.wrapping_add(1))),
+    )
+    .await
+    .expect_err("foreign socket owner must be rejected");
+    assert_eq!(error.code, "IPC_FAILURE");
+    let _client =
+        IpcClient::connect_with_security(&paths.socket_path, uid, Arc::new(FixedPeerUid(uid)))
+            .await
+            .expect("same-uid socket connects");
+    drop(listener);
+    fs::remove_file(&paths.socket_path).unwrap();
+}
+
+#[test]
+fn wire_path_round_trips_invalid_bytes_near_limit() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let original = PathBuf::from(OsString::from_vec(vec![0xff; 1366]));
+    let wire = WirePath::from_path(&original).unwrap();
+    assert!(wire.is_lossy_encoded());
+    assert!(wire.text.len() > mxcat_runtime::ipc::MAX_WIRE_PATH_BYTES);
+    assert_eq!(wire.to_path_buf().unwrap(), original);
+
+    let request = IpcRequest::Doctor {
+        network: false,
+        config_path: Some(wire),
+    };
+    let frame = RequestFrame::new(request_id("doctor-invalid-limit"), request);
+    let encoded = encode_frame(&frame).unwrap();
+    let decoded: RequestFrame = decode_frame(&encoded).unwrap();
+    assert_eq!(decoded, frame);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_version_mismatch_preserves_request_id_and_surfaces_error() {
+    let env = TestEnv::new();
+    let paths = env.paths("default");
+    let config = DaemonConfig::new(paths.clone())
+        .unwrap()
+        .with_peer_uid_source(Arc::new(FixedPeerUid(
+            mxcat_runtime::current_uid().unwrap(),
+        )));
+    let engine = Arc::new(MockEngine::new());
+    let store = env.store(&paths);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let handle = spawn_daemon(config, engine, store, cancel.clone()).await;
+    let _client = ready_client(&paths).await;
+
+    let id = request_id("private-version-mismatch");
+    let private = PrivateRequestFrame::new(
+        id.clone(),
+        IpcRequest::Unlock {
+            passphrase: mxcat_runtime::SecretText::new("SYNTHETIC-VERSION-SECRET"),
+        },
+    )
+    .unwrap();
+    let mut body = (*private.encode_body().unwrap()).clone();
+    let version_offset = PRIVATE_REQUEST_MAGIC.len();
+    body[version_offset..version_offset + 2].copy_from_slice(&2u16.to_be_bytes());
+    let mut stream = UnixStream::connect(&paths.socket_path).await.unwrap();
+    write_frame_body(&mut stream, &body).await.unwrap();
+    let mut client = IpcClient::from_stream(stream);
+    match client.recv_server_frame().await.unwrap() {
+        ServerFrame::Response(ResponseFrame {
+            id: response_id,
+            response: IpcResponse::Error { error },
+            ..
+        }) => {
+            assert_eq!(response_id, id);
+            assert_eq!(error.code, "IPC_VERSION_MISMATCH");
+        }
+        other => panic!("expected version mismatch response, got {other:?}"),
+    }
+
+    // The client also surfaces IPC_VERSION_MISMATCH if a peer uses the
+    // synthetic invalid id for a version-mismatch error response.
+    let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = read_frame_bytes(&mut server_stream).await.unwrap();
+        let response = ResponseFrame {
+            protocol: mxcat_runtime::IPC_PROTOCOL_VERSION,
+            id: mxcat_runtime::RequestId::new("invalid").unwrap(),
+            response: IpcResponse::Error {
+                error: IpcError::version_mismatch(),
+            },
+        };
+        write_frame_body(&mut server_stream, &serde_json::to_vec(&response).unwrap())
+            .await
+            .unwrap();
+    });
+    let mut synthetic_client = IpcClient::from_stream(client_stream);
+    let error = synthetic_client
+        .call_with_id(request_id("client-version-mismatch"), IpcRequest::Ping)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "IPC_VERSION_MISMATCH");
+    server.await.unwrap();
+
+    cancel.cancel();
+    let _ = handle.await.unwrap();
 }
