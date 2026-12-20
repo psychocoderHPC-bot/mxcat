@@ -430,6 +430,24 @@ fn parse_authority(authority: &str) -> Result<(String, Option<u16>), IdentityErr
     Ok((host, port))
 }
 
+/// Normalizes a validated HTTPS homeserver base URL for equality checks.
+///
+/// The normalized form lowercases the host, removes a redundant HTTPS default
+/// port (`:443`), removes trailing path slashes and rejects cleartext URLs,
+/// credentials, queries and fragments.
+pub fn normalize_homeserver_base_url(input: &str) -> Result<String, IdentityError> {
+    let parsed = parse_https_url(input)?;
+    let mut normalized = parsed.normalized;
+    if let Some(rest) = normalized.strip_prefix("https://") {
+        let authority_end = rest.find('/').unwrap_or(rest.len());
+        let (authority, path) = rest.split_at(authority_end);
+        if let Some(without_port) = authority.strip_suffix(":443") {
+            normalized = format!("https://{without_port}{path}");
+        }
+    }
+    Ok(normalized)
+}
+
 /// Resolved Matrix homeserver and its displayed authority.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedHomeserver {
@@ -960,6 +978,11 @@ pub enum CredentialError {
     LoginRequired,
 }
 
+const CREDENTIALS_KEY: &str = "credentials";
+/// Stored at the credentials key before deletion so a failed delete cannot
+/// re-expose revoked credentials to a new manager.
+const CREDENTIAL_REVOCATION_TOMBSTONE: &[u8] = b"mxcat-credential-revocation-v1";
+
 struct CredentialState {
     credentials: Option<Credentials>,
     generation: u64,
@@ -999,7 +1022,14 @@ impl<S: SecureStore> CredentialManager<S> {
         if state.revoked {
             return Ok(None);
         }
-        let raw = self.store.load("credentials")?;
+        let raw = self.store.load(CREDENTIALS_KEY)?;
+        if raw.as_deref() == Some(CREDENTIAL_REVOCATION_TOMBSTONE) {
+            state.credentials = None;
+            state.loaded = true;
+            state.revoked = true;
+            state.generation = state.generation.wrapping_add(1);
+            return Ok(None);
+        }
         let credentials = match raw {
             Some(bytes) => Some(
                 serde_json::from_slice::<Credentials>(&bytes)
@@ -1026,12 +1056,12 @@ impl<S: SecureStore> CredentialManager<S> {
             && credentials.user_id == *expected_user
             && credentials.device_id == *expected_device;
         if !matches {
-            self.cancel_after_mismatch();
+            self.cancel_after_mismatch()?;
             return Err(IdentityError::AccountMismatch.into());
         }
         let bytes =
             serde_json::to_vec(&credentials).map_err(|_| CredentialError::MalformedCredentials)?;
-        self.store.save("credentials", &bytes)?;
+        self.store.save(CREDENTIALS_KEY, &bytes)?;
         let mut state = self.state.lock().expect("credential state lock");
         state.credentials = Some(credentials);
         state.generation = state.generation.wrapping_add(1);
@@ -1040,13 +1070,33 @@ impl<S: SecureStore> CredentialManager<S> {
         Ok(())
     }
 
-    fn cancel_after_mismatch(&self) {
-        let _ = self.store.delete("credentials");
-        let mut state = self.state.lock().expect("credential state lock");
-        state.credentials = None;
-        state.loaded = true;
-        state.revoked = true;
-        state.generation = state.generation.wrapping_add(1);
+    fn cancel_after_mismatch(&self) -> Result<(), CredentialError> {
+        self.revoke_credentials()
+    }
+
+    /// Fails closed in memory, persists a revocation tombstone, and removes
+    /// the credentials entry. Delete or save failures are propagated so a
+    /// caller cannot treat an unpersisted revocation as success; when only
+    /// deletion fails, the persisted tombstone still hides old credentials
+    /// from a fresh manager.
+    fn revoke_credentials(&self) -> Result<(), CredentialError> {
+        let save_result = self
+            .store
+            .save(CREDENTIALS_KEY, CREDENTIAL_REVOCATION_TOMBSTONE);
+        let delete_result = self.store.delete(CREDENTIALS_KEY);
+        {
+            let mut state = self.state.lock().expect("credential state lock");
+            state.credentials = None;
+            state.loaded = true;
+            state.revoked = true;
+            state.generation = state.generation.wrapping_add(1);
+        }
+        match (save_result, delete_result) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Ok(()), Err(error)) => Err(error.into()),
+            (Err(_), Ok(())) => Ok(()),
+            (Err(save_error), Err(_delete_error)) => Err(save_error.into()),
+        }
     }
 
     /// Returns the current credentials and their generation.
@@ -1087,12 +1137,12 @@ impl<S: SecureStore> CredentialManager<S> {
                 if new_credentials.user_id != held.0.user_id
                     || new_credentials.device_id != held.0.device_id
                 {
-                    self.record_terminal_revocation();
+                    self.record_terminal_revocation()?;
                     return Err(IdentityError::AccountMismatch.into());
                 }
                 let bytes = serde_json::to_vec(&new_credentials)
                     .map_err(|_| CredentialError::MalformedCredentials)?;
-                self.store.save("credentials", &bytes)?;
+                self.store.save(CREDENTIALS_KEY, &bytes)?;
                 let mut state = self.state.lock().expect("credential state lock");
                 state.credentials = Some(new_credentials.clone());
                 state.generation = state.generation.wrapping_add(1);
@@ -1100,7 +1150,7 @@ impl<S: SecureStore> CredentialManager<S> {
                 Ok(new_credentials)
             }
             Err(RefreshError::Terminal(reason)) => {
-                self.record_terminal_revocation();
+                self.record_terminal_revocation()?;
                 Err(CredentialError::RefreshFailed(format!(
                     "terminal revocation: {reason}"
                 )))
@@ -1110,18 +1160,13 @@ impl<S: SecureStore> CredentialManager<S> {
     }
 
     /// Clears credentials and requires login again.
-    pub fn record_terminal_revocation(&self) {
-        let _ = self.store.delete("credentials");
-        let mut state = self.state.lock().expect("credential state lock");
-        state.credentials = None;
-        state.loaded = true;
-        state.revoked = true;
-        state.generation = state.generation.wrapping_add(1);
+    pub fn record_terminal_revocation(&self) -> Result<(), CredentialError> {
+        self.revoke_credentials()
     }
 
     /// Explicit logout clears credentials and requires login again.
-    pub fn logout(&self) {
-        self.record_terminal_revocation();
+    pub fn logout(&self) -> Result<(), CredentialError> {
+        self.record_terminal_revocation()
     }
 }
 
@@ -1704,6 +1749,7 @@ impl DeviceDirectory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn device_display_name_validates_bounds_whitespace_and_controls() {
@@ -2071,6 +2117,77 @@ mod tests {
         ));
         assert!(matches!(
             manager.refresh_single_owner(generation + 2, |_| Ok(creds.clone())),
+            Err(CredentialError::LoginRequired)
+        ));
+    }
+
+    #[derive(Clone)]
+    struct DeleteFailingStore {
+        inner: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+    }
+
+    impl SecureStore for DeleteFailingStore {
+        fn load(&self, name: &str) -> Result<Option<Vec<u8>>, StoreError> {
+            Ok(self.inner.lock().unwrap().get(name).cloned())
+        }
+        fn save(&self, name: &str, bytes: &[u8]) -> Result<(), StoreError> {
+            self.inner
+                .lock()
+                .unwrap()
+                .insert(name.to_owned(), bytes.to_vec());
+            Ok(())
+        }
+        fn delete(&self, _name: &str) -> Result<(), StoreError> {
+            Err(StoreError::Unavailable("delete failed".into()))
+        }
+    }
+
+    #[test]
+    fn revocation_survives_delete_failure_for_new_managers() {
+        let backing = Arc::new(Mutex::new(BTreeMap::new()));
+        let manager = CredentialManager::new(DeleteFailingStore {
+            inner: Arc::clone(&backing),
+        });
+        let user = UserId::parse("@alice:example.org").unwrap();
+        let device = DeviceId::parse("DEVICE1").unwrap();
+        let creds = Credentials {
+            user_id: user.clone(),
+            device_id: device.clone(),
+            homeserver: "https://matrix.example.org".into(),
+            access_token: "secret-token".into(),
+            refresh_token: Some("secret-refresh".into()),
+            oauth_session_json: None,
+            saved_at_ms: 1,
+        };
+        let ok = WhoAmI {
+            user_id: user.clone(),
+            device_id: Some(device.clone()),
+            is_guest: false,
+        };
+        manager
+            .confirm_and_persist(&user, &device, &ok, creds.clone())
+            .unwrap();
+        let error = manager
+            .record_terminal_revocation()
+            .expect_err("delete failure must be propagated");
+        assert!(matches!(
+            error,
+            CredentialError::Store(StoreError::Unavailable(_))
+        ));
+        assert!(matches!(
+            manager.current(),
+            Err(CredentialError::LoginRequired)
+        ));
+
+        let reopened = CredentialManager::new(DeleteFailingStore {
+            inner: Arc::clone(&backing),
+        });
+        assert!(
+            reopened.load().unwrap().is_none(),
+            "new manager must not load old credentials after failed delete"
+        );
+        assert!(matches!(
+            reopened.current(),
             Err(CredentialError::LoginRequired)
         ));
     }
