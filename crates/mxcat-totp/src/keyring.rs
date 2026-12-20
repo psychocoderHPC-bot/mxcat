@@ -13,7 +13,11 @@
 //! The OS keyring stores only the random 32-byte vault key. Data envelopes
 //! remain encrypted in the local store with namespace subkeys.
 
+use std::path::Path;
+
 use constant_time_eq::constant_time_eq;
+use data_encoding::HEXLOWER;
+use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::error::VaultError;
@@ -23,6 +27,23 @@ use crate::vault::{DataEnvelope, VAULT_KEY_LEN, VaultKey};
 pub const KEYRING_SERVICE: &str = "mxcat.vault";
 /// Secret Service account name used for the vault key v1 slot.
 pub const KEYRING_ACCOUNT: &str = "vault-key-v1";
+
+/// Derive stable per-profile Secret Service credentials for the TOTP vault.
+///
+/// The profile name keeps the entry readable for operators and the SHA-256
+/// digest of the absolute profile state directory separates XDG roots that
+/// happen to use the same profile name. Profiles therefore never share or
+/// overwrite one keyring key.
+#[must_use]
+pub fn scoped_keyring_identity(profile: &str, profile_state_dir: &Path) -> (String, String) {
+    let mut hasher = Sha256::new();
+    hasher.update(profile_state_dir.as_os_str().as_encoded_bytes());
+    let digest = hasher.finalize();
+    (
+        KEYRING_SERVICE.to_owned(),
+        format!("{KEYRING_ACCOUNT}:{profile}:{}", HEXLOWER.encode(&digest)),
+    )
+}
 
 /// Availability of the OS-backed keyring.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -208,13 +229,25 @@ impl KeyringVault {
     /// Returns [`VaultError::KeyringUnavailable`] when the feature or platform
     /// is absent or Secret Service cannot be reached.
     pub fn open_or_create() -> Result<Self, VaultError> {
+        Self::open_or_create_scoped(KEYRING_SERVICE, KEYRING_ACCOUNT)
+    }
+
+    /// Open or create a key in the real Linux Secret Service using explicit
+    /// service and account identifiers (for per-profile scoping).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::KeyringUnavailable`] when the feature or platform
+    /// is absent or Secret Service cannot be reached.
+    pub fn open_or_create_scoped(service: &str, account: &str) -> Result<Self, VaultError> {
         #[cfg(all(feature = "keyring", target_os = "linux"))]
         {
             let store = OsSecretStore;
-            Self::open_or_create_with(&store, KEYRING_SERVICE, KEYRING_ACCOUNT)
+            Self::open_or_create_with(&store, service, account)
         }
         #[cfg(not(all(feature = "keyring", target_os = "linux")))]
         {
+            let _ = (service, account);
             Err(VaultError::KeyringUnavailable)
         }
     }
@@ -228,13 +261,26 @@ impl KeyringVault {
     /// is absent or Secret Service cannot be reached, and
     /// [`VaultError::KeyringKeyInvalid`] when the entry is missing or invalid.
     pub fn open_existing() -> Result<Self, VaultError> {
+        Self::open_existing_scoped(KEYRING_SERVICE, KEYRING_ACCOUNT)
+    }
+
+    /// Open an existing key in the real Linux Secret Service using explicit
+    /// service and account identifiers without creating a new entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::KeyringUnavailable`] when the feature or platform
+    /// is absent or Secret Service cannot be reached, and
+    /// [`VaultError::KeyringKeyInvalid`] when the entry is missing or invalid.
+    pub fn open_existing_scoped(service: &str, account: &str) -> Result<Self, VaultError> {
         #[cfg(all(feature = "keyring", target_os = "linux"))]
         {
             let store = OsSecretStore;
-            Self::open_existing_with(&store, KEYRING_SERVICE, KEYRING_ACCOUNT)
+            Self::open_existing_with(&store, service, account)
         }
         #[cfg(not(all(feature = "keyring", target_os = "linux")))]
         {
+            let _ = (service, account);
             Err(VaultError::KeyringUnavailable)
         }
     }

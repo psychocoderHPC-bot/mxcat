@@ -528,9 +528,26 @@ fn invalid_ports_and_durations_are_rejected() {
             "18446744073709551615h",
         ],
         vec!["listen", "foo", "-p", "4096", "--timeout", "0s"],
-        vec!["listen", "foo", "-p", "4096", "--timeout", "30s"],
-        vec!["listen", "foo", "-p", "4096", "--heartbeat", "50s"],
-        vec!["listen", "foo", "-p", "4096", "--heartbeat", "1h"],
+        vec![
+            "listen",
+            "foo",
+            "-p",
+            "4096",
+            "--heartbeat",
+            "50s",
+            "--timeout",
+            "120s",
+        ],
+        vec![
+            "listen",
+            "foo",
+            "-p",
+            "4096",
+            "--heartbeat",
+            "20s",
+            "--timeout",
+            "30s",
+        ],
         vec!["listen", "foo", "-p", "4096", "--handshake-timeout", "0s"],
         vec!["listen", "foo", "-p", "4096", "--handshake-timeout", "3"],
         vec!["connect", "foo", "-p", "8080", "--wait", "1"],
@@ -750,7 +767,6 @@ fn conflicting_and_duplicate_singletons_are_rejected() {
             "stun:stun.example.org:3478",
             "--no-stun",
         ],
-        vec!["listen", "foo", "-p", "4096", "--relay-only"],
         vec![
             "listen",
             "foo",
@@ -1678,4 +1694,120 @@ fn login_device_name_is_validated_and_bounded() {
             INVALID_ARGUMENT,
         );
     }
+}
+
+#[test]
+fn login_matrix_id_and_homeserver_are_validated_before_resolution() {
+    let local_255 = "a".repeat(242);
+    let user_255 = format!("@{local_255}:example.org");
+    assert_eq!(user_255.len(), 255);
+    let parsed = parse(&[
+        "login",
+        "-u",
+        user_255.as_str(),
+        "--homeserver",
+        "https://matrix.example.org",
+    ]);
+    match parsed.action {
+        Action::Login(spec) => {
+            assert_eq!(spec.user, user_255);
+            assert_eq!(
+                spec.homeserver.as_deref(),
+                Some("https://matrix.example.org")
+            );
+        }
+        other => panic!("unexpected action {other:?}"),
+    }
+
+    let local_256 = "a".repeat(243);
+    let user_256 = format!("@{local_256}:example.org");
+    assert_eq!(user_256.len(), 256);
+    assert_invalid(&["login", "-u", user_256.as_str()], INVALID_ARGUMENT);
+
+    for (user, url) in [
+        ("@rene:example.org", "https://example.org"),
+        ("@rene:example.org", "https://matrix.example.org"),
+        (
+            "@rene:example.org",
+            "https://matrix.example.org:8448/base/path",
+        ),
+        ("@rene:helmholtz.cloud", "https://matrix.helmholtz.cloud"),
+        ("@rene:matrix.org", "https://matrix.org"),
+    ] {
+        let invocation = parse(&["login", "-u", user, "--homeserver", url]);
+        match invocation.action {
+            Action::Login(spec) => assert_eq!(spec.homeserver.as_deref(), Some(url)),
+            other => panic!("unexpected action {other:?}"),
+        }
+    }
+
+    for (user, url) in [
+        ("@rene:example.org", "https://evil.example.com"),
+        ("@rene:example.org", "https://notexample.org"),
+        ("@rene:example.org", "https://matrix.example.org.evil.com"),
+        ("@rene:example.org", "https://example.org.evil.com"),
+        ("@rene:[2001:db8::1]", "https://[2001:db8::2]"),
+    ] {
+        assert_invalid(
+            &["login", "-u", user, "--homeserver", url],
+            INVALID_ARGUMENT,
+        );
+    }
+}
+
+#[test]
+fn opaque_selector_bounds_match_runtime_contracts() {
+    let device_max = "D".repeat(255);
+    assert!(run(&["trust", "--device", device_max.as_str()]).is_ok());
+    assert!(
+        run(&[
+            "connect",
+            "foo",
+            "-p",
+            "8080",
+            "--device",
+            device_max.as_str()
+        ])
+        .is_ok()
+    );
+    let device_over = "D".repeat(256);
+    for prefix in [
+        vec!["trust", "--device"],
+        vec!["revoke", "--device"],
+        vec!["verify", "--device"],
+        vec!["approver", "add", "--device"],
+        vec!["approver", "remove", "--device"],
+        vec!["request-access", "--device"],
+        vec!["connect", "foo", "-p", "8080", "--device"],
+    ] {
+        let mut argv = prefix;
+        argv.push(device_over.as_str());
+        assert_invalid(&argv, INVALID_ARGUMENT);
+    }
+
+    let job_max = format!("a{}", "b".repeat(63));
+    assert_eq!(job_max.len(), 64);
+    assert!(run(&["stop", "--job", job_max.as_str()]).is_ok());
+    let job_over = format!("a{}", "b".repeat(64));
+    assert_eq!(job_over.len(), 65);
+    assert_invalid(&["stop", "--job", job_over.as_str()], INVALID_ARGUMENT);
+    assert_invalid(&["stop", "--job=-leading"], INVALID_ARGUMENT);
+    for invalid in [".dot", "_under", "bad id", "bad/id", "bad:id"] {
+        assert_invalid(&["stop", "--job", invalid], INVALID_ARGUMENT);
+    }
+
+    let request_max = "r".repeat(128);
+    assert!(run(&["approve", "--request", request_max.as_str()]).is_ok());
+    assert!(run(&["deny", "--request", request_max.as_str()]).is_ok());
+    let request_over = "r".repeat(129);
+    assert_invalid(
+        &["approve", "--request", request_over.as_str()],
+        INVALID_ARGUMENT,
+    );
+    assert_invalid(
+        &["deny", "--request", request_over.as_str()],
+        INVALID_ARGUMENT,
+    );
+    assert_invalid(&["approve", "--request", "bad\nid"], INVALID_ARGUMENT);
+    assert_invalid(&["deny", "--request", ""], INVALID_ARGUMENT);
 }

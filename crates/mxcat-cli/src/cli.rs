@@ -16,6 +16,7 @@ use std::num::NonZeroU16;
 use std::path::PathBuf;
 
 use clap::Parser;
+use mxcat_matrix::identity::{ServerName, resolve_explicit_homeserver};
 use mxcat_runtime::DeviceDisplayName;
 
 use crate::args::{
@@ -865,7 +866,7 @@ pub fn normalize(cli: Cli) -> Result<ParsedInvocation, CliError> {
             let homeserver = args
                 .homeserver
                 .as_deref()
-                .map(validate_homeserver_url)
+                .map(|raw| validate_login_homeserver(&user, raw))
                 .transpose()?;
             let device_name = args
                 .device_name
@@ -885,19 +886,19 @@ pub fn normalize(cli: Cli) -> Result<ParsedInvocation, CliError> {
         ActionCommand::Devices => (Action::Devices, SignalingConfig::matrix()),
         ActionCommand::Trust(args) => (
             Action::Trust {
-                device: validate_opaque_id(&args.device, "device ID")?,
+                device: validate_device_id(&args.device, "device ID")?,
             },
             SignalingConfig::matrix(),
         ),
         ActionCommand::Revoke(args) => (
             Action::Revoke {
-                device: validate_opaque_id(&args.device, "device ID")?,
+                device: validate_device_id(&args.device, "device ID")?,
             },
             SignalingConfig::matrix(),
         ),
         ActionCommand::Verify(args) => (
             Action::Verify {
-                device: validate_opaque_id(&args.device, "device ID")?,
+                device: validate_device_id(&args.device, "device ID")?,
             },
             SignalingConfig::matrix(),
         ),
@@ -943,31 +944,31 @@ pub fn normalize(cli: Cli) -> Result<ParsedInvocation, CliError> {
         ActionCommand::Approver(args) => {
             let action = match args.command {
                 ApproverCommand::Add(args) => ApproverAction::Add {
-                    device: validate_opaque_id(&args.device, "device ID")?,
+                    device: validate_device_id(&args.device, "device ID")?,
                 },
                 ApproverCommand::List => ApproverAction::List,
                 ApproverCommand::Remove(args) => ApproverAction::Remove {
-                    device: validate_opaque_id(&args.device, "device ID")?,
+                    device: validate_device_id(&args.device, "device ID")?,
                 },
             };
             (Action::Approver(action), SignalingConfig::matrix())
         }
         ActionCommand::RequestAccess(args) => (
             Action::RequestAccess {
-                device: validate_opaque_id(&args.device, "device ID")?,
+                device: validate_device_id(&args.device, "device ID")?,
             },
             SignalingConfig::matrix(),
         ),
         ActionCommand::Approvals => (Action::Approvals, SignalingConfig::matrix()),
         ActionCommand::Approve(args) => (
             Action::Approve {
-                request: validate_opaque_id(&args.request, "request ID")?,
+                request: validate_request_id(&args.request)?,
             },
             SignalingConfig::matrix(),
         ),
         ActionCommand::Deny(args) => (
             Action::Deny {
-                request: validate_opaque_id(&args.request, "request ID")?,
+                request: validate_request_id(&args.request)?,
             },
             SignalingConfig::matrix(),
         ),
@@ -1150,7 +1151,12 @@ fn normalize_listen(args: ListenArgs) -> Result<(ListenerJob, SignalingConfig), 
         DEFAULT_HANDSHAKE_TIMEOUT_MS,
         false,
     )?;
-    validate_timeout(timeout, heartbeat)?;
+    // One-sided CLI overrides may be completed by config/env tiers, so only
+    // validate here when both timers are fixed by the CLI. The effective pair
+    // is always validated during configuration resolution.
+    if heartbeat_explicit && timeout_explicit {
+        validate_timeout(timeout, heartbeat)?;
+    }
 
     let signaling = normalize_signaling(
         signaling,
@@ -1304,7 +1310,7 @@ fn normalize_connect(args: ConnectArgs) -> Result<(ConnectJob, SignalingConfig),
 
     let device = device_raw
         .as_deref()
-        .map(|raw| validate_opaque_id(raw, "device ID"))
+        .map(|raw| validate_device_id(raw, "device ID"))
         .transpose()?;
 
     if no_wait && wait.is_some() {
@@ -1865,10 +1871,10 @@ fn normalize_ice_policy(
 
     let turn = turn_raw.map(convert_turn_mode).unwrap_or(TurnMode::Off);
     let turn_explicit = turn_raw.is_some();
-    if relay_only && turn != TurnMode::Matrix {
+    if relay_only && turn_explicit && turn != TurnMode::Matrix {
         return Err(CliError::new(
             INVALID_ARGUMENT,
-            "`--relay-only` requires an effective `--turn matrix` policy",
+            "`--relay-only` conflicts with explicit `--turn off`; use `--turn matrix`",
         ));
     }
 
@@ -1918,7 +1924,7 @@ fn normalize_stop(args: StopArgs) -> Result<StopSelector, CliError> {
             "`stop` requires either `-n/--name NAME` or `--job JOB`",
         )),
         (Some(name), None) => Ok(StopSelector::Name(ServiceName::new(name)?)),
-        (None, Some(job)) => Ok(StopSelector::Job(validate_opaque_id(job, "job ID")?)),
+        (None, Some(job)) => Ok(StopSelector::Job(validate_job_id(job)?)),
     }
 }
 
@@ -1980,17 +1986,38 @@ pub(crate) fn validate_service_name(raw: &str, field: &str) -> Result<String, Cl
     Ok(raw.to_string())
 }
 
-fn validate_opaque_id(raw: &str, field: &str) -> Result<String, CliError> {
-    let valid = !raw.is_empty()
-        && raw.len() <= 256
-        && raw.bytes().all(|byte| (0x21..=0x7e).contains(&byte));
-    if !valid {
+fn validate_device_id(raw: &str, field: &str) -> Result<String, CliError> {
+    mxcat_core::DeviceId::new(raw)
+        .map(|_| raw.to_owned())
+        .map_err(|_| {
+            CliError::new(
+                INVALID_ARGUMENT,
+                format!(
+                    "{field} must be 1 to 255 printable ASCII characters without whitespace or control characters"
+                ),
+            )
+        })
+}
+
+fn validate_job_id(raw: &str) -> Result<String, CliError> {
+    mxcat_core::JobId::new(raw)
+        .map(|_| raw.to_owned())
+        .map_err(|_| {
+            CliError::new(
+                INVALID_ARGUMENT,
+                "job ID must be 1 to 64 ASCII characters matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+            )
+        })
+}
+
+fn validate_request_id(raw: &str) -> Result<String, CliError> {
+    if raw.is_empty() || raw.len() > 128 || raw.chars().any(char::is_control) {
         return Err(CliError::new(
             INVALID_ARGUMENT,
-            format!("{field} must be a non-empty printable ASCII token"),
+            "request ID must be 1 to 128 bytes without control characters",
         ));
     }
-    Ok(raw.to_string())
+    Ok(raw.to_owned())
 }
 
 fn validate_matrix_id(raw: &str) -> Result<String, CliError> {
@@ -2000,7 +2027,8 @@ fn validate_matrix_id(raw: &str) -> Result<String, CliError> {
             format!("invalid Matrix ID {raw:?}; expected a full ID such as @rene:example.org"),
         )
     };
-    if raw.is_empty() || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    if raw.is_empty() || raw.len() > 255 || raw.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
         return Err(invalid());
     }
     let Some(rest) = raw.strip_prefix('@') else {
@@ -2061,6 +2089,32 @@ fn validate_homeserver_url(raw: &str) -> Result<String, CliError> {
         )
     })?;
     Ok(raw.to_string())
+}
+
+fn validate_login_homeserver(user: &str, raw: &str) -> Result<String, CliError> {
+    let homeserver = validate_homeserver_url(raw)?;
+    let server_name = user
+        .split_once(':')
+        .map(|(_, server)| server)
+        .ok_or_else(|| {
+            CliError::new(
+                INVALID_ARGUMENT,
+                format!("invalid Matrix ID {user:?}; expected a full ID such as @rene:example.org"),
+            )
+        })?;
+    let server = ServerName::parse(server_name).map_err(|error| {
+        CliError::new(
+            INVALID_ARGUMENT,
+            format!("invalid Matrix ID {user:?}: {error}"),
+        )
+    })?;
+    resolve_explicit_homeserver(&server, &homeserver).map_err(|error| {
+        CliError::new(
+            INVALID_ARGUMENT,
+            format!("invalid homeserver URL {homeserver:?}: {error}"),
+        )
+    })?;
+    Ok(homeserver)
 }
 
 fn validate_interface(raw: &str) -> Result<String, CliError> {

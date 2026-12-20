@@ -413,6 +413,105 @@ async fn mismatch_rejects_and_cancels_without_confirming() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn approved_peer_sas_mismatch_revokes_approval_and_persists_reset() {
+    let mut runtime = VerifyEnv::new("verify-mismatch-approved", Duration::from_secs(30)).await;
+    runtime.client.call(IpcRequest::Devices).await.unwrap();
+    runtime
+        .client
+        .call(IpcRequest::Trust {
+            device: "ELEMENT1".into(),
+        })
+        .await
+        .expect("verified peer trusted");
+    let store = runtime.env.store(&runtime.env.paths("verify"));
+    assert!(
+        store
+            .load_approvals()
+            .unwrap()
+            .approved_devices
+            .iter()
+            .any(|device| device.device_id == "ELEMENT1")
+    );
+
+    runtime.hub.script_verification_polls(
+        "ELEMENT1",
+        vec![VerificationStatus::Prompt(sample_sas_prompt())],
+    );
+    runtime
+        .client
+        .call(IpcRequest::Verify {
+            device: "ELEMENT1".into(),
+        })
+        .await
+        .unwrap();
+    let _ = wait_for_prompt(&mut runtime.client, "ELEMENT1").await;
+    let error = runtime
+        .client
+        .call(IpcRequest::VerifyRespond {
+            device: "ELEMENT1".into(),
+            confirm: false,
+        })
+        .await
+        .expect_err("mismatch must fail");
+    assert_eq!(error.code, "VERIFICATION_MISMATCH");
+    assert_eq!(error.exit_code(), 10);
+
+    let approvals = store.load_approvals().unwrap();
+    assert!(
+        approvals
+            .approved_devices
+            .iter()
+            .all(|device| device.device_id != "ELEMENT1"),
+        "failed SAS must remove local approval"
+    );
+    let trust = store.load_device_trust().unwrap();
+    let record = trust.get("ELEMENT1").expect("persisted trust record");
+    assert!(record.verification_reset);
+    assert!(!record.verified);
+
+    match runtime.client.call(IpcRequest::Devices).await.unwrap() {
+        IpcResult::Devices { devices } => {
+            let peer = devices
+                .iter()
+                .find(|device| device.device_id == "ELEMENT1")
+                .expect("peer listed");
+            assert!(!peer.approved, "failed SAS must not preserve approval");
+        }
+        other => panic!("unexpected devices result: {other:?}"),
+    }
+    let trust_error = runtime
+        .client
+        .call(IpcRequest::Trust {
+            device: "ELEMENT1".into(),
+        })
+        .await
+        .expect_err("reset peer requires fresh verification");
+    assert_eq!(trust_error.code, "TRUST_REQUIRED");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let synced = runtime
+            .hub
+            .approvals_synced_to(OWN)
+            .is_some_and(|approvals| {
+                approvals
+                    .approved_devices
+                    .iter()
+                    .all(|device| device.device_id != "ELEMENT1")
+            });
+        if synced {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "approval removal must sync to the backend"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remote_cancel_denied_and_timeout_are_propagated() {
     let mut runtime = VerifyEnv::new("verify-cancel", Duration::from_secs(30)).await;
     runtime.hub.script_verification_polls(

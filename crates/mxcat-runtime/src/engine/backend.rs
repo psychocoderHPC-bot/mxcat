@@ -23,6 +23,30 @@ use crate::store::{ApprovalState, SecretText, StoredCredentials};
 /// Boxed backend future.
 pub type BackendFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, EngineError>> + Send + 'a>>;
 
+/// Boxed result future for session restore, whose failure may still carry
+/// credentials rotated by a successful OAuth refresh.
+pub type RestoreFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<RestoreOutcome, RestoreFailure>> + Send + 'a>>;
+
+/// Session restore failure that keeps rotated credentials available to the
+/// caller for atomic persistence even though the session was not attached.
+#[derive(Debug)]
+pub struct RestoreFailure {
+    /// Underlying restore failure.
+    pub error: EngineError,
+    /// Credentials rotated by a successful refresh before a later step failed.
+    pub refreshed_credentials: Option<StoredCredentials>,
+}
+
+impl From<EngineError> for RestoreFailure {
+    fn from(error: EngineError) -> Self {
+        Self {
+            error,
+            refreshed_credentials: None,
+        }
+    }
+}
+
 /// One directory device reported by the trusted Matrix backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectoryDevice {
@@ -571,10 +595,7 @@ pub trait MatrixBackend: Send + Sync {
     /// The default is used by transport-neutral test backends and returns the
     /// stored account identity without network access. Production backends
     /// attach the SDK session and fail closed when unlock material is absent.
-    fn restore_session<'a>(
-        &'a self,
-        request: RestoreSessionRequest,
-    ) -> BackendFuture<'a, RestoreOutcome> {
+    fn restore_session<'a>(&'a self, request: RestoreSessionRequest) -> RestoreFuture<'a> {
         Box::pin(async move {
             Ok(RestoreOutcome {
                 session: Some(InstalledSession {
@@ -836,10 +857,7 @@ impl MatrixBackend for ProductionMatrixBackend {
         }
     }
 
-    fn restore_session<'a>(
-        &'a self,
-        request: RestoreSessionRequest,
-    ) -> BackendFuture<'a, RestoreOutcome> {
+    fn restore_session<'a>(&'a self, request: RestoreSessionRequest) -> RestoreFuture<'a> {
         #[cfg(feature = "matrix-sdk")]
         {
             self.inner.restore_session(request)
@@ -848,9 +866,9 @@ impl MatrixBackend for ProductionMatrixBackend {
         {
             let _ = request;
             Box::pin(async {
-                Err(EngineError::BackendUnavailable(
+                Err(RestoreFailure::from(EngineError::BackendUnavailable(
                     "matrix-sdk feature is not enabled".into(),
-                ))
+                )))
             })
         }
     }
@@ -1207,8 +1225,9 @@ mod production {
     use super::{
         BackendFuture, DirectoryDevice, InboundEnrollment, InboundEvent, InboundProtocol,
         LoginConfirmation, LoginPollOutcome, LoginStart, LoginStartRequest, OwnIdentity,
-        RefreshOutcome, RestoreOutcome, RestoreSessionRequest, SasEmojiPrompt, SasPrompt,
-        TurnCredentialsLease, VerificationCancelKind, VerificationSnapshot, VerificationStatus,
+        RefreshOutcome, RestoreFailure, RestoreFuture, RestoreOutcome, RestoreSessionRequest,
+        SasEmojiPrompt, SasPrompt, TurnCredentialsLease, VerificationCancelKind,
+        VerificationSnapshot, VerificationStatus,
     };
     use crate::engine::EngineError;
     use crate::engine::state::sanitize_approval_provenance;
@@ -2213,10 +2232,7 @@ mod production {
             }
         }
 
-        pub fn restore_session<'a>(
-            &'a self,
-            request: RestoreSessionRequest,
-        ) -> BackendFuture<'a, RestoreOutcome> {
+        pub fn restore_session<'a>(&'a self, request: RestoreSessionRequest) -> RestoreFuture<'a> {
             Box::pin(async move {
                 let previous_generation = self
                     .live
@@ -2248,18 +2264,20 @@ mod production {
                 let sdk = SdkMatrix::connect(&config)
                     .await
                     .map_err(Self::map_connect_error)?;
-                if sdk.homeserver().base_url() != stored.homeserver.trim_end_matches('/') {
-                    return Err(EngineError::LoginRequired(
+                if !homeserver_urls_equal(sdk.homeserver().base_url(), &stored.homeserver) {
+                    return Err(RestoreFailure::from(EngineError::LoginRequired(
                         "stored Matrix homeserver does not match the resolved homeserver; run mxcat login"
                             .into(),
-                    ));
+                    )));
                 }
-                let refreshed = sdk
-                    .restore_oauth_session(&matrix_credentials, request.now_ms)
-                    .await
-                    .map_err(|err| match err {
+                let restore_error = |sdk_error: SdkError,
+                                     rotated: Option<MatrixCredentials>|
+                 -> RestoreFailure {
+                    let error = match sdk_error {
                         SdkError::AccountMismatch
                         | SdkError::NotLoggedIn
+                        | SdkError::HomeserverMismatch
+                        | SdkError::SessionAlreadyRestored
                         | SdkError::MalformedSession
                         | SdkError::RefreshTerminal => EngineError::LoginRequired(
                             "stored Matrix session cannot be restored; run mxcat login".into(),
@@ -2269,42 +2287,70 @@ mod production {
                                 .into(),
                         ),
                         other => EngineError::Backend(other.to_string()),
-                    })?;
-                let refreshed_credentials = match refreshed {
-                    Some(refreshed) => {
-                        let refreshed_stored =
-                            stored_from_matrix_credentials(refreshed, request.now_ms)?;
-                        if refreshed_stored.user_id != stored.user_id
-                            || refreshed_stored.device_id != stored.device_id
-                            || refreshed_stored.homeserver.trim_end_matches('/')
-                                != stored.homeserver.trim_end_matches('/')
-                            || !refreshed_stored.has_oauth_session()
-                        {
-                            let _ = sdk.logout().await;
-                            return Err(EngineError::LoginRequired(
-                                "restored session refresh changed account or device; run mxcat login"
-                                    .into(),
-                            ));
-                        }
-                        Some(refreshed_stored)
+                    };
+                    let refreshed_credentials = rotated.and_then(|credentials| {
+                        validated_refreshed_stored(&stored, credentials, request.now_ms)
+                    });
+                    RestoreFailure {
+                        error,
+                        refreshed_credentials,
                     }
-                    None => None,
                 };
+                let mut refreshed_credentials = None;
+                let refreshed = match sdk
+                    .restore_oauth_session(&matrix_credentials, request.now_ms)
+                    .await
+                {
+                    Ok(refreshed) => refreshed,
+                    Err(error) => {
+                        let (sdk_error, rotated) = error.into_restore_parts();
+                        return Err(restore_error(sdk_error, rotated));
+                    }
+                };
+                if let Some(refreshed) = refreshed {
+                    let Some(refreshed_stored) =
+                        validated_refreshed_stored(&stored, refreshed, request.now_ms)
+                    else {
+                        let _ = sdk.logout().await;
+                        return Err(restore_error(SdkError::AccountMismatch, None));
+                    };
+                    refreshed_credentials = Some(refreshed_stored);
+                }
                 let expected_user = UserId::parse(&stored.user_id)
                     .map_err(|err| EngineError::InvalidRequest(err.to_string()))?;
                 let expected_device = MatrixDeviceId::parse(&stored.device_id)
                     .map_err(|err| EngineError::InvalidRequest(err.to_string()))?;
-                sdk.confirm_identity(Some(&expected_user), Some(&expected_device))
+                if let Err(error) = sdk
+                    .confirm_identity(Some(&expected_user), Some(&expected_device))
                     .await
-                    .map_err(|err| EngineError::Backend(err.to_string()))?;
-                let session = self
+                {
+                    let keep_rotated = !matches!(error, SdkError::AccountMismatch);
+                    return Err(RestoreFailure {
+                        error: EngineError::Backend(error.to_string()),
+                        refreshed_credentials: if keep_rotated {
+                            refreshed_credentials
+                        } else {
+                            None
+                        },
+                    });
+                }
+                let session = match self
                     .install_live_if_previous(
                         Arc::new(sdk),
                         expected_user,
                         expected_device,
                         previous_generation,
                     )
-                    .await?;
+                    .await
+                {
+                    Ok(session) => session,
+                    Err(error) => {
+                        return Err(RestoreFailure {
+                            error,
+                            refreshed_credentials,
+                        });
+                    }
+                };
                 Ok(RestoreOutcome {
                     session: Some(session),
                     refreshed_credentials,
@@ -3328,6 +3374,29 @@ mod production {
         Ok(stored)
     }
 
+    fn homeserver_urls_equal(left: &str, right: &str) -> bool {
+        match (
+            mxcat_matrix::identity::normalize_homeserver_base_url(left),
+            mxcat_matrix::identity::normalize_homeserver_base_url(right),
+        ) {
+            (Ok(left), Ok(right)) => left == right,
+            _ => false,
+        }
+    }
+
+    fn validated_refreshed_stored(
+        original: &StoredCredentials,
+        credentials: MatrixCredentials,
+        now_ms: u64,
+    ) -> Option<StoredCredentials> {
+        let stored = stored_from_matrix_credentials(credentials, now_ms).ok()?;
+        (stored.user_id == original.user_id
+            && stored.device_id == original.device_id
+            && homeserver_urls_equal(&stored.homeserver, &original.homeserver)
+            && stored.has_oauth_session())
+        .then_some(stored)
+    }
+
     fn sdk_credentials_from_stored(
         stored: &StoredCredentials,
     ) -> Result<MatrixCredentials, EngineError> {
@@ -3570,7 +3639,7 @@ mod production {
 
             // A restarted backend with the same profile state still refuses restore.
             let restarted = ProductionInner::new();
-            let error = restarted
+            let failure = restarted
                 .restore_session(RestoreSessionRequest {
                     credentials: stored.clone(),
                     state_dir: Some(state_dir.clone()),
@@ -3579,8 +3648,9 @@ mod production {
                 })
                 .await
                 .expect_err("poisoned store must refuse restore after restart");
-            assert!(matches!(error, EngineError::BackendUnavailable(_)));
-            assert!(error.to_string().contains("fresh store"));
+            assert!(matches!(failure.error, EngineError::BackendUnavailable(_)));
+            assert!(failure.error.to_string().contains("fresh store"));
+            assert!(failure.refreshed_credentials.is_none());
             assert!(restarted.live_snapshot().is_none());
 
             // Explicit fresh-store path: a new empty state directory is unpoisoned

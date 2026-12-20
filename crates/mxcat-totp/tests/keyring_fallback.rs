@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use mxcat_totp::{
     KEYRING_ACCOUNT, KEYRING_SERVICE, KeyNamespace, KeyringStatus, KeyringVault, PassphraseVault,
-    VaultBackend, VaultError, VaultKeyStore, keyring_status, select_backend_with,
-    select_vault_backend,
+    VaultBackend, VaultError, VaultKeyStore, keyring_status, scoped_keyring_identity,
+    select_backend_with, select_vault_backend,
 };
 use secrecy::SecretString;
 use zeroize::Zeroizing;
@@ -212,4 +212,48 @@ fn real_keyring_probe_never_panics_or_requires_dbus() {
         "keyring probe unexpectedly slow"
     );
     eprintln!("keyring probe: {status:?}, elapsed {:?}", start.elapsed());
+}
+
+#[test]
+fn scoped_keyring_identity_is_stable_and_profile_separated() {
+    let first = scoped_keyring_identity(
+        "default",
+        std::path::Path::new("/home/a/state/mxcat/default"),
+    );
+    let again = scoped_keyring_identity(
+        "default",
+        std::path::Path::new("/home/a/state/mxcat/default"),
+    );
+    let other_profile =
+        scoped_keyring_identity("work", std::path::Path::new("/home/a/state/mxcat/work"));
+    let other_root = scoped_keyring_identity(
+        "default",
+        std::path::Path::new("/home/b/state/mxcat/default"),
+    );
+    assert_eq!(first, again);
+    assert_eq!(first.0, KEYRING_SERVICE);
+    assert_ne!(first.1, other_profile.1);
+    assert_ne!(first.1, other_root.1);
+    assert!(first.1.starts_with(KEYRING_ACCOUNT));
+
+    let store = FakeStore::new(true);
+    let scoped = KeyringVault::open_or_create_with(&store, &first.0, &first.1)
+        .expect("scoped keyring create");
+    let envelope = scoped
+        .seal_data(KeyNamespace::Totp, 1, b"profile-scoped payload")
+        .expect("seal");
+    assert!(store.load_key(&first.0, &first.1).expect("load").is_some());
+    assert!(
+        store
+            .load_key(KEYRING_SERVICE, KEYRING_ACCOUNT)
+            .expect("legacy slot")
+            .is_none(),
+        "scoped profile must not use the global keyring slot"
+    );
+    let reopened =
+        KeyringVault::open_existing_with(&store, &first.0, &first.1).expect("scoped reopen");
+    assert_eq!(
+        &reopened.open_data(&envelope).expect("open")[..],
+        b"profile-scoped payload"
+    );
 }

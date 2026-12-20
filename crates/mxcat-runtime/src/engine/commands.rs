@@ -4,6 +4,7 @@
 //! Non-job engine commands: identity, devices, trust, revoke, discovery,
 //! logout, doctor and delegated enrollment administration.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -20,9 +21,9 @@ use tokio_util::sync::CancellationToken;
 use super::actor::{ActorMsg, CoreCommand};
 use super::approval;
 use super::backend::{
-    LoginConfirmation, LoginPollOutcome, LoginStartRequest, OwnIdentity, RestoreOutcome,
-    RestoreSessionRequest, VerificationOutcome, VerificationSnapshot, VerificationStatus,
-    validate_homeserver_override,
+    LoginConfirmation, LoginPollOutcome, LoginStartRequest, OwnIdentity, RestoreFailure,
+    RestoreOutcome, RestoreSessionRequest, VerificationOutcome, VerificationSnapshot,
+    VerificationStatus, validate_homeserver_override,
 };
 use super::login::{PendingLogin, map_device_code_error};
 use super::state::{AuthState, PendingApproval, approver_record_for};
@@ -31,8 +32,8 @@ use super::{EngineError, EngineInner, proto};
 use crate::daemon::{EngineCommand, EngineContext};
 use crate::ipc::{DeviceInfo, DoctorCheck, IpcResult, SasEmojiInfo};
 use crate::store::{
-    ApprovalState, ApprovedDevice, ApproverRecord, AuditDecision, AuditRecord, SecretText,
-    ServicePolicyRecord, ServicePolicyState, StoreError, StoredCredentials,
+    AccountBinding, ApprovalState, ApprovedDevice, ApproverRecord, AuditDecision, AuditRecord,
+    SecretText, ServicePolicyRecord, ServicePolicyState, StoreError, StoredCredentials,
 };
 use crate::totp::{self, TOTP_AUTH_METHOD, TotpRuntimeError};
 
@@ -74,7 +75,7 @@ pub async fn handle_command(
             include_symbols,
         } => verify_poll(inner, actor_tx, ctx, &device, include_symbols).await,
         EngineCommand::VerifyRespond { device, confirm } => {
-            verify_respond(actor_tx, ctx, &device, confirm).await
+            verify_respond(inner, actor_tx, ctx, &device, confirm).await
         }
         EngineCommand::VerifyCancel { device } => verify_cancel(actor_tx, ctx, &device).await,
         EngineCommand::Discover {
@@ -364,6 +365,28 @@ async fn login(
             super::STRICT_ISOLATION_REFUSED_MESSAGE.to_owned(),
         ));
     }
+    let persisted_binding = ctx
+        .store
+        .load_account_binding()
+        .map_err(EngineError::Storage)?;
+    if let Some(binding) = &persisted_binding {
+        binding.validate().map_err(EngineError::Storage)?;
+    }
+    let bound_before_unlock = {
+        let auth = inner.auth.lock().expect("auth mutex poisoned");
+        auth.bound_account().or_else(|| {
+            persisted_binding
+                .as_ref()
+                .map(|binding| binding.user_id.clone())
+        })
+    };
+    if let Some(bound) = &bound_before_unlock
+        && bound != user
+    {
+        return Err(EngineError::AccountMismatch(
+            "profile is already bound to a different Matrix account".into(),
+        ));
+    }
     if let Some(passphrase) = passphrase {
         ctx.store
             .unlock(passphrase.expose())
@@ -376,26 +399,22 @@ async fn login(
     let stored = ctx.store.load_credentials().map_err(EngineError::Storage)?;
     if let Some(credentials) = &stored {
         credentials.validate().map_err(EngineError::Storage)?;
+        if let Some(bound) = &bound_before_unlock
+            && bound != &credentials.user_id
+        {
+            return Err(EngineError::AccountMismatch(
+                "stored credentials belong to a different Matrix account".into(),
+            ));
+        }
+        if credentials.user_id != user {
+            return Err(EngineError::AccountMismatch(
+                "stored credentials belong to a different Matrix account".into(),
+            ));
+        }
     }
     let had_live_session = inner.backend.live_session().is_some();
     let preserve_existing_session = {
         let auth = inner.auth.lock().expect("auth mutex poisoned");
-        let bound = auth
-            .credentials
-            .as_ref()
-            .map(|credentials| credentials.user_id.as_str())
-            .or_else(|| {
-                stored
-                    .as_ref()
-                    .map(|credentials| credentials.user_id.as_str())
-            });
-        if let Some(bound) = bound
-            && bound != user
-        {
-            return Err(EngineError::AccountMismatch(
-                "profile is already bound to a different Matrix account".into(),
-            ));
-        }
         stored.is_some() || had_live_session || auth.credentials.is_some()
     };
     // Hold one start lock across old-flow cancellation, backend start and
@@ -783,43 +802,71 @@ async fn login_poll(
             // session binding commit together so a concurrent cancel cannot
             // observe a completed poll without installed credentials or leave
             // an orphan installed session.
-            let (save_error, superseded) = {
+            let commit: Result<bool, EngineError> = {
                 let _credential = inner.credential_lock.lock().await;
-                let live_matches = inner
+                if !inner
                     .backend
                     .live_session()
-                    .is_some_and(|live| live.matches(&session));
-                if !live_matches {
-                    (None, true)
+                    .is_some_and(|live| live.matches(&session))
+                {
+                    Ok(true)
                 } else {
-                    let mut auth = inner.auth.lock().expect("auth mutex poisoned");
-                    match ctx.store.save_credentials(&credentials) {
-                        Ok(()) => {
-                            auth.credentials = Some(credentials.clone());
-                            auth.own_identity = Some(session.identity.clone());
-                            auth.own_session_generation = Some(session.generation);
-                            auth.bump_credentials_epoch();
-                            inner.revoke_refresh_owner();
-                            inner.reset_refresh_status_after_credentials_installed();
-                            (None, false)
+                    (|| -> Result<bool, EngineError> {
+                        let mut auth = inner.auth.lock().expect("auth mutex poisoned");
+                        let persisted = ctx
+                            .store
+                            .load_account_binding()
+                            .map_err(EngineError::Storage)?;
+                        if let Some(binding) = &persisted {
+                            binding.validate().map_err(EngineError::Storage)?;
                         }
-                        Err(error) => (Some(error), false),
-                    }
+                        let bound = auth
+                            .bound_account()
+                            .or_else(|| persisted.as_ref().map(|binding| binding.user_id.clone()));
+                        if let Some(bound) = bound
+                            && bound != credentials.user_id
+                        {
+                            return Err(EngineError::AccountMismatch(
+                                "profile is already bound to a different Matrix account".into(),
+                            ));
+                        }
+                        ctx.store
+                            .save_credentials(&credentials)
+                            .map_err(EngineError::Storage)?;
+                        if persisted.is_none() {
+                            ctx.store
+                                .save_account_binding(&AccountBinding::new(
+                                    credentials.user_id.clone(),
+                                ))
+                                .map_err(EngineError::Storage)?;
+                        }
+                        auth.account_binding = Some(credentials.user_id.clone());
+                        auth.credentials = Some(credentials.clone());
+                        auth.own_identity = Some(session.identity.clone());
+                        auth.own_session_generation = Some(session.generation);
+                        auth.bump_credentials_epoch();
+                        inner.revoke_refresh_owner();
+                        inner.reset_refresh_status_after_credentials_installed();
+                        Ok(false)
+                    })()
                 }
             };
             *guard = None;
             drop(guard);
-            if superseded {
-                let _ = inner.backend.discard_session(&session).await;
-                return Err(EngineError::Busy(
-                    "session state changed during login; retry".into(),
-                ));
-            }
-            if let Some(error) = save_error {
-                let _ = inner.backend.logout_session(&session).await;
-                let _ = inner.backend.cancel_login().await;
-                clear_failed_login_session(ctx, inner, preserve_existing).await?;
-                return Err(EngineError::Storage(error));
+            match commit {
+                Ok(true) => {
+                    let _ = inner.backend.discard_session(&session).await;
+                    return Err(EngineError::Busy(
+                        "session state changed during login; retry".into(),
+                    ));
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    let _ = inner.backend.logout_session(&session).await;
+                    let _ = inner.backend.cancel_login().await;
+                    clear_failed_login_session(ctx, inner, preserve_existing).await?;
+                    return Err(error);
+                }
             }
             Ok(IpcResult::LoginCompleted {
                 login_id: login_id.to_owned(),
@@ -881,7 +928,11 @@ async fn unlock(
     ctx: &EngineContext,
     passphrase: &SecretText,
 ) -> Result<IpcResult, EngineError> {
-    let (credentials, snapshot) = {
+    // The key-store unlock below holds credential_lock, which Lock also takes
+    // around both store.lock and TOTP.lock, so store and TOTP key state move
+    // as one atomic transition. The restore section keeps its existing
+    // session_restore_lock -> credential_lock serialization.
+    let (credentials, snapshot, binding_missing) = {
         let _credential = inner.credential_lock.lock().await;
         ctx.store
             .unlock(passphrase.expose())
@@ -892,6 +943,13 @@ async fn unlock(
                 .unlock(passphrase.expose())
                 .map_err(EngineError::Totp)?;
         }
+        let persisted_binding = ctx
+            .store
+            .load_account_binding()
+            .map_err(EngineError::Storage)?;
+        if let Some(binding) = &persisted_binding {
+            binding.validate().map_err(EngineError::Storage)?;
+        }
         let Some(credentials) = ctx.store.load_credentials().map_err(EngineError::Storage)? else {
             return Ok(IpcResult::Unlocked {
                 user: None,
@@ -901,15 +959,21 @@ async fn unlock(
         };
         credentials.validate().map_err(EngineError::Storage)?;
         let auth = inner.auth.lock().expect("auth mutex poisoned");
-        if let Some(bound) = &auth.credentials
-            && bound.user_id != credentials.user_id
+        let bound = auth.bound_account().or_else(|| {
+            persisted_binding
+                .as_ref()
+                .map(|binding| binding.user_id.clone())
+        });
+        if let Some(bound) = bound
+            && bound != credentials.user_id
         {
             return Err(EngineError::AccountMismatch(
                 "stored credentials belong to a different Matrix account".into(),
             ));
         }
+        let missing = persisted_binding.is_none();
         let snapshot = super::credential_snapshot_locked(&auth, Some(&credentials));
-        (credentials, snapshot)
+        (credentials, snapshot, missing)
     };
     let _restore = inner.session_restore_lock.lock().await;
     {
@@ -938,52 +1002,82 @@ async fn unlock(
     };
     let restored = match inner.backend.restore_session(request).await {
         Ok(restored) => restored,
-        Err(EngineError::LoginRequired(message)) | Err(EngineError::AccountMismatch(message)) => {
-            let cleared = inner
-                .clear_session_if_unchanged(ctx.store.as_ref(), &snapshot)
-                .await?;
-            if !cleared {
-                let has_credentials = inner
-                    .auth
-                    .lock()
-                    .map(|auth| auth.credentials.is_some())
-                    .unwrap_or(false);
-                return Err(if has_credentials {
-                    EngineError::Busy("session state changed during unlock; retry".into())
-                } else {
-                    EngineError::LoginRequired(
-                        "session state changed during unlock; login required".into(),
-                    )
-                });
-            }
-            return Err(EngineError::LoginRequired(message));
-        }
-        Err(error) if matches!(error, EngineError::Busy(_)) => {
-            let (unchanged, has_credentials) = {
-                let _credential = inner.credential_lock.lock().await;
-                let _operation = inner.approval_gate.lock_raw().await;
-                let auth = inner.auth.lock().expect("auth mutex poisoned");
-                (
-                    super::credential_snapshot_unchanged(
-                        &auth,
-                        Some(ctx.store.as_ref()),
-                        &snapshot,
-                    ),
-                    auth.credentials.is_some(),
+        Err(failure) => {
+            let RestoreFailure {
+                error,
+                refreshed_credentials,
+            } = failure;
+            let error = if let Some(refreshed) = refreshed_credentials {
+                match super::persist_refreshed_restore_on_failure(
+                    inner,
+                    Some(ctx.store.as_ref()),
+                    &snapshot,
+                    &credentials,
+                    refreshed,
+                    inner.now_ms(),
                 )
+                .await
+                {
+                    Ok(()) => error,
+                    Err(persist_error) => {
+                        let _ = inner
+                            .clear_session_if_unchanged(ctx.store.as_ref(), &snapshot)
+                            .await;
+                        return Err(persist_error);
+                    }
+                }
+            } else {
+                error
             };
-            if !unchanged {
-                return Err(if has_credentials {
-                    EngineError::Busy("session state changed during unlock; retry".into())
-                } else {
-                    EngineError::LoginRequired(
-                        "session state changed during unlock; login required".into(),
-                    )
-                });
+            match error {
+                EngineError::LoginRequired(message) | EngineError::AccountMismatch(message) => {
+                    let cleared = inner
+                        .clear_session_if_unchanged(ctx.store.as_ref(), &snapshot)
+                        .await?;
+                    if !cleared {
+                        let has_credentials = inner
+                            .auth
+                            .lock()
+                            .map(|auth| auth.credentials.is_some())
+                            .unwrap_or(false);
+                        return Err(if has_credentials {
+                            EngineError::Busy("session state changed during unlock; retry".into())
+                        } else {
+                            EngineError::LoginRequired(
+                                "session state changed during unlock; login required".into(),
+                            )
+                        });
+                    }
+                    return Err(EngineError::LoginRequired(message));
+                }
+                EngineError::Busy(_) => {
+                    let (unchanged, has_credentials) = {
+                        let _credential = inner.credential_lock.lock().await;
+                        let _operation = inner.approval_gate.lock_raw().await;
+                        let auth = inner.auth.lock().expect("auth mutex poisoned");
+                        (
+                            super::credential_snapshot_unchanged(
+                                &auth,
+                                Some(ctx.store.as_ref()),
+                                &snapshot,
+                            ),
+                            auth.credentials.is_some(),
+                        )
+                    };
+                    if !unchanged {
+                        return Err(if has_credentials {
+                            EngineError::Busy("session state changed during unlock; retry".into())
+                        } else {
+                            EngineError::LoginRequired(
+                                "session state changed during unlock; login required".into(),
+                            )
+                        });
+                    }
+                    return Err(error);
+                }
+                error => return Err(error),
             }
-            return Err(error);
         }
-        Err(error) => return Err(error),
     };
     let RestoreOutcome {
         session: restored_session,
@@ -1023,7 +1117,16 @@ async fn unlock(
                     Err(error) => persistence_error = Some(error),
                 }
             }
+            if persistence_error.is_none()
+                && binding_missing
+                && let Err(error) = ctx.store.save_account_binding(&AccountBinding::new(
+                    installed_credentials.user_id.clone(),
+                ))
+            {
+                persistence_error = Some(EngineError::Storage(error));
+            }
             if persistence_error.is_none() {
+                auth.account_binding = Some(installed_credentials.user_id.clone());
                 auth.credentials = Some(installed_credentials.clone());
                 auth.own_identity = restored_session
                     .as_ref()
@@ -1136,6 +1239,11 @@ async fn verify_start(
     }
     let initial = inner.backend.verification_start(device.to_owned()).await?;
     if let Some(error) = snapshot_error(&initial) {
+        if verification_failure_revokes(&error) {
+            let revoke_result =
+                revoke_after_failed_verification(inner, actor_tx, ctx, device).await;
+            revoke_result?;
+        }
         return Err(error);
     }
     let (decisions_tx, decisions_rx) = mpsc::unbounded_channel();
@@ -1194,6 +1302,63 @@ async fn complete_explicit_verification(
     Ok(())
 }
 
+fn verification_failure_revokes(error: &EngineError) -> bool {
+    matches!(
+        error,
+        EngineError::VerificationMismatch(_) | EngineError::VerificationDenied(_)
+    )
+}
+
+async fn revoke_after_failed_verification(
+    inner: &Arc<EngineInner>,
+    actor_tx: &mpsc::Sender<ActorMsg>,
+    ctx: &EngineContext,
+    device: &str,
+) -> Result<(), EngineError> {
+    let now = proto::now_ms();
+    let _operation = inner.approval_gate.lock().await?;
+    let (approvals, audit, trust_update, outcome);
+    {
+        let mut auth = inner.auth.lock().expect("auth mutex poisoned");
+        let affected = BTreeSet::from([device.to_owned()]);
+        outcome = auth.apply_trust_change(&affected, now);
+        trust_update = if auth.take_device_trust_dirty() {
+            Some(auth.device_trust_snapshot())
+        } else {
+            None
+        };
+        approvals = auth.approvals.clone();
+        audit = auth.audit_log.clone();
+    }
+    if outcome.approvals_changed {
+        save_approvals(inner, ctx, &approvals)?;
+    }
+    if outcome.audit_changed {
+        save_audit(inner, ctx, &audit)?;
+    }
+    if let Some(trust) = &trust_update {
+        save_device_trust(inner, ctx, trust)?;
+    }
+    sync_approvals(inner, ctx, &approvals).await?;
+    drop(_operation);
+    for revoked in outcome.revoked_devices {
+        if let Ok(core_device) = CoreDeviceId::new(&revoked) {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if actor_tx
+                .send(ActorMsg::CoreCommand {
+                    command: CoreCommand::Revoke(core_device),
+                    reply: reply_tx,
+                })
+                .await
+                .is_ok()
+            {
+                let _ = reply_rx.await;
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn verify_poll(
     inner: &Arc<EngineInner>,
     actor_tx: &mpsc::Sender<ActorMsg>,
@@ -1205,8 +1370,17 @@ async fn verify_poll(
     let outcome = query_verification(actor_tx, ctx.connection_id, device).await?;
     match outcome {
         VerificationOutcome::Failed(failure) => {
+            let error = failure.into_engine_error();
+            let revoke_result = if verification_failure_revokes(&error) {
+                Some(revoke_after_failed_verification(inner, actor_tx, ctx, device).await)
+            } else {
+                None
+            };
             finish_verification(actor_tx, ctx.connection_id).await;
-            Err(failure.into_engine_error())
+            if let Some(result) = revoke_result {
+                result?;
+            }
+            Err(error)
         }
         VerificationOutcome::Snapshot(snapshot) => match &snapshot.status {
             VerificationStatus::Requested
@@ -1244,16 +1418,26 @@ async fn verify_poll(
                 })
             }
             VerificationStatus::Cancelled { .. } | VerificationStatus::TimedOut => {
-                finish_verification(actor_tx, ctx.connection_id).await;
-                Err(status_error(&snapshot.status).unwrap_or_else(|| {
+                let error = status_error(&snapshot.status).unwrap_or_else(|| {
                     EngineError::VerificationCancelled("verification was cancelled".into())
-                }))
+                });
+                let revoke_result = if verification_failure_revokes(&error) {
+                    Some(revoke_after_failed_verification(inner, actor_tx, ctx, device).await)
+                } else {
+                    None
+                };
+                finish_verification(actor_tx, ctx.connection_id).await;
+                if let Some(result) = revoke_result {
+                    result?;
+                }
+                Err(error)
             }
         },
     }
 }
 
 async fn verify_respond(
+    inner: &Arc<EngineInner>,
     actor_tx: &mpsc::Sender<ActorMsg>,
     ctx: &EngineContext,
     device: &str,
@@ -1275,12 +1459,29 @@ async fn verify_respond(
         .map_err(|_| EngineError::Daemon("engine actor stopped".into()))?;
     match result {
         Ok(VerificationOutcome::Failed(failure)) => {
+            let error = failure.into_engine_error();
+            let revoke_result = if verification_failure_revokes(&error) {
+                Some(revoke_after_failed_verification(inner, actor_tx, ctx, device).await)
+            } else {
+                None
+            };
             finish_verification(actor_tx, ctx.connection_id).await;
-            Err(failure.into_engine_error())
+            if let Some(result) = revoke_result {
+                result?;
+            }
+            Err(error)
         }
         Ok(VerificationOutcome::Snapshot(snapshot)) => {
             if let Some(error) = snapshot_error(&snapshot) {
+                let revoke_result = if verification_failure_revokes(&error) {
+                    Some(revoke_after_failed_verification(inner, actor_tx, ctx, device).await)
+                } else {
+                    None
+                };
                 finish_verification(actor_tx, ctx.connection_id).await;
+                if let Some(result) = revoke_result {
+                    result?;
+                }
                 return Err(error);
             }
             Ok(IpcResult::VerifyWaiting {
@@ -1289,7 +1490,15 @@ async fn verify_respond(
             })
         }
         Err(error) => {
+            let revoke_result = if verification_failure_revokes(&error) {
+                Some(revoke_after_failed_verification(inner, actor_tx, ctx, device).await)
+            } else {
+                None
+            };
             finish_verification(actor_tx, ctx.connection_id).await;
+            if let Some(result) = revoke_result {
+                result?;
+            }
             Err(error)
         }
     }
@@ -1520,16 +1729,30 @@ async fn revoke(
     ctx: &EngineContext,
     device: &str,
 ) -> Result<IpcResult, EngineError> {
-    let core_device = validate_device(device)?;
+    validate_device(device)?;
     let now = proto::now_ms();
     let _operation = inner.approval_gate.lock().await?;
-    let (approvals, audit);
+    let (approvals, audit, revoked_devices);
     {
         let _policy_guard = inner
             .totp_policy_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut auth = inner.auth.lock().expect("auth mutex poisoned");
+        let was_approver = auth.is_approver(device);
+        let pending_before: Vec<PendingApproval> = if was_approver {
+            auth.pending_requests
+                .values()
+                .filter(|request| request.approver_device == device)
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut derived = Vec::new();
+        if was_approver && let Ok((_record, revoked)) = auth.remove_approver(device, now) {
+            derived = revoked;
+        }
         auth.approvals
             .approved_devices
             .retain(|entry| entry.device_id != device);
@@ -1541,8 +1764,36 @@ async fn revoke(
         auth.bump_trust_epoch();
         let own_device = auth.own_device_id().unwrap_or_else(|| "local".to_owned());
         let boot_generation = auth.boot_generation;
-        approvals = auth.approvals.clone();
-        audit = auth.record_audit(simple_audit_record(
+        if was_approver {
+            auth.audit_log.push(simple_audit_record(
+                now,
+                own_device.clone(),
+                AuditDecision::ApproverRemoved,
+                None,
+                Some(device.to_owned()),
+                Some(own_device.clone()),
+                Some(boot_generation),
+            ));
+            for pending in &pending_before {
+                auth.audit_log.push(pending.audit_record(
+                    now,
+                    &own_device,
+                    AuditDecision::Cancelled,
+                ));
+            }
+            for revoked in &derived {
+                auth.audit_log.push(simple_audit_record(
+                    now,
+                    own_device.clone(),
+                    AuditDecision::Revoked,
+                    Some(revoked.clone()),
+                    Some(device.to_owned()),
+                    Some(own_device.clone()),
+                    Some(boot_generation),
+                ));
+            }
+        }
+        auth.audit_log.push(simple_audit_record(
             now,
             own_device.clone(),
             AuditDecision::Revoked,
@@ -1551,6 +1802,12 @@ async fn revoke(
             Some(own_device),
             Some(boot_generation),
         ));
+        approvals = auth.approvals.clone();
+        audit = auth.audit_log.clone();
+        let mut ids = BTreeSet::new();
+        ids.insert(device.to_owned());
+        ids.extend(derived);
+        revoked_devices = ids.into_iter().collect::<Vec<_>>();
     }
     let persist_result = async {
         save_approvals(inner, ctx, &approvals)?;
@@ -1561,17 +1818,21 @@ async fn revoke(
     .await;
     drop(_operation);
     let revoke_result = async {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        actor_tx
-            .send(ActorMsg::CoreCommand {
-                command: CoreCommand::Revoke(core_device),
-                reply: reply_tx,
-            })
-            .await
-            .map_err(|_| EngineError::Daemon("engine actor stopped".into()))?;
-        reply_rx
-            .await
-            .map_err(|_| EngineError::Daemon("engine actor stopped".into()))??;
+        for revoked in &revoked_devices {
+            if let Ok(core_device) = CoreDeviceId::new(revoked) {
+                let (reply_tx, reply_rx) = oneshot::channel();
+                actor_tx
+                    .send(ActorMsg::CoreCommand {
+                        command: CoreCommand::Revoke(core_device),
+                        reply: reply_tx,
+                    })
+                    .await
+                    .map_err(|_| EngineError::Daemon("engine actor stopped".into()))?;
+                reply_rx
+                    .await
+                    .map_err(|_| EngineError::Daemon("engine actor stopped".into()))??;
+            }
+        }
         Ok::<(), EngineError>(())
     }
     .await;
@@ -2986,6 +3247,11 @@ async fn lock_command(
         .map_err(|_| EngineError::Daemon("engine actor stopped".into()))?;
     let _ = reply_rx.await;
     {
+        // Lock order: lifecycle_lock -> credential_lock -> totp_policy_lock ->
+        // store/TOTP inner locks. Holding credential_lock across both key-store
+        // changes makes store lock and TOTP key drop one atomic transition with
+        // respect to unlock.
+        let _credential = inner.credential_lock.lock().await;
         let _policy_guard = inner
             .totp_policy_lock
             .lock()

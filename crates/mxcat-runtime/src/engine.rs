@@ -27,7 +27,8 @@ use crate::daemon::{
 };
 use crate::ipc::{IpcError, IpcResult};
 use crate::store::{
-    ProfilePaths, RestoredState, SecretText, StateStore, StoreError, StoredCredentials,
+    AccountBinding, ProfilePaths, RestoredState, SecretText, StateStore, StoreError,
+    StoredCredentials,
 };
 
 pub mod actor;
@@ -51,10 +52,11 @@ pub use auth_refresh::{
 pub use backend::{
     BackendFuture, DirectoryDevice, InboundEnrollment, InboundEvent, InboundProtocol,
     InstalledSession, LoginConfirmation, LoginPollOutcome, LoginStart, LoginStartRequest,
-    MatrixBackend, OwnIdentity, ProductionMatrixBackend, RefreshOutcome, RestoreOutcome,
-    RestoreSessionRequest, SasEmojiPrompt, SasPrompt, SessionGeneration, SharedBackend,
-    TurnCredentialsLease, VerificationCancelKind, VerificationFailure, VerificationFailureKind,
-    VerificationOutcome, VerificationSnapshot, VerificationStatus,
+    MatrixBackend, OwnIdentity, ProductionMatrixBackend, RefreshOutcome, RestoreFailure,
+    RestoreFuture, RestoreOutcome, RestoreSessionRequest, SasEmojiPrompt, SasPrompt,
+    SessionGeneration, SharedBackend, TurnCredentialsLease, VerificationCancelKind,
+    VerificationFailure, VerificationFailureKind, VerificationOutcome, VerificationSnapshot,
+    VerificationStatus,
 };
 pub use control::{ControlError, ControlMessage};
 pub use rtc::{
@@ -626,6 +628,11 @@ pub struct EngineInner {
     /// Serializes binding/policy/lifecycle changes (bind, unbind, implicit
     /// listener binding, listener start, Lock cleanup) so an active service
     /// cannot be rebound or unbound while a listener is starting or running.
+    /// Lock order: lifecycle_lock -> credential_lock -> totp_policy_lock ->
+    /// store/TOTP inner locks; session_restore_lock -> credential_lock ->
+    /// approval_gate. Unlock key-store changes take credential_lock (not
+    /// lifecycle_lock) and its restore section takes session_restore_lock ->
+    /// credential_lock; never acquire these locks in reverse.
     pub(crate) lifecycle_lock: tokio::sync::Mutex<()>,
     /// Active local listener/connector job names registered under the
     /// lifecycle lock so bind/unbind active checks include local jobs.
@@ -665,6 +672,7 @@ pub struct EngineInner {
     enrollment_decision_processed: Arc<AtomicU64>,
     sync_controls_processed: Arc<AtomicU64>,
     protocol_events_processed: Arc<AtomicU64>,
+    heartbeat_pongs_processed: Arc<AtomicU64>,
 }
 
 /// Credential/trust generation captured before an await that may attach a
@@ -742,7 +750,7 @@ pub(crate) fn prepare_refreshed_restore_credentials(
     };
     if refreshed.user_id != original.user_id
         || refreshed.device_id != original.device_id
-        || refreshed.homeserver.trim_end_matches('/') != original.homeserver.trim_end_matches('/')
+        || !homeserver_urls_equal(&refreshed.homeserver, &original.homeserver)
         || !refreshed.has_oauth_session()
     {
         return Err(EngineError::LoginAccountMismatch(
@@ -759,6 +767,61 @@ pub(crate) fn prepare_refreshed_restore_credentials(
     inner.stamp_credentials_expiry(&mut refreshed, now_ms);
     refreshed.validate().map_err(EngineError::Storage)?;
     Ok(refreshed)
+}
+
+/// Persist credentials rotated by a refresh that succeeded before a later
+/// restore step failed. The rotated refresh token is single-use, so dropping it
+/// would force a permanent re-login even though the session is still valid.
+pub(crate) async fn persist_refreshed_restore_on_failure(
+    inner: &Arc<EngineInner>,
+    store: Option<&dyn StateStore>,
+    snapshot: &CredentialStateSnapshot,
+    original: &StoredCredentials,
+    mut refreshed: StoredCredentials,
+    now_ms: u64,
+) -> Result<(), EngineError> {
+    if refreshed.user_id != original.user_id
+        || refreshed.device_id != original.device_id
+        || !homeserver_urls_equal(&refreshed.homeserver, &original.homeserver)
+        || !refreshed.has_oauth_session()
+    {
+        return Err(EngineError::LoginAccountMismatch(
+            "restored session refresh changed account, device or homeserver; login required".into(),
+        ));
+    }
+    let Some(store) = store else {
+        return Err(EngineError::Storage(StoreError::InvalidMetadata(
+            "profile store unavailable",
+        )));
+    };
+    inner.stamp_credentials_expiry(&mut refreshed, now_ms);
+    refreshed.validate().map_err(EngineError::Storage)?;
+    let _credential = inner.credential_lock.lock().await;
+    let _operation = inner.approval_gate.lock_raw().await;
+    let mut auth = inner.auth.lock().expect("auth mutex poisoned");
+    if !credential_snapshot_unchanged(&auth, Some(store), snapshot) {
+        return Err(EngineError::Busy(
+            "session state changed during restore; retry".into(),
+        ));
+    }
+    store
+        .save_credentials(&refreshed)
+        .map_err(EngineError::Storage)?;
+    auth.credentials = Some(refreshed);
+    auth.bump_credentials_epoch();
+    inner.revoke_refresh_owner();
+    inner.reset_refresh_status_after_credentials_installed();
+    Ok(())
+}
+
+pub(crate) fn homeserver_urls_equal(left: &str, right: &str) -> bool {
+    match (
+        mxcat_matrix::identity::normalize_homeserver_base_url(left),
+        mxcat_matrix::identity::normalize_homeserver_base_url(right),
+    ) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
 }
 
 impl EngineInner {
@@ -1044,6 +1107,7 @@ impl EngineInner {
             self.enrollment_decision_processed.clone(),
             self.sync_controls_processed.clone(),
             self.protocol_events_processed.clone(),
+            self.heartbeat_pongs_processed.clone(),
             self.totp.clone(),
             self.totp_clock_monitor.clone(),
             self.totp_policy_lock.clone(),
@@ -1286,6 +1350,7 @@ impl RuntimeEngine {
                 enrollment_decision_processed: Arc::new(AtomicU64::new(0)),
                 sync_controls_processed: Arc::new(AtomicU64::new(0)),
                 protocol_events_processed: Arc::new(AtomicU64::new(0)),
+                heartbeat_pongs_processed: Arc::new(AtomicU64::new(0)),
             }),
         }
     }
@@ -1400,6 +1465,12 @@ impl RuntimeEngine {
         self.inner.protocol_events_processed.load(Ordering::SeqCst)
     }
 
+    /// Test hook: number of heartbeat PONG events processed by the actor.
+    #[doc(hidden)]
+    pub fn heartbeat_pongs_processed(&self) -> u64 {
+        self.inner.heartbeat_pongs_processed.load(Ordering::SeqCst)
+    }
+
     /// Access the shared inner handle for embedding/T9b wiring.
     pub fn inner(&self) -> Arc<EngineInner> {
         self.inner.clone()
@@ -1477,6 +1548,14 @@ impl EngineHandler for RuntimeEngine {
                 .lock()
                 .expect("store slot mutex poisoned")
                 .clone();
+            let missing_binding_user = if state.account_binding.is_none() {
+                state
+                    .credentials
+                    .as_ref()
+                    .map(|credentials| credentials.user_id.clone())
+            } else {
+                None
+            };
             let (approvals, approvals_changed, credentials, snapshot) = {
                 let _credential = self.inner.credential_lock.lock().await;
                 let _operation = self
@@ -1488,6 +1567,13 @@ impl EngineHandler for RuntimeEngine {
                 let approvals_before = state.approvals.clone();
                 let mut auth = self.inner.auth.lock().expect("auth mutex poisoned");
                 auth.restore(state).map_err(|err| err.to_ipc_error())?;
+                if let Some(user_id) = missing_binding_user
+                    && let Some(store) = store.as_deref()
+                {
+                    store
+                        .save_account_binding(&AccountBinding::new(user_id))
+                        .map_err(|err| EngineError::Storage(err).to_ipc_error())?;
+                }
                 self.inner.revoke_refresh_owner();
                 let credentials = auth.credentials.clone();
                 let store_credentials = if credentials.is_some() {
@@ -1571,7 +1657,26 @@ impl EngineHandler for RuntimeEngine {
                 };
                 let restored = match self.inner.backend.restore_session(request).await {
                     Ok(restored) => restored,
-                    Err(error) => {
+                    Err(RestoreFailure {
+                        error,
+                        refreshed_credentials,
+                    }) => {
+                        if let Some(refreshed) = refreshed_credentials
+                            && let Err(persist_error) = persist_refreshed_restore_on_failure(
+                                &self.inner,
+                                store.as_deref(),
+                                &snapshot,
+                                &original_credentials,
+                                refreshed,
+                                now,
+                            )
+                            .await
+                        {
+                            tracing::debug!(
+                                %persist_error,
+                                "failed to persist rotated restore credentials"
+                            );
+                        }
                         tracing::debug!(%error, "stored Matrix session not attached during restore");
                         RestoreOutcome::empty()
                     }
