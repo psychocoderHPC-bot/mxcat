@@ -20,8 +20,9 @@ use tokio_util::sync::CancellationToken;
 use super::actor::{ActorMsg, CoreCommand};
 use super::approval;
 use super::backend::{
-    LoginConfirmation, LoginPollOutcome, LoginStartRequest, OwnIdentity, RestoreSessionRequest,
-    VerificationOutcome, VerificationSnapshot, VerificationStatus, validate_homeserver_override,
+    LoginConfirmation, LoginPollOutcome, LoginStartRequest, OwnIdentity, RestoreOutcome,
+    RestoreSessionRequest, VerificationOutcome, VerificationSnapshot, VerificationStatus,
+    validate_homeserver_override,
 };
 use super::login::{PendingLogin, map_device_code_error};
 use super::state::{AuthState, PendingApproval, approver_record_for};
@@ -30,8 +31,8 @@ use super::{EngineError, EngineInner, proto};
 use crate::daemon::{EngineCommand, EngineContext};
 use crate::ipc::{DeviceInfo, DoctorCheck, IpcResult, SasEmojiInfo};
 use crate::store::{
-    ApprovalState, ApprovedDevice, ApproverRecord, AuditDecision, AuditLog, AuditRecord,
-    SecretText, ServicePolicyRecord, ServicePolicyState, StoreError, StoredCredentials,
+    ApprovalState, ApprovedDevice, ApproverRecord, AuditDecision, AuditRecord, SecretText,
+    ServicePolicyRecord, ServicePolicyState, StoreError, StoredCredentials,
 };
 use crate::totp::{self, TOTP_AUTH_METHOD, TotpRuntimeError};
 
@@ -260,6 +261,36 @@ async fn delete_local_session(
     inner.clear_session(ctx.store.as_ref()).await.map(|_| ())
 }
 
+fn existing_session_is_coherent(inner: &Arc<EngineInner>) -> bool {
+    let auth = inner.auth.lock().expect("auth mutex poisoned");
+    let Some(credentials) = auth.credentials.as_ref() else {
+        return false;
+    };
+    let Some(live) = inner.backend.live_session() else {
+        return false;
+    };
+    auth.own_identity.as_ref() == Some(&live.identity)
+        && auth.own_session_generation == Some(live.generation)
+        && credentials.user_id == live.identity.user_id
+        && credentials.device_id == live.identity.device_id
+}
+
+/// Cleanup after a failed login attempt. When the profile already had a
+/// coherent bound session and only the new attempt failed, keep that session
+/// intact instead of wiping stored credentials while leaving its live backend
+/// attached. A freshly authenticated session that was already installed is
+/// logged out/discarded by the caller before this runs.
+async fn clear_failed_login_session(
+    ctx: &EngineContext,
+    inner: &Arc<EngineInner>,
+    preserve_existing_session: bool,
+) -> Result<(), EngineError> {
+    if preserve_existing_session && existing_session_is_coherent(inner) {
+        return Ok(());
+    }
+    delete_local_session(ctx, inner).await
+}
+
 fn validate_login_success(
     pending: &PendingLogin,
     confirmation: &LoginConfirmation,
@@ -346,7 +377,8 @@ async fn login(
     if let Some(credentials) = &stored {
         credentials.validate().map_err(EngineError::Storage)?;
     }
-    {
+    let had_live_session = inner.backend.live_session().is_some();
+    let preserve_existing_session = {
         let auth = inner.auth.lock().expect("auth mutex poisoned");
         let bound = auth
             .credentials
@@ -364,7 +396,15 @@ async fn login(
                 "profile is already bound to a different Matrix account".into(),
             ));
         }
-    }
+        stored.is_some() || had_live_session || auth.credentials.is_some()
+    };
+    // Hold one start lock across old-flow cancellation, backend start and
+    // runtime pending installation. A concurrent start is rejected as Busy
+    // instead of interleaving and pairing a runtime id with another backend
+    // flow's device code / PKCE state.
+    let _login_start = inner.login_start_lock.try_lock().map_err(|_| {
+        EngineError::Busy("another login start is already in progress; retry".into())
+    })?;
     {
         let mut pending = inner.login.lock().await;
         if let Some(mut old) = pending.take() {
@@ -448,7 +488,7 @@ async fn login(
     ) {
         (Some(verification_uri), Some(user_code), "device_code") => {
             let login_id = proto::random_hex_16()?;
-            let pending = PendingLogin::new(
+            let mut pending = PendingLogin::new(
                 login_id.clone(),
                 user.to_owned(),
                 reported_homeserver.clone(),
@@ -461,6 +501,7 @@ async fn login(
                 started.expires_in_ms,
                 now,
             )?;
+            pending.preserve_existing_session = preserve_existing_session;
             let interval_ms = pending.interval_ms();
             let expires_at_ms = pending.expires_at_ms();
             let verification_uri = pending.verification_uri().unwrap_or_default().to_owned();
@@ -483,7 +524,7 @@ async fn login(
         }
         (Some(verification_uri), None, "browser_pkce") => {
             let login_id = proto::random_hex_16()?;
-            let pending = PendingLogin::new_browser_pkce(
+            let mut pending = PendingLogin::new_browser_pkce(
                 login_id.clone(),
                 user.to_owned(),
                 reported_homeserver.clone(),
@@ -494,6 +535,7 @@ async fn login(
                 started.expires_in_ms,
                 now,
             )?;
+            pending.preserve_existing_session = preserve_existing_session;
             let interval_ms = pending.interval_ms();
             let expires_at_ms = pending.expires_at_ms();
             *inner.login.lock().await = Some(pending);
@@ -586,50 +628,77 @@ async fn login_poll(
         if pending.id != login_id {
             return Err(EngineError::NotFound("unknown login flow".into()));
         }
+        let preserve_existing = pending.preserve_existing_session;
         match pending.next_action(now) {
-            DeviceCodeAction::WaitUntil(_) => Some(login_pending_result(pending, now)),
+            DeviceCodeAction::WaitUntil(_) => {
+                Some((login_pending_result(pending, now), preserve_existing))
+            }
             DeviceCodeAction::Terminal(status) => {
                 let id = pending.id.clone();
                 *guard = None;
                 cancel_backend = true;
-                Some(match status {
-                    DeviceCodeStatus::Denied => {
-                        Err(EngineError::LoginDenied("authorization was denied".into()))
-                    }
-                    DeviceCodeStatus::Expired => {
-                        Err(EngineError::LoginExpired("device code expired".into()))
-                    }
-                    DeviceCodeStatus::Cancelled => {
-                        Err(EngineError::LoginCancelled("login was cancelled".into()))
-                    }
-                    _ => Err(EngineError::LoginDenied(format!(
-                        "login flow {id} already reached a terminal state"
-                    ))),
-                })
+                Some((
+                    match status {
+                        DeviceCodeStatus::Denied => {
+                            Err(EngineError::LoginDenied("authorization was denied".into()))
+                        }
+                        DeviceCodeStatus::Expired => {
+                            Err(EngineError::LoginExpired("device code expired".into()))
+                        }
+                        DeviceCodeStatus::Cancelled => {
+                            Err(EngineError::LoginCancelled("login was cancelled".into()))
+                        }
+                        _ => Err(EngineError::LoginDenied(format!(
+                            "login flow {id} already reached a terminal state"
+                        ))),
+                    },
+                    preserve_existing,
+                ))
             }
             DeviceCodeAction::PollNow => None,
         }
     };
-    if let Some(result) = early {
+    if let Some((result, preserve_existing)) = early {
         if cancel_backend {
             let denied = matches!(result, Err(EngineError::LoginDenied(_)));
             let _ = inner.backend.cancel_login().await;
             if denied {
-                delete_local_session(ctx, inner).await?;
+                clear_failed_login_session(ctx, inner, preserve_existing).await?;
             }
         }
         return result;
     }
-    let outcome = inner.backend.poll_login(now).await?;
+    let outcome = match inner.backend.poll_login(now).await {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            {
+                let mut guard = inner.login.lock().await;
+                if guard.as_ref().is_some_and(|pending| pending.id == login_id) {
+                    *guard = None;
+                }
+            }
+            let _ = inner.backend.cancel_login().await;
+            return Err(error);
+        }
+    };
     let mut guard = inner.login.lock().await;
     let Some(pending) = guard.as_mut() else {
+        drop(guard);
+        if let LoginPollOutcome::Success { session, .. } = &outcome {
+            let _ = inner.backend.logout_session(session).await;
+        }
         return Err(EngineError::NotFound(
             "login flow is no longer pending".into(),
         ));
     };
     if pending.id != login_id {
+        drop(guard);
+        if let LoginPollOutcome::Success { session, .. } = &outcome {
+            let _ = inner.backend.logout_session(session).await;
+        }
         return Err(EngineError::NotFound("unknown login flow".into()));
     }
+    let preserve_existing = pending.preserve_existing_session;
     match outcome {
         LoginPollOutcome::Pending => {
             pending
@@ -650,7 +719,7 @@ async fn login_poll(
             *guard = None;
             drop(guard);
             let _ = inner.backend.cancel_login().await;
-            delete_local_session(ctx, inner).await?;
+            clear_failed_login_session(ctx, inner, preserve_existing).await?;
             Err(EngineError::LoginDenied("authorization was denied".into()))
         }
         LoginPollOutcome::ExpiredToken => {
@@ -666,7 +735,7 @@ async fn login_poll(
             *guard = None;
             drop(guard);
             let _ = inner.backend.cancel_login().await;
-            delete_local_session(ctx, inner).await?;
+            clear_failed_login_session(ctx, inner, preserve_existing).await?;
             Err(EngineError::LoginAccountMismatch(
                 "authorization returned a different account or device; session cancelled".into(),
             ))
@@ -698,19 +767,20 @@ async fn login_poll(
             if let Err(error) = validation {
                 *guard = None;
                 drop(guard);
-                let _ = inner.backend.discard_session(&session).await;
+                let _ = inner.backend.logout_session(&session).await;
                 let _ = inner.backend.cancel_login().await;
-                delete_local_session(ctx, inner).await?;
+                clear_failed_login_session(ctx, inner, preserve_existing).await?;
                 return Err(error);
             }
             let user = pending.user.clone();
-            let expected_state = pending.state.clone();
             pending
                 .on_poll_response(now, DeviceCodePoll::Success)
                 .map_err(map_device_code_error)?;
             let flow_state = pending.status_label().to_owned();
-            *guard = None;
-            drop(guard);
+            // Keep the runtime flow guard until the credentials and exact
+            // session binding commit together so a concurrent cancel cannot
+            // observe a completed poll without installed credentials or leave
+            // an orphan installed session.
             let (save_error, superseded) = {
                 let _credential = inner.credential_lock.lock().await;
                 let live_matches = inner
@@ -735,6 +805,8 @@ async fn login_poll(
                     }
                 }
             };
+            *guard = None;
+            drop(guard);
             if superseded {
                 let _ = inner.backend.discard_session(&session).await;
                 return Err(EngineError::Busy(
@@ -744,10 +816,9 @@ async fn login_poll(
             if let Some(error) = save_error {
                 let _ = inner.backend.logout_session(&session).await;
                 let _ = inner.backend.cancel_login().await;
-                delete_local_session(ctx, inner).await?;
+                clear_failed_login_session(ctx, inner, preserve_existing).await?;
                 return Err(EngineError::Storage(error));
             }
-            let _ = expected_state;
             Ok(IpcResult::LoginCompleted {
                 login_id: login_id.to_owned(),
                 user,
@@ -892,11 +963,18 @@ async fn unlock(
         }
         Err(error) => return Err(error),
     };
+    let RestoreOutcome {
+        session: restored_session,
+        refreshed_credentials,
+    } = restored;
+    let now = inner.now_ms();
+    let mut installed_credentials = credentials.clone();
+    let mut persistence_error: Option<EngineError> = None;
     let (accepted, has_credentials) = {
         let _credential = inner.credential_lock.lock().await;
         let _operation = inner.approval_gate.lock_raw().await;
         let mut auth = inner.auth.lock().expect("auth mutex poisoned");
-        let live_matches = restored.as_ref().is_none_or(|session| {
+        let live_matches = restored_session.as_ref().is_none_or(|session| {
             inner
                 .backend
                 .live_session()
@@ -905,13 +983,38 @@ async fn unlock(
         if super::credential_snapshot_unchanged(&auth, Some(ctx.store.as_ref()), &snapshot)
             && live_matches
         {
-            auth.credentials = Some(credentials.clone());
-            auth.own_identity = restored.as_ref().map(|session| session.identity.clone());
-            auth.own_session_generation = restored.as_ref().map(|session| session.generation);
-            auth.bump_credentials_epoch();
-            inner.revoke_refresh_owner();
-            inner.reset_refresh_status_after_credentials_installed();
-            (true, true)
+            if let Some(refreshed) = refreshed_credentials {
+                match super::prepare_refreshed_restore_credentials(
+                    inner,
+                    &credentials,
+                    refreshed,
+                    restored_session.as_ref(),
+                    now,
+                ) {
+                    Ok(prepared) => {
+                        if let Err(error) = ctx.store.save_credentials(&prepared) {
+                            persistence_error = Some(EngineError::Storage(error));
+                        } else {
+                            installed_credentials = prepared;
+                        }
+                    }
+                    Err(error) => persistence_error = Some(error),
+                }
+            }
+            if persistence_error.is_none() {
+                auth.credentials = Some(installed_credentials.clone());
+                auth.own_identity = restored_session
+                    .as_ref()
+                    .map(|session| session.identity.clone());
+                auth.own_session_generation =
+                    restored_session.as_ref().map(|session| session.generation);
+                auth.bump_credentials_epoch();
+                inner.revoke_refresh_owner();
+                inner.reset_refresh_status_after_credentials_installed();
+                (true, true)
+            } else {
+                (false, auth.credentials.is_some())
+            }
         } else {
             if auth.credentials.is_none() {
                 inner.revoke_refresh_owner();
@@ -919,8 +1022,17 @@ async fn unlock(
             (false, auth.credentials.is_some())
         }
     };
+    if let Some(error) = persistence_error {
+        if let Some(session) = &restored_session {
+            let _ = inner.backend.logout_session(session).await;
+        }
+        let _ = inner
+            .clear_session_if_unchanged(ctx.store.as_ref(), &snapshot)
+            .await;
+        return Err(error);
+    }
     if !accepted {
-        if let Some(session) = &restored {
+        if let Some(session) = &restored_session {
             let _ = inner.backend.discard_session(session).await;
         }
         return Err(if has_credentials {
@@ -930,9 +1042,9 @@ async fn unlock(
         });
     }
     Ok(IpcResult::Unlocked {
-        user: Some(credentials.user_id),
-        device: Some(credentials.device_id),
-        homeserver: Some(credentials.homeserver),
+        user: Some(installed_credentials.user_id),
+        device: Some(installed_credentials.device_id),
+        homeserver: Some(installed_credentials.homeserver),
     })
 }
 
@@ -2348,17 +2460,26 @@ fn update_auth_policy_record(inner: &Arc<EngineInner>, record: ServicePolicyReco
     }
 }
 
-fn audit_totp_action(
+async fn audit_totp_action(
     inner: &Arc<EngineInner>,
     ctx: &EngineContext,
     action: &'static str,
     approved: bool,
-) {
+) -> Result<(), EngineError> {
+    let _operation = inner
+        .approval_gate
+        .lock()
+        .await
+        .map_err(|error| report_approval_failure(inner, error))?;
     let now = proto::now_ms();
-    let mut log = ctx
-        .store
-        .load_audit_log()
-        .unwrap_or_else(|_| AuditLog::empty());
+    let mut log = match ctx.store.load_audit_log() {
+        Ok(log) => log,
+        Err(error) => {
+            let detail = format!("failed to load enrollment audit log: {error}");
+            let error = inner.approval_gate.fail(detail, Some(ctx.store.as_ref()));
+            return Err(report_approval_failure(inner, error));
+        }
+    };
     let record = AuditRecord {
         timestamp_ms: now,
         actor_device: "local-admin".to_owned(),
@@ -2375,11 +2496,11 @@ fn audit_totp_action(
         boot_generation: None,
     };
     log.push(record);
-    if ctx.store.save_audit_log(&log).is_ok()
-        && let Ok(mut auth) = inner.auth.lock()
-    {
+    save_audit(inner, ctx, &log)?;
+    if let Ok(mut auth) = inner.auth.lock() {
         auth.audit_log = log;
     }
+    Ok(())
 }
 
 async fn notify_totp_policy_changed(actor_tx: &mpsc::Sender<ActorMsg>, services: Vec<String>) {
@@ -2418,7 +2539,7 @@ async fn totp_init(
             inner.totp_now_mono_ms(),
         )
         .map_err(EngineError::Totp);
-    audit_totp_action(inner, ctx, "init", result.is_ok());
+    audit_totp_action(inner, ctx, "init", result.is_ok()).await?;
     let started = result?;
     Ok(IpcResult::TotpEnrollmentStarted {
         enrollment_id: started.enrollment_id,
@@ -2465,7 +2586,7 @@ async fn totp_init_confirm(
             inner.totp_now_mono_ms(),
         )
         .map_err(EngineError::Totp);
-    audit_totp_action(inner, ctx, "init_confirm", result.is_ok());
+    audit_totp_action(inner, ctx, "init_confirm", result.is_ok()).await?;
     let profile = result?;
     Ok(IpcResult::TotpProfile {
         name: profile.name,
@@ -2507,7 +2628,7 @@ async fn totp_verify(
     let result = service
         .verify_local(name, code, now_unix, now_rate, inner.totp_now_mono_ms())
         .map_err(EngineError::Totp);
-    audit_totp_action(inner, ctx, "verify", result.is_ok());
+    audit_totp_action(inner, ctx, "verify", result.is_ok()).await?;
     result?;
     Ok(IpcResult::TotpVerified {
         name: name.to_owned(),
@@ -2569,7 +2690,8 @@ async fn totp_rotate_begin(
             "rotate_begin"
         },
         result.is_ok(),
-    );
+    )
+    .await?;
     let started = result?;
     Ok(IpcResult::TotpEnrollmentStarted {
         enrollment_id: started.enrollment_id,
@@ -2607,7 +2729,7 @@ async fn totp_rotate_confirm(
             )
             .map_err(EngineError::Totp)
     };
-    audit_totp_action(inner, ctx, "rotate_confirm", result.is_ok());
+    audit_totp_action(inner, ctx, "rotate_confirm", result.is_ok()).await?;
     let outcome = result?;
     notify_totp_policy_changed(actor_tx, outcome.invalidated_services.clone()).await;
     Ok(IpcResult::TotpRotated {
@@ -2639,7 +2761,7 @@ async fn totp_remove(
     let result = service
         .remove(name, code, confirmed, now_unix, now_rate, now_mono)
         .map_err(EngineError::Totp);
-    audit_totp_action(inner, ctx, "remove", result.is_ok());
+    audit_totp_action(inner, ctx, "remove", result.is_ok()).await?;
     result?;
     Ok(IpcResult::TotpRemoved {
         name: name.to_owned(),
@@ -2685,7 +2807,7 @@ async fn totp_bind(
     service
         .reauthenticate_admin(reauth)
         .map_err(EngineError::Totp)?;
-    let (binding, policy_generation, record) = {
+    let (approved, outcome) = {
         let _policy_guard = inner
             .totp_policy_lock
             .lock()
@@ -2694,37 +2816,37 @@ async fn totp_bind(
         let previous = service
             .binding_snapshot(&service_name, now_mono)
             .map_err(EngineError::Totp)?;
-        let result = service
-            .bind_factor(&service_name, factor, reauth, now_mono)
-            .map_err(EngineError::Totp);
-        let (binding, policy_generation) = match result {
-            Ok(value) => value,
-            Err(error) => {
-                audit_totp_action(inner, ctx, "bind", false);
-                return Err(error);
+        match service.bind_factor(&service_name, factor, reauth, now_mono) {
+            Err(error) => (false, Err(EngineError::Totp(error))),
+            Ok((binding, policy_generation)) => {
+                let record = ServicePolicyRecord {
+                    schema_version: crate::store::STATE_SCHEMA_VERSION,
+                    service: service_name.as_str().to_owned(),
+                    required_method: TOTP_AUTH_METHOD.to_owned(),
+                    require_verified_device: true,
+                };
+                if let Err(error) = ctx.store.save_service_policy(&record) {
+                    let rollback = service.restore_service_binding(
+                        &service_name,
+                        previous,
+                        inner.totp_now_mono_ms(),
+                    );
+                    let error = if let Err(rollback) = rollback {
+                        tracing::error!(%rollback, "TOTP bind policy rollback failed");
+                        EngineError::Totp(TotpRuntimeError::Storage)
+                    } else {
+                        EngineError::Storage(error)
+                    };
+                    (false, Err(error))
+                } else {
+                    update_auth_policy_record(inner, record.clone());
+                    (true, Ok((binding, policy_generation)))
+                }
             }
-        };
-        let record = ServicePolicyRecord {
-            schema_version: crate::store::STATE_SCHEMA_VERSION,
-            service: service_name.as_str().to_owned(),
-            required_method: TOTP_AUTH_METHOD.to_owned(),
-            require_verified_device: true,
-        };
-        if let Err(error) = ctx.store.save_service_policy(&record) {
-            let rollback =
-                service.restore_service_binding(&service_name, previous, inner.totp_now_mono_ms());
-            audit_totp_action(inner, ctx, "bind", false);
-            if let Err(rollback) = rollback {
-                tracing::error!(%rollback, "TOTP bind policy rollback failed");
-                return Err(EngineError::Totp(TotpRuntimeError::Storage));
-            }
-            return Err(EngineError::Storage(error));
         }
-        update_auth_policy_record(inner, record.clone());
-        (binding, policy_generation, record)
     };
-    let _ = record;
-    audit_totp_action(inner, ctx, "bind", true);
+    audit_totp_action(inner, ctx, "bind", approved).await?;
+    let (binding, policy_generation) = outcome?;
     drop(_lifecycle);
     notify_totp_policy_changed(actor_tx, vec![service_name.as_str().to_owned()]).await;
     Ok(IpcResult::TotpBound {
@@ -2751,7 +2873,7 @@ async fn totp_unbind(
     service
         .reauthenticate_admin(reauth)
         .map_err(EngineError::Totp)?;
-    {
+    let (approved, outcome) = {
         let _policy_guard = inner
             .totp_policy_lock
             .lock()
@@ -2761,23 +2883,30 @@ async fn totp_unbind(
             .binding_snapshot(&service_name, now_mono)
             .map_err(EngineError::Totp)?;
         if let Err(error) = service.unbind_service(&service_name, reauth, confirmed, now_mono) {
-            audit_totp_action(inner, ctx, "unbind", false);
-            return Err(EngineError::Totp(error));
-        }
-        let record = AuthState::device_v1_policy(service_name.as_str());
-        if let Err(error) = ctx.store.save_service_policy(&record) {
-            let rollback =
-                service.restore_service_binding(&service_name, previous, inner.totp_now_mono_ms());
-            audit_totp_action(inner, ctx, "unbind", false);
-            if let Err(rollback) = rollback {
-                tracing::error!(%rollback, "TOTP unbind policy rollback failed");
-                return Err(EngineError::Totp(TotpRuntimeError::Storage));
+            (false, Err(EngineError::Totp(error)))
+        } else {
+            let record = AuthState::device_v1_policy(service_name.as_str());
+            if let Err(error) = ctx.store.save_service_policy(&record) {
+                let rollback = service.restore_service_binding(
+                    &service_name,
+                    previous,
+                    inner.totp_now_mono_ms(),
+                );
+                let error = if let Err(rollback) = rollback {
+                    tracing::error!(%rollback, "TOTP unbind policy rollback failed");
+                    EngineError::Totp(TotpRuntimeError::Storage)
+                } else {
+                    EngineError::Storage(error)
+                };
+                (false, Err(error))
+            } else {
+                update_auth_policy_record(inner, record);
+                (true, Ok(()))
             }
-            return Err(EngineError::Storage(error));
         }
-        update_auth_policy_record(inner, record);
-    }
-    audit_totp_action(inner, ctx, "unbind", true);
+    };
+    audit_totp_action(inner, ctx, "unbind", approved).await?;
+    outcome?;
     drop(_lifecycle);
     notify_totp_policy_changed(actor_tx, vec![service_name.as_str().to_owned()]).await;
     Ok(IpcResult::TotpUnbound {

@@ -495,29 +495,28 @@ fn map_open_error(err: Errno) -> StoreError {
     }
 }
 
-fn open_private_read(path: &Path) -> Result<File, StoreError> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => validate_private_file(&meta)?,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Err(StoreError::Io("not found".into()));
-        }
-        Err(err) => return Err(err.into()),
-    }
-    let flags = OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW;
-    let fd = open(path, flags, Mode::empty()).map_err(map_open_error)?;
-    let file = File::from(fd);
-    let meta = file.metadata()?;
-    validate_private_file(&meta)?;
-    Ok(file)
-}
-
-fn read_private_bytes(path: &Path) -> Result<Option<Vec<u8>>, StoreError> {
+fn open_private_read(path: &Path) -> Result<Option<File>, StoreError> {
     match fs::symlink_metadata(path) {
         Ok(meta) => validate_private_file(&meta)?,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err.into()),
     }
-    let mut file = open_private_read(path)?;
+    let flags = OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW;
+    let fd = match open(path, flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::ENOENT) => return Ok(None),
+        Err(err) => return Err(map_open_error(err)),
+    };
+    let file = File::from(fd);
+    let meta = file.metadata()?;
+    validate_private_file(&meta)?;
+    Ok(Some(file))
+}
+
+fn read_private_bytes(path: &Path) -> Result<Option<Vec<u8>>, StoreError> {
+    let Some(mut file) = open_private_read(path)? else {
+        return Ok(None);
+    };
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
     Ok(Some(bytes))

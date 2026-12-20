@@ -85,7 +85,8 @@ pub fn exit_status_for_error_code(code: &str) -> i32 {
         | CONFIG_INVALID
         | ENV_INVALID
         | ENV_FORBIDDEN
-        | INVALID_SETTINGS => EXIT_INVALID_INPUT,
+        | INVALID_SETTINGS
+        | "ACCOUNT_MISMATCH" => EXIT_INVALID_INPUT,
         "LOGIN_REQUIRED"
         | "LOGIN_UNSUPPORTED"
         | "TRUST_REQUIRED"
@@ -93,7 +94,8 @@ pub fn exit_status_for_error_code(code: &str) -> i32 {
         | "VERIFICATION_REQUIRED"
         | "ENROLLMENT_REQUIRED"
         | "STORE_LOCKED"
-        | "STORE_UNLOCK_FAILED" => EXIT_LOGIN_OR_TRUST_REQUIRED,
+        | "STORE_UNLOCK_FAILED"
+        | "LOGIN_EXPIRED" => EXIT_LOGIN_OR_TRUST_REQUIRED,
         "NO_LIVE_RESPONSE" | "NO_RESPONSE" | "PEER_UNREACHABLE" => EXIT_NO_LIVE_RESPONSE,
         "AMBIGUOUS" | "AMBIGUOUS_SELECTION" | "AMBIGUOUS_SERVICE" | "AMBIGUOUS_JOB" => {
             EXIT_AMBIGUOUS_SELECTION
@@ -103,6 +105,8 @@ pub fn exit_status_for_error_code(code: &str) -> i32 {
         | "NEGOTIATION_FAILED"
         | "NETWORK_FAILURE"
         | "TARGET_RESOLUTION_FAILED"
+        | "MATRIX_BACKEND_UNAVAILABLE"
+        | "MATRIX_BACKEND_FAILURE"
         | "TURN_UNAVAILABLE"
         | "ICE_FAILED"
         | "VERIFICATION_TIMEOUT" => EXIT_NEGOTIATION_OR_NETWORK,
@@ -115,6 +119,8 @@ pub fn exit_status_for_error_code(code: &str) -> i32 {
         "AUTHORIZATION_DENIED"
         | "SESSION_AUTHORIZATION_DENIED"
         | "AUTH_DENIED"
+        | "LOGIN_DENIED"
+        | "LOGIN_ACCOUNT_MISMATCH"
         | "AUTH_INPUT_REQUIRED"
         | "AUTHORIZATION_METHOD_UNSUPPORTED"
         | "UNSUPPORTED_AUTH_METHOD"
@@ -133,7 +139,7 @@ pub fn exit_status_for_error_code(code: &str) -> i32 {
         | "VERIFICATION_MISMATCH"
         | "VERIFICATION_CANCELLED"
         | "VERIFICATION_INTERACTIVE_REQUIRED" => EXIT_AUTHORIZATION_DENIED,
-        "INTERRUPTED" | "CANCELLED" => EXIT_INTERRUPTED,
+        "INTERRUPTED" | "CANCELLED" | "LOGIN_CANCELLED" => EXIT_INTERRUPTED,
         _ => EXIT_DAEMON_OR_STORAGE,
     }
 }
@@ -188,6 +194,17 @@ pub fn recovery_for_error_code(code: &str) -> &'static str {
         "LOGIN_UNSUPPORTED" => {
             "Use a homeserver that supports OAuth device-code or browser PKCE login; mxcat does not scrape passwords or copy another client's token."
         }
+        "LOGIN_EXPIRED" => "The device code expired; run `mxcat login` again.",
+        "LOGIN_DENIED" => {
+            "The authorization request was denied and no session was stored; run `mxcat login` again."
+        }
+        "LOGIN_CANCELLED" => "The login was cancelled; run `mxcat login` again when ready.",
+        "LOGIN_ACCOUNT_MISMATCH" => {
+            "The authorization returned a different account or device and no session was stored; run `mxcat login` for the intended account."
+        }
+        "ACCOUNT_MISMATCH" => {
+            "Use the account already bound to this profile or select a different profile."
+        }
         "TRUST_REQUIRED" | "DEVICE_UNTRUSTED" | "VERIFICATION_REQUIRED" | "ENROLLMENT_REQUIRED" => {
             "Verify the peer device in Element, compare fingerprints, and run `mxcat trust --device DEVICE_ID` on both sides."
         }
@@ -215,6 +232,10 @@ pub fn recovery_for_error_code(code: &str) -> &'static str {
         "NETWORK_FAILURE" => {
             "Check network connectivity and the configured STUN or TURN endpoints, then retry."
         }
+        "MATRIX_BACKEND_UNAVAILABLE" => {
+            "Attach a live Matrix session or run login before this operation."
+        }
+        "MATRIX_BACKEND_FAILURE" => "Check homeserver connectivity and retry.",
         "VERIFICATION_DENIED" | "VERIFICATION_MISMATCH" | "VERIFICATION_CANCELLED" => {
             "Compare the SAS symbols locally with the existing verified device; retry `mxcat verify --device DEVICE_ID` and never approve an unexpected request."
         }

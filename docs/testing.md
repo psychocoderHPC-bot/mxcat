@@ -69,6 +69,7 @@ Fixture and benchmark checks:
 
 ```bash
 tests/local-signaling/fixture-selftest.py --out /tmp/mxcat-fixture.json
+python3 tests/local-signaling/harness-selftest.py
 python3 tests/local-signaling/a1_tcp_preflight.py
 tests/local-signaling/feature-off-rejection.py --bin ./target/debug/mxcat
 bash scripts/bench-loopback.sh --help

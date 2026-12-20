@@ -22,7 +22,7 @@
 # Certificate lifetimes are one day. The CA private key is removed after
 # issuance. Identity directories are 0700 and private keys are 0600.
 
-set -euo pipefail
+set -Eeuo pipefail
 umask 077
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -145,6 +145,25 @@ chmod 0600 "$out/.mxcat-disposable-fixture"
 ca_cert="$out/ca.pem"
 ca_key="$out/ca.key"
 ca_serial="$out/.ca.srl"
+
+# On failure or interruption after the CA key exists, remove every CA private
+# key, serial/CSR artifact and temporary signing directory before exiting.
+cleanup_partial() {
+  trap - ERR INT TERM
+  set +e
+  if [[ -n "${out:-}" && -d "$out" ]]; then
+    rm -rf -- "$out/.wrong-ca" "$out/.expired-ca"
+    find "$out" -type f \( -name 'ca.key' -o -name '*.srl' -o -name '*.csr' -o -name extensions \) -delete 2>/dev/null
+  fi
+}
+on_error() {
+  local rc=$?
+  cleanup_partial
+  exit "$rc"
+}
+trap on_error ERR
+trap 'cleanup_partial; exit 130' INT
+trap 'cleanup_partial; exit 143' TERM
 
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
   -noenc -sha256 -days 1 -subj '/CN=mxcat disposable test CA' \
@@ -302,9 +321,11 @@ rm -f -- "$ca_key" "$ca_serial" "$out/ca.pem.srl" "$out/listener/ca.pem.srl" \
   "$out/connector/ca.pem.srl"
 find "$out" -type f \( -name '*.srl' -o -name '*.csr' -o -name extensions \) -delete
 if find "$out" -type f -name 'ca.key' -print -quit | grep -q .; then
+  cleanup_partial
   printf 'error: CA private key remained in fixture\n' >&2
   exit 1
 fi
+trap - ERR INT TERM
 
 printf 'Lab directory for all terminals: %s\n' "$out"
 printf 'Roles: listener (%s), %s\n' \

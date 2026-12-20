@@ -17,8 +17,10 @@ No private keys, certificates, or credentials are stored in this repository. The
 | `cleanup-fixture.sh` | Remove only a directory carrying the generated disposable-fixture marker. |
 | `fixture-selftest.py` | Validate permissions, one-day certificate lifetime, SAN/EKU, peer-name files, CA key removal, loopback mTLS with ALPN `mxcat-signal/1`, negative identities, and cleanup. |
 | `fixture-expectations.json` | Sanitized role names, expected modes, synthetic service/lab addresses, and negative-case expectations. |
-| `a1_tcp_preflight.py` | Run the OS TCP preflight: fixed bind, duplicate-bind error, source selection, and reverse data after client write half-close. |
-| `feature-off-rejection.py` | Run local signaling commands against a default feature-off binary and assert rejection before daemon sockets, credentials, or Matrix state. |
+| `a1_tcp_preflight.py` | Run the OS TCP preflight: fixed bind, duplicate-bind error, source selection, and reverse data after client write half-close; reports JSON status `SKIP` with distinct exit 77 when a loopback alias cannot be bound. |
+| `feature-off-rejection.py` | Run local signaling commands with `--json` against a default feature-off binary and assert exact rejection codes, empty stdout, and no daemon socket or durable state. |
+| `harness_common.py` | Shared complete state-leak list and recursive profile-root scanner used by the feature-off and matrix harnesses. |
+| `harness-selftest.py` | Deterministic self-tests for port parsing, state-leak scans, fake-binary rejection, preflight failures, process-group cleanup, A1 alias skip, fixture cleanup traps, and occupied-port retry. |
 | `mdns_preflight.py` | Read-only mDNS socket/interface/Avahi availability preflight. |
 | `run_matrix.py` | Run the structured plan and emit PASS/FAIL/SKIP with binary revision/tree, binary SHA-256, feature set, OS, and tool versions. |
 | `test-matrix.json` | Structured mapping of direct, discovery, loopback, mDNS, namespace, and Podman checks with syntax and skip rules. |
@@ -34,7 +36,7 @@ tests/local-signaling/generate-fixture.sh --out /tmp/mxcat-local-lab
 export LAB=/tmp/mxcat-local-lab
 ```
 
-The generated tree contains `listener/`, `connector/`, optionally `connector2/` with `--clients 2`, and `negative/` identities for wrong CA, wrong role, wrong SAN, expired certificate, and missing certificate. Direct signaling consumes the identity directory names `ca.pem`, `cert.pem`, `key.pem`, and `peer-name` (for example `listener/peer-name` contains `connector.mxcat.test`, and `connector/peer-name` contains `listener.mxcat.test`). Directory modes are `0700` and private keys are `0600`.
+The generated tree contains `listener/`, `connector/`, optionally `connector2/` with `--clients 2`, and `negative/` identities for wrong CA, wrong role, wrong SAN, expired certificate, and missing certificate. Direct signaling consumes the identity directory names `ca.pem`, `cert.pem`, `key.pem`, and `peer-name` (for example `listener/peer-name` contains `connector.mxcat.test`, and `connector/peer-name` contains `listener.mxcat.test`). Directory modes are `0700` and private keys are `0600`. The generator removes the CA key, serial files, requests, extension files, and temporary signing directories on success and through an ERR/INT/TERM cleanup trap on failure or interruption. `harness-selftest.py` injects OpenSSL failures and interruption to verify that partial fixtures retain no CA key or signing leftovers.
 
 Run the fixture self-check:
 
@@ -60,7 +62,15 @@ python3 tests/local-signaling/feature-off-rejection.py \
   --out /tmp/mxcat-feature-off.json
 ```
 
-The TCP preflight needs only Python 3 and loopback aliases `127.0.0.2` and `127.0.0.3`. The feature-off harness creates a fresh private `HOME`, `XDG_RUNTIME_DIR`, `XDG_STATE_HOME`, and `XDG_CONFIG_HOME` per case and checks that no `daemon.sock`, `credentials.enc`, or approval file appears.
+The TCP preflight needs only Python 3 and loopback aliases `127.0.0.2` and `127.0.0.3`. If an alias cannot be bound it writes a JSON `SKIP` result and exits 77; `run_matrix.py` records `SKIP` only for that distinct status and treats other failures as `FAIL`.
+
+The feature-off harness creates a fresh private `HOME`, `XDG_RUNTIME_DIR`, `XDG_STATE_HOME`, and `XDG_CONFIG_HOME` per case, runs every local command with `--json`, and requires empty stdout plus a single stderr JSON error event: `LOCAL_SIGNALING_UNSUPPORTED` with exit 10 for direct and mDNS commands, and `INVALID_ARGUMENT` with exit 2 for `memory`. It scans the entire profile root for `daemon.sock`, `daemon.lock`, `credentials.enc`, `credentials.revoked`, `approvals.json`, `policies.json`, and `audit.json` using the same shared list as the matrix runner.
+
+Run the deterministic harness self-tests without a compiled binary:
+
+```bash
+python3 tests/local-signaling/harness-selftest.py
+```
 
 ## Direct loopback and mDNS checks
 
@@ -72,9 +82,9 @@ scripts/local-signaling-matrix.sh --suite direct --bin ./target/debug/mxcat \
   --bin-off ./target/debug/mxcat-default --require-cli
 ```
 
-The direct harness starts a counting loopback target, launches a discovery listener on an explicit nonzero loopback port, verifies the published signaling port through `status --json`, runs authenticated discovery with a separate connector profile, checks negative identities, verifies that a connector missing `--ice-interface` is rejected by client validation with `ICE_INTERFACE_REQUIRED` before reservation (listener-side reservation rejection is covered by runtime test `local_direct_discovery_only_listener_and_ice_required`), and verifies that discovery does not reserve the exclusive slot. It also checks that public CLI signaling port zero is rejected with `INVALID_SPEC` before creating daemon state. It asserts zero target connections and zero Matrix credential files.
+The direct harness starts a counting loopback target, launches a discovery listener on an explicit nonzero loopback port (retrying with a fresh port if the selected port becomes occupied before bind), verifies the published signaling port through `status --json`, runs authenticated discovery with a separate connector profile, checks negative identities followed by another valid discovery that must still report `foo` and the configured port with exit 0, verifies that a connector missing `--ice-interface` is rejected by client validation with `ICE_INTERFACE_REQUIRED` before reservation (listener-side reservation rejection is covered by runtime test `local_direct_discovery_only_listener_and_ice_required`), and verifies that discovery does not reserve the exclusive slot. One-shot CLI calls and listeners run in saved process groups that are terminated after use; the occupied-port check asserts no live daemon or Matrix state remains. It also checks that public CLI signaling port zero is rejected with `INVALID_SPEC` before creating daemon state. It scans all profile roots for Matrix credential, approval, policy, and audit leaks and asserts zero target connections.
 
-The mDNS job runs `mdns_preflight.py` first and executes the smoke only on a host with an eligible multicast-capable private IPv4 interface, a usable UDP 5353 multicast socket, and no unverified Avahi scope conflict. Otherwise it reports SKIP with the preflight reason. Loopback socket multicast can be feasible while mxcat mDNS still requires an eligible private interface.
+The mDNS job runs `mdns_preflight.py` first and executes the smoke only on a host with an eligible multicast-capable private IPv4 interface, a usable UDP 5353 multicast socket, and no unverified Avahi scope conflict. A preflight timeout, nonzero exit, malformed JSON, missing JSON, or missing selected interface is a FAIL; SKIP is reserved for valid JSON with `available: false` or a missing feature-on binary. Loopback socket multicast can be feasible while mxcat mDNS still requires an eligible private interface.
 
 When no feature-on binary is supplied or the supplied binary lacks `--signaling`, direct and mDNS CLI cases SKIP with an explicit reason; with `--require-cli` a missing feature-on CLI is a FAIL. Fixture, TCP preflight, and feature-off checks still execute independently.
 
@@ -99,4 +109,4 @@ Namespace and rootless Podman runbooks require isolated, disposable runners. By 
 
 ## Test cleanup
 
-The fixture generator refuses paths inside the repository and non-empty targets. Tests create per-peer profile directories under a private temporary root, terminate child process groups, stop jobs, and remove the fixture and temporary root on completion. Use `--keep-temp` only for local debugging and inspect the path before disposing of it. No generated material belongs in a commit or CI artifact.
+The fixture generator refuses paths inside the repository and non-empty targets. Tests create per-peer profile directories under a private temporary root, save process-group identifiers for listeners and one-shot CLI calls, terminate child process groups even after a leader exits, stop jobs, and remove the fixture and temporary root on completion. Use `--keep-temp` only for local debugging and inspect the path before disposing of it. No generated material belongs in a commit or CI artifact.

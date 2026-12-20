@@ -391,7 +391,11 @@ impl<K: KeyProvider> SecureStore for EncryptedFileStore<K> {
             Err(err) => return Err(err.into()),
         };
         validate_private_file(&path, &meta)?;
-        let mut file = File::open(&path)?;
+        let mut file = match File::open(&path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
         let mut envelope = Vec::new();
         file.read_to_end(&mut envelope)?;
         let plaintext = decrypt_envelope(&self.key_provider, &envelope)?;

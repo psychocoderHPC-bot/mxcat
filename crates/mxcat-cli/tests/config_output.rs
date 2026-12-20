@@ -28,7 +28,11 @@ use mxcat_cli::output::{
     exit_status_for_error_code, man_page, prompt_destination, recovery_for_error_code,
     write_completion, write_man_page,
 };
-use mxcat_runtime::{IpFamilyWire, NetworkDisclosureInfo, ObservedCandidateInfo, TurnModeWire};
+use mxcat_cli::render::{OutputEvent, approval_pending_message, render_ipc_result};
+use mxcat_runtime::{
+    ApprovalRequestInfo, DeviceInfo, IpFamilyWire, IpcResult, NetworkDisclosureInfo,
+    ObservedCandidateInfo, TurnModeWire,
+};
 use serde_json::Value;
 
 struct TempDir {
@@ -1613,4 +1617,153 @@ fn network_disclosure_rendering_and_status_observed_candidates() {
     }]);
     let parsed: Value = serde_json::from_str(&no_candidates.to_json_line()).expect("status JSON");
     assert!(parsed["jobs"][0].get("observed_candidates").is_none());
+}
+
+#[test]
+fn documented_cli_error_codes_map_to_documented_exits_and_recovery() {
+    let docs = include_str!("../../../docs/cli.md");
+    let mut in_section = false;
+    let mut seen = std::collections::BTreeSet::new();
+    for line in docs.lines() {
+        if line.starts_with("## Exit statuses and stable error codes") {
+            in_section = true;
+            continue;
+        }
+        if in_section && line.starts_with("## ") {
+            break;
+        }
+        if !in_section || !line.starts_with('|') {
+            continue;
+        }
+        let cells: Vec<&str> = line.trim_matches('|').split('|').map(str::trim).collect();
+        if cells.len() != 3 {
+            continue;
+        }
+        let Ok(exit) = cells[0].parse::<i32>() else {
+            continue;
+        };
+        for token in cells[2].split('`').skip(1).step_by(2) {
+            let mut bytes = token.bytes();
+            let is_code = bytes.next().is_some_and(|b| b.is_ascii_uppercase())
+                && bytes.all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+            if !is_code {
+                continue;
+            }
+            seen.insert(token.to_owned());
+            assert_eq!(exit_status_for_error_code(token), exit, "exit for {token}");
+            let metadata = error_metadata(token);
+            assert_eq!(metadata.exit_status, exit, "metadata exit for {token}");
+            assert_eq!(
+                metadata.recovery,
+                recovery_for_error_code(token),
+                "recovery for {token}"
+            );
+            assert!(!metadata.recovery.is_empty(), "empty recovery for {token}");
+            let event = ErrorEvent::new(token, "detail");
+            assert_eq!(event.exit_status, exit, "event exit for {token}");
+            assert_eq!(event.recovery, metadata.recovery);
+        }
+    }
+    for expected in [
+        "OK",
+        "INVALID_ARGUMENT",
+        "LOGIN_EXPIRED",
+        "LOGIN_DENIED",
+        "LOGIN_ACCOUNT_MISMATCH",
+        "MATRIX_BACKEND_UNAVAILABLE",
+        "MATRIX_BACKEND_FAILURE",
+        "UNSUPPORTED_FEATURE",
+        "LOCAL_POLICY_VIOLATION",
+        "INTERRUPTED",
+        "CANCELLED",
+    ] {
+        assert!(
+            seen.contains(expected),
+            "documented code {expected} not parsed"
+        );
+    }
+    assert_eq!(exit_status_for_error_code("LOGIN_EXPIRED"), 3);
+    assert_eq!(exit_status_for_error_code("LOGIN_DENIED"), 10);
+    assert_eq!(exit_status_for_error_code("LOGIN_ACCOUNT_MISMATCH"), 10);
+    assert_eq!(exit_status_for_error_code("MATRIX_BACKEND_UNAVAILABLE"), 7);
+    assert_eq!(exit_status_for_error_code("MATRIX_BACKEND_FAILURE"), 7);
+    assert_eq!(exit_status_for_error_code("LOGIN_CANCELLED"), 130);
+    assert_eq!(exit_status_for_error_code("ACCOUNT_MISMATCH"), 2);
+    assert!(!recovery_for_error_code("LOGIN_CANCELLED").is_empty());
+    assert!(!recovery_for_error_code("ACCOUNT_MISMATCH").is_empty());
+}
+
+#[test]
+fn doctor_with_no_checks_fails_with_trailing_error_event() {
+    let outcome = render_ipc_result(IpcResult::Doctor {
+        checks: Vec::new(),
+        effective_account: None,
+        privacy_mode: None,
+        isolation_mode: None,
+        token_mode: None,
+    });
+    assert_eq!(outcome.exit_status, 9);
+    let Some(OutputEvent::Result(event)) = outcome.event else {
+        panic!("expected doctor result event");
+    };
+    assert_eq!(event.action, "doctor");
+    assert_eq!(event.message, "no checks ran");
+    let error = outcome.trailing_error.expect("trailing error event");
+    assert_eq!(error.code, "DAEMON_FAILURE");
+    assert_eq!(error.exit_status, 9);
+    assert!(!error.recovery.is_empty());
+}
+
+#[test]
+fn human_output_escapes_control_characters_in_device_and_approval_fields() {
+    let evil = "bad\nline\x1b[31mred\tend\r";
+    let device_outcome = render_ipc_result(IpcResult::Devices {
+        devices: vec![DeviceInfo {
+            device_id: evil.into(),
+            label: Some(evil.into()),
+            verified: true,
+            approved: false,
+            fingerprint: Some(evil.into()),
+        }],
+    });
+    let Some(OutputEvent::Result(event)) = device_outcome.event else {
+        panic!("expected devices result event");
+    };
+    let human = Output::new(false, true, true, true).result_text(&event);
+    assert_eq!(human.lines().count(), 1, "{human:?}");
+    assert!(!human.contains('\x1b'), "{human:?}");
+    assert!(
+        human.contains("\\x0a") && human.contains("\\x1b") && human.contains("\\x09"),
+        "{human:?}"
+    );
+    let parsed: Value = serde_json::from_str(&event.to_json_line()).expect("devices json");
+    assert_eq!(parsed["message"], event.message.as_str());
+
+    let approvals_outcome = render_ipc_result(IpcResult::Approvals {
+        requests: vec![ApprovalRequestInfo {
+            request: evil.into(),
+            account: Some(evil.into()),
+            device_label: Some(evil.into()),
+            device: evil.into(),
+            fingerprint: Some(evil.into()),
+            expires_in_ms: Some(5000),
+            confirmation_phrase: Some(evil.into()),
+        }],
+    });
+    let Some(OutputEvent::Result(event)) = approvals_outcome.event else {
+        panic!("expected approvals result event");
+    };
+    let human = Output::new(false, true, true, true).result_text(&event);
+    assert_eq!(human.lines().count(), 1, "{human:?}");
+    assert!(!human.contains('\x1b'), "{human:?}");
+    assert!(
+        human.contains("\\x0a") && human.contains("\\x1b") && human.contains("\\x0d"),
+        "{human:?}"
+    );
+    let parsed: Value = serde_json::from_str(&event.to_json_line()).expect("approvals json");
+    assert_eq!(parsed["message"], event.message.as_str());
+
+    let line = approval_pending_message(evil, Some(evil), Some(evil), evil, Some(evil), Some(1000));
+    assert!(!line.chars().any(char::is_control), "{line:?}");
+    assert!(line.contains("\\x0a") && line.contains("\\x1b"), "{line:?}");
 }

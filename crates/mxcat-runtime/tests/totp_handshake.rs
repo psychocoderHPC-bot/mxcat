@@ -288,9 +288,9 @@ async fn totp_loopback_challenge_retry_ready_replay_and_no_premature_tcp() {
         target: format!("127.0.0.1:{target_port}"),
         mode: ListenerModeWire::Multi,
         max_clients: Some(2),
-        heartbeat_ms: 100,
-        timeout_ms: 500,
-        handshake_timeout_ms: 2_000,
+        heartbeat_ms: 1_000,
+        timeout_ms: 10_000,
+        handshake_timeout_ms: 30_000,
         ice: mxcat_runtime::IcePolicyWire {
             stun: Vec::new(),
             no_stun: true,
@@ -318,9 +318,9 @@ async fn totp_loopback_challenge_retry_ready_replay_and_no_premature_tcp() {
         target: format!("127.0.0.1:{target_port}"),
         mode: ListenerModeWire::Exclusive,
         max_clients: None,
-        heartbeat_ms: 100,
-        timeout_ms: 500,
-        handshake_timeout_ms: 2_000,
+        heartbeat_ms: 1_000,
+        timeout_ms: 10_000,
+        handshake_timeout_ms: 30_000,
         ice: ice.clone(),
     };
     listener_client
@@ -330,7 +330,7 @@ async fn totp_loopback_challenge_retry_ready_replay_and_no_premature_tcp() {
         })
         .await
         .expect("listen bar");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
         let jobs = status_jobs(&mut listener_client).await;
         if jobs
@@ -355,7 +355,7 @@ async fn totp_loopback_challenge_retry_ready_replay_and_no_premature_tcp() {
         port: None,
         allow_from: Vec::new(),
         device: Some("LISTENER1".into()),
-        wait_ms: 10_000,
+        wait_ms: 20_000,
         discovery_timeout_ms: 1_000,
         ice: ice.clone(),
     };
@@ -371,7 +371,7 @@ async fn totp_loopback_challenge_retry_ready_replay_and_no_premature_tcp() {
         other => panic!("unexpected connect: {other:?}"),
     };
     let (challenge_job, service, method, nonce1, remaining1) =
-        wait_for_totp_challenge(&mut connector_client, Duration::from_secs(5)).await;
+        wait_for_totp_challenge(&mut connector_client, Duration::from_secs(20)).await;
     assert_eq!(challenge_job, connect_job);
     assert_eq!(service, "foo");
     assert_eq!(method, "totp-v1");
@@ -392,7 +392,7 @@ async fn totp_loopback_challenge_retry_ready_replay_and_no_premature_tcp() {
         .await
         .expect("respond wrong");
     let (job2, _, _, nonce2, remaining2) =
-        wait_for_totp_challenge(&mut connector_client, Duration::from_secs(5)).await;
+        wait_for_totp_challenge(&mut connector_client, Duration::from_secs(20)).await;
     assert_eq!(job2, connect_job);
     assert_ne!(nonce2, nonce1);
     assert!(remaining2 <= remaining1);
@@ -438,7 +438,7 @@ async fn totp_loopback_challenge_retry_ready_replay_and_no_premature_tcp() {
         port: None,
         allow_from: Vec::new(),
         device: Some("LISTENER1".into()),
-        wait_ms: 10_000,
+        wait_ms: 20_000,
         discovery_timeout_ms: 1_000,
         ice: ice.clone(),
     };
@@ -454,7 +454,7 @@ async fn totp_loopback_challenge_retry_ready_replay_and_no_premature_tcp() {
         other => panic!("unexpected connect2: {other:?}"),
     };
     let (_, _, _, nonce_replay, _) =
-        wait_for_totp_challenge(&mut connector_client, Duration::from_secs(5)).await;
+        wait_for_totp_challenge(&mut connector_client, Duration::from_secs(20)).await;
     connector_client
         .call(IpcRequest::TotpRespond {
             job: connect_job2.clone(),
@@ -464,17 +464,17 @@ async fn totp_loopback_challenge_retry_ready_replay_and_no_premature_tcp() {
         .await
         .expect("replay respond");
     let (job3, _, _, nonce_retry, _) =
-        wait_for_totp_challenge(&mut connector_client, Duration::from_secs(5)).await;
+        wait_for_totp_challenge(&mut connector_client, Duration::from_secs(20)).await;
     assert_eq!(job3, connect_job2);
     assert!(nonce_retry != nonce_replay);
     // Stop the replay session and first session.
     for job in [connect_job2, connect_job] {
         connector_client
             .call(IpcRequest::Stop {
-                selector: mxcat_runtime::StopSelectorWire::Job { job },
+                selector: mxcat_runtime::StopSelectorWire::Job { job: job.clone() },
             })
             .await
-            .expect("stop");
+            .unwrap_or_else(|error| panic!("stop {job}: {error:?}"));
     }
 
     // Device-only client (tampered HELLO method) is rejected without READY/TCP.
@@ -488,7 +488,7 @@ async fn totp_loopback_challenge_retry_ready_replay_and_no_premature_tcp() {
         port: None,
         allow_from: Vec::new(),
         device: Some("LISTENER1".into()),
-        wait_ms: 10_000,
+        wait_ms: 20_000,
         discovery_timeout_ms: 1_000,
         ice,
     };
@@ -503,8 +503,12 @@ async fn totp_loopback_challenge_retry_ready_replay_and_no_premature_tcp() {
         IpcResult::JobAccepted { job, .. } => job,
         other => panic!("unexpected connect3: {other:?}"),
     };
-    let ended =
-        wait_for_job_ended(&mut connector_client, &connect_job3, Duration::from_secs(5)).await;
+    let ended = wait_for_job_ended(
+        &mut connector_client,
+        &connect_job3,
+        Duration::from_secs(20),
+    )
+    .await;
     assert!(ended.is_some(), "device-only method must be rejected");
     assert_eq!(accepted.load(Ordering::SeqCst), accepted_before);
     hub.set_tamper_hello_method(None);

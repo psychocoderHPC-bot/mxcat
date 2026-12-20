@@ -185,6 +185,7 @@ async fn fetch_private_qr(client: &mut IpcClient, enrollment_id: &str, nonce: &s
 struct Pair {
     env: EngineEnv,
     listener_store: Arc<ControlledStore>,
+    listener_engine: Arc<RuntimeEngine>,
     hub: Arc<LoopbackHub>,
     wall: WallClock,
     mono: MonoClock,
@@ -255,7 +256,7 @@ impl Pair {
         let connector_cancel = CancellationToken::new();
         let listener_handle = spawn_engine_daemon(
             DaemonConfig::new(listener_paths.clone()).unwrap(),
-            listener_engine,
+            listener_engine.clone(),
             listener_store.clone(),
             listener_cancel.clone(),
         )
@@ -312,6 +313,7 @@ impl Pair {
         Self {
             env,
             listener_store,
+            listener_engine,
             hub,
             wall,
             mono,
@@ -1243,6 +1245,52 @@ async fn totp_recheck_rejects_changed_approval_fingerprint_between_begin_and_res
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn totp_audit_save_failure_poisons_and_fails_closed() {
+    let mut pair = Pair::new("audit-save-fail").await;
+    let before = pair.listener_store.load_audit_log().unwrap().records.len();
+    assert!(before >= 3, "fixture actions must be audited: {before}");
+    pair.listener_store.set_fail_audit_save(true);
+    let error = pair
+        .listener
+        .call(IpcRequest::TotpInit {
+            name: "audit-fail".into(),
+            issuer: None,
+            account: None,
+        })
+        .await
+        .expect_err("audit save failure must fail closed");
+    assert_eq!(error.code, "STORAGE_FAILURE");
+    assert!(
+        pair.listener_store
+            .approval_poison_reason()
+            .expect("poison marker read")
+            .is_some(),
+        "audit save failure must persist a poison marker"
+    );
+    assert!(matches!(
+        pair.listener_store.load_approvals(),
+        Err(mxcat_runtime::StoreError::ApprovalStatePoisoned(_))
+    ));
+    assert_eq!(
+        pair.listener_store.load_audit_log().unwrap().records.len(),
+        before,
+        "failed audit save must not reset or append the persisted log"
+    );
+    pair.listener_store.set_fail_audit_save(false);
+    let error = pair
+        .listener
+        .call(IpcRequest::TotpInit {
+            name: "after-poison".into(),
+            issuer: None,
+            account: None,
+        })
+        .await
+        .expect_err("poisoned approval gate must reject later TOTP audit mutations");
+    assert_eq!(error.code, "STORAGE_FAILURE");
+    pair.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn totp_recheck_rejects_changed_vault_binding_between_begin_and_respond() {
     let mut pair = Pair::new("recheck-binding").await;
     let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1280,5 +1328,109 @@ async fn totp_recheck_rejects_changed_vault_binding_between_begin_and_respond() 
         "unexpected error: {ended:?}"
     );
     no_local_listener(bind_port).await;
+    pair.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn totp_audit_load_failure_poisons_and_preserves_history() {
+    let mut pair = Pair::new("audit-load-fail").await;
+    let before = pair.listener_store.load_audit_log().unwrap();
+    assert!(before.records.len() >= 3);
+    pair.listener_store.set_fail_audit_load(true);
+    let error = pair
+        .listener
+        .call(IpcRequest::TotpInit {
+            name: "audit-load-fail".into(),
+            issuer: None,
+            account: None,
+        })
+        .await
+        .expect_err("audit load failure must fail closed");
+    assert_eq!(error.code, "STORAGE_FAILURE");
+    assert!(
+        pair.listener_store
+            .approval_poison_reason()
+            .expect("poison marker read")
+            .is_some(),
+        "audit load failure must persist a poison marker"
+    );
+    assert!(matches!(
+        pair.listener_store.load_approvals(),
+        Err(mxcat_runtime::StoreError::ApprovalStatePoisoned(_))
+    ));
+    pair.listener_store.set_fail_audit_load(false);
+    let after = pair.listener_store.load_audit_log().unwrap();
+    assert_eq!(
+        after.records, before.records,
+        "failed load must not overwrite audit history"
+    );
+    pair.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_totp_audit_writes_are_serialized_without_losing_records() {
+    let pair = Pair::new("audit-race").await;
+    let initial = pair.listener_store.load_audit_log().unwrap();
+    assert!(initial.records.len() >= 3);
+    pair.advance(30);
+    let verify_code = SecretText::new(code_for(pair.seed, BASE_UNIX + 30));
+    let paths = pair.env.paths("listener");
+    pair.listener_store.arm_block_next_audit_save();
+    let mut verify_client = ready_client(&paths).await;
+    let mut bind_client = ready_client(&paths).await;
+    let mut verify_task = tokio::spawn(async move {
+        verify_client
+            .call(IpcRequest::TotpVerify {
+                name: "work".into(),
+                code: verify_code,
+            })
+            .await
+    });
+    assert!(
+        pair.listener_store
+            .wait_for_blocked_audit_save(Duration::from_secs(5)),
+        "first TOTP audit write did not reach persistence"
+    );
+    let bind_task = tokio::spawn(async move {
+        bind_client
+            .call(IpcRequest::TotpBind {
+                service: "audit-race".into(),
+                factor: "work".into(),
+                reauth: Some(SecretText::new(PASSPHRASE)),
+            })
+            .await
+    });
+    assert!(
+        pair.listener_engine
+            .wait_for_approval_gate_waiter(Duration::from_secs(3))
+            .await,
+        "second TOTP audit write must queue on the shared approval gate"
+    );
+    assert!(
+        !bind_task.is_finished(),
+        "second audit mutation must not persist while the first holds the gate"
+    );
+    let early = tokio::time::timeout(Duration::from_millis(200), &mut verify_task).await;
+    assert!(early.is_err(), "blocked audit save unexpectedly completed");
+    pair.listener_store.release_blocked_audit_save();
+    verify_task
+        .await
+        .expect("verify join")
+        .expect("verify succeeds");
+    bind_task.await.expect("bind join").expect("bind succeeds");
+    let after = pair.listener_store.load_audit_log().unwrap();
+    assert_eq!(
+        after.records.len(),
+        initial.records.len() + 2,
+        "both serialized TOTP audit records and prior history must persist"
+    );
+    assert!(after.records.iter().any(|record| {
+        record.requester_device.as_deref() == Some("totp:verify")
+            && record.decision == mxcat_runtime::store::AuditDecision::Approved
+    }));
+    assert!(after.records.iter().any(|record| {
+        record.requester_device.as_deref() == Some("totp:bind")
+            && record.decision == mxcat_runtime::store::AuditDecision::Approved
+    }));
     pair.finish().await;
 }

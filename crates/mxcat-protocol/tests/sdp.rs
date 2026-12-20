@@ -384,3 +384,65 @@ fn t19_sdp_reassembler_once_per_session_and_deadline() {
         Err(ProtocolError::SdpDigestMismatch)
     );
 }
+
+#[test]
+fn r01_reassemble_accepts_duplicate_when_part_count_is_at_limit() {
+    let mut parts = Vec::new();
+    let mut sdp_text = String::new();
+    for index in 0..8u8 {
+        let data = format!("part-{index}\r\n");
+        sdp_text.push_str(&data);
+        parts.push(data);
+    }
+    let digest = Sha256Digest::of(sdp_text.as_bytes());
+    let mut fragments = parts
+        .iter()
+        .enumerate()
+        .map(|(index, data)| {
+            SdpFragment::new(transfer_id(), 8, index as u8, data.clone(), digest.clone())
+                .expect("fragment")
+        })
+        .collect::<Vec<_>>();
+    fragments.push(fragments[7].clone());
+    assert_eq!(
+        reassemble_sdp(&fragments).expect("duplicate at max part count"),
+        SdpText::new(sdp_text).expect("sdp")
+    );
+
+    let conflict = SdpFragment::new(transfer_id(), 8, 0, "Z", digest.clone()).expect("conflict");
+    fragments.push(conflict);
+    assert_eq!(
+        reassemble_sdp(&fragments),
+        Err(ProtocolError::SdpConflictingDuplicate)
+    );
+}
+
+#[test]
+fn r01_fragment_sdp_accounts_for_json_escaping_and_reassembles() {
+    // Every byte is a JSON-escaped character (quote, backslash, tab, CR, LF),
+    // so a raw 12 KiB chunk would exceed the 16 KiB control payload limit.
+    let mut sdp_text = String::new();
+    while sdp_text.len() <= MAX_INLINE_SDP_BYTES + 64 {
+        sdp_text.push_str("\"\r\n\t\\");
+    }
+    assert!(sdp_text.len() <= MAX_SDP_BYTES);
+    let sdp = SdpText::new(sdp_text).expect("sdp");
+    assert!(sdp.needs_fragmentation());
+    let fragments = fragment_sdp(transfer_id(), &sdp).expect("fragments");
+    assert!(fragments.len() >= 2 && fragments.len() <= 8);
+    assert!(
+        fragments
+            .iter()
+            .all(|fragment| fragment.data().len() <= MAX_SDP_FRAGMENT_BYTES)
+    );
+    let encoded = encode_sdp_fragments(&fragments).expect("escaped fragments encode");
+    assert!(
+        encoded
+            .iter()
+            .all(|bytes| bytes.len() <= MAX_CONTROL_PAYLOAD_BYTES)
+    );
+    let borrowed: Vec<&[u8]> = encoded.iter().map(Vec::as_slice).collect();
+    let decoded = decode_sdp_fragments(&borrowed).expect("decode");
+    assert_eq!(decoded, fragments);
+    assert_eq!(reassemble_sdp(&decoded).expect("reassemble"), sdp);
+}

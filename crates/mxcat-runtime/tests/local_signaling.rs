@@ -2053,8 +2053,20 @@ async fn direct_startup_timeout_and_bind_conflict_map_to_typed_errors() {
     let mut daemon = DaemonHandle::start(&env, "local-timeout-bind").await;
 
     // An endpoint that is not listening yields transient connection-refused
-    // failures until the configured short startup deadline expires.
-    let placeholder_addr = format!("127.0.0.1:{}", free_port());
+    // failures until the configured short startup deadline expires. Keep the
+    // socket bound without listening so parallel tests cannot claim the port
+    // and answer with a typed auth error instead of refusing the connection.
+    let placeholder_socket = tokio::net::TcpSocket::new_v4().expect("placeholder socket");
+    placeholder_socket
+        .bind("127.0.0.1:0".parse().expect("placeholder bind addr"))
+        .expect("bind placeholder");
+    let placeholder_addr = format!(
+        "127.0.0.1:{}",
+        placeholder_socket
+            .local_addr()
+            .expect("placeholder addr")
+            .port()
+    );
     let mut signaling = direct_signal(
         false,
         None,
@@ -2079,6 +2091,7 @@ async fn direct_startup_timeout_and_bind_conflict_map_to_typed_errors() {
     let error = wait_ended_error(&mut daemon.client, Duration::from_secs(3)).await;
     assert_eq!(error.code, "NO_RESPONSE");
     assert!(started.elapsed() < Duration::from_secs(2));
+    drop(placeholder_socket);
 
     // A bind conflict maps to LOCAL_SOCKET_FAILURE instead of retrying forever
     // or leaking a job.
@@ -2105,4 +2118,116 @@ async fn direct_startup_timeout_and_bind_conflict_map_to_typed_errors() {
     drop(occupied);
 
     daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn busy_wait_budget_maps_to_busy_when_occupied_listener_stops() {
+    let lab = lab::Lab::new();
+    let env = common::TestEnv::new();
+    let (target_port, target_cancel, target_task) = spawn_echo_target().await;
+    let mut listener_daemon = DaemonHandle::start(&env, "local-busy-budget-listener").await;
+    let mut connector_daemon = DaemonHandle::start(&env, "local-busy-budget-connector").await;
+
+    let listener_job = accepted_job(
+        listener_daemon
+            .call(IpcRequest::LocalListen {
+                job: local_listen(
+                    &lab.listener_dir,
+                    direct_signal(
+                        true,
+                        Some("127.0.0.1:0".into()),
+                        None,
+                        Some("lo"),
+                        &lab.listener_dir,
+                        true,
+                    ),
+                    target_port,
+                ),
+            })
+            .await,
+    );
+    let status = listener_daemon
+        .wait_job(&listener_job, |job| job.signaling_endpoint.is_some())
+        .await;
+    let addr: SocketAddr = status.signaling_endpoint.unwrap().parse().unwrap();
+
+    let raw_client = mxcat_local::direct::DirectClient::from_identity_dir(&lab.connector_dir)
+        .expect("raw direct client");
+    let service = mxcat_protocol::ServiceName::new("foo").expect("service name");
+    let raw_session = raw_client
+        .connect(
+            addr,
+            &service,
+            tokio::time::Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .expect("occupy exclusive listener");
+
+    let mut connect = local_connect(
+        &lab.connector_dir,
+        direct_signal(
+            false,
+            None,
+            Some(addr.to_string()),
+            Some("lo"),
+            &lab.connector_dir,
+            true,
+        ),
+        Some(format!("127.0.0.1:{}", free_port())),
+    );
+    connect.wait_ms = 1_800;
+    if let LocalSignalingSpecWire::Direct {
+        startup_timeout_ms, ..
+    } = &mut connect.signaling
+    {
+        *startup_timeout_ms = Some(6_000);
+    }
+    let started = std::time::Instant::now();
+    let connector_job = accepted_job(
+        connector_daemon
+            .call(IpcRequest::LocalConnect { job: connect })
+            .await,
+    );
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    listener_daemon
+        .call(IpcRequest::Stop {
+            selector: StopSelectorWire::Name { name: "foo".into() },
+        })
+        .await
+        .expect("stop occupied listener");
+    listener_daemon.wait_job_gone(&listener_job).await;
+    drop(raw_session);
+    let error = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            match connector_daemon
+                .client
+                .next_event()
+                .await
+                .expect("connector event")
+            {
+                IpcEvent::JobEnded {
+                    job,
+                    error: Some(error),
+                    ..
+                } if job == connector_job => break error,
+                IpcEvent::JobEnded {
+                    job, error: None, ..
+                } if job == connector_job => panic!("busy wait job ended without error"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for busy-wait job");
+    assert_eq!(error.code, "BUSY", "{error:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "busy wait exceeded configured budget: {:?}",
+        started.elapsed()
+    );
+    listener_daemon.shutdown().await;
+    connector_daemon.shutdown().await;
+    target_cancel.cancel();
+    let _ = target_task.await;
 }

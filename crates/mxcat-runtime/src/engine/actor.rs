@@ -159,6 +159,10 @@ pub enum ActorMsg {
         services: Vec<core::ServiceName>,
         reply: oneshot::Sender<()>,
     },
+    ConnectorPrepareFailed {
+        session_id: CoreSessionId,
+        error: IpcError,
+    },
     ServiceActive {
         service: core::ServiceName,
         reply: oneshot::Sender<bool>,
@@ -502,6 +506,8 @@ pub struct Actor {
     store: Arc<Mutex<Option<Arc<dyn StateStore>>>>,
     enrollment_decision_fetches: Arc<AtomicU64>,
     enrollment_decision_processed: Arc<AtomicU64>,
+    sync_controls_processed: Arc<AtomicU64>,
+    protocol_events_processed: Arc<AtomicU64>,
     last_tick_ms: u64,
     machine: SessionMachine,
     jobs: BTreeMap<String, JobEntry>,
@@ -602,6 +608,8 @@ impl Actor {
         machine: SessionMachine,
         enrollment_decision_fetches: Arc<AtomicU64>,
         enrollment_decision_processed: Arc<AtomicU64>,
+        sync_controls_processed: Arc<AtomicU64>,
+        protocol_events_processed: Arc<AtomicU64>,
         totp: Arc<Mutex<Option<Arc<totp::TotpService>>>>,
         totp_clock_monitor: Arc<TotpClockMonitor>,
         totp_policy_lock: Arc<Mutex<()>>,
@@ -620,6 +628,8 @@ impl Actor {
             store,
             enrollment_decision_fetches,
             enrollment_decision_processed,
+            sync_controls_processed,
+            protocol_events_processed,
             last_tick_ms: 0,
             machine,
             jobs: BTreeMap::new(),
@@ -717,9 +727,16 @@ impl Actor {
                 reply,
             } => self.handle_discover(service, timeout_ms, reply),
             ActorMsg::Inbound(event) => match event {
-                InboundEvent::Protocol(event) => self.handle_inbound_protocol(event),
+                InboundEvent::Protocol(event) => {
+                    self.handle_inbound_protocol(event);
+                    self.protocol_events_processed
+                        .fetch_add(1, Ordering::SeqCst);
+                }
                 InboundEvent::Enrollment(event) => self.handle_inbound_enrollment(event).await,
-                InboundEvent::Sync(control) => self.handle_sync_control(control).await,
+                InboundEvent::Sync(control) => {
+                    self.handle_sync_control(control).await;
+                    self.sync_controls_processed.fetch_add(1, Ordering::SeqCst);
+                }
             },
             ActorMsg::InboundFailed(detail) => {
                 tracing::debug!(%detail, "signaling transport failed");
@@ -859,6 +876,14 @@ impl Actor {
             ActorMsg::TotpPolicyChanged { services, reply } => {
                 self.handle_totp_policy_changed(services);
                 let _ = reply.send(());
+            }
+            ActorMsg::ConnectorPrepareFailed { session_id, error } => {
+                if let Some(entry) = self.sessions.remove(&session_id) {
+                    if let Some(tx) = entry.cmd_tx {
+                        let _ = tx.try_send(SessionCmd::Close);
+                    }
+                    self.finish_job(&entry.daemon_job_id, Err(error));
+                }
             }
             ActorMsg::ServiceActive { service, reply } => {
                 let active = self.listeners.contains_key(&service)
@@ -3900,6 +3925,123 @@ impl Actor {
                     return;
                 }
             };
+        if let Some(warning) = effective.lan_sharing_warning() {
+            let Some(events) = self.jobs.get(&daemon_job_id).map(|job| job.events.clone()) else {
+                if let Some(entry) = self.sessions.remove(&session_id)
+                    && let Some(tx) = entry.cmd_tx
+                {
+                    let _ = tx.try_send(SessionCmd::Close);
+                }
+                return;
+            };
+            let cancel = self
+                .jobs
+                .get(&daemon_job_id)
+                .map(|job| job.cancel.clone())
+                .unwrap_or_default();
+            let handshake_timeout = self
+                .sessions
+                .get(&session_id)
+                .map(|entry| entry.handshake_timeout)
+                .unwrap_or(Duration::from_secs(30));
+            let cmd_tx = self
+                .sessions
+                .get(&session_id)
+                .and_then(|entry| entry.cmd_tx.clone());
+            let warning_rx =
+                match events.lan_warning(&effective.effective_bind_description(), &warning) {
+                    Ok(receiver) => receiver,
+                    Err(detail) => {
+                        if let Some(entry) = self.sessions.remove(&session_id)
+                            && let Some(tx) = entry.cmd_tx
+                        {
+                            let _ = tx.try_send(SessionCmd::Close);
+                        }
+                        self.finish_job(
+                            &daemon_job_id,
+                            Err(EngineError::Negotiation(detail).to_ipc_error()),
+                        );
+                        return;
+                    }
+                };
+            let actor_tx = self.tx.clone();
+            tokio::spawn(async move {
+                let acknowledged = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return,
+                    result = tokio::time::timeout(handshake_timeout, warning_rx) => {
+                        result.is_ok_and(|result| result.is_ok())
+                    }
+                };
+                if !acknowledged {
+                    let _ = actor_tx
+                        .send(ActorMsg::ConnectorPrepareFailed {
+                            session_id,
+                            error: EngineError::Negotiation(
+                                "LAN-sharing warning was not acknowledged before local bind".into(),
+                            )
+                            .to_ipc_error(),
+                        })
+                        .await;
+                    return;
+                }
+                let bound = match bind_tcp_listener(&effective) {
+                    Ok(bound) => bound,
+                    Err(error) => {
+                        let _ = actor_tx
+                            .send(ActorMsg::ConnectorPrepareFailed {
+                                session_id,
+                                error: IpcError::from_tcp(&error),
+                            })
+                            .await;
+                        return;
+                    }
+                };
+                let listener = match ConnectorListener::from_bound(bound) {
+                    Ok(listener) => listener,
+                    Err(error) => {
+                        let _ = actor_tx
+                            .send(ActorMsg::ConnectorPrepareFailed {
+                                session_id,
+                                error: IpcError::from_tcp(&error),
+                            })
+                            .await;
+                        return;
+                    }
+                };
+                let Some(cmd_tx) = cmd_tx else {
+                    let _ = actor_tx
+                        .send(ActorMsg::ConnectorPrepareFailed {
+                            session_id,
+                            error: EngineError::Daemon(
+                                "connector session driver is unavailable".into(),
+                            )
+                            .to_ipc_error(),
+                        })
+                        .await;
+                    return;
+                };
+                if cmd_tx
+                    .try_send(SessionCmd::ConnectorReady {
+                        auth: auth_capability,
+                        listener,
+                        config: session_config(),
+                    })
+                    .is_err()
+                {
+                    let _ = actor_tx
+                        .send(ActorMsg::ConnectorPrepareFailed {
+                            session_id,
+                            error: EngineError::Daemon(
+                                "connector session driver is unavailable".into(),
+                            )
+                            .to_ipc_error(),
+                        })
+                        .await;
+                }
+            });
+            return;
+        }
         let bound = match bind_tcp_listener(&effective) {
             Ok(bound) => bound,
             Err(error) => {

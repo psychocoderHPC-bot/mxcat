@@ -73,6 +73,46 @@ impl CommandOutcome {
     }
 }
 
+/// Escape control characters so a dynamic value stays on one visible line.
+#[must_use]
+pub fn escape_control(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if ch.is_control() {
+            let code = ch as u32;
+            if code <= 0x7f {
+                escaped.push_str(&format!("\\x{code:02x}"));
+            } else {
+                escaped.push_str(&format!("\\u{{{code:x}}}"));
+            }
+        } else {
+            escaped.push(ch);
+        }
+    }
+    escaped
+}
+
+/// Format one pending approval request as a single sanitized line.
+#[must_use]
+pub fn approval_pending_message(
+    request: &str,
+    account: Option<&str>,
+    device_label: Option<&str>,
+    device: &str,
+    fingerprint: Option<&str>,
+    expires_in_ms: Option<u64>,
+) -> String {
+    let expires = expires_in_ms.map_or_else(|| "-".to_owned(), |ms| ms.to_string());
+    format!(
+        "request {} account={} device_label={} device={} fingerprint={} expires_in_ms={expires}",
+        escape_control(request),
+        escape_control(account.unwrap_or("-")),
+        escape_control(device_label.unwrap_or("-")),
+        escape_control(device),
+        escape_control(fingerprint.unwrap_or("-")),
+    )
+}
+
 /// Convert a structured IPC error preserving its code, message, exit status
 /// and recovery action, without logging or printing secret material.
 #[must_use]
@@ -219,11 +259,11 @@ pub fn render_ipc_result_with_signaling(
                     .map(|device| {
                         format!(
                             "{} verified={} approved={} label={} fingerprint={}",
-                            device.device_id,
+                            escape_control(&device.device_id),
                             device.verified,
                             device.approved,
-                            device.label.as_deref().unwrap_or("-"),
-                            device.fingerprint.as_deref().unwrap_or("-"),
+                            escape_control(device.label.as_deref().unwrap_or("-")),
+                            escape_control(device.fingerprint.as_deref().unwrap_or("-")),
                         )
                     })
                     .collect::<Vec<_>>()
@@ -426,10 +466,7 @@ pub fn render_ipc_result_with_signaling(
             } else {
                 lines.join("\n")
             };
-            let exit_status = if failed.is_empty() { 0 } else { 9 };
-            let trailing_error = if failed.is_empty() {
-                None
-            } else {
+            let trailing_error = if !failed.is_empty() {
                 let mut event = ErrorEvent::new(
                     "STORAGE_FAILURE",
                     format!("doctor checks failed: {}", failed.join(", ")),
@@ -437,7 +474,14 @@ pub fn render_ipc_result_with_signaling(
                 event.recovery =
                     "Fix the failing checks reported by `mxcat doctor` and retry.".to_owned();
                 Some(event)
+            } else if checks.is_empty() {
+                let mut event = ErrorEvent::new("DAEMON_FAILURE", "doctor returned no checks");
+                event.recovery = "Restart the per-user daemon and retry `mxcat doctor`.".to_owned();
+                Some(event)
+            } else {
+                None
             };
+            let exit_status = trailing_error.as_ref().map_or(0, |event| event.exit_status);
             CommandOutcome {
                 event: Some(OutputEvent::Result(ResultEvent::new("doctor", message))),
                 exit_status,
@@ -469,19 +513,16 @@ pub fn render_ipc_result_with_signaling(
                 requests
                     .iter()
                     .map(|request| {
-                        let expires = request
-                            .expires_in_ms
-                            .map_or_else(|| "-".to_owned(), |ms| ms.to_string());
-                        let mut line = format!(
-                            "{} account={} device_label={} device={} fingerprint={} expires_in_ms={expires}",
-                            request.request,
-                            request.account.as_deref().unwrap_or("-"),
-                            request.device_label.as_deref().unwrap_or("-"),
-                            request.device,
-                            request.fingerprint.as_deref().unwrap_or("-"),
+                        let mut line = approval_pending_message(
+                            &request.request,
+                            request.account.as_deref(),
+                            request.device_label.as_deref(),
+                            &request.device,
+                            request.fingerprint.as_deref(),
+                            request.expires_in_ms,
                         );
                         if let Some(phrase) = &request.confirmation_phrase {
-                            line.push_str(&format!(" phrase={phrase}"));
+                            line.push_str(&format!(" phrase={}", escape_control(phrase)));
                         }
                         line
                     })
@@ -501,6 +542,9 @@ pub fn render_ipc_result_with_signaling(
         }
         IpcResult::Detached { job } => {
             CommandOutcome::result("detach", format!("detached from job {job}"))
+        }
+        IpcResult::LanWarningAcked { job } => {
+            CommandOutcome::result("warning", format!("acknowledged LAN warning for job {job}"))
         }
         IpcResult::TotpEnrollmentStarted {
             enrollment_id,

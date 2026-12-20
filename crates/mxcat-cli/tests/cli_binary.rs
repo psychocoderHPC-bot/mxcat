@@ -1011,19 +1011,23 @@ fn mock_foreground_listen_connect_sigint_and_status_stop() {
         ],
     );
     let line = lan.wait_line(Duration::from_secs(5));
+    let warning: Value = serde_json::from_str(&line).expect("lan warning json");
+    assert_eq!(warning["event"].as_str(), Some("result"));
+    assert_eq!(warning["action"].as_str(), Some("warning"));
+    let warning = warning["message"].as_str().unwrap();
+    assert!(warning.contains("LAN sharing warning"));
+    assert!(warning.contains("Effective bind: 192.168.50.10:8080"));
+    let line = lan.wait_line(Duration::from_secs(5));
     let ready: Value = serde_json::from_str(&line).expect("lan ready json");
     assert_eq!(ready["event"].as_str(), Some("ready"));
     assert_eq!(ready["local"].as_str(), Some("192.168.50.10:8080"));
     send_signal(lan.child.id(), "INT");
     let (status, stdout_rest, stderr) = lan.finish(Duration::from_secs(5));
     assert_eq!(status.code(), Some(130));
-    let warning_lines = json_lines(&stdout_rest);
-    assert_eq!(warning_lines.len(), 1, "warning stdout: {stdout_rest}");
-    assert_eq!(warning_lines[0]["event"].as_str(), Some("result"));
-    assert_eq!(warning_lines[0]["action"].as_str(), Some("warning"));
-    let warning = warning_lines[0]["message"].as_str().unwrap();
-    assert!(warning.contains("LAN sharing warning"));
-    assert!(warning.contains("Effective bind: 192.168.50.10:8080"));
+    assert!(
+        stdout_rest.trim().is_empty(),
+        "warning was already emitted before ready: {stdout_rest}"
+    );
     let errors = json_lines(&stderr);
     assert_eq!(errors.len(), 1, "lan stderr: {stderr}");
     assert_eq!(errors[0]["code"].as_str(), Some("INTERRUPTED"));
@@ -1449,4 +1453,127 @@ fn locked_store_disclosure_consent_precedes_unlock_and_decline_starts_nothing() 
         .expect("daemon report");
     assert_eq!(report.remaining_tasks, 0);
     assert!(report.socket_removed);
+}
+
+#[test]
+fn warning_write_failure_aborts_before_trust_and_login_mutation() {
+    let env = TestEnv::new();
+    let rt = build_rt();
+    let daemon = start_mock_daemon(&rt, &env, "default");
+    let run_to_full = |args: &[&str]| -> ProcessOutput {
+        let full = fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .expect("open /dev/full");
+        let mut command = Command::new(mxcat_bin());
+        env.configure_command(&mut command);
+        command
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(full))
+            .stderr(Stdio::piped());
+        command
+            .spawn()
+            .expect("spawn mxcat")
+            .wait_with_output()
+            .expect("wait mxcat")
+    };
+
+    let trust = run_to_full(&["--json", "trust", "--device", "WORK_ID"]);
+    assert_eq!(trust.status.code(), Some(9));
+    let (stdout, stderr) = output_text(&trust);
+    assert!(stdout.is_empty());
+    let events = json_lines(&stderr);
+    assert_eq!(events.len(), 1, "stderr: {stderr}");
+    assert_eq!(events[0]["event"].as_str(), Some("error"));
+    assert_eq!(events[0]["code"].as_str(), Some("OUTPUT_FAILURE"));
+    assert_eq!(events[0]["exit_status"].as_i64(), Some(9));
+    assert_eq!(daemon.trust_calls.load(Ordering::SeqCst), 0);
+
+    let login = run_to_full(&["--json", "login", "--user", "@you:example.org"]);
+    assert_eq!(login.status.code(), Some(9));
+    let (stdout, stderr) = output_text(&login);
+    assert!(stdout.is_empty());
+    let events = json_lines(&stderr);
+    assert_eq!(events.len(), 1, "stderr: {stderr}");
+    assert_eq!(events[0]["event"].as_str(), Some("error"));
+    assert_eq!(events[0]["code"].as_str(), Some("OUTPUT_FAILURE"));
+    assert_eq!(events[0]["exit_status"].as_i64(), Some(9));
+    assert_eq!(daemon.login_calls.load(Ordering::SeqCst), 0);
+
+    let report = daemon.finish(&rt);
+    assert!(report.socket_removed);
+}
+
+#[test]
+fn stdout_broken_pipe_exits_cleanly_without_error_event() {
+    let env = TestEnv::new();
+    let rt = build_rt();
+    let daemon = start_mock_daemon(&rt, &env, "default");
+    let run_broken_pipe = |args: &[&str]| -> ProcessOutput {
+        let (read_end, write_end) = nix::unistd::pipe().expect("pipe");
+        drop(read_end);
+        let mut command = Command::new(mxcat_bin());
+        env.configure_command(&mut command);
+        command
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(write_end))
+            .stderr(Stdio::piped());
+        command
+            .spawn()
+            .expect("spawn mxcat")
+            .wait_with_output()
+            .expect("wait mxcat")
+    };
+
+    let completions = run_broken_pipe(&["completions", "--shell", "bash"]);
+    assert_eq!(completions.status.code(), Some(0));
+    let (stdout, stderr) = output_text(&completions);
+    assert!(stdout.is_empty());
+    assert!(stderr.is_empty(), "stderr: {stderr}");
+
+    let devices = run_broken_pipe(&["--json", "devices"]);
+    assert_eq!(devices.status.code(), Some(0));
+    let (stdout, stderr) = output_text(&devices);
+    assert!(stdout.is_empty());
+    assert!(stderr.is_empty(), "stderr: {stderr}");
+
+    let report = daemon.finish(&rt);
+    assert!(report.socket_removed);
+}
+
+#[test]
+fn mxcat_no_color_suppresses_ansi_for_early_errors_on_pty() {
+    let env = TestEnv::new();
+
+    let (code, output) = run_in_pty(&env, &["--definitely-not-a-flag"], &[]);
+    assert_eq!(code, Some(2));
+    assert!(
+        output.contains("\x1b["),
+        "expected ANSI color on a pty without MXCAT_NO_COLOR: {output:?}"
+    );
+
+    let (code, output) = run_in_pty(
+        &env,
+        &["--definitely-not-a-flag"],
+        &[("MXCAT_NO_COLOR", "true")],
+    );
+    assert_eq!(code, Some(2));
+    assert!(!output.contains('\x1b'), "unexpected ANSI: {output:?}");
+
+    let config = env.config_home.join("mxcat").join("config.toml");
+    fs::create_dir_all(config.parent().expect("config parent")).expect("config dir");
+    fs::write(&config, "not valid = [").expect("write invalid config");
+    let (code, output) = run_in_pty(
+        &env,
+        &["status"],
+        &[
+            ("MXCAT_CONFIG", config.to_str().expect("utf8 config path")),
+            ("MXCAT_NO_COLOR", "1"),
+        ],
+    );
+    assert_eq!(code, Some(2));
+    assert!(output.contains("CONFIG_INVALID"), "{output:?}");
+    assert!(!output.contains('\x1b'), "unexpected ANSI: {output:?}");
 }

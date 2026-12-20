@@ -117,11 +117,13 @@ pub struct ControlledStore {
     fail_credentials_save: AtomicBool,
     fail_approval_save: AtomicBool,
     fail_audit_save: AtomicBool,
+    fail_audit_load: AtomicBool,
     fail_device_trust_save: AtomicBool,
     fail_service_policy_save: AtomicBool,
     fail_delete_credentials: AtomicBool,
     fail_mark_credentials_revoked: AtomicBool,
     block: Arc<(Mutex<ControlledStoreBlock>, Condvar)>,
+    audit_block: Arc<(Mutex<ControlledStoreBlock>, Condvar)>,
     policy_load_block: Arc<(Mutex<ControlledStoreBlock>, Condvar)>,
     policy_save_block: Arc<(Mutex<ControlledStoreBlock>, Condvar)>,
     delete_block: Arc<(Mutex<ControlledStoreBlock>, Condvar)>,
@@ -135,11 +137,13 @@ impl ControlledStore {
             fail_credentials_save: AtomicBool::new(false),
             fail_approval_save: AtomicBool::new(false),
             fail_audit_save: AtomicBool::new(false),
+            fail_audit_load: AtomicBool::new(false),
             fail_device_trust_save: AtomicBool::new(false),
             fail_service_policy_save: AtomicBool::new(false),
             fail_delete_credentials: AtomicBool::new(false),
             fail_mark_credentials_revoked: AtomicBool::new(false),
             block: Arc::new((Mutex::new(ControlledStoreBlock::default()), Condvar::new())),
+            audit_block: Arc::new((Mutex::new(ControlledStoreBlock::default()), Condvar::new())),
             policy_load_block: Arc::new((
                 Mutex::new(ControlledStoreBlock::default()),
                 Condvar::new(),
@@ -175,6 +179,44 @@ impl ControlledStore {
 
     pub fn set_fail_audit_save(&self, fail: bool) {
         self.fail_audit_save.store(fail, Ordering::SeqCst);
+    }
+
+    pub fn set_fail_audit_load(&self, fail: bool) {
+        self.fail_audit_load.store(fail, Ordering::SeqCst);
+    }
+
+    pub fn arm_block_next_audit_save(&self) {
+        let mut state = self.audit_block.0.lock().unwrap();
+        state.armed = true;
+        state.skip_calls = 0;
+        state.entered = false;
+        state.released = false;
+    }
+
+    pub fn wait_for_blocked_audit_save(&self, timeout: Duration) -> bool {
+        let (lock, condvar) = &*self.audit_block;
+        let mut state = lock.lock().unwrap();
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if state.entered {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next, result) = condvar.wait_timeout(state, remaining).unwrap();
+            state = next;
+            if result.timed_out() && !state.entered {
+                return false;
+            }
+        }
+    }
+
+    pub fn release_blocked_audit_save(&self) {
+        let mut state = self.audit_block.0.lock().unwrap();
+        state.released = true;
+        self.audit_block.1.notify_all();
     }
 
     pub fn set_fail_device_trust_save(&self, fail: bool) {
@@ -429,6 +471,20 @@ impl ControlledStore {
             state = condvar.wait(state).unwrap();
         }
     }
+
+    fn block_audit_save_if_armed(&self) {
+        let (lock, condvar) = &*self.audit_block;
+        let mut state = lock.lock().unwrap();
+        if !state.armed {
+            return;
+        }
+        state.armed = false;
+        state.entered = true;
+        condvar.notify_all();
+        while !state.released {
+            state = condvar.wait(state).unwrap();
+        }
+    }
 }
 
 impl StateStore for ControlledStore {
@@ -480,10 +536,14 @@ impl StateStore for ControlledStore {
     }
 
     fn load_audit_log(&self) -> Result<AuditLog, StoreError> {
+        if self.fail_audit_load.load(Ordering::SeqCst) {
+            return Err(StoreError::Io("injected audit load failure".into()));
+        }
         self.inner.load_audit_log()
     }
 
     fn save_audit_log(&self, audit: &AuditLog) -> Result<(), StoreError> {
+        self.block_audit_save_if_armed();
         if self.fail_audit_save.load(Ordering::SeqCst) {
             return Err(StoreError::Io("injected audit save failure".into()));
         }
@@ -626,6 +686,7 @@ pub struct LoopbackDevice {
 fn loopback_protocol_event(
     guard: &HubState,
     sender_device: &str,
+    recipient: &str,
     message: Message,
 ) -> Result<InboundEvent, EngineError> {
     let sender = guard
@@ -634,12 +695,29 @@ fn loopback_protocol_event(
         .ok_or_else(|| EngineError::Backend("unknown loopback sender".into()))?;
     let key = DeviceKey::parse(&sender.key)
         .map_err(|_| EngineError::Backend("invalid loopback key".into()))?;
+    let fingerprint = key.short_fingerprint();
+    let approved = guard
+        .inbound_approval_overrides
+        .get(sender_device)
+        .copied()
+        .unwrap_or_else(|| {
+            guard
+                .synced_approvals
+                .iter()
+                .rev()
+                .find(|(device, _)| device == recipient)
+                .is_some_and(|(_, approvals)| {
+                    approvals.approved_devices.iter().any(|device| {
+                        device.device_id == sender_device && device.key_fingerprint == fingerprint
+                    })
+                })
+        });
     Ok(InboundEvent::Protocol(InboundProtocol {
         sender_device: sender_device.to_owned(),
         sender_key: sender.key.clone(),
-        sender_key_fingerprint: key.short_fingerprint(),
+        sender_key_fingerprint: fingerprint,
         verified: sender.verified,
-        approved: true,
+        approved,
         message,
     }))
 }
@@ -705,6 +783,7 @@ struct HubState {
     turn_policies: BTreeMap<String, Vec<String>>,
     enrollment_sent: Vec<(String, String, EnrollmentMessage)>,
     synced_approvals: Vec<(String, ApprovalState)>,
+    inbound_approval_overrides: BTreeMap<String, bool>,
     path_kind_errors: BTreeMap<String, String>,
     wait_connected_no_ice_path: BTreeMap<String, String>,
     create_session_no_ice_path: BTreeMap<String, String>,
@@ -747,6 +826,7 @@ impl LoopbackHub {
                 turn_policies: BTreeMap::new(),
                 enrollment_sent: Vec::new(),
                 synced_approvals: Vec::new(),
+                inbound_approval_overrides: BTreeMap::new(),
                 path_kind_errors: BTreeMap::new(),
                 wait_connected_no_ice_path: BTreeMap::new(),
                 create_session_no_ice_path: BTreeMap::new(),
@@ -797,6 +877,16 @@ impl LoopbackHub {
         if let Some(device) = self.inner.lock().unwrap().devices.get_mut(device_id) {
             device.verified = verified;
         }
+    }
+
+    /// Override the backend-reported approval flag for inbound protocol events
+    /// sent by `sender_device`, independently of local engine approval state.
+    pub fn set_inbound_approval(&self, sender_device: &str, approved: bool) {
+        self.inner
+            .lock()
+            .unwrap()
+            .inbound_approval_overrides
+            .insert(sender_device.to_owned(), approved);
     }
 
     pub fn set_device_key(&self, device_id: &str, key: &str, verified: bool) {
@@ -1286,7 +1376,7 @@ impl LoopbackHub {
             return Ok(());
         }
         let release_deferred = message.kind == mxcat_protocol::MessageKind::IceDone;
-        let event = loopback_protocol_event(&guard, sender_device, message)?;
+        let event = loopback_protocol_event(&guard, sender_device, recipient, message)?;
         let inbox = guard
             .inboxes
             .get(recipient)
@@ -1300,7 +1390,7 @@ impl LoopbackHub {
                 guard.deferred_protocol.remove(recipient)
         {
             let deferred_event =
-                loopback_protocol_event(&guard, &deferred_sender, deferred_message)?;
+                loopback_protocol_event(&guard, &deferred_sender, recipient, deferred_message)?;
             let deferred_inbox = guard
                 .inboxes
                 .get(recipient)
@@ -2399,6 +2489,9 @@ pub async fn ready_client(paths: &ProfilePaths) -> mxcat_runtime::IpcClient {
         .expect("daemon ready")
 }
 
+/// Return a currently free loopback port. The probe socket is closed before
+/// returning, so callers must tolerate a bind race (for example with
+/// [`connect_job_with_bind_retry`]) instead of treating the port as reserved.
 pub async fn free_loopback_port() -> u16 {
     static RESERVED: std::sync::OnceLock<Mutex<HashSet<u16>>> = std::sync::OnceLock::new();
     let reserved = RESERVED.get_or_init(|| Mutex::new(HashSet::new()));
@@ -2413,6 +2506,107 @@ pub async fn free_loopback_port() -> u16 {
             return port;
         }
     }
+}
+
+/// Outcome of one connector job started on a candidate loopback bind port.
+#[derive(Debug)]
+pub enum ConnectAttemptOutcome {
+    Ready {
+        job: String,
+        local: Option<String>,
+        peer: Option<String>,
+        path: Option<String>,
+    },
+    Ended {
+        job: String,
+        status: String,
+        error: Option<mxcat_runtime::IpcError>,
+    },
+}
+
+pub async fn wait_for_connect_attempt(
+    client: &mut mxcat_runtime::IpcClient,
+    job: &str,
+    timeout: Duration,
+) -> ConnectAttemptOutcome {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for connect job {job} outcome"
+        );
+        match tokio::time::timeout(remaining, client.next_event()).await {
+            Ok(Ok(mxcat_runtime::IpcEvent::Ready {
+                job: ready_job,
+                local,
+                peer,
+                path,
+                role,
+                ..
+            })) if ready_job == job && role == "connect" => {
+                return ConnectAttemptOutcome::Ready {
+                    job: ready_job,
+                    local,
+                    peer,
+                    path,
+                };
+            }
+            Ok(Ok(mxcat_runtime::IpcEvent::JobEnded {
+                job: ended_job,
+                status,
+                error,
+            })) if ended_job == job => {
+                return ConnectAttemptOutcome::Ended {
+                    job: ended_job,
+                    status,
+                    error,
+                };
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => panic!("event error: {error}"),
+            Err(_) => panic!("timed out waiting for connect job {job} outcome"),
+        }
+    }
+}
+
+/// Start a connector job on a fresh loopback port, retrying only when the
+/// engine reports that another process/test claimed the candidate port before
+/// its bind. This avoids relying on a released placeholder socket as a
+/// reservation.
+pub async fn connect_job_with_bind_retry<F>(
+    client: &mut mxcat_runtime::IpcClient,
+    timeout: Duration,
+    mut build: F,
+) -> ConnectAttemptOutcome
+where
+    F: FnMut(&str) -> mxcat_runtime::ConnectRequest,
+{
+    const MAX_ATTEMPTS: usize = 16;
+    for attempt in 0..MAX_ATTEMPTS {
+        let port = free_loopback_port().await;
+        let bind = format!("127.0.0.1:{port}");
+        let request = build(&bind);
+        let job = match client
+            .call(mxcat_runtime::IpcRequest::Connect { job: request })
+            .await
+            .expect("connect request")
+        {
+            mxcat_runtime::IpcResult::JobAccepted { job, .. } => job,
+            other => panic!("expected JobAccepted, got {other:?}"),
+        };
+        let outcome = wait_for_connect_attempt(client, &job, timeout).await;
+        if let ConnectAttemptOutcome::Ended {
+            error: Some(error), ..
+        } = &outcome
+            && error.code == "ADDRESS_IN_USE"
+            && attempt + 1 < MAX_ATTEMPTS
+        {
+            continue;
+        }
+        return outcome;
+    }
+    unreachable!("connect bind retry attempts exhausted")
 }
 
 pub async fn wait_for_job_state(client: &mut mxcat_runtime::IpcClient, job_state: &str) -> String {

@@ -878,7 +878,8 @@ async fn run_discover_only_listener(
                             break;
                         }
                         if envelope.service != service {
-                            let Ok(mut reject) = Envelope::new(EnvelopeKind::Reject, service.clone())
+                            let Ok(mut reject) =
+                                Envelope::new(EnvelopeKind::Reject, envelope.service.clone())
                             else {
                                 break;
                             };
@@ -2116,6 +2117,22 @@ async fn run_connector_session_inner(
         &OsInterfaceLookup,
     )
     .map_err(EngineError::Tcp)?;
+    if let Some(warning) = effective.lan_sharing_warning() {
+        let warning_rx = env
+            .events
+            .lan_warning(&effective.effective_bind_description(), &warning)
+            .map_err(EngineError::Negotiation)?;
+        let acknowledged = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Ok(()),
+            result = warning_rx => result.is_ok(),
+        };
+        if !acknowledged {
+            return Err(EngineError::Negotiation(
+                "LAN-sharing warning was not acknowledged before local bind".into(),
+            ));
+        }
+    }
     let bound = bind_tcp_listener(&effective).map_err(EngineError::Tcp)?;
     let listener = ConnectorListener::from_bound(bound).map_err(EngineError::Tcp)?;
     let expiry = Arc::new(LocalLeaseGuard::new(env.lease_timeout_ms));
@@ -2314,7 +2331,7 @@ async fn connect_with_busy_wait(
     loop {
         let now = tokio::time::Instant::now();
         let attempt_deadline = if endpoint_seen {
-            startup_deadline.max(busy_deadline)
+            busy_deadline
         } else {
             startup_deadline
         };
@@ -2341,6 +2358,9 @@ async fn connect_with_busy_wait(
                     return Err(EngineError::Busy("local busy wait budget elapsed".into()));
                 }
                 tokio::time::sleep(delay).await;
+            }
+            Err(LocalError::Timeout("startup")) if endpoint_seen => {
+                return Err(EngineError::Busy("local busy wait budget elapsed".into()));
             }
             Err(error) => return Err(map_local_error(error, "connect")),
         }

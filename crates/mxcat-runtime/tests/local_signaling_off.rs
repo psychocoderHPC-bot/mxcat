@@ -12,6 +12,29 @@ use mxcat_runtime::{
     DaemonConfig, FEATURE_LOCAL_SIGNALING_V1, IpcRequest, IpcResult, ListenerModeWire,
     LocalListenRequest, LocalSignalingSpecWire, RuntimeEngine,
 };
+
+#[test]
+fn local_signaling_wire_json_carries_identity_dir_path_as_configuration() {
+    let signaling = LocalSignalingSpecWire::Direct {
+        signal_bind: None,
+        peer: Some("127.0.0.1:19000".into()),
+        ice_interface: Some("lo".into()),
+        identity_dir: "/home/owner/private/mxcat-identity".into(),
+        startup_timeout_ms: Some(1_000),
+        local_subnets: Vec::new(),
+        remote_subnets: Vec::new(),
+    };
+    let request = IpcRequest::LocalDiscover {
+        name: "foo".into(),
+        signaling,
+    };
+    let json = serde_json::to_string(&request).expect("serialize local request");
+    assert!(
+        json.contains("\"identity_dir\":\"/home/owner/private/mxcat-identity\""),
+        "{json}"
+    );
+    assert!(!json.contains("BEGIN PRIVATE KEY"), "{json}");
+}
 use tokio_util::sync::CancellationToken;
 
 #[tokio::test]
