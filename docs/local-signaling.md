@@ -34,7 +34,7 @@ The CI workflow includes feature-off, feature-on, mDNS, and gated namespace/Podm
 
 ## Command-line contract
 
-Invalid combinations are rejected before socket creation or daemon state. A build without the `local-signaling` Cargo feature parses local flags, then rejects local commands with `LOCAL_SIGNALING_UNSUPPORTED` (exit 10) before configuration resolution, daemon socket creation, store access, or Matrix credentials. A feature-on CLI probes the daemon with `ping`, verifies the mandatory `signaling.local.v1` capability before issuing any local request, and reconnects once if the daemon closed the connection after a protocol or feature rejection. The daemon closes the connection after `UNSUPPORTED_FEATURE`.
+Invalid combinations are rejected before socket creation or daemon state. A build without the `local-signaling` Cargo feature parses local flags, then rejects local commands with `LOCAL_SIGNALING_UNSUPPORTED` (exit 10) before configuration resolution, daemon socket creation, store access, or Matrix credentials; `--signaling memory` is rejected at CLI validation with `INVALID_ARGUMENT` (exit 2), and `--json` keeps stdout empty while errors go to stderr. A feature-on CLI probes the daemon with `ping`, verifies the mandatory `signaling.local.v1` capability before issuing any local request, and reconnects once if the daemon closed the connection after a protocol or feature rejection. The daemon closes the connection after `UNSUPPORTED_FEATURE`.
 
 | Option | Applies to | Meaning |
 |---|---|---|
@@ -105,10 +105,11 @@ Positive certificates are valid for one day. Directories are `0700` and private 
 
 ```bash
 tests/local-signaling/fixture-selftest.py --out /tmp/mxcat-fixture.json
+python3 tests/local-signaling/harness-selftest.py
 tests/local-signaling/cleanup-fixture.sh "$LAB"
 ```
 
-`fixture-selftest.py` checks layout, modes, one-day validity, SAN/EKU, peer-name contents, CA key absence, negative identities with OpenSSL, an independent Python loopback mTLS handshake negotiating `mxcat-signal/1` and exchanging one length-prefixed frame, and cleanup behavior. This validates fixture behavior only; it does not test the mxcat binary or certify WebRTC.
+`fixture-selftest.py` checks layout, modes, one-day validity, SAN/EKU, peer-name contents, CA key absence, negative identities with OpenSSL, an independent Python loopback mTLS handshake negotiating `mxcat-signal/1` and exchanging one length-prefixed frame, and cleanup behavior. `harness-selftest.py` deterministically checks port parsing, shared state-leak scans, fake-binary feature-off regressions, mDNS preflight failures, process-group cleanup, A1 loopback-alias SKIP handling, fixture failure/interruption cleanup traps, and occupied-port retry. These validate fixture and harness behavior only; they do not test the mxcat binary or certify WebRTC.
 
 ### Certificate lifecycle and key warnings
 

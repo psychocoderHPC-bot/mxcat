@@ -33,7 +33,7 @@
       "runner": "fixture",
       "requirements": ["python3", "openssl-3"],
       "skip_rules": [],
-      "evidence": "one-day certificates, 0700 directories, 0600 keys, CA key removed after issuance, peer-name files, ALPN mxcat-signal/1 mTLS handshake, wrong-CA/role/SAN/expired/missing certificate rejection, safe cleanup"
+      "evidence": "one-day certificates, 0700 directories, 0600 keys, CA key and temporary signing directories removed after issuance and on failure/interruption, peer-name files, ALPN mxcat-signal/1 mTLS handshake, wrong-CA/role/SAN/expired/missing certificate rejection, safe cleanup"
     },
     {
       "id": "A1",
@@ -44,8 +44,8 @@
       ],
       "runner": "a1",
       "requirements": ["python3", "loopback aliases 127.0.0.2 and 127.0.0.3"],
-      "skip_rules": ["skip only if loopback aliases are unavailable on the host"],
-      "evidence": "fixed bind, EADDRINUSE on duplicate bind, source selection, reverse data after client write EOF"
+      "skip_rules": ["skip with distinct exit 77 and JSON status SKIP only if loopback aliases 127.0.0.2 and 127.0.0.3 are unavailable on the host"],
+      "evidence": "fixed bind, EADDRINUSE on duplicate bind, source selection, reverse data after client write EOF; missing loopback alias reports JSON status SKIP with distinct exit 77"
     },
     {
       "id": "OFF1",
@@ -60,7 +60,7 @@
       "runner": "off1",
       "requirements": ["feature-off mxcat binary", "python3", "fixture"],
       "skip_rules": ["skip when no feature-off binary was supplied"],
-      "evidence": "exit status 2 or 10, clear rejection diagnostic, no daemon socket, no credentials/approval state, default Matrix help remains offline"
+      "evidence": "direct/mDNS commands run with --json, emit empty stdout, and return stderr JSON error code LOCAL_SIGNALING_UNSUPPORTED with exit status 10; memory mode returns INVALID_ARGUMENT with exit status 2; no daemon socket, credentials, approval, policy or audit state; default Matrix help remains offline"
     },
     {
       "id": "A2",
@@ -161,7 +161,7 @@
         "crates/mxcat-local/tests/identity.rs::rejects_missing_files_and_non_directory",
         "crates/mxcat-local/tests/framing.rs::write_frame_rejects_empty_and_oversized_payload"
       ],
-      "evidence": "no service information or target connection before mutual authentication; valid peer remains usable afterward"
+      "evidence": "no service information or target connection before mutual authentication; post-negative valid discovery still reports foo and the configured port with exit 0 and opens no target connection"
     },
     {
       "id": "L05",
@@ -216,7 +216,7 @@
         "crates/mxcat-local/tests/direct.rs::listener_shutdown_cancels_sessions_and_releases_port",
         "crates/mxcat-local/tests/direct.rs::pending_handshake_cap_rejects_excess_connections"
       ],
-      "evidence": "port zero is rejected before daemon state; explicit nonzero port is published in status; occupied port fails predictably without a surviving listener or target connection"
+      "evidence": "port zero is rejected before daemon state; explicit nonzero port is published in status; listener port selection retries after an occupied-port race; occupied port fails predictably without a surviving live daemon or target connection"
     },
     {
       "id": "L08",
@@ -518,8 +518,8 @@
       ],
       "runner": "mdns",
       "requirements": ["feature-on mxcat binary with mDNS", "eligible multicast-capable private IPv4 interface", "UDP 5353 multicast socket", "no conflicting Avahi scope"],
-      "skip_rules": ["skip when a feature-on binary is unavailable, the multicast socket/interface is ineligible, or Avahi scope coexistence is not guaranteed"],
-      "evidence": "preflight reports availability; when available, one trusted service is discovered over interface-scoped mDNS with no target connection"
+      "skip_rules": ["skip when a feature-on binary is unavailable or valid preflight JSON explicitly reports the multicast socket/interface ineligible; preflight timeout, nonzero exit, malformed JSON or missing JSON is a FAIL"],
+      "evidence": "preflight reports availability; valid JSON with available=false yields SKIP, while preflight timeout/nonzero/malformed/missing output fails; when available, one trusted service is discovered over interface-scoped mDNS with no target connection"
     },
     {
       "id": "B1",
