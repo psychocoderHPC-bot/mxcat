@@ -1075,6 +1075,7 @@ async fn slow_consumer_is_bounded_and_receives_every_frame_once_in_order() {
         receive_queue_frames: 4,
         receive_queue_bytes: 4 * 1024,
         max_frame_bytes: 1024,
+        sctp_receive_buffer_bytes: 4 * 1024,
         credit: CreditConfig {
             initial_receive_credit: 1024,
             max_receive_credit: 4 * 1024,
