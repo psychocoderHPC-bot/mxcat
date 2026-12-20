@@ -923,7 +923,7 @@ async fn pre_session_idle_client_is_bounded_and_connection_cap_is_enforced() {
     let mut cfg = config(&lab, ServiceMode::Exclusive);
     cfg.max_sessions = 1;
     cfg.handshake_limit_ms = 500;
-    let mut listener = DirectListener::bind(cfg).await.unwrap();
+    let listener = DirectListener::bind(cfg).await.unwrap();
     let address = listener.local_addr();
     let mut idle = raw_tls_client(&lab, address).await;
     timeout(Duration::from_secs(2), async {
@@ -995,15 +995,11 @@ async fn non_reading_pre_session_client_is_cleaned_up_within_deadline() {
     let mut cfg = config(&lab, ServiceMode::Exclusive);
     cfg.max_sessions = 1;
     cfg.handshake_limit_ms = 300;
-    let mut listener = DirectListener::bind(cfg).await.unwrap();
+    let listener = DirectListener::bind(cfg).await.unwrap();
     let address = listener.local_addr();
     let mut raw = raw_tls_client(&lab, address).await;
     let writer = tokio::spawn(async move {
-        loop {
-            let discover = match Envelope::discover(service("foo")) {
-                Ok(envelope) => envelope,
-                Err(_) => break,
-            };
+        while let Ok(discover) = Envelope::discover(service("foo")) {
             if raw.send(&discover).await.is_err() {
                 break;
             }

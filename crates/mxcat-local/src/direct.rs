@@ -685,9 +685,8 @@ async fn handle_connection(
                 &mut shutdown_rx,
                 grant_deadline,
                 &shared,
-                envelope.service.clone(),
+                &envelope,
                 RefusalReason::NoSuchService,
-                envelope.id,
                 None,
             )
             .await;
@@ -729,9 +728,8 @@ async fn handle_connection(
                         &mut shutdown_rx,
                         grant_deadline,
                         &shared,
-                        shared.service.name.clone(),
+                        &envelope,
                         RefusalReason::StaleInstance,
-                        envelope.id,
                         None,
                     )
                     .await;
@@ -776,9 +774,8 @@ async fn handle_connection(
                             &mut shutdown_rx,
                             grant_deadline,
                             &shared,
-                            shared.service.name.clone(),
+                            &envelope,
                             RefusalReason::Protocol,
-                            envelope.id,
                             None,
                         )
                         .await;
@@ -791,9 +788,8 @@ async fn handle_connection(
                             &mut shutdown_rx,
                             grant_deadline,
                             &shared,
-                            shared.service.name.clone(),
+                            &envelope,
                             RefusalReason::Busy,
-                            envelope.id,
                             Some(shared.timers.busy_retry_ms),
                         )
                         .await
@@ -887,9 +883,8 @@ async fn send_refusal(
     shutdown_rx: &mut watch::Receiver<bool>,
     deadline: Instant,
     shared: &SharedState,
-    service: ServiceName,
+    request: &Envelope,
     reason: RefusalReason,
-    request_id: MessageId,
     retry_after_ms: Option<u64>,
 ) -> LocalResult<()> {
     let kind = if reason == RefusalReason::Busy {
@@ -897,8 +892,8 @@ async fn send_refusal(
     } else {
         EnvelopeKind::Reject
     };
-    let mut envelope = Envelope::new(kind, service)?;
-    envelope.request_id = Some(RequestId::from(request_id));
+    let mut envelope = Envelope::new(kind, request.service.clone())?;
+    envelope.request_id = Some(RequestId::from(request.id.clone()));
     envelope.instance = Some(shared.instance.clone());
     envelope.reason = Some(reason);
     if let Some(retry) = retry_after_ms {
