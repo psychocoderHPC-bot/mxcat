@@ -29,11 +29,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::clock::{MonotonicInstant, SystemSuspendClock};
 use crate::ipc::{
-    ConnectRequest, ConnectionContext, DEFAULT_SUPPORTED_FEATURES, EventSink, HandlerReply,
-    IPC_PROTOCOL_VERSION, IpcClient, IpcConnectionConfig, IpcConnectionHandler, IpcError, IpcEvent,
-    IpcRequest, IpcResponse, IpcResult, IpcServer, IpcServerError, JobInfo, LinuxPeerUid,
-    ListenRequest, NetworkDisclosureInfo, ObservedCandidateInfo, PeerUidSource, PrivateFrame,
-    RequestFrame, StopSelectorWire, serve_connection,
+    ConnectRequest, ConnectionContext, DEFAULT_SUPPORTED_FEATURES, EventSendOutcome, EventSink,
+    HandlerReply, IPC_PROTOCOL_VERSION, IpcClient, IpcConnectionConfig, IpcConnectionHandler,
+    IpcError, IpcEvent, IpcRequest, IpcResponse, IpcResult, IpcServer, IpcServerError, JobInfo,
+    LinuxPeerUid, ListenRequest, NetworkDisclosureInfo, ObservedCandidateInfo, PeerUidSource,
+    PrivateFrame, RequestFrame, StopSelectorWire, serve_connection_with_priority,
 };
 use crate::local_signaling::{
     FEATURE_LOCAL_SIGNALING_V1, LocalEngineRequest, LocalJobSpec, LocalJobStatus,
@@ -921,9 +921,13 @@ impl JobRegistry {
         let Some(entry) = self.jobs.get_mut(job_id) else {
             return;
         };
-        entry
-            .subscribers
-            .retain(|_, sink| sink.try_send(event.clone()));
+        let droppable = matches!(event, IpcEvent::Stats { .. });
+        entry.subscribers.retain(|_, sink| {
+            !matches!(
+                sink.offer(event.clone(), droppable),
+                EventSendOutcome::Closed
+            )
+        });
     }
 
     fn set_state(&mut self, job_id: &str, state: &str) {
@@ -979,7 +983,7 @@ impl JobRegistry {
                 peer: peer.clone(),
                 path: path.clone(),
             };
-            sink.try_send(event)
+            !matches!(sink.offer(event, false), EventSendOutcome::Closed)
         });
     }
 
@@ -1039,19 +1043,31 @@ impl JobRegistry {
     }
 
     fn totp_challenge(&mut self, job_id: &str, service: &str, nonce: &str, remaining_ms: u64) {
-        let Some(entry) = self.jobs.get_mut(job_id) else {
-            return;
+        let outcome = {
+            let Some(entry) = self.jobs.get_mut(job_id) else {
+                return;
+            };
+            let owner = entry.owner_connection_id;
+            let event = IpcEvent::TotpChallenge {
+                job: entry.job_id.clone(),
+                service: service.to_owned(),
+                method: TOTP_AUTH_METHOD.to_owned(),
+                nonce: nonce.to_owned(),
+                remaining_ms,
+            };
+            match entry.subscribers.get_mut(&owner) {
+                Some(sink) => sink.offer(event, false),
+                None => EventSendOutcome::Closed,
+            }
         };
-        let owner = entry.owner_connection_id;
-        let event = IpcEvent::TotpChallenge {
-            job: entry.job_id.clone(),
-            service: service.to_owned(),
-            method: TOTP_AUTH_METHOD.to_owned(),
-            nonce: nonce.to_owned(),
-            remaining_ms,
-        };
-        if let Some(sink) = entry.subscribers.get_mut(&owner) {
-            let _ = sink.try_send(event);
+        if matches!(outcome, EventSendOutcome::Full | EventSendOutcome::Closed) {
+            self.remove_job(
+                job_id,
+                "totp_challenge_undelivered",
+                Some(IpcError::ipc_failure(
+                    "failed to deliver TOTP challenge to the local client",
+                )),
+            );
         }
     }
 
@@ -1073,7 +1089,10 @@ impl JobRegistry {
         let Some(sink) = entry.subscribers.get_mut(&owner) else {
             return Err("connector job owner event stream is unavailable".to_owned());
         };
-        if !sink.try_send(event) {
+        if matches!(
+            sink.offer(event, false),
+            EventSendOutcome::Full | EventSendOutcome::Closed
+        ) {
             return Err("failed to deliver LAN-sharing warning to the local client".to_owned());
         }
         let (sender, receiver) = oneshot::channel();
@@ -1133,7 +1152,7 @@ impl JobRegistry {
             error,
         };
         for (_, sink) in entry.subscribers {
-            let _ = sink.try_send(event.clone());
+            let _ = sink.offer(event.clone(), false);
         }
         true
     }
@@ -2299,18 +2318,28 @@ impl Daemon {
                     Ok(stream) => {
                         let connection_id = state.connection_counter.fetch_add(1, Ordering::Relaxed);
                         let (event_tx, event_rx) = mpsc::channel(self.config.event_buffer);
+                        let (critical_tx, critical_rx) = mpsc::unbounded_channel();
                         let ctx = ConnectionContext {
                             connection_id,
                             peer_uid: self.config.expected_uid,
                             profile: paths.profile.clone(),
-                            events: EventSink::new(event_tx),
+                            events: EventSink::new_with_critical(event_tx, critical_tx),
                             disconnect: CancellationToken::new(),
                         };
                         let handler = handler.clone();
                         let config = connection_config.clone();
                         let connection_token = token.clone();
                         shutdown.spawn(async move {
-                            serve_connection(stream, ctx, event_rx, handler, config, connection_token).await;
+                            serve_connection_with_priority(
+                                stream,
+                                ctx,
+                                event_rx,
+                                critical_rx,
+                                handler,
+                                config,
+                                connection_token,
+                            )
+                            .await;
                         });
                     }
                     Err(error) => {
@@ -2545,5 +2574,95 @@ mod tests {
             .ack_lan_warning(&job_id, 7)
             .expect("owner acknowledgement");
         assert!(ack.try_recv().is_ok(), "owner acknowledgement must resolve");
+    }
+
+    #[test]
+    fn subscriber_survives_stats_backpressure_and_receives_later_events() {
+        let mut registry = JobRegistry::new();
+        let (owner_tx, mut owner_rx) = mpsc::channel(4);
+        let mut subscribers = BTreeMap::new();
+        subscribers.insert(7, EventSink::new(owner_tx));
+        let spec = LocalJobSpec::Listen(minimal_local_listen("backpressure"));
+        let (job_id, _cancel) = registry
+            .insert_local_job(
+                &spec,
+                JobNamespace::Direct,
+                7,
+                subscribers,
+                LocalJobStatus::new(mxcat_core::SignalingMode::Direct),
+            )
+            .expect("insert local job");
+        for count in 0..16 {
+            registry.update_stats(&job_id, count, u64::from(count), u64::from(count));
+        }
+        for _ in 0..4 {
+            assert!(matches!(
+                owner_rx.try_recv().unwrap(),
+                IpcEvent::Stats { .. }
+            ));
+        }
+        assert!(
+            owner_rx.try_recv().is_err(),
+            "backpressure stats are dropped"
+        );
+        registry.set_state(&job_id, "active");
+        assert!(registry.remove_job(&job_id, "done", None));
+        assert!(matches!(
+            owner_rx.try_recv().unwrap(),
+            IpcEvent::JobState { state, .. } if state == "active"
+        ));
+        assert!(matches!(
+            owner_rx.try_recv().unwrap(),
+            IpcEvent::JobEnded { status, .. } if status == "done"
+        ));
+    }
+
+    #[test]
+    fn critical_events_use_priority_and_fail_when_undeliverable() {
+        let mut registry = JobRegistry::new();
+        let (owner_tx, _owner_rx) = mpsc::channel(1);
+        let (critical_tx, mut critical_rx) = mpsc::unbounded_channel();
+        let mut subscribers = BTreeMap::new();
+        subscribers.insert(7, EventSink::new_with_critical(owner_tx, critical_tx));
+        let spec = LocalJobSpec::Listen(minimal_local_listen("critical"));
+        let (job_id, _cancel) = registry
+            .insert_local_job(
+                &spec,
+                JobNamespace::Direct,
+                7,
+                subscribers,
+                LocalJobStatus::new(mxcat_core::SignalingMode::Direct),
+            )
+            .expect("insert local job");
+        registry.update_stats(&job_id, 1, 1, 1);
+        registry.totp_challenge(&job_id, "svc", "nonce", 1_000);
+        assert!(matches!(
+            critical_rx.try_recv().unwrap(),
+            IpcEvent::TotpChallenge { nonce, .. } if nonce == "nonce"
+        ));
+        assert!(registry.remove_job(&job_id, "done", None));
+        assert!(matches!(
+            critical_rx.try_recv().unwrap(),
+            IpcEvent::JobEnded { status, .. } if status == "done"
+        ));
+
+        let mut registry = JobRegistry::new();
+        let (owner_tx, _owner_rx) = mpsc::channel(1);
+        let mut subscribers = BTreeMap::new();
+        subscribers.insert(7, EventSink::new(owner_tx));
+        let spec = LocalJobSpec::Listen(minimal_local_listen("fail-challenge"));
+        let (job_id, cancel) = registry
+            .insert_local_job(
+                &spec,
+                JobNamespace::Direct,
+                7,
+                subscribers,
+                LocalJobStatus::new(mxcat_core::SignalingMode::Direct),
+            )
+            .expect("insert local job");
+        registry.update_stats(&job_id, 1, 1, 1);
+        registry.totp_challenge(&job_id, "svc", "nonce", 1_000);
+        assert!(!registry.jobs.contains_key(&job_id));
+        assert!(cancel.is_cancelled());
     }
 }

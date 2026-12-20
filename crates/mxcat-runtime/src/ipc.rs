@@ -188,11 +188,17 @@ impl WirePath {
     /// Decode back into a platform path. Lossless UTF-8 and explicit raw
     /// bytes are accepted; invalid raw encodings are rejected.
     pub fn to_path_buf(&self) -> Result<PathBuf, IpcError> {
-        if self.text.len() > MAX_WIRE_PATH_BYTES || self.text.contains('\0') {
+        if self.text.contains('\0') {
             return Err(IpcError::invalid_request("invalid wire path"));
         }
         if let Some(raw) = &self.raw_hex {
-            if raw.len() > MAX_WIRE_PATH_BYTES * 2 || raw.len() % 2 != 0 {
+            // `text` is a lossy display string for raw byte paths: each
+            // invalid input byte may expand to three UTF-8 bytes, so the
+            // display bound is separate from the raw path byte bound.
+            if self.text.len() > MAX_WIRE_PATH_BYTES * 3
+                || raw.len() > MAX_WIRE_PATH_BYTES * 2
+                || raw.len() % 2 != 0
+            {
                 return Err(IpcError::invalid_request("invalid wire path encoding"));
             }
             let bytes = hex::decode(raw)
@@ -212,6 +218,9 @@ impl WirePath {
                     "raw non-UTF-8 paths are unsupported on this platform",
                 ));
             }
+        }
+        if self.text.len() > MAX_WIRE_PATH_BYTES {
+            return Err(IpcError::invalid_request("invalid wire path"));
         }
         Ok(PathBuf::from(&self.text))
     }
@@ -3026,16 +3035,43 @@ impl PeerUidSource for FixedPeerUid {
     }
 }
 
+/// Outcome of one non-blocking event offer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EventSendOutcome {
+    /// Event was queued for delivery.
+    Sent,
+    /// The bounded queue is full; the receiver is still alive.
+    Full,
+    /// The receiving connection has closed.
+    Closed,
+}
+
 /// Bounded event sender given to handlers and job executors.
 #[derive(Debug, Clone)]
 pub struct EventSink {
     sender: mpsc::Sender<IpcEvent>,
+    critical: Option<mpsc::UnboundedSender<IpcEvent>>,
 }
 
 impl EventSink {
     /// Wrap a bounded channel sender.
     pub fn new(sender: mpsc::Sender<IpcEvent>) -> Self {
-        Self { sender }
+        Self {
+            sender,
+            critical: None,
+        }
+    }
+
+    /// Wrap a bounded sender plus a priority path for critical events when the
+    /// bounded queue is full. Used by the daemon connection loop.
+    pub(crate) fn new_with_critical(
+        sender: mpsc::Sender<IpcEvent>,
+        critical: mpsc::UnboundedSender<IpcEvent>,
+    ) -> Self {
+        Self {
+            sender,
+            critical: Some(critical),
+        }
     }
 
     /// Try to enqueue an event without blocking. Returns false when the
@@ -3053,6 +3089,30 @@ impl EventSink {
     /// Whether the receiving connection is still open.
     pub fn is_closed(&self) -> bool {
         self.sender.is_closed()
+    }
+
+    /// Offer one event to the bounded queue. Droppable events (`Stats`) are
+    /// discarded under backpressure; important events fall back to the
+    /// critical path when available. Never blocks and never evicts a live
+    /// subscriber merely because its queue is full.
+    pub(crate) fn offer(&self, event: IpcEvent, droppable: bool) -> EventSendOutcome {
+        match self.sender.try_send(event) {
+            Ok(()) => EventSendOutcome::Sent,
+            Err(mpsc::error::TrySendError::Closed(_)) => EventSendOutcome::Closed,
+            Err(mpsc::error::TrySendError::Full(event)) => {
+                if droppable {
+                    EventSendOutcome::Full
+                } else if let Some(critical) = &self.critical {
+                    if critical.send(event).is_ok() {
+                        EventSendOutcome::Sent
+                    } else {
+                        EventSendOutcome::Closed
+                    }
+                } else {
+                    EventSendOutcome::Full
+                }
+            }
+        }
     }
 }
 
@@ -3165,6 +3225,24 @@ impl IpcServer {
             return Err(IpcServerError::UnsafeDirectory(StoreError::NotDirectory));
         }
         crate::store::ensure_private_dir(parent).map_err(IpcServerError::UnsafeDirectory)?;
+        if socket_path.file_name() == Some(std::ffi::OsStr::new("daemon.sock"))
+            && let Some(runtime_root) = parent.parent()
+            && runtime_root.file_name() == Some(std::ffi::OsStr::new("mxcat"))
+            && let Some(runtime_base) = runtime_root.parent()
+        {
+            for dir in [runtime_root, runtime_base] {
+                crate::store::validate_private_dir(dir).map_err(IpcServerError::UnsafeDirectory)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    let meta = std::fs::symlink_metadata(dir)
+                        .map_err(|err| IpcServerError::UnsafeDirectory(StoreError::from(err)))?;
+                    if meta.uid() != expected_uid {
+                        return Err(IpcServerError::UnsafeDirectory(StoreError::UnsafeOwner));
+                    }
+                }
+            }
+        }
         match std::fs::symlink_metadata(socket_path) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
@@ -3304,6 +3382,55 @@ fn best_effort_request_id(body: &[u8]) -> RequestId {
         .unwrap_or_else(invalid_request_id)
 }
 
+fn best_effort_private_request_id(body: &[u8]) -> RequestId {
+    if !body.starts_with(PRIVATE_REQUEST_MAGIC) {
+        return invalid_request_id();
+    }
+    let mut offset = PRIVATE_REQUEST_MAGIC.len();
+    // magic + version(2) + kind(1) + request_len(2)
+    if body.len() < offset + 5 {
+        return invalid_request_id();
+    }
+    offset += 2; // Ignore version so a version mismatch can still echo the ID.
+    if body[offset] != PRIVATE_REQUEST_KIND_SECRET {
+        return invalid_request_id();
+    }
+    offset += 1;
+    let request_len = usize::from(u16::from_be_bytes([body[offset], body[offset + 1]]));
+    offset += 2;
+    let Some(end) = offset.checked_add(request_len) else {
+        return invalid_request_id();
+    };
+    let Some(bytes) = body.get(offset..end) else {
+        return invalid_request_id();
+    };
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return invalid_request_id();
+    };
+    RequestId::new(text).unwrap_or_else(|_| invalid_request_id())
+}
+
+async fn write_ipc_event<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    event: IpcEvent,
+) -> Result<(), IpcError> {
+    write_serialized(
+        writer,
+        &EventFrame {
+            protocol: IPC_PROTOCOL_VERSION,
+            event,
+        },
+    )
+    .await
+}
+
+async fn recv_critical(rx: &mut Option<mpsc::UnboundedReceiver<IpcEvent>>) -> Option<IpcEvent> {
+    match rx {
+        Some(receiver) => receiver.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Serve one verified connection until the client disconnects, the protocol
 /// fails closed, or shutdown is requested. Events are written through the same
 /// bounded writer as responses.
@@ -3315,13 +3442,56 @@ pub async fn serve_connection<H: IpcConnectionHandler>(
     config: IpcConnectionConfig,
     shutdown: CancellationToken,
 ) {
+    serve_connection_inner(stream, ctx, event_rx, None, handler, config, shutdown).await;
+}
+
+/// Serve one connection with an additional priority event receiver for
+/// critical events that could not enter the bounded queue.
+pub(crate) async fn serve_connection_with_priority<H: IpcConnectionHandler>(
+    stream: UnixStream,
+    ctx: ConnectionContext,
+    event_rx: mpsc::Receiver<IpcEvent>,
+    priority_rx: mpsc::UnboundedReceiver<IpcEvent>,
+    handler: Arc<H>,
+    config: IpcConnectionConfig,
+    shutdown: CancellationToken,
+) {
+    serve_connection_inner(
+        stream,
+        ctx,
+        event_rx,
+        Some(priority_rx),
+        handler,
+        config,
+        shutdown,
+    )
+    .await;
+}
+
+async fn serve_connection_inner<H: IpcConnectionHandler>(
+    stream: UnixStream,
+    ctx: ConnectionContext,
+    event_rx: mpsc::Receiver<IpcEvent>,
+    mut priority_rx: Option<mpsc::UnboundedReceiver<IpcEvent>>,
+    handler: Arc<H>,
+    config: IpcConnectionConfig,
+    shutdown: CancellationToken,
+) {
     let (mut reader, mut writer) = stream.into_split();
     let (frame_tx, mut frame_rx) = mpsc::channel::<Result<Zeroizing<Vec<u8>>, FrameReadError>>(4);
+    let reader_disconnect = ctx.disconnect.clone();
     let reader_task = tokio::spawn(async move {
         loop {
             let result = read_frame_body_zeroizing(&mut reader).await;
             let stop = result.is_err();
-            if frame_tx.send(result).await.is_err() || stop {
+            if matches!(result, Err(FrameReadError::Io(_))) {
+                reader_disconnect.cancel();
+            }
+            if frame_tx.send(result).await.is_err() {
+                reader_disconnect.cancel();
+                break;
+            }
+            if stop {
                 break;
             }
         }
@@ -3330,147 +3500,191 @@ pub async fn serve_connection<H: IpcConnectionHandler>(
     let mut events_closed = false;
     let mut event_rx = event_rx;
 
-    loop {
-        tokio::select! {
+    'connection: loop {
+        let events_open = !events_closed;
+        let priority_open = priority_rx.is_some();
+        let maybe_frame = tokio::select! {
             _ = shutdown.cancelled() => {
-                let _ = write_serialized(&mut writer, &EventFrame {
-                    protocol: IPC_PROTOCOL_VERSION,
-                    event: IpcEvent::DaemonShutdown,
-                }).await;
-                break;
+                let _ = write_ipc_event(&mut writer, IpcEvent::DaemonShutdown).await;
+                break 'connection;
             }
-            maybe_event = event_rx.recv(), if !events_closed => {
+            _ = ctx.disconnect.cancelled() => break 'connection,
+            maybe_event = event_rx.recv(), if events_open => {
                 match maybe_event {
                     Some(event) => {
-                        if write_serialized(&mut writer, &EventFrame {
-                            protocol: IPC_PROTOCOL_VERSION,
-                            event,
-                        }).await.is_err() {
-                            break;
+                        if write_ipc_event(&mut writer, event).await.is_err() {
+                            break 'connection;
                         }
                     }
                     None => events_closed = true,
                 }
+                continue 'connection;
             }
-            maybe_frame = frame_rx.recv() => {
-                let Some(frame) = maybe_frame else { break; };
-                let body = match frame {
-                    Ok(body) => body,
-                    Err(FrameReadError::Io(_)) => break,
-                    Err(FrameReadError::Oversized { len }) => {
-                        let response = ResponseFrame {
-                            protocol: IPC_PROTOCOL_VERSION,
-                            id: invalid_request_id(),
-                            response: IpcResponse::Error {
-                                error: IpcError::oversized(format!(
-                                    "IPC frame of {len} bytes exceeds limit {MAX_IPC_FRAME_BYTES}"
-                                )),
-                            },
-                        };
-                        let _ = write_serialized(&mut writer, &response).await;
-                        break;
+            maybe_critical = recv_critical(&mut priority_rx), if priority_open => {
+                match maybe_critical {
+                    Some(event) => {
+                        if write_ipc_event(&mut writer, event).await.is_err() {
+                            break 'connection;
+                        }
                     }
-                    Err(FrameReadError::EmptyFrame) => {
-                        let response = ResponseFrame {
-                            protocol: IPC_PROTOCOL_VERSION,
-                            id: invalid_request_id(),
-                            response: IpcResponse::Error {
-                                error: IpcError::malformed("empty IPC frame"),
-                            },
-                        };
-                        let _ = write_serialized(&mut writer, &response).await;
-                        break;
-                    }
-                    Err(FrameReadError::Malformed(reason)) => {
-                        let response = ResponseFrame {
-                            protocol: IPC_PROTOCOL_VERSION,
-                            id: invalid_request_id(),
-                            response: IpcResponse::Error {
-                                error: IpcError::malformed(reason),
-                            },
-                        };
-                        let _ = write_serialized(&mut writer, &response).await;
-                        break;
-                    }
+                    None => priority_rx = None,
+                }
+                continue 'connection;
+            }
+            maybe_frame = frame_rx.recv() => maybe_frame,
+        };
+        let Some(frame) = maybe_frame else {
+            break;
+        };
+        let body = match frame {
+            Ok(body) => body,
+            Err(FrameReadError::Io(_)) => break,
+            Err(FrameReadError::Oversized { len }) => {
+                let response = ResponseFrame {
+                    protocol: IPC_PROTOCOL_VERSION,
+                    id: invalid_request_id(),
+                    response: IpcResponse::Error {
+                        error: IpcError::oversized(format!(
+                            "IPC frame of {len} bytes exceeds limit {MAX_IPC_FRAME_BYTES}"
+                        )),
+                    },
                 };
-                let frame: RequestFrame = match decode_client_request_frame(&body) {
-                    Ok(frame) => frame,
-                    Err(error) => {
-                        let id = if body.starts_with(PRIVATE_REQUEST_MAGIC) {
-                            invalid_request_id()
-                        } else {
-                            best_effort_request_id(&body)
-                        };
-                        let error = if matches!(
-                            error.code.as_str(),
-                            "INVALID_REQUEST" | "IPC_VERSION_MISMATCH" | "OVERSIZED_FRAME"
-                        ) {
-                            error
-                        } else {
-                            IpcError::malformed("malformed IPC request or unknown field")
-                        };
-                        let response = ResponseFrame {
-                            protocol: IPC_PROTOCOL_VERSION,
-                            id,
-                            response: IpcResponse::Error { error },
-                        };
-                        let _ = write_serialized(&mut writer, &response).await;
-                        break;
-                    }
+                let _ = write_serialized(&mut writer, &response).await;
+                break;
+            }
+            Err(FrameReadError::EmptyFrame) => {
+                let response = ResponseFrame {
+                    protocol: IPC_PROTOCOL_VERSION,
+                    id: invalid_request_id(),
+                    response: IpcResponse::Error {
+                        error: IpcError::malformed("empty IPC frame"),
+                    },
                 };
-                if let Err(error) = frame.validate_protocol(&config.supported_features) {
-                    let response = ResponseFrame {
-                        protocol: IPC_PROTOCOL_VERSION,
-                        id: frame.id.clone(),
-                        response: IpcResponse::Error { error },
-                    };
-                    let _ = write_serialized(&mut writer, &response).await;
-                    break;
-                }
-                if !seen.insert(frame.id.clone()) {
-                    let response = ResponseFrame {
-                        protocol: IPC_PROTOCOL_VERSION,
-                        id: frame.id.clone(),
-                        response: IpcResponse::Error {
-                            error: IpcError::duplicate_request(),
-                        },
-                    };
-                    if write_serialized(&mut writer, &response).await.is_err() {
-                        break;
-                    }
-                    continue;
-                }
-                if let Err(error) = frame
-                    .request
-                    .validate_with_local_test_harness(config.local_test_harness)
-                {
-                    let response = ResponseFrame {
-                        protocol: IPC_PROTOCOL_VERSION,
-                        id: frame.id.clone(),
-                        response: IpcResponse::Error { error },
-                    };
-                    if write_serialized(&mut writer, &response).await.is_err() {
-                        break;
-                    }
-                    continue;
-                }
-                let id = frame.id.clone();
-                let reply = handler.handle_request(&ctx, frame).await;
-                if let Some(private) = reply.private
-                    && (private.request_id() != &id
-                        || write_private_frame(&mut writer, &private).await.is_err())
-                {
-                    break;
-                }
+                let _ = write_serialized(&mut writer, &response).await;
+                break;
+            }
+            Err(FrameReadError::Malformed(reason)) => {
+                let response = ResponseFrame {
+                    protocol: IPC_PROTOCOL_VERSION,
+                    id: invalid_request_id(),
+                    response: IpcResponse::Error {
+                        error: IpcError::malformed(reason),
+                    },
+                };
+                let _ = write_serialized(&mut writer, &response).await;
+                break;
+            }
+        };
+        let frame: RequestFrame = match decode_client_request_frame(&body) {
+            Ok(frame) => frame,
+            Err(error) => {
+                let id = if body.starts_with(PRIVATE_REQUEST_MAGIC) {
+                    best_effort_private_request_id(&body)
+                } else {
+                    best_effort_request_id(&body)
+                };
+                let error = if matches!(
+                    error.code.as_str(),
+                    "INVALID_REQUEST" | "IPC_VERSION_MISMATCH" | "OVERSIZED_FRAME"
+                ) {
+                    error
+                } else {
+                    IpcError::malformed("malformed IPC request or unknown field")
+                };
                 let response = ResponseFrame {
                     protocol: IPC_PROTOCOL_VERSION,
                     id,
-                    response: reply.response,
+                    response: IpcResponse::Error { error },
                 };
-                if write_serialized(&mut writer, &response).await.is_err() {
-                    break;
+                let _ = write_serialized(&mut writer, &response).await;
+                break;
+            }
+        };
+        if let Err(error) = frame.validate_protocol(&config.supported_features) {
+            let response = ResponseFrame {
+                protocol: IPC_PROTOCOL_VERSION,
+                id: frame.id.clone(),
+                response: IpcResponse::Error { error },
+            };
+            let _ = write_serialized(&mut writer, &response).await;
+            break;
+        }
+        if !seen.insert(frame.id.clone()) {
+            let response = ResponseFrame {
+                protocol: IPC_PROTOCOL_VERSION,
+                id: frame.id.clone(),
+                response: IpcResponse::Error {
+                    error: IpcError::duplicate_request(),
+                },
+            };
+            if write_serialized(&mut writer, &response).await.is_err() {
+                break;
+            }
+            continue;
+        }
+        if let Err(error) = frame
+            .request
+            .validate_with_local_test_harness(config.local_test_harness)
+        {
+            let response = ResponseFrame {
+                protocol: IPC_PROTOCOL_VERSION,
+                id: frame.id.clone(),
+                response: IpcResponse::Error { error },
+            };
+            if write_serialized(&mut writer, &response).await.is_err() {
+                break;
+            }
+            continue;
+        }
+        let id = frame.id.clone();
+        let reply = {
+            let mut handler_future = handler.handle_request(&ctx, frame);
+            loop {
+                let events_open = !events_closed;
+                let priority_open = priority_rx.is_some();
+                tokio::select! {
+                    reply = &mut handler_future => break Some(reply),
+                    _ = ctx.disconnect.cancelled() => break None,
+                    _ = shutdown.cancelled() => break None,
+                    maybe_critical = recv_critical(&mut priority_rx), if priority_open => {
+                        match maybe_critical {
+                            Some(event) => {
+                                if write_ipc_event(&mut writer, event).await.is_err() {
+                                    break None;
+                                }
+                            }
+                            None => priority_rx = None,
+                        }
+                    }
+                    maybe_event = event_rx.recv(), if events_open => {
+                        match maybe_event {
+                            Some(event) => {
+                                if write_ipc_event(&mut writer, event).await.is_err() {
+                                    break None;
+                                }
+                            }
+                            None => events_closed = true,
+                        }
+                    }
                 }
             }
+        };
+        let Some(reply) = reply else {
+            break 'connection;
+        };
+        if let Some(private) = reply.private
+            && (private.request_id() != &id
+                || write_private_frame(&mut writer, &private).await.is_err())
+        {
+            break;
+        }
+        let response = ResponseFrame {
+            protocol: IPC_PROTOCOL_VERSION,
+            id,
+            response: reply.response,
+        };
+        if write_serialized(&mut writer, &response).await.is_err() {
+            break;
         }
     }
     ctx.disconnect.cancel();
@@ -3498,12 +3712,103 @@ impl fmt::Debug for IpcClient {
     }
 }
 
+#[cfg(unix)]
+fn validate_client_private_dir(path: &Path, expected_uid: u32) -> Result<(), IpcError> {
+    use std::os::unix::fs::MetadataExt;
+    crate::store::validate_private_dir(path)
+        .map_err(|error| IpcError::ipc_failure(format!("unsafe IPC runtime directory: {error}")))?;
+    let meta = std::fs::symlink_metadata(path).map_err(|err| {
+        IpcError::ipc_failure(format!("IPC runtime directory unavailable: {}", err.kind()))
+    })?;
+    if meta.uid() != expected_uid {
+        return Err(IpcError::ipc_failure(
+            "IPC runtime directory is owned by another user",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn validate_client_socket_path(path: &Path, expected_uid: u32) -> Result<(), IpcError> {
+    use std::ffi::OsStr;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    crate::store::validate_safe_absolute_path(path)
+        .map_err(|_| IpcError::ipc_failure("unsafe IPC socket path"))?;
+    if path.as_os_str().is_empty() {
+        return Err(IpcError::ipc_failure("unsafe IPC socket path"));
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| IpcError::ipc_failure("IPC socket path has no parent directory"))?;
+    validate_client_private_dir(parent, expected_uid)?;
+    // Profile layout is <runtime_base>/mxcat/<profile>/daemon.sock. Validate
+    // the profile and mxcat directories and the shared XDG runtime base so a
+    // permissive or symlinked base is refused before connecting.
+    if path.file_name() == Some(OsStr::new("daemon.sock"))
+        && let Some(runtime_root) = parent.parent()
+        && runtime_root.file_name() == Some(OsStr::new("mxcat"))
+        && let Some(runtime_base) = runtime_root.parent()
+    {
+        validate_client_private_dir(runtime_root, expected_uid)?;
+        validate_client_private_dir(runtime_base, expected_uid)?;
+    }
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|err| IpcError::ipc_failure(format!("IPC socket unavailable: {}", err.kind())))?;
+    if meta.file_type().is_symlink() {
+        return Err(IpcError::ipc_failure("refusing symlink at IPC socket path"));
+    }
+    if !meta.file_type().is_socket() {
+        return Err(IpcError::ipc_failure("IPC path is not a socket"));
+    }
+    if meta.uid() != expected_uid {
+        return Err(IpcError::ipc_failure("IPC socket is owned by another user"));
+    }
+    if meta.permissions().mode() & 0o777 != 0o600 {
+        return Err(IpcError::ipc_failure(
+            "IPC socket permissions are not private",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn validate_client_socket_path(_path: &Path, _expected_uid: u32) -> Result<(), IpcError> {
+    Err(IpcError::ipc_failure(
+        "IPC socket identity validation is unsupported on this platform",
+    ))
+}
+
 impl IpcClient {
-    /// Connect to a Unix socket.
+    /// Connect to a Unix socket after validating the private runtime layout,
+    /// socket ownership and mode, and the connected peer UID before any frame
+    /// can be written.
     pub async fn connect(path: impl AsRef<Path>) -> Result<Self, IpcError> {
-        let stream = UnixStream::connect(path.as_ref()).await.map_err(|err| {
+        let expected_uid = crate::store::current_uid().map_err(|error| {
+            IpcError::ipc_failure(format!("cannot determine current user: {error}"))
+        })?;
+        Self::connect_with_security(path.as_ref(), expected_uid, Arc::new(LinuxPeerUid)).await
+    }
+
+    /// Connect with an injected expected UID and peer credential source.
+    /// Used to exercise owner and peer identity rejection in tests.
+    #[doc(hidden)]
+    pub async fn connect_with_security(
+        path: &Path,
+        expected_uid: u32,
+        peer_uid_source: Arc<dyn PeerUidSource>,
+    ) -> Result<Self, IpcError> {
+        validate_client_socket_path(path, expected_uid)?;
+        let stream = UnixStream::connect(path).await.map_err(|err| {
             IpcError::ipc_failure(format!("daemon connection failed: {}", err.kind()))
         })?;
+        let peer_uid = peer_uid_source.peer_uid(&stream).map_err(|reason| {
+            IpcError::ipc_failure(format!("cannot verify IPC peer identity: {reason}"))
+        })?;
+        if peer_uid != expected_uid {
+            return Err(IpcError::ipc_failure(
+                "IPC peer identity does not match the expected user",
+            ));
+        }
         Ok(Self::from_stream(stream))
     }
 
@@ -3586,6 +3891,11 @@ impl IpcClient {
                             return Err(IpcError::version_mismatch());
                         }
                         if response.id != id {
+                            if let IpcResponse::Error { error } = &response.response
+                                && error.code == "IPC_VERSION_MISMATCH"
+                            {
+                                return Err(error.clone());
+                            }
                             return Err(IpcError::ipc_failure(
                                 "daemon response id does not match request id",
                             ));
@@ -3894,6 +4204,85 @@ mod tests {
             panic!("expected login");
         };
         assert_eq!(device_name.as_deref(), Some("mxcat on my-laptop"));
+    }
+
+    struct PendingHandler {
+        started: Arc<tokio::sync::Notify>,
+        disconnected: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl IpcConnectionHandler for PendingHandler {
+        fn handle_request<'a>(
+            &'a self,
+            _ctx: &'a ConnectionContext,
+            _frame: RequestFrame,
+        ) -> HandlerFuture<'a> {
+            let started = self.started.clone();
+            Box::pin(async move {
+                started.notify_one();
+                std::future::pending::<HandlerReply>().await
+            })
+        }
+
+        fn on_disconnect<'a>(&'a self, _ctx: &'a ConnectionContext) -> DisconnectFuture<'a> {
+            let disconnected = self.disconnected.clone();
+            Box::pin(async move {
+                disconnected.store(true, Ordering::SeqCst);
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn handler_events_drain_and_peer_disconnect_cancels_in_flight_work() {
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+        let (event_tx, event_rx) = mpsc::channel(4);
+        let disconnect = CancellationToken::new();
+        let ctx = ConnectionContext {
+            connection_id: 1,
+            peer_uid: 0,
+            profile: "test".into(),
+            events: EventSink::new(event_tx),
+            disconnect: disconnect.clone(),
+        };
+        let events = ctx.events.clone();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let disconnected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handler = Arc::new(PendingHandler {
+            started: started.clone(),
+            disconnected: disconnected.clone(),
+        });
+        let serve = tokio::spawn(serve_connection(
+            server_stream,
+            ctx,
+            event_rx,
+            handler,
+            IpcConnectionConfig::default(),
+            CancellationToken::new(),
+        ));
+        let mut client = IpcClient::from_stream(client_stream);
+        let frame = RequestFrame::new(RequestId::new("slow-handler").unwrap(), IpcRequest::Ping);
+        client.send_request(&frame).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), started.notified())
+            .await
+            .expect("handler started");
+        assert!(events.try_send(IpcEvent::JobState {
+            job: "l1".into(),
+            name: Some("w".into()),
+            role: Some("listener".into()),
+            state: "active".into(),
+        }));
+        let event = tokio::time::timeout(std::time::Duration::from_secs(2), client.next_event())
+            .await
+            .expect("event timeout while handler is running")
+            .expect("event delivered during handler");
+        assert!(matches!(event, IpcEvent::JobState { state, .. } if state == "active"));
+        drop(client);
+        tokio::time::timeout(std::time::Duration::from_secs(2), serve)
+            .await
+            .expect("disconnect cleanup timeout")
+            .expect("serve connection task");
+        assert!(disconnect.is_cancelled());
+        assert!(disconnected.load(Ordering::SeqCst));
     }
 
     #[test]
