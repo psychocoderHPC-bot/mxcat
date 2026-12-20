@@ -169,10 +169,15 @@ impl PathEnv {
     /// Read the relevant XDG variables from the process environment. The
     /// caller owns the snapshot; no mutation happens.
     pub fn from_process_env() -> Self {
+        let non_empty = |key: &str| {
+            std::env::var_os(key)
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        };
         Self {
             home: std::env::var_os("HOME").map(PathBuf::from),
-            xdg_config_home: std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from),
-            xdg_state_home: std::env::var_os("XDG_STATE_HOME").map(PathBuf::from),
+            xdg_config_home: non_empty("XDG_CONFIG_HOME"),
+            xdg_state_home: non_empty("XDG_STATE_HOME"),
             xdg_runtime_dir: std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
         }
     }
@@ -189,11 +194,19 @@ impl PathEnv {
                     "HOME must point to an absolute directory".into(),
                 )
             })?;
-        let config_home = match &self.xdg_config_home {
+        let config_home = match self
+            .xdg_config_home
+            .as_deref()
+            .filter(|path| !path.as_os_str().is_empty())
+        {
             Some(path) => require_absolute(path, "XDG_CONFIG_HOME")?,
             None => home.join(".config"),
         };
-        let state_home = match &self.xdg_state_home {
+        let state_home = match self
+            .xdg_state_home
+            .as_deref()
+            .filter(|path| !path.as_os_str().is_empty())
+        {
             Some(path) => require_absolute(path, "XDG_STATE_HOME")?,
             None => home.join(".local/state"),
         };

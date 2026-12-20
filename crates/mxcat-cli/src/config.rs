@@ -546,15 +546,31 @@ fn select_config_path(
         return Ok((Some(PathBuf::from(raw)), true));
     }
     let default_path = if let Some(xdg) = env.get("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        Some(PathBuf::from(xdg).join(DEFAULT_CONFIG_RELATIVE_PATH))
-    } else {
-        env.get("HOME").filter(|v| !v.is_empty()).map(|home| {
-            PathBuf::from(home)
+        Some(absolute_default_base(xdg, "XDG_CONFIG_HOME")?.join(DEFAULT_CONFIG_RELATIVE_PATH))
+    } else if let Some(home) = env.get("HOME").filter(|v| !v.is_empty()) {
+        Some(
+            absolute_default_base(home, "HOME")?
                 .join(".config")
-                .join(DEFAULT_CONFIG_RELATIVE_PATH)
-        })
+                .join(DEFAULT_CONFIG_RELATIVE_PATH),
+        )
+    } else {
+        None
     };
     Ok((default_path, false))
+}
+
+fn absolute_default_base(raw: &str, key: &str) -> Result<PathBuf, ConfigError> {
+    let path = PathBuf::from(raw);
+    if !path.is_absolute() {
+        return Err(ConfigError::new(
+            ENV_INVALID,
+            match key {
+                "HOME" => "HOME must point to an absolute directory".to_owned(),
+                _ => format!("{key} must be an absolute path"),
+            },
+        ));
+    }
+    Ok(path)
 }
 
 fn select_profile(
@@ -609,14 +625,40 @@ fn load_config_file(
             ));
         }
     };
-    let table: toml::Table = text.parse().map_err(|error| {
-        ConfigError::new(
-            CONFIG_INVALID,
-            format!("invalid TOML in {}: {error}", path.display()),
-        )
-    })?;
+    let table: toml::Table = text
+        .parse()
+        .map_err(|error| format_toml_error(path, &text, &error))?;
     let settings = parse_config_table(&table, profile)?;
     Ok((settings, true))
+}
+
+fn format_toml_error(path: &Path, text: &str, error: &toml::de::Error) -> ConfigError {
+    let mut message = format!("invalid TOML in {}: {}", path.display(), error.message());
+    if let Some(span) = error.span() {
+        let (line, column) = line_column(text, span.start);
+        message.push_str(&format!(
+            " (line {line}, column {column}, byte span {}..{})",
+            span.start, span.end
+        ));
+    }
+    ConfigError::new(CONFIG_INVALID, message)
+}
+
+fn line_column(text: &str, offset: usize) -> (usize, usize) {
+    let mut line = 1usize;
+    let mut column = 1usize;
+    for (index, ch) in text.char_indices() {
+        if index >= offset {
+            break;
+        }
+        if ch == '\n' {
+            line += 1;
+            column = 1;
+        } else {
+            column += 1;
+        }
+    }
+    (line, column)
 }
 
 fn parse_config_table(table: &toml::Table, profile: &str) -> Result<PartialSettings, ConfigError> {
