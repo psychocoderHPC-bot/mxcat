@@ -248,6 +248,8 @@ pub enum TurnError {
     UnsupportedTransport,
     #[error("TURN TTL is invalid")]
     InvalidTtl,
+    #[error("Matrix authentication is required to fetch TURN credentials")]
+    AuthenticationRequired,
     #[error("TURN fetch failed: {0}")]
     Fetch(String),
 }

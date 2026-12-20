@@ -44,6 +44,7 @@ struct MockState {
     max_inflight: usize,
     script: VecDeque<ScriptedSync>,
     refresh_script: VecDeque<Result<TrustRefresh, SyncFailure>>,
+    refresh_gates: VecDeque<Arc<tokio::sync::Semaphore>>,
     refresh_calls: usize,
     event_rx: Option<mpsc::UnboundedReceiver<IncomingTransportEvent>>,
     device_rx: Option<mpsc::UnboundedReceiver<()>>,
@@ -91,6 +92,7 @@ impl MockSource {
                 max_inflight: 0,
                 script: VecDeque::from(script),
                 refresh_script: VecDeque::new(),
+                refresh_gates: VecDeque::new(),
                 refresh_calls: 0,
                 event_rx: Some(event_rx),
                 device_rx: Some(device_rx),
@@ -102,6 +104,20 @@ impl MockSource {
 
     fn push_refresh(&self, result: Result<TrustRefresh, SyncFailure>) {
         self.state.lock().unwrap().refresh_script.push_back(result);
+    }
+
+    fn block_next_refresh(&self) -> Arc<tokio::sync::Semaphore> {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        self.state
+            .lock()
+            .unwrap()
+            .refresh_gates
+            .push_back(gate.clone());
+        gate
+    }
+
+    fn refresh_calls(&self) -> usize {
+        self.state.lock().unwrap().refresh_calls
     }
 
     fn set_start_failure(&self, failure: SyncFailure) {
@@ -189,12 +205,22 @@ impl FilteredSyncSource for MockSource {
 
     fn refresh_trust<'a>(&'a self) -> SyncFuture<'a, TrustRefresh> {
         Box::pin(async move {
-            let mut state = self.state.lock().unwrap();
-            state.refresh_calls += 1;
-            state
-                .refresh_script
-                .pop_front()
-                .unwrap_or(Ok(TrustRefresh::default()))
+            let (gate, script) = {
+                let mut state = self.state.lock().unwrap();
+                state.refresh_calls += 1;
+                (
+                    state.refresh_gates.pop_front(),
+                    state
+                        .refresh_script
+                        .pop_front()
+                        .unwrap_or(Ok(TrustRefresh::default())),
+                )
+            };
+            if let Some(gate) = gate {
+                let permit = gate.acquire().await.expect("refresh gate open");
+                permit.forget();
+            }
+            script
         })
     }
 }
@@ -235,6 +261,19 @@ async fn wait_until_sync_calls(source: &MockSource, count: usize) {
     })
     .await
     .expect("sync call timeout");
+}
+
+async fn wait_until_refresh_calls(source: &MockSource, count: usize) {
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if source.refresh_calls() >= count {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("refresh call timeout");
 }
 
 #[tokio::test]
@@ -487,6 +526,89 @@ async fn cancellation_stops_pending_sync_without_leaking_task() {
         .expect("sync task did not stop after cancellation");
     assert_eq!(source.sync_calls(), 1, "no task continued syncing");
     assert_eq!(source.state.lock().unwrap().start_calls, 1);
+}
+
+#[tokio::test]
+async fn privacy_poison_during_start_emits_privacy_poisoned_control() {
+    let source = MockSource::new(vec![ScriptedSync::Ok(AllowedSyncSummary::default())]);
+    source.set_start_failure(SyncFailure::Privacy(PrivacyViolation::RoomContent));
+    let (tx, mut rx) = mpsc::channel(16);
+    let handle = spawn_filtered_sync(source.clone(), tx, CancellationToken::new(), test_timing());
+    let event = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .expect("privacy start failure timeout")
+        .expect("event present");
+    assert_eq!(
+        event,
+        SyncLoopEvent::Control(SyncControl::PrivacyPoisoned(PrivacyViolation::RoomContent))
+    );
+    tokio::time::timeout(Duration::from_secs(1), handle.wait())
+        .await
+        .expect("privacy start failure loop did not stop");
+    assert_eq!(
+        source.sync_calls(),
+        0,
+        "sync must not start after privacy poison"
+    );
+    assert_eq!(source.state.lock().unwrap().start_calls, 1);
+}
+
+#[tokio::test]
+async fn trust_refreshed_waits_for_device_update_during_refresh() {
+    let source = MockSource::new(vec![
+        ScriptedSync::Transient("offline".into()),
+        ScriptedSync::Ok(AllowedSyncSummary::default()),
+        ScriptedSync::Ok(AllowedSyncSummary::default()),
+        ScriptedSync::Pending,
+    ]);
+    let first_gate = source.block_next_refresh();
+    let second_gate = source.block_next_refresh();
+    let (tx, mut rx) = mpsc::channel(16);
+    let handle = spawn_filtered_sync(source.clone(), tx, CancellationToken::new(), test_timing());
+    let mut controls = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match rx.recv().await {
+                Some(SyncLoopEvent::Control(control)) => {
+                    controls.push(control.clone());
+                    if matches!(control, SyncControl::Restored) {
+                        break;
+                    }
+                }
+                Some(_) => {}
+                None => panic!("channel closed before restore"),
+            }
+        }
+    })
+    .await
+    .expect("restore control timeout");
+    wait_until_refresh_calls(&source, 1).await;
+    // Queue a device update while the first trust refresh snapshot is blocked
+    // in flight, then let that first refresh finish.
+    source.signal_device_update();
+    // Let the blocked refresh's select loop observe the queued device update
+    // before releasing the first refresh result.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    first_gate.add_permits(1);
+    wait_until_refresh_calls(&source, 2).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), rx.recv())
+            .await
+            .is_err(),
+        "TrustRefreshed must not be emitted before the pending device refresh reruns"
+    );
+    second_gate.add_permits(1);
+    let final_control = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .expect("second trust refresh timeout")
+        .expect("control present");
+    assert_eq!(
+        final_control,
+        SyncLoopEvent::Control(SyncControl::TrustRefreshed)
+    );
+    assert_eq!(source.refresh_calls(), 2);
+    handle.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(1), handle.wait()).await;
 }
 
 #[tokio::test]
