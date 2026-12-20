@@ -675,6 +675,8 @@ pub struct EngineInner {
     heartbeat_pongs_processed: Arc<AtomicU64>,
     /// Daemon-wide application queue budget shared by every TCP session.
     pub(crate) daemon_queue_budget: Arc<DaemonQueueBudget>,
+    /// Number of connection-close cleanup callbacks processed by the engine.
+    connection_closed_count: AtomicU64,
 }
 
 /// Credential/trust generation captured before an await that may attach a
@@ -1356,6 +1358,7 @@ impl RuntimeEngine {
                 heartbeat_pongs_processed: Arc::new(AtomicU64::new(0)),
                 daemon_queue_budget: DaemonQueueBudget::new(&StreamConfig::default())
                     .expect("default daemon queue budget configuration is valid"),
+                connection_closed_count: AtomicU64::new(0),
             }),
         }
     }
@@ -1409,6 +1412,12 @@ impl RuntimeEngine {
     #[doc(hidden)]
     pub async fn wait_for_credential_lock_waiter(&self, timeout: Duration) -> bool {
         self.inner.credential_lock.wait_until_waiting(timeout).await
+    }
+
+    /// Test hook: number of connection-close cleanup callbacks processed.
+    #[doc(hidden)]
+    pub fn connection_closed_count(&self) -> u64 {
+        self.inner.connection_closed_count.load(Ordering::SeqCst)
     }
 
     /// Test hook: number of callers registered as waiters on an in-flight
@@ -1940,6 +1949,9 @@ impl EngineHandler for RuntimeEngine {
             if let Some(service) = self.inner.totp_service() {
                 service.purge_connection(connection_id);
             }
+            self.inner
+                .connection_closed_count
+                .fetch_add(1, Ordering::SeqCst);
             let tx = self.inner.actor_tx.lock().expect("actor tx mutex").clone();
             if let Some(tx) = tx {
                 let _ = tx

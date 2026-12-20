@@ -21,11 +21,11 @@ use tokio_util::sync::CancellationToken;
 use super::actor::{ActorMsg, CoreCommand};
 use super::approval;
 use super::backend::{
-    LoginConfirmation, LoginPollOutcome, LoginStartRequest, OwnIdentity, RestoreFailure,
+    InstalledSession, LoginConfirmation, LoginPollOutcome, LoginStartRequest, RestoreFailure,
     RestoreOutcome, RestoreSessionRequest, VerificationOutcome, VerificationSnapshot,
     VerificationStatus, validate_homeserver_override,
 };
-use super::login::{PendingLogin, map_device_code_error};
+use super::login::{PendingLogin, PriorLoginSession, map_device_code_error};
 use super::state::{AuthState, PendingApproval, approver_record_for};
 use super::verify::{status_error, status_label};
 use super::{EngineError, EngineInner, proto};
@@ -292,6 +292,218 @@ async fn clear_failed_login_session(
     delete_local_session(ctx, inner).await
 }
 
+struct StoreRelockGuard<'a> {
+    store: &'a dyn crate::store::StateStore,
+    armed: bool,
+}
+
+impl StoreRelockGuard<'_> {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StoreRelockGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.store.lock();
+        }
+    }
+}
+
+fn capture_prior_login_session(inner: &Arc<EngineInner>) -> Option<PriorLoginSession> {
+    let auth = inner.auth.lock().expect("auth mutex poisoned");
+    let credentials = auth.credentials.clone()?;
+    let live = inner.backend.live_session()?;
+    if auth.own_identity.as_ref() == Some(&live.identity)
+        && auth.own_session_generation == Some(live.generation)
+        && credentials.user_id == live.identity.user_id
+        && credentials.device_id == live.identity.device_id
+    {
+        Some(PriorLoginSession {
+            credentials,
+            session: live,
+        })
+    } else {
+        None
+    }
+}
+
+async fn cancel_pending_login(inner: &Arc<EngineInner>) {
+    let pending = {
+        let mut guard = inner.login.lock().await;
+        guard.take()
+    };
+    if let Some(mut pending) = pending {
+        let _ = pending.cancel();
+    }
+    let _ = inner.backend.cancel_login().await;
+}
+
+async fn restore_prior_login_session(
+    ctx: &EngineContext,
+    inner: &Arc<EngineInner>,
+    prior: &PriorLoginSession,
+    passphrase: Option<&SecretText>,
+    now: u64,
+) -> Result<(), EngineError> {
+    let mut restored_session = inner
+        .backend
+        .live_session()
+        .filter(|live| live.matches(&prior.session));
+    let mut refreshed_credentials: Option<StoredCredentials> = None;
+    if restored_session.is_none() {
+        let request = RestoreSessionRequest {
+            credentials: prior.credentials.clone(),
+            state_dir: Some(ctx.paths.profile_state_dir.clone()),
+            passphrase: passphrase.cloned(),
+            now_ms: now,
+        };
+        match inner.backend.restore_session(request).await {
+            Ok(RestoreOutcome {
+                session,
+                refreshed_credentials: refreshed,
+            }) => {
+                refreshed_credentials = refreshed;
+                if let Some(session) = session {
+                    if session.identity.user_id == prior.credentials.user_id
+                        && session.identity.device_id == prior.credentials.device_id
+                    {
+                        restored_session = Some(session);
+                    } else {
+                        let _ = inner.backend.logout_session(&session).await;
+                    }
+                }
+            }
+            Err(RestoreFailure { error, .. }) => {
+                tracing::debug!(
+                    %error,
+                    "could not restore prior Matrix session after rejected login"
+                );
+            }
+        }
+    }
+    let mut credentials = prior.credentials.clone();
+    if let Some(refreshed) = refreshed_credentials {
+        match super::prepare_refreshed_restore_credentials(
+            inner,
+            &prior.credentials,
+            refreshed,
+            restored_session.as_ref(),
+            now,
+        ) {
+            Ok(prepared) => credentials = prepared,
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    "discarding invalid rotated credentials after rejected login"
+                );
+                if let Some(session) = restored_session.take() {
+                    let _ = inner.backend.logout_session(&session).await;
+                }
+                credentials = prior.credentials.clone();
+            }
+        }
+    }
+
+    let stray_session;
+    {
+        let _credential = inner.credential_lock.lock().await;
+        let _operation = inner.approval_gate.lock_raw().await;
+        let mut auth = inner.auth.lock().expect("auth mutex poisoned");
+        let prior_fingerprint = super::auth_refresh::credential_fingerprint(&prior.credentials);
+        if let Some(current) = auth.credentials.as_ref()
+            && super::auth_refresh::credential_fingerprint(current) != prior_fingerprint
+        {
+            // Newer credentials were installed concurrently; keep them and
+            // detach the restored prior session instead of overwriting them.
+            stray_session = restored_session.take();
+        } else {
+            stray_session = None;
+            let target_fingerprint = super::auth_refresh::credential_fingerprint(&credentials);
+            let stored_matches =
+                ctx.store
+                    .load_credentials()
+                    .ok()
+                    .flatten()
+                    .is_some_and(|stored| {
+                        super::auth_refresh::credential_fingerprint(&stored) == target_fingerprint
+                    });
+            if !stored_matches && let Err(error) = ctx.store.save_credentials(&credentials) {
+                tracing::debug!(
+                    %error,
+                    "failed to restore prior credentials after rejected login"
+                );
+            }
+            match ctx.store.load_account_binding() {
+                Ok(None) => {
+                    if let Err(error) = ctx
+                        .store
+                        .save_account_binding(&AccountBinding::new(credentials.user_id.clone()))
+                    {
+                        tracing::debug!(
+                            %error,
+                            "failed to persist account binding after rejected login"
+                        );
+                    }
+                }
+                Ok(Some(binding)) => {
+                    if let Err(error) = binding.validate() {
+                        tracing::debug!(
+                            %error,
+                            "invalid persisted account binding after rejected login"
+                        );
+                    }
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        %error,
+                        "failed to load account binding after rejected login"
+                    );
+                }
+            }
+            auth.account_binding = Some(credentials.user_id.clone());
+            auth.credentials = Some(credentials);
+            if let Some(session) = restored_session.take() {
+                auth.own_identity = Some(session.identity);
+                auth.own_session_generation = Some(session.generation);
+            } else {
+                auth.own_identity = None;
+                auth.own_session_generation = None;
+            }
+            auth.bump_credentials_epoch();
+            inner.revoke_refresh_owner();
+            inner.reset_refresh_status_after_credentials_installed();
+        }
+    }
+    if let Some(session) = stray_session {
+        let _ = inner.backend.logout_session(&session).await;
+    }
+    Ok(())
+}
+
+async fn handle_rejected_login_candidate(
+    ctx: &EngineContext,
+    inner: &Arc<EngineInner>,
+    candidate: Option<&InstalledSession>,
+    preserve_existing: bool,
+    prior: Option<&PriorLoginSession>,
+    passphrase: Option<&SecretText>,
+    now: u64,
+) -> Result<(), EngineError> {
+    if let Some(session) = candidate {
+        let candidate_is_prior = prior.is_some_and(|prior| session.matches(&prior.session));
+        if !candidate_is_prior {
+            let _ = inner.backend.logout_session(session).await;
+        }
+    }
+    let _ = inner.backend.cancel_login().await;
+    if preserve_existing && let Some(prior) = prior {
+        return restore_prior_login_session(ctx, inner, prior, passphrase, now).await;
+    }
+    clear_failed_login_session(ctx, inner, preserve_existing).await
+}
+
 fn validate_login_success(
     pending: &PendingLogin,
     confirmation: &LoginConfirmation,
@@ -365,6 +577,13 @@ async fn login(
             super::STRICT_ISOLATION_REFUSED_MESSAGE.to_owned(),
         ));
     }
+    // Hold one start lock across validation, old-flow cancellation, backend
+    // start and runtime pending installation. A concurrent start is rejected
+    // as Busy instead of interleaving and pairing a runtime id with another
+    // backend flow's device code / PKCE state.
+    let _login_start = inner.login_start_lock.try_lock().map_err(|_| {
+        EngineError::Busy("another login start is already in progress; retry".into())
+    })?;
     let persisted_binding = ctx
         .store
         .load_account_binding()
@@ -387,15 +606,20 @@ async fn login(
             "profile is already bound to a different Matrix account".into(),
         ));
     }
+    let store_was_locked = ctx.store.is_locked();
     if let Some(passphrase) = passphrase {
         ctx.store
             .unlock(passphrase.expose())
             .map_err(EngineError::Storage)?;
-    } else if ctx.store.is_locked() {
+    } else if store_was_locked {
         return Err(EngineError::StoreLocked(
             "profile store is locked; provide its passphrase".into(),
         ));
     }
+    let mut relock_guard = StoreRelockGuard {
+        store: ctx.store.as_ref(),
+        armed: store_was_locked && passphrase.is_some(),
+    };
     let stored = ctx.store.load_credentials().map_err(EngineError::Storage)?;
     if let Some(credentials) = &stored {
         credentials.validate().map_err(EngineError::Storage)?;
@@ -417,13 +641,6 @@ async fn login(
         let auth = inner.auth.lock().expect("auth mutex poisoned");
         stored.is_some() || had_live_session || auth.credentials.is_some()
     };
-    // Hold one start lock across old-flow cancellation, backend start and
-    // runtime pending installation. A concurrent start is rejected as Busy
-    // instead of interleaving and pairing a runtime id with another backend
-    // flow's device code / PKCE state.
-    let _login_start = inner.login_start_lock.try_lock().map_err(|_| {
-        EngineError::Busy("another login start is already in progress; retry".into())
-    })?;
     {
         let mut pending = inner.login.lock().await;
         if let Some(mut old) = pending.take() {
@@ -431,6 +648,7 @@ async fn login(
         }
     }
     let _ = inner.backend.cancel_login().await;
+    let prior_session = capture_prior_login_session(inner);
     let now = inner.now_ms();
     let started = inner
         .backend
@@ -445,47 +663,119 @@ async fn login(
         .await?;
     let reported_homeserver = started.homeserver.clone().or(normalized_homeserver.clone());
     if let Some(credentials) = &started.credentials {
-        if credentials.user_id != user {
-            return Err(EngineError::LoginAccountMismatch(
-                "authorization returned a different Matrix account".into(),
-            ));
-        }
         let mut credentials = credentials.clone();
         inner.stamp_credentials_expiry(&mut credentials, now);
-        credentials.validate().map_err(EngineError::Storage)?;
-        if let Some(expected) = &reported_homeserver
-            && credentials.homeserver != *expected
-        {
-            return Err(EngineError::LoginAccountMismatch(
-                "authorization returned a different homeserver".into(),
-            ));
+        let validation = (|| -> Result<(), EngineError> {
+            if credentials.user_id != user {
+                return Err(EngineError::LoginAccountMismatch(
+                    "authorization returned a different Matrix account".into(),
+                ));
+            }
+            credentials.validate().map_err(EngineError::Storage)?;
+            if !credentials.has_oauth_session() {
+                return Err(EngineError::Backend(
+                    "authorization did not return an SDK OAuth session".into(),
+                ));
+            }
+            if let Some(expected) = &reported_homeserver
+                && credentials.homeserver != *expected
+            {
+                return Err(EngineError::LoginAccountMismatch(
+                    "authorization returned a different homeserver".into(),
+                ));
+            }
+            if let Some(expected) = &started.expected_device
+                && expected != &credentials.device_id
+            {
+                return Err(EngineError::LoginAccountMismatch(
+                    "authorization returned a different device id".into(),
+                ));
+            }
+            Ok(())
+        })();
+        if let Err(error) = validation {
+            let candidate = inner.backend.live_session();
+            handle_rejected_login_candidate(
+                ctx,
+                inner,
+                candidate.as_ref(),
+                preserve_existing_session,
+                prior_session.as_ref(),
+                passphrase,
+                now,
+            )
+            .await?;
+            return Err(error);
         }
-        {
+        let commit = {
             let _credential = inner.credential_lock.lock().await;
-            let live = inner.backend.live_session();
-            let own_identity = live
-                .as_ref()
-                .map(|session| session.identity.clone())
-                .or_else(|| inner.backend.own_identity())
-                .or_else(|| {
-                    Some(OwnIdentity {
-                        user_id: credentials.user_id.clone(),
-                        device_id: credentials.device_id.clone(),
-                        device_key: None,
-                    })
-                });
-            let own_session_generation = live.as_ref().map(|session| session.generation);
-            let mut auth = inner.auth.lock().expect("auth mutex poisoned");
-            ctx.store
-                .save_credentials(&credentials)
-                .map_err(EngineError::Storage)?;
-            auth.credentials = Some(credentials.clone());
-            auth.own_identity = own_identity;
-            auth.own_session_generation = own_session_generation;
-            auth.bump_credentials_epoch();
-            inner.revoke_refresh_owner();
-            inner.reset_refresh_status_after_credentials_installed();
+            (|| -> Result<(), EngineError> {
+                let live = inner.backend.live_session().ok_or_else(|| {
+                    EngineError::Backend(
+                        "synchronous login completed without an installed backend session".into(),
+                    )
+                })?;
+                if live.identity.user_id != credentials.user_id
+                    || live.identity.device_id != credentials.device_id
+                {
+                    return Err(EngineError::LoginAccountMismatch(
+                        "authorization returned inconsistent backend session metadata".into(),
+                    ));
+                }
+                let persisted = ctx
+                    .store
+                    .load_account_binding()
+                    .map_err(EngineError::Storage)?;
+                if let Some(binding) = &persisted {
+                    binding.validate().map_err(EngineError::Storage)?;
+                }
+                {
+                    let auth = inner.auth.lock().expect("auth mutex poisoned");
+                    let bound = auth
+                        .bound_account()
+                        .or_else(|| persisted.as_ref().map(|binding| binding.user_id.clone()));
+                    if let Some(bound) = bound
+                        && bound != credentials.user_id
+                    {
+                        return Err(EngineError::AccountMismatch(
+                            "profile is already bound to a different Matrix account".into(),
+                        ));
+                    }
+                }
+                ctx.store
+                    .save_credentials(&credentials)
+                    .map_err(EngineError::Storage)?;
+                if persisted.is_none() {
+                    ctx.store
+                        .save_account_binding(&AccountBinding::new(credentials.user_id.clone()))
+                        .map_err(EngineError::Storage)?;
+                }
+                let mut auth = inner.auth.lock().expect("auth mutex poisoned");
+                auth.account_binding = Some(credentials.user_id.clone());
+                auth.credentials = Some(credentials.clone());
+                auth.own_identity = Some(live.identity.clone());
+                auth.own_session_generation = Some(live.generation);
+                auth.bump_credentials_epoch();
+                inner.revoke_refresh_owner();
+                inner.reset_refresh_status_after_credentials_installed();
+                Ok(())
+            })()
+        };
+        if let Err(error) = commit {
+            let candidate = inner.backend.live_session();
+            handle_rejected_login_candidate(
+                ctx,
+                inner,
+                candidate.as_ref(),
+                preserve_existing_session,
+                prior_session.as_ref(),
+                passphrase,
+                now,
+            )
+            .await?;
+            return Err(error);
         }
+        relock_guard.disarm();
         return Ok(IpcResult::LoginStarted {
             scope_warning: Some(crate::ipc::SCOPE_WARNING.to_owned()),
             user: user.to_owned(),
@@ -522,12 +812,15 @@ async fn login(
             )?;
             pending.preserve_existing_session = preserve_existing_session;
             pending.owner_connection_id = Some(ctx.connection_id);
+            pending.prior_session = prior_session.clone();
+            pending.restore_passphrase = passphrase.cloned();
             let interval_ms = pending.interval_ms();
             let expires_at_ms = pending.expires_at_ms();
             let verification_uri = pending.verification_uri().unwrap_or_default().to_owned();
             let verification_uri_complete = pending.verification_uri_complete().map(str::to_owned);
             let user_code = pending.user_code().unwrap_or_default().to_owned();
             *inner.login.lock().await = Some(pending);
+            relock_guard.disarm();
             Ok(IpcResult::LoginStarted {
                 scope_warning: Some(crate::ipc::SCOPE_WARNING.to_owned()),
                 user: user.to_owned(),
@@ -557,9 +850,12 @@ async fn login(
             )?;
             pending.preserve_existing_session = preserve_existing_session;
             pending.owner_connection_id = Some(ctx.connection_id);
+            pending.prior_session = prior_session.clone();
+            pending.restore_passphrase = passphrase.cloned();
             let interval_ms = pending.interval_ms();
             let expires_at_ms = pending.expires_at_ms();
             *inner.login.lock().await = Some(pending);
+            relock_guard.disarm();
             Ok(IpcResult::LoginStarted {
                 scope_warning: Some(crate::ipc::SCOPE_WARNING.to_owned()),
                 user: user.to_owned(),
@@ -574,19 +870,22 @@ async fn login(
                 expires_at_ms: Some(expires_at_ms),
             })
         }
-        (None, None, _) => Ok(IpcResult::LoginStarted {
-            scope_warning: Some(crate::ipc::SCOPE_WARNING.to_owned()),
-            user: user.to_owned(),
-            homeserver: reported_homeserver,
-            state: started.state,
-            method: Some(started.method),
-            login_id: None,
-            verification_uri: None,
-            verification_uri_complete: None,
-            user_code: None,
-            interval_ms: None,
-            expires_at_ms: None,
-        }),
+        (None, None, _) => {
+            relock_guard.disarm();
+            Ok(IpcResult::LoginStarted {
+                scope_warning: Some(crate::ipc::SCOPE_WARNING.to_owned()),
+                user: user.to_owned(),
+                homeserver: reported_homeserver,
+                state: started.state,
+                method: Some(started.method),
+                login_id: None,
+                verification_uri: None,
+                verification_uri_complete: None,
+                user_code: None,
+                interval_ms: None,
+                expires_at_ms: None,
+            })
+        }
         _ => Err(EngineError::Backend(
             "login backend returned an incomplete or inconsistent login prompt".into(),
         )),
@@ -772,6 +1071,8 @@ async fn login_poll(
             mut credentials,
             session,
         } => {
+            let prior_session = pending.prior_session.clone();
+            let restore_passphrase = pending.restore_passphrase.clone();
             inner.stamp_credentials_expiry(&mut credentials, now);
             let validation =
                 validate_login_success(pending, &confirmation, &credentials).and_then(|()| {
@@ -787,10 +1088,19 @@ async fn login_poll(
                 });
             if let Err(error) = validation {
                 *guard = None;
+                // Keep the login mutex held through cleanup so logout/lock
+                // cannot clear credentials while a prior session is restored.
+                handle_rejected_login_candidate(
+                    ctx,
+                    inner,
+                    Some(&session),
+                    preserve_existing,
+                    prior_session.as_ref(),
+                    restore_passphrase.as_ref(),
+                    now,
+                )
+                .await?;
                 drop(guard);
-                let _ = inner.backend.logout_session(&session).await;
-                let _ = inner.backend.cancel_login().await;
-                clear_failed_login_session(ctx, inner, preserve_existing).await?;
                 return Err(error);
             }
             let user = pending.user.clone();
@@ -852,19 +1162,31 @@ async fn login_poll(
                 }
             };
             *guard = None;
-            drop(guard);
             match commit {
                 Ok(true) => {
+                    drop(guard);
                     let _ = inner.backend.discard_session(&session).await;
                     return Err(EngineError::Busy(
                         "session state changed during login; retry".into(),
                     ));
                 }
-                Ok(false) => {}
+                Ok(false) => {
+                    drop(guard);
+                }
                 Err(error) => {
-                    let _ = inner.backend.logout_session(&session).await;
-                    let _ = inner.backend.cancel_login().await;
-                    clear_failed_login_session(ctx, inner, preserve_existing).await?;
+                    // Hold the login mutex through cleanup so a racing
+                    // logout/lock cannot clear the prior session midway.
+                    handle_rejected_login_candidate(
+                        ctx,
+                        inner,
+                        Some(&session),
+                        preserve_existing,
+                        prior_session.as_ref(),
+                        restore_passphrase.as_ref(),
+                        now,
+                    )
+                    .await?;
+                    drop(guard);
                     return Err(error);
                 }
             }
@@ -1876,6 +2198,9 @@ async fn logout(
     actor_tx: &mpsc::Sender<ActorMsg>,
     ctx: &EngineContext,
 ) -> Result<IpcResult, EngineError> {
+    // Cancel any pending interactive login flow before clearing the session so
+    // an old poll cannot install credentials or a backend session after logout.
+    cancel_pending_login(inner).await;
     // Invalidate session-bound trust and pending enrollment state under the
     // approval gate before actor cleanup or remote network I/O. Capture the
     // exact cleared backend session binding and credential epoch so a fresh
@@ -3274,6 +3599,9 @@ async fn lock_command(
     ctx: &EngineContext,
 ) -> Result<IpcResult, EngineError> {
     let _lifecycle = inner.lifecycle_lock.lock().await;
+    // A locked profile must not keep a pending login flow that could resume
+    // and install credentials while the store is locked.
+    cancel_pending_login(inner).await;
     let (reply_tx, reply_rx) = oneshot::channel();
     actor_tx
         .send(ActorMsg::Logout { reply: reply_tx })
