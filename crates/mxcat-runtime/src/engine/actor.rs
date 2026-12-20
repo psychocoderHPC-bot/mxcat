@@ -1837,6 +1837,7 @@ impl Actor {
         ctx: &EngineContext,
         request: &crate::ipc::ListenRequest,
         requested_factor: Option<&str>,
+        requires_totp: bool,
     ) -> Result<ListenSpec, EngineError> {
         let spec = proto::listen_request_to_spec(request)?;
         let service_name = core::ServiceName::new(&request.name).map_err(EngineError::Core)?;
@@ -1867,7 +1868,10 @@ impl Actor {
         }
         let existing_method = existing.map(|record| record.required_method.clone());
         if !totp::enabled() {
-            if requested_factor.is_some() || existing_method.as_deref() == Some(TOTP_AUTH_METHOD) {
+            if requires_totp
+                || requested_factor.is_some()
+                || existing_method.as_deref() == Some(TOTP_AUTH_METHOD)
+            {
                 return Err(EngineError::Totp(TotpRuntimeError::Unsupported));
             }
             let metadata = totp::guard_listener_metadata(&ctx.paths, &request.name)
@@ -1989,7 +1993,7 @@ impl Actor {
         let (parsed, network_consent) = match &spec {
             JobSpec::Listen(request) => match ensure_network_disclosure(&request.ice) {
                 Ok(consent) => (
-                    self.resolve_listen_spec(&ctx, request, None)
+                    self.resolve_listen_spec(&ctx, request, None, false)
                         .map(JobSpecParse::Listen),
                     consent,
                 ),
@@ -2001,7 +2005,7 @@ impl Actor {
             JobSpec::ListenTotp { request, factor } => {
                 match ensure_network_disclosure(&request.ice) {
                     Ok(consent) => (
-                        self.resolve_listen_spec(&ctx, request, factor.as_deref())
+                        self.resolve_listen_spec(&ctx, request, factor.as_deref(), true)
                             .map(JobSpecParse::Listen),
                         consent,
                     ),
