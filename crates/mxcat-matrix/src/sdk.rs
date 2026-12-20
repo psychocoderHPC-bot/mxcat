@@ -33,7 +33,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -54,7 +53,7 @@ use matrix_sdk::encryption::{BackupDownloadStrategy, EncryptionSettings};
 use matrix_sdk::reqwest;
 use matrix_sdk::ruma::api::client::device::get_device;
 use matrix_sdk::ruma::api::client::discovery::get_authorization_server_metadata;
-use matrix_sdk::ruma::api::client::filter::{Filter as EventFilter, FilterDefinition, RoomFilter};
+use matrix_sdk::ruma::api::client::filter::FilterDefinition;
 use matrix_sdk::ruma::api::client::sync::sync_events;
 use matrix_sdk::ruma::api::client::voip::get_turn_server_info;
 use matrix_sdk::ruma::events::key::verification::VerificationMethod;
@@ -78,8 +77,9 @@ use crate::identity::{
 };
 use crate::privacy::{AllowedSyncSummary, PrivacyGuard, PrivacyViolation, SyncSettingsPlan};
 use crate::secure_store::{
-    EncryptedFileStore, PassphraseKeyProvider, SecretString, SecureStore, StoreError,
-    ensure_private_directory, harden_private_tree,
+    EncryptedFileStore, PassphraseKeyProvider, PostRenameSyncPolicy, SecretString, SecureStore,
+    StoreError, atomic_replace_private_file_with_policy, ensure_private_directory,
+    harden_private_tree, validate_private_tree,
 };
 use crate::signaling::{
     EncryptionAlgorithm, EncryptionMetadata, EnrollmentEnvelope, EventFamily,
@@ -299,50 +299,33 @@ pub fn store_is_poisoned(state_dir: &Path) -> bool {
 }
 
 /// Persists the privacy-poison marker with private permissions. The state
-/// directory must already be a private directory owned by this user.
+/// directory must already be a private directory owned by this user. The
+/// shared atomic helper fsyncs the temp file, renames it and fsyncs the parent
+/// directory; a directory fsync failure is returned fail-closed while the
+/// marker remains visible for reopen checks.
 pub fn mark_store_poisoned(state_dir: &Path) -> Result<(), SdkError> {
     ensure_private_directory(state_dir)?;
     let target = privacy_poison_marker_path(state_dir);
-    if let Ok(meta) = fs::symlink_metadata(&target) {
-        if meta.file_type().is_symlink() {
-            return Err(SdkError::Store(StoreError::Symlink));
-        }
-        if !meta.file_type().is_file() {
-            return Err(SdkError::Store(StoreError::Unavailable(
-                "privacy poison marker is not a regular file".into(),
-            )));
-        }
+    atomic_replace_private_file_with_policy(
+        state_dir,
+        &target,
+        b"privacy-poisoned\n",
+        PostRenameSyncPolicy::KeepCommitted,
+    )
+    .map_err(SdkError::Store)
+}
+
+/// Converts a stored-room-content detection into the typed refusal while
+/// persisting the poison marker fail-closed.
+fn stored_room_content_failure(state_dir: &Path) -> SdkError {
+    match mark_store_poisoned(state_dir) {
+        Ok(()) => SdkError::PrivacyRoomContentInStore,
+        Err(SdkError::Store(source)) => SdkError::PrivacyPersistence {
+            violation: PrivacyViolation::RoomContent,
+            source,
+        },
+        Err(other) => other,
     }
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    let temp = state_dir.join(format!(
-        ".{PRIVACY_POISON_MARKER}.tmp-{}-{nanos}",
-        std::process::id()
-    ));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&temp).map_err(StoreError::from)?;
-    if let Err(error) = file
-        .write_all(b"privacy-poisoned\n")
-        .and_then(|()| file.sync_all())
-    {
-        drop(file);
-        let _ = fs::remove_file(&temp);
-        return Err(SdkError::Store(StoreError::from(error)));
-    }
-    drop(file);
-    if let Err(error) = fs::rename(&temp, &target) {
-        let _ = fs::remove_file(&temp);
-        return Err(SdkError::Store(StoreError::from(error)));
-    }
-    Ok(())
 }
 
 /// Maximum pending device-list update users accumulated by the stream wrapper.
@@ -467,18 +450,24 @@ pub async fn resolve_config_homeserver(config: &SdkConfig) -> Result<ResolvedHom
     resolve_homeserver(&config.server_name).await
 }
 
-/// Builds the exact classic sync filter for the privacy policy.
-///
-/// The required room exclusion and empty presence list are present. Account
-/// data is additionally filtered to no types so unrelated global account data
-/// is not requested.
+/// Builds the exact classic sync filter for the privacy policy from the
+/// canonical validated plan JSON.
 #[must_use]
 pub fn ruma_privacy_filter() -> sync_events::v3::Filter {
-    let mut definition = FilterDefinition::default();
-    definition.room = RoomFilter::ignore_all();
-    definition.presence = EventFilter::ignore_all();
-    definition.account_data = EventFilter::ignore_all();
+    let definition: FilterDefinition = serde_json::from_str(crate::privacy::PRIVACY_FILTER_JSON)
+        .expect("canonical privacy filter JSON is a valid SDK filter definition");
     definition.into()
+}
+
+/// Validates a sync plan and derives the SDK filter directly from its
+/// validated JSON so the serialized wire filter matches the canonical plan.
+pub fn privacy_filter_for_plan(
+    plan: &SyncSettingsPlan,
+) -> Result<sync_events::v3::Filter, SdkError> {
+    validate_sync_plan_for_request(plan)?;
+    let definition: FilterDefinition = serde_json::from_str(&plan.filter_json)
+        .map_err(|_| SdkError::Privacy(PrivacyViolation::MalformedResponse))?;
+    Ok(definition.into())
 }
 
 /// Validates that a sync plan carries the exact canonical privacy filter and
@@ -494,9 +483,9 @@ pub fn validate_sync_plan_for_request(plan: &SyncSettingsPlan) -> Result<(), Sdk
 
 /// Builds filtered classic sync settings. Always includes the filter.
 pub fn filtered_sync_settings(plan: &SyncSettingsPlan) -> Result<SyncSettings, SdkError> {
-    validate_sync_plan_for_request(plan)?;
+    let filter = privacy_filter_for_plan(plan)?;
     let mut settings = SyncSettings::new()
-        .filter(ruma_privacy_filter())
+        .filter(filter)
         .full_state(false)
         .ignore_timeout_on_first_sync(plan.ignore_timeout_on_first_sync)
         .throttle_sync_loop(plan.throttle_sync_loop)
@@ -604,6 +593,14 @@ impl SdkMatrix {
             return Err(SdkError::PrivacyPoisonedStore);
         }
         ensure_poison_marker_writable(&config.state_dir)?;
+        let store_path = config.state_dir.join("matrix-sdk-store");
+        if let Ok(meta) = std::fs::symlink_metadata(&store_path)
+            && (meta.file_type().is_symlink() || !meta.is_dir())
+        {
+            return Err(SdkError::Store(StoreError::Symlink));
+        }
+        ensure_private_directory(&store_path)?;
+        validate_private_tree(&store_path)?;
         let secure_store = open_secure_store(config)?;
         let store_key = match secure_store.load("sdk-store-key")? {
             Some(bytes) if bytes.len() == 32 => bytes,
@@ -616,13 +613,6 @@ impl SdkMatrix {
             }
         };
         let store_key_hex = hex::encode(store_key);
-        let store_path = config.state_dir.join("matrix-sdk-store");
-        if let Ok(meta) = std::fs::symlink_metadata(&store_path)
-            && (meta.file_type().is_symlink() || !meta.is_dir())
-        {
-            return Err(SdkError::Store(StoreError::Symlink));
-        }
-        ensure_private_directory(&store_path)?;
         let client = Client::builder()
             .homeserver_url(homeserver.base_url())
             .sqlite_store(&store_path, Some(&store_key_hex))
@@ -678,6 +668,11 @@ impl SdkMatrix {
         }
     }
 
+    fn fail_stored_room_content(&self) -> SdkError {
+        self.privacy_poisoned.store(true, Ordering::SeqCst);
+        stored_room_content_failure(&self.state_dir)
+    }
+
     /// Resolved homeserver.
     #[must_use]
     pub fn homeserver(&self) -> &ResolvedHomeserver {
@@ -713,6 +708,7 @@ impl SdkMatrix {
             client: self.client.clone(),
             expected_user,
             homeserver: self.homeserver.base_url().to_owned(),
+            state_dir: self.state_dir.clone(),
         })
     }
 
@@ -742,6 +738,7 @@ impl SdkMatrix {
             state: data.state,
             expected_user,
             homeserver: self.homeserver.base_url().to_owned(),
+            state_dir: self.state_dir.clone(),
         })
     }
 
@@ -880,7 +877,7 @@ impl SdkMatrix {
         }
         if !self.client.rooms().is_empty() {
             let _ = self.client.logout().await;
-            return Err(SdkError::PrivacyRoomContentInStore);
+            return Err(self.fail_stored_room_content());
         }
         let mut refreshed_credentials = None;
         let whoami = match self.whoami().await {
@@ -1751,6 +1748,7 @@ pub struct SdkDeviceCodeLogin {
     client: Client,
     expected_user: Option<UserId>,
     homeserver: String,
+    state_dir: PathBuf,
 }
 
 impl SdkDeviceCodeLogin {
@@ -1811,7 +1809,7 @@ impl SdkDeviceCodeLogin {
         }
         if !self.client.rooms().is_empty() {
             let _ = self.client.logout().await;
-            return Err(SdkError::PrivacyRoomContentInStore);
+            return Err(stored_room_content_failure(&self.state_dir));
         }
         let session = self
             .client
@@ -1852,6 +1850,7 @@ pub struct SdkBrowserPkceLogin {
     state: matrix_sdk::authentication::oauth::CsrfToken,
     expected_user: Option<UserId>,
     homeserver: String,
+    state_dir: PathBuf,
 }
 
 impl std::fmt::Debug for SdkBrowserPkceLogin {
@@ -1900,7 +1899,7 @@ impl SdkBrowserPkceLogin {
         }
         if !self.client.rooms().is_empty() {
             let _ = self.client.logout().await;
-            return Err(SdkError::PrivacyRoomContentInStore);
+            return Err(stored_room_content_failure(&self.state_dir));
         }
         let session = self
             .client
@@ -2019,6 +2018,7 @@ mod tests {
     use matrix_sdk::store::{StateStoreDataKey, StateStoreDataValue};
     use matrix_sdk::stream::StreamExt;
     use matrix_sdk::{SessionMeta, SessionTokens};
+    use std::io::Write;
 
     #[test]
     fn device_trust_ignores_local_self_trust_and_requires_cross_signing() {
@@ -2132,6 +2132,11 @@ mod tests {
         let filter = ruma_privacy_filter();
         let serialized = serde_json::to_string(&filter).unwrap();
         let inner: String = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(
+            inner,
+            crate::privacy::PRIVACY_FILTER_JSON,
+            "canonical plan JSON must exactly equal the serialized SDK wire filter"
+        );
         let value: Value = serde_json::from_str(&inner).unwrap();
         assert_eq!(
             value,
@@ -2152,6 +2157,10 @@ mod tests {
         }
         let plan = SyncSettingsPlan::filtered();
         validate_sync_plan_for_request(&plan).unwrap();
+        let plan_filter = privacy_filter_for_plan(&plan).unwrap();
+        let plan_wire: String =
+            serde_json::from_str(&serde_json::to_string(&plan_filter).unwrap()).unwrap();
+        assert_eq!(plan_wire, crate::privacy::PRIVACY_FILTER_JSON);
         let settings = filtered_sync_settings(&plan).unwrap();
         let debug = format!("{settings:?}");
         assert!(debug.contains("filter"));
@@ -2161,7 +2170,7 @@ mod tests {
 
         let mut altered = SyncSettingsPlan::filtered();
         altered.filter_json =
-            r#"{"room":{"rooms":["!room:example.org"],"include_leave":false},"presence":{"types":[]}}"#
+            r#"{"room":{"rooms":["!room:example.org"],"include_leave":false},"presence":{"types":[]},"account_data":{"types":[]}}"#
                 .to_owned();
         assert!(matches!(
             validate_sync_plan_for_request(&altered),
@@ -2171,7 +2180,7 @@ mod tests {
 
         let mut reserialized = SyncSettingsPlan::filtered();
         reserialized.filter_json =
-            r#"{"presence":{"types":[]},"room":{"rooms":[],"include_leave":false}}"#.to_owned();
+            r#"{"presence":{"types":[]},"room":{"rooms":[],"include_leave":false},"account_data":{"types":[]}}"#.to_owned();
         assert!(matches!(
             validate_sync_plan_for_request(&reserialized),
             Err(SdkError::Privacy(PrivacyViolation::RoomContent))
@@ -2520,6 +2529,263 @@ mod tests {
             let _ = fs::set_permissions(&readonly, fs::Permissions::from_mode(0o700));
         }
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn connect_rejects_loose_store_root_symlinks_and_planted_entries() {
+        let base = std::env::temp_dir().join(format!(
+            "mxcat-sdk-store-safety-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        ensure_private_directory(&base).unwrap();
+
+        // Existing loose state directory is refused, not repaired.
+        let loose_state = base.join("loose-state");
+        fs::create_dir(&loose_state).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&loose_state, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let error = connect_offline(&loose_state)
+            .await
+            .err()
+            .expect("loose state root must fail");
+        assert!(matches!(
+            error,
+            SdkError::Store(StoreError::UnsafePermissions)
+        ));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::symlink_metadata(&loose_state)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o755
+            );
+        }
+
+        // Existing loose SQLite store directory is refused, not repaired.
+        let loose_store_state = base.join("loose-store-state");
+        ensure_private_directory(&loose_store_state).unwrap();
+        let loose_store = loose_store_state.join("matrix-sdk-store");
+        fs::create_dir(&loose_store).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&loose_store, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let error = connect_offline(&loose_store_state)
+            .await
+            .err()
+            .expect("loose SDK store root must fail");
+        assert!(matches!(
+            error,
+            SdkError::Store(StoreError::UnsafePermissions)
+        ));
+
+        // Planted symlink inside the SDK store is refused before SDK build.
+        let planted_state = base.join("planted-state");
+        ensure_private_directory(&planted_state).unwrap();
+        let store_path = planted_state.join("matrix-sdk-store");
+        ensure_private_directory(&store_path).unwrap();
+        let outside = base.join("outside-target");
+        fs::write(&outside, b"outside-data").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
+            std::os::unix::fs::symlink(&outside, store_path.join("planted-link")).unwrap();
+        }
+        let error = connect_offline(&planted_state)
+            .await
+            .err()
+            .expect("planted symlink must fail");
+        assert!(matches!(error, SdkError::Store(StoreError::Symlink)));
+        assert_eq!(fs::read(&outside).unwrap(), b"outside-data");
+        fs::remove_file(store_path.join("planted-link")).unwrap();
+
+        // Planted loose regular file is also refused before SDK build.
+        let planted_file = store_path.join("planted.db");
+        fs::write(&planted_file, b"planted").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&planted_file, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let error = connect_offline(&planted_state)
+            .await
+            .err()
+            .expect("planted loose file must fail");
+        assert!(matches!(
+            error,
+            SdkError::Store(StoreError::UnsafePermissions)
+        ));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn poison_marker_fsyncs_parent_and_keeps_marker_on_sync_failure() {
+        let base = std::env::temp_dir().join(format!(
+            "mxcat-sdk-marker-durability-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        ensure_private_directory(&base).unwrap();
+
+        // Persistent post-rename directory fsync failure returns fail-closed
+        // error while leaving the marker visible for reopen checks.
+        let failed = base.join("failed-sync");
+        ensure_private_directory(&failed).unwrap();
+        crate::secure_store::test_hooks::fail_next_dir_syncs(1_000);
+        let error = mark_store_poisoned(&failed).expect_err("directory fsync failure must fail");
+        crate::secure_store::test_hooks::fail_next_dir_syncs(0);
+        assert!(matches!(
+            error,
+            SdkError::Store(StoreError::CommittedAfterSyncFailure(_))
+        ));
+        assert!(store_is_poisoned(&failed));
+        let marker = failed.join(PRIVACY_POISON_MARKER);
+        let meta = fs::symlink_metadata(&marker).unwrap();
+        assert!(meta.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        }
+        assert!(matches!(
+            connect_offline(&failed).await,
+            Err(SdkError::PrivacyPoisonedStore)
+        ));
+
+        // One-shot failure is retried; the parent directory was synced after
+        // rename and reopen refuses the poisoned store.
+        let synced = base.join("synced");
+        ensure_private_directory(&synced).unwrap();
+        crate::secure_store::test_hooks::fail_next_dir_syncs(1);
+        mark_store_poisoned(&synced).expect("retry makes marker durable");
+        assert!(crate::secure_store::test_hooks::dir_sync_calls() >= 2);
+        crate::secure_store::test_hooks::fail_next_dir_syncs(0);
+        assert!(store_is_poisoned(&synced));
+        assert!(matches!(
+            connect_offline(&synced).await,
+            Err(SdkError::PrivacyPoisonedStore)
+        ));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stored_room_content_failure_helper_persists_marker_for_login_paths() {
+        let base = std::env::temp_dir().join(format!(
+            "mxcat-sdk-login-room-helper-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        ensure_private_directory(&base).unwrap();
+
+        let ok_dir = base.join("ok");
+        ensure_private_directory(&ok_dir).unwrap();
+        let error = stored_room_content_failure(&ok_dir);
+        assert!(matches!(error, SdkError::PrivacyRoomContentInStore));
+        assert!(store_is_poisoned(&ok_dir));
+        assert!(ok_dir.join(PRIVACY_POISON_MARKER).is_file());
+
+        // Marker write failure fails closed with PrivacyPersistence instead of
+        // returning the plain room-content error.
+        let blocked = base.join("blocked");
+        ensure_private_directory(&blocked).unwrap();
+        fs::create_dir(privacy_poison_marker_path(&blocked)).unwrap();
+        let error = stored_room_content_failure(&blocked);
+        assert!(matches!(
+            error,
+            SdkError::PrivacyPersistence {
+                violation: PrivacyViolation::RoomContent,
+                ..
+            }
+        ));
+        assert!(store_is_poisoned(&blocked));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn stored_room_state_without_marker_poisons_on_restore() {
+        let LocalSdkHarness { sdk, server, temp } =
+            local_sdk_harness(sync_response_with_event("batch-hostile", true)).await;
+        let sync_error = sdk
+            .sync_once_with_plan(&SyncSettingsPlan::filtered())
+            .await
+            .expect_err("hostile room must poison during sync");
+        assert!(matches!(
+            sync_error,
+            SdkError::Privacy(PrivacyViolation::RoomContent)
+        ));
+        let state_dir = temp.0.clone();
+        // Simulate a crash before fail_privacy wrote the marker: room state
+        // persists in SQLite but no poison marker exists.
+        fs::remove_file(privacy_poison_marker_path(&state_dir)).unwrap();
+        assert!(!store_is_poisoned(&state_dir));
+        drop(sdk);
+
+        // Reopen the same SQLite store with a fresh client and restore OAuth.
+        let store_path = state_dir.join("matrix-sdk-store");
+        let client = Client::builder()
+            .homeserver_url(format!("http://{}", server.addr))
+            .request_config(matrix_sdk::config::RequestConfig::new().disable_retry())
+            .sqlite_store(&store_path, Some("test-fixture-store-key"))
+            .with_encryption_settings(EncryptionSettings {
+                auto_enable_cross_signing: false,
+                backup_download_strategy: BackupDownloadStrategy::Manual,
+                auto_enable_backups: false,
+            })
+            .with_enable_share_history_on_invite(false)
+            .with_event_cache(false)
+            .with_enable_automatic_back_pagination(false)
+            .disable_well_known_lookup(true)
+            .build()
+            .await
+            .expect("reopen seeded SQLite store");
+        let homeserver = identity::resolve_explicit_homeserver(
+            &ServerName::parse("example.org").unwrap(),
+            "https://matrix.example.org",
+        )
+        .unwrap();
+        let reopened = SdkMatrix {
+            client,
+            homeserver,
+            state_dir: state_dir.clone(),
+            device_update_tally: Arc::new(Mutex::new(DeviceUpdateTally::default())),
+            privacy_poisoned: AtomicBool::new(false),
+            oauth_restore_attempted: AtomicBool::new(false),
+        };
+        let credentials = oauth_credentials("test-fixture-access-token", None);
+        let error = reopened
+            .restore_oauth_session(&credentials, 1)
+            .await
+            .expect_err("stored room content must fail restore");
+        assert!(matches!(error, SdkError::PrivacyRoomContentInStore));
+        assert!(store_is_poisoned(&state_dir));
+        assert!(reopened.is_store_poisoned());
+        drop(reopened);
+        drop(server);
+        let error = connect_offline(&state_dir)
+            .await
+            .err()
+            .expect("poisoned store must reject reconnect");
+        assert!(matches!(error, SdkError::PrivacyPoisonedStore));
+        drop(temp);
     }
 
     fn oauth_session_json(access_token: &str, refresh_token: Option<&str>) -> String {

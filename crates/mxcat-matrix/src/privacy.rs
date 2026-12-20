@@ -10,12 +10,17 @@
 
 use std::fmt;
 
+use mxcat_protocol::reject_duplicate_json_keys;
 use serde_json::Value;
 use thiserror::Error;
 
 /// Exact classic sync filter required for every request, including the first.
+///
+/// Field order matches the JSON string serialized by the SDK filter definition
+/// for exact wire equality. `room.include_leave` defaults to `false` and is
+/// omitted by the SDK; the validator accepts an explicit `false` as well.
 pub const PRIVACY_FILTER_JSON: &str =
-    r#"{"room":{"rooms":[],"include_leave":false},"presence":{"types":[]}}"#;
+    r#"{"presence":{"types":[]},"account_data":{"types":[]},"room":{"rooms":[]}}"#;
 
 /// Scope warning to show before authorization.
 pub const SCOPE_WARNING: &str = "Matrix login grants broad Client-Server API access (for example urn:matrix:client:api:*). Filtered sync minimizes data transfer but does not make the token least-privileged; use a dedicated Matrix account without personal rooms for strict isolation.";
@@ -51,15 +56,21 @@ pub enum PrivacyError {
     IncludeLeaveEnabled,
     #[error("sync filter must request no presence types")]
     PresenceEnabled,
+    #[error("sync filter must request no account-data types")]
+    AccountDataEnabled,
     #[error("sync settings would perform an unfiltered or full-state sync")]
     UnsafeSyncSettings,
 }
 
 /// Validates the filter construction used before any classic sync.
 pub fn validate_privacy_filter_json(json: &str) -> Result<PrivacyFilter, PrivacyError> {
+    reject_duplicate_json_keys(json.as_bytes()).map_err(|_| PrivacyError::MalformedFilter)?;
     let value: Value = serde_json::from_str(json).map_err(|_| PrivacyError::MalformedFilter)?;
     let object = value.as_object().ok_or(PrivacyError::MalformedFilter)?;
-    if object.keys().any(|k| k != "room" && k != "presence") {
+    if object
+        .keys()
+        .any(|k| !matches!(k.as_str(), "room" | "presence" | "account_data"))
+    {
         return Err(PrivacyError::MalformedFilter);
     }
     let room = object
@@ -76,10 +87,11 @@ pub fn validate_privacy_filter_json(json: &str) -> Result<PrivacyFilter, Privacy
     if !rooms.is_empty() {
         return Err(PrivacyError::UnfilteredRooms);
     }
-    let include_leave = room
-        .get("include_leave")
-        .and_then(Value::as_bool)
-        .ok_or(PrivacyError::MalformedFilter)?;
+    let include_leave = match room.get("include_leave") {
+        None => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err(PrivacyError::MalformedFilter),
+    };
     if include_leave {
         return Err(PrivacyError::IncludeLeaveEnabled);
     }
@@ -96,6 +108,20 @@ pub fn validate_privacy_filter_json(json: &str) -> Result<PrivacyFilter, Privacy
         .ok_or(PrivacyError::PresenceEnabled)?;
     if !types.is_empty() {
         return Err(PrivacyError::PresenceEnabled);
+    }
+    let account_data = object
+        .get("account_data")
+        .and_then(Value::as_object)
+        .ok_or(PrivacyError::MalformedFilter)?;
+    if account_data.keys().any(|k| k != "types") {
+        return Err(PrivacyError::MalformedFilter);
+    }
+    let types = account_data
+        .get("types")
+        .and_then(Value::as_array)
+        .ok_or(PrivacyError::AccountDataEnabled)?;
+    if !types.is_empty() {
+        return Err(PrivacyError::AccountDataEnabled);
     }
     Ok(PrivacyFilter {
         include_rooms: Vec::new(),
@@ -274,6 +300,9 @@ impl PrivacyGuard {
         if self.poisoned {
             return Err(PrivacyViolation::Poisoned);
         }
+        if reject_duplicate_json_keys(body.as_bytes()).is_err() {
+            return Err(self.fail(PrivacyViolation::MalformedResponse));
+        }
         let value: Value = match serde_json::from_str(body) {
             Ok(value) => value,
             Err(_) => return Err(self.fail(PrivacyViolation::MalformedResponse)),
@@ -284,16 +313,27 @@ impl PrivacyGuard {
         };
 
         if let Some(rooms) = object.get("rooms") {
-            match rooms.as_object() {
-                Some(rooms_obj) => {
-                    for key in ["join", "invite", "leave", "knock"] {
-                        if Self::is_nonempty_container(rooms_obj.get(key)) {
-                            return Err(self.fail(PrivacyViolation::RoomContent));
+            match rooms {
+                Value::Null => {}
+                Value::Object(rooms_obj) => {
+                    for (key, value) in rooms_obj {
+                        if !matches!(key.as_str(), "join" | "invite" | "leave" | "knock") {
+                            let violation = if Self::is_nonempty_container(Some(value)) {
+                                PrivacyViolation::RoomContent
+                            } else {
+                                PrivacyViolation::MalformedResponse
+                            };
+                            return Err(self.fail(violation));
+                        }
+                        match value {
+                            Value::Null => {}
+                            Value::Object(map) if map.is_empty() => {}
+                            Value::Array(items) if items.is_empty() => {}
+                            _ => return Err(self.fail(PrivacyViolation::RoomContent)),
                         }
                     }
                 }
-                None if rooms.is_null() => {}
-                None => return Err(self.fail(PrivacyViolation::RoomContent)),
+                _ => return Err(self.fail(PrivacyViolation::RoomContent)),
             }
         }
         if let Some(presence) = object.get("presence") {
@@ -301,8 +341,14 @@ impl PrivacyGuard {
                 Some(obj) => obj,
                 None => return Err(self.fail(PrivacyViolation::MalformedResponse)),
             };
-            if Self::is_nonempty_container(presence_obj.get("events")) {
-                return Err(self.fail(PrivacyViolation::PresenceContent));
+            if presence_obj.keys().any(|key| key != "events") {
+                return Err(self.fail(PrivacyViolation::MalformedResponse));
+            }
+            match presence_obj.get("events") {
+                None | Some(Value::Null) => {}
+                Some(Value::Array(events)) if events.is_empty() => {}
+                Some(Value::Array(_)) => return Err(self.fail(PrivacyViolation::PresenceContent)),
+                Some(_) => return Err(self.fail(PrivacyViolation::MalformedResponse)),
             }
         }
         if let Some(account_data) = object.get("account_data") {
@@ -310,8 +356,16 @@ impl PrivacyGuard {
                 Some(obj) => obj,
                 None => return Err(self.fail(PrivacyViolation::MalformedResponse)),
             };
-            if Self::is_nonempty_container(account_obj.get("events")) {
-                return Err(self.fail(PrivacyViolation::AccountDataContent));
+            if account_obj.keys().any(|key| key != "events") {
+                return Err(self.fail(PrivacyViolation::MalformedResponse));
+            }
+            match account_obj.get("events") {
+                None | Some(Value::Null) => {}
+                Some(Value::Array(events)) if events.is_empty() => {}
+                Some(Value::Array(_)) => {
+                    return Err(self.fail(PrivacyViolation::AccountDataContent));
+                }
+                Some(_) => return Err(self.fail(PrivacyViolation::MalformedResponse)),
             }
         }
 
@@ -321,6 +375,7 @@ impl PrivacyGuard {
                 .and_then(Value::as_str)
                 .is_some_and(|s| !s.is_empty()),
             has_otk_counts: object.contains_key("device_one_time_keys_count"),
+            trust_revalidation_required: true,
             ..AllowedSyncSummary::default()
         };
         if let Some(to_device) = object.get("to_device") {
@@ -328,6 +383,9 @@ impl PrivacyGuard {
                 Some(obj) => obj,
                 None => return Err(self.fail(PrivacyViolation::MalformedResponse)),
             };
+            if to_device_obj.keys().any(|key| key != "events") {
+                return Err(self.fail(PrivacyViolation::MalformedResponse));
+            }
             match to_device_obj.get("events") {
                 None | Some(Value::Null) => {}
                 Some(Value::Array(events)) => {
@@ -348,14 +406,30 @@ impl PrivacyGuard {
                 Some(obj) => obj,
                 None => return Err(self.fail(PrivacyViolation::MalformedResponse)),
             };
-            summary.device_list_changed_count = lists
-                .get("changed")
-                .and_then(Value::as_array)
-                .map_or(0, Vec::len);
-            summary.device_list_left_count = lists
-                .get("left")
-                .and_then(Value::as_array)
-                .map_or(0, Vec::len);
+            if lists.keys().any(|key| key != "changed" && key != "left") {
+                return Err(self.fail(PrivacyViolation::MalformedResponse));
+            }
+            let parse_users = |value: Option<&Value>| -> Result<usize, PrivacyViolation> {
+                match value {
+                    None | Some(Value::Null) => Ok(0),
+                    Some(Value::Array(users)) => {
+                        if users.iter().all(Value::is_string) {
+                            Ok(users.len())
+                        } else {
+                            Err(PrivacyViolation::MalformedResponse)
+                        }
+                    }
+                    Some(_) => Err(PrivacyViolation::MalformedResponse),
+                }
+            };
+            summary.device_list_changed_count = match parse_users(lists.get("changed")) {
+                Ok(count) => count,
+                Err(violation) => return Err(self.fail(violation)),
+            };
+            summary.device_list_left_count = match parse_users(lists.get("left")) {
+                Ok(count) => count,
+                Err(violation) => return Err(self.fail(violation)),
+            };
         }
         Ok(summary)
     }
@@ -370,33 +444,64 @@ mod tests {
     fn required_filter_is_exact_and_validated() {
         assert_eq!(
             PRIVACY_FILTER_JSON,
-            r#"{"room":{"rooms":[],"include_leave":false},"presence":{"types":[]}}"#
+            r#"{"presence":{"types":[]},"account_data":{"types":[]},"room":{"rooms":[]}}"#
         );
         let filter = validate_privacy_filter_json(PRIVACY_FILTER_JSON).unwrap();
         assert_eq!(filter, PrivacyFilter::required());
         assert!(matches!(
             validate_privacy_filter_json(
-                r#"{"room":{"include_leave":false},"presence":{"types":[]}}"#
+                r#"{"room":{"include_leave":false},"presence":{"types":[]},"account_data":{"types":[]}}"#
             ),
             Err(PrivacyError::UnfilteredRooms)
         ));
         assert!(matches!(
             validate_privacy_filter_json(
-                r#"{"room":{"rooms":[],"include_leave":true},"presence":{"types":[]}}"#
+                r#"{"room":{"rooms":[],"include_leave":true},"presence":{"types":[]},"account_data":{"types":[]}}"#
             ),
             Err(PrivacyError::IncludeLeaveEnabled)
         ));
         assert!(matches!(
             validate_privacy_filter_json(
-                r#"{"room":{"rooms":[],"include_leave":false},"presence":{"types":["m.presence"]}}"#
+                r#"{"room":{"rooms":[],"include_leave":false},"presence":{"types":["m.presence"]},"account_data":{"types":[]}}"#
             ),
             Err(PrivacyError::PresenceEnabled)
         ));
         assert!(matches!(
             validate_privacy_filter_json(
-                r#"{"room":{"rooms":["!bad:example.org"],"include_leave":false},"presence":{"types":[]}}"#
+                r#"{"room":{"rooms":["!bad:example.org"],"include_leave":false},"presence":{"types":[]},"account_data":{"types":[]}}"#
             ),
             Err(PrivacyError::UnfilteredRooms)
+        ));
+        // Explicit false remains accepted for external plan validation.
+        assert!(
+            validate_privacy_filter_json(
+                r#"{"room":{"rooms":[],"include_leave":false},"presence":{"types":[]},"account_data":{"types":[]}}"#
+            )
+            .is_ok()
+        );
+        // Missing or non-empty account-data exclusion is refused.
+        assert!(matches!(
+            validate_privacy_filter_json(r#"{"room":{"rooms":[]},"presence":{"types":[]}}"#),
+            Err(PrivacyError::MalformedFilter)
+        ));
+        assert!(matches!(
+            validate_privacy_filter_json(
+                r#"{"room":{"rooms":[]},"presence":{"types":[]},"account_data":{"types":["m.direct"]}}"#
+            ),
+            Err(PrivacyError::AccountDataEnabled)
+        ));
+        // Duplicate filter keys cannot hide a conflicting value.
+        assert!(matches!(
+            validate_privacy_filter_json(
+                r#"{"room":{"rooms":["!bad:example.org"]},"room":{"rooms":[]},"presence":{"types":[]},"account_data":{"types":[]}}"#
+            ),
+            Err(PrivacyError::MalformedFilter)
+        ));
+        assert!(matches!(
+            validate_privacy_filter_json(
+                r#"{"room":{"rooms":[]},"presence":{"types":[]},"account_data":{"types":[]},"extra":true}"#
+            ),
+            Err(PrivacyError::MalformedFilter)
         ));
     }
 
@@ -439,6 +544,7 @@ mod tests {
         assert_eq!(summary.device_list_changed_count, 1);
         assert!(summary.next_batch_present);
         assert!(summary.has_otk_counts);
+        assert!(summary.trust_revalidation_required);
         assert!(!guard.is_poisoned());
     }
 
@@ -474,5 +580,55 @@ mod tests {
             .unwrap_err();
         assert_eq!(err, PrivacyViolation::AccountDataContent);
         assert!(account_guard.is_poisoned());
+    }
+
+    #[test]
+    fn guard_rejects_duplicate_unknown_and_malformed_device_list_bodies() {
+        let malformed_bodies = [
+            // Duplicate top-level rooms: hostile first, empty last.
+            r#"{"rooms":{"join":{"!secret:example.org":{"timeline":{"events":[{"type":"m.room.message","content":{"body":"LEAK"}}]}}}},"rooms":{"join":{}}}"#,
+            // Unknown room container key hiding room content.
+            r#"{"rooms":{"hidden":{"!secret:example.org":{"timeline":{"events":[{"type":"m.room.message"}]}}}}}"#,
+            // Non-array device_lists entries must not be mapped to zero.
+            r#"{"device_lists":{"changed":"@alice:example.org","left":[]}}"#,
+            r#"{"device_lists":{"changed":[],"left":42}}"#,
+            r#"{"device_lists":{"changed":[],"left":[]},"device_lists":{"changed":["@a:example.org"],"left":[]}}"#,
+            // Unknown keys in parsed containers.
+            r#"{"rooms":{"join":{},"mystery":{}}}"#,
+            r#"{"presence":{"events":[],"extra":true}}"#,
+            r#"{"account_data":{"events":[],"extra":true}}"#,
+            r#"{"to_device":{"events":[],"extra":true}}"#,
+            r#"{"device_lists":{"changed":[],"left":[],"extra":[]}}"#,
+            // Malformed event containers.
+            r#"{"presence":{"events":{}}}"#,
+            r#"{"account_data":{"events":[]},"account_data":{"events":[{"type":"m.direct"}]}}"#,
+            r#"{"to_device":{"events":"not-an-array"}}"#,
+            r#"{"device_lists":{"changed":[1],"left":[]}}"#,
+        ];
+        for body in malformed_bodies {
+            let mut guard = PrivacyGuard::new();
+            let error = guard
+                .inspect_sync_response(body)
+                .expect_err("malformed body must fail closed");
+            assert_ne!(error, PrivacyViolation::Poisoned);
+            assert!(guard.is_poisoned(), "guard must be poisoned for {body}");
+            assert_eq!(guard.rejected_count(), 1);
+            assert_eq!(
+                guard.inspect_sync_response(r#"{"rooms":{"join":{}}}"#),
+                Err(PrivacyViolation::Poisoned)
+            );
+        }
+
+        // Unknown non-empty room container is reported as room content.
+        let mut room_guard = PrivacyGuard::new();
+        assert_eq!(
+            room_guard
+                .inspect_sync_response(
+                    r#"{"rooms":{"hidden":{"!secret:example.org":{"timeline":{"events":[]}}}}}"#
+                )
+                .unwrap_err(),
+            PrivacyViolation::RoomContent
+        );
+        assert!(room_guard.is_poisoned());
     }
 }

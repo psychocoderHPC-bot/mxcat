@@ -27,8 +27,8 @@ use crate::daemon::{
 };
 use crate::ipc::{IpcError, IpcResult};
 use crate::store::{
-    AccountBinding, ProfilePaths, RestoredState, SecretText, StateStore, StoreError,
-    StoredCredentials,
+    AccountBinding, EnrollmentReplayState, ProfilePaths, RestoredState, SecretText, StateStore,
+    StoreError, StoredCredentials,
 };
 
 pub mod actor;
@@ -1579,8 +1579,25 @@ impl EngineHandler for RuntimeEngine {
                     .await
                     .map_err(|err| err.to_ipc_error())?;
                 let approvals_before = state.approvals.clone();
+                let replay = match store.as_deref() {
+                    Some(store) => store
+                        .load_enrollment_replay()
+                        .map_err(|err| EngineError::Storage(err).to_ipc_error())?,
+                    None => EnrollmentReplayState::empty(),
+                };
                 let mut auth = self.inner.auth.lock().expect("auth mutex poisoned");
                 auth.restore(state).map_err(|err| err.to_ipc_error())?;
+                let replay_changed = auth
+                    .install_enrollment_replay(replay, proto::now_ms())
+                    .map_err(|err| err.to_ipc_error())?;
+                if replay_changed && let Some(store) = store.as_deref() {
+                    approval::persist_enrollment_replay(
+                        &self.inner.approval_gate,
+                        Some(store),
+                        &auth.enrollment_replay_snapshot(),
+                    )
+                    .map_err(|err| err.to_ipc_error())?;
+                }
                 if let Some(user_id) = missing_binding_user
                     && let Some(store) = store.as_deref()
                 {

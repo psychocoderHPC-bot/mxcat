@@ -34,9 +34,14 @@ pub const MAX_ENROLLMENT_TTL_MS: u64 = 120_000;
 /// Allowed clock skew for wall-time freshness.
 pub const MAX_CLOCK_SKEW_MS: u64 = 10_000;
 /// Minimum deduplication retention for authenticated messages.
-pub const DEDUP_TTL_MS: u64 = 120_000;
+///
+/// Enrollment messages are valid through TTL plus clock skew, so retain
+/// deduplication entries for that whole window plus a safety margin.
+pub const DEDUP_TTL_MS: u64 =
+    MAX_ENROLLMENT_TTL_MS + MAX_CLOCK_SKEW_MS + mxcat_protocol::DEDUP_MARGIN_MS;
 /// Default bounded deduplication capacity.
 pub const DEDUP_CAPACITY: usize = 2048;
+const _: () = assert!(DEDUP_TTL_MS >= MAX_ENROLLMENT_TTL_MS + MAX_CLOCK_SKEW_MS);
 
 /// Event family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -364,7 +369,8 @@ impl DedupKey {
     }
 }
 
-/// Bounded deduplication cache with a minimum two-minute retention.
+/// Bounded deduplication cache with retention covering the full enrollment
+/// validity window plus a safety margin.
 #[derive(Clone, Debug)]
 pub struct DedupCache {
     ttl_ms: u64,
@@ -1766,6 +1772,32 @@ mod tests {
         assert_eq!(
             service.receive_enrollment(&directory, event, 5_000),
             Err(RejectReason::Replay)
+        );
+    }
+
+    #[test]
+    fn enrollment_replay_is_rejected_through_full_ttl_and_skew_boundary() {
+        let (user, local, peer, _peer2) = ids();
+        let key = DeviceKey::parse("peer-curve-key").unwrap();
+        let directory = directory_with_peer(&peer, &key, false);
+        let mut service = SignalingService::new(user.clone(), local.clone());
+        let envelope = enrollment_request_message();
+        let sent = envelope.sent_ms.as_millis();
+        let payload = encode_enrollment_payload(&envelope, &local, sent).unwrap();
+        let event = encrypted_event(EVENT_TYPE_ENROLLMENT, &local, &peer, &key, &user, &payload);
+        service
+            .receive_enrollment(&directory, event.clone(), sent)
+            .unwrap();
+        let validity_end = sent + MAX_ENROLLMENT_TTL_MS + MAX_CLOCK_SKEW_MS;
+        assert_eq!(
+            service.receive_enrollment(&directory, event.clone(), validity_end),
+            Err(RejectReason::Replay),
+            "message still valid at 130s must be rejected as replay, not accepted or expired"
+        );
+        assert_eq!(
+            service.receive_enrollment(&directory, event, validity_end + 1),
+            Err(RejectReason::ExpiredEvent),
+            "message must be rejected after the 130s validity boundary"
         );
     }
 

@@ -115,6 +115,7 @@ struct ControlledStoreBlock {
 pub struct ControlledStore {
     inner: Arc<dyn StateStore>,
     fail_credentials_save: AtomicBool,
+    fail_enrollment_replay_save: AtomicBool,
     fail_approval_save: AtomicBool,
     fail_audit_save: AtomicBool,
     fail_audit_load: AtomicBool,
@@ -137,6 +138,7 @@ impl ControlledStore {
         Arc::new(Self {
             inner,
             fail_credentials_save: AtomicBool::new(false),
+            fail_enrollment_replay_save: AtomicBool::new(false),
             fail_approval_save: AtomicBool::new(false),
             fail_audit_save: AtomicBool::new(false),
             fail_audit_load: AtomicBool::new(false),
@@ -177,6 +179,11 @@ impl ControlledStore {
 
     pub fn set_fail_mark_credentials_revoked(&self, fail: bool) {
         self.fail_mark_credentials_revoked
+            .store(fail, Ordering::SeqCst);
+    }
+
+    pub fn set_fail_enrollment_replay_save(&self, fail: bool) {
+        self.fail_enrollment_replay_save
             .store(fail, Ordering::SeqCst);
     }
 
@@ -656,6 +663,24 @@ impl StateStore for ControlledStore {
             ));
         }
         self.inner.save_account_binding(binding)
+    }
+
+    fn load_enrollment_replay(
+        &self,
+    ) -> Result<mxcat_runtime::store::EnrollmentReplayState, StoreError> {
+        self.inner.load_enrollment_replay()
+    }
+
+    fn save_enrollment_replay(
+        &self,
+        replay: &mxcat_runtime::store::EnrollmentReplayState,
+    ) -> Result<(), StoreError> {
+        if self.fail_enrollment_replay_save.load(Ordering::SeqCst) {
+            return Err(StoreError::Io(
+                "injected enrollment replay save failure".into(),
+            ));
+        }
+        self.inner.save_enrollment_replay(replay)
     }
 
     fn load_restored(&self) -> Result<RestoredState, StoreError> {

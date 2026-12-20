@@ -45,7 +45,7 @@ use super::rtc::{
     ManagedTurnProvider, RTC_MAX_DATA_PAYLOAD_BYTES, RtcPeer, RtcRole, RtcSessionRequest,
     RtcStreamTransport, SharedRtcBackend, StreamByteStats,
 };
-use super::state::{AuthState, PendingApproval};
+use super::state::{AuthState, EnrollmentReplayCheckResult, PendingApproval};
 use super::verify::{VerificationDecision, run_verification_driver};
 use super::{EngineError, TotpClockMonitor, ipc_error_from_core_code, proto};
 use crate::clock::{MonotonicInstant, SuspendAwareClock, sleep_until_monotonic};
@@ -5695,17 +5695,36 @@ impl Actor {
         if inbound.message.to.as_str() != own_device {
             return;
         }
-        {
+        let operation = self.approval_gate.lock_raw().await;
+        if let Err(error) = self.approval_gate.ensure_available() {
+            drop(operation);
+            self.stop_admissions_for_approval_failure(&error);
+            return;
+        }
+        let replay_snapshot = {
             let mut auth = self.auth.lock().expect("auth mutex poisoned");
-            if auth.check_enrollment_replay(
+            match auth.check_enrollment_replay_state(
                 &inbound.sender_device,
                 &inbound.sender_key_fingerprint,
                 inbound.message.id.as_str(),
                 now,
             ) {
-                tracing::debug!("rejected replayed enrollment message");
-                return;
+                EnrollmentReplayCheckResult::Replay => {
+                    tracing::debug!("rejected replayed enrollment message");
+                    return;
+                }
+                EnrollmentReplayCheckResult::Accepted(snapshot) => snapshot,
             }
+        };
+        let persist_result = approval::persist_enrollment_replay(
+            &self.approval_gate,
+            self.store_handle().as_deref(),
+            &replay_snapshot,
+        );
+        drop(operation);
+        if let Err(error) = persist_result {
+            self.stop_admissions_for_approval_failure(&error);
+            return;
         }
         match inbound.message.kind {
             EnrollmentKind::EnrollmentRequest => {

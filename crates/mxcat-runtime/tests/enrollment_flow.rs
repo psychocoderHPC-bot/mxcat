@@ -578,6 +578,96 @@ async fn deny_approve_race_and_replay_are_single_use() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn enrollment_request_replay_is_rejected_after_restart() {
+    let mut trio = setup_trio(true).await;
+    let admin_prompt = request_new_access(&mut trio).await;
+    let request_id = admin_prompt.request.clone();
+    let request_message = trio
+        .hub
+        .sent_enrollments()
+        .into_iter()
+        .filter(|(sender, recipient, message)| {
+            sender == "NEW"
+                && recipient == "WORK"
+                && message.kind == EnrollmentKind::EnrollmentRequest
+        })
+        .map(|(_, _, message)| message)
+        .next()
+        .expect("enrollment request sent to listener");
+    let audit_before = trio.work.store.load_audit_log().unwrap();
+    assert_eq!(
+        audit_before
+            .records
+            .iter()
+            .filter(|record| {
+                record.request_id.as_deref() == Some(request_id.as_str())
+                    && record.decision == AuditDecision::Requested
+            })
+            .count(),
+        1
+    );
+
+    // Stop and restart the listener on the same profile store. In-memory
+    // pending requests and dedup caches are gone; the persisted consumed ID
+    // must still reject the captured request.
+    let Trio {
+        env,
+        hub,
+        new,
+        work,
+        admin,
+    } = trio;
+    work.cancel.cancel();
+    let report = work.handle.await.unwrap().unwrap();
+    assert_eq!(report.remaining_tasks, 0);
+    drop(work.store);
+    drop(work.engine);
+    let mut restarted = spawn_device(&env, &hub, "work", "WORK", WORK_KEY).await;
+
+    hub.deliver_enrollment_message("NEW", "WORK", request_message)
+        .expect("replay delivered to restarted listener");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let audit_after = restarted.store.load_audit_log().unwrap();
+    assert_eq!(
+        audit_after
+            .records
+            .iter()
+            .filter(|record| {
+                record.request_id.as_deref() == Some(request_id.as_str())
+                    && record.decision == AuditDecision::Requested
+            })
+            .count(),
+        1,
+        "replayed enrollment request must not recreate pending/audit after restart"
+    );
+    match restarted.client.call(IpcRequest::Approvals).await.unwrap() {
+        IpcResult::Approvals { requests } => {
+            assert!(
+                requests.is_empty(),
+                "replayed request recreated pending state"
+            );
+        }
+        other => panic!("expected Approvals result, got {other:?}"),
+    }
+    let replay_file = restarted
+        .paths
+        .profile_state_dir
+        .join(mxcat_runtime::ENROLLMENT_REPLAY_FILE);
+    assert!(replay_file.is_file());
+
+    restarted.cancel.cancel();
+    let report = restarted.handle.await.unwrap().unwrap();
+    assert_eq!(report.remaining_tasks, 0);
+    for device in [new, admin] {
+        device.cancel.cancel();
+        let report = device.handle.await.unwrap().unwrap();
+        assert_eq!(report.remaining_tasks, 0);
+    }
+    drop(env);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn enrollment_decision_refetches_when_trust_changes_during_device_fetch() {
     let mut trio = setup_trio(true).await;
     let admin_prompt = request_new_access(&mut trio).await;

@@ -97,8 +97,9 @@ pub use shutdown::{
 pub use store::{
     ACCOUNT_BINDING_FILE, APPROVALS_FILE, APPROVALS_POISON_FILE, AccountBinding, ApprovalState,
     ApprovedDevice, ApproverRecord, CREDENTIALS_ENTRY, CREDENTIALS_SCHEMA_VERSION, DEFAULT_PROFILE,
-    DEVICE_TRUST_FILE, DeviceTrustRecord, DeviceTrustState, MemoryStateStore, POLICIES_FILE,
-    PassphraseKeyProvider, PathEnv, ProfilePaths, ProfileStateStore, RestoredState,
+    DEVICE_TRUST_FILE, DeviceTrustRecord, DeviceTrustState, ENROLLMENT_REPLAY_FILE,
+    EnrollmentReplayRecord, EnrollmentReplayState, MAX_ENROLLMENT_REPLAY_RECORDS, MemoryStateStore,
+    POLICIES_FILE, PassphraseKeyProvider, PathEnv, ProfilePaths, ProfileStateStore, RestoredState,
     SecretKeyProvider, SecretText, ServicePolicyRecord, ServicePolicyState, StateStore, StoreError,
     StoredCredentials, UnlockablePassphraseKeyProvider, atomic_write_private, current_uid,
     ensure_private_dir, open_private_log_file, resolve_paths, validate_private_dir,

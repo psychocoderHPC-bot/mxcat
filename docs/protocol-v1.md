@@ -159,7 +159,7 @@ Home client        Matrix             Work listener      Other device
 ## Timing and deduplication
 
 - Use wall time only for event freshness. Discovery and negotiation require TTL at most 30 seconds, allow at most 10 seconds clock skew, and report large local clock errors. Enrollment uses a 120-second TTL ceiling.
-- Deduplicate authenticated messages for at least 2 minutes with a bounded cache keyed by authenticated peer and logical event identity. TTL alone cannot prevent replay.
+- Deduplicate authenticated messages for at least 140 seconds (120-second enrollment TTL plus 10-second clock skew plus a 10-second margin) with a bounded cache keyed by authenticated peer and logical event identity. Enrollment consumed message IDs are persisted across restart in the private profile store with bounded expiry cleanup. TTL alone cannot prevent replay.
 - Require a live outstanding request and a current random listener generation. A fresh grant and channel confirmation are mandatory before any target socket opens. An offline device waking hours later must not replay old commands.
 - The listener's admission serializes `reserve` events. It confirms the service generation and peer before atomically claiming capacity. An identical live reservation returns the same live grant idempotently.
 - Count negotiating and authorizing sessions toward capacity. The configured handshake deadline starts at grant and ends on validated `HELLO`. A pending policy decision has a separate bounded deadline. Every exit path frees capacity exactly once.
@@ -261,7 +261,7 @@ On channel open, the connector sends OPEN on that channel. The listener checks t
 | Stream ID | Unique within a session, never reused |
 | Discovery window | 3 seconds default |
 | Event TTL and clock skew | At most 30 seconds TTL for service messages, 120 seconds ceiling for enrollment, at most 10 seconds skew |
-| Message deduplication | At least 2 minutes, bounded cache |
+| Message deduplication | At least 140 seconds (enrollment TTL + skew + margin), bounded cache; consumed enrollment IDs persisted |
 | Handshake deadline | 30 seconds default from grant through validated HELLO; grant accepts up to 300 seconds |
 | Heartbeat interval | 20 seconds default each direction; grant accepts up to 120 seconds |
 | Lease timeout | 120 seconds default; suspect at half; at least three heartbeats enforced by grant validation; grant accepts up to 1 hour |

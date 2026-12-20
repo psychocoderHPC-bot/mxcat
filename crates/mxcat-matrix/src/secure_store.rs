@@ -62,6 +62,8 @@ pub enum StoreError {
     UnsafeOwner,
     #[error("storage I/O error: {0}")]
     Io(String),
+    #[error("atomic replacement committed but directory sync failed: {0}")]
+    CommittedAfterSyncFailure(String),
     #[error("stored envelope is corrupt or authentication failed")]
     Corrupt,
     #[error("passphrase must not be empty")]
@@ -410,7 +412,10 @@ impl<K: KeyProvider> SecureStore for EncryptedFileStore<K> {
             return Err(StoreError::Symlink);
         }
         let envelope = encrypt_envelope(&self.key_provider, bytes)?;
-        atomic_private_write(&self.root, &path, &envelope)
+        match atomic_private_write(&self.root, &path, &envelope) {
+            Ok(()) | Err(StoreError::CommittedAfterSyncFailure(_)) => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     fn delete(&self, name: &str) -> Result<(), StoreError> {
@@ -443,38 +448,50 @@ fn current_uid() -> Option<u32> {
 }
 
 /// Ensures `path` is a private directory (0700) owned by the current user.
-/// Refuses symlinks and refuses foreign ownership.
+/// Refuses symlinks (including ancestors), foreign ownership and existing
+/// directories with group/other permissions instead of repairing them.
 pub fn ensure_private_directory(path: &Path) -> Result<(), StoreError> {
     prepare_private_dir(path)
 }
 
-fn prepare_private_dir(path: &Path) -> Result<(), StoreError> {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err(StoreError::Symlink);
+fn check_ancestors_no_symlink(path: &Path) -> Result<(), StoreError> {
+    let mut cursor = path.parent();
+    while let Some(parent) = cursor {
+        if parent.as_os_str().is_empty() {
+            break;
         }
-        if !meta.is_dir() {
-            return Err(StoreError::Unavailable(
-                "store root is not a directory".into(),
-            ));
+        match fs::symlink_metadata(parent) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(StoreError::Symlink);
+                }
+                if !meta.is_dir() {
+                    return Err(StoreError::Unavailable(
+                        "store ancestor is not a directory".into(),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
         }
-        enforce_owner(&meta)?;
-    } else {
-        fs::create_dir_all(path)?;
+        cursor = parent.parent();
     }
+    Ok(())
+}
+
+fn validate_private_directory_meta(meta: &fs::Metadata) -> Result<(), StoreError> {
+    if meta.file_type().is_symlink() {
+        return Err(StoreError::Symlink);
+    }
+    if !meta.is_dir() {
+        return Err(StoreError::Unavailable(
+            "store root is not a directory".into(),
+        ));
+    }
+    enforce_owner(meta)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let meta = fs::symlink_metadata(path)?;
-        if meta.file_type().is_symlink() {
-            return Err(StoreError::Symlink);
-        }
-        enforce_owner(&meta)?;
-        let mode = meta.permissions().mode() & 0o777;
-        if mode & 0o077 != 0 {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-        }
-        let meta = fs::symlink_metadata(path)?;
         if meta.permissions().mode() & 0o077 != 0 {
             return Err(StoreError::UnsafePermissions);
         }
@@ -482,8 +499,90 @@ fn prepare_private_dir(path: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// Tightens an existing private tree to directories 0700 and files 0600,
-/// refusing symlinks and foreign ownership.
+fn prepare_private_dir(path: &Path) -> Result<(), StoreError> {
+    check_ancestors_no_symlink(path)?;
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            validate_private_directory_meta(&meta)?;
+            return Ok(());
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    let mut missing = Vec::new();
+    let mut cursor = Some(path);
+    while let Some(current) = cursor {
+        match fs::symlink_metadata(current) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(StoreError::Symlink);
+                }
+                if !meta.is_dir() {
+                    return Err(StoreError::Unavailable(
+                        "store ancestor is not a directory".into(),
+                    ));
+                }
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(current.to_path_buf());
+                cursor = current.parent();
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    for dir in missing.iter().rev() {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err.into()),
+        }
+        let meta = fs::symlink_metadata(dir)?;
+        validate_private_directory_meta(&meta)?;
+    }
+    check_ancestors_no_symlink(path)?;
+    let meta = fs::symlink_metadata(path)?;
+    validate_private_directory_meta(&meta)
+}
+
+/// Validates an existing private tree before an SDK opens it or writes into
+/// it. Refuses symlinks, foreign ownership, unsafe directory modes, unsafe
+/// existing file modes and unsupported file types.
+pub(crate) fn validate_private_tree(root: &Path) -> Result<(), StoreError> {
+    check_ancestors_no_symlink(root)?;
+    let meta = fs::symlink_metadata(root)?;
+    validate_private_directory_meta(&meta)?;
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            return Err(StoreError::Symlink);
+        }
+        enforce_owner(&meta)?;
+        if meta.is_dir() {
+            validate_private_directory_meta(&meta)?;
+            validate_private_tree(&path)?;
+        } else if meta.is_file() {
+            validate_private_file(&path, &meta)?;
+        } else {
+            return Err(StoreError::Unavailable(
+                "unsupported file type in private tree".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Tightens files created by the SDK to 0600 and verifies directory modes stay
+/// private (0700-equivalent), refusing symlinks, foreign ownership and
+/// unsupported file types.
 pub fn harden_private_tree(root: &Path) -> Result<(), StoreError> {
     let meta = fs::symlink_metadata(root)?;
     if meta.file_type().is_symlink() {
@@ -491,6 +590,7 @@ pub fn harden_private_tree(root: &Path) -> Result<(), StoreError> {
     }
     enforce_owner(&meta)?;
     if meta.is_dir() {
+        validate_private_directory_meta(&meta)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -553,15 +653,67 @@ fn validate_private_file(path: &Path, meta: &fs::Metadata) -> Result<(), StoreEr
     Ok(())
 }
 
-fn atomic_private_write(root: &Path, target: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PostRenameSyncPolicy {
+    /// Attempt to restore the previous entry (or remove the new entry) when
+    /// the post-rename parent-directory fsync fails.
+    Rollback,
+    /// Keep the newly renamed entry even when directory fsync fails and return
+    /// a committed error so security markers remain visible for fail-closed
+    /// reopen checks.
+    KeepCommitted,
+}
+
+fn sync_dir(path: &Path) -> Result<(), StoreError> {
+    #[cfg(test)]
+    test_hooks::before_dir_sync()?;
+    let dir = File::open(path)?;
+    dir.sync_all()?;
+    Ok(())
+}
+
+fn unique_temp_name(prefix: &str) -> Result<String, StoreError> {
     let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(
-        ".tmp-{}-{}-{}.enc",
+    Ok(format!(
+        "{prefix}-{}-{}-{}.tmp",
         std::process::id(),
         counter,
         hex::encode(random_bytes::<4>()?)
-    );
-    let tmp_path = root.join(tmp_name);
+    ))
+}
+
+/// Atomically replaces a private file in `parent` using a same-directory temp
+/// file, file fsync, backup of the previous entry, rename and parent-directory
+/// fsync (with one durable retry). On persistent post-rename sync failure the
+/// selected policy either rolls back or reports a committed error.
+pub(crate) fn atomic_replace_private_file_with_policy(
+    parent: &Path,
+    target: &Path,
+    bytes: &[u8],
+    policy: PostRenameSyncPolicy,
+) -> Result<(), StoreError> {
+    check_ancestors_no_symlink(parent)?;
+    let parent_meta = fs::symlink_metadata(parent)?;
+    validate_private_directory_meta(&parent_meta)?;
+    if target.parent() != Some(parent) {
+        return Err(StoreError::InvalidName);
+    }
+    let target_exists = match fs::symlink_metadata(target) {
+        Ok(meta) => {
+            validate_private_file(target, &meta)?;
+            true
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => return Err(err.into()),
+    };
+    let name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or(StoreError::InvalidName)?;
+    if name.is_empty() || name.len() > 128 || name.contains('/') || name == "." || name == ".." {
+        return Err(StoreError::InvalidName);
+    }
+    let tmp_path = parent.join(unique_temp_name(".tmp")?);
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -570,24 +722,116 @@ fn atomic_private_write(root: &Path, target: &Path, bytes: &[u8]) -> Result<(), 
         options.mode(0o600);
     }
     let mut file = options.open(&tmp_path)?;
-    if let Err(err) = (|| -> Result<(), StoreError> {
+    let write_result = (|| -> Result<(), StoreError> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
+        }
         file.write_all(bytes)?;
         file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp_path, target)?;
-        sync_dir(root)?;
         Ok(())
-    })() {
+    })();
+    drop(file);
+    if let Err(error) = write_result {
         let _ = fs::remove_file(&tmp_path);
-        return Err(err);
+        return Err(error);
     }
-    Ok(())
+    let backup_path = if target_exists {
+        let backup = parent.join(unique_temp_name(".tmp-bak")?);
+        if let Err(error) = fs::hard_link(target, &backup) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(error.into());
+        }
+        Some(backup)
+    } else {
+        None
+    };
+    if let Err(error) = fs::rename(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
+        if let Some(backup) = &backup_path {
+            let _ = fs::remove_file(backup);
+        }
+        return Err(error.into());
+    }
+    let sync_result = sync_dir(parent).or_else(|first| sync_dir(parent).map_err(|_| first));
+    if sync_result.is_ok() {
+        if let Some(backup) = backup_path {
+            let _ = fs::remove_file(backup);
+        }
+        return Ok(());
+    }
+    let sync_error = sync_result.expect_err("sync failure checked");
+    match policy {
+        PostRenameSyncPolicy::KeepCommitted => {
+            if let Some(backup) = backup_path {
+                let _ = fs::remove_file(backup);
+            }
+            Err(StoreError::CommittedAfterSyncFailure(
+                sync_error.to_string(),
+            ))
+        }
+        PostRenameSyncPolicy::Rollback => {
+            let rollback_result = match &backup_path {
+                Some(backup) => fs::rename(backup, target),
+                None => match fs::remove_file(target) {
+                    Ok(()) => Ok(()),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(err) => Err(err),
+                },
+            };
+            if rollback_result.is_ok() {
+                let _ = sync_dir(parent);
+                if let Some(backup) = &backup_path {
+                    let _ = fs::remove_file(backup);
+                }
+                Err(sync_error)
+            } else {
+                let rollback_error = rollback_result.expect_err("rollback failure checked");
+                if let Some(backup) = &backup_path {
+                    let _ = fs::remove_file(backup);
+                }
+                Err(StoreError::CommittedAfterSyncFailure(format!(
+                    "post-rename directory sync failed ({sync_error}); rollback failed ({rollback_error})"
+                )))
+            }
+        }
+    }
 }
 
-fn sync_dir(path: &Path) -> Result<(), StoreError> {
-    let dir = File::open(path)?;
-    dir.sync_all()?;
-    Ok(())
+fn atomic_private_write(root: &Path, target: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+    atomic_replace_private_file_with_policy(root, target, bytes, PostRenameSyncPolicy::Rollback)
+}
+
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::cell::Cell;
+
+    thread_local! {
+        static FAIL_DIR_SYNCS: Cell<usize> = const { Cell::new(0) };
+        static DIR_SYNC_CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn fail_next_dir_syncs(count: usize) {
+        FAIL_DIR_SYNCS.with(|value| value.set(count));
+        DIR_SYNC_CALLS.with(|value| value.set(0));
+    }
+
+    pub(crate) fn dir_sync_calls() -> usize {
+        DIR_SYNC_CALLS.with(Cell::get)
+    }
+
+    pub(crate) fn before_dir_sync() -> Result<(), super::StoreError> {
+        DIR_SYNC_CALLS.with(|value| value.set(value.get().saturating_add(1)));
+        let remaining = FAIL_DIR_SYNCS.with(Cell::get);
+        if remaining > 0 {
+            FAIL_DIR_SYNCS.with(|value| value.set(remaining - 1));
+            return Err(super::StoreError::Io(
+                "injected directory sync failure".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn random_bytes<const N: usize>() -> Result<[u8; N], StoreError> {
@@ -702,5 +946,149 @@ mod tests {
         map.save("x", b"y").unwrap();
         assert_eq!(map.load("x").unwrap().unwrap(), b"y");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_loose_root_and_symlink_ancestors_without_repair() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let base = std::env::temp_dir().join(format!(
+            "mxcat-store-dir-safety-{}-{}",
+            std::process::id(),
+            hex::encode(random_bytes::<4>().unwrap())
+        ));
+        ensure_private_directory(&base).unwrap();
+
+        let loose = base.join("loose");
+        fs::create_dir(&loose).unwrap();
+        fs::set_permissions(&loose, fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(
+            ensure_private_directory(&loose),
+            Err(StoreError::UnsafePermissions)
+        );
+        assert_eq!(
+            fs::symlink_metadata(&loose).unwrap().permissions().mode() & 0o777,
+            0o777,
+            "loose existing directory must be rejected, not repaired"
+        );
+        let provider = PassphraseKeyProvider::with_iterations("p", 1000).unwrap();
+        assert!(matches!(
+            EncryptedFileStore::open(&loose, provider),
+            Err(StoreError::UnsafePermissions)
+        ));
+        fs::set_permissions(&loose, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let elsewhere = base.join("elsewhere");
+        ensure_private_directory(&elsewhere).unwrap();
+        let link = base.join("link");
+        symlink(&elsewhere, &link).unwrap();
+        let through_link = link.join("child");
+        assert_eq!(
+            ensure_private_directory(&through_link),
+            Err(StoreError::Symlink)
+        );
+        assert!(
+            !elsewhere.join("child").exists(),
+            "missing directory must not be created through a symlink ancestor"
+        );
+        let provider = PassphraseKeyProvider::with_iterations("p", 1000).unwrap();
+        assert!(matches!(
+            EncryptedFileStore::open(&through_link, provider),
+            Err(StoreError::Symlink)
+        ));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn private_tree_validation_rejects_symlink_loose_dirs_and_files() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let base = std::env::temp_dir().join(format!(
+            "mxcat-store-tree-safety-{}-{}",
+            std::process::id(),
+            hex::encode(random_bytes::<4>().unwrap())
+        ));
+        ensure_private_directory(&base).unwrap();
+        let tree = base.join("tree");
+        ensure_private_directory(&tree).unwrap();
+        validate_private_tree(&tree).unwrap();
+
+        let nested = tree.join("nested");
+        fs::create_dir(&nested).unwrap();
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            validate_private_tree(&tree),
+            Err(StoreError::UnsafePermissions)
+        );
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let planted = tree.join("planted.db");
+        fs::write(&planted, b"planted").unwrap();
+        fs::set_permissions(&planted, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            validate_private_tree(&tree),
+            Err(StoreError::UnsafePermissions)
+        );
+        fs::set_permissions(&planted, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::remove_file(&planted).unwrap();
+
+        let outside = base.join("outside");
+        fs::write(&outside, b"outside").unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
+        let link = tree.join("planted-link");
+        symlink(&outside, &link).unwrap();
+        assert_eq!(validate_private_tree(&tree), Err(StoreError::Symlink));
+        fs::remove_file(&link).unwrap();
+        validate_private_tree(&tree).unwrap();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn atomic_replace_retries_rolls_back_and_reports_committed_failure() {
+        let base = std::env::temp_dir().join(format!(
+            "mxcat-store-atomic-safety-{}-{}",
+            std::process::id(),
+            hex::encode(random_bytes::<4>().unwrap())
+        ));
+        ensure_private_directory(&base).unwrap();
+        let target = base.join("entry.enc");
+        atomic_private_write(&base, &target, b"old").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+
+        // One-shot post-rename directory fsync failure is retried durably.
+        test_hooks::fail_next_dir_syncs(1);
+        atomic_private_write(&base, &target, b"retried").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"retried");
+        assert!(test_hooks::dir_sync_calls() >= 2);
+
+        // Persistent post-rename sync failure restores the previous content.
+        test_hooks::fail_next_dir_syncs(1_000);
+        let error = atomic_private_write(&base, &target, b"rolled-back").unwrap_err();
+        assert!(matches!(error, StoreError::Io(_)));
+        assert_eq!(fs::read(&target).unwrap(), b"retried");
+        test_hooks::fail_next_dir_syncs(0);
+
+        // KeepCommitted policy preserves a security marker and returns a
+        // committed error instead of rolling it back.
+        test_hooks::fail_next_dir_syncs(1_000);
+        let error = atomic_replace_private_file_with_policy(
+            &base,
+            &target,
+            b"committed",
+            PostRenameSyncPolicy::KeepCommitted,
+        )
+        .unwrap_err();
+        assert!(matches!(error, StoreError::CommittedAfterSyncFailure(_)));
+        assert_eq!(fs::read(&target).unwrap(), b"committed");
+        test_hooks::fail_next_dir_syncs(0);
+
+        let leftovers: Vec<_> = fs::read_dir(&base)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temporary files leaked: {leftovers:?}"
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 }

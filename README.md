@@ -106,7 +106,7 @@ Three decisions are separate: sign in to Matrix, verify the new Matrix device th
 | Enrollment request expiry | 120s | Single use; 16 pending cap and 5 requests per 60s rate window |
 | Enrollment audit log | 512 records | Private `audit.json`; schema-versioned, atomically written, identifiers/decisions/timestamps only, excludes secrets |
 | Event TTL and clock skew | At most 30s TTL, at most 10s skew | Service discovery and negotiation; enrollment TTL ceiling is 120s |
-| Deduplication cache | At least 2 minutes | Bounded cache keyed by authenticated peer and event identity |
+| Deduplication cache | At least 140 seconds (enrollment TTL + skew + margin) | Bounded cache keyed by authenticated peer and event identity; consumed enrollment IDs persisted |
 | Open streams per session | 32 | Credit and queue limits also apply per stream and per session |
 | Profile store schema | Version 2 | Encrypted `credentials.enc` includes OAuth session material; version 1 records remain readable |
 
