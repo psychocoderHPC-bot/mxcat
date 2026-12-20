@@ -287,7 +287,10 @@ fn turn_uri_validation_and_no_tls_downgrade() {
     );
     assert!(!valid.has_tls());
     let spec = valid.ice_server_spec();
-    assert_eq!(spec.urls[1], "TURN:turn.example.org:3478?TRANSPORT=UDP");
+    // The RTC stack parser is case-sensitive for the transport query; the
+    // adapter must canonicalize accepted mixed-case URIs.
+    assert_eq!(spec.urls[0], "turn:turn.example.org:3478?transport=udp");
+    assert_eq!(spec.urls[1], "turn:turn.example.org:3478?transport=udp");
     assert_eq!(spec.username, "turn-user");
     assert_eq!(spec.credential, "turn-secret");
 
@@ -655,6 +658,109 @@ fn credentials_debug_is_redacted() {
     let warning_text = format!("{:?} {:?}", resolved.warnings, resolved);
     assert!(!warning_text.contains("uri-user"), "{warning_text}");
     assert!(!warning_text.contains("uri-pass"), "{warning_text}");
+    assert!(
+        warning_text.contains("<redacted>@turn.example.org"),
+        "{warning_text}"
+    );
+}
+
+#[test]
+fn uri_redaction_covers_userinfo_sub_delims_in_turn_stun_and_provider_warnings() {
+    let policy =
+        NetworkPolicy::new(StunOption::Disabled, TurnMode::Matrix, false, IpFamily::Any).unwrap();
+    let turn_cases = [
+        (
+            "turn:turn-user;part:turn-pass,part@turn.example.org:3478?transport=udp",
+            "turn-user;part",
+            "turn-pass,part",
+        ),
+        (
+            "turn:turn-user)part:turn-pass]part@turn.example.org:3478?transport=udp",
+            "turn-user)part",
+            "turn-pass]part",
+        ),
+        (
+            "TURN:turn-user'part:turn-pass}part@turn.example.org:3478?TRANSPORT=UDP",
+            "turn-user'part",
+            "turn-pass}part",
+        ),
+    ];
+    for (uri, user, pass) in turn_cases {
+        let creds =
+            TurnCredentials::new([uri], "turn-user", "turn-secret", Duration::from_secs(60));
+        let debug = format!("{creds:?}");
+        assert!(!debug.contains(user), "{uri}: {debug}");
+        assert!(!debug.contains(pass), "{uri}: {debug}");
+        assert!(
+            debug.contains("<redacted>@turn.example.org"),
+            "{uri}: {debug}"
+        );
+
+        let error = policy
+            .validate_turn_credentials(&creds)
+            .expect_err("userinfo URI must be rejected");
+        let text = format!("{error} {error:?}");
+        assert!(!text.contains(user), "{uri}: {text}");
+        assert!(!text.contains(pass), "{uri}: {text}");
+        assert!(
+            text.contains("<redacted>@turn.example.org"),
+            "{uri}: {text}"
+        );
+        assert!(!text.contains("turn-secret"), "{uri}: {text}");
+    }
+
+    for (uri, user, pass) in [
+        (
+            "stun:stun-user;part:stun-pass,part@stun.example.org:3478",
+            "stun-user;part",
+            "stun-pass,part",
+        ),
+        (
+            "stun:stun-user)part:stun-pass]part@stun.example.org:3478",
+            "stun-user)part",
+            "stun-pass]part",
+        ),
+        (
+            "stun:stun-user'part:stun-pass}part@stun.example.org:3478",
+            "stun-user'part",
+            "stun-pass}part",
+        ),
+    ] {
+        let error = NetworkPolicy::new(
+            StunOption::replacement([uri]),
+            TurnMode::Off,
+            false,
+            IpFamily::Any,
+        )
+        .expect_err("STUN userinfo must be rejected");
+        let text = format!("{error} {error:?}");
+        assert!(!text.contains(user), "{uri}: {text}");
+        assert!(!text.contains(pass), "{uri}: {text}");
+        assert!(
+            text.contains("<redacted>@stun.example.org"),
+            "{uri}: {text}"
+        );
+    }
+
+    // Provider error strings flow into TurnProviderError and resolver warnings.
+    let provider_error = TurnProviderError::new(
+        "relay failed for turn:prov-user;part:prov,pass]part@turn.example.org:3478?transport=udp",
+    );
+    let direct = format!("{provider_error} {provider_error:?}");
+    assert!(!direct.contains("prov-user"), "{direct}");
+    assert!(!direct.contains("prov,pass"), "{direct}");
+    assert!(direct.contains("<redacted>@turn.example.org"), "{direct}");
+
+    let failing_provider = Arc::new(CountingProvider {
+        calls: AtomicUsize::new(0),
+        result: Err(provider_error),
+    });
+    let resolved = policy
+        .resolve_ice_servers(Some(failing_provider.as_ref()))
+        .unwrap();
+    let warning_text = format!("{:?} {:?}", resolved.warnings, resolved);
+    assert!(!warning_text.contains("prov-user"), "{warning_text}");
+    assert!(!warning_text.contains("prov,pass"), "{warning_text}");
     assert!(
         warning_text.contains("<redacted>@turn.example.org"),
         "{warning_text}"

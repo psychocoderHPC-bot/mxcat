@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use mxcat_rtc::{
-    AdapterConfig, CandidateInit, CandidateKind, CandidateOutcome, ChannelError, DtlsFingerprint,
-    Generation, IpFamily, IpSubnet, LOCAL_POLICY_VIOLATION, LocalCandidateEvent,
+    AdapterConfig, CandidateInit, CandidateKind, CandidateOutcome, ChannelError, CreditConfig,
+    DtlsFingerprint, Generation, IpFamily, IpSubnet, LOCAL_POLICY_VIOLATION, LocalCandidateEvent,
     LocalPolicyViolation, LocalRtcPolicy, NetworkPolicy, PathKind, RemoteCandidate,
     RemoteDescription, RtcConnectionState, RtcError, RtcSession, SIGNAL_VERSION, SdpType,
     SessionLimits, SignalingEvent, StunOption, TurnCredentialProvider, TurnCredentials, TurnMode,
@@ -26,11 +26,18 @@ fn host_only_policy() -> NetworkPolicy {
 }
 
 async fn make_pair(limits: SessionLimits) -> (RtcSession, RtcSession) {
+    make_pair_with_limits(limits.clone(), limits).await
+}
+
+async fn make_pair_with_limits(
+    connector_limits: SessionLimits,
+    listener_limits: SessionLimits,
+) -> (RtcSession, RtcSession) {
     let generation = Generation::new(42);
     let connector_config = AdapterConfig::loopback_for_tests(generation, host_only_policy())
-        .with_limits(limits.clone());
-    let listener_config =
-        AdapterConfig::loopback_for_tests(generation, host_only_policy()).with_limits(limits);
+        .with_limits(connector_limits);
+    let listener_config = AdapterConfig::loopback_for_tests(generation, host_only_policy())
+        .with_limits(listener_limits);
     let connector = RtcSession::new_connector(connector_config)
         .await
         .expect("connector");
@@ -491,6 +498,117 @@ async fn early_candidates_are_bounded_and_generation_checked() {
     listener.close().await.expect("close listener");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn early_candidate_racing_remote_description_is_never_lost() {
+    for attempt in 0..5 {
+        let (connector, listener) = make_pair(SessionLimits::default()).await;
+        let offer = connector.create_offer().await.expect("offer");
+        let connector_candidates = collect_candidates(&connector)
+            .await
+            .0
+            .into_iter()
+            .map(|candidate| (candidate.generation, candidate.candidate))
+            .collect::<Vec<_>>();
+        assert!(!connector_candidates.is_empty());
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let remote_offer = RemoteDescription {
+            version: offer.version,
+            generation: offer.generation,
+            sdp_type: offer.sdp_type,
+            sdp: offer.sdp.clone(),
+        };
+        let fingerprint = offer.fingerprint.clone();
+        let accept_listener = listener.clone();
+        let accept_barrier = Arc::clone(&barrier);
+        let accept_task = tokio::spawn(async move {
+            accept_barrier.wait().await;
+            accept_listener
+                .accept_remote_description(&remote_offer, &fingerprint)
+                .await
+        });
+        let candidate_listener = listener.clone();
+        let candidate_barrier = Arc::clone(&barrier);
+        let candidate_task = tokio::spawn(async move {
+            candidate_barrier.wait().await;
+            let mut outcomes = Vec::new();
+            for (generation, candidate) in connector_candidates {
+                let outcome = candidate_listener
+                    .add_remote_candidate(&RemoteCandidate {
+                        version: SIGNAL_VERSION,
+                        generation,
+                        candidate,
+                    })
+                    .await
+                    .expect("candidate racing remote description");
+                outcomes.push(outcome);
+            }
+            outcomes
+        });
+
+        let answer = accept_task
+            .await
+            .expect("accept join")
+            .expect("accept racing offer")
+            .expect("listener answer");
+        for outcome in candidate_task.await.expect("candidate join") {
+            assert!(
+                matches!(
+                    outcome,
+                    CandidateOutcome::Queued | CandidateOutcome::Applied
+                ),
+                "attempt {attempt}: candidate outcome {outcome:?}"
+            );
+        }
+
+        let listener_candidates = collect_candidates(&listener).await.0;
+        connector
+            .accept_remote_description(
+                &RemoteDescription {
+                    version: answer.version,
+                    generation: answer.generation,
+                    sdp_type: answer.sdp_type,
+                    sdp: answer.sdp.clone(),
+                },
+                &answer.fingerprint,
+            )
+            .await
+            .expect("accept answer");
+        deliver_candidates(&connector, &listener_candidates)
+            .await
+            .expect("deliver listener candidates");
+        tokio::time::timeout(TEST_TIMEOUT, connector.wait_connected())
+            .await
+            .expect("connector timeout")
+            .expect("connector connected");
+        tokio::time::timeout(TEST_TIMEOUT, listener.wait_connected())
+            .await
+            .expect("listener timeout")
+            .expect("listener connected");
+        let _ = connector.close().await;
+        let _ = listener.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repeated_loopback_connect_never_races_fingerprint_install() {
+    for attempt in 0..6 {
+        let (connector, listener) = connect_pair(SessionLimits::default()).await;
+        assert_eq!(
+            connector.fingerprint_state(),
+            mxcat_rtc::FingerprintState::Verified,
+            "attempt {attempt}"
+        );
+        assert_eq!(
+            listener.fingerprint_state(),
+            mxcat_rtc::FingerprintState::Verified,
+            "attempt {attempt}"
+        );
+        let _ = connector.close().await;
+        let _ = listener.close().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn family_filter_drops_remote_candidate_of_wrong_family() {
     let generation = Generation::new(1);
@@ -665,6 +783,21 @@ async fn signaling_fingerprint_mismatch_rejected_before_remote_description() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn negative_dtls_fingerprint_fails_handshake_before_any_stream() {
+    // Positive control: the same loopback setup connects and verifies DTLS with
+    // the unaltered fingerprint, so the negative failure below is attributable
+    // to the fingerprint mismatch rather than a broken ICE path.
+    let (control_connector, control_listener) = connect_pair(SessionLimits::default()).await;
+    assert_eq!(
+        control_connector.fingerprint_state(),
+        mxcat_rtc::FingerprintState::Verified
+    );
+    assert_eq!(
+        control_listener.fingerprint_state(),
+        mxcat_rtc::FingerprintState::Verified
+    );
+    let _ = control_connector.close().await;
+    let _ = control_listener.close().await;
+
     let (connector, listener) = make_pair(SessionLimits::default()).await;
     let offer = connector.create_offer().await.expect("offer");
     let connector_candidates = collect_candidates(&connector).await.0;
@@ -701,9 +834,14 @@ async fn negative_dtls_fingerprint_fails_handshake_before_any_stream() {
         .await
         .expect("deliver to connector");
 
-    // The DTLS handshake must fail because the SDP fingerprint is not the
-    // certificate the peer actually presents.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    // The altered offer makes the listener expect a different DTLS certificate.
+    // The pinned stack reports no typed DTLS error, so prove the handshake was
+    // attempted instead of treating an arbitrary wait timeout as success: the
+    // ICE selected pair must succeed (packets exchanged, Connecting state),
+    // the positive control above proves the same setup connects when the
+    // fingerprint matches, and DTLS verification must never complete.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut selected = None;
     while tokio::time::Instant::now() < deadline {
         assert_ne!(
             listener.connection_state(),
@@ -714,31 +852,81 @@ async fn negative_dtls_fingerprint_fails_handshake_before_any_stream() {
             listener.fingerprint_state(),
             mxcat_rtc::FingerprintState::Verified
         );
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), listener.control_channel())
-                .await
-                .is_err(),
-            "control channel must not open after a failed DTLS handshake"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        if let Ok(stats) = listener.path_stats().await
+            && stats.verified
+        {
+            selected = Some(stats);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert_ne!(
+    let stats = selected
+        .expect("ICE selected pair never succeeded; DTLS handshake attempt was not reached");
+    assert!(stats.selected_pair_id.is_some());
+    assert_eq!(stats.path, PathKind::Direct);
+    assert_eq!(
         listener.connection_state(),
-        RtcConnectionState::Connected,
-        "DTLS must not succeed with a mismatched fingerprint"
+        RtcConnectionState::Connecting,
+        "ICE is connected and DTLS handshake is underway"
     );
-    assert_ne!(
+    assert_eq!(
         listener.fingerprint_state(),
-        mxcat_rtc::FingerprintState::Verified
+        mxcat_rtc::FingerprintState::Pending,
+        "mismatched DTLS handshake must not verify the fingerprint"
     );
-    assert!(listener.admit_streams().await.is_err());
-    assert!(connector.create_stream_channel(1).await.is_err());
+
+    // Keep observing: the mismatched DTLS handshake must never complete and no
+    // control channel or stream may become usable.
+    let observe_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    while tokio::time::Instant::now() < observe_deadline {
+        assert_ne!(
+            listener.connection_state(),
+            RtcConnectionState::Connected,
+            "DTLS must not succeed with a mismatched fingerprint"
+        );
+        assert_ne!(
+            listener.fingerprint_state(),
+            mxcat_rtc::FingerprintState::Verified
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let control =
+        tokio::time::timeout(Duration::from_millis(100), listener.control_channel()).await;
     assert!(
-        tokio::time::timeout(Duration::from_secs(2), listener.wait_connected())
-            .await
-            .is_err(),
-        "handshake must not complete"
+        !matches!(control, Ok(Ok(_))),
+        "control channel must not open after a failed DTLS handshake"
     );
+    assert!(matches!(
+        listener.admit_streams().await,
+        Err(RtcError::FingerprintNotVerified)
+    ));
+    assert!(matches!(
+        connector.create_stream_channel(1).await,
+        Err(RtcError::FingerprintNotVerified | RtcError::StreamsNotAdmitted)
+    ));
+    match tokio::time::timeout(Duration::from_millis(200), listener.wait_connected()).await {
+        Ok(Ok(())) => panic!("handshake must not complete with a mismatched fingerprint"),
+        Ok(Err(error)) => assert!(
+            matches!(
+                error,
+                RtcError::FingerprintMismatch
+                    | RtcError::FingerprintVerificationFailed(_)
+                    | RtcError::NoIcePath(_)
+            ),
+            "unexpected DTLS failure error: {error:?}"
+        ),
+        Err(_) => {
+            assert_ne!(
+                listener.connection_state(),
+                RtcConnectionState::Connected,
+                "DTLS must not succeed with a mismatched fingerprint"
+            );
+            assert_ne!(
+                listener.fingerprint_state(),
+                mxcat_rtc::FingerprintState::Verified
+            );
+        }
+    }
 
     let _ = connector.close().await;
     let _ = listener.close().await;
@@ -879,43 +1067,95 @@ async fn blocked_writer_close_and_peer_loss_wake_and_release_reservations() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn slow_consumer_is_bounded_and_receives_every_frame_once_in_order() {
-    let limits = SessionLimits::default();
+    let limits = SessionLimits {
+        per_stream_queue_bytes: 4 * 1024,
+        per_session_queue_bytes: 64 * 1024,
+        send_buffer_limit_bytes: 4 * 1024,
+        outbound_queue_frames: 4,
+        receive_queue_frames: 4,
+        receive_queue_bytes: 4 * 1024,
+        max_frame_bytes: 1024,
+        credit: CreditConfig {
+            initial_receive_credit: 1024,
+            max_receive_credit: 4 * 1024,
+        },
+        ..SessionLimits::default()
+    };
     let (connector, listener) = connect_pair(limits.clone()).await;
     let (stream, accepted) = open_stream_pair(&connector, &listener, 4).await;
 
-    const COUNT: u32 = 3000;
+    const COUNT: u32 = 64;
+    const FRAME_BYTES: usize = 1024;
     let sender_stream = stream.clone();
     let sender = tokio::spawn(async move {
         for index in 0..COUNT {
-            let mut payload = [0u8; 16];
+            let mut payload = [0u8; FRAME_BYTES];
             payload[..4].copy_from_slice(&index.to_be_bytes());
             sender_stream.send(&payload).await.expect("send frame");
         }
     });
 
-    let stall = tokio::time::sleep(Duration::from_millis(400));
-    tokio::pin!(stall);
-    let mut saw_bounded = false;
+    // Pause the receiver and wait until the small receive queue is full, the
+    // outbound application queue is fully reserved, and the sender is stalled.
+    let fill_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(
+            tokio::time::Instant::now() < fill_deadline,
+            "sender never reached the configured memory bounds: sender_finished={} out_reserved={} in_queued={}",
+            sender.is_finished(),
+            stream.outbound_reserved_bytes(),
+            accepted.inbound_queued_bytes()
+        );
+        assert!(
+            !sender.is_finished(),
+            "sender completed before the bounded queues filled"
+        );
+        let queued = accepted.inbound_queued_bytes();
+        assert!(
+            queued <= limits.receive_queue_bytes,
+            "inbound queue exceeded configured byte bound: {queued} > {}",
+            limits.receive_queue_bytes
+        );
+        if queued == limits.receive_queue_bytes
+            && stream.outbound_reserved_bytes() == limits.per_stream_queue_bytes
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(accepted.inbound_queued_bytes(), limits.receive_queue_bytes);
+    assert_eq!(
+        stream.outbound_reserved_bytes(),
+        limits.per_stream_queue_bytes
+    );
+    assert!(
+        !sender.is_finished(),
+        "sender must still be stalled on the bounded outbound queue"
+    );
+
+    // Drain everything; the blocked sender resumes when space is released and
+    // every frame arrives exactly once in order while the queue stays bounded.
     let mut received = Vec::with_capacity(COUNT as usize);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while received.len() < COUNT as usize {
         assert!(
-            tokio::time::Instant::now() < deadline,
+            tokio::time::Instant::now() < drain_deadline,
             "timed out after {} frames; sender_finished={} out_reserved={} in_queued={}",
             received.len(),
             sender.is_finished(),
             stream.outbound_reserved_bytes(),
             accepted.inbound_queued_bytes()
         );
-        // While the consumer stalls, the inbound queue must stay bounded.
-        assert!(accepted.inbound_queued_bytes() <= limits.receive_queue_bytes);
-        saw_bounded |= accepted.inbound_queued_bytes() > 0;
         match tokio::time::timeout(Duration::from_millis(50), accepted.recv()).await {
             Ok(Ok(Some(frame))) => {
-                assert_eq!(frame.len(), 16);
+                assert_eq!(frame.len(), FRAME_BYTES);
                 let index = u32::from_be_bytes(frame[..4].try_into().unwrap());
                 assert_eq!(index, received.len() as u32, "frame order");
                 received.push(index);
+                assert!(
+                    accepted.inbound_queued_bytes() <= limits.receive_queue_bytes,
+                    "inbound queue exceeded bound while draining"
+                );
             }
             Ok(Ok(None)) => panic!("channel closed early"),
             Ok(Err(err)) => panic!("recv error: {err}"),
@@ -926,16 +1166,117 @@ async fn slow_consumer_is_bounded_and_receives_every_frame_once_in_order() {
         .await
         .expect("sender completion timeout")
         .expect("sender join");
-    assert!(saw_bounded, "inbound queue was never observed occupied");
     assert_eq!(
         received,
         (0..COUNT).collect::<Vec<_>>(),
         "every frame delivered exactly once in order"
     );
-    assert!(accepted.inbound_queued_bytes() <= limits.receive_queue_bytes);
+    assert_eq!(accepted.inbound_queued_bytes(), 0);
+    assert_eq!(stream.outbound_reserved_bytes(), 0);
 
     connector.close().await.expect("close connector");
     listener.close().await.expect("close listener");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn terminal_stream_failure_releases_backend_and_other_channels_progress() {
+    let connector_limits = SessionLimits {
+        max_frame_bytes: 4096,
+        send_buffer_limit_bytes: 16 * 1024,
+        per_stream_queue_bytes: 64 * 1024,
+        per_session_queue_bytes: 256 * 1024,
+        ..SessionLimits::default()
+    };
+    let listener_limits = SessionLimits {
+        max_frame_bytes: 64,
+        sctp_receive_buffer_bytes: 64 * 1024,
+        ..SessionLimits::default()
+    };
+    let (connector, listener) =
+        make_pair_with_limits(connector_limits, listener_limits.clone()).await;
+    let (connector, listener) = connect_sessions(connector, listener).await;
+
+    let (bad_sender, bad_accepted) = open_stream_pair(&connector, &listener, 1).await;
+    let oversized = vec![0xAB_u8; 128];
+    bad_sender
+        .send(&oversized)
+        .await
+        .expect("connector sends frame over listener max_frame");
+    let error = tokio::time::timeout(TEST_TIMEOUT, bad_accepted.recv())
+        .await
+        .expect("recv timeout")
+        .expect_err("oversized frame must terminate the listener stream channel");
+    assert!(
+        matches!(error, ChannelError::FrameTooLarge { size: 128, max: 64 }),
+        "{error:?}"
+    );
+    assert!(bad_accepted.is_closed());
+
+    // Retain bad_accepted/bad_sender and push a large burst on the failed
+    // stream without draining it. The failed receiver must be closed/released
+    // so the shared SCTP association is not stalled for other channels.
+    let burst_stream = bad_sender.clone();
+    let burst = tokio::spawn(async move {
+        let frame = vec![0xCD_u8; 128];
+        for _ in 0..4096 {
+            if burst_stream.send(&frame).await.is_err() {
+                return;
+            }
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let (stream2, accepted2) = open_stream_pair(&connector, &listener, 2).await;
+    const BURST: u32 = 128;
+    let sender2 = tokio::spawn(async move {
+        for index in 0..BURST {
+            let mut frame = [0u8; 32];
+            frame[..4].copy_from_slice(&index.to_be_bytes());
+            stream2.send(&frame).await.expect("stream2 send");
+        }
+        stream2
+    });
+    for expected in 0..BURST {
+        let frame = tokio::time::timeout(Duration::from_secs(10), accepted2.recv())
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "other stream stalled after failed stream; sender_finished={}",
+                    sender2.is_finished()
+                )
+            })
+            .expect("stream2 recv")
+            .expect("stream2 frame");
+        assert_eq!(&frame[..4], &expected.to_be_bytes());
+    }
+    let _stream2 = tokio::time::timeout(Duration::from_secs(10), sender2)
+        .await
+        .expect("stream2 sender timeout")
+        .expect("stream2 sender join");
+
+    let connector_control = connector
+        .control_channel()
+        .await
+        .expect("connector control");
+    let listener_control = listener.control_channel().await.expect("listener control");
+    connector_control
+        .send(b"after-failed-stream")
+        .await
+        .expect("control send");
+    let heartbeat = tokio::time::timeout(Duration::from_secs(5), listener_control.recv())
+        .await
+        .expect("control recv timeout")
+        .expect("control recv")
+        .expect("control frame");
+    assert_eq!(&heartbeat[..], b"after-failed-stream");
+
+    burst.abort();
+    let _ = burst.await;
+    let _ = bad_accepted.close().await;
+    let _ = bad_sender.close().await;
+    let _ = accepted2.close().await;
+    let _ = connector.close().await;
+    let _ = listener.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1079,7 +1420,7 @@ fn stun_allocate_challenge(request: &[u8]) -> Vec<u8> {
     response
 }
 
-fn stun_username(datagram: &[u8]) -> Option<&[u8]> {
+fn stun_find_attr(datagram: &[u8], target: u16) -> Option<(usize, &[u8])> {
     if datagram.len() < 20 || u32::from_be_bytes(datagram[4..8].try_into().ok()?) != 0x2112_A442 {
         return None;
     }
@@ -1094,12 +1435,181 @@ fn stun_username(datagram: &[u8]) -> Option<&[u8]> {
         if value_end > datagram.len() {
             return None;
         }
-        if typ == 0x0006 {
-            return Some(&datagram[value_start..value_end]);
+        if typ == target {
+            return Some((offset, &datagram[value_start..value_end]));
         }
         offset = value_start + len.div_ceil(4) * 4;
     }
     None
+}
+
+fn stun_attr_value(datagram: &[u8], target: u16) -> Option<&[u8]> {
+    stun_find_attr(datagram, target).map(|(_, value)| value)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn md5(data: &[u8]) -> [u8; 16] {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    let k: Vec<u32> = (0..64)
+        .map(|i| (((i + 1) as f64).sin().abs() * 4_294_967_296.0) as u32)
+        .collect();
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+    let (mut a0, mut b0, mut c0, mut d0) = (0x6745_2301u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476);
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut m = [0u32; 16];
+        for (index, word) in m.iter_mut().enumerate() {
+            *word = u32::from_le_bytes(chunk[index * 4..index * 4 + 4].try_into().unwrap());
+        }
+        let (mut a, mut b, mut c, mut d): (u32, u32, u32, u32) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | (!b & d), i),
+                16..=31 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | !d), (7 * i) % 16),
+            };
+            let temp = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(
+                a.wrapping_add(f)
+                    .wrapping_add(k[i])
+                    .wrapping_add(m[g])
+                    .rotate_left(S[i]),
+            );
+            a = temp;
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+    let mut out = [0u8; 16];
+    out[..4].copy_from_slice(&a0.to_le_bytes());
+    out[4..8].copy_from_slice(&b0.to_le_bytes());
+    out[8..12].copy_from_slice(&c0.to_le_bytes());
+    out[12..].copy_from_slice(&d0.to_le_bytes());
+    out
+}
+
+fn sha1(data: &[u8]) -> [u8; 20] {
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    let mut h = [
+        0x6745_2301u32,
+        0xefcd_ab89,
+        0x98ba_dcfe,
+        0x1032_5476,
+        0xc3d2_e1f0,
+    ];
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 80];
+        for (index, word) in w.iter_mut().take(16).enumerate() {
+            *word = u32::from_be_bytes(chunk[index * 4..index * 4 + 4].try_into().unwrap());
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+        for (i, word) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | (!b & d), 0x5a82_7999),
+                20..=39 => (b ^ c ^ d, 0x6ed9_eba1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdc),
+                _ => (b ^ c ^ d, 0xca62_c1d6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(*word);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    let mut out = [0u8; 20];
+    for (index, word) in h.iter().enumerate() {
+        out[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn hmac_sha1(key: &[u8], data: &[u8]) -> [u8; 20] {
+    let mut block = [0u8; 64];
+    if key.len() > 64 {
+        block[..20].copy_from_slice(&sha1(key));
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Vec::with_capacity(64 + data.len());
+    inner.extend(block.iter().map(|byte| byte ^ 0x36));
+    inner.extend_from_slice(data);
+    let inner_hash = sha1(&inner);
+    let mut outer = Vec::with_capacity(64 + 20);
+    outer.extend(block.iter().map(|byte| byte ^ 0x5c));
+    outer.extend_from_slice(&inner_hash);
+    sha1(&outer)
+}
+
+fn stun_message_integrity_valid(datagram: &[u8], username: &str, password: &str) -> bool {
+    const REALM: &str = "mxcat-test";
+    let Some((mi_offset, mi_value)) = stun_find_attr(datagram, 0x0008) else {
+        return false;
+    };
+    if mi_value.len() != 20 {
+        return false;
+    }
+    if stun_attr_value(datagram, 0x0006) != Some(username.as_bytes()) {
+        return false;
+    }
+    let Ok(length) = u16::try_from(mi_offset + 24 - 20) else {
+        return false;
+    };
+    let mut prefix = datagram[..mi_offset].to_vec();
+    prefix[2..4].copy_from_slice(&length.to_be_bytes());
+    let key = md5(format!("{username}:{REALM}:{password}").as_bytes());
+    hmac_sha1(&key, &prefix).as_slice() == mi_value
+}
+
+#[test]
+fn turn_test_crypto_matches_rfc_vectors() {
+    assert_eq!(hex(&md5(b"")), "d41d8cd98f00b204e9800998ecf8427e");
+    assert_eq!(hex(&md5(b"abc")), "900150983cd24fb0d6963f7d28e17f72");
+    assert_eq!(
+        hex(&sha1(b"abc")),
+        "a9993e364706816aba3e25717850c26c9cd0d89d"
+    );
+    assert_eq!(
+        hex(&hmac_sha1(&[0x0b; 20], b"Hi There")),
+        "b617318655057264e28bc0b6fb378c8ef146be00"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1133,8 +1643,13 @@ async fn turn_refresh_applies_new_credentials_and_server_list_to_driver() {
         loop {
             let (len, from) = capture.recv_from(&mut buf).await.expect("capture recv");
             let datagram = &buf[..len];
-            if let Some(username) = stun_username(datagram) {
-                return username == b"refresh-turn-user-2";
+            if stun_attr_value(datagram, 0x0006).is_some() {
+                return stun_attr_value(datagram, 0x0006) == Some(&b"refresh-turn-user-2"[..])
+                    && stun_message_integrity_valid(
+                        datagram,
+                        "refresh-turn-user-2",
+                        "refresh-turn-secret-2",
+                    );
             }
             let challenge = stun_allocate_challenge(datagram);
             capture
@@ -1148,6 +1663,197 @@ async fn turn_refresh_applies_new_credentials_and_server_list_to_driver() {
     assert!(
         saw_refreshed_username,
         "refreshed credentials were not applied to the active driver/gatherer"
+    );
+    session.close().await.expect("close");
+}
+
+struct RotatingTurnProvider {
+    stage: AtomicUsize,
+    capture: SocketAddr,
+}
+
+impl TurnCredentialProvider for RotatingTurnProvider {
+    fn credentials(&self) -> Result<TurnCredentials, TurnProviderError> {
+        let url = format!("turn:{}?transport=udp", self.capture);
+        match self.stage.load(Ordering::SeqCst) {
+            0 => Ok(TurnCredentials::new(
+                [url],
+                "initial-turn-user",
+                "initial-turn-secret",
+                Duration::from_secs(600),
+            )),
+            1 => Ok(TurnCredentials::new(
+                [url],
+                "refresh-turn-user-2",
+                "refresh-turn-secret-2",
+                Duration::from_secs(600),
+            )),
+            _ => Err(TurnProviderError::new("refreshed credentials unavailable")),
+        }
+    }
+}
+
+struct FixedTurnProvider {
+    url: String,
+    username: String,
+    password: String,
+}
+
+impl TurnCredentialProvider for FixedTurnProvider {
+    fn credentials(&self) -> Result<TurnCredentials, TurnProviderError> {
+        Ok(TurnCredentials::new(
+            [self.url.clone()],
+            self.username.clone(),
+            self.password.clone(),
+            Duration::from_secs(600),
+        ))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turn_refresh_same_url_rotation_verifies_new_password_hmac() {
+    let capture = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("capture socket");
+    let capture_addr = capture.local_addr().expect("capture address");
+    let provider = Arc::new(RotatingTurnProvider {
+        stage: AtomicUsize::new(0),
+        capture: capture_addr,
+    });
+    let policy =
+        NetworkPolicy::new(StunOption::Disabled, TurnMode::Matrix, false, IpFamily::Any).unwrap();
+    let session = RtcSession::new_connector(
+        AdapterConfig::loopback_for_tests(Generation::new(303), policy)
+            .with_network_consent(true)
+            .with_turn_provider(provider.clone()),
+    )
+    .await
+    .expect("connector");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        loop {
+            let (len, from) = capture.recv_from(&mut buf).await.expect("capture recv");
+            let datagram = &buf[..len];
+            if let Some(username) = stun_attr_value(datagram, 0x0006) {
+                let username = String::from_utf8_lossy(username).into_owned();
+                let valid_initial = stun_message_integrity_valid(
+                    datagram,
+                    "initial-turn-user",
+                    "initial-turn-secret",
+                );
+                let valid_refresh = stun_message_integrity_valid(
+                    datagram,
+                    "refresh-turn-user-2",
+                    "refresh-turn-secret-2",
+                );
+                let _ = tx.send((username, valid_initial, valid_refresh));
+            }
+            let challenge = stun_allocate_challenge(datagram);
+            let _ = capture.send_to(&challenge, from).await;
+        }
+    });
+
+    let _offer = session.create_offer().await.expect("offer");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let (username, valid_initial, valid_refresh) = tokio::time::timeout(remaining, rx.recv())
+            .await
+            .expect("timed out waiting for initial TURN Allocate")
+            .expect("event channel closed");
+        if username == "initial-turn-user" {
+            assert!(
+                valid_initial,
+                "initial Allocate HMAC must use initial password"
+            );
+            assert!(
+                !valid_refresh,
+                "initial Allocate must not validate with the rotated password"
+            );
+            break;
+        }
+    }
+
+    // Rotate username/password while keeping the exact same capture URL.
+    provider.stage.store(1, Ordering::SeqCst);
+    session
+        .refresh_turn_credentials()
+        .await
+        .expect("same-URL credential rotation");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let (username, valid_initial, valid_refresh) = tokio::time::timeout(remaining, rx.recv())
+            .await
+            .expect("timed out waiting for rotated TURN Allocate")
+            .expect("event channel closed");
+        if username == "refresh-turn-user-2" {
+            assert!(
+                valid_refresh,
+                "rotated Allocate MESSAGE-INTEGRITY must validate with the new password"
+            );
+            assert!(
+                !valid_initial,
+                "rotated Allocate must not validate with the initial password"
+            );
+            break;
+        }
+    }
+    session.close().await.expect("close");
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn uppercase_turn_transport_uri_reaches_real_stack_after_canonicalization() {
+    let capture = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("capture socket");
+    let capture_addr = capture.local_addr().expect("capture address");
+    let provider = Arc::new(FixedTurnProvider {
+        url: format!("TURN:{capture_addr}?TRANSPORT=UDP"),
+        username: "case-turn-user".to_owned(),
+        password: "case-turn-secret".to_owned(),
+    });
+    let policy =
+        NetworkPolicy::new(StunOption::Disabled, TurnMode::Matrix, false, IpFamily::Any).unwrap();
+    let session = RtcSession::new_connector(
+        AdapterConfig::loopback_for_tests(Generation::new(304), policy)
+            .with_network_consent(true)
+            .with_turn_provider(provider),
+    )
+    .await
+    .expect("connector");
+    let _offer = session
+        .create_offer()
+        .await
+        .expect("offer with uppercase TURN URI canonicalized for rtc-ice");
+
+    let mut buf = [0u8; 2048];
+    let saw_authenticated_allocate = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (len, from) = capture.recv_from(&mut buf).await.expect("capture recv");
+            let datagram = &buf[..len];
+            if stun_attr_value(datagram, 0x0006) == Some(&b"case-turn-user"[..]) {
+                return stun_message_integrity_valid(
+                    datagram,
+                    "case-turn-user",
+                    "case-turn-secret",
+                );
+            }
+            let challenge = stun_allocate_challenge(datagram);
+            capture
+                .send_to(&challenge, from)
+                .await
+                .expect("send challenge");
+        }
+    })
+    .await
+    .expect("uppercase TURN URI did not reach the real stack gatherer");
+    assert!(
+        saw_authenticated_allocate,
+        "uppercase TURN URI Allocate must authenticate with configured password"
     );
     session.close().await.expect("close");
 }
@@ -1252,73 +1958,284 @@ async fn rtc_gathering_refuses_unconfirmed_stun_turn_before_provider_or_gather()
     host_only.close().await.expect("close");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn local_strict_loopback_pair_host_evidence_or_prflx_rejection() {
-    let generation = Generation::new(91);
-    let connector = RtcSession::new_connector(loopback_local_config(generation, Some("lo")))
-        .await
-        .expect("local connector");
-    let listener = RtcSession::new_listener(loopback_local_config(generation, Some("lo")))
-        .await
-        .expect("local listener");
-    let (connector, listener, result) = connect_local_sessions(connector, listener).await;
-
-    match result {
-        Ok(()) => {
-            connector.admit_streams().await.expect("admit connector");
-            listener.admit_streams().await.expect("admit listener");
-            for session in [&connector, &listener] {
-                let stats = wait_for_verified_direct(session).await;
-                assert_eq!(stats.path, PathKind::Direct);
-                assert!(stats.verified);
-                assert_eq!(stats.local_candidate_type, Some(CandidateKind::Host));
-                assert_eq!(stats.remote_candidate_type, Some(CandidateKind::Host));
-                assert_eq!(stats.local_address.as_deref(), Some("127.0.0.1"));
-                assert_eq!(stats.remote_address.as_deref(), Some("127.0.0.1"));
-                assert!(stats.local_port.is_some());
-                assert!(stats.remote_port.is_some());
-                assert_eq!(stats.local_protocol.as_deref(), Some("udp"));
-                assert_eq!(stats.remote_protocol.as_deref(), Some("udp"));
-                assert_eq!(stats.local_interface.as_deref(), Some("lo"));
-                assert_eq!(stats.local_interface_address.as_deref(), Some("127.0.0.1"));
-                assert!(stats.selected_pair_id.is_some());
-            }
-            let (stream, accepted) = open_stream_pair(&connector, &listener, 7).await;
-            stream.send(b"local-policy-payload").await.expect("send");
-            let received = tokio::time::timeout(TEST_TIMEOUT, accepted.recv())
-                .await
-                .expect("recv timeout")
-                .expect("recv")
-                .expect("frame");
-            assert_eq!(&received[..], b"local-policy-payload");
-        }
-        Err(error) => {
-            // An authenticated inbound STUN check can create a peer-reflexive
-            // candidate inside the pinned stack before the remote host candidate
-            // is installed. Strict local mode must reject that selected path.
-            assert!(
-                matches!(
+async fn connect_strict_loopback_with_retry(
+    first_generation: u64,
+    make_config: impl Fn(Generation) -> AdapterConfig,
+) -> (RtcSession, RtcSession) {
+    let mut last_error = None;
+    for attempt in 0..8 {
+        let generation = Generation::new(first_generation + attempt);
+        let connector = RtcSession::new_connector(make_config(generation))
+            .await
+            .expect("local connector");
+        let listener = RtcSession::new_listener(make_config(generation))
+            .await
+            .expect("local listener");
+        let (connector, listener, result) = connect_local_sessions(connector, listener).await;
+        match result {
+            Ok(()) => return (connector, listener),
+            Err(error) => {
+                let retryable = matches!(
                     error,
                     RtcError::LocalPolicy(
                         LocalPolicyViolation::PeerReflexiveRemotePath
                             | LocalPolicyViolation::PeerReflexiveLocalPath
                     )
-                ),
-                "unexpected local loopback failure: {error}"
-            );
-            assert!(error.to_string().starts_with(LOCAL_POLICY_VIOLATION));
-            assert!(
-                [&connector, &listener]
-                    .iter()
-                    .any(|session| session.connection_state() == RtcConnectionState::Failed)
-            );
-            assert!(connector.admit_streams().await.is_err());
+                );
+                let _ = connector.close().await;
+                let _ = listener.close().await;
+                assert!(
+                    retryable,
+                    "strict loopback failed with unexpected error on attempt {attempt}: {error}"
+                );
+                last_error = Some(error);
+            }
         }
     }
+    panic!(
+        "strict local loopback never reached a verified Host/Host connection in 8 attempts; last error: {last_error:?}"
+    );
+}
 
+async fn assert_strict_loopback_stats(
+    session: &RtcSession,
+    expected_address: &str,
+    expected_interface: Option<&str>,
+) {
+    let stats = wait_for_verified_direct(session).await;
+    assert_eq!(stats.path, PathKind::Direct);
+    assert!(stats.verified);
+    assert_eq!(stats.local_candidate_type, Some(CandidateKind::Host));
+    assert_eq!(stats.remote_candidate_type, Some(CandidateKind::Host));
+    assert_eq!(stats.local_address.as_deref(), Some(expected_address));
+    assert_eq!(stats.remote_address.as_deref(), Some(expected_address));
+    assert!(stats.local_port.is_some());
+    assert!(stats.remote_port.is_some());
+    assert_eq!(stats.local_protocol.as_deref(), Some("udp"));
+    assert_eq!(stats.remote_protocol.as_deref(), Some("udp"));
+    assert_eq!(stats.local_interface.as_deref(), expected_interface);
+    assert_eq!(
+        stats.local_interface_address.as_deref(),
+        Some(expected_address)
+    );
+    assert!(stats.selected_pair_id.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_strict_loopback_pair_connects_and_streams() {
+    let (connector, listener) =
+        connect_strict_loopback_with_retry(91, |g| loopback_local_config(g, Some("lo"))).await;
+    connector.admit_streams().await.expect("admit connector");
+    listener.admit_streams().await.expect("admit listener");
+    for session in [&connector, &listener] {
+        assert_strict_loopback_stats(session, "127.0.0.1", Some("lo")).await;
+    }
+    let (stream, accepted) = open_stream_pair(&connector, &listener, 7).await;
+    stream.send(b"local-policy-payload").await.expect("send");
+    let received = tokio::time::timeout(TEST_TIMEOUT, accepted.recv())
+        .await
+        .expect("recv timeout")
+        .expect("recv")
+        .expect("frame");
+    assert_eq!(&received[..], b"local-policy-payload");
+    let _ = stream.close().await;
+    let _ = accepted.close().await;
     let _ = connector.close().await;
     let _ = listener.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_strict_loopback_rejects_prflx_candidates_sdp_and_selected_pair() {
+    let generation = Generation::new(991);
+    let listener = RtcSession::new_listener(loopback_local_config(generation, Some("lo")))
+        .await
+        .expect("local listener");
+    let allowed = CandidateInit {
+        candidate: "candidate:1 1 udp 2122260223 127.0.0.1 5000 typ host".to_owned(),
+        ..Default::default()
+    };
+    assert_eq!(
+        listener
+            .add_remote_candidate(&RemoteCandidate {
+                version: SIGNAL_VERSION,
+                generation,
+                candidate: allowed,
+            })
+            .await
+            .expect("allowed host candidate"),
+        CandidateOutcome::Queued
+    );
+    for line in [
+        "candidate:2 1 udp 2122260223 127.0.0.1 5001 typ prflx",
+        "candidate:3 1 tcp 2122260223 127.0.0.1 5002 typ host",
+    ] {
+        let outcome = listener
+            .add_remote_candidate(&RemoteCandidate {
+                version: SIGNAL_VERSION,
+                generation,
+                candidate: CandidateInit {
+                    candidate: line.to_owned(),
+                    ..Default::default()
+                },
+            })
+            .await
+            .expect("candidate should be dropped, not error");
+        assert_eq!(outcome, CandidateOutcome::DroppedPolicy, "{line}");
+    }
+    let connector = RtcSession::new_connector(loopback_local_config(generation, Some("lo")))
+        .await
+        .expect("connector");
+    let offer = connector.create_offer().await.expect("offer");
+    let remote = RemoteDescription {
+        version: offer.version,
+        generation: offer.generation,
+        sdp_type: SdpType::Offer,
+        sdp: append_sdp_candidate(
+            &offer.sdp,
+            "a=candidate:4 1 udp 2122260223 127.0.0.1 5003 typ prflx",
+        ),
+    };
+    let error = match listener
+        .accept_remote_description(&remote, &offer.fingerprint)
+        .await
+    {
+        Err(error) => error,
+        Ok(_) => panic!("PRFLX remote SDP candidate must be rejected"),
+    };
+    assert!(
+        matches!(
+            error,
+            RtcError::LocalPolicy(LocalPolicyViolation::PeerReflexiveRemotePath)
+        ),
+        "{error}"
+    );
+    assert!(error.to_string().starts_with(LOCAL_POLICY_VIOLATION));
+
+    let policy = NetworkPolicy::local(loopback_local_rtc_policy(Some("lo"))).unwrap();
+    for (local_kind, remote_kind) in [
+        (CandidateKind::PeerReflexive, CandidateKind::Host),
+        (CandidateKind::Host, CandidateKind::PeerReflexive),
+    ] {
+        let violation = policy
+            .validate_selected_pair(
+                local_kind,
+                Some("127.0.0.1"),
+                Some("udp"),
+                remote_kind,
+                Some("127.0.0.1"),
+                Some("udp"),
+            )
+            .expect_err("PRFLX selected pairs must be rejected");
+        assert!(matches!(
+            violation,
+            LocalPolicyViolation::PeerReflexiveLocalPath
+                | LocalPolicyViolation::PeerReflexiveRemotePath
+        ));
+    }
+    let _ = connector.close().await;
+    let _ = listener.close().await;
+}
+
+fn loopback_local_rtc_policy_v6(interface_name: Option<&str>) -> LocalRtcPolicy {
+    let subnet = IpSubnet::parse("::1/128").unwrap();
+    LocalRtcPolicy::loopback_for_tests(
+        "::1".parse().unwrap(),
+        interface_name.map(str::to_owned),
+        [subnet],
+        [subnet],
+    )
+    .unwrap()
+}
+
+fn loopback_local_config_v6(generation: Generation, interface_name: Option<&str>) -> AdapterConfig {
+    let policy = NetworkPolicy::local(loopback_local_rtc_policy_v6(interface_name)).unwrap();
+    AdapterConfig::new(generation, policy)
+        .with_udp_bind_addrs(vec!["[::1]:0".to_owned()])
+        .with_allow_loopback_candidate(true)
+        .with_ice_timeouts(
+            Some(Duration::from_secs(2)),
+            Some(Duration::from_secs(4)),
+            Some(Duration::from_secs(1)),
+        )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_strict_ipv6_loopback_pair_connects_and_streams() {
+    if tokio::net::UdpSocket::bind("[::1]:0").await.is_err() {
+        eprintln!("skipping IPv6 strict loopback test: [::1] UDP bind unavailable");
+        return;
+    }
+    let (connector, listener) =
+        connect_strict_loopback_with_retry(101, |g| loopback_local_config_v6(g, Some("lo"))).await;
+    connector.admit_streams().await.expect("admit connector");
+    listener.admit_streams().await.expect("admit listener");
+    for session in [&connector, &listener] {
+        assert_strict_loopback_stats(session, "::1", Some("lo")).await;
+    }
+    let (stream, accepted) = open_stream_pair(&connector, &listener, 8).await;
+    stream.send(b"ipv6-local-payload").await.expect("send");
+    let received = tokio::time::timeout(TEST_TIMEOUT, accepted.recv())
+        .await
+        .expect("recv timeout")
+        .expect("recv")
+        .expect("frame");
+    assert_eq!(&received[..], b"ipv6-local-payload");
+    let _ = stream.close().await;
+    let _ = accepted.close().await;
+    let _ = connector.close().await;
+    let _ = listener.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_strict_interface_name_is_metadata_only_and_bind_ip_is_enforced() {
+    let subnet = IpSubnet::parse("127.0.0.1/32").unwrap();
+    let policy = NetworkPolicy::local(
+        LocalRtcPolicy::loopback_for_tests(
+            "127.0.0.1".parse().unwrap(),
+            Some("definitely-not-loopback0".to_owned()),
+            [subnet],
+            [subnet],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let config = AdapterConfig::new(Generation::new(998), policy)
+        .with_udp_bind_addrs(vec!["127.0.0.1:0".to_owned()])
+        .with_allow_loopback_candidate(true)
+        .with_ice_timeouts(
+            Some(Duration::from_secs(2)),
+            Some(Duration::from_secs(4)),
+            Some(Duration::from_secs(1)),
+        );
+    assert_eq!(
+        config.selected_interface_name(),
+        Some("definitely-not-loopback0")
+    );
+    let session = RtcSession::new_listener(config)
+        .await
+        .expect("interface name is advisory metadata; UDP bind follows interface IP");
+    session.close().await.expect("close");
+
+    let policy = NetworkPolicy::local(loopback_local_rtc_policy(Some("lo"))).unwrap();
+    let error = RtcSession::new_listener(
+        AdapterConfig::new(Generation::new(999), policy)
+            .with_udp_bind_addrs(vec!["127.0.0.2:0".to_owned()]),
+    )
+    .await
+    .err()
+    .expect("mismatched bind IP must be rejected even with a matching interface name");
+    assert!(
+        matches!(error, RtcError::LocalPolicyUnsupported(_)),
+        "{error}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("must equal selected interface address 127.0.0.1"),
+        "{error}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_strict_loopback_candidates_are_selected_interface_only() {
     let generation = Generation::new(92);
@@ -1345,7 +2262,7 @@ async fn local_strict_policy_rejects_non_host_and_disallowed_remote_candidates()
         .expect("local listener");
 
     let allowed = CandidateInit {
-        candidate: "candidate:1 1 udp 2122260223 127.0.0.1 5000 typ host".to_owned(),
+        candidate: "candidate:1 1 UDP 2122260223 127.0.0.1 5000 typ host".to_owned(),
         ..Default::default()
     };
     let outcome = listener
@@ -1365,6 +2282,8 @@ async fn local_strict_policy_rejects_non_host_and_disallowed_remote_candidates()
         "candidate:5 1 udp 2122260223 10.77.0.2 5004 typ host",
         "candidate:6 1 udp 2122260223 fd00::1 5005 typ host",
         "candidate:7 1 udp 2122260223 host.local 5006 typ host",
+        "candidate:8 1 tcp 2122260223 127.0.0.1 5007 typ host",
+        "candidate:9 1 TCP 2122260223 127.0.0.1 5008 typ host",
         "candidate:not-a-valid-candidate",
     ] {
         let outcome = listener
@@ -1421,6 +2340,10 @@ async fn local_strict_policy_rejects_disallowed_remote_sdp_candidates() {
             "a=candidate:3 1 udp 2122260223 10.77.0.2 5002 typ host",
             "remote_subnet",
         ),
+        (
+            "a=candidate:5 1 tcp 2122260223 127.0.0.1 5004 typ host",
+            "tcp",
+        ),
         ("a=candidate:bad", "malformed"),
     ];
     for (line, label) in cases {
@@ -1459,6 +2382,16 @@ async fn local_strict_policy_rejects_disallowed_remote_sdp_candidates() {
                 ),
                 "{error}"
             ),
+            "tcp" => assert!(
+                matches!(
+                    &error,
+                    RtcError::LocalPolicy(LocalPolicyViolation::ProtocolNotUdp {
+                        side: "remote",
+                        protocol: Some(protocol),
+                    }) if protocol.eq_ignore_ascii_case("tcp")
+                ),
+                "{error}"
+            ),
             "malformed" => assert!(
                 matches!(
                     error,
@@ -1474,7 +2407,7 @@ async fn local_strict_policy_rejects_disallowed_remote_sdp_candidates() {
         );
     }
 
-    let allowed_line = "a=candidate:4 1 udp 2122260223 127.0.0.1 5003 typ host";
+    let allowed_line = "a=candidate:4 1 UDP 2122260223 127.0.0.1 5003 typ host";
     let allowed = RemoteDescription {
         version: offer.version,
         generation: offer.generation,
