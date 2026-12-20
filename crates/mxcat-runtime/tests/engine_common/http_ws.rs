@@ -319,8 +319,8 @@ async fn serve_stream(
     write_chunk(&mut stream, STREAM_CHUNKS[1]).await?;
     write_chunk(&mut stream, STREAM_CHUNKS[2]).await?;
     stream.write_all(b"0\r\n\r\n").await?;
-    stream.shutdown().await?;
     stats.streams_finished.fetch_add(1, Ordering::SeqCst);
+    stream.shutdown().await?;
     Ok(())
 }
 
