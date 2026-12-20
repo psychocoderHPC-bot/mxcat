@@ -692,6 +692,132 @@ pub fn run_in_pty(
     )
 }
 
+pub struct PtyResult {
+    pub status: Option<i32>,
+    pub echo_enabled_after: bool,
+    pub output: String,
+}
+
+pub struct PtySession {
+    pub child: std::process::Child,
+    master: std::fs::File,
+    slave_probe: Option<std::fs::File>,
+    output: Arc<std::sync::Mutex<Vec<u8>>>,
+    reader: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PtySession {
+    pub fn spawn(env: &TestEnv, args: &[&str], extra_env: &[(&str, &str)]) -> Self {
+        use std::os::unix::process::CommandExt;
+        use std::process::Stdio;
+
+        let pty = nix::pty::openpty(None, None).expect("openpty");
+        let master = std::fs::File::from(pty.master);
+        let slave_file = std::fs::File::from(pty.slave);
+        let slave_probe = slave_file.try_clone().expect("clone pty slave probe");
+        let slave_in = slave_file.try_clone().expect("clone pty slave in");
+        let slave_out = slave_file.try_clone().expect("clone pty slave out");
+        let slave_err = slave_file.try_clone().expect("clone pty slave err");
+        drop(slave_file);
+
+        let mut command = Command::new(mxcat_bin());
+        env.configure_command(&mut command);
+        for (key, value) in extra_env {
+            command.env(key, value);
+        }
+        command
+            .args(args)
+            .stdin(Stdio::from(slave_in))
+            .stdout(Stdio::from(slave_out))
+            .stderr(Stdio::from(slave_err));
+        // SAFETY: setsid and TIOCSCTTY only affect the forked child before exec.
+        unsafe {
+            command.pre_exec(|| {
+                nix::unistd::setsid().map_err(std::io::Error::from)?;
+                if nix::libc::ioctl(0, nix::libc::TIOCSCTTY as _, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = command.spawn().expect("spawn mxcat in pty");
+
+        let mut master_read = master.try_clone().expect("clone pty master for reader");
+        let output = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reader_output = output.clone();
+        let reader = std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buffer = [0u8; 4096];
+            loop {
+                match master_read.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(count) => reader_output
+                        .lock()
+                        .unwrap()
+                        .extend_from_slice(&buffer[..count]),
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            child,
+            master,
+            slave_probe: Some(slave_probe),
+            output,
+            reader: Some(reader),
+        }
+    }
+
+    pub fn write_input(&mut self, data: &str) {
+        use std::io::Write;
+        self.master
+            .write_all(data.as_bytes())
+            .expect("write pty input");
+        self.master.flush().expect("flush pty input");
+    }
+
+    pub fn echo_enabled(&self) -> bool {
+        use std::os::fd::AsFd;
+        let probe = self.slave_probe.as_ref().expect("slave probe present");
+        let termios = nix::sys::termios::tcgetattr(probe.as_fd()).expect("tcgetattr pty slave");
+        termios
+            .local_flags
+            .contains(nix::sys::termios::LocalFlags::ECHO)
+    }
+
+    pub fn wait_echo(&self, enabled: bool, timeout: Duration) -> bool {
+        wait_until(timeout, || self.echo_enabled() == enabled)
+    }
+
+    pub fn send_signal(&self, signal: &str) {
+        send_signal(self.child.id(), signal);
+    }
+
+    pub fn output_text(&self) -> String {
+        String::from_utf8_lossy(&self.output.lock().unwrap()).into_owned()
+    }
+
+    pub fn finish(mut self, timeout: Duration) -> PtyResult {
+        let status = wait_child(&mut self.child, timeout);
+        if status.is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        let echo_enabled_after = self.echo_enabled();
+        drop(self.slave_probe.take());
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+        let output = self.output_text();
+        PtyResult {
+            status: status.and_then(|status| status.code()),
+            echo_enabled_after,
+            output,
+        }
+    }
+}
+
 pub struct PidGuard {
     pub pid: u32,
     armed: bool,

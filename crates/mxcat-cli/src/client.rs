@@ -12,8 +12,6 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use mxcat_core::ExitStatus;
@@ -21,6 +19,7 @@ use mxcat_runtime::{
     DaemonError, IpcClient, IpcError, IpcRequest, IpcResult, LogLevel, PathEnv, ProfilePaths,
     SecretKeyProvider, SecretText, StoreError, connect_or_start,
 };
+use tokio_util::sync::CancellationToken;
 
 /// Default wait for an auto-started daemon to accept connections.
 pub const DEFAULT_DAEMON_START_TIMEOUT: Duration = Duration::from_secs(5);
@@ -202,35 +201,39 @@ pub fn parse_confirmation_answer(input: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PromptInterrupted;
 
-struct PromptSignals {
-    #[cfg(unix)]
-    interrupt: Option<tokio::signal::unix::Signal>,
-    #[cfg(unix)]
-    terminate: Option<tokio::signal::unix::Signal>,
-    #[cfg(unix)]
-    hangup: Option<tokio::signal::unix::Signal>,
+/// Action-scoped signal listener guard. Dropping the guard stops the listener
+/// task at the end of the action; while alive, the task continues draining
+/// signals so Tokio's installed OS handlers never silently swallow a signal.
+pub(crate) struct ActionSignalsGuard {
+    cancel: CancellationToken,
+    task: Option<tokio::task::JoinHandle<()>>,
 }
 
-impl PromptSignals {
-    fn install() -> Self {
-        #[cfg(unix)]
-        {
-            use tokio::signal::unix::{SignalKind, signal};
-            Self {
-                interrupt: signal(SignalKind::interrupt()).ok(),
-                terminate: signal(SignalKind::terminate()).ok(),
-                hangup: signal(SignalKind::hangup()).ok(),
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            Self {}
+impl ActionSignalsGuard {
+    pub(crate) fn token(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
+}
+
+impl Drop for ActionSignalsGuard {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
         }
     }
+}
 
-    async fn recv(&mut self) {
-        #[cfg(unix)]
-        {
+/// Install one action-scoped SIGINT/SIGTERM/SIGHUP listener.
+pub(crate) fn install_action_signals() -> ActionSignalsGuard {
+    let cancel = CancellationToken::new();
+    let task_cancel = cancel.clone();
+    #[cfg(unix)]
+    let task = {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut interrupt = signal(SignalKind::interrupt()).ok();
+        let mut terminate = signal(SignalKind::terminate()).ok();
+        let mut hangup = signal(SignalKind::hangup()).ok();
+        tokio::spawn(async move {
             async fn wait(signal: &mut Option<tokio::signal::unix::Signal>) {
                 match signal {
                     Some(signal) => {
@@ -239,43 +242,60 @@ impl PromptSignals {
                     None => std::future::pending::<()>().await,
                 }
             }
-            let Self {
-                interrupt,
-                terminate,
-                hangup,
-            } = self;
             tokio::select! {
-                () = wait(interrupt) => {}
-                () = wait(terminate) => {}
-                () = wait(hangup) => {}
+                () = wait(&mut interrupt) => {}
+                () = wait(&mut terminate) => {}
+                () = wait(&mut hangup) => {}
             }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = tokio::signal::ctrl_c().await;
-        }
+            task_cancel.cancel();
+            loop {
+                tokio::select! {
+                    () = wait(&mut interrupt) => {}
+                    () = wait(&mut terminate) => {}
+                    () = wait(&mut hangup) => {}
+                }
+            }
+        })
+    };
+    #[cfg(not(unix))]
+    let task = tokio::spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        task_cancel.cancel();
+        std::future::pending::<()>().await;
+    });
+    ActionSignalsGuard {
+        cancel,
+        task: Some(task),
     }
 }
 
-/// Run a blocking prompt on the blocking pool with INT/TERM/HUP cancellation.
+/// Run a blocking prompt on the blocking pool with shared action cancellation.
 ///
-/// Signal handlers are installed before the blocking prompt starts (and before
-/// it disables terminal echo). On a signal the prompt's cancellation flag is
-/// set, the blocking task is awaited so its RAII termios guard restores echo,
-/// and [`PromptInterrupted`] is returned.
-pub async fn run_prompt_with_signals<T, F>(f: F) -> Result<T, PromptInterrupted>
+/// The caller's cancellation token is set by the action-scoped signal listener.
+/// On cancellation the token-aware prompt observes it, drops its terminal
+/// guard and returns; this function always drains the blocking task before
+/// returning so terminal echo is restored and no prompt task is left detached.
+pub async fn run_prompt_with_cancel<T, F>(
+    cancel: CancellationToken,
+    f: F,
+) -> Result<T, PromptInterrupted>
 where
     T: Send + 'static,
-    F: FnOnce(Arc<AtomicBool>) -> T + Send + 'static,
+    F: FnOnce(CancellationToken) -> T + Send + 'static,
 {
-    let cancel = Arc::new(AtomicBool::new(false));
-    let mut signals = PromptSignals::install();
     let block_cancel = cancel.clone();
     let mut handle = tokio::task::spawn_blocking(move || f(block_cancel));
     tokio::select! {
-        result = &mut handle => result.map_err(|_| PromptInterrupted),
-        () = signals.recv() => {
-            cancel.store(true, Ordering::SeqCst);
+        result = &mut handle => {
+            if cancel.is_cancelled() {
+                Err(PromptInterrupted)
+            } else {
+                result.map_err(|_| PromptInterrupted)
+            }
+        }
+        () = cancel.cancelled() => {
+            // The token is already cancelled. Wait for the blocking prompt to
+            // observe it and restore any terminal state before we return.
             let _ = tokio::time::timeout(Duration::from_secs(2), &mut handle).await;
             Err(PromptInterrupted)
         }
@@ -314,11 +334,14 @@ pub fn controlling_tty_available() -> bool {
 /// the terminal state.
 fn prompt_tty_confirmation(
     prompt_text: &str,
-    cancel: &std::sync::atomic::AtomicBool,
+    cancel: &CancellationToken,
 ) -> io::Result<Option<bool>> {
     use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
     use nix::sys::termios::{LocalFlags, SetArg, tcgetattr, tcsetattr};
 
+    if cancel.is_cancelled() {
+        return Ok(None);
+    }
     let mut tty = match std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -344,7 +367,7 @@ fn prompt_tty_confirmation(
     let mut bytes = Vec::new();
     let mut read_line = || -> io::Result<bool> {
         loop {
-            if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            if cancel.is_cancelled() {
                 return Ok(false);
             }
             {
@@ -391,7 +414,7 @@ fn prompt_tty_confirmation(
 /// controlling terminal with echo disabled. Returns `Ok(None)` when no
 /// controlling terminal is available.
 pub fn prompt_local_confirmation(prompt: &str) -> io::Result<Option<bool>> {
-    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let cancel = CancellationToken::new();
     prompt_tty_confirmation(prompt, &cancel)
 }
 
@@ -402,7 +425,7 @@ pub fn prompt_local_confirmation(prompt: &str) -> io::Result<Option<bool>> {
 /// by the async caller stops it promptly and restores the terminal state.
 pub fn prompt_verify_confirmation_blocking(
     preamble: &str,
-    cancel: &std::sync::atomic::AtomicBool,
+    cancel: &CancellationToken,
 ) -> io::Result<Option<bool>> {
     let prompt_text = format!("{}\nMatches the other device? [y/N] ", preamble.trim_end());
     prompt_tty_confirmation(&prompt_text, cancel)
@@ -414,7 +437,7 @@ pub fn prompt_verify_confirmation_blocking(
 /// closed instead of silently starting network gathering.
 pub fn prompt_network_disclosure_blocking(
     disclosure: &str,
-    cancel: &std::sync::atomic::AtomicBool,
+    cancel: &CancellationToken,
 ) -> io::Result<Option<bool>> {
     let prompt_text = format!(
         "{}\nAllow mxcat to contact these STUN/TURN services and gather ICE candidates? [y/N] ",
@@ -423,37 +446,43 @@ pub fn prompt_network_disclosure_blocking(
     prompt_tty_confirmation(&prompt_text, cancel)
 }
 
-/// Async wrapper around [`prompt_verify_confirmation_blocking`] using a
-/// blocking task so the CLI runtime stays responsive to signals.
+/// Async wrapper around [`prompt_verify_confirmation_blocking`] using the
+/// shared action cancellation token so terminal echo is always restored.
 pub async fn prompt_verify_confirmation(
     preamble: &str,
-    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    cancel: CancellationToken,
 ) -> io::Result<Option<bool>> {
     let preamble = preamble.to_owned();
-    tokio::task::spawn_blocking(move || prompt_verify_confirmation_blocking(&preamble, &cancel))
-        .await
-        .map_err(io::Error::other)?
+    match run_prompt_with_cancel(cancel, move |cancel| {
+        prompt_verify_confirmation_blocking(&preamble, &cancel)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(PromptInterrupted) => Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "prompt cancelled by signal",
+        )),
+    }
 }
 
-/// Async wrapper around [`prompt_network_disclosure_blocking`] with
-/// INT/TERM/HUP cancellation so terminal echo is always restored.
+/// Async wrapper around [`prompt_network_disclosure_blocking`] using the
+/// shared action cancellation token so terminal echo is always restored.
 pub async fn prompt_network_disclosure(
     disclosure: &str,
-    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    cancel: CancellationToken,
 ) -> io::Result<Option<bool>> {
     let disclosure = disclosure.to_owned();
-    let mut signals = PromptSignals::install();
-    let block_cancel = cancel.clone();
-    let mut handle = tokio::task::spawn_blocking(move || {
-        prompt_network_disclosure_blocking(&disclosure, &block_cancel)
-    });
-    tokio::select! {
-        result = &mut handle => result.map_err(io::Error::other)?,
-        () = signals.recv() => {
-            cancel.store(true, Ordering::SeqCst);
-            let _ = tokio::time::timeout(Duration::from_secs(2), &mut handle).await;
-            Err(io::Error::new(io::ErrorKind::Interrupted, "prompt cancelled by signal"))
-        }
+    match run_prompt_with_cancel(cancel, move |cancel| {
+        prompt_network_disclosure_blocking(&disclosure, &cancel)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(PromptInterrupted) => Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "prompt cancelled by signal",
+        )),
     }
 }
 
@@ -494,11 +523,17 @@ pub async fn call(client: &mut IpcClient, request: IpcRequest) -> Result<IpcResu
 /// guard restores terminal echo before returning.
 pub fn prompt_passphrase_blocking(
     prompt: &str,
-    cancel: &AtomicBool,
+    cancel: &CancellationToken,
 ) -> io::Result<Option<SecretText>> {
     use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
     use nix::sys::termios::{LocalFlags, SetArg, tcgetattr, tcsetattr};
 
+    if cancel.is_cancelled() {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "passphrase prompt cancelled",
+        ));
+    }
     let mut tty = match std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -536,7 +571,7 @@ pub fn prompt_passphrase_blocking(
     let mut bytes = Vec::new();
     let mut buffer = [0u8; 1];
     let read_result: io::Result<()> = loop {
-        if cancel.load(Ordering::SeqCst) {
+        if cancel.is_cancelled() {
             break Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "passphrase prompt cancelled",
@@ -583,17 +618,21 @@ pub fn prompt_passphrase_blocking(
 }
 
 /// Read a profile store passphrase synchronously with no external
-/// cancellation. Async callers should use [`run_prompt_with_signals`] together
+/// cancellation. Async callers should use [`run_prompt_with_cancel`] together
 /// with [`prompt_passphrase_blocking`].
 pub fn prompt_passphrase(prompt: &str) -> io::Result<Option<SecretText>> {
-    let cancel = AtomicBool::new(false);
+    let cancel = CancellationToken::new();
     prompt_passphrase_blocking(prompt, &cancel)
 }
 
 /// Prompt for an explicit local confirmation with signal-safe echo restore.
 pub async fn prompt_local_confirmation_async(
     prompt: &str,
+    cancel: CancellationToken,
 ) -> Result<io::Result<Option<bool>>, PromptInterrupted> {
     let prompt = prompt.to_owned();
-    run_prompt_with_signals(move |cancel| prompt_tty_confirmation(&prompt, &cancel)).await
+    run_prompt_with_cancel(cancel, move |cancel| {
+        prompt_tty_confirmation(&prompt, &cancel)
+    })
+    .await
 }

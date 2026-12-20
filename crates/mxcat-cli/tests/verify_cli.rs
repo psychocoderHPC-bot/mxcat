@@ -8,6 +8,7 @@ mod common;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use common::*;
 use mxcat_cli::client::parse_confirmation_answer;
@@ -165,10 +166,44 @@ fn verification_renderer_never_emits_sas_symbols_and_maps_exit_codes() {
     );
 }
 
+#[derive(Clone, Copy)]
+enum VerifyMode {
+    Normal,
+    HoldVerify,
+    StoreLockedThenHoldUnlock,
+    StoreLockedPoll,
+}
+
 struct VerifyServerState {
     polls: usize,
     responds: usize,
+    cancels: usize,
+    disconnects: usize,
+    verify_seen: bool,
+    unlock_seen: bool,
     include_symbols: Vec<bool>,
+}
+
+async fn hold_connection_until_disconnect(
+    stream: &mut tokio::net::UnixStream,
+    state: &Arc<Mutex<VerifyServerState>>,
+) {
+    loop {
+        let mut probe = [0u8; 1];
+        match stream.try_read(&mut probe) {
+            Ok(0) => {
+                state.lock().unwrap().disconnects += 1;
+                return;
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(_) => {
+                state.lock().unwrap().disconnects += 1;
+                return;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
 }
 
 fn build_rt() -> tokio::runtime::Runtime {
@@ -184,6 +219,15 @@ fn spawn_fake_verify_server(
     env: &TestEnv,
     profile: &str,
 ) -> (PathBuf, Arc<Mutex<VerifyServerState>>, JoinHandle<()>) {
+    spawn_fake_verify_server_with_mode(rt, env, profile, VerifyMode::Normal)
+}
+
+fn spawn_fake_verify_server_with_mode(
+    rt: &tokio::runtime::Runtime,
+    env: &TestEnv,
+    profile: &str,
+    mode: VerifyMode,
+) -> (PathBuf, Arc<Mutex<VerifyServerState>>, JoinHandle<()>) {
     let paths = env.paths(profile);
     paths.prepare_runtime().expect("prepare runtime");
     let socket_path = paths.socket_path.clone();
@@ -197,6 +241,10 @@ fn spawn_fake_verify_server(
     let state = Arc::new(Mutex::new(VerifyServerState {
         polls: 0,
         responds: 0,
+        cancels: 0,
+        disconnects: 0,
+        verify_seen: false,
+        unlock_seen: false,
         include_symbols: Vec::new(),
     }));
     let task_state = state.clone();
@@ -215,18 +263,57 @@ fn spawn_fake_verify_server(
                     let Ok(frame) = mxcat_runtime::decode_client_request_frame(&body) else {
                         break;
                     };
-                    assert!(
-                        frame
-                            .required_features
-                            .iter()
-                            .any(|feature| feature == "verify.sas.v1"),
-                        "verify request must declare verify.sas.v1"
-                    );
+                    if matches!(
+                        &frame.request,
+                        IpcRequest::Verify { .. }
+                            | IpcRequest::VerifyPoll { .. }
+                            | IpcRequest::VerifyRespond { .. }
+                            | IpcRequest::VerifyCancel { .. }
+                    ) {
+                        assert!(
+                            frame
+                                .required_features
+                                .iter()
+                                .any(|feature| feature == "verify.sas.v1"),
+                            "verify request must declare verify.sas.v1"
+                        );
+                    }
                     let response = match frame.request {
-                        IpcRequest::Verify { device } => IpcResponse::Ok {
-                            result: IpcResult::VerifyWaiting {
-                                device,
-                                state: "requested".into(),
+                        IpcRequest::Verify { device } => match mode {
+                            VerifyMode::HoldVerify => {
+                                state.lock().unwrap().verify_seen = true;
+                                hold_connection_until_disconnect(&mut stream, &state).await;
+                                break;
+                            }
+                            VerifyMode::StoreLockedThenHoldUnlock => IpcResponse::Error {
+                                error: mxcat_runtime::IpcError::new(
+                                    "STORE_LOCKED",
+                                    "profile store is locked; passphrase required",
+                                    mxcat_core::ExitStatus::LoginOrTrustRequired,
+                                    false,
+                                ),
+                            },
+                            VerifyMode::Normal | VerifyMode::StoreLockedPoll => IpcResponse::Ok {
+                                result: IpcResult::VerifyWaiting {
+                                    device,
+                                    state: "requested".into(),
+                                },
+                            },
+                        },
+                        IpcRequest::Unlock { .. } => match mode {
+                            VerifyMode::StoreLockedThenHoldUnlock => {
+                                state.lock().unwrap().unlock_seen = true;
+                                hold_connection_until_disconnect(&mut stream, &state).await;
+                                break;
+                            }
+                            VerifyMode::Normal
+                            | VerifyMode::HoldVerify
+                            | VerifyMode::StoreLockedPoll => IpcResponse::Ok {
+                                result: IpcResult::Unlocked {
+                                    user: None,
+                                    device: None,
+                                    homeserver: None,
+                                },
                             },
                         },
                         IpcRequest::VerifyPoll {
@@ -236,7 +323,18 @@ fn spawn_fake_verify_server(
                             let mut guard = state.lock().unwrap();
                             guard.polls += 1;
                             guard.include_symbols.push(include_symbols);
-                            if guard.polls == 1 {
+                            let poll = guard.polls;
+                            drop(guard);
+                            if matches!(mode, VerifyMode::StoreLockedPoll) {
+                                IpcResponse::Error {
+                                    error: mxcat_runtime::IpcError::new(
+                                        "STORE_LOCKED",
+                                        "profile store is locked; passphrase required",
+                                        mxcat_core::ExitStatus::LoginOrTrustRequired,
+                                        false,
+                                    ),
+                                }
+                            } else if poll == 1 {
                                 IpcResponse::Ok {
                                     result: IpcResult::VerifyWaiting {
                                         device,
@@ -247,6 +345,12 @@ fn spawn_fake_verify_server(
                                 IpcResponse::Ok {
                                     result: IpcResult::VerifyCompleted { device },
                                 }
+                            }
+                        }
+                        IpcRequest::VerifyCancel { device } => {
+                            state.lock().unwrap().cancels += 1;
+                            IpcResponse::Ok {
+                                result: IpcResult::VerifyCancelled { device },
                             }
                         }
                         IpcRequest::VerifyRespond { .. } => {
@@ -322,4 +426,124 @@ fn verify_cli_json_waiting_and_completion_flow_has_no_symbols_or_auto_confirm() 
     assert_eq!(guard.include_symbols.len(), 2);
     drop(guard);
     server.abort();
+}
+
+#[test]
+fn verify_cli_held_start_signal_emits_interrupted_json_without_prior_prompt() {
+    let env = TestEnv::new();
+    let rt = build_rt();
+    let (socket, state, server) =
+        spawn_fake_verify_server_with_mode(&rt, &env, "default", VerifyMode::HoldVerify);
+    let session = ChildSession::spawn(&env, &["--json", "verify", "--device", "ELEMENT_DEVICE"]);
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            state.lock().unwrap().verify_seen
+        }),
+        "fake server did not receive Verify"
+    );
+    send_signal(session.child.id(), "INT");
+    let (status, stdout_rest, stderr) = session.finish(Duration::from_secs(5));
+    assert_eq!(status.code(), Some(130));
+    assert!(stdout_rest.trim().is_empty(), "extra stdout: {stdout_rest}");
+    let errors = json_lines(&stderr);
+    assert_eq!(errors.len(), 1, "stderr: {stderr}");
+    assert_eq!(errors[0]["code"].as_str(), Some("INTERRUPTED"));
+    assert_eq!(errors[0]["exit_status"].as_i64(), Some(130));
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            state.lock().unwrap().disconnects >= 1
+        }),
+        "held Verify connection was not closed on signal"
+    );
+    server.abort();
+    let _ = std::fs::remove_file(socket);
+}
+
+#[test]
+fn verify_cli_pty_store_locked_poll_signal_restores_echo_and_exits_130() {
+    let env = TestEnv::new();
+    let rt = build_rt();
+    let (socket, state, server) =
+        spawn_fake_verify_server_with_mode(&rt, &env, "default", VerifyMode::StoreLockedPoll);
+    let session = PtySession::spawn(
+        &env,
+        &["--json", "verify", "--device", "ELEMENT_DEVICE"],
+        &[],
+    );
+    assert!(
+        session.wait_echo(false, Duration::from_secs(5)),
+        "passphrase prompt did not disable terminal echo; output: {}",
+        session.output_text()
+    );
+    session.send_signal("INT");
+    let result = session.finish(Duration::from_secs(5));
+    assert_eq!(result.status, Some(130), "output: {}", result.output);
+    assert!(
+        result.echo_enabled_after,
+        "terminal echo was not restored after prompt cancellation; output: {}",
+        result.output
+    );
+    assert!(
+        result.output.contains("\"code\":\"INTERRUPTED\"") || result.output.contains("INTERRUPTED"),
+        "missing INTERRUPTED error: {}",
+        result.output
+    );
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            state.lock().unwrap().cancels >= 1
+        }),
+        "verification was not cancelled after prompt interruption"
+    );
+    server.abort();
+    let _ = std::fs::remove_file(socket);
+}
+
+#[test]
+fn verify_cli_pty_after_prompt_signal_while_unlock_held_exits_130() {
+    let env = TestEnv::new();
+    let rt = build_rt();
+    let (socket, state, server) = spawn_fake_verify_server_with_mode(
+        &rt,
+        &env,
+        "default",
+        VerifyMode::StoreLockedThenHoldUnlock,
+    );
+    let mut session = PtySession::spawn(
+        &env,
+        &["--json", "verify", "--device", "ELEMENT_DEVICE"],
+        &[],
+    );
+    assert!(
+        session.wait_echo(false, Duration::from_secs(5)),
+        "passphrase prompt did not disable terminal echo; output: {}",
+        session.output_text()
+    );
+    session.write_input("test-store-passphrase\n");
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            state.lock().unwrap().unlock_seen
+        }),
+        "fake server did not receive Unlock after prompt"
+    );
+    session.send_signal("INT");
+    let result = session.finish(Duration::from_secs(5));
+    assert_eq!(result.status, Some(130), "output: {}", result.output);
+    assert!(
+        result.echo_enabled_after,
+        "terminal echo was not restored; output: {}",
+        result.output
+    );
+    assert!(
+        result.output.contains("INTERRUPTED"),
+        "output: {}",
+        result.output
+    );
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            state.lock().unwrap().disconnects >= 1
+        }),
+        "held Unlock connection was not closed on signal"
+    );
+    server.abort();
+    let _ = std::fs::remove_file(socket);
 }

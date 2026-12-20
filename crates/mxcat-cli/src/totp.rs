@@ -12,13 +12,13 @@
 use std::fs::OpenOptions;
 use std::io::{self, IsTerminal, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use mxcat_runtime::{IpcRequest, IpcResult, PrivateFrame, SecretText};
 use nix::errno::Errno;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sys::termios::{LocalFlags, SetArg, Termios, tcgetattr, tcsetattr};
+use tokio_util::sync::CancellationToken;
 
 /// Stable error code for missing interactive input.
 pub const AUTH_INPUT_REQUIRED: &str = "AUTH_INPUT_REQUIRED";
@@ -231,10 +231,10 @@ enum WaitResult {
 fn wait_readable(
     fd: std::os::fd::BorrowedFd<'_>,
     deadline: Instant,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&CancellationToken>,
 ) -> Result<WaitResult, TotpInputError> {
     loop {
-        if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
             return Ok(WaitResult::Canceled);
         }
         let now = Instant::now();
@@ -276,8 +276,11 @@ fn read_one_byte(
 /// called, which the command flow does only after a verified challenge.
 pub fn read_stdin_totp_blocking(
     timeout: Duration,
-    cancel: &AtomicBool,
+    cancel: &CancellationToken,
 ) -> Result<SecretText, TotpInputError> {
+    if cancel.is_cancelled() {
+        return Err(TotpInputError::Canceled);
+    }
     let stdin = io::stdin();
     let terminal_guard = if stdin.is_terminal() {
         Some(EchoOffGuard::new(stdin.as_fd()).map_err(|_| TotpInputError::Io)?)
@@ -314,8 +317,11 @@ pub fn read_stdin_totp_blocking(
 pub fn prompt_totp_code_tty_blocking(
     prompt_text: &str,
     timeout: Duration,
-    cancel: &AtomicBool,
+    cancel: &CancellationToken,
 ) -> Result<Option<SecretText>, TotpInputError> {
+    if cancel.is_cancelled() {
+        return Err(TotpInputError::Canceled);
+    }
     let mut tty = match OpenOptions::new().read(true).write(true).open("/dev/tty") {
         Ok(tty) => tty,
         Err(_) => return Ok(None),

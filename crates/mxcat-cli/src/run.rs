@@ -13,7 +13,6 @@ use std::ffi::OsString;
 use std::io::{self, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use clap::Parser;
@@ -40,6 +39,7 @@ use crate::output::{
 };
 use crate::render::{self, CommandOutcome, OutputEvent};
 use crate::totp::{self, TotpInputError};
+use tokio_util::sync::CancellationToken;
 
 /// Execute the binary using the process arguments and environment.
 #[must_use]
@@ -225,6 +225,13 @@ fn emit_stdout(_output: &Output, text: &str) -> Result<(), StdoutError> {
 }
 
 fn emit_outcome(output: &Output, outcome: CommandOutcome) -> i32 {
+    emit_outcome_detailed(output, outcome).0
+}
+
+/// Emit one outcome, returning its exit status and whether stdout failed.
+/// Broken-pipe is a successful exit by contract but still counts as an output
+/// failure so multi-step commands can stop and clean up pending daemon state.
+fn emit_outcome_detailed(output: &Output, outcome: CommandOutcome) -> (i32, bool) {
     if let Some(event) = outcome.event {
         let text = match &event {
             OutputEvent::Ready(event) => output.ready_text(event),
@@ -232,7 +239,7 @@ fn emit_outcome(output: &Output, outcome: CommandOutcome) -> i32 {
             OutputEvent::Result(event) => output.result_text(event),
         };
         if let Err(error) = emit_stdout(output, &text) {
-            return error.into_status(output);
+            return (error.into_status(output), true);
         }
     }
     let mut status = outcome.exit_status;
@@ -242,7 +249,7 @@ fn emit_outcome(output: &Output, outcome: CommandOutcome) -> i32 {
             status = code;
         }
     }
-    status
+    (status, false)
 }
 
 async fn run_daemon(settings: ResolvedSettings, output: Output) -> i32 {
@@ -284,23 +291,61 @@ async fn run_daemon(settings: ResolvedSettings, output: Output) -> i32 {
     }
 }
 
+/// Run a future unless the shared action cancellation token fires first.
+async fn with_cancel<F: std::future::Future>(
+    future: F,
+    cancel: &CancellationToken,
+) -> Option<F::Output> {
+    if cancel.is_cancelled() {
+        return None;
+    }
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => None,
+        output = future => Some(output),
+    }
+}
+
+async fn connect_or_start_cancellable(
+    paths: &ProfilePaths,
+    spawn_options: &DaemonSpawnOptions,
+    cancel: &CancellationToken,
+) -> Result<IpcClient, mxcat_runtime::IpcError> {
+    match with_cancel(
+        client::connect_or_start_daemon(paths, spawn_options, client::DEFAULT_DAEMON_START_TIMEOUT),
+        cancel,
+    )
+    .await
+    {
+        Some(result) => result,
+        None => Err(interrupted_ipc_error()),
+    }
+}
+
+async fn call_or_interrupt(
+    client: &mut IpcClient,
+    request: IpcRequest,
+    cancel: &CancellationToken,
+) -> Result<IpcResult, mxcat_runtime::IpcError> {
+    match with_cancel(client.call(request), cancel).await {
+        Some(result) => result,
+        None => Err(interrupted_ipc_error()),
+    }
+}
+
 async fn ping_local_capability(
     client: &mut IpcClient,
     paths: &ProfilePaths,
     spawn_options: &DaemonSpawnOptions,
+    cancel: &CancellationToken,
 ) -> Result<Vec<String>, mxcat_runtime::IpcError> {
-    let mut ping = client.call(IpcRequest::Ping).await;
+    let mut ping = call_or_interrupt(client, IpcRequest::Ping, cancel).await;
     if matches!(&ping, Err(error) if error.code == "IPC_FAILURE") {
         // The daemon closes a connection after a protocol/feature rejection.
         // Reconnect once and re-probe capabilities before any local request.
-        let reconnected = client::connect_or_start_daemon(
-            paths,
-            spawn_options,
-            client::DEFAULT_DAEMON_START_TIMEOUT,
-        )
-        .await?;
+        let reconnected = connect_or_start_cancellable(paths, spawn_options, cancel).await?;
         *client = reconnected;
-        ping = client.call(IpcRequest::Ping).await;
+        ping = call_or_interrupt(client, IpcRequest::Ping, cancel).await;
     }
     match ping? {
         IpcResult::Pong {
@@ -339,8 +384,9 @@ async fn ensure_totp_capability(
     client: &mut IpcClient,
     paths: &ProfilePaths,
     spawn_options: &DaemonSpawnOptions,
+    cancel: &CancellationToken,
 ) -> Result<(), ErrorEvent> {
-    let supported = ping_local_capability(client, paths, spawn_options)
+    let supported = ping_local_capability(client, paths, spawn_options, cancel)
         .await
         .map_err(|error| render::error_event_from_ipc(&error))?;
     if supported
@@ -367,6 +413,11 @@ async fn run_client_action(
     signaling: SignalingConfig,
     output: Output,
 ) -> i32 {
+    // Install the single action-scoped signal listener before any prompt or
+    // IPC call so SIGINT/SIGTERM/SIGHUP cancel every stage with exit 130
+    // instead of being deferred, swallowed or delivered as a raw signal.
+    let action_signals = client::install_action_signals();
+    let cancel = action_signals.token();
     let needs_totp = action_needs_totp(&action);
     if action_needs_management_tty(&action) && !client::controlling_tty_available() {
         let event = ErrorEvent::new(
@@ -392,13 +443,7 @@ async fn run_client_action(
             return write_stderr_error(&output, &event);
         }
     };
-    let mut client = match client::connect_or_start_daemon(
-        &paths,
-        &spawn_options,
-        client::DEFAULT_DAEMON_START_TIMEOUT,
-    )
-    .await
-    {
+    let mut client = match connect_or_start_cancellable(&paths, &spawn_options, &cancel).await {
         Ok(client) => client,
         Err(error) => {
             let event = render::error_event_from_ipc(&error);
@@ -407,7 +452,7 @@ async fn run_client_action(
     };
     let local_mode = signaling.is_local();
     if local_mode {
-        match ping_local_capability(&mut client, &paths, &spawn_options).await {
+        match ping_local_capability(&mut client, &paths, &spawn_options, &cancel).await {
             Ok(supported_features)
                 if supported_features
                     .iter()
@@ -429,7 +474,8 @@ async fn run_client_action(
     }
 
     if needs_totp
-        && let Err(event) = ensure_totp_capability(&mut client, &paths, &spawn_options).await
+        && let Err(event) =
+            ensure_totp_capability(&mut client, &paths, &spawn_options, &cancel).await
     {
         return write_stderr_error(&output, &event);
     }
@@ -438,26 +484,28 @@ async fn run_client_action(
         Action::Login(spec) => {
             run_login(
                 &mut client,
+                &paths,
                 spec.user,
                 spec.homeserver,
                 spec.strict_isolation,
                 spec.device_name,
                 &output,
+                &cancel,
             )
             .await
         }
-        Action::Devices => send_single(&mut client, IpcRequest::Devices, &output).await,
+        Action::Devices => send_single(&mut client, IpcRequest::Devices, &output, &cancel).await,
         Action::Trust { device } => {
             if let Err(error) = emit_privacy_warning(&output) {
                 return error.into_status(&output);
             }
-            send_single(&mut client, IpcRequest::Trust { device }, &output).await
+            send_single(&mut client, IpcRequest::Trust { device }, &output, &cancel).await
         }
         Action::Revoke { device } => {
-            send_single(&mut client, IpcRequest::Revoke { device }, &output).await
+            send_single(&mut client, IpcRequest::Revoke { device }, &output, &cancel).await
         }
         Action::Verify { device } => {
-            run_verify(&mut client, device, &output, settings.log.quiet).await
+            run_verify(&mut client, device, &output, settings.log.quiet, &cancel).await
         }
         Action::Discover(spec) => {
             if local_mode {
@@ -471,7 +519,7 @@ async fn run_client_action(
                     name,
                     signaling: local_signaling_wire(&signaling, LocalWireRole::Discover),
                 };
-                match client.call(request).await {
+                match call_or_interrupt(&mut client, request, &cancel).await {
                     Ok(result) => emit_outcome(
                         &output,
                         render::render_ipc_result_with_signaling(result, Some(&signaling)),
@@ -490,7 +538,7 @@ async fn run_client_action(
                         .map(str::to_owned),
                     discovery_timeout_ms: Some(spec.discovery_timeout.as_millis()),
                 };
-                send_single(&mut client, request, &output).await
+                send_single(&mut client, request, &output, &cancel).await
             }
         }
         Action::Listen(job) => {
@@ -517,6 +565,7 @@ async fn run_client_action(
                 settings.log.quiet,
                 settings.log.verbose,
                 local_mode.then_some(&signaling),
+                &cancel,
             )
             .await
         }
@@ -545,10 +594,19 @@ async fn run_client_action(
                 settings.log.quiet,
                 settings.log.verbose,
                 local_mode.then_some(&signaling),
+                &cancel,
             )
             .await
         }
-        Action::Status => send_single(&mut client, IpcRequest::Status { job: None }, &output).await,
+        Action::Status => {
+            send_single(
+                &mut client,
+                IpcRequest::Status { job: None },
+                &output,
+                &cancel,
+            )
+            .await
+        }
         Action::Stop { selector } => {
             let selector = match selector {
                 StopSelector::Name(name) => StopSelectorWire::Name {
@@ -556,18 +614,18 @@ async fn run_client_action(
                 },
                 StopSelector::Job(job) => StopSelectorWire::Job { job },
             };
-            send_single(&mut client, IpcRequest::Stop { selector }, &output).await
+            send_single(&mut client, IpcRequest::Stop { selector }, &output, &cancel).await
         }
-        Action::Logout => send_single(&mut client, IpcRequest::Logout, &output).await,
-        Action::Twofa(action) => run_totp_management(&mut client, action, &output).await,
-        Action::Lock => match client.call(IpcRequest::Lock).await {
+        Action::Logout => send_single(&mut client, IpcRequest::Logout, &output, &cancel).await,
+        Action::Twofa(action) => run_totp_management(&mut client, action, &output, &cancel).await,
+        Action::Lock => match call_or_interrupt(&mut client, IpcRequest::Lock, &cancel).await {
             Ok(result) => emit_outcome(&output, render::render_ipc_result(result)),
             Err(error) => {
                 let event = render::error_event_from_ipc(&error);
                 write_stderr_error(&output, &event)
             }
         },
-        Action::Unlock => run_unlock(&mut client, &output).await,
+        Action::Unlock => run_unlock(&mut client, &output, &cancel).await,
         Action::Doctor { network } => {
             let config_path = if settings.config_explicit {
                 match settings
@@ -592,6 +650,7 @@ async fn run_client_action(
                     config_path,
                 },
                 &output,
+                &cancel,
             )
             .await
         }
@@ -601,25 +660,44 @@ async fn run_client_action(
                 ApproverAction::List => IpcRequest::ApproverList,
                 ApproverAction::Remove { device } => IpcRequest::ApproverRemove { device },
             };
-            send_single(&mut client, request, &output).await
+            send_single(&mut client, request, &output, &cancel).await
         }
         Action::RequestAccess { device } => {
-            send_single(&mut client, IpcRequest::RequestAccess { device }, &output).await
+            send_single(
+                &mut client,
+                IpcRequest::RequestAccess { device },
+                &output,
+                &cancel,
+            )
+            .await
         }
-        Action::Approvals => send_single(&mut client, IpcRequest::Approvals, &output).await,
+        Action::Approvals => {
+            send_single(&mut client, IpcRequest::Approvals, &output, &cancel).await
+        }
         Action::Approve { request } => {
-            send_single(&mut client, IpcRequest::Approve { request }, &output).await
+            send_single(
+                &mut client,
+                IpcRequest::Approve { request },
+                &output,
+                &cancel,
+            )
+            .await
         }
         Action::Deny { request } => {
-            send_single(&mut client, IpcRequest::Deny { request }, &output).await
+            send_single(&mut client, IpcRequest::Deny { request }, &output, &cancel).await
         }
         Action::Completions { .. } => unreachable!("completions are handled before the daemon"),
         Action::Daemon => unreachable!("daemon is handled separately"),
     }
 }
 
-async fn send_single(client: &mut IpcClient, request: IpcRequest, output: &Output) -> i32 {
-    match call_with_unlock(client, request).await {
+async fn send_single(
+    client: &mut IpcClient,
+    request: IpcRequest,
+    output: &Output,
+    cancel: &CancellationToken,
+) -> i32 {
+    match call_with_unlock(client, request, cancel).await {
         Ok(result) => emit_outcome(output, render::render_ipc_result(result)),
         Err(error) => {
             let event = render::error_event_from_ipc(&error);
@@ -631,19 +709,21 @@ async fn send_single(client: &mut IpcClient, request: IpcRequest, output: &Outpu
 async fn call_with_unlock(
     client: &mut IpcClient,
     request: IpcRequest,
+    cancel: &CancellationToken,
 ) -> Result<IpcResult, mxcat_runtime::IpcError> {
-    match client.call(request.clone()).await {
+    match call_or_interrupt(client, request.clone(), cancel).await {
         Err(error) if error.code == "STORE_LOCKED" => {
-            let passphrase = match prompt_passphrase_signal("Matrix profile store passphrase: ")
-                .await
-            {
-                Ok(Some(passphrase)) => passphrase,
-                Ok(None) => return Err(error),
-                Err(event) if event.code == "INTERRUPTED" => return Err(interrupted_ipc_error()),
-                Err(_) => return Err(error),
-            };
-            client.call(IpcRequest::Unlock { passphrase }).await?;
-            client.call(request).await
+            let passphrase =
+                match prompt_passphrase_signal("Matrix profile store passphrase: ", cancel).await {
+                    Ok(Some(passphrase)) => passphrase,
+                    Ok(None) => return Err(error),
+                    Err(event) if event.code == "INTERRUPTED" => {
+                        return Err(interrupted_ipc_error());
+                    }
+                    Err(_) => return Err(error),
+                };
+            call_or_interrupt(client, IpcRequest::Unlock { passphrase }, cancel).await?;
+            call_or_interrupt(client, request, cancel).await
         }
         other => other,
     }
@@ -670,9 +750,12 @@ fn interrupted_ipc_error() -> mxcat_runtime::IpcError {
     error
 }
 
-async fn prompt_passphrase_signal(prompt: &str) -> Result<Option<SecretText>, ErrorEvent> {
+async fn prompt_passphrase_signal(
+    prompt: &str,
+    cancel: &CancellationToken,
+) -> Result<Option<SecretText>, ErrorEvent> {
     let prompt = prompt.to_owned();
-    match client::run_prompt_with_signals(move |cancel| {
+    match client::run_prompt_with_cancel(cancel.clone(), move |cancel| {
         client::prompt_passphrase_blocking(&prompt, &cancel)
     })
     .await
@@ -688,8 +771,12 @@ async fn prompt_passphrase_signal(prompt: &str) -> Result<Option<SecretText>, Er
     }
 }
 
-async fn acquire_tty_code(prompt: String, timeout: Duration) -> Result<SecretText, ErrorEvent> {
-    let result = client::run_prompt_with_signals(move |cancel| {
+async fn acquire_tty_code(
+    prompt: String,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<SecretText, ErrorEvent> {
+    let result = client::run_prompt_with_cancel(cancel.clone(), move |cancel| {
         totp::prompt_totp_code_tty_blocking(&prompt, timeout, &cancel)
     })
     .await
@@ -703,8 +790,11 @@ async fn acquire_tty_code(prompt: String, timeout: Duration) -> Result<SecretTex
     }
 }
 
-async fn prompt_required_passphrase(prompt: &str) -> Result<SecretText, ErrorEvent> {
-    match prompt_passphrase_signal(prompt).await? {
+async fn prompt_required_passphrase(
+    prompt: &str,
+    cancel: &CancellationToken,
+) -> Result<SecretText, ErrorEvent> {
+    match prompt_passphrase_signal(prompt, cancel).await? {
         Some(passphrase) if !passphrase.is_empty() => Ok(passphrase),
         _ => Err(ErrorEvent::new(
             totp::AUTH_INPUT_REQUIRED,
@@ -725,9 +815,9 @@ enum AdminReauth {
 async fn resolve_admin_reauth(
     client: &mut IpcClient,
     require_user_presence: bool,
+    cancel: &CancellationToken,
 ) -> Result<AdminReauth, ErrorEvent> {
-    let result = client
-        .call(IpcRequest::TotpList)
+    let result = call_or_interrupt(client, IpcRequest::TotpList, cancel)
         .await
         .map_err(|error| render::error_event_from_ipc(&error))?;
     let IpcResult::TotpList { backend, .. } = result else {
@@ -746,9 +836,11 @@ async fn resolve_admin_reauth(
         )),
         "keyring" => Ok(AdminReauth::Keyring),
         "passphrase" => {
-            let passphrase =
-                prompt_required_passphrase("Vault passphrase for local TOTP administration: ")
-                    .await?;
+            let passphrase = prompt_required_passphrase(
+                "Vault passphrase for local TOTP administration: ",
+                cancel,
+            )
+            .await?;
             Ok(AdminReauth::Passphrase(passphrase))
         }
         _ => Err(ErrorEvent::new(
@@ -762,20 +854,25 @@ async fn call_admin<F>(
     client: &mut IpcClient,
     reauth: &AdminReauth,
     build: F,
+    cancel: &CancellationToken,
 ) -> Result<IpcResult, mxcat_runtime::IpcError>
 where
     F: Fn(Option<&SecretText>) -> IpcRequest,
 {
     match reauth {
         AdminReauth::Passphrase(passphrase) => {
-            call_with_admin_unlock(client, passphrase, |reauth| build(Some(reauth))).await
+            call_with_admin_unlock(client, passphrase, |reauth| build(Some(reauth)), cancel).await
         }
-        AdminReauth::Keyring => client.call(build(None)).await,
+        AdminReauth::Keyring => call_or_interrupt(client, build(None), cancel).await,
     }
 }
 
-async fn prompt_required_confirmation(prompt: &str, unchanged: &str) -> Result<(), ErrorEvent> {
-    let result = client::prompt_local_confirmation_async(prompt)
+async fn prompt_required_confirmation(
+    prompt: &str,
+    unchanged: &str,
+    cancel: &CancellationToken,
+) -> Result<(), ErrorEvent> {
+    let result = client::prompt_local_confirmation_async(prompt, cancel.clone())
         .await
         .map_err(|client::PromptInterrupted| {
             interrupted_event("interrupted; local confirmation was cancelled")
@@ -818,6 +915,7 @@ async fn finish_enrollment_flow(
     rotate: bool,
     warning: Option<String>,
     output: &Output,
+    cancel: &CancellationToken,
 ) -> i32 {
     let started = IpcResult::TotpEnrollmentStarted {
         enrollment_id: enrollment_id.clone(),
@@ -844,14 +942,21 @@ async fn finish_enrollment_flow(
         return write_stderr_error(output, &event);
     }
 
-    let qr = match client
-        .call_with_private(IpcRequest::TotpEnrollmentQr {
+    let qr = match with_cancel(
+        client.call_with_private(IpcRequest::TotpEnrollmentQr {
             enrollment_id: enrollment_id.clone(),
             nonce: nonce.clone(),
-        })
-        .await
+        }),
+        cancel,
+    )
+    .await
     {
-        Ok((result, private)) => {
+        None => {
+            cancel_pending_enrollment(client, enrollment_id, nonce).await;
+            let event = interrupted_event("interrupted; TOTP enrollment was cancelled");
+            return write_stderr_error(output, &event);
+        }
+        Some(Ok((result, private))) => {
             match totp::validate_private_enrollment_qr(result, private, &enrollment_id) {
                 Ok(private) => private,
                 Err(message) => {
@@ -861,7 +966,7 @@ async fn finish_enrollment_flow(
                 }
             }
         }
-        Err(error) => {
+        Some(Err(error)) => {
             cancel_pending_enrollment(client, enrollment_id, nonce).await;
             let event = render::error_event_from_ipc(&error);
             return write_stderr_error(output, &event);
@@ -883,6 +988,7 @@ async fn finish_enrollment_flow(
     let code = match acquire_tty_code(
         format!("Authenticator code for {name} [input hidden]: "),
         timeout,
+        cancel,
     )
     .await
     {
@@ -906,7 +1012,7 @@ async fn finish_enrollment_flow(
             code,
         }
     };
-    match client.call(request).await {
+    match call_or_interrupt(client, request, cancel).await {
         Ok(result) => emit_outcome(output, render::render_ipc_result(result)),
         Err(error) => {
             cancel_pending_enrollment(client, enrollment_id, nonce).await;
@@ -916,7 +1022,12 @@ async fn finish_enrollment_flow(
     }
 }
 
-async fn run_totp_management(client: &mut IpcClient, action: TotpAction, output: &Output) -> i32 {
+async fn run_totp_management(
+    client: &mut IpcClient,
+    action: TotpAction,
+    output: &Output,
+    cancel: &CancellationToken,
+) -> i32 {
     match action {
         TotpAction::Init {
             name,
@@ -930,6 +1041,7 @@ async fn run_totp_management(client: &mut IpcClient, action: TotpAction, output:
                     issuer,
                     account,
                 },
+                cancel,
             )
             .await
             {
@@ -956,13 +1068,14 @@ async fn run_totp_management(client: &mut IpcClient, action: TotpAction, output:
                         false,
                         warning,
                         output,
+                        cancel,
                     )
                     .await
                 }
                 other => emit_outcome(output, render::render_ipc_result(other)),
             }
         }
-        TotpAction::List => match client.call(IpcRequest::TotpList).await {
+        TotpAction::List => match call_or_interrupt(client, IpcRequest::TotpList, cancel).await {
             Ok(result) => {
                 let warning = match &result {
                     IpcResult::TotpList {
@@ -991,13 +1104,14 @@ async fn run_totp_management(client: &mut IpcClient, action: TotpAction, output:
             let code = match acquire_tty_code(
                 format!("Authenticator code for {name} [input hidden]: "),
                 MANAGEMENT_CODE_TIMEOUT,
+                cancel,
             )
             .await
             {
                 Ok(code) => code,
                 Err(event) => return write_stderr_error(output, &event),
             };
-            match call_with_unlock(client, IpcRequest::TotpVerify { name, code }).await {
+            match call_with_unlock(client, IpcRequest::TotpVerify { name, code }, cancel).await {
                 Ok(result) => emit_outcome(output, render::render_ipc_result(result)),
                 Err(error) => {
                     let event = render::error_event_from_ipc(&error);
@@ -1011,7 +1125,7 @@ async fn run_totp_management(client: &mut IpcClient, action: TotpAction, output:
             account,
             recovery,
         } => {
-            let reauth = match resolve_admin_reauth(client, recovery).await {
+            let reauth = match resolve_admin_reauth(client, recovery, cancel).await {
                 Ok(reauth) => reauth,
                 Err(event) => return write_stderr_error(output, &event),
             };
@@ -1021,6 +1135,7 @@ async fn run_totp_management(client: &mut IpcClient, action: TotpAction, output:
                 match acquire_tty_code(
                     format!("Current authenticator code for {name} [input hidden]: "),
                     MANAGEMENT_CODE_TIMEOUT,
+                    cancel,
                 )
                 .await
                 {
@@ -1028,16 +1143,21 @@ async fn run_totp_management(client: &mut IpcClient, action: TotpAction, output:
                     Err(event) => return write_stderr_error(output, &event),
                 }
             };
-            let started = match call_admin(client, &reauth, |admin_reauth| {
-                totp::rotate_begin_request(
-                    &name,
-                    issuer.as_deref(),
-                    account.as_deref(),
-                    recovery,
-                    current_code.as_ref(),
-                    admin_reauth,
-                )
-            })
+            let started = match call_admin(
+                client,
+                &reauth,
+                |admin_reauth| {
+                    totp::rotate_begin_request(
+                        &name,
+                        issuer.as_deref(),
+                        account.as_deref(),
+                        recovery,
+                        current_code.as_ref(),
+                        admin_reauth,
+                    )
+                },
+                cancel,
+            )
             .await
             {
                 Ok(result) => result,
@@ -1063,6 +1183,7 @@ async fn run_totp_management(client: &mut IpcClient, action: TotpAction, output:
                         true,
                         warning,
                         output,
+                        cancel,
                     )
                     .await
                 }
@@ -1073,6 +1194,7 @@ async fn run_totp_management(client: &mut IpcClient, action: TotpAction, output:
             if let Err(event) = prompt_required_confirmation(
                 &format!("Remove TOTP profile {name}? [y/N] "),
                 "TOTP profile",
+                cancel,
             )
             .await
             {
@@ -1081,6 +1203,7 @@ async fn run_totp_management(client: &mut IpcClient, action: TotpAction, output:
             let code = match acquire_tty_code(
                 format!("Authenticator code for {name} [input hidden]: "),
                 MANAGEMENT_CODE_TIMEOUT,
+                cancel,
             )
             .await
             {
@@ -1094,6 +1217,7 @@ async fn run_totp_management(client: &mut IpcClient, action: TotpAction, output:
                     code,
                     confirmed: true,
                 },
+                cancel,
             )
             .await
             {
@@ -1105,15 +1229,20 @@ async fn run_totp_management(client: &mut IpcClient, action: TotpAction, output:
             }
         }
         TotpAction::Bind { service, factor } => {
-            let reauth = match resolve_admin_reauth(client, true).await {
+            let reauth = match resolve_admin_reauth(client, true, cancel).await {
                 Ok(reauth) => reauth,
                 Err(event) => return write_stderr_error(output, &event),
             };
-            match call_admin(client, &reauth, |admin_reauth| IpcRequest::TotpBind {
-                service: service.as_str().to_owned(),
-                factor: factor.clone(),
-                reauth: admin_reauth.map(|value| SecretText::new(value.expose().to_owned())),
-            })
+            match call_admin(
+                client,
+                &reauth,
+                |admin_reauth| IpcRequest::TotpBind {
+                    service: service.as_str().to_owned(),
+                    factor: factor.clone(),
+                    reauth: admin_reauth.map(|value| SecretText::new(value.expose().to_owned())),
+                },
+                cancel,
+            )
             .await
             {
                 Ok(result) => emit_outcome(output, render::render_ipc_result(result)),
@@ -1127,20 +1256,26 @@ async fn run_totp_management(client: &mut IpcClient, action: TotpAction, output:
             if let Err(event) = prompt_required_confirmation(
                 &format!("Unbind service {service} from its TOTP factor? [y/N] "),
                 "service binding",
+                cancel,
             )
             .await
             {
                 return write_stderr_error(output, &event);
             }
-            let reauth = match resolve_admin_reauth(client, true).await {
+            let reauth = match resolve_admin_reauth(client, true, cancel).await {
                 Ok(reauth) => reauth,
                 Err(event) => return write_stderr_error(output, &event),
             };
-            match call_admin(client, &reauth, |admin_reauth| IpcRequest::TotpUnbind {
-                service: service.as_str().to_owned(),
-                reauth: admin_reauth.map(|value| SecretText::new(value.expose().to_owned())),
-                confirmed: true,
-            })
+            match call_admin(
+                client,
+                &reauth,
+                |admin_reauth| IpcRequest::TotpUnbind {
+                    service: service.as_str().to_owned(),
+                    reauth: admin_reauth.map(|value| SecretText::new(value.expose().to_owned())),
+                    confirmed: true,
+                },
+                cancel,
+            )
             .await
             {
                 Ok(result) => emit_outcome(output, render::render_ipc_result(result)),
@@ -1153,9 +1288,12 @@ async fn run_totp_management(client: &mut IpcClient, action: TotpAction, output:
     }
 }
 
-async fn run_unlock(client: &mut IpcClient, output: &Output) -> i32 {
-    let passphrase = match prompt_passphrase_signal("Profile store and TOTP vault passphrase: ")
-        .await
+async fn run_unlock(client: &mut IpcClient, output: &Output, cancel: &CancellationToken) -> i32 {
+    let passphrase = match prompt_passphrase_signal(
+        "Profile store and TOTP vault passphrase: ",
+        cancel,
+    )
+    .await
     {
         Ok(Some(passphrase)) if !passphrase.is_empty() => passphrase,
         Ok(_) => {
@@ -1167,7 +1305,7 @@ async fn run_unlock(client: &mut IpcClient, output: &Output) -> i32 {
         }
         Err(event) => return write_stderr_error(output, &event),
     };
-    match client.call(IpcRequest::Unlock { passphrase }).await {
+    match call_or_interrupt(client, IpcRequest::Unlock { passphrase }, cancel).await {
         Ok(result) => emit_outcome(output, render::render_ipc_result(result)),
         Err(error) => {
             let event = render::error_event_from_ipc(&error);
@@ -1180,19 +1318,23 @@ async fn call_with_admin_unlock<F>(
     client: &mut IpcClient,
     admin_passphrase: &SecretText,
     build: F,
+    cancel: &CancellationToken,
 ) -> Result<IpcResult, mxcat_runtime::IpcError>
 where
     F: Fn(&SecretText) -> IpcRequest,
 {
-    match client.call(build(admin_passphrase)).await {
+    match call_or_interrupt(client, build(admin_passphrase), cancel).await {
         Err(error) if error.code == "STORE_LOCKED" => {
             let unlock_passphrase = SecretText::new(admin_passphrase.expose().to_owned());
-            client
-                .call(IpcRequest::Unlock {
+            call_or_interrupt(
+                client,
+                IpcRequest::Unlock {
                     passphrase: unlock_passphrase,
-                })
-                .await?;
-            client.call(build(admin_passphrase)).await
+                },
+                cancel,
+            )
+            .await?;
+            call_or_interrupt(client, build(admin_passphrase), cancel).await
         }
         other => other,
     }
@@ -1211,31 +1353,66 @@ fn emit_privacy_warning(output: &Output) -> Result<(), StdoutError> {
     emit_stdout(output, &text)
 }
 
+const LOGIN_CANCEL_TIMEOUT: Duration = Duration::from_secs(1);
+
+async fn login_cancel_bounded(client: &mut IpcClient, login_id: &str) -> bool {
+    matches!(
+        tokio::time::timeout(
+            LOGIN_CANCEL_TIMEOUT,
+            client.call(IpcRequest::LoginCancel {
+                login_id: login_id.to_owned(),
+            }),
+        )
+        .await,
+        Ok(Ok(IpcResult::LoginCancelled { .. }))
+    )
+}
+
+async fn login_cancel_bounded_fresh(paths: &ProfilePaths, login_id: &str) -> bool {
+    let result = tokio::time::timeout(LOGIN_CANCEL_TIMEOUT, async {
+        let mut cancel_client = IpcClient::connect(&paths.socket_path).await?;
+        cancel_client
+            .call(IpcRequest::LoginCancel {
+                login_id: login_id.to_owned(),
+            })
+            .await
+    })
+    .await;
+    matches!(result, Ok(Ok(IpcResult::LoginCancelled { .. })))
+}
+
+fn login_interrupted_status(output: &Output, acknowledged: bool) -> i32 {
+    let message = if acknowledged {
+        "login cancelled; no session was stored"
+    } else {
+        "login interrupted; login cancellation was not acknowledged"
+    };
+    let event = ErrorEvent::new("INTERRUPTED", message);
+    write_stderr_error(output, &event)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_login(
     client: &mut IpcClient,
+    paths: &ProfilePaths,
     user: String,
     homeserver: Option<String>,
     strict_isolation: bool,
     device_name: Option<String>,
     output: &Output,
+    cancel: &CancellationToken,
 ) -> i32 {
-    // Keep the foreground signal listener alive across the passphrase prompt
-    // and the Login IPC round trip. Tokio keeps its OS signal handler installed
-    // for the process lifetime, so any SIGINT/SIGTERM/SIGHUP arriving while no
-    // listener exists is dropped instead of terminating the process. Installing
-    // this before emitting the login start event also guarantees a signal sent
-    // in response to that event is observed by the polling loop below.
-    let mut signals = ForegroundSignals::install();
     if let Err(error) = emit_privacy_warning(output) {
         return error.into_status(output);
     }
-    let passphrase = match prompt_passphrase_signal("Matrix profile store passphrase: ").await {
-        Ok(passphrase) => passphrase,
-        Err(event) if event.code == "INTERRUPTED" => {
-            return write_stderr_error(output, &event);
-        }
-        Err(_) => None,
-    };
+    let passphrase =
+        match prompt_passphrase_signal("Matrix profile store passphrase: ", cancel).await {
+            Ok(passphrase) => passphrase,
+            Err(event) if event.code == "INTERRUPTED" => {
+                return write_stderr_error(output, &event);
+            }
+            Err(_) => None,
+        };
     let request = IpcRequest::Login {
         user,
         homeserver,
@@ -1243,16 +1420,42 @@ async fn run_login(
         strict_isolation,
         device_name,
     };
-    let result = match client.call(request).await {
-        Ok(result) => result,
-        Err(error) => {
+    let result = match with_cancel(client.call(request), cancel).await {
+        Some(Ok(result)) => result,
+        Some(Err(error)) => {
             let event = render::error_event_from_ipc(&error);
             return write_stderr_error(output, &event);
         }
+        None => {
+            // No login_id has been received yet. Returning drops the IPC
+            // connection; the daemon binds the pending flow to that connection
+            // and cancels it on disconnect.
+            let event = ErrorEvent::new(
+                "INTERRUPTED",
+                "login interrupted; pending login flow was closed",
+            );
+            return write_stderr_error(output, &event);
+        }
     };
-    let outcome = render::render_ipc_result(result.clone());
-    let status = emit_outcome(output, outcome);
+    let started_login_id = match &result {
+        IpcResult::LoginStarted {
+            login_id: Some(login_id),
+            ..
+        } => Some(login_id.clone()),
+        _ => None,
+    };
+    let (status, output_failed) =
+        emit_outcome_detailed(output, render::render_ipc_result(result.clone()));
+    if output_failed {
+        if let Some(login_id) = &started_login_id {
+            let _ = login_cancel_bounded(client, login_id).await;
+        }
+        return status;
+    }
     if status != 0 {
+        if let Some(login_id) = &started_login_id {
+            let _ = login_cancel_bounded(client, login_id).await;
+        }
         return status;
     }
     let IpcResult::LoginStarted {
@@ -1263,21 +1466,22 @@ async fn run_login(
         ..
     } = &result
     else {
+        if let Some(login_id) = &started_login_id {
+            let _ = login_cancel_bounded(client, login_id).await;
+        }
         return EXIT_SUCCESS;
     };
     let login_id = login_id.clone();
     let mut next_poll_ms = now_ms().saturating_add(interval_ms.unwrap_or(5_000));
     let mut expires_at_ms = expires_at_ms.unwrap_or_else(|| now_ms().saturating_add(600_000));
     loop {
+        if cancel.is_cancelled() {
+            let acknowledged = login_cancel_bounded(client, &login_id).await;
+            return login_interrupted_status(output, acknowledged);
+        }
         let now = now_ms();
         if now >= expires_at_ms {
-            let _ = tokio::time::timeout(
-                Duration::from_secs(1),
-                client.call(IpcRequest::LoginCancel {
-                    login_id: login_id.clone(),
-                }),
-            )
-            .await;
+            let _ = login_cancel_bounded(client, &login_id).await;
             let event = ErrorEvent::new("LOGIN_EXPIRED", "login expired before it was completed");
             return write_stderr_error(output, &event);
         }
@@ -1287,33 +1491,33 @@ async fn run_login(
             .min(expires_at_ms.saturating_sub(now).max(1));
         let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
         tokio::select! {
-            () = signals.recv() => {
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(1),
-                    client.call(IpcRequest::LoginCancel { login_id: login_id.clone() }),
-                ).await;
-                let event = ErrorEvent::new("INTERRUPTED", "login cancelled; no session was stored");
-                return write_stderr_error(output, &event);
+            biased;
+            () = cancel.cancelled() => {
+                let acknowledged = login_cancel_bounded(client, &login_id).await;
+                return login_interrupted_status(output, acknowledged);
             }
             _ = tokio::time::sleep_until(deadline) => {}
         }
         if now_ms() >= expires_at_ms {
-            let _ = tokio::time::timeout(
-                Duration::from_secs(1),
-                client.call(IpcRequest::LoginCancel {
-                    login_id: login_id.clone(),
-                }),
-            )
-            .await;
+            let _ = login_cancel_bounded(client, &login_id).await;
             let event = ErrorEvent::new("LOGIN_EXPIRED", "login expired before it was completed");
             return write_stderr_error(output, &event);
         }
-        match client
-            .call(IpcRequest::LoginPoll {
+        let poll_result = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                // The in-flight poll future is dropped, so the original
+                // connection is no longer synchronized. Cancel the known flow
+                // over a fresh bounded connection and let the original
+                // connection close trigger daemon disconnect cleanup too.
+                let acknowledged = login_cancel_bounded_fresh(paths, &login_id).await;
+                return login_interrupted_status(output, acknowledged);
+            }
+            result = client.call(IpcRequest::LoginPoll {
                 login_id: login_id.clone(),
-            })
-            .await
-        {
+            }) => result,
+        };
+        match poll_result {
             Ok(IpcResult::LoginPending {
                 next_poll_at_ms,
                 interval_ms,
@@ -1328,9 +1532,11 @@ async fn run_login(
                 return emit_outcome(output, render::render_ipc_result(result));
             }
             Ok(other) => {
+                let _ = login_cancel_bounded(client, &login_id).await;
                 return emit_outcome(output, render::render_ipc_result(other));
             }
             Err(error) => {
+                let _ = login_cancel_bounded(client, &login_id).await;
                 let event = render::error_event_from_ipc(&error);
                 return write_stderr_error(output, &event);
             }
@@ -1390,17 +1596,27 @@ fn emit_verify_waiting(output: &Output, state: &str) -> i32 {
     }
 }
 
-async fn run_verify(client: &mut IpcClient, device: String, output: &Output, quiet: bool) -> i32 {
+async fn run_verify(
+    client: &mut IpcClient,
+    device: String,
+    output: &Output,
+    quiet: bool,
+    cancel: &CancellationToken,
+) -> i32 {
     let start = match call_with_unlock(
         client,
         IpcRequest::Verify {
             device: device.clone(),
         },
+        cancel,
     )
     .await
     {
         Ok(result) => result,
         Err(error) => {
+            if error.code == "INTERRUPTED" {
+                return interrupted_verification(output);
+            }
             let event = render::error_event_from_ipc(&error);
             return write_stderr_error(output, &event);
         }
@@ -1418,25 +1634,28 @@ async fn run_verify(client: &mut IpcClient, device: String, output: &Output, qui
         other => return emit_outcome(output, render::render_ipc_result((*other).clone())),
     };
     let has_tty = client::controlling_tty_available();
-    let mut signals = ForegroundSignals::install();
     let mut prompted = false;
     loop {
-        let poll_result = tokio::select! {
-            () = signals.recv() => {
-                cancel_verification(client, &device).await;
-                return interrupted_verification(output);
-            }
-            result = call_with_unlock(
-                client,
-                IpcRequest::VerifyPoll {
-                    device: device.clone(),
-                    include_symbols: has_tty,
-                },
-            ) => result,
-        };
+        if cancel.is_cancelled() {
+            cancel_verification(client, &device).await;
+            return interrupted_verification(output);
+        }
+        let poll_result = call_with_unlock(
+            client,
+            IpcRequest::VerifyPoll {
+                device: device.clone(),
+                include_symbols: has_tty,
+            },
+            cancel,
+        )
+        .await;
         let poll = match poll_result {
             Ok(result) => result,
             Err(error) => {
+                if error.code == "INTERRUPTED" {
+                    cancel_verification(client, &device).await;
+                    return interrupted_verification(output);
+                }
                 let event = render::error_event_from_ipc(&error);
                 return write_stderr_error(output, &event);
             }
@@ -1484,37 +1703,13 @@ async fn run_verify(client: &mut IpcClient, device: String, output: &Output, qui
                     );
                     return write_stderr_error(output, &event);
                 };
-                let tty_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let tty_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let (prompt_tx, mut prompt_rx) = tokio::sync::oneshot::channel();
+                let answer = client::prompt_verify_confirmation(&preamble, cancel.clone()).await;
+                if cancel.is_cancelled()
+                    || matches!(&answer, Err(error) if error.kind() == io::ErrorKind::Interrupted)
                 {
-                    let preamble = preamble.clone();
-                    let cancel_flag = tty_cancel.clone();
-                    let done_flag = tty_done.clone();
-                    tokio::spawn(async move {
-                        let result =
-                            client::prompt_verify_confirmation(&preamble, cancel_flag).await;
-                        done_flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                        let _ = prompt_tx.send(result);
-                    });
+                    cancel_verification(client, &device).await;
+                    return interrupted_verification(output);
                 }
-                let answer = tokio::select! {
-                    result = &mut prompt_rx => match result {
-                        Ok(result) => result,
-                        Err(_) => Err(io::Error::other("confirmation prompt stopped")),
-                    },
-                    () = signals.recv() => {
-                        tty_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
-                        for _ in 0..20 {
-                            if tty_done.load(std::sync::atomic::Ordering::SeqCst) {
-                                break;
-                            }
-                            tokio::time::sleep(Duration::from_millis(10)).await;
-                        }
-                        cancel_verification(client, &device).await;
-                        return interrupted_verification(output);
-                    }
-                };
                 let confirm = match answer {
                     Ok(Some(answer)) => answer,
                     Ok(None) => {
@@ -1531,22 +1726,22 @@ async fn run_verify(client: &mut IpcClient, device: String, output: &Output, qui
                     }
                 };
                 prompted = true;
-                let response_result = tokio::select! {
-                    () = signals.recv() => {
-                        cancel_verification(client, &device).await;
-                        return interrupted_verification(output);
-                    }
-                    result = call_with_unlock(
-                        client,
-                        IpcRequest::VerifyRespond {
-                            device: device.clone(),
-                            confirm,
-                        },
-                    ) => result,
-                };
+                let response_result = call_with_unlock(
+                    client,
+                    IpcRequest::VerifyRespond {
+                        device: device.clone(),
+                        confirm,
+                    },
+                    cancel,
+                )
+                .await;
                 let response = match response_result {
                     Ok(result) => result,
                     Err(error) => {
+                        if error.code == "INTERRUPTED" {
+                            cancel_verification(client, &device).await;
+                            return interrupted_verification(output);
+                        }
                         let event = render::error_event_from_ipc(&error);
                         return write_stderr_error(output, &event);
                     }
@@ -1580,7 +1775,8 @@ async fn run_verify(client: &mut IpcClient, device: String, output: &Output, qui
             other => return emit_outcome(output, render::render_ipc_result(other)),
         }
         tokio::select! {
-            () = signals.recv() => {
+            biased;
+            () = cancel.cancelled() => {
                 cancel_verification(client, &device).await;
                 return interrupted_verification(output);
             }
@@ -1621,7 +1817,22 @@ fn set_network_consent(request: &mut IpcRequest, consent: bool) {
 pub async fn start_foreground_job<F, Fut>(
     client: &mut IpcClient,
     request: &mut IpcRequest,
+    confirm: F,
+) -> Result<mxcat_runtime::IpcResult, ErrorEvent>
+where
+    F: FnMut(mxcat_runtime::NetworkDisclosureInfo) -> Fut,
+    Fut: std::future::Future<Output = io::Result<Option<bool>>>,
+{
+    let signals = client::install_action_signals();
+    let cancel = signals.token();
+    start_foreground_job_with_cancel(client, request, confirm, &cancel).await
+}
+
+async fn start_foreground_job_with_cancel<F, Fut>(
+    client: &mut IpcClient,
+    request: &mut IpcRequest,
     mut confirm: F,
+    cancel: &CancellationToken,
 ) -> Result<mxcat_runtime::IpcResult, ErrorEvent>
 where
     F: FnMut(mxcat_runtime::NetworkDisclosureInfo) -> Fut,
@@ -1629,9 +1840,18 @@ where
 {
     let mut prompted = false;
     loop {
-        let result = call_with_unlock(client, request.clone())
+        if cancel.is_cancelled() {
+            return Err(interrupted_event("interrupted; no job was started"));
+        }
+        let result = call_with_unlock(client, request.clone(), cancel)
             .await
-            .map_err(|error| render::error_event_from_ipc(&error))?;
+            .map_err(|error| {
+                if error.code == "INTERRUPTED" {
+                    interrupted_event("interrupted; no job was started")
+                } else {
+                    render::error_event_from_ipc(&error)
+                }
+            })?;
         if let mxcat_runtime::IpcResult::NetworkDisclosureRequired { disclosure } = result {
             if prompted {
                 return Err(ErrorEvent::new(
@@ -1707,6 +1927,7 @@ async fn interrupt_foreground(
     write_stderr_error(output, &event)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_foreground(
     client: &mut IpcClient,
     mut request: IpcRequest,
@@ -1715,11 +1936,12 @@ async fn run_foreground(
     quiet: bool,
     verbose: u8,
     signaling: Option<&SignalingConfig>,
+    cancel: &CancellationToken,
 ) -> i32 {
     let accepted = if signaling.is_some() {
         // Local signaling jobs never prompt for Matrix store unlock or
         // STUN/TURN disclosure consent; host-only local ICE needs no consent.
-        match client.call(request.clone()).await {
+        match call_or_interrupt(client, request.clone(), cancel).await {
             Ok(result) => result,
             Err(error) => {
                 let event = render::error_event_from_ipc(&error);
@@ -1727,10 +1949,17 @@ async fn run_foreground(
             }
         }
     } else {
-        match start_foreground_job(client, &mut request, |disclosure| {
-            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            async move { client::prompt_network_disclosure(&disclosure.render_text(), cancel).await }
-        })
+        let disclosure_cancel = cancel.clone();
+        match start_foreground_job_with_cancel(
+            client,
+            &mut request,
+            |disclosure| {
+                let text = disclosure.render_text();
+                let prompt_cancel = disclosure_cancel.clone();
+                async move { client::prompt_network_disclosure(&text, prompt_cancel).await }
+            },
+            cancel,
+        )
         .await
         {
             Ok(result) => result,
@@ -1748,21 +1977,24 @@ async fn run_foreground(
     };
 
     let mut attached = false;
-    match client::attach(client, &job).await {
-        Ok(_) => attached = true,
-        Err(error) if error.code == "NOT_FOUND" => {}
-        Err(error) => {
+    match with_cancel(client::attach(client, &job), cancel).await {
+        Some(Ok(_)) => attached = true,
+        Some(Err(error)) if error.code == "NOT_FOUND" => {}
+        Some(Err(error)) => {
             let event = render::error_event_from_ipc(&error);
             return write_stderr_error(output, &event);
         }
+        None => {
+            return interrupt_foreground(client, &job, false, &kind, output).await;
+        }
     }
 
-    let mut signals = ForegroundSignals::install();
     let mut ready_seen = false;
     let mut lan_warning_seen = false;
     loop {
         let next = tokio::select! {
-            () = signals.recv() => {
+            biased;
+            () = cancel.cancelled() => {
                 return interrupt_foreground(client, &job, attached, &kind, output).await;
             }
             event = client.next_event() => event,
@@ -1785,13 +2017,19 @@ async fn run_foreground(
                     return error.into_status(output);
                 }
                 lan_warning_seen = true;
-                match client
-                    .call(IpcRequest::LanWarningAck { job: warning_job })
-                    .await
+                match call_or_interrupt(
+                    client,
+                    IpcRequest::LanWarningAck { job: warning_job },
+                    cancel,
+                )
+                .await
                 {
                     Ok(IpcResult::LanWarningAcked { .. }) => {}
                     Ok(other) => {
                         return emit_outcome(output, render::render_ipc_result(other));
+                    }
+                    Err(error) if error.code == "INTERRUPTED" => {
+                        return interrupt_foreground(client, &job, attached, &kind, output).await;
                     }
                     Err(error) => {
                         let event = render::error_event_from_ipc(&error);
@@ -1817,7 +2055,7 @@ async fn run_foreground(
                 let path = path.unwrap_or_else(|| "-".to_owned());
                 let local_fields = match signaling {
                     Some(config) => {
-                        Some(fetch_local_ready_fields(client, &event_job, config).await)
+                        Some(fetch_local_ready_fields(client, &event_job, config, cancel).await)
                     }
                     None => None,
                 };
@@ -1946,51 +2184,48 @@ async fn run_foreground(
                 }
                 let use_stdin = matches!(kind, ForegroundKind::Connect { totp_stdin: true });
                 let timeout = Duration::from_millis(remaining_ms.clamp(1, 60_000));
-                let cancel = Arc::new(AtomicBool::new(false));
                 let prompt_text = format!(
                     "Additional verification required for {service}\nAuthenticator code [input hidden]: "
                 );
-                let block_cancel = cancel.clone();
-                let mut handle = tokio::task::spawn_blocking(move || {
+                let answer = client::run_prompt_with_cancel(cancel.clone(), move |prompt_cancel| {
                     if use_stdin {
-                        totp::read_stdin_totp_blocking(timeout, &block_cancel).map(Some)
+                        totp::read_stdin_totp_blocking(timeout, &prompt_cancel).map(Some)
                     } else {
-                        totp::prompt_totp_code_tty_blocking(&prompt_text, timeout, &block_cancel)
+                        totp::prompt_totp_code_tty_blocking(&prompt_text, timeout, &prompt_cancel)
                     }
-                });
-                let answer = tokio::select! {
-                    result = &mut handle => result.map_err(|_| TotpInputError::Io).and_then(|result| result),
-                    () = signals.recv() => {
-                        cancel.store(true, Ordering::SeqCst);
-                        let _ = tokio::time::timeout(Duration::from_secs(1), &mut handle).await;
-                        return interrupt_foreground(client, &job, attached, &kind, output).await;
-                    }
-                };
+                })
+                .await;
                 let code = match answer {
-                    Ok(Some(code)) => code,
-                    Ok(None) => {
+                    Ok(Ok(Some(code))) => code,
+                    Ok(Ok(None)) => {
                         let event = input_error_event(TotpInputError::NoTerminal);
                         return write_stderr_error(output, &event);
                     }
-                    Err(TotpInputError::Canceled) => {
+                    Ok(Err(TotpInputError::Canceled)) | Err(client::PromptInterrupted) => {
                         return interrupt_foreground(client, &job, attached, &kind, output).await;
                     }
-                    Err(error) => {
+                    Ok(Err(error)) => {
                         let event = input_error_event(error);
                         return write_stderr_error(output, &event);
                     }
                 };
-                match client
-                    .call(IpcRequest::TotpRespond {
+                match call_or_interrupt(
+                    client,
+                    IpcRequest::TotpRespond {
                         job: challenge_job,
                         nonce,
                         code,
-                    })
-                    .await
+                    },
+                    cancel,
+                )
+                .await
                 {
                     Ok(IpcResult::TotpResponded { .. }) => {}
                     Ok(other) => {
                         return emit_outcome(output, render::render_ipc_result(other));
+                    }
+                    Err(error) if error.code == "INTERRUPTED" => {
+                        return interrupt_foreground(client, &job, attached, &kind, output).await;
                     }
                     Err(error) => {
                         let event = render::error_event_from_ipc(&error);
@@ -2032,61 +2267,6 @@ fn emit_warning_text(warning: &str, output: &Output) -> Result<(), StdoutError> 
     }
 }
 
-struct ForegroundSignals {
-    #[cfg(unix)]
-    interrupt: Option<tokio::signal::unix::Signal>,
-    #[cfg(unix)]
-    terminate: Option<tokio::signal::unix::Signal>,
-    #[cfg(unix)]
-    hangup: Option<tokio::signal::unix::Signal>,
-}
-
-impl ForegroundSignals {
-    fn install() -> Self {
-        #[cfg(unix)]
-        {
-            use tokio::signal::unix::{SignalKind, signal};
-            Self {
-                interrupt: signal(SignalKind::interrupt()).ok(),
-                terminate: signal(SignalKind::terminate()).ok(),
-                hangup: signal(SignalKind::hangup()).ok(),
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            Self {}
-        }
-    }
-
-    async fn recv(&mut self) {
-        #[cfg(unix)]
-        {
-            async fn wait(signal: &mut Option<tokio::signal::unix::Signal>) {
-                match signal {
-                    Some(signal) => {
-                        let _ = signal.recv().await;
-                    }
-                    None => std::future::pending::<()>().await,
-                }
-            }
-            let Self {
-                interrupt,
-                terminate,
-                hangup,
-            } = self;
-            tokio::select! {
-                () = wait(interrupt) => {}
-                () = wait(terminate) => {}
-                () = wait(hangup) => {}
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = tokio::signal::ctrl_c().await;
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LocalWireRole {
     Listen,
@@ -2098,12 +2278,16 @@ async fn fetch_local_ready_fields(
     client: &mut IpcClient,
     job: &str,
     config: &SignalingConfig,
+    cancel: &CancellationToken,
 ) -> LocalJobFields {
-    if let Ok(IpcResult::Status { jobs }) = client
-        .call(IpcRequest::Status {
+    if let Ok(IpcResult::Status { jobs }) = call_or_interrupt(
+        client,
+        IpcRequest::Status {
             job: Some(job.to_owned()),
-        })
-        .await
+        },
+        cancel,
+    )
+    .await
         && let Some(info) = jobs.into_iter().find(|info| info.job == job)
         && let Some(fields) = LocalJobFields::from_job_info(&info)
     {

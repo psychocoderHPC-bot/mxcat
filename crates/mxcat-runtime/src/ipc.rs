@@ -3162,6 +3162,16 @@ pub trait IpcConnectionHandler: Send + Sync + 'static {
         frame: RequestFrame,
     ) -> HandlerFuture<'a>;
 
+    /// Called after a response frame has been written to the client. Default
+    /// is a no-op.
+    fn response_delivered<'a>(
+        &'a self,
+        _ctx: &'a ConnectionContext,
+        _response: &'a IpcResponse,
+    ) -> DisconnectFuture<'a> {
+        Box::pin(async {})
+    }
+
     /// Called once when the connection ends. Default is a no-op.
     fn on_disconnect<'a>(&'a self, _ctx: &'a ConnectionContext) -> DisconnectFuture<'a> {
         Box::pin(async {})
@@ -3686,6 +3696,7 @@ async fn serve_connection_inner<H: IpcConnectionHandler>(
         if write_serialized(&mut writer, &response).await.is_err() {
             break;
         }
+        handler.response_delivered(&ctx, &response.response).await;
     }
     ctx.disconnect.cancel();
     handler.on_disconnect(&ctx).await;
