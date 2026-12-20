@@ -1273,7 +1273,7 @@ pub struct SessionMachine {
     attempts: BTreeMap<AttemptId, PendingAttempt>,
     next_job_seq: u64,
     next_attempt_seq: u64,
-    request_id_prefix: [u8; 8],
+    request_namespace: [u8; 16],
     next_request_seq: u64,
     next_session_seq: u64,
     next_nonce_seq: u64,
@@ -1295,7 +1295,7 @@ impl Default for SessionMachine {
             attempts: BTreeMap::new(),
             next_job_seq: 0,
             next_attempt_seq: 0,
-            request_id_prefix: request_id_prefix([0_u8; 16]),
+            request_namespace: [0_u8; 16],
             next_request_seq: 0,
             next_session_seq: 0,
             next_nonce_seq: 0,
@@ -1312,26 +1312,29 @@ impl SessionMachine {
     }
 
     /// Create an empty machine whose locally generated request and session IDs
-    /// start from an independent 128-bit namespace. The listener deduplicates
-    /// live reservations by request ID, so concurrent connector processes must
-    /// not start from the same deterministic sequence, and separately seeded
-    /// listener processes must not reuse the same first session identifier.
+    /// are derived from an independent 128-bit namespace. Request identifiers
+    /// mix the full namespace, a domain tag and a checked sequence counter into
+    /// 128 bits. The listener deduplicates live reservations by request ID, so
+    /// concurrent connector processes must not use the same namespace, and
+    /// separately seeded listener processes must not reuse the same first
+    /// session identifier.
     pub fn with_request_namespace(namespace: [u8; 16]) -> Self {
         Self {
-            request_id_prefix: request_id_prefix(namespace),
+            request_namespace: namespace,
             session_id_prefix: session_id_prefix(namespace, None),
             ..Self::default()
         }
     }
 
     /// Create an empty machine with independent request, session and
-    /// listener-instance namespaces. Every fresh listener generation starts
-    /// from `initial_listener_generation`, so two processes handling the same
+    /// listener-instance namespaces. Request identifiers mix the full 128-bit
+    /// namespace, and every fresh listener generation starts from
+    /// `initial_listener_generation`, so two processes handling the same
     /// service name do not reuse a stale instance identifier after restart or
     /// collide on their first generated session identifier.
     pub fn with_seeds(namespace: [u8; 16], initial_listener_generation: Generation) -> Self {
         Self {
-            request_id_prefix: request_id_prefix(namespace),
+            request_namespace: namespace,
             initial_listener_generation,
             session_id_prefix: session_id_prefix(
                 namespace,
@@ -3324,13 +3327,18 @@ impl SessionMachine {
         challenge_id: Option<ChallengeId>,
         decision: AuthorizerDecision,
     ) -> Vec<Effect> {
+        let mut capability_guard = GrantedCapabilityGuard::new(&decision);
+        if let AuthorizerDecision::Granted(capability) = &decision
+            && self.capability_is_stored_active(capability)
+        {
+            capability_guard.disarm();
+        }
         let Some(admission) = self.admissions.get(&session_id) else {
             return Vec::new();
         };
         if admission.generation != generation || admission.state != AdmissionState::Authorizing {
             return Vec::new();
         }
-        let mut capability_guard = GrantedCapabilityGuard::new(&decision);
         let service = admission.service.clone();
         let required_method = admission.required_method.clone();
         let pending_challenge = admission.challenge.clone();
@@ -3891,6 +3899,17 @@ impl SessionMachine {
             .is_some_and(|record| record.generation == generation)
     }
 
+    fn capability_is_stored_active(&self, capability: &AuthorizedSession) -> bool {
+        self.admissions.values().any(|admission| {
+            admission.state == AdmissionState::Active
+                && admission.authorization.as_ref().is_some_and(|stored| {
+                    stored.is_live()
+                        && stored.session_id() == capability.session_id()
+                        && stored.generation() == capability.generation()
+                })
+        })
+    }
+
     fn next_ping_nonce(&mut self) -> Result<PingNonce, CoreError> {
         let next = self
             .next_nonce_seq
@@ -3952,10 +3971,10 @@ impl SessionMachine {
             .checked_add(1)
             .ok_or_else(|| CoreError::invalid_spec("request identifier sequence overflow"))?;
         self.next_request_seq = next;
-        let mut bytes = [0_u8; 16];
-        bytes[..8].copy_from_slice(&self.request_id_prefix);
-        bytes[8..].copy_from_slice(&next.to_be_bytes());
-        Ok(RequestId::from_bytes(bytes))
+        Ok(RequestId::from_bytes(request_id_bytes(
+            self.request_namespace,
+            next,
+        )))
     }
 }
 
@@ -4072,8 +4091,13 @@ fn namespace_mix(namespace: [u8; 16], domain: &[u8], generation: Option<u64>) ->
     hash.to_be_bytes()
 }
 
-fn request_id_prefix(namespace: [u8; 16]) -> [u8; 8] {
-    namespace_mix(namespace, b"mxcat-request-id-v1", None)
+fn request_id_bytes(namespace: [u8; 16], sequence: u64) -> [u8; 16] {
+    let high = namespace_mix(namespace, b"mxcat-request-id-v1-high", Some(sequence));
+    let low = namespace_mix(namespace, b"mxcat-request-id-v1-low", Some(sequence));
+    let mut bytes = [0_u8; 16];
+    bytes[..8].copy_from_slice(&high);
+    bytes[8..].copy_from_slice(&low);
+    bytes
 }
 
 fn session_id_prefix(namespace: [u8; 16], initial_listener_generation: Option<u64>) -> [u8; 7] {
@@ -4172,20 +4196,50 @@ mod tests {
         }
     }
 
+    fn test_peer() -> VerifiedPeer {
+        VerifiedPeer::trusted(
+            DeviceId::new("PEER").expect("valid device"),
+            "fp-peer".to_owned(),
+        )
+        .expect("trusted peer")
+    }
+
+    fn discovered_attempt(machine: &mut SessionMachine, peer: &VerifiedPeer) -> RequestId {
+        let discover_request = connect_request(machine, "svc");
+        let offer = DiscoveryOffer::new(
+            ServiceName::new("svc").expect("valid service name"),
+            discover_request,
+            Generation::new(1).expect("nonzero generation"),
+            peer.clone(),
+            Port::new(8080).expect("valid port"),
+            Mode::Exclusive,
+            true,
+        );
+        let accepted = machine.step(
+            Tick::from_millis(500),
+            Input::Event(Event::DiscoveryOffer { offer }),
+        );
+        assert!(accepted.is_empty());
+        let effects = machine.step(Tick::from_millis(1_000), Input::Timer(TimerTick::Tick));
+        effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::SendReserve { request_id, .. } => Some(request_id.clone()),
+                _ => None,
+            })
+            .expect("SendReserve effect")
+    }
+
     #[test]
     fn request_id_overflow_fails_single_offer_discovery_once() {
         let mut machine = SessionMachine::new();
         let request_id = connect_request(&mut machine, "svc");
         let service = ServiceName::new("svc").expect("valid service name");
         let generation = Generation::new(1).expect("nonzero generation");
-        let peer = VerifiedPeer::trusted(
-            DeviceId::new("PEER").expect("valid device"),
-            "fp-peer".to_owned(),
-        )
-        .expect("trusted peer");
+        let peer = test_peer();
         let offer = DiscoveryOffer::new(
             service,
-            request_id.clone(),
+            request_id,
             generation,
             peer,
             Port::new(8080).expect("valid port"),
@@ -4228,6 +4282,74 @@ mod tests {
         ));
         assert!(machine.attempts().is_empty());
         let repeated = machine.step(Tick::from_millis(2_000), Input::Timer(TimerTick::Tick));
+        assert!(repeated.is_empty());
+    }
+
+    #[test]
+    fn request_id_overflow_fails_stale_instance_rediscovery_once() {
+        let mut machine = SessionMachine::new();
+        let peer = test_peer();
+        let reserve_request = discovered_attempt(&mut machine, &peer);
+        machine.next_request_seq = u64::MAX;
+
+        let effects = machine.step(
+            Tick::from_millis(1_100),
+            Input::Event(Event::ReserveRefused {
+                service: ServiceName::new("svc").expect("valid service name"),
+                request_id: reserve_request,
+                generation: Generation::new(2).expect("nonzero generation"),
+                peer,
+                reason: ReserveRefusal::StaleInstance,
+                retry_after: None,
+            }),
+        );
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::ConnectFailed {
+                code: ErrorCode::InvalidSpec,
+                ..
+            }]
+        ));
+        assert!(machine.attempts().is_empty());
+        let repeated = machine.step(Tick::from_millis(1_200), Input::Timer(TimerTick::Tick));
+        assert!(repeated.is_empty());
+    }
+
+    #[test]
+    fn request_id_overflow_fails_busy_wait_retry_once() {
+        let mut machine = SessionMachine::new();
+        let peer = test_peer();
+        let reserve_request = discovered_attempt(&mut machine, &peer);
+        let waiting = machine.step(
+            Tick::from_millis(1_100),
+            Input::Event(Event::ReserveRefused {
+                service: ServiceName::new("svc").expect("valid service name"),
+                request_id: reserve_request,
+                generation: Generation::new(1).expect("nonzero generation"),
+                peer,
+                reason: ReserveRefusal::Busy,
+                retry_after: None,
+            }),
+        );
+        let retry_at = waiting
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::WaitBusy { retry_at, .. } => Some(*retry_at),
+                _ => None,
+            })
+            .expect("WaitBusy effect");
+        machine.next_request_seq = u64::MAX;
+
+        let effects = machine.step(retry_at, Input::Timer(TimerTick::Tick));
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::ConnectFailed {
+                code: ErrorCode::InvalidSpec,
+                ..
+            }]
+        ));
+        assert!(machine.attempts().is_empty());
+        let repeated = machine.step(retry_at, Input::Timer(TimerTick::Tick));
         assert!(repeated.is_empty());
     }
 }

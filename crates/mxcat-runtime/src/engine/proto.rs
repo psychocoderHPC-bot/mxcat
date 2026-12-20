@@ -55,7 +55,7 @@ pub fn random_hex_16() -> Result<String, EngineError> {
     Ok(hex::encode(bytes))
 }
 
-/// Generate a fresh 128-bit namespace for locally generated request IDs.
+/// Generate a fresh 128-bit namespace mixed into locally generated request IDs.
 pub fn random_request_namespace() -> Result<[u8; 16], EngineError> {
     let mut bytes = [0u8; 16];
     OsRandom
