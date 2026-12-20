@@ -2380,8 +2380,6 @@ mod feature_on {
         let pty = nix::pty::openpty(Some(&winsize), None).expect("openpty");
         let master = pty.master;
         let slave = pty.slave;
-        let (read_fd, write_fd) = nix::unistd::pipe().expect("pipe");
-        drop(read_fd);
         let mut command = Command::new(mxcat_bin());
         env.configure_command(&mut command);
         command.env(
@@ -2390,7 +2388,7 @@ mod feature_on {
         );
         command.args(args);
         command.stdin(Stdio::from(slave.try_clone().expect("clone slave")));
-        command.stdout(Stdio::from(write_fd));
+        command.stdout(broken_stdout_stdio());
         command.stderr(Stdio::from(slave));
         unsafe {
             command.pre_exec(|| {

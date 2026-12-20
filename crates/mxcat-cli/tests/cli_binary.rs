@@ -1530,14 +1530,12 @@ fn stdout_broken_pipe_exits_cleanly_without_error_event() {
     let rt = build_rt();
     let daemon = start_mock_daemon(&rt, &env, "default");
     let run_broken_pipe = |args: &[&str]| -> ProcessOutput {
-        let (read_end, write_end) = nix::unistd::pipe().expect("pipe");
-        drop(read_end);
         let mut command = Command::new(mxcat_bin());
         env.configure_command(&mut command);
         command
             .args(args)
             .stdin(Stdio::null())
-            .stdout(Stdio::from(write_end))
+            .stdout(broken_stdout_stdio())
             .stderr(Stdio::piped());
         command
             .spawn()
