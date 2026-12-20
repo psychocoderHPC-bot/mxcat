@@ -5,7 +5,7 @@
 # Self-contained documentation checks for the mxcat repository:
 # - local Markdown link and heading-anchor validation
 # - SPDX metadata on documentation, examples, and scripts
-# - README quick-start command presence in the first 40 lines
+# - README quick-start command presence in the first 50 lines
 # - CLI verb checks against the v1 command contract in fenced code blocks
 # - optional cross-check of key README commands against the design document
 # - rejection of draft markers and unverified release-claim markers
@@ -198,24 +198,29 @@ for path in markdown_files:
 readme_path = root / "README.md"
 if readme_path.is_file():
     readme = readme_path.read_text(encoding="utf-8")
-    first_40 = "\n".join(readme.splitlines()[:40])
-    first_40_requirements = {
+    first_50 = "\n".join(readme.splitlines()[:50])
+    first_50_requirements = {
         "clone command": "git clone",
         "release build command": "cargo build --release --locked -p mxcat-cli --bin mxcat",
         "release binary invocation": "./target/release/mxcat",
-        "login command": "login --user",
-        "devices command": "mxcat devices",
-        "trust command": "trust --device",
-        "listen command": "listen foo -p 4096",
-        "connect command": "connect foo -p 8080",
+        "login command": "--profile terok login --user",
+        "verify command": "--profile terok verify --device ELEMENT_DEVICE_ID",
+        "devices command": "--profile terok devices",
+        "trust command": "--profile terok trust --device",
+        "Direction A listen command": "--profile terok listen web --target 127.0.0.1:8080 --turn matrix",
+        "Direction A connect command": "--profile remote connect web --bind 127.0.0.1:18080 --turn matrix",
+        "Direction B listen command": "--profile remote listen ssh --target 127.0.0.1:22 --turn matrix",
+        "Direction B connect command": "--profile terok connect ssh --bind 127.0.0.1:18022 --turn matrix",
     }
-    for label, snippet in first_40_requirements.items():
-        if snippet not in first_40:
-            fail(f"README.md: first 40 lines missing {label}: {snippet!r}")
+    for label, snippet in first_50_requirements.items():
+        if snippet not in first_50:
+            fail(f"README.md: first 50 lines missing {label}: {snippet!r}")
     readme_requirements = {
         "login command": "login --user",
-        "devices command": "mxcat devices",
+        "verify command": "verify --device ELEMENT_DEVICE_ID",
+        "devices command": "devices",
         "trust command": "trust --device",
+        "Matrix relay flag": "--turn matrix",
         "CLI reference link": "docs/cli.md",
         "local HTTP fixture": "examples/local-http-demo.sh",
         "license identifier": "MPL-2.0",
