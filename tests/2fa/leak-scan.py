@@ -23,6 +23,56 @@ from typing import Any
 from common import REPO, VECTORS, load_json, otpauth_uri, seed_base32, write_json
 
 MAX_SCAN_BYTES = 16 * 1024 * 1024
+QR_BLOCK_CHARS = {"█", "▀", "▄"}
+QR_LINE_CHARS = QR_BLOCK_CHARS | {" "}
+QR_FIXTURE = Path(__file__).resolve().parent / "qr-terminal-renderer-fixture.json"
+
+
+def load_qr_fixture() -> str:
+    if not QR_FIXTURE.is_file():
+        return ""
+    data = load_json(QR_FIXTURE)
+    lines = data.get("lines") if isinstance(data, dict) else None
+    if not isinstance(lines, list) or not all(isinstance(line, str) for line in lines):
+        return ""
+    return "\n".join(lines)
+
+
+def has_qr_terminal_render(data: bytes) -> bool:
+    """Detect a terminal QR block matrix, including Dense1x2 light spaces.
+
+    A real renderer line consists only of block glyphs and spaces, spans at
+    least a minimal QR width, has meaningful block density with quiet-zone or
+    light-module spaces, and repeats as a rectangular multi-row block.
+    """
+    run_width: int | None = None
+    run_length = 0
+    for raw_line in data.splitlines():
+        try:
+            line = raw_line.decode("utf-8")
+        except UnicodeDecodeError:
+            run_width = None
+            run_length = 0
+            continue
+        if not line or any(char not in QR_LINE_CHARS for char in line):
+            run_width = None
+            run_length = 0
+            continue
+        blocks = sum(char in QR_BLOCK_CHARS for char in line)
+        spaces = len(line) - blocks
+        width = len(line)
+        if width < 21 or blocks < 10 or spaces < 2 or blocks * 4 < width:
+            run_width = None
+            run_length = 0
+            continue
+        if run_width is None or width != run_width:
+            run_width = width
+            run_length = 1
+        else:
+            run_length += 1
+        if run_length >= 8:
+            return True
+    return False
 
 
 def build_markers(vectors: dict[str, Any]) -> dict[str, Any]:
@@ -50,10 +100,6 @@ def build_markers(vectors: dict[str, Any]) -> dict[str, Any]:
         ),
         "uri_scheme_regex": re.compile(rb"otpauth://(?:totp|hotp)/", re.IGNORECASE),
         "secret_assignment_regex": re.compile(rb"secret=[A-Z2-7]{16,}"),
-        "qr_block_regex": re.compile(
-            rb"(?:\xe2\x96\x88|\xe2\x96\x80|\xe2\x96\x84){8,}",
-            re.MULTILINE,
-        ),
         "private_key_regex": re.compile(rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
     }
 
@@ -74,7 +120,7 @@ def categories_at(data: bytes, markers: dict[str, Any]) -> set[str]:
         found.add("uri_scheme")
     if markers["secret_assignment_regex"].search(data):
         found.add("secret_assignment")
-    if markers["qr_block_regex"].search(data):
+    if has_qr_terminal_render(data):
         found.add("qr_blocks")
     if markers["private_key_regex"].search(data):
         found.add("private_key_header")
@@ -218,10 +264,40 @@ def self_test(markers: dict[str, Any], vectors: dict[str, Any], root: Path) -> t
         (leaky / "history" / "shell.txt").write_text(
             "secret=" + seed_base32(vectors) + "\n", encoding="utf-8"
         )
-        (leaky / "logs" / "qr.txt").write_text("█▀▄" * 8 + "\n", encoding="utf-8")
+        qr_fixture_text = load_qr_fixture()
+        (leaky / "logs" / "qr.txt").write_text(qr_fixture_text, encoding="utf-8")
         (leaky / "logs" / "key.txt").write_text("-----BEGIN PRIVATE KEY-----\n", encoding="utf-8")
         (leaky / "status" / "qr.png").write_bytes(b"not-a-real-image")
+        findings.append(
+            {
+                "case": "qr-renderer-fixture",
+                "status": "PASS"
+                if qr_fixture_text and has_qr_terminal_render(qr_fixture_text.encode("utf-8"))
+                else "FAIL",
+                "reason": "committed fixture must be actual terminal QR renderer output detected by structure",
+            }
+        )
         leaky_findings, _ = scan_directory(leaky, markers)
+        normal_docs = base / "normal-docs"
+        normal_docs.mkdir(mode=0o700)
+        (normal_docs / "guide.md").write_text(
+            "# Guide\n\nRun `mxcat --help` for options.\n"
+            "Table:\n┌────────┬────────┐\n│ status │ result │\n└────────┴────────┘\n"
+            "Progress bar illustration: ████████████ done.\n",
+            encoding="utf-8",
+        )
+        normal_findings, _ = scan_directory(normal_docs, markers)
+        normal_qr = [
+            item for item in normal_findings if item["category"] == "qr_blocks"
+        ]
+        findings.append(
+            {
+                "case": "qr-normal-docs-negative",
+                "status": "PASS" if not normal_qr else "FAIL",
+                "qr_findings": len(normal_qr),
+                "reason": "normal docs with decorative block glyphs must not trigger qr_blocks",
+            }
+        )
         detected = {item["category"] for item in leaky_findings}
         expected = {
             "seed_ascii",

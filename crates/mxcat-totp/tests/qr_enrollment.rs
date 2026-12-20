@@ -146,3 +146,46 @@ fn terminal_qr_write_to_matches_text() {
     qr.write_to(&mut output).expect("write QR");
     assert_eq!(output, qr.as_str().as_bytes());
 }
+
+#[test]
+fn terminal_qr_renderer_matches_leak_scanner_fixture() {
+    let seed = TotpSeed::from_bytes(TEST_SEED);
+    let qr = seed
+        .enrollment_terminal_qr("mxcat", "WORK-opencode")
+        .expect("QR");
+    let fixture_json: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tests/2fa/qr-terminal-renderer-fixture.json"
+    ))
+    .expect("fixture JSON");
+    let lines: Vec<&str> = fixture_json["lines"]
+        .as_array()
+        .expect("fixture lines array")
+        .iter()
+        .map(|line| line.as_str().expect("fixture line string"))
+        .collect();
+    let fixture = lines.join("\n");
+    assert_eq!(
+        qr.as_str(),
+        fixture,
+        "leak-scanner fixture must match actual Dense1x2 renderer output"
+    );
+    assert!(lines.len() >= 8, "fixture has multiple QR rows");
+    assert!(
+        lines
+            .iter()
+            .all(|line| { line.chars().all(|ch| matches!(ch, ' ' | '█' | '▀' | '▄')) }),
+        "QR rows contain only block glyphs and light spaces"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains(' ') && line.contains('█')),
+        "renderer uses spaces for light modules"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains('▀') || line.contains('▄')),
+        "Dense1x2 uses half-block glyphs"
+    );
+}

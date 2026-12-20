@@ -627,7 +627,7 @@ jobs:
           python3 tests/2fa/features.py --check-default-off \
             --github-output "$GITHUB_OUTPUT" \
             --out "$RUNNER_TEMP/2fa-artifacts/features.json"
-          python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); print("2FA features:", {k: d[k] for k in ("totp_v1_present", "totp_v1_default_on", "device_v1_default", "local_signaling_cli", "mxcat_totp_keyring_feature")})' \
+          python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); print("2FA features:", {k: d[k] for k in ("totp_v1_present", "totp_v1_default_on", "device_v1_default", "local_signaling_cli", "local_signaling_default_on", "mxcat_totp_keyring_feature")})' \
             "$RUNNER_TEMP/2fa-artifacts/features.json" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Check Android metadata gating for keyring Linux dependencies
         run: |
@@ -764,6 +764,22 @@ jobs:
             --out "$RUNNER_TEMP/2fa-artifacts/matrix-on-skipped.json"
           python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); print("TOTP v1 feature-on matrix (feature absent):", d["summary"])' \
             "$RUNNER_TEMP/2fa-artifacts/matrix-on-skipped.json" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Scan sanitized feature-on artifacts and assert matrix evidence
+        if: always()
+        run: |
+          if [ ! -d "$RUNNER_TEMP/2fa-artifacts" ]; then
+            echo "::error title=Missing feature-on artifact directory::no 2FA feature-on artifacts exist"
+            exit 1
+          fi
+          if [ ! -f "$RUNNER_TEMP/2fa-artifacts/matrix-on.json" ] && [ ! -f "$RUNNER_TEMP/2fa-artifacts/matrix-on-skipped.json" ]; then
+            echo "::error title=Missing feature-on matrix artifact::no matrix-on artifact exists to leak-scan"
+            exit 1
+          fi
+          python3 tests/2fa/leak-scan.py \
+            --dir "$RUNNER_TEMP/2fa-artifacts" \
+            --out "$RUNNER_TEMP/2fa-artifact-leak-scan.json"
+          python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); assert d.get("status") == "PASS" and d.get("scanned_files", 0) >= 1, d; print("TOTP v1 feature-on artifact leak scan:", d["status"], "scanned", d["scanned_files"], "findings", d["findings_count"])' \
+            "$RUNNER_TEMP/2fa-artifact-leak-scan.json" | tee -a "$GITHUB_STEP_SUMMARY"
 
   totp-v1-gates:
     name: TOTP v1 MSRV, REUSE and cargo-deny gates
@@ -835,6 +851,7 @@ jobs:
           tests/2fa/provenance_selftest.py --out "$RUNNER_TEMP/2fa-artifacts/provenance-fixture.json"
           tests/2fa/cleanup_fixtures_selftest.py --out "$RUNNER_TEMP/2fa-artifacts/cleanup-fixture.json"
           tests/2fa/cli_surface_selftest.py --out "$RUNNER_TEMP/2fa-artifacts/cli-surface-fixture.json"
+          tests/2fa/features_selftest.py --out "$RUNNER_TEMP/2fa-artifacts/features-fixture.json"
           tests/2fa/leak-scan.py --self-test --repo-check \
             --out "$RUNNER_TEMP/2fa-artifacts/leak-scan.json"
           scripts/2fa-matrix.sh --suite leak \

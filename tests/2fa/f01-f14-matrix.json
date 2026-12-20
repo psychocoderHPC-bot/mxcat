@@ -93,6 +93,7 @@
             "crates/mxcat-totp/tests/qr_enrollment.rs::synthetic_qr_special_label_percent_encoding",
             "crates/mxcat-totp/tests/qr_enrollment.rs::invalid_labels_are_rejected",
             "crates/mxcat-totp/tests/qr_enrollment.rs::terminal_qr_write_to_matches_text",
+            "crates/mxcat-totp/tests/qr_enrollment.rs::terminal_qr_renderer_matches_leak_scanner_fixture",
             "crates/mxcat-totp/tests/qr_enrollment.rs::secret_bearing_types_redact_debug"
           ]
         },
@@ -102,7 +103,7 @@
             "totp_fixture_selftest.py",
             "runbook_fixture_selftest.py"
           ],
-          "note": "URI template, label encoding requirement and synthetic enrollment layout fixtures; no QR image or URI secret is committed"
+          "note": "URI template, label encoding requirement, synthetic enrollment layout fixtures, and a synthetic terminal QR render fixture for leak-scanner regression; no QR image or literal URI secret is committed"
         },
         "runtime_cli": {
           "status": "implemented",
@@ -490,10 +491,11 @@
       },
       "ci_jobs": [
         "totp-v1-leak-scan",
-        "totp-v1-off"
+        "totp-v1-off",
+        "totp-v1-on"
       ],
       "skip_rules": [
-        "SKIP live Matrix event/shell-history/panic-output capture until those artifacts can be generated safely; fixture leak self-test, repository hygiene, synthetic-store secret scan and CLI no-leak tests still run"
+        "SKIP live Matrix event/shell-history/panic-output capture until those artifacts can be generated safely; fixture leak self-test, repository hygiene, synthetic-store secret scan, feature-off/feature-on artifact leak scans and CLI no-leak tests still run"
       ]
     },
     {
