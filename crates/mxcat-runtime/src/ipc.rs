@@ -18,8 +18,10 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use mxcat_core::{CoreError, DeviceId, ExitStatus, Port, ServiceName, StunUri};
-use mxcat_tcp::{TcpError, parse_allow_from, parse_bind_endpoint, parse_target_endpoint};
+use mxcat_core::{BindSpec, CoreError, DeviceId, ExitStatus, Port, ServiceName, StunUri};
+use mxcat_tcp::{
+    TcpError, parse_allow_from, parse_bind_endpoint, parse_target_endpoint, validate_source_policy,
+};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -498,20 +500,12 @@ impl ConnectRequest {
                 "bind cannot be combined with interface or port",
             ));
         }
-        if let Some(port) = self.port {
-            Port::new(port).map_err(|_| IpcError::invalid_request("invalid port"))?;
-        }
-        if let Some(bind) = &self.bind {
-            if bind.len() > 1024 {
-                return Err(IpcError::invalid_request("bind too long"));
+        let port = match self.port {
+            Some(port) => {
+                Some(Port::new(port).map_err(|_| IpcError::invalid_request("invalid port"))?)
             }
-            let parsed = parse_bind_endpoint(bind).map_err(|err| IpcError::from_tcp(&err))?;
-            if !parsed.is_loopback() && self.allow_from.is_empty() {
-                return Err(IpcError::invalid_request(
-                    "non-loopback bind requires allow_from",
-                ));
-            }
-        }
+            None => None,
+        };
         if let Some(interface) = &self.interface
             && (interface.is_empty() || interface.len() > 64)
         {
@@ -520,10 +514,24 @@ impl ConnectRequest {
         if self.allow_from.len() > 32 {
             return Err(IpcError::invalid_request("too many allow_from entries"));
         }
-        if !self.allow_from.is_empty() {
-            parse_allow_from(self.allow_from.iter().map(String::as_str))
-                .map_err(|err| IpcError::from_tcp(&err))?;
-        }
+        let bind_spec = if let Some(bind) = &self.bind {
+            if bind.len() > 1024 {
+                return Err(IpcError::invalid_request("bind too long"));
+            }
+            parse_bind_endpoint(bind).map_err(|err| IpcError::from_tcp(&err))?
+        } else if let Some(interface) = &self.interface {
+            BindSpec::interface(interface, port).map_err(|error| {
+                IpcError::from_tcp(&TcpError::InvalidEndpoint(format!(
+                    "invalid interface name: {}",
+                    error.detail().unwrap_or("rejected")
+                )))
+            })?
+        } else {
+            BindSpec::loopback(port)
+        };
+        let sources = parse_allow_from(self.allow_from.iter().map(String::as_str))
+            .map_err(|err| IpcError::from_tcp(&err))?;
+        validate_source_policy(&bind_spec, &sources).map_err(|err| IpcError::from_tcp(&err))?;
         if let Some(device) = &self.device {
             DeviceId::new(device).map_err(|_| IpcError::invalid_request("invalid device id"))?;
         }

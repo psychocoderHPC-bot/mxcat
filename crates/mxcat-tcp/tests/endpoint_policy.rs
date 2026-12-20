@@ -13,13 +13,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use mxcat_core::model::validate_application_addr;
-use mxcat_core::{BindSpec, Generation, Port};
+use mxcat_core::{BindSpec, Generation, Port, TargetEndpoint};
 use mxcat_tcp::{
     BoundAddressStatus, EndpointSelectors, InterfaceLookup, ListenerTargetPin, OsInterfaceLookup,
     OsTargetResolver, PinnedTarget, SourceDecision, TargetPinConfig, TargetResolver, TcpError,
     TcpErrorCode, TcpResult, parse_allow_from, parse_bind_endpoint, parse_port_value,
     parse_target_endpoint, prepare_bind, resolve_connect_bind, resolve_interface_v4,
-    resolve_listen_target,
+    resolve_listen_target, validate_source_policy,
 };
 
 fn ip(value: &str) -> IpAddr {
@@ -547,6 +547,32 @@ fn e05_source_policy_allow_from_and_lan_binding() {
         prepare_bind(&nonlocal, &allow, None, &lookup),
         TcpErrorCode::BindNotLocal,
     );
+
+    // Core constructors reject ambiguous numeric hosts and port zero, and
+    // pre-resolution source-policy validation keeps stable TCP error codes.
+    for numeric in ["0x7f000001", "0x7f.0.0.1", "2130706433", "127.0.0.01"] {
+        assert!(TargetEndpoint::parse(&format!("{numeric}:80")).is_err());
+        assert!(TargetEndpoint::from_dns(numeric, port(80)).is_err());
+    }
+    assert!(TargetEndpoint::from_dns("127.0.0.1", port(80)).is_err());
+    assert!(TargetEndpoint::from_literal("127.0.0.1:0".parse().unwrap()).is_err());
+    assert!(validate_source_policy(&lan_bind, &[]).is_err());
+    assert_eq!(
+        validate_source_policy(&lan_bind, &[]).unwrap_err().code(),
+        TcpErrorCode::SourcePolicyRequired
+    );
+    assert_eq!(
+        validate_source_policy(&loopback_bind, &allow)
+            .unwrap_err()
+            .code(),
+        TcpErrorCode::InvalidEndpoint
+    );
+    assert_eq!(
+        validate_source_policy(&lan_bind, &ula_prefix)
+            .unwrap_err()
+            .code(),
+        TcpErrorCode::InvalidEndpoint
+    );
 }
 
 #[test]
@@ -633,6 +659,38 @@ fn e06_interface_selection_and_address_removal() {
     assert_eq!(
         effective.check_address(&lookup).unwrap(),
         BoundAddressStatus::Removed
+    );
+
+    // The loopback interface resolves to 127.0.0.1 with the implicit
+    // loopback policy and rejects --allow-from like other loopback binds.
+    let loopback = MockInterfaces::with_loopback();
+    let loopback_iface =
+        resolve_connect_bind(&EndpointSelectors::connect(None, Some("lo"), Some("18080")))
+            .expect("loopback interface bind");
+    assert!(validate_source_policy(&loopback_iface, &[]).is_ok());
+    let effective_lo =
+        prepare_bind(&loopback_iface, &[], None, &loopback).expect("loopback interface bind");
+    assert_eq!(
+        effective_lo.socket_addr(),
+        "127.0.0.1:18080".parse::<SocketAddr>().unwrap()
+    );
+    assert!(effective_lo.is_loopback());
+    assert!(effective_lo.source_policy().is_loopback());
+    assert_eq!(
+        effective_lo.apply_source_filter(ip("127.0.0.1")),
+        SourceDecision::Allowed
+    );
+    assert_eq!(
+        effective_lo.apply_source_filter(ip("192.168.50.21")),
+        SourceDecision::Denied
+    );
+    assert_code(
+        prepare_bind(&loopback_iface, &allow, None, &loopback),
+        TcpErrorCode::InvalidEndpoint,
+    );
+    assert_code(
+        validate_source_policy(&loopback_iface, &allow),
+        TcpErrorCode::InvalidEndpoint,
     );
 }
 

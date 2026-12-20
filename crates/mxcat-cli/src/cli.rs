@@ -1266,7 +1266,8 @@ fn normalize_connect(args: ConnectArgs) -> Result<(ConnectJob, SignalingConfig),
     } else if let Some(raw_iface) = interface.as_deref() {
         let iface = validate_interface(raw_iface)?;
         let port = port.as_deref().map(parse_port).transpose()?;
-        (BindSpec::Interface { name: iface, port }, true, false)
+        let is_loopback = iface == "lo";
+        (BindSpec::Interface { name: iface, port }, true, is_loopback)
     } else if let Some(raw_port) = port.as_deref() {
         let port = parse_port(raw_port)?;
         (BindSpec::Loopback { port: Some(port) }, true, true)

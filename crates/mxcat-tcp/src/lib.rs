@@ -41,7 +41,7 @@ pub use policy::{
     InterfaceLookup, LAN_SHARING_WARNING, ListenerTargetPin, LocalTargetDetail, OsInterfaceLookup,
     OsTargetResolver, PinnedConnectPlan, PinnedTarget, SourceDecision, SourcePolicy,
     TargetPinConfig, TargetResolver, bind_tcp_listener, canonical_socket_addr, prepare_bind,
-    resolve_interface_v4,
+    resolve_interface_v4, validate_source_policy,
 };
 pub use session::{
     ConnectorListener, ConnectorOptions, ConnectorSession, DEFAULT_MONITOR_INTERVAL,

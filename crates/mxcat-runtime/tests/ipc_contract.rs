@@ -13,10 +13,11 @@ use std::time::Duration;
 use common::*;
 use mxcat_core::{CoreError, ErrorCode};
 use mxcat_runtime::{
-    DaemonConfig, DaemonExitReason, FEATURE_FORWARDING_V1, FixedPeerUid, FrameReadError, IpcClient,
-    IpcError, IpcRequest, IpcResponse, IpcResult, LinuxPeerUid, MAX_IPC_FRAME_BYTES,
-    PRIVATE_REQUEST_MAGIC, PeerUidSource, PrivateRequestFrame, RequestFrame, ResponseFrame,
-    ServerFrame, WirePath, decode_frame, encode_frame, read_frame_bytes, write_frame_body,
+    ConnectRequest, DaemonConfig, DaemonExitReason, FEATURE_FORWARDING_V1, FixedPeerUid,
+    FrameReadError, IcePolicyWire, IpcClient, IpcError, IpcRequest, IpcResponse, IpcResult,
+    LinuxPeerUid, MAX_IPC_FRAME_BYTES, PRIVATE_REQUEST_MAGIC, PeerUidSource, PrivateRequestFrame,
+    RequestFrame, ResponseFrame, ServerFrame, WirePath, decode_frame, encode_frame,
+    read_frame_bytes, write_frame_body,
 };
 use mxcat_tcp::TcpError;
 use tokio::io::AsyncWriteExt;
@@ -437,6 +438,111 @@ async fn wire_path_preserves_non_utf8_bytes_explicitly() {
         raw_hex: Some("00".into()),
     };
     assert!(nul.to_path_buf().is_err());
+}
+
+fn connect_request_for_policy(
+    bind: Option<&str>,
+    interface: Option<&str>,
+    allow_from: &[&str],
+) -> ConnectRequest {
+    ConnectRequest {
+        name: "foo".into(),
+        bind: bind.map(str::to_owned),
+        interface: interface.map(str::to_owned),
+        port: (bind.is_none() && interface.is_none()).then_some(18080),
+        allow_from: allow_from.iter().map(|value| (*value).to_owned()).collect(),
+        device: None,
+        wait_ms: 0,
+        discovery_timeout_ms: 3_000,
+        ice: IcePolicyWire {
+            network_consent: true,
+            ..IcePolicyWire::default()
+        },
+    }
+}
+
+#[test]
+fn connect_request_source_policy_uses_stable_tcp_codes() {
+    let cases = [
+        (
+            connect_request_for_policy(Some("192.168.50.10:18080"), None, &[]),
+            "SOURCE_POLICY_REQUIRED",
+            "explicit non-loopback bind without allow_from",
+        ),
+        (
+            connect_request_for_policy(None, Some("enp3s0"), &[]),
+            "SOURCE_POLICY_REQUIRED",
+            "interface bind without allow_from",
+        ),
+        (
+            connect_request_for_policy(Some("127.0.0.1:18080"), None, &["192.168.50.21/32"]),
+            "INVALID_ENDPOINT",
+            "explicit loopback bind with allow_from",
+        ),
+        (
+            connect_request_for_policy(None, Some("lo"), &["192.168.50.21/32"]),
+            "INVALID_ENDPOINT",
+            "loopback interface with allow_from",
+        ),
+        (
+            connect_request_for_policy(Some("192.168.50.10:18080"), None, &["fd00::/8"]),
+            "INVALID_ENDPOINT",
+            "explicit bind family mismatch",
+        ),
+        (
+            connect_request_for_policy(None, Some("enp3s0"), &["fd00::/8"]),
+            "INVALID_ENDPOINT",
+            "interface bind family mismatch",
+        ),
+    ];
+    for (request, expected_code, label) in cases {
+        let error = request.validate().expect_err(label);
+        assert_eq!(error.code, expected_code, "{label}: {error:?}");
+        assert_eq!(error.exit_code(), 2, "{label}");
+    }
+
+    connect_request_for_policy(None, Some("lo"), &[])
+        .validate()
+        .expect("loopback interface with implicit policy validates");
+    connect_request_for_policy(Some("192.168.50.10:18080"), None, &["192.168.50.21/32"])
+        .validate()
+        .expect("explicit non-loopback bind with matching allow_from validates");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connect_source_policy_errors_are_returned_before_engine_dispatch() {
+    let env = TestEnv::new();
+    let paths = env.paths("default");
+    let config = DaemonConfig::new(paths.clone())
+        .unwrap()
+        .with_peer_uid_source(std::sync::Arc::new(FixedPeerUid(
+            mxcat_runtime::current_uid().unwrap(),
+        )));
+    let engine = std::sync::Arc::new(MockEngine::new());
+    let store = env.store(&paths);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let handle = spawn_daemon(config, engine.clone(), store, cancel.clone()).await;
+    let mut client = ready_client(&paths).await;
+
+    let request = connect_request_for_policy(None, Some("enp3s0"), &[]);
+    let error = client
+        .call(IpcRequest::Connect { job: request })
+        .await
+        .expect_err("missing source policy must be rejected");
+    assert_eq!(error.code, "SOURCE_POLICY_REQUIRED");
+    assert_eq!(error.exit_code(), 2);
+    assert!(engine.started_jobs().is_empty());
+
+    let request = connect_request_for_policy(None, Some("lo"), &["fd00::/8"]);
+    let error = client
+        .call(IpcRequest::Connect { job: request })
+        .await
+        .expect_err("loopback interface allow_from must be rejected");
+    assert_eq!(error.code, "INVALID_ENDPOINT");
+    assert!(engine.started_jobs().is_empty());
+
+    cancel.cancel();
+    let _ = handle.await;
 }
 
 #[test]

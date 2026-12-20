@@ -175,7 +175,15 @@ impl PinnedTarget {
             ));
         }
         endpoint.validate().map_err(|error| {
-            if endpoint.as_literal().is_some() {
+            if endpoint
+                .as_literal()
+                .is_some_and(|addr| Port::new(addr.port()).is_err())
+            {
+                TcpError::InvalidEndpoint(format!(
+                    "invalid target endpoint: {}",
+                    error.detail().unwrap_or("malformed port")
+                ))
+            } else if endpoint.as_literal().is_some() {
                 TcpError::TargetAddressDenied(format!(
                     "target address denied: {}",
                     error
@@ -925,6 +933,52 @@ fn describe_bind(bind: &BindSpec) -> TcpResult<BindDescriptor> {
         .parse()
         .map_err(|_| TcpError::InvalidEndpoint("unsupported bind representation".to_owned()))?;
     Ok(BindDescriptor::Socket(addr))
+}
+
+/// Validate a bind selection and its source-policy requirements before
+/// interface resolution.
+///
+/// This applies the same loopback, required-source and address-family rules as
+/// [`prepare_bind`] and returns stable TCP adapter error codes. The `lo`
+/// interface is treated as loopback before resolution; every other interface
+/// is treated as non-loopback until [`prepare_bind`] resolves its address.
+pub fn validate_source_policy(bind: &BindSpec, allowed_sources: &[SourcePrefix]) -> TcpResult<()> {
+    bind.validate().map_err(|error| {
+        TcpError::InvalidEndpoint(format!(
+            "invalid bind: {}",
+            error.detail().unwrap_or("rejected")
+        ))
+    })?;
+    for source in allowed_sources {
+        source.validate().map_err(|error| {
+            TcpError::InvalidEndpoint(format!(
+                "invalid --allow-from entry: {}",
+                error.detail().unwrap_or("rejected")
+            ))
+        })?;
+    }
+    if bind.is_loopback() {
+        if !allowed_sources.is_empty() {
+            return Err(TcpError::InvalidEndpoint(
+                "--allow-from is rejected for a loopback bind".to_owned(),
+            ));
+        }
+        return Ok(());
+    }
+    if allowed_sources.is_empty() {
+        return Err(TcpError::SourcePolicyRequired(
+            "a non-loopback bind requires at least one --allow-from CIDR".to_owned(),
+        ));
+    }
+    let family = bind.family();
+    for source in allowed_sources {
+        if source.family() != family {
+            return Err(TcpError::InvalidEndpoint(
+                "source prefix family must match the bind address family".to_owned(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Resolve a bind specification into the canonical local socket and policy.

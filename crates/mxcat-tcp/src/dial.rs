@@ -16,6 +16,7 @@
 //! addresses and authorization reasons.
 
 use std::fmt;
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
@@ -261,6 +262,18 @@ pub async fn dial_pinned_target_at(
     context: &DialContext<'_>,
     started_at: Instant,
 ) -> Result<TcpStream, DialError> {
+    dial_pinned_target_with_connector(context, started_at, TcpStream::connect).await
+}
+
+async fn dial_pinned_target_with_connector<F, Fut>(
+    context: &DialContext<'_>,
+    started_at: Instant,
+    mut connect: F,
+) -> Result<TcpStream, DialError>
+where
+    F: FnMut(SocketAddr) -> Fut,
+    Fut: Future<Output = io::Result<TcpStream>>,
+{
     check_authorization(context)?;
     check_source(context)?;
     validate_plan(context.plan)?;
@@ -292,7 +305,7 @@ pub async fn dial_pinned_target_at(
             )));
         }
 
-        let connect = TcpStream::connect(addr);
+        let connect = connect(addr);
         let outcome = match context.cancel {
             Some(token) => tokio::select! {
                 biased;
@@ -313,12 +326,6 @@ pub async fn dial_pinned_target_at(
             }
             Ok(Err(error)) => {
                 last_error = Some(classify_connect_error(addr, &error));
-                if matches!(
-                    last_error.as_ref().map(DialError::code),
-                    Some(OpenErrCode::Timeout)
-                ) {
-                    return Err(last_error.expect("checked above"));
-                }
             }
             Err(_) => {
                 return Err(DialError::timeout(format!(
@@ -428,5 +435,154 @@ fn classify_connect_error(addr: SocketAddr, error: &io::Error) -> DialError {
         | io::ErrorKind::PermissionDenied
         | io::ErrorKind::InvalidInput => DialError::local_io(detail),
         _ => DialError::refused(detail),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use mxcat_core::{
+        Admission, AuthorizationMethod, AuthorizedSession, DeviceId, DeviceV1Authorizer,
+        Generation, ListenerPolicy, Port, SessionAuthorizer, SessionId, StreamPermit, VerifiedPeer,
+        VerifiedSessionContext,
+    };
+    use tokio::net::{TcpListener, TcpStream};
+
+    use crate::endpoint::{TcpResult, parse_bind_endpoint, parse_target_endpoint};
+    use crate::policy::{
+        EffectiveBind, InterfaceLookup, PinnedConnectPlan, PinnedTarget, TargetPinConfig,
+        TargetResolver, prepare_bind,
+    };
+
+    use super::{DialContext, OpenErrCode, dial_pinned_target_with_connector};
+
+    struct FixedResolver(Vec<IpAddr>);
+
+    impl TargetResolver for FixedResolver {
+        fn resolve(&self, _host: &str, _port: Port) -> TcpResult<Vec<IpAddr>> {
+            Ok(self.0.clone())
+        }
+    }
+
+    struct LocalLookup;
+
+    impl InterfaceLookup for LocalLookup {
+        fn interface_addresses(&self, _interface: &str) -> TcpResult<Vec<IpAddr>> {
+            Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
+        }
+
+        fn local_addresses(&self) -> TcpResult<Vec<IpAddr>> {
+            Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
+        }
+    }
+
+    fn fixture() -> (AuthorizedSession, StreamPermit, EffectiveBind, Generation) {
+        let generation = Generation::new(1).expect("generation");
+        let session_id = SessionId::from_bytes([1; 16]);
+        let device = DeviceId::new("device-a").expect("device id");
+        let mut policy = ListenerPolicy::device_v1();
+        policy.approve_peer(device.clone());
+        let mut authorizer = DeviceV1Authorizer::new(policy).expect("authorizer");
+        let peer = VerifiedPeer::trusted(device, "sha256:0123456789abcdef").expect("peer");
+        let context = VerifiedSessionContext::new(
+            session_id.clone(),
+            generation,
+            peer,
+            true,
+            AuthorizationMethod::DeviceV1,
+        )
+        .expect("session context");
+        let session = match authorizer.begin(context) {
+            Admission::Granted(session) => session,
+            other => panic!("expected grant, got {other:?}"),
+        };
+        let permit = session
+            .permit_stream(&session_id, generation)
+            .expect("permit");
+        let bind = parse_bind_endpoint("127.0.0.1:40000").expect("loopback bind");
+        let effective = prepare_bind(&bind, &[], None, &LocalLookup).expect("prepared bind");
+        (session, permit, effective, generation)
+    }
+
+    fn plan_with_answers(answers: &[&str], port: u16) -> PinnedConnectPlan {
+        let generation = Generation::new(1).expect("generation");
+        let endpoint = parse_target_endpoint(&format!("pinned.test:{port}")).expect("dns endpoint");
+        let resolver = FixedResolver(
+            answers
+                .iter()
+                .map(|value| value.parse().expect("valid test IP"))
+                .collect(),
+        );
+        let config = TargetPinConfig::new()
+            .with_connect_budget(Duration::from_secs(5))
+            .expect("budget");
+        PinnedTarget::resolve(&endpoint, &resolver, generation, &config)
+            .expect("pinned target")
+            .connect_plan()
+    }
+
+    #[tokio::test]
+    async fn per_address_timeout_continues_to_remaining_pinned_address() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("target listener");
+        let port = listener.local_addr().expect("listener address").port();
+        let plan = plan_with_answers(&["127.0.0.2", "127.0.0.1"], port);
+        let (session, permit, bind, generation) = fixture();
+        let context = DialContext::new(
+            &session,
+            &permit,
+            &bind,
+            &plan,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            generation,
+        );
+        let attempts = AtomicUsize::new(0);
+        let stream = dial_pinned_target_with_connector(&context, Instant::now(), |addr| {
+            let index = attempts.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if index == 0 {
+                    assert_eq!(addr.ip(), IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)));
+                    Err(io::Error::from(io::ErrorKind::TimedOut))
+                } else {
+                    TcpStream::connect(addr).await
+                }
+            }
+        })
+        .await
+        .expect("second pinned address must succeed after first per-address timeout");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        let _peer = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("accept timeout")
+            .expect("accept failed");
+        drop(stream);
+    }
+
+    #[tokio::test]
+    async fn per_address_timeouts_return_timeout_after_all_pinned_addresses() {
+        let plan = plan_with_answers(&["127.0.0.2", "127.0.0.3"], 80);
+        let (session, permit, bind, generation) = fixture();
+        let context = DialContext::new(
+            &session,
+            &permit,
+            &bind,
+            &plan,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            generation,
+        );
+        let attempts = AtomicUsize::new(0);
+        let error = dial_pinned_target_with_connector(&context, Instant::now(), |_addr| {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            async { Err(io::Error::from(io::ErrorKind::TimedOut)) }
+        })
+        .await
+        .expect_err("all timeouts must fail");
+        assert_eq!(error.code(), OpenErrCode::Timeout);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
     }
 }

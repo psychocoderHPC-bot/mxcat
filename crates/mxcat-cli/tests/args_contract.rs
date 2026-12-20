@@ -1164,6 +1164,17 @@ fn allow_from_policy_is_enforced() {
         &["connect", "foo", "--interface", "enp3s0", "-p", "18080"],
         SOURCE_POLICY_REQUIRED,
     );
+    // The loopback interface is a loopback bind and uses the implicit policy.
+    let loopback_interface = parse(&["connect", "foo", "--interface", "lo"]);
+    let loopback_job = connect_job(&loopback_interface);
+    assert_eq!(
+        loopback_job.bind,
+        BindSpec::Interface {
+            name: "lo".to_string(),
+            port: None,
+        }
+    );
+    assert!(loopback_job.allow_from.is_empty());
     // Loopback binds reject --allow-from.
     for args in [
         vec![
@@ -1171,6 +1182,14 @@ fn allow_from_policy_is_enforced() {
             "foo",
             "--bind",
             "127.0.0.1:8080",
+            "--allow-from",
+            "192.168.50.21/32",
+        ],
+        vec![
+            "connect",
+            "foo",
+            "--interface",
+            "lo",
             "--allow-from",
             "192.168.50.21/32",
         ],
