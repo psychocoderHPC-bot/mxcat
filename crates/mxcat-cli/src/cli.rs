@@ -597,6 +597,9 @@ pub enum Action {
     Stop {
         /// Unique selector.
         selector: StopSelector,
+        /// Connect only; do not auto-start the daemon and treat an absent
+        /// daemon or job as success.
+        connect_only: bool,
     },
     /// `daemon`.
     Daemon,
@@ -915,12 +918,16 @@ pub fn normalize(cli: Cli) -> Result<ParsedInvocation, CliError> {
             (Action::Connect(job), signaling)
         }
         ActionCommand::Status => (Action::Status, SignalingConfig::matrix()),
-        ActionCommand::Stop(args) => (
-            Action::Stop {
-                selector: normalize_stop(args)?,
-            },
-            SignalingConfig::matrix(),
-        ),
+        ActionCommand::Stop(args) => {
+            let connect_only = args.connect_only;
+            (
+                Action::Stop {
+                    selector: normalize_stop(args)?,
+                    connect_only,
+                },
+                SignalingConfig::matrix(),
+            )
+        }
         ActionCommand::Daemon => (Action::Daemon, SignalingConfig::matrix()),
         ActionCommand::Logout => (Action::Logout, SignalingConfig::matrix()),
         ActionCommand::Twofa(args) => (

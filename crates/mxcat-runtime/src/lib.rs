@@ -32,8 +32,8 @@ pub use daemon::{
     Daemon, DaemonConfig, DaemonError, DaemonExitReason, DaemonExitReport, DaemonLock,
     EngineCommand, EngineContext, EngineFuture, EngineHandler, JobContext, JobEventSender,
     JobRegistry, JobRole, JobSpec, SYSTEMD_USER_UNIT_HINT, StopResolution, connect_or_start,
-    default_store_for, exit_code_for_daemon_error, resolve_stop_selector, try_connect,
-    wait_for_ready,
+    default_store_for, exit_code_for_daemon_error, exit_code_for_daemon_exit,
+    resolve_stop_selector, try_connect, wait_for_ready,
 };
 pub use engine::proto::network_disclosure_for_wire;
 pub use engine::{

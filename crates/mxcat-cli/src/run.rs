@@ -282,13 +282,41 @@ async fn run_daemon(settings: ResolvedSettings, output: Output) -> i32 {
     tracing::debug!(profile = %settings.profile, "starting foreground profile daemon");
     let daemon = Daemon::new(config, engine, store);
     match daemon.run().await {
-        Ok(_report) => EXIT_SUCCESS,
+        Ok(report) => match daemon_exit_event(&report) {
+            Ok(()) => EXIT_SUCCESS,
+            Err(event) => write_stderr_error(&output, &event),
+        },
         Err(error) => {
             let ipc = client::daemon_error_to_ipc(error);
             let event = render::error_event_from_ipc(&ipc);
             write_stderr_error(&output, &event)
         }
     }
+}
+
+/// Convert a daemon exit report into success or a daemon-failure event.
+///
+/// Clean idle timeouts and clean signal shutdowns exit 0. Accept-loop errors
+/// and shutdown timeouts exit 9 so `Restart=on-failure` can recover a dead or
+/// wedged IPC loop.
+fn daemon_exit_event(report: &mxcat_runtime::DaemonExitReport) -> Result<(), ErrorEvent> {
+    let status = mxcat_runtime::exit_code_for_daemon_exit(report);
+    if status == EXIT_SUCCESS {
+        return Ok(());
+    }
+    let detail = match (report.accept_error, report.shutdown_timed_out) {
+        (true, true) => "accept loop failed and shutdown timed out",
+        (true, false) => "accept loop failed",
+        (false, true) => "shutdown timed out with tracked tasks still running",
+        (false, false) => "daemon exit reported a failure",
+    };
+    let mut event = ErrorEvent::new(
+        "DAEMON_FAILURE",
+        format!("daemon exiting with failure: {detail}"),
+    );
+    event.exit_status = status;
+    event.recovery = "Inspect the daemon logs and `mxcat doctor`; systemd `Restart=on-failure` restarts the daemon after a non-zero exit.".to_owned();
+    Err(event)
 }
 
 /// Run a future unless the shared action cancellation token fires first.
@@ -322,6 +350,40 @@ async fn connect_or_start_cancellable(
     }
 }
 
+async fn connect_existing_cancellable(
+    paths: &ProfilePaths,
+    cancel: &CancellationToken,
+) -> Result<Option<IpcClient>, mxcat_runtime::IpcError> {
+    match with_cancel(client::connect_existing_daemon(paths), cancel).await {
+        Some(result) => result,
+        None => Err(interrupted_ipc_error()),
+    }
+}
+
+async fn connect_client_cancellable(
+    paths: &ProfilePaths,
+    spawn_options: &DaemonSpawnOptions,
+    cancel: &CancellationToken,
+    auto_start: bool,
+) -> Result<Option<IpcClient>, mxcat_runtime::IpcError> {
+    if auto_start {
+        connect_or_start_cancellable(paths, spawn_options, cancel)
+            .await
+            .map(Some)
+    } else {
+        connect_existing_cancellable(paths, cancel).await
+    }
+}
+
+fn daemon_not_running_error() -> mxcat_runtime::IpcError {
+    let mut error = mxcat_runtime::IpcError::daemon_failure(
+        "profile daemon is not running and auto-start is disabled",
+    );
+    error.recovery =
+        Some("Start the profile daemon or its systemd user unit, then retry.".to_owned());
+    error
+}
+
 async fn call_or_interrupt(
     client: &mut IpcClient,
     request: IpcRequest,
@@ -338,12 +400,15 @@ async fn ping_local_capability(
     paths: &ProfilePaths,
     spawn_options: &DaemonSpawnOptions,
     cancel: &CancellationToken,
+    auto_start: bool,
 ) -> Result<Vec<String>, mxcat_runtime::IpcError> {
     let mut ping = call_or_interrupt(client, IpcRequest::Ping, cancel).await;
     if matches!(&ping, Err(error) if error.code == "IPC_FAILURE") {
         // The daemon closes a connection after a protocol/feature rejection.
         // Reconnect once and re-probe capabilities before any local request.
-        let reconnected = connect_or_start_cancellable(paths, spawn_options, cancel).await?;
+        let reconnected = connect_client_cancellable(paths, spawn_options, cancel, auto_start)
+            .await?
+            .ok_or_else(daemon_not_running_error)?;
         *client = reconnected;
         ping = call_or_interrupt(client, IpcRequest::Ping, cancel).await;
     }
@@ -385,8 +450,9 @@ async fn ensure_totp_capability(
     paths: &ProfilePaths,
     spawn_options: &DaemonSpawnOptions,
     cancel: &CancellationToken,
+    auto_start: bool,
 ) -> Result<(), ErrorEvent> {
-    let supported = ping_local_capability(client, paths, spawn_options, cancel)
+    let supported = ping_local_capability(client, paths, spawn_options, cancel, auto_start)
         .await
         .map_err(|error| render::error_event_from_ipc(&error))?;
     if supported
@@ -443,16 +509,36 @@ async fn run_client_action(
             return write_stderr_error(&output, &event);
         }
     };
-    let mut client = match connect_or_start_cancellable(&paths, &spawn_options, &cancel).await {
-        Ok(client) => client,
-        Err(error) => {
-            let event = render::error_event_from_ipc(&error);
-            return write_stderr_error(&output, &event);
+    let is_stop_connect_only = matches!(
+        &action,
+        Action::Stop {
+            connect_only: true,
+            ..
         }
-    };
+    );
+    let auto_start = settings.auto_start_daemon && !is_stop_connect_only;
+    let mut client =
+        match connect_client_cancellable(&paths, &spawn_options, &cancel, auto_start).await {
+            Ok(Some(client)) => client,
+            Ok(None) if is_stop_connect_only => {
+                return emit_outcome(
+                    &output,
+                    CommandOutcome::result("stop", "no running daemon; nothing to stop"),
+                );
+            }
+            Ok(None) => {
+                let event = render::error_event_from_ipc(&daemon_not_running_error());
+                return write_stderr_error(&output, &event);
+            }
+            Err(error) => {
+                let event = render::error_event_from_ipc(&error);
+                return write_stderr_error(&output, &event);
+            }
+        };
     let local_mode = signaling.is_local();
     if local_mode {
-        match ping_local_capability(&mut client, &paths, &spawn_options, &cancel).await {
+        match ping_local_capability(&mut client, &paths, &spawn_options, &cancel, auto_start).await
+        {
             Ok(supported_features)
                 if supported_features
                     .iter()
@@ -475,7 +561,7 @@ async fn run_client_action(
 
     if needs_totp
         && let Err(event) =
-            ensure_totp_capability(&mut client, &paths, &spawn_options, &cancel).await
+            ensure_totp_capability(&mut client, &paths, &spawn_options, &cancel, auto_start).await
     {
         return write_stderr_error(&output, &event);
     }
@@ -607,14 +693,21 @@ async fn run_client_action(
             )
             .await
         }
-        Action::Stop { selector } => {
+        Action::Stop {
+            selector,
+            connect_only,
+        } => {
             let selector = match selector {
                 StopSelector::Name(name) => StopSelectorWire::Name {
                     name: name.as_str().to_owned(),
                 },
                 StopSelector::Job(job) => StopSelectorWire::Job { job },
             };
-            send_single(&mut client, IpcRequest::Stop { selector }, &output, &cancel).await
+            if connect_only {
+                stop_connect_only(&mut client, selector, &output, &cancel).await
+            } else {
+                send_single(&mut client, IpcRequest::Stop { selector }, &output, &cancel).await
+            }
         }
         Action::Logout => send_single(&mut client, IpcRequest::Logout, &output, &cancel).await,
         Action::Twofa(action) => run_totp_management(&mut client, action, &output, &cancel).await,
@@ -699,6 +792,25 @@ async fn send_single(
 ) -> i32 {
     match call_with_unlock(client, request, cancel).await {
         Ok(result) => emit_outcome(output, render::render_ipc_result(result)),
+        Err(error) => {
+            let event = render::error_event_from_ipc(&error);
+            write_stderr_error(output, &event)
+        }
+    }
+}
+
+async fn stop_connect_only(
+    client: &mut IpcClient,
+    selector: StopSelectorWire,
+    output: &Output,
+    cancel: &CancellationToken,
+) -> i32 {
+    match call_or_interrupt(client, IpcRequest::Stop { selector }, cancel).await {
+        Ok(result) => emit_outcome(output, render::render_ipc_result(result)),
+        Err(error) if error.code == "NOT_FOUND" => emit_outcome(
+            output,
+            CommandOutcome::result("stop", "no matching job; already stopped"),
+        ),
         Err(error) => {
             let event = render::error_event_from_ipc(&error);
             write_stderr_error(output, &event)
@@ -2485,5 +2597,58 @@ fn ice_policy_wire(ice: &IcePolicy) -> IcePolicyWire {
             IceFamily::Ipv6 => IpFamilyWire::Ipv6,
         },
         network_consent: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mxcat_runtime::{DaemonExitReason, DaemonExitReport};
+
+    fn report(
+        reason: DaemonExitReason,
+        accept_error: bool,
+        shutdown_timed_out: bool,
+    ) -> DaemonExitReport {
+        DaemonExitReport {
+            reason,
+            remaining_tasks: if shutdown_timed_out { 1 } else { 0 },
+            shutdown_timed_out,
+            socket_removed: true,
+            stopped_jobs: 0,
+            accept_error,
+        }
+    }
+
+    #[test]
+    fn daemon_exit_report_maps_clean_exits_to_success() {
+        for reason in [
+            DaemonExitReason::IdleTimeout,
+            DaemonExitReason::ShutdownRequested,
+        ] {
+            let clean = report(reason, false, false);
+            assert_eq!(mxcat_runtime::exit_code_for_daemon_exit(&clean), 0);
+            assert!(daemon_exit_event(&clean).is_ok());
+        }
+    }
+
+    #[test]
+    fn daemon_exit_report_maps_accept_error_and_shutdown_timeout_to_failure() {
+        for (accept_error, shutdown_timed_out, text) in [
+            (true, false, "accept loop failed"),
+            (false, true, "shutdown timed out"),
+            (true, true, "accept loop failed and shutdown timed out"),
+        ] {
+            let failed = report(
+                DaemonExitReason::ShutdownRequested,
+                accept_error,
+                shutdown_timed_out,
+            );
+            assert_eq!(mxcat_runtime::exit_code_for_daemon_exit(&failed), 9);
+            let event = daemon_exit_event(&failed).expect_err("failure event");
+            assert_eq!(event.code, "DAEMON_FAILURE");
+            assert_eq!(event.exit_status, 9);
+            assert!(event.message.contains(text), "message: {}", event.message);
+        }
     }
 }

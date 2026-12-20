@@ -4,7 +4,8 @@
 # Example systemd user service that keeps one explicitly configured listener
 # running and re-registers it after a daemon restart. Copy this file to
 # ~/.config/systemd/user/mxcat-listen-<name>.service and edit the profile,
-# service name, target, and optional flags. mxcat never installs unit files.
+# service name, target, optional flags, and BOTH the ExecStart and ExecStop
+# binary path. mxcat never installs unit files.
 #
 #   install -Dm644 examples/systemd/mxcat-listen-example.service \
 #       ~/.config/systemd/user/mxcat-listen-example.service
@@ -13,10 +14,14 @@
 #
 # The foreground "mxcat listen" process attaches to the daemon and stays
 # active while the listener runs. If the daemon exits unexpectedly, the CLI
-# fails and Restart=on-failure starts it again; the CLI auto-starts the
-# daemon when needed and re-registers the listener. ExecStop runs
-# "mxcat stop" because a CLI SIGTERM only detaches and leaves the daemon-owned
-# listener active.
+# fails and Restart=on-failure starts it again. MXCAT_NO_AUTO_START disables
+# CLI auto-start so the listener only connects to the daemon managed by
+# mxcat-daemon@default.service and never spawns a competing daemon. BindsTo=
+# and PartOf= bind the listener lifecycle to that daemon unit: stopping the
+# daemon also stops this listener, and restarting the daemon restarts it.
+# ExecStop uses stop --connect-only so cleanup never auto-starts a daemon and
+# an absent daemon or already-missing job exits 0; a plain CLI SIGTERM only
+# detaches and leaves the daemon-owned listener active.
 #
 # Headless limitation: --no-stun --turn off is used because external STUN or
 # Matrix TURN requires interactive disclosure confirmation on /dev/tty; a
@@ -31,16 +36,21 @@ Description=mxcat listener example (default profile)
 Documentation=man:mxcat(1)
 After=mxcat-daemon@default.service
 Wants=mxcat-daemon@default.service
+BindsTo=mxcat-daemon@default.service
+PartOf=mxcat-daemon@default.service
 
 [Service]
 Type=simple
+Environment=MXCAT_NO_AUTO_START=1
 ExecStart=/usr/bin/mxcat --profile default listen example --target 127.0.0.1:4096 --no-stun --turn off
-ExecStop=/usr/bin/mxcat --profile default stop --name example
+ExecStop=/usr/bin/mxcat --profile default stop --name example --connect-only
 Restart=on-failure
 RestartSec=5
+# User-level hardening that applies without unprivileged user namespaces.
+# NoNewPrivileges and UMask take effect; filesystem namespacing such as
+# PrivateTmp= or ProtectSystem= generally requires PrivateUsers=yes in a user
+# unit and is not claimed here.
 NoNewPrivileges=yes
-PrivateTmp=yes
-ProtectSystem=full
 UMask=0077
 
 [Install]
