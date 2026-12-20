@@ -101,7 +101,8 @@ pub use store::{
     PathEnv, ProfilePaths, ProfileStateStore, RestoredState, SecretKeyProvider, SecretText,
     ServicePolicyRecord, ServicePolicyState, StateStore, StoreError, StoredCredentials,
     UnlockablePassphraseKeyProvider, atomic_write_private, current_uid, ensure_private_dir,
-    open_private_log_file, resolve_paths, validate_private_file, validate_profile_name,
+    open_private_log_file, resolve_paths, validate_private_dir, validate_private_file,
+    validate_profile_name,
 };
 pub use totp::{
     FEATURE_AUTHZ_TOTP_V1, TOTP_AUTH_METHOD, TOTP_POLICY_SCHEMA_VERSION, TotpBindingInfo,

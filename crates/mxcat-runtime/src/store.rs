@@ -426,6 +426,15 @@ pub fn ensure_private_dir(path: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// Validate an existing private directory (owner, 0700-equivalent, no symlink
+/// at the path or in its ancestors) without creating anything.
+pub fn validate_private_dir(path: &Path) -> Result<(), StoreError> {
+    validate_safe_absolute_path(path)?;
+    check_ancestors_no_symlink(path)?;
+    let meta = fs::symlink_metadata(path)?;
+    validate_private_dir_meta(&meta)
+}
+
 fn check_ancestors_no_symlink(path: &Path) -> Result<(), StoreError> {
     let mut cursor = path.parent();
     while let Some(parent) = cursor {
