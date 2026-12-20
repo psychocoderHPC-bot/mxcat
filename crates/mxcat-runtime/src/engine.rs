@@ -665,6 +665,7 @@ pub struct EngineInner {
     enrollment_decision_processed: Arc<AtomicU64>,
     sync_controls_processed: Arc<AtomicU64>,
     protocol_events_processed: Arc<AtomicU64>,
+    heartbeat_pongs_processed: Arc<AtomicU64>,
 }
 
 /// Credential/trust generation captured before an await that may attach a
@@ -1044,6 +1045,7 @@ impl EngineInner {
             self.enrollment_decision_processed.clone(),
             self.sync_controls_processed.clone(),
             self.protocol_events_processed.clone(),
+            self.heartbeat_pongs_processed.clone(),
             self.totp.clone(),
             self.totp_clock_monitor.clone(),
             self.totp_policy_lock.clone(),
@@ -1286,6 +1288,7 @@ impl RuntimeEngine {
                 enrollment_decision_processed: Arc::new(AtomicU64::new(0)),
                 sync_controls_processed: Arc::new(AtomicU64::new(0)),
                 protocol_events_processed: Arc::new(AtomicU64::new(0)),
+                heartbeat_pongs_processed: Arc::new(AtomicU64::new(0)),
             }),
         }
     }
@@ -1398,6 +1401,12 @@ impl RuntimeEngine {
     #[doc(hidden)]
     pub fn protocol_events_processed(&self) -> u64 {
         self.inner.protocol_events_processed.load(Ordering::SeqCst)
+    }
+
+    /// Test hook: number of heartbeat PONG events processed by the actor.
+    #[doc(hidden)]
+    pub fn heartbeat_pongs_processed(&self) -> u64 {
+        self.inner.heartbeat_pongs_processed.load(Ordering::SeqCst)
     }
 
     /// Access the shared inner handle for embedding/T9b wiring.
