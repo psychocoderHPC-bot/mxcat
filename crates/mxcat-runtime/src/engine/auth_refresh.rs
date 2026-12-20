@@ -781,11 +781,11 @@ impl EngineInner {
                             observed,
                             AuthRefreshStatus::FailedClosed {
                                 at_ms: self.now_ms(),
-                                reason: "refreshed session changed account or device, homeserver or OAuth session".to_owned(),
+                                reason: "refreshed session changed account or device, homeserver, OAuth session or guest status".to_owned(),
                             },
                             "refresh_identity_mismatch",
                             EngineError::LoginAccountMismatch(
-                                "session refresh changed account, device, homeserver or OAuth session; login required".into(),
+                                "session refresh changed account, device, homeserver, OAuth session or guest status; login required".into(),
                             ),
                         )
                         .await;

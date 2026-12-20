@@ -639,7 +639,7 @@ impl SdkMatrix {
             .await
             .map_err(|err| SdkError::Build(err.to_string().chars().take(120).collect()))?;
         let effective = client.homeserver();
-        if effective.as_str().trim_end_matches('/') != homeserver.base_url() {
+        if !homeserver_matches(effective.as_str(), homeserver.base_url()) {
             return Err(SdkError::Build(
                 "SDK client homeserver does not match the approved base URL".into(),
             ));
@@ -941,13 +941,22 @@ impl SdkMatrix {
         }
     }
 
-    /// Refreshes the OAuth access token under the SDK's single refresh lock.
+    /// Refreshes the OAuth access token under the SDK's single refresh lock,
+    /// then confirms the refreshed session through `whoami` so the caller
+    /// validates the actual user, device, and guest status.
     pub async fn refresh_oauth_session_async(
         &self,
         now_ms: u64,
-    ) -> Result<Result<Credentials, RefreshClass>, SdkError> {
+    ) -> Result<Result<SdkSessionInfo, RefreshClass>, SdkError> {
         match self.client.oauth().refresh_access_token().await {
-            Ok(()) => Ok(Ok(self.session_credentials(now_ms)?)),
+            Ok(()) => {
+                let credentials = self.session_credentials(now_ms)?;
+                let whoami = self.whoami().await?;
+                Ok(Ok(SdkSessionInfo {
+                    whoami,
+                    credentials,
+                }))
+            }
             Err(error) => Ok(Err(classify_refresh_error(&error))),
         }
     }
@@ -1751,7 +1760,7 @@ impl SdkDeviceCodeLogin {
         self.inner.verification_uri().as_str().to_owned()
     }
 
-    /// Optional complete verification URL (QR rendering is separate).
+    /// Optional complete verification URL.
     #[must_use]
     pub fn verification_uri_complete(&self) -> Option<String> {
         self.inner
@@ -2278,6 +2287,37 @@ mod tests {
                 "{bad} must be rejected"
             );
         }
+
+        // Explicit default HTTPS port is normalized away and matches the SDK
+        // client URL, which drops `:443`.
+        let default_port_config = SdkConfig::new(
+            server.clone(),
+            dir.join("explicit-default-port"),
+            "integration-passphrase",
+        )
+        .unwrap()
+        .with_homeserver_override("https://matrix.example.org:443/")
+        .unwrap();
+        assert_eq!(
+            default_port_config
+                .homeserver_override()
+                .unwrap()
+                .base_url(),
+            "https://matrix.example.org"
+        );
+        assert_eq!(
+            default_port_config
+                .homeserver_override()
+                .unwrap()
+                .authority(),
+            "matrix.example.org"
+        );
+        let sdk = SdkMatrix::connect(&default_port_config)
+            .await
+            .expect("explicit :443 override must match the SDK-normalized homeserver");
+        assert_eq!(sdk.homeserver().base_url(), "https://matrix.example.org");
+        drop(sdk);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3429,6 +3469,60 @@ mod tests {
                 .headers
                 .to_ascii_lowercase()
                 .contains("authorization: bearer test-fixture-new-access")
+        );
+    }
+
+    #[tokio::test]
+    async fn sdk_refresh_propagates_whoami_guest_status() {
+        let server = ScriptedMockServer::start(vec![
+            (
+                200,
+                r#"{"user_id":"@alice:example.org","device_id":"LOCAL","is_guest":false}"#
+                    .to_owned(),
+            ),
+            (
+                200,
+                r#"{"user_id":"@alice:example.org","device_id":"LOCAL","is_guest":true}"#
+                    .to_owned(),
+            ),
+        ]);
+        let (sdk, _temp) = fresh_local_sdk(server.addr).await;
+        let credentials =
+            oauth_credentials("test-fixture-old-access", Some("test-fixture-old-refresh"));
+        sdk.restore_oauth_session(&credentials, 1)
+            .await
+            .expect("restore succeeds");
+        let refreshed = sdk
+            .refresh_oauth_session_async(2)
+            .await
+            .expect("refresh call")
+            .expect("refresh succeeds");
+        assert!(
+            refreshed.whoami.is_guest,
+            "post-refresh whoami guest status must propagate to the caller"
+        );
+        assert_eq!(refreshed.whoami.user_id.as_str(), "@alice:example.org");
+        assert_eq!(
+            refreshed.credentials.access_token,
+            "test-fixture-new-access"
+        );
+        let requests = server.requests();
+        let whoami: Vec<_> = requests
+            .iter()
+            .filter(|request| request.path.ends_with("/whoami"))
+            .collect();
+        assert_eq!(whoami.len(), 2, "restore and refresh each confirm whoami");
+        assert!(
+            whoami[1]
+                .headers
+                .to_ascii_lowercase()
+                .contains("authorization: bearer test-fixture-new-access")
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.path.ends_with("/oauth/token")
+                    && request.body.contains("test-fixture-old-refresh"))
         );
     }
 

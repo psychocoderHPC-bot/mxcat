@@ -66,7 +66,7 @@ The daemon sets the requested display name through the authenticated Matrix clie
 
 ### Verify the new device
 
-Signing in creates a Matrix device session but does not mark it verified. Open an existing verified Matrix client such as Element and complete cross-signing device verification for the new mxcat device using the supported emoji/decimal SAS or QR flow. You can start one SAS request from mxcat with `mxcat verify --device ELEMENT_DEVICE_ID`. The target Device ID is the current Element session ID from Device overview, not the mxcat device ID. Then accept the request in Element and compare both sets of verification symbols locally.
+Signing in creates a Matrix device session but does not mark it verified. Open an existing verified Matrix client such as Element and complete cross-signing device verification for the new mxcat device using the supported emoji/decimal SAS flow. mxcat supports outgoing SAS only and does not implement QR verification or native QR login. You can start one SAS request from mxcat with `mxcat verify --device ELEMENT_DEVICE_ID`. The target Device ID is the current Element session ID from Device overview, not the mxcat device ID. Then accept the request in Element and compare both sets of verification symbols locally.
 
 `mxcat verify` starts an outgoing request only; it does not accept Element-initiated verification requests. The target must already be Matrix-verified or owner-cross-signed by the account owner; unknown, current, and unverified non-cross-signed targets are rejected (`VERIFICATION_DENIED` for the last case). Owner-cross-signed targets such as an Element session are allowed as SAS targets while trust and approval still require full verification.
 

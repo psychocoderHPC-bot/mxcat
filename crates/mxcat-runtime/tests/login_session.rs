@@ -2240,6 +2240,142 @@ async fn stale_revocation_marker_without_credentials_allows_fresh_login_and_clea
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wrong_passphrase_login_fails_until_profile_state_is_discarded() {
+    let mut fixture = start_policy_fixture("login-lost-passphrase", false, true).await;
+    let state_dir = fixture.paths.profile_state_dir.clone();
+    // Simulate the SDK state that shares the profile state directory.
+    fs::create_dir_all(state_dir.join("secure")).expect("secure dir");
+    fs::create_dir_all(state_dir.join("matrix-sdk-store")).expect("sdk store dir");
+    fs::write(state_dir.join("secure").join("sdk-store-key.enc"), b"stub")
+        .expect("stub secure store");
+    fs::write(state_dir.join("matrix-sdk-store").join("store.db"), b"stub")
+        .expect("stub sdk store");
+
+    let user = "@alice:example.org";
+    let wrong = fixture
+        .client
+        .call(IpcRequest::Login {
+            user: user.to_owned(),
+            homeserver: None,
+            passphrase: Some(SecretText::new("WRONG-PASSPHRASE")),
+            strict_isolation: false,
+            device_name: None,
+        })
+        .await
+        .expect_err("wrong passphrase login must fail");
+    assert_eq!(wrong.code, "STORE_UNLOCK_FAILED");
+    assert_eq!(wrong.exit_code(), 3);
+    assert!(
+        fixture
+            .backend
+            .state
+            .lock()
+            .unwrap()
+            .start_requests
+            .is_empty(),
+        "wrong passphrase must fail before starting authorization"
+    );
+    let locked = fixture
+        .client
+        .call(IpcRequest::Devices)
+        .await
+        .expect_err("store must remain locked");
+    assert_eq!(locked.code, "STORE_LOCKED");
+
+    // Follow the documented recovery: stop the daemon and discard the profile
+    // state directory (credentials, SDK secure key, SDK store, metadata).
+    drop(fixture.client);
+    fixture.cancel.cancel();
+    let report = fixture.handle.await.expect("join").expect("report");
+    assert_eq!(report.remaining_tasks, 0);
+    assert!(wait_socket_gone(&fixture.paths).await);
+    fs::remove_dir_all(&state_dir).expect("discard profile state directory");
+    assert!(!state_dir.exists());
+
+    let clock = fixture.clock.clone();
+    let provider = Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1));
+    let store: Arc<dyn StateStore> =
+        Arc::new(ProfileStateStore::open(&fixture.paths, provider).expect("fresh store"));
+    let backend = Arc::new(MockLoginBackend::new());
+    backend.push_outcome(success_outcome(
+        user,
+        "DEV-NEW",
+        "https://matrix.example.org",
+        "ACCESS-TOKEN-SECRET-A",
+    ));
+    let backend_trait: SharedBackend = backend.clone();
+    let engine = Arc::new(RuntimeEngine::with_backends_and_clock(
+        backend_trait,
+        Arc::new(UnavailableRtcBackend),
+        clock.clone(),
+    ));
+    let cancel = CancellationToken::new();
+    let handle = spawn_engine_daemon(
+        DaemonConfig::new(fixture.paths.clone()).expect("fresh config"),
+        engine,
+        store.clone(),
+        cancel.clone(),
+    )
+    .await;
+    let mut client = ready_client(&fixture.paths).await;
+    let fresh_passphrase = SecretText::new("NEW-STORE-PASSPHRASE");
+    let started = client
+        .call(IpcRequest::Login {
+            user: user.to_owned(),
+            homeserver: None,
+            passphrase: Some(fresh_passphrase),
+            strict_isolation: false,
+            device_name: None,
+        })
+        .await
+        .expect("fresh login starts after state discard");
+    let login_id = match started {
+        IpcResult::LoginStarted {
+            login_id: Some(login_id),
+            ..
+        } => login_id,
+        other => panic!("expected LoginStarted, got {other:?}"),
+    };
+    clock.advance(1_000);
+    let completed = client
+        .call(IpcRequest::LoginPoll { login_id })
+        .await
+        .expect("fresh login completes");
+    assert!(matches!(completed, IpcResult::LoginCompleted { .. }));
+
+    let reopened = ProfileStateStore::open(
+        &fixture.paths,
+        Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1)),
+    )
+    .expect("reopen fresh store");
+    assert!(reopened.is_locked());
+    assert_eq!(
+        reopened.unlock("STORE-PASSPHRASE-SECRET-E"),
+        Err(StoreError::UnlockFailed)
+    );
+    reopened
+        .unlock("NEW-STORE-PASSPHRASE")
+        .expect("new passphrase unlocks");
+    let credentials = reopened
+        .load_credentials()
+        .expect("load credentials")
+        .expect("credentials saved");
+    assert_eq!(credentials.user_id, user);
+    assert_eq!(credentials.device_id, "DEV-NEW");
+    scan_tree_for_secrets(
+        &fixture.paths.profile_state_dir,
+        &["STORE-PASSPHRASE-SECRET-E", "NEW-STORE-PASSPHRASE"],
+    );
+
+    drop(client);
+    cancel.cancel();
+    let report = handle.await.expect("join").expect("report");
+    assert_eq!(report.remaining_tasks, 0);
+    assert!(wait_socket_gone(&fixture.paths).await);
+    let _env = fixture.env;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn revocation_marker_with_existing_credentials_still_fails_closed_on_restart() {
     let env = EngineEnv::new("marker-existing-creds");
     let paths = env.paths("default");
