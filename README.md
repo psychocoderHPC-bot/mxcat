@@ -9,7 +9,7 @@ mxcat uses Matrix-signaled authenticated WebRTC (DTLS DataChannels), with option
 
 ## Quick start
 
-Prerequisites: Linux at both ends, Rust stable (workspace MSRV 1.96), a C/C++ compiler, CMake, `pkg-config`, and `perl`; SQLite is built from the bundled source through `cc`. You also need a Matrix account whose homeserver supports OAuth device authorization or browser PKCE in `auth_metadata` plus device verification. See [dependencies](docs/dependencies.md) and [getting started](docs/getting-started.md).
+Prerequisites: Linux at both ends, Rust stable (workspace MSRV 1.96), a C/C++ compiler, CMake, `pkg-config`, and `perl`; SQLite is built from the bundled source through `cc`. The optional local HTTP fixture also requires Python 3. You also need a Matrix account whose homeserver supports OAuth device authorization or browser PKCE in `auth_metadata` plus device verification. See [dependencies](docs/dependencies.md) and [getting started](docs/getting-started.md).
 
 **Build once on each machine:**
 
@@ -55,7 +55,7 @@ On Machine B, open `http://127.0.0.1:8080/` after `connect` reports ready. To tr
 
 - Two Linux machines for a basic session. Either role can run on a laptop, workstation, or container; a single host can be used for local signaling experiments with explicit private interfaces and isolated profiles.
 - Rust stable with rustup. The workspace uses edition 2024, resolver 3, and `rust-version = "1.96"`; CI also checks Rust 1.96.0. The locked workspace has ten members and 569 package entries. See [dependencies](docs/dependencies.md).
-- A C/C++ compiler, CMake, `pkg-config`, and `perl` for native crates (`aws-lc-sys`, `ring`, and the bundled SQLite build). SQLite 3.54.1 is compiled statically from `libsqlite3-sys`; no system SQLite development package is required unless `LIBSQLITE3_SYS_USE_PKG_CONFIG` is set.
+- A C/C++ compiler, CMake, `pkg-config`, and `perl` for native crates (`aws-lc-sys`, `ring`, and the bundled SQLite build). SQLite 3.54.1 is compiled statically from `libsqlite3-sys`; an unset `LIBSQLITE3_SYS_USE_PKG_CONFIG` or the value `0` keeps the bundled build, while a nonzero value forces linking a system SQLite development package.
 - A Matrix account on a homeserver that advertises OAuth device authorization or browser PKCE in `auth_metadata` and supports device verification. A working account does not authorize exposing a service; the network owner must permit the service and the selected STUN or TURN provider.
 - One independent Matrix device session per mxcat installation. Do not copy a session token or crypto store between machines.
 
@@ -119,7 +119,7 @@ Precedence is command line, then `MXCAT_` environment overrides, then the select
 ```json
 {"schema":1,"event":"ready","job":"c7","name":"foo","local":"127.0.0.1:8080","peer":"WORK_DEVICE_ID","path":"direct"}
 {"schema":1,"event":"result","action":"warning","message":"Matrix login grants broad Client-Server API access (for example urn:matrix:client:api:*). Filtered sync minimizes data transfer but does not make the token least-privileged; use a dedicated Matrix account without personal rooms for strict isolation."}
-{"schema":1,"event":"result","action":"login_completed","message":"logged in with device DEV-NEW at https://matrix.example.org (state complete)"}
+{"schema":1,"event":"result","action":"login_completed","message":"logged in @you:example.org with device DEV-NEW at https://matrix.example.org (state complete)"}
 {"schema":1,"event":"error","code":"STORE_LOCKED","message":"profile store is locked; passphrase required","recovery":"Run `mxcat login` or unlock the profile with its passphrase.","exit_status":3}
 ```
 
