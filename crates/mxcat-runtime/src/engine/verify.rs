@@ -178,6 +178,7 @@ pub(crate) async fn run_verification_driver(
     backend: SharedBackend,
     tx: mpsc::Sender<ActorMsg>,
     connection_id: u64,
+    generation: u64,
     mut snapshot: VerificationSnapshot,
     mut decisions: mpsc::UnboundedReceiver<VerificationDecision>,
     cancel: CancellationToken,
@@ -193,6 +194,8 @@ pub(crate) async fn run_verification_driver(
         let _ = tx
             .send(ActorMsg::VerificationUpdate {
                 connection_id,
+                generation,
+                device: snapshot.device.clone(),
                 outcome: VerificationOutcome::Snapshot(snapshot.clone()),
             })
             .await;
@@ -237,6 +240,8 @@ pub(crate) async fn run_verification_driver(
                                     let _ = tx
                                         .send(ActorMsg::VerificationUpdate {
                                             connection_id,
+                                            generation,
+                                            device: snapshot.device.clone(),
                                             outcome: VerificationOutcome::Snapshot(snapshot.clone()),
                                         })
                                         .await;
@@ -253,27 +258,28 @@ pub(crate) async fn run_verification_driver(
                                 }
                                 Err(error) => {
                                     let failure = VerificationFailure::from_engine_error(&error);
+                                    cancel_backend(&backend, &verification_id).await;
                                     let _ = decision
                                         .ack
                                         .send(Err(failure.clone().into_engine_error()));
-                                    cancel_backend(&backend, &verification_id).await;
                                     break VerificationOutcome::Failed(failure);
                                 }
                             }
                         } else {
-                            let failure = match mismatch_with_deadline(
+                            let mismatch_result = mismatch_with_deadline(
                                 &backend,
                                 &verification_id,
                                 &cancel,
                                 monotonic_clock.clone(),
                                 deadline,
                             )
-                            .await
-                            {
+                            .await;
+                            let failure = match mismatch_result {
                                 Ok(_) => mismatch_failure(
                                     "SAS symbols did not match; verification was cancelled",
                                 ),
                                 Err(error) => {
+                                    cancel_backend(&backend, &verification_id).await;
                                     let mapped = VerificationFailure::from_engine_error(&error);
                                     if mapped.kind == VerificationFailureKind::Mismatch {
                                         mapped
@@ -339,11 +345,11 @@ pub(crate) async fn run_verification_driver(
                                 "SAS symbols are not ready for confirmation".into(),
                             );
                             let failure = VerificationFailure::from_engine_error(&error);
-                            let _ = decision.ack.send(Err(error));
                             cancel_backend(&backend, &verification_id).await;
+                            let _ = decision.ack.send(Err(error));
                             break VerificationOutcome::Failed(failure);
                         }
-                        let _ = mismatch_with_deadline(
+                        let mismatch_result = mismatch_with_deadline(
                             &backend,
                             &verification_id,
                             &cancel,
@@ -351,6 +357,9 @@ pub(crate) async fn run_verification_driver(
                             deadline,
                         )
                         .await;
+                        if mismatch_result.is_err() {
+                            cancel_backend(&backend, &verification_id).await;
+                        }
                         let failure = mismatch_failure(
                             "verification was declined before the SAS prompt",
                         );
@@ -390,6 +399,8 @@ pub(crate) async fn run_verification_driver(
     let _ = tx
         .send(ActorMsg::VerificationUpdate {
             connection_id,
+            generation,
+            device: snapshot.device,
             outcome,
         })
         .await;

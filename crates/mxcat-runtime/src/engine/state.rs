@@ -349,13 +349,36 @@ impl AuthState {
         self.enrollment_seen.clear();
     }
 
+    /// Whether the device currently has an explicit verification Reset marker.
+    pub fn device_verification_reset(&self, device: &str) -> bool {
+        self.device_trust.is_reset(device)
+            || MatrixDeviceId::parse(device).ok().is_some_and(|device_id| {
+                self.adapter.as_ref().is_some_and(|adapter| {
+                    adapter
+                        .directory
+                        .get(&device_id)
+                        .is_some_and(|record| record.verification == VerificationState::Reset)
+                })
+            })
+    }
+
     /// Explicitly mark a device verified after a completed SAS confirmation.
     ///
-    /// Clears any Reset/key-change state for the current key and advances the
-    /// trust epoch; callers hold the approval gate and persist the result.
-    pub fn mark_device_verified(&mut self, device: &str) -> Result<(), EngineError> {
+    /// `expected_key_fingerprint` is the key captured when the SAS flow
+    /// started. Completion fails closed with `TrustRequired` if the directory
+    /// key rotated, a session was revoked, or a new Reset appeared during the
+    /// flow; a Reset that already existed for the captured key at start is the
+    /// fresh verification requested after rotation and may be cleared. Callers
+    /// hold the approval gate and persist the result.
+    pub fn mark_device_verified(
+        &mut self,
+        device: &str,
+        expected_key_fingerprint: &str,
+        started_reset: bool,
+    ) -> Result<(), EngineError> {
         let device_id = MatrixDeviceId::parse(device)
             .map_err(|err| EngineError::InvalidRequest(err.to_string()))?;
+        let trust_reset = self.device_trust.is_reset(device);
         let adapter = self.ensure_adapter()?;
         let Some(record) = adapter.directory.get(&device_id).cloned() else {
             return Err(EngineError::TrustRequired(
@@ -370,6 +393,17 @@ impl AuthState {
         let key = record
             .key
             .ok_or_else(|| EngineError::TrustRequired("device has no key to verify".into()))?;
+        if key.short_fingerprint() != expected_key_fingerprint {
+            return Err(EngineError::TrustRequired(
+                "device key changed during verification; verification cannot restore trust".into(),
+            ));
+        }
+        let current_reset = record.verification == VerificationState::Reset || trust_reset;
+        if current_reset && !started_reset {
+            return Err(EngineError::TrustRequired(
+                "device verification state changed during verification; verify again".into(),
+            ));
+        }
         adapter
             .directory
             .mark_verified(&device_id, &key, true)
@@ -1943,7 +1977,9 @@ mod tests {
             restored.trust_epoch, epoch_after_sync,
             "unchanged sync must not bump epoch while Reset persists"
         );
-        restored.mark_device_verified("PEER").unwrap();
+        restored
+            .mark_device_verified("PEER", &new_key.short_fingerprint(), true)
+            .unwrap();
         assert_eq!(
             restored
                 .adapter
