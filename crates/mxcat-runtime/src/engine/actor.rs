@@ -6666,40 +6666,56 @@ async fn refresh_turn_session(
     turn: &TurnSessionState,
     now_ms: u64,
 ) -> TurnRefreshOutcome {
-    let lease = match backend.turn_lease(now_ms).await {
-        Ok(lease) if !lease.is_expired(now_ms) => lease,
+    match backend.turn_lease(now_ms).await {
+        Ok(lease) if !lease.is_expired(now_ms) => {
+            turn.provider.update(lease.clone());
+            match peer.refresh_turn_credentials().await {
+                Ok(()) => TurnRefreshOutcome::Refreshed(lease),
+                Err(error) => {
+                    let reason = format!("TURN refresh failed: {error}");
+                    turn.provider.invalidate(reason.clone());
+                    if turn.relay_only {
+                        let _ = peer.close().await;
+                        TurnRefreshOutcome::FailedClosed(format!("relay-only {reason}"))
+                    } else if matches!(error, EngineError::NoIcePath(_)) {
+                        let _ = peer.close().await;
+                        TurnRefreshOutcome::FailedClosed(reason)
+                    } else {
+                        tracing::warn!(
+                            %error,
+                            "Matrix TURN refresh failed; continuing with configured local candidates"
+                        );
+                        TurnRefreshOutcome::Warning {
+                            retry_at_ms: now_ms.saturating_add(TURN_REFRESH_RETRY_MS),
+                        }
+                    }
+                }
+            }
+        }
         Ok(_) => {
             let reason = "Matrix TURN credentials expired".to_owned();
             turn.provider.invalidate(reason.clone());
-            return handle_turn_refresh_failure(peer, turn, reason, now_ms).await;
+            handle_turn_refresh_failure(peer, turn, reason, now_ms).await
         }
         Err(error) => {
             let reason = format!("Matrix TURN refresh failed: {error}");
-            turn.provider.invalidate(reason.clone());
-            return handle_turn_refresh_failure(peer, turn, reason, now_ms).await;
-        }
-    };
-    turn.provider.update(lease.clone());
-    match peer.refresh_turn_credentials().await {
-        Ok(()) => TurnRefreshOutcome::Refreshed(lease),
-        Err(error) => {
-            let reason = format!("TURN refresh failed: {error}");
-            turn.provider.invalidate(reason.clone());
-            if turn.relay_only {
-                let _ = peer.close().await;
-                TurnRefreshOutcome::FailedClosed(format!("relay-only {reason}"))
-            } else if matches!(error, EngineError::NoIcePath(_)) {
-                let _ = peer.close().await;
-                TurnRefreshOutcome::FailedClosed(reason)
-            } else {
+            // A transient fetch failure must not invalidate a still-valid
+            // provider lease or push an empty credential set into the active
+            // RTC session. Keep the old lease usable and schedule a bounded
+            // retry; invalidate only after expiry or in relay-only mode.
+            if !turn.relay_only && !turn.lease.is_expired(now_ms) {
+                let retry_at_ms = now_ms
+                    .saturating_add(TURN_REFRESH_RETRY_MS)
+                    .min(turn.lease.expires_at_ms);
                 tracing::warn!(
-                    %error,
-                    "Matrix TURN refresh failed; continuing with configured local candidates"
+                    reason = %reason,
+                    retry_at_ms,
+                    "Matrix TURN refresh failed while the current lease is still valid; keeping the lease and scheduling retry"
                 );
-                TurnRefreshOutcome::Warning {
-                    retry_at_ms: now_ms.saturating_add(TURN_REFRESH_RETRY_MS),
-                }
+                return TurnRefreshOutcome::Warning { retry_at_ms };
             }
+            turn.provider.invalidate(reason.clone());
+            handle_turn_refresh_failure(peer, turn, reason, now_ms).await
         }
     }
 }

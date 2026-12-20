@@ -216,6 +216,17 @@ fn matrix_stun_ice() -> IcePolicyWire {
     }
 }
 
+fn matrix_no_stun_ice() -> IcePolicyWire {
+    IcePolicyWire {
+        stun: Vec::new(),
+        no_stun: true,
+        turn: TurnModeWire::Matrix,
+        relay_only: false,
+        ip_family: IpFamilyWire::Auto,
+        network_consent: true,
+    }
+}
+
 fn matrix_relay_only_ice() -> IcePolicyWire {
     IcePolicyWire {
         stun: Vec::new(),
@@ -420,16 +431,19 @@ async fn failed_turn_refresh_warns_and_keeps_matrix_mode_session() {
     .await;
     pair.clock.advance(95_000);
     wait_until(Duration::from_secs(3), || async {
-        pair.hub.turn_lease_calls(CONNECTOR) >= 2 && pair.hub.turn_refresh_calls(CONNECTOR) >= 1
+        pair.hub.turn_lease_calls(CONNECTOR) >= 2
     })
     .await;
-    let detail = pair
-        .hub
-        .turn_provider_result(CONNECTOR)
-        .expect("provider refresh result recorded");
-    assert!(
-        detail.contains("turn endpoint down"),
-        "failure reason must reach the RTC provider: {detail}"
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        pair.hub.turn_refresh_calls(CONNECTOR),
+        0,
+        "an unexpired lease must not be pushed through a failing peer refresh"
+    );
+    assert_eq!(
+        pair.hub.turn_provider_result(CONNECTOR),
+        None,
+        "provider credentials must remain untouched while the old lease is valid"
     );
     assert!(
         status_jobs(&mut connector_client)
@@ -441,6 +455,65 @@ async fn failed_turn_refresh_warns_and_keeps_matrix_mode_session() {
     assert_eq!(
         pair.hub.turn_request_stun(CONNECTOR),
         vec!["stun:stun.internal.example:3478".to_owned()]
+    );
+    let _ = connector_client
+        .call(IpcRequest::Stop {
+            selector: mxcat_runtime::StopSelectorWire::Name { name: "foo".into() },
+        })
+        .await
+        .unwrap();
+    let _ = listener_client
+        .call(IpcRequest::Stop {
+            selector: mxcat_runtime::StopSelectorWire::Name { name: "foo".into() },
+        })
+        .await
+        .unwrap();
+    drop(target_listener);
+    let pair = pair;
+    pair.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn transient_turn_refresh_failure_keeps_no_stun_matrix_session_on_valid_lease() {
+    let t0 = 2_500_000u64;
+    let pair = start_pair("turn-refresh-no-stun", t0).await;
+    pair.hub.push_turn_lease(
+        CONNECTOR,
+        turn_lease(t0, t0 + 120_000, t0 + 90_000, "turn-user-1"),
+    );
+    pair.hub
+        .push_turn_error(CONNECTOR, "transient turn endpoint down");
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let mut listener_client = pair.listener_client().await;
+    let mut connector_client = pair.connector_client().await;
+    let (_connect_job, _local_addr) = establish(
+        &pair,
+        &mut listener_client,
+        &mut connector_client,
+        target_addr.port(),
+        matrix_no_stun_ice(),
+    )
+    .await;
+    wait_until(Duration::from_secs(3), || async {
+        pair.hub.turn_lease_calls(CONNECTOR) == 1
+    })
+    .await;
+    assert!(pair.hub.turn_request_stun(CONNECTOR).is_empty());
+    pair.clock.advance(95_000);
+    wait_until(Duration::from_secs(3), || async {
+        pair.hub.turn_lease_calls(CONNECTOR) >= 2
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(pair.hub.turn_refresh_calls(CONNECTOR), 0);
+    assert_eq!(pair.hub.turn_provider_result(CONNECTOR), None);
+    assert!(
+        status_jobs(&mut connector_client)
+            .await
+            .iter()
+            .any(|job| job.name == "foo"),
+        "a transient refresh failure before lease expiry must keep the no-STUN session alive"
     );
     let _ = connector_client
         .call(IpcRequest::Stop {

@@ -1520,6 +1520,44 @@ impl DeviceDirectory {
         update
     }
 
+    /// Updates a device from a directory fetch while preserving existing local
+    /// verification, approval, pinned key, revocation and owner-cross-signing
+    /// state when the fetched key is unchanged.
+    ///
+    /// Used when a local verification or approval change raced a delayed
+    /// directory fetch. A changed, added or removed key falls back to the
+    /// normal [`Self::update_device`] fail-closed reset behavior.
+    pub fn update_device_preserving_local_trust(
+        &mut self,
+        device_id: DeviceId,
+        label: Option<String>,
+        key: Option<DeviceKey>,
+        verified_by_matrix: bool,
+        cross_signed_by_owner: bool,
+    ) -> DeviceUpdate {
+        let preserve = self
+            .devices
+            .get(&device_id)
+            .is_some_and(|record| record.key == key);
+        if !preserve {
+            return self.update_device(
+                device_id,
+                label,
+                key,
+                verified_by_matrix,
+                cross_signed_by_owner,
+            );
+        }
+        if let Some(record) = self.devices.get_mut(&device_id) {
+            record.label = label;
+        }
+        DeviceUpdate {
+            device_id: Some(device_id),
+            epoch: self.epoch,
+            ..DeviceUpdate::default()
+        }
+    }
+
     /// Records explicit verification result. Failed verification never grants
     /// or preserves approval.
     pub fn mark_verified(
