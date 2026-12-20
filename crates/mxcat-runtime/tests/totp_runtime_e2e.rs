@@ -720,6 +720,74 @@ async fn totp_lock_closes_active_session_and_locks_vault() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_lock_and_unlock_never_mix_key_state() {
+    let pair = Pair::new("lock-unlock-race").await;
+    let paths = pair.env.paths("listener");
+    let mut lock_client = ready_client(&paths).await;
+    let mut unlock_client = ready_client(&paths).await;
+
+    // Hold Lock inside store.lock() and start Unlock while it is in flight.
+    // Lock and Unlock share the lifecycle/credential lock so Unlock must wait
+    // instead of interleaving store and TOTP key state.
+    pair.listener_store.arm_block_next_store_lock();
+    let lock_task = tokio::spawn(async move { lock_client.call(IpcRequest::Lock).await });
+    let store = pair.listener_store.clone();
+    let blocked = tokio::task::spawn_blocking(move || {
+        store.wait_for_blocked_store_lock(Duration::from_secs(5))
+    })
+    .await
+    .expect("wait task");
+    assert!(blocked, "lock did not reach store lock");
+    let unlock_task = tokio::spawn(async move {
+        unlock_client
+            .call(IpcRequest::Unlock {
+                passphrase: SecretText::new(PASSPHRASE),
+            })
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !unlock_task.is_finished(),
+        "unlock interleaved with an in-flight lock"
+    );
+    pair.listener_store.release_blocked_store_lock();
+    let locked = lock_task.await.expect("lock task").expect("lock succeeds");
+    assert!(matches!(locked, IpcResult::Locked));
+    let unlocked = unlock_task
+        .await
+        .expect("unlock task")
+        .expect("unlock succeeds");
+    assert!(matches!(unlocked, IpcResult::Unlocked { .. }));
+
+    let mut verifier = ready_client(&paths).await;
+    let store_locked = pair.listener_store.is_locked();
+    let totp_state = match verifier.call(IpcRequest::TotpList).await.expect("list") {
+        IpcResult::TotpList { vault_state, .. } => vault_state,
+        other => panic!("unexpected list: {other:?}"),
+    };
+    assert_eq!(
+        store_locked,
+        totp_state == "locked",
+        "store and TOTP key state diverged: store_locked={store_locked} totp={totp_state}"
+    );
+    assert!(!store_locked && totp_state == "unlocked");
+
+    // A final Lock must leave neither store nor TOTP key material resident.
+    let locked = verifier.call(IpcRequest::Lock).await.expect("final lock");
+    assert!(matches!(locked, IpcResult::Locked));
+    assert!(pair.listener_store.is_locked());
+    match verifier
+        .call(IpcRequest::TotpList)
+        .await
+        .expect("list after lock")
+    {
+        IpcResult::TotpList { vault_state, .. } => assert_eq!(vault_state, "locked"),
+        other => panic!("unexpected list: {other:?}"),
+    }
+    pair.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_lock_and_listener_start_are_serialized() {
     let pair = Pair::new("lock-start-race").await;
     let paths = pair.env.paths("listener");

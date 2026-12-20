@@ -2838,6 +2838,7 @@ dependencies = [
  "clap_complete",
  "clap_mangen",
  "mxcat-core",
+ "mxcat-matrix",
  "mxcat-protocol",
  "mxcat-runtime",
  "nix",

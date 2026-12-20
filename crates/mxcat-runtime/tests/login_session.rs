@@ -12,19 +12,19 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use engine_common::{
-    ControlledStore, EngineEnv, key_fingerprint, ready_client, spawn_engine_daemon,
+    ControlledStore, EngineEnv, approvals_for, key_fingerprint, ready_client, spawn_engine_daemon,
 };
 use mxcat_protocol::{EnrollmentMessage, Message};
 use mxcat_runtime::engine::backend::BackendFuture;
 use mxcat_runtime::{
-    ApprovalState, AuthRefreshStatus, CREDENTIALS_SCHEMA_VERSION, ConnectRequest, DaemonConfig,
-    DirectoryDevice, EngineCommand, EngineContext, EngineError, EngineHandler, IcePolicyWire,
-    InstalledSession, IpFamilyWire, IpcClient, IpcRequest, IpcResult, ListenRequest,
+    AccountBinding, ApprovalState, AuthRefreshStatus, CREDENTIALS_SCHEMA_VERSION, ConnectRequest,
+    DaemonConfig, DirectoryDevice, EngineCommand, EngineContext, EngineError, EngineHandler,
+    IcePolicyWire, InstalledSession, IpFamilyWire, IpcClient, IpcRequest, IpcResult, ListenRequest,
     ListenerModeWire, LoginConfirmation, LoginPollOutcome, LoginStart, LoginStartRequest,
-    MatrixBackend, OwnIdentity, ProfilePaths, ProfileStateStore, RefreshOutcome, RestoreOutcome,
-    RestoreSessionRequest, RuntimeEngine, SecretText, SharedBackend, StateStore, StoreError,
-    StoredCredentials, TurnModeWire, UnavailableRtcBackend, UnlockablePassphraseKeyProvider,
-    read_frame_bytes, write_frame_body,
+    MatrixBackend, OwnIdentity, ProfilePaths, ProfileStateStore, RefreshOutcome, RestoreFailure,
+    RestoreFuture, RestoreOutcome, RestoreSessionRequest, RuntimeEngine, SecretText, SharedBackend,
+    StateStore, StoreError, StoredCredentials, TurnModeWire, UnavailableRtcBackend,
+    UnlockablePassphraseKeyProvider, read_frame_bytes, write_frame_body,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -123,6 +123,7 @@ struct MockState {
     start_requests: Vec<RecordedStart>,
     restore_requests: Vec<RecordedRestore>,
     restore_failures: VecDeque<String>,
+    restore_refresh_failures: VecDeque<(String, StoredCredentials)>,
     restore_refreshed: VecDeque<Option<StoredCredentials>>,
     poll_failures: VecDeque<String>,
     start_gates: VecDeque<LoginBlock>,
@@ -158,6 +159,7 @@ impl MockLoginBackend {
                 start_requests: Vec::new(),
                 restore_requests: Vec::new(),
                 restore_failures: VecDeque::new(),
+                restore_refresh_failures: VecDeque::new(),
                 restore_refreshed: VecDeque::new(),
                 poll_failures: VecDeque::new(),
                 start_gates: VecDeque::new(),
@@ -257,6 +259,18 @@ impl MockLoginBackend {
             .unwrap()
             .restore_refreshed
             .push_back(Some(credentials));
+    }
+
+    fn fail_next_restore_network_with_refreshed(
+        &self,
+        message: &str,
+        credentials: StoredCredentials,
+    ) {
+        self.state
+            .lock()
+            .unwrap()
+            .restore_refresh_failures
+            .push_back((message.to_owned(), credentials));
     }
 
     fn fail_next_poll(&self, message: &str) {
@@ -432,15 +446,18 @@ impl MatrixBackend for MockLoginBackend {
         })
     }
 
-    fn restore_session<'a>(
-        &'a self,
-        request: RestoreSessionRequest,
-    ) -> BackendFuture<'a, RestoreOutcome> {
+    fn restore_session<'a>(&'a self, request: RestoreSessionRequest) -> RestoreFuture<'a> {
         Box::pin(async move {
             let (gate, previous_generation) = {
                 let mut guard = self.state.lock().unwrap();
                 if let Some(message) = guard.restore_failures.pop_front() {
-                    return Err(EngineError::LoginRequired(message));
+                    return Err(RestoreFailure::from(EngineError::LoginRequired(message)));
+                }
+                if let Some((message, refreshed)) = guard.restore_refresh_failures.pop_front() {
+                    return Err(RestoreFailure {
+                        error: EngineError::Network(message),
+                        refreshed_credentials: Some(refreshed),
+                    });
                 }
                 guard.restore_requests.push(RecordedRestore {
                     user: request.credentials.user_id.clone(),
@@ -462,9 +479,9 @@ impl MatrixBackend for MockLoginBackend {
             if let Some(current) = current
                 && previous_generation != Some(current)
             {
-                return Err(EngineError::Busy(
+                return Err(RestoreFailure::from(EngineError::Busy(
                     "Matrix session changed during restore; retry".into(),
-                ));
+                )));
             }
             let identity = OwnIdentity {
                 user_id: request.credentials.user_id.clone(),
@@ -4765,6 +4782,91 @@ async fn restore_time_refresh_persists_rotated_credentials_and_restart_uses_them
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restore_time_refresh_failure_persists_rotated_credentials_for_retry() {
+    let env = EngineEnv::new("restore-refresh-failure-persist");
+    let paths = env.paths("default");
+    {
+        let seed = ProfileStateStore::open(
+            &paths,
+            Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1)),
+        )
+        .expect("open seed store");
+        seed.unlock("passphrase").expect("unlock seed store");
+        seed.save_credentials(&refreshed_credentials("OLD-RESTORE-TOKEN", 10))
+            .expect("seed credentials");
+    }
+    let store: Arc<dyn StateStore> = Arc::new(
+        ProfileStateStore::open(
+            &paths,
+            Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1)),
+        )
+        .expect("reopen locked store"),
+    );
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let backend = Arc::new(MockLoginBackend::new());
+    backend.fail_next_restore_network_with_refreshed(
+        "transient whoami failure after refresh",
+        refreshed_credentials("ROTATED-ON-ERROR-TOKEN", 20),
+    );
+    let engine = Arc::new(RuntimeEngine::with_backends_and_clock(
+        backend.clone(),
+        Arc::new(UnavailableRtcBackend),
+        clock.clone(),
+    ));
+    let cancel = CancellationToken::new();
+    let handle = spawn_engine_daemon(
+        DaemonConfig::new(paths.clone()).expect("daemon config"),
+        engine,
+        store.clone(),
+        cancel.clone(),
+    )
+    .await;
+    let mut client = ready_client(&paths).await;
+    let error = client
+        .call(IpcRequest::Unlock {
+            passphrase: SecretText::new("passphrase"),
+        })
+        .await
+        .expect_err("transient post-refresh failure must fail the unlock");
+    assert_eq!(error.code, "NETWORK_FAILURE");
+    let persisted = store
+        .load_credentials()
+        .expect("load persisted rotation")
+        .expect("rotated credentials must be persisted despite restore failure");
+    assert_eq!(persisted.access_token.expose(), "ROTATED-ON-ERROR-TOKEN");
+    assert!(
+        persisted.access_token_expires_at_ms.is_some(),
+        "rotated credentials must have stamped expiry"
+    );
+    assert!(backend.live_session().is_none());
+
+    let unlocked = client
+        .call(IpcRequest::Unlock {
+            passphrase: SecretText::new("passphrase"),
+        })
+        .await
+        .expect("retry unlock uses persisted rotated credentials");
+    assert!(matches!(
+        unlocked,
+        IpcResult::Unlocked { user: Some(_), .. }
+    ));
+    {
+        let guard = backend.state.lock().unwrap();
+        let restore = guard.restore_requests.last().expect("restore request");
+        assert_eq!(
+            restore.access_token, "ROTATED-ON-ERROR-TOKEN",
+            "retry must restore using the rotated credentials surfaced by the failed restore"
+        );
+    }
+    drop(client);
+    cancel.cancel();
+    let report = handle.await.expect("daemon join").expect("daemon result");
+    assert_eq!(report.remaining_tasks, 0);
+    assert!(wait_socket_gone(&paths).await);
+    let _ = env;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn restore_time_refresh_identity_mismatch_fails_closed() {
     let mut fx = start_policy_fixture("restore-refresh-mismatch", false, true).await;
     let mut mismatched = refreshed_credentials("WRONG-DEVICE-TOKEN", 20);
@@ -5095,4 +5197,288 @@ async fn concurrent_login_start_returns_busy_and_keeps_single_paired_flow() {
         .await
         .expect("cancel replacement");
     stop_fixture(fixture).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn login_account_binding_survives_logout_and_rejects_account_switch() {
+    let mut fixture = start_fixture("account-binding-logout").await;
+    let passphrase = SecretText::new("STORE-PASSPHRASE-SECRET-E");
+    let alice = "@alice:example.org";
+    let bob = "@bob:example.org";
+    fixture.backend.set_expected_device("DEV-A");
+    fixture.backend.push_outcome(success_outcome(
+        alice,
+        "DEV-A",
+        "https://matrix.example.org",
+        "TOKEN-A",
+    ));
+    let started = fixture
+        .client
+        .call(IpcRequest::Login {
+            user: alice.to_owned(),
+            homeserver: None,
+            passphrase: Some(passphrase.clone()),
+            strict_isolation: false,
+            device_name: None,
+        })
+        .await
+        .expect("alice login start");
+    let login_id = match started {
+        IpcResult::LoginStarted {
+            login_id: Some(login_id),
+            ..
+        } => login_id,
+        other => panic!("expected LoginStarted, got {other:?}"),
+    };
+    fixture.clock.advance(1_000);
+    assert!(matches!(
+        fixture
+            .client
+            .call(IpcRequest::LoginPoll { login_id })
+            .await
+            .expect("alice login poll"),
+        IpcResult::LoginCompleted { .. }
+    ));
+    assert_eq!(
+        fixture
+            .store
+            .load_account_binding()
+            .unwrap()
+            .expect("binding persisted on login")
+            .user_id,
+        alice
+    );
+    assert!(fixture.store.load_credentials().unwrap().is_some());
+
+    let logout = fixture.client.call(IpcRequest::Logout).await.unwrap();
+    assert!(matches!(logout, IpcResult::LoggedOut { .. }));
+    assert!(fixture.store.load_credentials().unwrap().is_none());
+    assert_eq!(
+        fixture
+            .store
+            .load_account_binding()
+            .unwrap()
+            .expect("binding retained across logout")
+            .user_id,
+        alice
+    );
+
+    let start_count = fixture.backend.state.lock().unwrap().start_requests.len();
+    let mismatch = fixture
+        .client
+        .call(IpcRequest::Login {
+            user: bob.to_owned(),
+            homeserver: None,
+            passphrase: None,
+            strict_isolation: false,
+            device_name: None,
+        })
+        .await
+        .expect_err("different account after logout must be rejected");
+    assert_eq!(mismatch.code, "ACCOUNT_MISMATCH");
+    assert_eq!(mismatch.exit_code(), 2);
+    assert_eq!(
+        fixture.backend.state.lock().unwrap().start_requests.len(),
+        start_count,
+        "rejected account must never start a backend login"
+    );
+    assert!(fixture.store.load_credentials().unwrap().is_none());
+    assert_eq!(
+        fixture
+            .store
+            .load_account_binding()
+            .unwrap()
+            .unwrap()
+            .user_id,
+        alice
+    );
+
+    let relogin = fixture
+        .client
+        .call(IpcRequest::Login {
+            user: alice.to_owned(),
+            homeserver: None,
+            passphrase: Some(passphrase),
+            strict_isolation: false,
+            device_name: None,
+        })
+        .await
+        .expect("same account re-login must stay allowed");
+    assert!(matches!(relogin, IpcResult::LoginStarted { .. }));
+    stop_fixture(fixture).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn locked_startup_unlock_backfills_account_binding_and_blocks_switch() {
+    let env = EngineEnv::new("account-binding-locked-backfill");
+    let paths = env.paths("default");
+    let alice = "@alice:example.org";
+    let bob = "@bob:example.org";
+    {
+        let provider = Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1));
+        let seed = ProfileStateStore::open(&paths, provider).expect("seed store");
+        seed.unlock("STORE-PASSPHRASE-SECRET-E")
+            .expect("unlock seed store");
+        seed.save_credentials(&StoredCredentials {
+            schema_version: CREDENTIALS_SCHEMA_VERSION,
+            user_id: alice.to_owned(),
+            device_id: "DEV1".to_owned(),
+            homeserver: "https://matrix.example.org".to_owned(),
+            access_token: SecretText::new("SEED-ACCESS-TOKEN"),
+            refresh_token: None,
+            oauth_session_json: None,
+            access_token_expires_at_ms: None,
+            saved_at_ms: 1,
+        })
+        .expect("seed credentials");
+        seed.save_approvals(&approvals_for(&[("PEER1", "fp-peer1")]))
+            .expect("seed approvals");
+    }
+    let provider = Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1));
+    let store: Arc<dyn StateStore> =
+        Arc::new(ProfileStateStore::open(&paths, provider).expect("reopen locked store"));
+    assert!(store.is_locked());
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let backend = Arc::new(MockLoginBackend::new());
+    let engine = Arc::new(RuntimeEngine::with_backends_and_clock(
+        backend.clone(),
+        Arc::new(UnavailableRtcBackend),
+        clock,
+    ));
+    let cancel = CancellationToken::new();
+    let handle = spawn_engine_daemon(
+        DaemonConfig::new(paths.clone()).unwrap(),
+        engine,
+        store.clone(),
+        cancel.clone(),
+    )
+    .await;
+    let mut client = ready_client(&paths).await;
+    let passphrase = SecretText::new("STORE-PASSPHRASE-SECRET-E");
+
+    let mismatch = client
+        .call(IpcRequest::Login {
+            user: bob.to_owned(),
+            homeserver: None,
+            passphrase: Some(passphrase.clone()),
+            strict_isolation: false,
+            device_name: None,
+        })
+        .await
+        .expect_err("locked legacy profile rejects a different account");
+    assert_eq!(mismatch.code, "ACCOUNT_MISMATCH");
+    assert_eq!(mismatch.exit_code(), 2);
+    assert!(backend.state.lock().unwrap().start_requests.is_empty());
+
+    let unlocked = client
+        .call(IpcRequest::Unlock {
+            passphrase: passphrase.clone(),
+        })
+        .await
+        .expect("unlock alice");
+    assert!(matches!(
+        unlocked,
+        IpcResult::Unlocked { ref user, .. } if user.as_deref() == Some(alice)
+    ));
+    assert_eq!(
+        store
+            .load_account_binding()
+            .unwrap()
+            .expect("unlock backfills binding")
+            .user_id,
+        alice
+    );
+    let logout = client.call(IpcRequest::Logout).await.unwrap();
+    assert!(matches!(logout, IpcResult::LoggedOut { .. }));
+    assert!(store.load_credentials().unwrap().is_none());
+    assert_eq!(
+        store.load_account_binding().unwrap().unwrap().user_id,
+        alice
+    );
+    let mismatch = client
+        .call(IpcRequest::Login {
+            user: bob.to_owned(),
+            homeserver: None,
+            passphrase: None,
+            strict_isolation: false,
+            device_name: None,
+        })
+        .await
+        .expect_err("logout keeps the account binding");
+    assert_eq!(mismatch.code, "ACCOUNT_MISMATCH");
+    assert_eq!(mismatch.exit_code(), 2);
+    assert!(backend.state.lock().unwrap().start_requests.is_empty());
+    assert_eq!(store.load_approvals().unwrap().approved_devices.len(), 1);
+    cancel.cancel();
+    let report = handle.await.unwrap().unwrap();
+    assert_eq!(report.remaining_tasks, 0);
+    let _ = env;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn locked_startup_reads_persisted_binding_before_unlock() {
+    let env = EngineEnv::new("account-binding-locked-early");
+    let paths = env.paths("default");
+    let alice = "@alice:example.org";
+    let bob = "@bob:example.org";
+    {
+        let provider = Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1));
+        let seed = ProfileStateStore::open(&paths, provider).expect("seed store");
+        seed.unlock("STORE-PASSPHRASE-SECRET-E")
+            .expect("unlock seed store");
+        seed.save_credentials(&StoredCredentials {
+            schema_version: CREDENTIALS_SCHEMA_VERSION,
+            user_id: alice.to_owned(),
+            device_id: "DEV1".to_owned(),
+            homeserver: "https://matrix.example.org".to_owned(),
+            access_token: SecretText::new("SEED-ACCESS-TOKEN"),
+            refresh_token: None,
+            oauth_session_json: None,
+            access_token_expires_at_ms: None,
+            saved_at_ms: 1,
+        })
+        .expect("seed credentials");
+        seed.save_account_binding(&AccountBinding::new(alice))
+            .expect("seed binding");
+        seed.save_approvals(&approvals_for(&[("PEER1", "fp-peer1")]))
+            .expect("seed approvals");
+    }
+    let provider = Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1));
+    let store: Arc<dyn StateStore> =
+        Arc::new(ProfileStateStore::open(&paths, provider).expect("reopen locked store"));
+    assert!(store.is_locked());
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let backend = Arc::new(MockLoginBackend::new());
+    let engine = Arc::new(RuntimeEngine::with_backends_and_clock(
+        backend.clone(),
+        Arc::new(UnavailableRtcBackend),
+        clock,
+    ));
+    let cancel = CancellationToken::new();
+    let handle = spawn_engine_daemon(
+        DaemonConfig::new(paths.clone()).unwrap(),
+        engine,
+        store.clone(),
+        cancel.clone(),
+    )
+    .await;
+    let mut client = ready_client(&paths).await;
+    let mismatch = client
+        .call(IpcRequest::Login {
+            user: bob.to_owned(),
+            homeserver: None,
+            passphrase: None,
+            strict_isolation: false,
+            device_name: None,
+        })
+        .await
+        .expect_err("persisted binding must be enforced while locked");
+    assert_eq!(mismatch.code, "ACCOUNT_MISMATCH");
+    assert_eq!(mismatch.exit_code(), 2);
+    assert!(backend.state.lock().unwrap().start_requests.is_empty());
+    assert_eq!(store.load_approvals().unwrap().approved_devices.len(), 1);
+    cancel.cancel();
+    let report = handle.await.unwrap().unwrap();
+    assert_eq!(report.remaining_tasks, 0);
+    let _ = env;
 }

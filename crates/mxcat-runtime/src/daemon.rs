@@ -1800,34 +1800,53 @@ impl IpcConnectionHandler for DaemonHandler {
                     strict_isolation,
                     device_name,
                 } => {
-                    if let Some(bound) = &self.state.bound_account
-                        && bound != &user
-                    {
-                        Err(IpcError::new(
-                            "ACCOUNT_MISMATCH",
-                            "profile is already bound to a different Matrix account",
-                            ExitStatus::InvalidInput,
-                            false,
-                        ))
-                    } else if strict_isolation || self.state.config.strict_isolation {
-                        // Daemon config is authoritative: a legacy/raw Login
-                        // frame omitting the field defaults to false and must
-                        // still be refused before store unlock or authorization.
-                        Err(crate::engine::strict_isolation_refusal())
-                    } else {
-                        self.state
-                            .engine
-                            .handle_command(
-                                &engine_ctx,
-                                EngineCommand::Login {
-                                    user,
-                                    homeserver,
-                                    passphrase,
-                                    strict_isolation: false,
-                                    device_name,
-                                },
-                            )
-                            .await
+                    let persisted_binding = self
+                        .state
+                        .store
+                        .load_account_binding()
+                        .and_then(|binding| {
+                            if let Some(binding) = &binding {
+                                binding.validate()?;
+                            }
+                            Ok(binding.map(|binding| binding.user_id))
+                        })
+                        .map_err(|err| IpcError::from_store(&err));
+                    match persisted_binding {
+                        Err(error) => Err(error),
+                        Ok(persisted_binding) => {
+                            let bound =
+                                persisted_binding.or_else(|| self.state.bound_account.clone());
+                            if let Some(bound) = bound
+                                && bound != user
+                            {
+                                Err(IpcError::new(
+                                    "ACCOUNT_MISMATCH",
+                                    "profile is already bound to a different Matrix account",
+                                    ExitStatus::InvalidInput,
+                                    false,
+                                ))
+                            } else if strict_isolation || self.state.config.strict_isolation {
+                                // Daemon config is authoritative: a legacy/raw
+                                // Login frame omitting the field defaults to
+                                // false and must still be refused before store
+                                // unlock or authorization.
+                                Err(crate::engine::strict_isolation_refusal())
+                            } else {
+                                self.state
+                                    .engine
+                                    .handle_command(
+                                        &engine_ctx,
+                                        EngineCommand::Login {
+                                            user,
+                                            homeserver,
+                                            passphrase,
+                                            strict_isolation: false,
+                                            device_name,
+                                        },
+                                    )
+                                    .await
+                            }
+                        }
                     }
                 }
                 IpcRequest::LoginPoll { login_id } => {
@@ -2253,9 +2272,15 @@ impl Daemon {
 
         let restored = self.store.load_restored().map_err(DaemonError::Store)?;
         let bound_account = restored
-            .credentials
+            .account_binding
             .as_ref()
-            .map(|credentials| credentials.user_id.clone());
+            .map(|binding| binding.user_id.clone())
+            .or_else(|| {
+                restored
+                    .credentials
+                    .as_ref()
+                    .map(|credentials| credentials.user_id.clone())
+            });
         self.engine.attach_store(self.store.clone());
         self.engine
             .restore(restored)

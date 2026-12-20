@@ -950,6 +950,7 @@ async fn totp_policy_and_reserved_control_fail_closed() {
     );
     let state = RestoredState {
         credentials: None,
+        account_binding: None,
         approvals: ApprovalState::empty(),
         policies: ServicePolicyState {
             schema_version: 1,

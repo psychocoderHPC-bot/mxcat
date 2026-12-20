@@ -105,6 +105,8 @@ pub struct TrustChangeOutcome {
 pub struct AuthState {
     /// Restored profile credentials.
     pub credentials: Option<StoredCredentials>,
+    /// Persistent profile account binding retained across logout.
+    pub account_binding: Option<String>,
     /// Monotonic credential generation bumped whenever credentials are
     /// cleared or replaced outside a refresh.
     pub credentials_epoch: u64,
@@ -160,6 +162,7 @@ impl AuthState {
     pub fn new() -> Self {
         Self {
             credentials: None,
+            account_binding: None,
             credentials_epoch: 0,
             approvals: ApprovalState::empty(),
             policies: ServicePolicyState::empty(),
@@ -201,6 +204,16 @@ impl AuthState {
         if let Some(credentials) = &state.credentials {
             credentials.validate().map_err(EngineError::Storage)?;
         }
+        if let Some(binding) = &state.account_binding {
+            binding.validate().map_err(EngineError::Storage)?;
+            if let Some(credentials) = &state.credentials
+                && binding.user_id != credentials.user_id
+            {
+                return Err(EngineError::AccountMismatch(
+                    "stored profile account binding does not match stored credentials".into(),
+                ));
+            }
+        }
         state.approvals.validate().map_err(EngineError::Storage)?;
         state.policies.validate().map_err(|err| {
             if err == crate::store::StoreError::UnsupportedPolicy
@@ -218,6 +231,15 @@ impl AuthState {
             .device_trust
             .validate()
             .map_err(EngineError::Storage)?;
+        self.account_binding = state
+            .account_binding
+            .map(|binding| binding.user_id)
+            .or_else(|| {
+                state
+                    .credentials
+                    .as_ref()
+                    .map(|credentials| credentials.user_id.clone())
+            });
         self.credentials = state.credentials;
         self.bump_credentials_epoch();
         self.approvals = state.approvals;
@@ -386,6 +408,15 @@ impl AuthState {
                     .as_ref()
                     .map(|identity| identity.user_id.clone())
             })
+    }
+
+    /// Account the profile is bound to, retained across logout.
+    pub fn bound_account(&self) -> Option<String> {
+        self.account_binding.clone().or_else(|| {
+            self.credentials
+                .as_ref()
+                .map(|credentials| credentials.user_id.clone())
+        })
     }
 
     /// Approved peer ids in core form.
@@ -1840,6 +1871,7 @@ mod tests {
     fn restored_with_trust(device_trust: DeviceTrustState) -> RestoredState {
         RestoredState {
             credentials: None,
+            account_binding: None,
             approvals: ApprovalState::empty(),
             policies: ServicePolicyState::empty(),
             audit_log: AuditLog::empty(),
@@ -2097,6 +2129,7 @@ mod tests {
         state
             .restore(RestoredState {
                 credentials: None,
+                account_binding: None,
                 approvals: ApprovalState::empty(),
                 policies: ServicePolicyState::empty(),
                 audit_log: AuditLog::empty(),
@@ -2255,6 +2288,7 @@ mod tests {
         state
             .restore(RestoredState {
                 credentials: None,
+                account_binding: None,
                 approvals,
                 policies: ServicePolicyState::empty(),
                 audit_log: AuditLog::empty(),
@@ -2357,6 +2391,7 @@ mod tests {
         state
             .restore(RestoredState {
                 credentials: None,
+                account_binding: None,
                 approvals: ApprovalState {
                     schema_version: 1,
                     approved_devices: vec![
