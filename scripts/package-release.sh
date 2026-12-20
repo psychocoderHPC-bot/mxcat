@@ -218,6 +218,10 @@ fi
 if [[ -n "$binary_sha256" && -z "$binary_arg" ]]; then
     die "--binary-sha256 requires --binary"
 fi
+if [[ ! "$target" =~ ^(x86_64|aarch64)-[a-z0-9_]+-linux-(gnu|musl)$ ]]; then
+    die "invalid target '$target': expected a Linux triple matching ^(x86_64|aarch64)-<vendor>-linux-(gnu|musl)$"
+fi
+arch="${target%%-*}"
 
 need_tool git
 need_tool python3
@@ -291,13 +295,6 @@ if [[ -n "$(git -C "$repo_root" status --porcelain --untracked-files=normal)" ]]
     fi
     log "WARNING: working tree is dirty; archives use commit $commit, while build/man/notices use the current worktree"
 fi
-
-[[ "$target" =~ ^[A-Za-z0-9_.-]+$ ]] || die "invalid target triple '$target'"
-arch="${target%%-*}"
-case "$arch" in
-    x86_64|aarch64) ;;
-    *) die "unsupported Linux architecture prefix in target '$target' (supported: x86_64, aarch64)" ;;
-esac
 
 binary_sha256="${binary_sha256,,}"
 if [[ -n "$binary_sha256" ]]; then

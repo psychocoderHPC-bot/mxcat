@@ -22,7 +22,7 @@ No private keys, certificates, or credentials are stored in this repository. The
 | `harness_common.py` | Shared complete state-leak list and recursive profile-root scanner used by the feature-off and matrix harnesses. |
 | `harness-selftest.py` | Deterministic self-tests for port parsing, state-leak scans, fake-binary rejection, preflight failures, process-group cleanup, A1 alias skip, fixture cleanup traps, and occupied-port retry. |
 | `mdns_preflight.py` | Read-only mDNS socket/interface/Avahi availability preflight. |
-| `run_matrix.py` | Run the structured plan and emit PASS/FAIL/SKIP with binary revision/tree, binary SHA-256, feature set, OS, and tool versions. |
+| `run_matrix.py` | Run the structured plan and emit PASS/FAIL/SKIP with workspace revision/tree, explicitly supplied and verified binary revision/tree/SHA-256, feature set, OS, and tool versions. |
 | `test-matrix.json` | Structured mapping of direct, discovery, loopback, mDNS, namespace, and Podman checks with syntax and skip rules. |
 
 The wrapper [`scripts/local-signaling-matrix.sh`](../../scripts/local-signaling-matrix.sh) invokes `run_matrix.py` from the repository root.
@@ -79,6 +79,9 @@ Build a feature-on binary with the `local-signaling` feature and run the direct 
 ```bash
 cargo build -p mxcat-cli --features local-signaling --locked --offline --bin mxcat
 scripts/local-signaling-matrix.sh --suite direct --bin ./target/debug/mxcat \
+  --binary-revision "$(git rev-parse HEAD)" \
+  --binary-tree "$(git rev-parse 'HEAD^{tree}')" \
+  --binary-sha256 "$(sha256sum ./target/debug/mxcat | awk '{print $1}')" \
   --bin-off ./target/debug/mxcat-default --require-cli
 ```
 
@@ -103,7 +106,7 @@ Suites are `base`, `feature-off`, `direct`, `loopback`, `mdns`, `netns`, `podman
 scripts/local-signaling-matrix.sh --suite base --out /tmp/mxcat-matrix-base.json
 ```
 
-JSON output records `binary_revision`, `binary_revision_tree`, `binary_sha256`/`binary_off_sha256` when supplied, `feature_set`, `os`, `tool_versions`, the host capability facts, and one entry per case with `status` (`PASS`, `FAIL`, or `SKIP`), reason, syntax, and sanitized evidence. The runner never records private keys, raw SDP, credentials, or application traffic.
+JSON output records `workspace_revision`/`workspace_revision_tree` for the checkout, and, when `--bin` is supplied, `binary_revision`/`binary_revision_tree`/`binary_sha256` from explicit `--binary-revision`, `--binary-tree`, and `--binary-sha256` flags verified against the workspace revision/tree and binary bytes. Supplying `--bin` without all three provenance flags is rejected; a revision, tree, or SHA mismatch writes a FAIL artifact and exits nonzero instead of recording the workspace HEAD as the binary revision. `binary_off_sha256` records the hash of an optional `--bin-off` binary. Output also includes `binary_provenance`, `feature_set`, `os`, `tool_versions`, the host capability facts, and one entry per case with `status` (`PASS`, `FAIL`, or `SKIP`), reason, syntax, and sanitized evidence. The runner never records private keys, raw SDP, credentials, or application traffic.
 
 Namespace and rootless Podman runbooks require isolated, disposable runners. By default their cases SKIP with an explicit reason. On a capable runner, set `MXCAT_RUN_LOCAL_SIGNALING_NETNS=1` or pass `--enable-privileged`, or set `MXCAT_RUN_LOCAL_SIGNALING_PODMAN=1` or pass `--enable-podman`; the runner still checks prerequisites and records explicit SKIP when privileges, tools, pinned image digests, or a feature-on binary are missing. This infrastructure does not run privileged namespace or container provisioning on an ordinary shared runner.
 

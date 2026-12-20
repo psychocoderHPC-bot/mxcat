@@ -30,6 +30,8 @@ This directory contains synthetic fixtures, self-checks, a leak scanner, and a s
 | `policy_fixture_selftest.py` | Validates shared-profile replay/rate/clock/rotation fixture expectations. |
 | `runbook_fixture_selftest.py` | Validates recovery/compatibility/downgrade/Android-lifecycle fixture expectations. |
 | `provenance_selftest.py` | Exercises binary provenance verification, including rejection of an old revision/tree with a matching hash and workspace revision/tree mismatches. |
+| `cleanup_fixtures_selftest.py` | Exercises cleanup refusal for wrong/empty marker content, symlink targets, and targets inside a symlinked repository path. |
+| `cli_surface_selftest.py` | Exercises required-CLI propagation for binaries exposing `2fa` with missing `--2fa`/`--2fa-stdin`, including nonzero matrix exit on F04/F05. |
 | `leak-scan.py` | Scans logs/status/history/Matrix-fixture directories for seed, code, passphrase, URI, QR, secret-assignment, and private-key markers; `--self-test` verifies detection; `--repo-check` rejects tracked generated secret/key/QR artifacts. Findings and failure summaries report only count/category metadata and paths, never matched values. |
 | `run_matrix.py` | Runs fixture self-checks, probes an optional CLI binary, and emits sanitized per-case PASS/FAIL/SKIP with caller-reported cargo test evidence and explicit runtime/CLI/external/Android limitations. |
 | `features.py` | Parses Cargo manifests to detect `totp-v1`, default-off invariants, `device-v1` default, local-signaling, and optional keyring features. |
@@ -48,6 +50,8 @@ tests/2fa/private_input_harness.py
 tests/2fa/policy_fixture_selftest.py
 tests/2fa/runbook_fixture_selftest.py
 tests/2fa/provenance_selftest.py
+tests/2fa/cleanup_fixtures_selftest.py
+tests/2fa/cli_surface_selftest.py
 tests/2fa/leak-scan.py --self-test --repo-check
 scripts/2fa-matrix.sh --list
 scripts/2fa-matrix.sh --dry-run --suite all
@@ -75,4 +79,4 @@ tests/2fa/generate-fixtures.sh --out "$out"
 tests/2fa/cleanup-fixtures.sh "$out"
 ```
 
-The generator refuses paths inside the repository, symlinks, and non-empty targets. It stores generated synthetic passphrases and URI material only in `0600` files under the private directory; stdout and JSON manifests omit all secret values. Never commit generated fixture files or CI artifacts containing secret material.
+The generator refuses paths inside the repository, symlinks, and non-empty targets. `cleanup-fixtures.sh` resolves the repository root physically, refuses symlink targets and paths inside the physical repository, and requires the exact marker line `mxcat 2fa disposable synthetic fixture`. It stores generated synthetic passphrases and URI material only in `0600` files under the private directory; stdout and JSON manifests omit all secret values. Never commit generated fixture files or CI artifacts containing secret material.

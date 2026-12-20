@@ -253,10 +253,27 @@ def collect_prechecks(tmpdir: Path, binary: Path | None, require_cli: bool) -> d
 def precheck_status(prechecks: dict[str, dict[str, Any]], key: str) -> str:
     item = prechecks.get(key, {})
     if key == "private_input_harness":
-        return item.get("fixture_status") or item.get("status") or "FAIL"
+        overall = item.get("status") or "FAIL"
+        if overall != "PASS":
+            return "FAIL"
+        return item.get("fixture_status") or "FAIL"
     if key == "leak_scan":
         return item.get("status") or "FAIL"
     return item.get("status") or "FAIL"
+
+
+def binary_surface_missing(binary_probe: dict[str, Any]) -> list[str]:
+    missing: list[str] = []
+    if binary_probe.get("status") != "PASS":
+        missing.append("binary_probe.status")
+    for key in (
+        "twofa_command_present",
+        "twofa_stdin_flag_present",
+        "twofa_listen_flag_present",
+    ):
+        if binary_probe.get(key) is not True:
+            missing.append(key)
+    return missing
 
 
 def evaluate_case(
@@ -329,13 +346,18 @@ def evaluate_case(
                 }
             elif status == "pending":
                 reason = layer.get("reason", "runtime/CLI layer pending")
-                if require_cli and not binary_probe.get("twofa_command_present", False):
+                missing_surface = binary_surface_missing(binary_probe)
+                if require_cli and missing_surface:
                     layer_outputs[layer_name] = {
                         "status": "FAIL",
-                        "reason": "required 2FA CLI surface is absent",
+                        "reason": "required 2FA CLI surface is absent or incomplete: "
+                        + ", ".join(missing_surface),
                         "binary_probe": binary_probe,
                     }
-                    failed.append(f"{layer_name}: required 2FA CLI surface absent")
+                    failed.append(
+                        f"{layer_name}: required 2FA CLI surface absent or incomplete: "
+                        + ", ".join(missing_surface)
+                    )
                 else:
                     layer_outputs[layer_name] = {
                         "status": "SKIP",
@@ -344,13 +366,18 @@ def evaluate_case(
                     }
                     pending.append(f"{layer_name}: {reason}")
             elif status == "implemented":
-                if require_cli and not binary_probe.get("twofa_command_present", False):
+                missing_surface = binary_surface_missing(binary_probe)
+                if require_cli and missing_surface:
                     layer_outputs[layer_name] = {
                         "status": "FAIL",
-                        "reason": "required 2FA CLI surface is absent",
+                        "reason": "required 2FA CLI surface is absent or incomplete: "
+                        + ", ".join(missing_surface),
                         "binary_probe": binary_probe,
                     }
-                    failed.append(f"{layer_name}: required 2FA CLI surface absent")
+                    failed.append(
+                        f"{layer_name}: required 2FA CLI surface absent or incomplete: "
+                        + ", ".join(missing_surface)
+                    )
                 elif not runtime_cli_tests_passed:
                     reason = (
                         "runtime/CLI test evidence listed; not executed by this runner invocation"

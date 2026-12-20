@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import hashlib
 import importlib.util
 import json
 import os
@@ -126,6 +127,120 @@ def test_state_leak_helpers() -> list[str]:
             errors.append(f"MATRIX_STATE_NAMES unexpectedly included daemon files: {matrix_leaks!r}")
         if len(matrix_leaks) != len(harness_common.MATRIX_STATE_NAMES):
             errors.append(f"MATRIX_STATE_NAMES leaks returned {matrix_leaks!r}")
+    return errors
+
+
+def test_binary_provenance() -> list[str]:
+    errors: list[str] = []
+    workspace_rev = "1" * 40
+    workspace_tree = "2" * 40
+    old_rev = "3" * 40
+    old_tree = "4" * 40
+    with tempfile.TemporaryDirectory(prefix="mxcat-provenance-selftest-") as raw:
+        tmp = Path(raw)
+        binary = write_executable(
+            tmp / "mxcat-fake",
+            "#!/usr/bin/env bash\nexit 0\n",
+        )
+        sha = hashlib.sha256(binary.read_bytes()).hexdigest()
+        original = (
+            run_matrix.git_revision,
+            run_matrix.git_tree,
+            run_matrix.resolve_git_tree,
+        )
+        try:
+            run_matrix.git_revision = lambda: workspace_rev
+            run_matrix.git_tree = lambda: workspace_tree
+            run_matrix.resolve_git_tree = lambda revision: (
+                workspace_tree if revision == workspace_rev else old_tree
+            )
+            provenance, reasons = run_matrix.build_binary_provenance(
+                binary, workspace_rev, workspace_tree, sha
+            )
+            if (
+                reasons
+                or provenance["status"] != "VERIFIED"
+                or provenance["revision_matches_workspace"] is not True
+                or provenance["tree_matches_workspace"] is not True
+            ):
+                errors.append("matching binary provenance did not verify")
+            stale, stale_reasons = run_matrix.build_binary_provenance(
+                binary, old_rev, old_tree, sha
+            )
+            stale_text = " ".join(stale_reasons)
+            if (
+                stale["status"] != "MISMATCH"
+                or stale["sha256_matches"] is not True
+                or stale["revision_matches_workspace"] is not False
+                or stale["tree_matches_workspace"] is not False
+                or "does not match workspace revision" not in stale_text
+                or "does not match workspace tree" not in stale_text
+            ):
+                errors.append("stale binary revision/tree with matching hash was not rejected")
+            if run_matrix.build_binary_provenance(
+                binary, workspace_rev, workspace_tree, "0" * 64
+            )[1] == []:
+                errors.append("binary SHA-256 mismatch was accepted")
+            if run_matrix.build_binary_provenance(
+                binary, workspace_rev, old_tree, sha
+            )[1] == []:
+                errors.append("binary tree mismatch against revision was accepted")
+        finally:
+            (
+                run_matrix.git_revision,
+                run_matrix.git_tree,
+                run_matrix.resolve_git_tree,
+            ) = original
+
+        missing = subprocess.run(
+            [sys.executable, str(run_matrix.__file__), "--suite", "base", "--bin", str(binary)],
+            stdin=subprocess.DEVNULL,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=15.0,
+            check=False,
+        )
+        if missing.returncode == 0 or "requires explicit provenance" not in missing.stderr:
+            errors.append("--bin without explicit provenance flags was not rejected")
+
+        stale_out = tmp / "stale.json"
+        stale_run = subprocess.run(
+            [
+                sys.executable,
+                str(run_matrix.__file__),
+                "--suite",
+                "base",
+                "--bin",
+                str(binary),
+                "--binary-revision",
+                old_rev,
+                "--binary-tree",
+                old_tree,
+                "--binary-sha256",
+                sha,
+                "--out",
+                str(stale_out),
+            ],
+            stdin=subprocess.DEVNULL,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=15.0,
+            check=False,
+        )
+        if stale_run.returncode == 0:
+            errors.append("stale binary provenance unexpectedly exited 0")
+        elif not stale_out.is_file():
+            errors.append("stale binary provenance failure did not write report")
+        else:
+            report = json.loads(stale_out.read_text(encoding="utf-8"))
+            if (
+                report.get("status") != "FAIL"
+                or report.get("binary_revision") != old_rev
+                or report.get("binary_provenance", {}).get("status") != "MISMATCH"
+            ):
+                errors.append("stale binary report did not record FAIL/MISMATCH provenance")
     return errors
 
 
@@ -760,6 +875,7 @@ def main() -> int:
 
     tests = [
         ("parse_signal_port", test_parse_signal_port),
+        ("binary_provenance", test_binary_provenance),
         ("state_leak_helpers", test_state_leak_helpers),
         ("feature_off_fake_binaries", test_feature_off_fake_binaries),
         ("mdns_preflight_failures", test_mdns_preflight_failures),
