@@ -95,14 +95,14 @@ pub use shutdown::{
     spawn_signal_handler,
 };
 pub use store::{
-    APPROVALS_FILE, APPROVALS_POISON_FILE, ApprovalState, ApprovedDevice, ApproverRecord,
-    CREDENTIALS_ENTRY, CREDENTIALS_SCHEMA_VERSION, DEFAULT_PROFILE, DEVICE_TRUST_FILE,
-    DeviceTrustRecord, DeviceTrustState, MemoryStateStore, POLICIES_FILE, PassphraseKeyProvider,
-    PathEnv, ProfilePaths, ProfileStateStore, RestoredState, SecretKeyProvider, SecretText,
-    ServicePolicyRecord, ServicePolicyState, StateStore, StoreError, StoredCredentials,
-    UnlockablePassphraseKeyProvider, atomic_write_private, current_uid, ensure_private_dir,
-    open_private_log_file, resolve_paths, validate_private_dir, validate_private_file,
-    validate_profile_name,
+    ACCOUNT_BINDING_FILE, APPROVALS_FILE, APPROVALS_POISON_FILE, AccountBinding, ApprovalState,
+    ApprovedDevice, ApproverRecord, CREDENTIALS_ENTRY, CREDENTIALS_SCHEMA_VERSION, DEFAULT_PROFILE,
+    DEVICE_TRUST_FILE, DeviceTrustRecord, DeviceTrustState, MemoryStateStore, POLICIES_FILE,
+    PassphraseKeyProvider, PathEnv, ProfilePaths, ProfileStateStore, RestoredState,
+    SecretKeyProvider, SecretText, ServicePolicyRecord, ServicePolicyState, StateStore, StoreError,
+    StoredCredentials, UnlockablePassphraseKeyProvider, atomic_write_private, current_uid,
+    ensure_private_dir, open_private_log_file, resolve_paths, validate_private_dir,
+    validate_private_file, validate_profile_name,
 };
 pub use totp::{
     FEATURE_AUTHZ_TOTP_V1, TOTP_AUTH_METHOD, TOTP_POLICY_SCHEMA_VERSION, TotpBindingInfo,

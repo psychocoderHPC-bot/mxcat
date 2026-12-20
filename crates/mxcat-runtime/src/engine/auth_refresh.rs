@@ -771,7 +771,9 @@ impl EngineInner {
                     && confirmation.user_id == current.user_id
                     && confirmation.device_id == current.device_id
                     && credentials.user_id == current.user_id
-                    && credentials.device_id == current.device_id;
+                    && credentials.device_id == current.device_id
+                    && super::homeserver_urls_equal(&credentials.homeserver, &current.homeserver)
+                    && credentials.has_oauth_session();
                 if !matches {
                     return self
                         .fail_refresh_closed(
@@ -779,11 +781,11 @@ impl EngineInner {
                             observed,
                             AuthRefreshStatus::FailedClosed {
                                 at_ms: self.now_ms(),
-                                reason: "refreshed session changed account or device".to_owned(),
+                                reason: "refreshed session changed account or device, homeserver or OAuth session".to_owned(),
                             },
                             "refresh_identity_mismatch",
                             EngineError::LoginAccountMismatch(
-                                "session refresh changed account or device; login required".into(),
+                                "session refresh changed account, device, homeserver or OAuth session; login required".into(),
                             ),
                         )
                         .await;
