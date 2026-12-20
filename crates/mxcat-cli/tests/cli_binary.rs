@@ -152,6 +152,15 @@ fn assert_no_secret(text: &str) {
     }
 }
 
+fn proc_pgid(pid: u32) -> Option<u32> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = stat.rsplit_once(')')?.1;
+    let mut fields = rest.split_whitespace();
+    let _state = fields.next()?;
+    let _ppid = fields.next()?;
+    fields.next()?.parse().ok()
+}
+
 #[test]
 fn help_version_and_completions_are_offline() {
     let env = TestEnv::new();
@@ -168,6 +177,11 @@ fn help_version_and_completions_are_offline() {
     assert!(stdout.contains("Usage"));
     assert!(stdout.contains("listen"));
     assert!(stdout.contains("connect"));
+    assert!(stdout.contains("browser PKCE"), "top help: {stdout}");
+    assert!(
+        !stdout.contains("or SSO"),
+        "top help still advertises SSO: {stdout}"
+    );
 
     let version = env.run_with_env(&["--version"], &[("MXCAT_ACCESS_TOKEN", "SECRETVALUE123")]);
     assert_eq!(version.status.code(), Some(0));
@@ -190,6 +204,11 @@ fn help_version_and_completions_are_offline() {
     assert_eq!(login_help.status.code(), Some(0));
     let (stdout, stderr) = output_text(&login_help);
     assert!(stderr.is_empty());
+    assert!(stdout.contains("browser PKCE"), "login help: {stdout}");
+    assert!(
+        !stdout.contains("or SSO"),
+        "login help advertises SSO: {stdout}"
+    );
     assert!(stdout.contains("--device-name"));
     assert!(stdout.contains("mxcat on HOSTNAME"));
 
@@ -1738,4 +1757,96 @@ fn no_auto_start_env_blocks_spawn_and_keeps_existing_daemon_usable() {
     let report = daemon.finish(&rt);
     assert!(report.socket_removed);
     assert!(!paths.socket_path.exists());
+}
+
+#[test]
+fn double_dash_and_option_values_do_not_enable_json_error_output() {
+    let env = TestEnv::new();
+    let out = env.run(&["--", "--json"]);
+    assert_eq!(out.status.code(), Some(2));
+    let (stdout, stderr) = output_text(&out);
+    assert!(stdout.is_empty(), "stdout: {stdout}");
+    assert!(
+        !stderr.trim_start().starts_with('{') && !stderr.contains("\"event\":\"error\""),
+        "stderr must be human text: {stderr}"
+    );
+    assert!(
+        stderr.contains("error [INVALID_ARGUMENT]"),
+        "stderr: {stderr}"
+    );
+
+    let out = env.run(&["--config", "--json", "status"]);
+    assert_eq!(out.status.code(), Some(2));
+    let (stdout, stderr) = output_text(&out);
+    assert!(stdout.is_empty(), "stdout: {stdout}");
+    assert!(
+        !stderr.contains("\"event\":\"error\""),
+        "option value must not enable json: {stderr}"
+    );
+    assert!(
+        stderr.contains("error [INVALID_ARGUMENT]"),
+        "stderr: {stderr}"
+    );
+
+    let out = env.run(&["--json", "--", "--whatever"]);
+    assert_eq!(out.status.code(), Some(2));
+    let (stdout, stderr) = output_text(&out);
+    assert!(stdout.is_empty(), "stdout: {stdout}");
+    let events = json_lines(&stderr);
+    assert_eq!(events.len(), 1, "stderr: {stderr}");
+    assert_eq!(events[0]["event"].as_str(), Some("error"));
+    assert_eq!(events[0]["code"].as_str(), Some("INVALID_ARGUMENT"));
+}
+
+#[test]
+fn auto_started_daemon_is_in_its_own_process_group_and_survives_group_signal() {
+    use std::os::unix::process::CommandExt;
+    let env = TestEnv::new();
+    let rt = build_rt();
+    let paths = env.paths("default");
+    let mut command = Command::new(mxcat_bin());
+    env.configure_command(&mut command);
+    command
+        .args(["--json", "status"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command.process_group(0);
+    let child = command.spawn().expect("spawn mxcat");
+    let client_pid = child.id();
+    let output = child.wait_with_output().expect("wait mxcat");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(wait_for_socket(&paths, Duration::from_secs(3)));
+    let daemon = daemon_pid(&rt, &paths);
+    let mut guard = PidGuard::new(daemon);
+    let daemon_pgid = proc_pgid(daemon).expect("daemon process group");
+    assert_eq!(
+        daemon_pgid, daemon,
+        "auto-started daemon must lead its own process group"
+    );
+    assert_ne!(daemon_pgid, client_pid);
+    let _ = nix::sys::signal::killpg(
+        nix::unistd::Pid::from_raw(i32::try_from(client_pid).expect("pid")),
+        nix::sys::signal::Signal::SIGINT,
+    );
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(
+        pid_running(daemon),
+        "daemon died after signal to the foreground CLI process group"
+    );
+    assert!(
+        paths.socket_path.exists() && wait_for_socket(&paths, Duration::from_secs(2)),
+        "daemon socket disappeared after foreground group signal"
+    );
+    send_signal(daemon, "TERM");
+    assert!(wait_until(Duration::from_secs(5), || !paths
+        .socket_path
+        .exists()));
+    assert!(wait_until(Duration::from_secs(3), || !pid_running(daemon)));
+    guard.disarm();
 }

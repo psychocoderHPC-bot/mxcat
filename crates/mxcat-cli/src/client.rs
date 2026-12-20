@@ -10,6 +10,7 @@
 
 use std::io::{self, IsTerminal, Read, Write};
 use std::os::fd::AsFd;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -162,6 +163,10 @@ fn spawn_daemon_process(options: &DaemonSpawnOptions) -> Result<(), DaemonError>
         ))
     })?;
     let mut command = build_daemon_command(&executable, options);
+    // Put the background daemon in its own process group so terminal and
+    // process-group signals aimed at the foreground CLI (Ctrl+C, SIGINT,
+    // SIGTERM) do not tear down the shared profile daemon.
+    command.process_group(0);
     let _child = command.spawn().map_err(|error| {
         DaemonError::Io(format!(
             "failed to start the profile daemon: {}",

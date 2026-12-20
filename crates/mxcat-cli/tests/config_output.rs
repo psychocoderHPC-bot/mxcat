@@ -1919,3 +1919,131 @@ fn human_output_escapes_control_characters_in_device_and_approval_fields() {
     assert!(!line.chars().any(char::is_control), "{line:?}");
     assert!(line.contains("\\x0a") && line.contains("\\x1b"), "{line:?}");
 }
+
+#[test]
+fn login_result_escapes_control_characters_and_emits_valid_json() {
+    let evil = "bad\nline\x1b[31mred\tend\r\u{9b}end";
+    let outcome = render_ipc_result(IpcResult::LoginStarted {
+        scope_warning: None,
+        user: evil.into(),
+        homeserver: Some(evil.into()),
+        state: evil.into(),
+        method: Some(evil.into()),
+        login_id: None,
+        verification_uri: Some(evil.into()),
+        verification_uri_complete: Some(evil.into()),
+        user_code: Some(evil.into()),
+        interval_ms: Some(5_000),
+        expires_at_ms: Some(10_000),
+    });
+    let Some(OutputEvent::Result(event)) = outcome.event else {
+        panic!("expected login result event");
+    };
+    let human = Output::new(false, true, true, true).result_text(&event);
+    assert_eq!(human.lines().count(), 1, "{human:?}");
+    assert!(
+        !human.chars().any(|ch| ch.is_control() && ch != '\n'),
+        "{human:?}"
+    );
+    assert!(
+        human.contains("\\x0a")
+            && human.contains("\\x1b")
+            && human.contains("\\x0d")
+            && human.contains("\\x09")
+            && human.contains("\\u{9b}"),
+        "{human:?}"
+    );
+    assert!(
+        !human.contains('\x1b') && !human.contains('\u{9b}'),
+        "{human:?}"
+    );
+    let wire = event.to_json_line();
+    assert!(
+        !wire.chars().any(|ch| ch.is_control() && ch != '\n'),
+        "{wire:?}"
+    );
+    let parsed: Value = serde_json::from_str(&wire).expect("valid login json");
+    let message = parsed["message"].as_str().expect("message");
+    assert!(
+        !message.chars().any(char::is_control),
+        "parsed message leaked controls: {message:?}"
+    );
+    assert!(message.contains("\\x1b") && message.contains("\\u{9b}"));
+
+    // Other login variants and lifecycle results escape dynamic fields too.
+    for result in [
+        IpcResult::LoginPending {
+            login_id: "login-1".into(),
+            user: evil.into(),
+            state: evil.into(),
+            next_poll_at_ms: 1,
+            interval_ms: 2,
+            expires_at_ms: 3,
+        },
+        IpcResult::LoginCompleted {
+            login_id: "login-1".into(),
+            user: evil.into(),
+            device: evil.into(),
+            homeserver: evil.into(),
+            state: evil.into(),
+        },
+        IpcResult::Trusted {
+            device: evil.into(),
+        },
+        IpcResult::Stopped { job: evil.into() },
+        IpcResult::TotpVerified { name: evil.into() },
+    ] {
+        let outcome = render_ipc_result(result);
+        let Some(OutputEvent::Result(event)) = outcome.event else {
+            panic!("expected result event");
+        };
+        assert!(
+            !event.message.chars().any(char::is_control),
+            "unescaped control in {:?}",
+            event.message
+        );
+        let parsed: Value = serde_json::from_str(&event.to_json_line()).expect("valid json");
+        assert_eq!(parsed["message"], event.message.as_str());
+    }
+}
+
+#[test]
+fn bind_address_required_cli_error_maps_to_local_socket_exit() {
+    let error = mxcat_runtime::IpcError::new(
+        "BIND_ADDRESS_REQUIRED",
+        "selected interface has zero eligible addresses",
+        mxcat_core::ExitStatus::LocalSocket,
+        false,
+    );
+    let event = mxcat_cli::render::error_event_from_ipc(&error);
+    assert_eq!(event.code, "BIND_ADDRESS_REQUIRED");
+    assert_eq!(event.exit_status, 8);
+    let json = Output::new(true, true, true, true).error_text(&event);
+    let parsed: Value = serde_json::from_str(json.trim()).expect("error json");
+    assert_eq!(parsed["code"], "BIND_ADDRESS_REQUIRED");
+    assert_eq!(parsed["exit_status"], 8);
+    let human = Output::new(false, true, true, true).error_text(&event);
+    assert!(human.contains("exit status: 8"), "{human}");
+}
+
+#[test]
+fn duplicate_default_profile_is_rejected_for_any_selected_profile() {
+    let temp = TempDir::new();
+    let path = temp.write_named(
+        "duplicate-default.toml",
+        "[ice]\n[profiles.default]\n[session]\nheartbeat_seconds = 20\n[profiles.work.session]\nheartbeat_seconds = 25\n",
+    );
+    let error = resolve_err(
+        &parse(&["--profile", "work", "listen", "foo", "-p", "4096"]),
+        &[(ENV_CONFIG, path_str(&path))],
+    );
+    assert_eq!(error.code(), CONFIG_INVALID);
+    assert_eq!(error.exit_code(), 2);
+    assert!(
+        error.message().contains(
+            "profile `default` is defined both at the top level and under `[profiles.default]`"
+        ),
+        "message: {}",
+        error.message()
+    );
+}

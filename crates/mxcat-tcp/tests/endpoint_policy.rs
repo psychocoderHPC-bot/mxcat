@@ -589,6 +589,7 @@ fn e06_interface_selection_and_address_removal() {
 
     let missing = resolve_interface_v4("lan0", &lookup).expect_err("missing interface");
     assert_eq!(missing.code(), TcpErrorCode::BindAddressRequired);
+    assert_eq!(missing.exit_status(), mxcat_core::ExitStatus::LocalSocket);
     assert!(missing.detail().contains("--bind"));
     assert_code(
         prepare_bind(&interface_bind, &allow, None, &lookup),
