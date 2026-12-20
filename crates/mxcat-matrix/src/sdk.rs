@@ -124,6 +124,10 @@ pub enum SdkError {
     DeviceDisplayNameUnverified,
     #[error("no active Matrix session")]
     NotLoggedIn,
+    #[error("stored credentials belong to a different Matrix homeserver")]
+    HomeserverMismatch,
+    #[error("matrix client authentication is already active; use a fresh client")]
+    SessionAlreadyRestored,
     #[error("session credentials are malformed")]
     MalformedSession,
     #[error("stored session contains room content; refusing to continue")]
@@ -146,6 +150,12 @@ pub enum SdkError {
     RefreshFailed(String),
     #[error("terminal refresh failure; login required")]
     RefreshTerminal,
+    #[error("session restore failed after OAuth token refresh: {source}")]
+    RestoreAfterRefresh {
+        refreshed: Box<Credentials>,
+        #[source]
+        source: Box<SdkError>,
+    },
     #[error("browser PKCE login expanded without PKCE support")]
     BrowserPkceUnsupported,
     #[error("unsupported login method: {0}")]
@@ -164,6 +174,44 @@ pub enum SdkError {
     Encoding,
     #[error(transparent)]
     Signaling(#[from] SignalingError),
+}
+
+impl SdkError {
+    /// Returns credentials rotated by a successful OAuth refresh when a later
+    /// restore step failed and the caller must still persist the rotation.
+    #[must_use]
+    pub fn refreshed_credentials(&self) -> Option<&Credentials> {
+        match self {
+            Self::RestoreAfterRefresh { refreshed, .. } => Some(refreshed),
+            _ => None,
+        }
+    }
+
+    /// Splits this error into the underlying failure and any rotated
+    /// credentials that must be persisted despite the failure.
+    #[must_use]
+    pub fn into_restore_parts(self) -> (Self, Option<Credentials>) {
+        match self {
+            Self::RestoreAfterRefresh { refreshed, source } => (*source, Some(*refreshed)),
+            other => (other, None),
+        }
+    }
+}
+
+fn homeserver_matches(stored: &str, configured: &str) -> bool {
+    match (
+        identity::normalize_homeserver_base_url(stored),
+        identity::normalize_homeserver_base_url(configured),
+    ) {
+        (Ok(stored), Ok(configured)) => stored == configured,
+        _ => false,
+    }
+}
+
+fn same_credentials_identity(left: &Credentials, right: &Credentials) -> bool {
+    left.user_id == right.user_id
+        && left.device_id == right.device_id
+        && homeserver_matches(&left.homeserver, &right.homeserver)
 }
 
 fn map_sdk_error(error: matrix_sdk::Error) -> SdkError {
@@ -543,6 +591,7 @@ pub struct SdkMatrix {
     state_dir: PathBuf,
     device_update_tally: Arc<Mutex<DeviceUpdateTally>>,
     privacy_poisoned: AtomicBool,
+    oauth_restore_attempted: AtomicBool,
 }
 
 impl SdkMatrix {
@@ -602,6 +651,7 @@ impl SdkMatrix {
             state_dir: config.state_dir.clone(),
             device_update_tally: Arc::new(Mutex::new(DeviceUpdateTally::default())),
             privacy_poisoned: AtomicBool::new(false),
+            oauth_restore_attempted: AtomicBool::new(false),
         })
     }
 
@@ -803,11 +853,13 @@ impl SdkMatrix {
         if self.is_store_poisoned() {
             return Err(SdkError::PrivacyPoisonedStore);
         }
-        if credentials.user_id.as_str()
-            != self.client.user_id().map(RumaUserId::as_str).unwrap_or("")
-            || self.client.session_meta().is_none()
+        if !homeserver_matches(&credentials.homeserver, self.homeserver.base_url()) {
+            return Err(SdkError::HomeserverMismatch);
+        }
+        if self.oauth_restore_attempted.load(Ordering::SeqCst)
+            || self.client.session_meta().is_some()
         {
-            // Not yet restored.
+            return Err(SdkError::SessionAlreadyRestored);
         }
         let session_json = credentials
             .oauth_session_json
@@ -815,16 +867,22 @@ impl SdkMatrix {
             .ok_or(SdkError::MalformedSession)?;
         let session: OAuthSession =
             serde_json::from_str(session_json).map_err(|_| SdkError::MalformedSession)?;
-        self.client
+        if self.oauth_restore_attempted.swap(true, Ordering::SeqCst) {
+            return Err(SdkError::SessionAlreadyRestored);
+        }
+        if let Err(error) = self
+            .client
             .oauth()
             .restore_session(session, RoomLoadSettings::All)
             .await
-            .map_err(map_sdk_error)?;
+        {
+            return Err(map_sdk_error(error));
+        }
         if !self.client.rooms().is_empty() {
             let _ = self.client.logout().await;
             return Err(SdkError::PrivacyRoomContentInStore);
         }
-        let mut refreshed = false;
+        let mut refreshed_credentials = None;
         let whoami = match self.whoami().await {
             Ok(whoami) => whoami,
             Err(SdkError::AuthenticationRequired) => {
@@ -835,8 +893,29 @@ impl SdkMatrix {
                 // transient so stored credentials are not deleted.
                 match self.client.oauth().refresh_access_token().await {
                     Ok(()) => {
-                        refreshed = true;
-                        self.whoami().await?
+                        // Capture the rotated credentials immediately: every
+                        // later step can fail transiently, and losing the new
+                        // refresh token would permanently invalidate the
+                        // stored session.
+                        let updated = self.session_credentials(now_ms)?;
+                        if !same_credentials_identity(&updated, credentials) {
+                            let _ = self.client.logout().await;
+                            return Err(SdkError::AccountMismatch);
+                        }
+                        refreshed_credentials = Some(updated);
+                        match self.whoami().await {
+                            Ok(whoami) => whoami,
+                            Err(error) => {
+                                return Err(SdkError::RestoreAfterRefresh {
+                                    refreshed: Box::new(
+                                        refreshed_credentials
+                                            .take()
+                                            .expect("refreshed credentials captured"),
+                                    ),
+                                    source: Box::new(error),
+                                });
+                            }
+                        }
                     }
                     Err(error) => {
                         return Err(match classify_refresh_error(&error) {
@@ -855,15 +934,7 @@ impl SdkMatrix {
             let _ = self.client.logout().await;
             return Err(SdkError::AccountMismatch);
         }
-        if refreshed {
-            let updated = self.session_credentials(now_ms)?;
-            if updated.user_id != credentials.user_id
-                || updated.device_id != credentials.device_id
-                || updated.homeserver != credentials.homeserver
-            {
-                let _ = self.client.logout().await;
-                return Err(SdkError::AccountMismatch);
-            }
+        if let Some(updated) = refreshed_credentials {
             Ok(Some(updated))
         } else {
             Ok(None)
@@ -1255,6 +1326,55 @@ impl SdkMatrix {
     }
 }
 
+fn terminal_failure_snapshot(flow_id: String, reason: &str) -> VerificationSnapshot {
+    VerificationSnapshot {
+        flow_id,
+        phase: VerificationPhase::Cancelled,
+        symbols: None,
+        cancel_kind: Some(CancelKind::Other),
+        reason: Some(reason.to_owned()),
+    }
+}
+
+/// Decides whether an explicit confirmation must be sent. A `Confirmed` or
+/// `Done` SDK state without a locally delivered confirmation is not success:
+/// matrix-sdk mutates verification state before network delivery, so a failed
+/// send can leave that state without ever sending the MAC to the peer.
+fn confirmation_action(state: &SasState, own_confirmation_sent: bool) -> Result<bool, SdkError> {
+    if own_confirmation_sent {
+        return Ok(false);
+    }
+    match state {
+        SasState::KeysExchanged { .. } => Ok(true),
+        SasState::Confirmed | SasState::Done { .. } => Err(SdkError::VerificationDenied(
+            "SAS confirmation was not delivered; cancel and retry verification".into(),
+        )),
+        _ => Err(SdkError::VerificationUnsupported(
+            "SAS symbols are not ready for confirmation".into(),
+        )),
+    }
+}
+
+fn apply_confirmation_result(
+    result: Result<(), SdkError>,
+    own_confirmation_sent: &mut bool,
+    terminal_failure: &mut Option<String>,
+) -> Result<(), SdkError> {
+    match result {
+        Ok(()) => {
+            *own_confirmation_sent = true;
+            Ok(())
+        }
+        Err(error) => {
+            if terminal_failure.is_none() {
+                *terminal_failure = Some("SAS confirmation could not be delivered".to_owned());
+            }
+            *own_confirmation_sent = false;
+            Err(error)
+        }
+    }
+}
+
 /// Controllable SAS verification flow owned by the live SDK adapter.
 ///
 /// Protocol handshake steps (`start_sas` and SAS `accept`) are advanced by
@@ -1268,6 +1388,7 @@ pub struct SdkVerification {
     started_sas: bool,
     accepted_sas: bool,
     own_confirmation_sent: bool,
+    terminal_failure: Option<String>,
 }
 
 impl SdkVerification {
@@ -1280,7 +1401,16 @@ impl SdkVerification {
             started_sas: false,
             accepted_sas: false,
             own_confirmation_sent: false,
+            terminal_failure: None,
         }
+    }
+
+    fn mark_terminal_failure(&mut self, reason: &str) {
+        if self.terminal_failure.is_none() {
+            self.terminal_failure = Some(reason.to_owned());
+        }
+        self.accepted_sas = false;
+        self.own_confirmation_sent = false;
     }
 
     /// Matrix verification flow identifier.
@@ -1308,11 +1438,31 @@ impl SdkVerification {
 
     fn snapshot_inner(&self) -> VerificationSnapshot {
         let flow_id = self.flow_id();
+        if let Some(reason) = &self.terminal_failure {
+            return terminal_failure_snapshot(flow_id, reason);
+        }
         match self.request.state() {
-            VerificationRequestState::Done => done_snapshot(flow_id),
+            VerificationRequestState::Done => {
+                if self.own_confirmation_sent {
+                    done_snapshot(flow_id)
+                } else {
+                    terminal_failure_snapshot(
+                        flow_id,
+                        "SAS confirmation was not delivered; cancel and retry verification",
+                    )
+                }
+            }
             VerificationRequestState::Cancelled(info) => cancelled_snapshot(flow_id, &info),
             _ => {
                 if let Some(sas) = &self.sas {
+                    if !self.own_confirmation_sent
+                        && matches!(sas.state(), SasState::Confirmed | SasState::Done { .. })
+                    {
+                        return terminal_failure_snapshot(
+                            flow_id,
+                            "SAS confirmation was not delivered; cancel and retry verification",
+                        );
+                    }
                     return sas_snapshot(flow_id, &sas.state());
                 }
                 match self.request.state() {
@@ -1339,12 +1489,20 @@ impl SdkVerification {
     /// method. It never confirms matching symbols; that requires an explicit
     /// [`Self::confirm`] call.
     pub async fn poll(&mut self) -> Result<VerificationSnapshot, SdkError> {
+        if self.terminal_failure.is_some() {
+            return Ok(self.snapshot_inner());
+        }
         self.refresh_sas();
         match self.request.state() {
             VerificationRequestState::Ready { .. } if !self.started_sas => {
                 self.started_sas = true;
-                if let Some(sas) = self.request.start_sas().await.map_err(map_sdk_error)? {
-                    self.sas = Some(sas);
+                match self.request.start_sas().await {
+                    Ok(Some(sas)) => self.sas = Some(sas),
+                    Ok(None) => {}
+                    Err(error) => {
+                        self.mark_terminal_failure("SAS verification start could not be delivered");
+                        return Err(map_sdk_error(error));
+                    }
                 }
             }
             VerificationRequestState::Transitioned { verification } => {
@@ -1356,11 +1514,14 @@ impl SdkVerification {
             }
             _ => {}
         }
-        if let Some(sas) = self.sas.as_ref()
+        if let Some(sas) = self.sas.clone()
             && matches!(sas.state(), SasState::Started { .. })
             && !self.accepted_sas
         {
-            sas.accept().await.map_err(map_sdk_error)?;
+            if let Err(error) = sas.accept().await {
+                self.mark_terminal_failure("SAS verification accept could not be delivered");
+                return Err(map_sdk_error(error));
+            }
             self.accepted_sas = true;
         }
         Ok(self.snapshot())
@@ -1370,34 +1531,46 @@ impl SdkVerification {
     ///
     /// Refuses to confirm unless the SAS state is exactly `KeysExchanged`.
     pub async fn confirm(&mut self) -> Result<VerificationSnapshot, SdkError> {
+        if let Some(reason) = &self.terminal_failure {
+            return Err(SdkError::VerificationDenied(reason.clone()));
+        }
         self.refresh_sas();
         if self.own_confirmation_sent {
             return Ok(self.snapshot());
         }
-        let sas = self.sas.as_ref().ok_or_else(|| {
+        let sas = self.sas.clone().ok_or_else(|| {
             SdkError::VerificationUnsupported("SAS symbols are not ready for confirmation".into())
         })?;
-        match sas.state() {
-            SasState::KeysExchanged { .. } => {}
-            SasState::Confirmed | SasState::Done { .. } => return Ok(self.snapshot()),
-            _ => {
-                return Err(SdkError::VerificationUnsupported(
-                    "SAS symbols are not ready for confirmation".into(),
-                ));
+        let should_send = match confirmation_action(&sas.state(), self.own_confirmation_sent) {
+            Ok(should_send) => should_send,
+            Err(error) => {
+                self.mark_terminal_failure(&error.to_string());
+                return Err(error);
             }
+        };
+        if !should_send {
+            return Ok(self.snapshot());
         }
-        sas.confirm().await.map_err(map_sdk_error)?;
-        self.own_confirmation_sent = true;
+        let send_result = sas.confirm().await.map_err(map_sdk_error);
+        apply_confirmation_result(
+            send_result,
+            &mut self.own_confirmation_sent,
+            &mut self.terminal_failure,
+        )?;
         Ok(self.snapshot())
     }
 
     /// Reports mismatched SAS symbols and cancels the flow.
     pub async fn mismatch(&mut self) -> Result<VerificationSnapshot, SdkError> {
         self.refresh_sas();
-        if let Some(sas) = self.sas.as_ref() {
-            sas.mismatch().await.map_err(map_sdk_error)?;
+        let result = if let Some(sas) = self.sas.clone() {
+            sas.mismatch().await.map_err(map_sdk_error)
         } else {
-            self.request.cancel().await.map_err(map_sdk_error)?;
+            self.request.cancel().await.map_err(map_sdk_error)
+        };
+        if let Err(error) = result {
+            self.mark_terminal_failure("SAS mismatch cancellation could not be delivered");
+            return Err(error);
         }
         Ok(self.snapshot())
     }
@@ -1405,10 +1578,14 @@ impl SdkVerification {
     /// Cancels the flow (timeout, local Ctrl+C or client disconnect).
     pub async fn cancel(&mut self) -> Result<(), SdkError> {
         self.refresh_sas();
-        if let Some(sas) = self.sas.as_ref() {
-            sas.cancel().await.map_err(map_sdk_error)?;
+        let result = if let Some(sas) = self.sas.clone() {
+            sas.cancel().await.map_err(map_sdk_error)
         } else {
-            self.request.cancel().await.map_err(map_sdk_error)?;
+            self.request.cancel().await.map_err(map_sdk_error)
+        };
+        if let Err(error) = result {
+            self.mark_terminal_failure("SAS cancellation could not be delivered");
+            return Err(error);
         }
         Ok(())
     }
@@ -2305,6 +2482,80 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    fn oauth_session_json(access_token: &str, refresh_token: Option<&str>) -> String {
+        use matrix_sdk::authentication::oauth::{ClientId, UserSession};
+        let session = OAuthSession {
+            client_id: ClientId::new("test-fixture-client".to_owned()),
+            user: UserSession {
+                meta: SessionMeta {
+                    user_id: "@alice:example.org".parse().expect("test user id"),
+                    device_id: OwnedDeviceId::from("LOCAL"),
+                },
+                tokens: SessionTokens {
+                    access_token: access_token.to_owned(),
+                    refresh_token: refresh_token.map(str::to_owned),
+                },
+            },
+        };
+        serde_json::to_string(&session).expect("serialize test OAuth session")
+    }
+
+    fn oauth_credentials(access_token: &str, refresh_token: Option<&str>) -> Credentials {
+        Credentials {
+            user_id: UserId::parse("@alice:example.org").unwrap(),
+            device_id: DeviceId::parse("LOCAL").unwrap(),
+            homeserver: "https://matrix.example.org".to_owned(),
+            access_token: access_token.to_owned(),
+            refresh_token: refresh_token.map(str::to_owned),
+            oauth_session_json: Some(oauth_session_json(access_token, refresh_token)),
+            saved_at_ms: 1,
+        }
+    }
+
+    async fn fresh_local_sdk(server_addr: std::net::SocketAddr) -> (SdkMatrix, SdkTestDir) {
+        let state_dir = std::env::temp_dir().join(format!(
+            "mxcat-sdk-restore-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        ensure_private_directory(&state_dir).expect("create test state dir");
+        let store_path = state_dir.join("matrix-sdk-store");
+        ensure_private_directory(&store_path).expect("create test sqlite store dir");
+        let client = Client::builder()
+            .homeserver_url(format!("http://{server_addr}"))
+            .request_config(matrix_sdk::config::RequestConfig::new().disable_retry())
+            .sqlite_store(&store_path, Some("test-fixture-store-key"))
+            .with_encryption_settings(EncryptionSettings {
+                auto_enable_cross_signing: false,
+                backup_download_strategy: BackupDownloadStrategy::Manual,
+                auto_enable_backups: false,
+            })
+            .with_enable_share_history_on_invite(false)
+            .with_event_cache(false)
+            .with_enable_automatic_back_pagination(false)
+            .disable_well_known_lookup(true)
+            .build()
+            .await
+            .expect("build fresh local test client");
+        let homeserver = identity::resolve_explicit_homeserver(
+            &ServerName::parse("example.org").expect("test server name"),
+            "https://matrix.example.org",
+        )
+        .expect("resolve test homeserver");
+        let sdk = SdkMatrix {
+            client,
+            homeserver,
+            state_dir: state_dir.clone(),
+            device_update_tally: Arc::new(Mutex::new(DeviceUpdateTally::default())),
+            privacy_poisoned: AtomicBool::new(false),
+            oauth_restore_attempted: AtomicBool::new(false),
+        };
+        (sdk, SdkTestDir(state_dir))
+    }
+
     #[derive(Clone, Debug)]
     struct ObservedSdkState {
         persisted_sync_token: Option<String>,
@@ -2606,6 +2857,7 @@ mod tests {
             state_dir: state_dir.clone(),
             device_update_tally: Arc::new(Mutex::new(DeviceUpdateTally::default())),
             privacy_poisoned: AtomicBool::new(false),
+            oauth_restore_attempted: AtomicBool::new(false),
         };
         LocalSdkHarness {
             sdk,
@@ -2853,5 +3105,379 @@ mod tests {
         // No network; just check registration metadata construction helper.
         let data = client_registration_data(vec![OAuthGrantType::DeviceCode]).unwrap();
         assert!(format!("{data:?}").contains("metadata"));
+    }
+
+    struct ScriptedMockServer {
+        addr: std::net::SocketAddr,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+        requests: Arc<Mutex<Vec<MockRequest>>>,
+    }
+
+    impl ScriptedMockServer {
+        fn start(whoami: Vec<(u16, String)>) -> Self {
+            let listener =
+                std::net::TcpListener::bind("127.0.0.1:0").expect("bind scripted mock homeserver");
+            listener
+                .set_nonblocking(true)
+                .expect("make scripted mock listener nonblocking");
+            let addr = listener.local_addr().expect("scripted mock address");
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread_stop = Arc::clone(&stop);
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let thread_requests = Arc::clone(&requests);
+            let thread_whoami = Arc::new(Mutex::new(
+                whoami
+                    .into_iter()
+                    .collect::<std::collections::VecDeque<_>>(),
+            ));
+            let handle = std::thread::spawn(move || {
+                while !thread_stop.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _)) => serve_scripted_mock_request(
+                            stream,
+                            addr,
+                            &thread_requests,
+                            &thread_whoami,
+                        ),
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                addr,
+                stop,
+                handle: Some(handle),
+                requests,
+            }
+        }
+
+        fn requests(&self) -> Vec<MockRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for ScriptedMockServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn serve_scripted_mock_request(
+        mut stream: std::net::TcpStream,
+        addr: std::net::SocketAddr,
+        requests: &Mutex<Vec<MockRequest>>,
+        whoami: &Mutex<std::collections::VecDeque<(u16, String)>>,
+    ) {
+        use std::io::Read;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 4096];
+        let header_end = loop {
+            match stream.read(&mut buffer) {
+                Ok(0) => return,
+                Ok(read) => {
+                    request.extend_from_slice(&buffer[..read]);
+                    if let Some(position) =
+                        request.windows(4).position(|window| window == b"\r\n\r\n")
+                    {
+                        break position + 4;
+                    }
+                    if request.len() > 64 * 1024 {
+                        return;
+                    }
+                }
+                Err(_) => return,
+            }
+        };
+        let headers = String::from_utf8_lossy(&request[..header_end]).into_owned();
+        let first_line = headers.lines().next().unwrap_or("");
+        let method = first_line.split_whitespace().next().unwrap_or("");
+        let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+        let path = path.split('?').next().unwrap_or("/");
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while request.len() < header_end + content_length {
+            match stream.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => request.extend_from_slice(&buffer[..read]),
+            }
+        }
+        let request_body = String::from_utf8_lossy(
+            &request[header_end..request.len().min(header_end + content_length)],
+        )
+        .into_owned();
+        requests.lock().unwrap().push(MockRequest {
+            method: method.to_owned(),
+            path: path.to_owned(),
+            headers: headers.clone(),
+            body: request_body,
+        });
+        let base = format!("http://{addr}");
+        let (status, body) = if path.ends_with("/versions") {
+            (
+                200,
+                r#"{"versions":["v1.11"],"unstable_features":{}}"#.to_owned(),
+            )
+        } else if path.ends_with("/whoami") {
+            whoami.lock().unwrap().pop_front().unwrap_or((
+                200,
+                r#"{"user_id":"@alice:example.org","device_id":"LOCAL","is_guest":false}"#
+                    .to_owned(),
+            ))
+        } else if path.ends_with("/auth_metadata") {
+            let metadata = serde_json::json!({
+                "issuer": base,
+                "authorization_endpoint": format!("{base}/oauth/authorize"),
+                "token_endpoint": format!("{base}/oauth/token"),
+                "revocation_endpoint": format!("{base}/oauth/revoke"),
+                "response_types_supported": ["code"],
+                "response_modes_supported": ["query", "fragment"],
+                "grant_types_supported": ["authorization_code", "refresh_token"],
+                "code_challenge_methods_supported": ["S256"]
+            });
+            (200, metadata.to_string())
+        } else if method == "POST" && path.ends_with("/oauth/token") {
+            (
+                200,
+                r#"{"access_token":"test-fixture-new-access","token_type":"Bearer","expires_in":3600,"refresh_token":"test-fixture-new-refresh"}"#
+                    .to_owned(),
+            )
+        } else {
+            (200, "{}".to_owned())
+        };
+        let reason = match status {
+            200 => "OK",
+            401 => "Unauthorized",
+            503 => "Service Unavailable",
+            _ => "Error",
+        };
+        let response = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+    }
+
+    #[tokio::test]
+    async fn sdk_restore_rejects_mismatched_homeserver_before_any_request() {
+        // The configured server would reject the access token (401), forcing
+        // a refresh if the credentials were sent to the wrong homeserver.
+        let server = ScriptedMockServer::start(vec![
+            (
+                401,
+                r#"{"errcode":"M_UNKNOWN_TOKEN","error":"expired"}"#.to_owned(),
+            ),
+            (
+                401,
+                r#"{"errcode":"M_UNKNOWN_TOKEN","error":"expired"}"#.to_owned(),
+            ),
+        ]);
+        for refresh in [None, Some("test-fixture-refresh-token")] {
+            let (sdk, _temp) = fresh_local_sdk(server.addr).await;
+            let mut credentials = oauth_credentials("test-fixture-access-token", refresh);
+            credentials.homeserver = "https://other.example.org".to_owned();
+            let error = sdk
+                .restore_oauth_session(&credentials, 1)
+                .await
+                .expect_err("mismatched homeserver credentials must be rejected");
+            assert!(matches!(error, SdkError::HomeserverMismatch));
+            assert!(
+                server.requests().is_empty(),
+                "no token or request may reach the configured homeserver for mismatched credentials"
+            );
+        }
+        // Equivalent normalized form (case, default port, trailing slash) is accepted.
+        let accept_server = MockHomeserver::start_with_ignored_device_name_update(
+            sync_response_with_event("batch-mismatch", false),
+            false,
+        );
+        let (sdk, _temp) = fresh_local_sdk(accept_server.addr).await;
+        let mut credentials = oauth_credentials("test-fixture-access-token", None);
+        credentials.homeserver = "https://MATRIX.EXAMPLE.ORG:443/".to_owned();
+        sdk.restore_oauth_session(&credentials, 1)
+            .await
+            .expect("normalized homeserver match is accepted");
+        let requests = accept_server.requests();
+        assert!(!requests.is_empty());
+        assert!(requests.iter().all(|request| {
+            request
+                .headers
+                .to_ascii_lowercase()
+                .contains("authorization: bearer test-fixture-access-token")
+        }));
+    }
+
+    #[tokio::test]
+    async fn sdk_double_restore_returns_typed_error_without_panicking() {
+        let server = MockHomeserver::start_with_ignored_device_name_update(
+            sync_response_with_event("batch-double-restore", false),
+            false,
+        );
+        let (sdk, _temp) = fresh_local_sdk(server.addr).await;
+        let credentials = oauth_credentials("test-fixture-access-token", None);
+        sdk.restore_oauth_session(&credentials, 1)
+            .await
+            .expect("first restore succeeds");
+        let error = sdk
+            .restore_oauth_session(&credentials, 2)
+            .await
+            .expect_err("second restore on the same client must not panic");
+        assert!(matches!(error, SdkError::SessionAlreadyRestored));
+        assert_eq!(
+            server
+                .requests()
+                .iter()
+                .filter(|request| request.path.ends_with("/whoami"))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn sdk_restore_refresh_failure_surfaces_rotated_credentials_for_retry() {
+        let server = ScriptedMockServer::start(vec![
+            (
+                401,
+                r#"{"errcode":"M_UNKNOWN_TOKEN","error":"expired"}"#.to_owned(),
+            ),
+            (
+                503,
+                r#"{"errcode":"M_UNKNOWN","error":"transient"}"#.to_owned(),
+            ),
+            (
+                200,
+                r#"{"user_id":"@alice:example.org","device_id":"LOCAL","is_guest":false}"#
+                    .to_owned(),
+            ),
+        ]);
+        let (sdk, _temp) = fresh_local_sdk(server.addr).await;
+        let credentials =
+            oauth_credentials("test-fixture-old-access", Some("test-fixture-old-refresh"));
+        let error = match sdk.restore_oauth_session(&credentials, 1).await {
+            Ok(outcome) => panic!(
+                "transient second whoami failure must fail restore, got {outcome:?}; requests: {:?}",
+                server.requests()
+            ),
+            Err(error) => error,
+        };
+        let SdkError::RestoreAfterRefresh { refreshed, source } = error else {
+            panic!(
+                "expected RestoreAfterRefresh, got different error: {error:?}; requests: {:?}",
+                server.requests()
+            );
+        };
+        assert!(matches!(&*source, SdkError::HttpApi(503)));
+        assert_eq!(refreshed.access_token, "test-fixture-new-access");
+        assert_eq!(
+            refreshed.refresh_token.as_deref(),
+            Some("test-fixture-new-refresh")
+        );
+        assert!(refreshed.oauth_session_json.is_some());
+        let requests = server.requests();
+        assert!(
+            requests
+                .iter()
+                .filter(|request| request.path.ends_with("/whoami"))
+                .count()
+                == 2,
+            "refresh must retry whoami once before surfacing error"
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.path.ends_with("/oauth/token")
+                    && request.body.contains("test-fixture-old-refresh")),
+            "expected refresh token exchange on mock homeserver"
+        );
+        let whoami_auth: Vec<_> = requests
+            .iter()
+            .filter(|request| request.path.ends_with("/whoami"))
+            .map(|request| request.headers.to_ascii_lowercase())
+            .collect();
+        assert!(whoami_auth[0].contains("authorization: bearer test-fixture-old-access"));
+        assert!(whoami_auth[1].contains("authorization: bearer test-fixture-new-access"));
+
+        // The surfaced credentials are usable on retry with a fresh client.
+        let (sdk2, _temp2) = fresh_local_sdk(server.addr).await;
+        sdk2.restore_oauth_session(&refreshed, 2)
+            .await
+            .expect("rotated credentials restore on retry");
+        let retry_whoami = server
+            .requests()
+            .into_iter()
+            .filter(|request| request.path.ends_with("/whoami"))
+            .nth(2)
+            .expect("retry whoami request");
+        assert!(
+            retry_whoami
+                .headers
+                .to_ascii_lowercase()
+                .contains("authorization: bearer test-fixture-new-access")
+        );
+    }
+
+    #[test]
+    fn sdk_sas_to_device_send_failure_after_keys_exchange_is_terminal_not_done() {
+        let keys_exchanged = SasState::KeysExchanged {
+            emojis: None,
+            decimals: (1, 2, 3),
+        };
+        assert!(
+            confirmation_action(&keys_exchanged, false).unwrap(),
+            "keys exchanged requires explicit confirmation send"
+        );
+        assert!(
+            !confirmation_action(&keys_exchanged, true).unwrap(),
+            "already delivered confirmation is idempotent"
+        );
+        for state in [
+            SasState::Confirmed,
+            SasState::Done {
+                verified_devices: Vec::new(),
+                verified_identities: Vec::new(),
+            },
+        ] {
+            let error = confirmation_action(&state, false)
+                .expect_err("confirmed/done without local delivery must not succeed");
+            assert!(matches!(error, SdkError::VerificationDenied(_)));
+        }
+
+        // Simulate the SDK mutating to Confirmed before a to-device send
+        // failure after keys exchange: the local flow becomes terminal
+        // Cancelled, never Done.
+        let mut own_confirmation_sent = false;
+        let mut terminal_failure = None;
+        let send_error = apply_confirmation_result(
+            Err(SdkError::Network),
+            &mut own_confirmation_sent,
+            &mut terminal_failure,
+        )
+        .expect_err("to-device send failure must surface");
+        assert!(matches!(send_error, SdkError::Network));
+        assert!(!own_confirmation_sent);
+        let reason = terminal_failure.expect("send failure marks terminal state");
+        let snapshot = terminal_failure_snapshot("flow-id".to_owned(), &reason);
+        assert_eq!(snapshot.phase, VerificationPhase::Cancelled);
+        assert_ne!(snapshot.phase, VerificationPhase::Done);
+        assert!(
+            confirmation_action(&SasState::Confirmed, false).is_err(),
+            "subsequent confirm must not treat Confirmed as success"
+        );
     }
 }

@@ -20,9 +20,9 @@ use tokio_util::sync::CancellationToken;
 use super::actor::{ActorMsg, CoreCommand};
 use super::approval;
 use super::backend::{
-    LoginConfirmation, LoginPollOutcome, LoginStartRequest, OwnIdentity, RestoreOutcome,
-    RestoreSessionRequest, VerificationOutcome, VerificationSnapshot, VerificationStatus,
-    validate_homeserver_override,
+    LoginConfirmation, LoginPollOutcome, LoginStartRequest, OwnIdentity, RestoreFailure,
+    RestoreOutcome, RestoreSessionRequest, VerificationOutcome, VerificationSnapshot,
+    VerificationStatus, validate_homeserver_override,
 };
 use super::login::{PendingLogin, map_device_code_error};
 use super::state::{AuthState, PendingApproval, approver_record_for};
@@ -938,52 +938,82 @@ async fn unlock(
     };
     let restored = match inner.backend.restore_session(request).await {
         Ok(restored) => restored,
-        Err(EngineError::LoginRequired(message)) | Err(EngineError::AccountMismatch(message)) => {
-            let cleared = inner
-                .clear_session_if_unchanged(ctx.store.as_ref(), &snapshot)
-                .await?;
-            if !cleared {
-                let has_credentials = inner
-                    .auth
-                    .lock()
-                    .map(|auth| auth.credentials.is_some())
-                    .unwrap_or(false);
-                return Err(if has_credentials {
-                    EngineError::Busy("session state changed during unlock; retry".into())
-                } else {
-                    EngineError::LoginRequired(
-                        "session state changed during unlock; login required".into(),
-                    )
-                });
-            }
-            return Err(EngineError::LoginRequired(message));
-        }
-        Err(error) if matches!(error, EngineError::Busy(_)) => {
-            let (unchanged, has_credentials) = {
-                let _credential = inner.credential_lock.lock().await;
-                let _operation = inner.approval_gate.lock_raw().await;
-                let auth = inner.auth.lock().expect("auth mutex poisoned");
-                (
-                    super::credential_snapshot_unchanged(
-                        &auth,
-                        Some(ctx.store.as_ref()),
-                        &snapshot,
-                    ),
-                    auth.credentials.is_some(),
+        Err(failure) => {
+            let RestoreFailure {
+                error,
+                refreshed_credentials,
+            } = failure;
+            let error = if let Some(refreshed) = refreshed_credentials {
+                match super::persist_refreshed_restore_on_failure(
+                    inner,
+                    Some(ctx.store.as_ref()),
+                    &snapshot,
+                    &credentials,
+                    refreshed,
+                    inner.now_ms(),
                 )
+                .await
+                {
+                    Ok(()) => error,
+                    Err(persist_error) => {
+                        let _ = inner
+                            .clear_session_if_unchanged(ctx.store.as_ref(), &snapshot)
+                            .await;
+                        return Err(persist_error);
+                    }
+                }
+            } else {
+                error
             };
-            if !unchanged {
-                return Err(if has_credentials {
-                    EngineError::Busy("session state changed during unlock; retry".into())
-                } else {
-                    EngineError::LoginRequired(
-                        "session state changed during unlock; login required".into(),
-                    )
-                });
+            match error {
+                EngineError::LoginRequired(message) | EngineError::AccountMismatch(message) => {
+                    let cleared = inner
+                        .clear_session_if_unchanged(ctx.store.as_ref(), &snapshot)
+                        .await?;
+                    if !cleared {
+                        let has_credentials = inner
+                            .auth
+                            .lock()
+                            .map(|auth| auth.credentials.is_some())
+                            .unwrap_or(false);
+                        return Err(if has_credentials {
+                            EngineError::Busy("session state changed during unlock; retry".into())
+                        } else {
+                            EngineError::LoginRequired(
+                                "session state changed during unlock; login required".into(),
+                            )
+                        });
+                    }
+                    return Err(EngineError::LoginRequired(message));
+                }
+                EngineError::Busy(_) => {
+                    let (unchanged, has_credentials) = {
+                        let _credential = inner.credential_lock.lock().await;
+                        let _operation = inner.approval_gate.lock_raw().await;
+                        let auth = inner.auth.lock().expect("auth mutex poisoned");
+                        (
+                            super::credential_snapshot_unchanged(
+                                &auth,
+                                Some(ctx.store.as_ref()),
+                                &snapshot,
+                            ),
+                            auth.credentials.is_some(),
+                        )
+                    };
+                    if !unchanged {
+                        return Err(if has_credentials {
+                            EngineError::Busy("session state changed during unlock; retry".into())
+                        } else {
+                            EngineError::LoginRequired(
+                                "session state changed during unlock; login required".into(),
+                            )
+                        });
+                    }
+                    return Err(error);
+                }
+                error => return Err(error),
             }
-            return Err(error);
         }
-        Err(error) => return Err(error),
     };
     let RestoreOutcome {
         session: restored_session,
