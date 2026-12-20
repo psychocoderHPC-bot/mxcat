@@ -55,11 +55,20 @@ tests/local-signaling/cleanup-fixture.sh "$LAB"
 
 ## OS preflight and feature-off checks
 
+Build a default feature-off binary in a separate target directory so it does not
+collide with the feature-on binary used below, then run the rejection harness
+and the feature-off matrix suite:
+
 ```bash
+cargo build -p mxcat-cli --locked --offline --bin mxcat \
+  --target-dir target/feature-off
 python3 tests/local-signaling/a1_tcp_preflight.py
 python3 tests/local-signaling/feature-off-rejection.py \
-  --bin ./target/debug/mxcat \
+  --bin ./target/feature-off/debug/mxcat \
   --out /tmp/mxcat-feature-off.json
+scripts/local-signaling-matrix.sh --suite feature-off \
+  --bin-off ./target/feature-off/debug/mxcat \
+  --out /tmp/mxcat-feature-off-matrix.json
 ```
 
 The TCP preflight needs only Python 3 and loopback aliases `127.0.0.2` and `127.0.0.3`. If an alias cannot be bound it writes a JSON `SKIP` result and exits 77; `run_matrix.py` records `SKIP` only for that distinct status and treats other failures as `FAIL`.
@@ -82,7 +91,7 @@ scripts/local-signaling-matrix.sh --suite direct --bin ./target/debug/mxcat \
   --binary-revision "$(git rev-parse HEAD)" \
   --binary-tree "$(git rev-parse 'HEAD^{tree}')" \
   --binary-sha256 "$(sha256sum ./target/debug/mxcat | awk '{print $1}')" \
-  --bin-off ./target/debug/mxcat-default --require-cli
+  --require-cli
 ```
 
 The direct harness starts a counting loopback target, launches a discovery listener on an explicit nonzero loopback port (retrying with a fresh port if the selected port becomes occupied before bind), verifies the published signaling port through `status --json`, runs authenticated discovery with a separate connector profile, checks negative identities followed by another valid discovery that must still report `foo` and the configured port with exit 0, verifies that a connector missing `--ice-interface` is rejected by client validation with `ICE_INTERFACE_REQUIRED` before reservation (listener-side reservation rejection is covered by runtime test `local_direct_discovery_only_listener_and_ice_required`), and verifies that discovery does not reserve the exclusive slot. One-shot CLI calls and listeners run in saved process groups that are terminated after use; auto-started daemons in their own process group are located by profile environment and stopped, and the occupied-port check asserts no live daemon or Matrix state remains. It also checks that public CLI signaling port zero is rejected with `INVALID_SPEC` before creating daemon state. It scans all profile roots for Matrix credential, approval, policy, and audit leaks and asserts zero target connections.

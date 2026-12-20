@@ -11,9 +11,9 @@ Required tools for the workspace:
 
 - Linux and a Rust stable toolchain installed with rustup. `rust-toolchain.toml` selects the stable channel with rustfmt and clippy. The workspace uses edition 2024, resolver 3, and `rust-version = "1.96"`; CI checks Rust 1.96.0, while `Cargo.lock` was generated with Rust 1.100.1. See [docs/dependencies.md](docs/dependencies.md).
 - A C/C++ compiler, CMake, `pkg-config`, and `perl` for native crates: `aws-lc-sys`, `ring`, and the bundled SQLite build.
-- SQLite is compiled statically from the bundled `libsqlite3-sys` 0.40.0 source (SQLite 3.54.1) through `cc`; no system SQLite development package is required for normal builds. Leave `LIBSQLITE3_SYS_USE_PKG_CONFIG` unset to keep the bundled path; setting it restores a system SQLite 3.45.3 header/library requirement.
+- SQLite is compiled statically from the bundled `libsqlite3-sys` 0.40.0 source (SQLite 3.54.1) through `cc`; no system SQLite development package is required for normal builds. Leave `LIBSQLITE3_SYS_USE_PKG_CONFIG` unset or set it to `0` to keep the bundled path; only a nonzero value restores a system SQLite 3.45.3 header/library requirement.
 - Optional tools from CI: `reuse` 6.3.0 for license metadata and `cargo-deny` 0.22.3 for advisories, licenses, bans, and sources.
-- The Matrix profile store has no Linux Secret Service/keyring backend; it remains passphrase-encrypted. The optional `mxcat-totp` crate provides a Linux-only, default-off `keyring` feature for the TOTP vault and is gated out of Android builds; its runtime/CLI integration is compiled only with the non-default `totp-v1` Cargo feature, and default builds and Android metadata keep `keyring` absent. Do not add another keyring dependency casually; update the dependency policy and records in [docs/dependencies.md](docs/dependencies.md) first.
+- The Matrix profile store has no Linux Secret Service/keyring backend; it remains passphrase-encrypted. The optional `mxcat-totp` crate provides a Linux-only, default-off `keyring` feature for the TOTP vault and is gated out of Android builds; the runtime/CLI TOTP authorization and enforcement implementation is compiled only with the non-default `totp-v1` Cargo feature, while default builds still parse the command model and reject TOTP commands and flags fail-closed, and default builds and Android metadata keep `keyring` absent. Do not add another keyring dependency casually; update the dependency policy and records in [docs/dependencies.md](docs/dependencies.md) first.
 
 Clone and explore:
 
@@ -94,7 +94,7 @@ For non-commentable files, use adjacent `.license` sidecars or a narrow annotati
 
 Documentation should:
 
-- Describe current behavior and status honestly, including feature-gated local signaling and TOTP, passphrase-store and optional TOTP keyring behavior, privacy and network-disclosure limits, the annotated `v0.1.0` tag and unpublished release status, and Android deferral with the arm64 compile-only probe. Link to [docs/testing.md](docs/testing.md) for validation scope instead of repeating work logs.
+- Describe current behavior and status honestly, including feature-gated local signaling and TOTP (default builds parse the model and reject disabled feature commands fail-closed; runtime enforcement is compile-time feature-gated), passphrase-store and optional TOTP keyring behavior, privacy and network-disclosure limits, the annotated `v0.1.0` tag and unpublished release status, and Android deferral with the arm64 compile-only probe. Link to [docs/testing.md](docs/testing.md) for validation scope instead of repeating work logs.
 - Use the exact CLI commands, options, defaults, exit codes, and field names from the implementation and [docs/cli.md](docs/cli.md). Do not present an unimplemented flag or live path as working.
 - Avoid real homeserver names, credentials, tokens, private addresses, actual QR codes, or captured personal data in examples.
 - Keep Markdown links relative and valid. Add new pages to the README documentation list when appropriate.
