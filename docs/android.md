@@ -3,12 +3,12 @@
 
 # Android milestone
 
-Android support is a later milestone and is not implemented as an application in this repository. No Android app, UniFFI crate, FFI bindings, Gradle project, or APK exists yet. The shared Rust library crates (`mxcat-protocol`, `mxcat-core`, `mxcat-matrix`, `mxcat-rtc`, `mxcat-tcp`, `mxcat-runtime`) are intended to back both the Linux release and the future Android app, and the Linux listener and protocol remain unchanged.
+Android support is a later milestone and is not implemented as an application in this repository. No Android app, UniFFI crate, FFI bindings, Gradle project, or APK exists yet. The shared Rust library crates (`mxcat-protocol`, `mxcat-core`, `mxcat-matrix`, `mxcat-rtc`, `mxcat-tcp`, `mxcat-local`, `mxcat-totp`, `mxcat-runtime`) are intended to back both the Linux release and the future Android app, and the Linux listener and protocol remain unchanged.
 
 ## Current status and scope
 
 - Future milestone: no Android app or downloadable artifact; no Android lifecycle, Keystore, or UI code exists.
-- Shared Rust workspace: CI includes an Android arm64 compile probe using NDK r27c and `cargo check --workspace --all-features --locked --target aarch64-linux-android`. The all-features compile probe passed locally with NDK r27c; it is a compile check only, not an Android runtime, JNI, APK, or app test. See [dependencies](dependencies.md#android-probe).
+- Shared Rust workspace: CI includes an Android arm64 all-targets compile probe using NDK r27c and `cargo check --workspace --all-features --all-targets --locked --target aarch64-linux-android`. The all-features all-targets compile probe passed locally with NDK r27c; it is a compile check only, not an Android runtime, JNI, APK, or app test. The Android all-features metadata gate requires resolved `mxcat-runtime`/`mxcat-cli` `totp-v1` features with normal `mxcat-runtime`->`mxcat-totp` and `mxcat-cli`->`mxcat-runtime` dependency edges, and forbids `keyring`, `zbus`, `secret-service`, `zbus-secret-service-keyring-store`, and `mdns-sd` packages plus `mxcat-local`->`mdns-sd` and `mxcat-totp`->`keyring` resolved edges. The optional `mdns` and `keyring` features are activated only through Linux target-specific dependency entries, so Android builds direct local signaling and TOTP without those Linux packages or edges. See [dependencies](dependencies.md#android-probe).
 - Target architecture: Kotlin with Jetpack Compose and UniFFI, using a Rust library built for `arm64-v8a` plus `x86_64` emulator tests.
 - Priority: `connect` and device approval first. The app must reuse the same protocol fixtures and engine as Linux and interoperate with an unmodified released Linux listener; no such release exists yet.
 - v1 parity: the `device-v1` authorization boundary remains the default. Optional TOTP core/protocol contracts, the `mxcat-totp` crypto/vault crate, and feature-gated Linux runtime/CLI TOTP commands exist, while Android single-use lifecycle and callback handling remain pending; TOTP Android requirements are tracked in [Optional TOTP](2fa.md). Android Keystore and backup rules remain future work.
@@ -77,7 +77,7 @@ Approval prompts require the app to be running with a live engine session or ope
 
 Required before claiming Android support:
 
-- Build and link the Rust library for `arm64-v8a`; run protocol and engine tests on an `x86_64` emulator. Current CI and local coverage is only a workspace compile probe, which passed locally with NDK r27c and is repeated by the CI job.
+- Build and link the Rust library for `arm64-v8a`; run protocol and engine tests on an `x86_64` emulator. Current CI and local coverage is only an all-targets workspace compile probe, which passed locally with NDK r27c and is repeated by the CI job.
 - Verify interoperation with an unmodified released Linux listener: discovery, approval, connect, multiple streams, TCP half-close, bounded queues, and graceful stop. No released Linux binary exists yet; use a locally built release when available.
 - Exercise device-code and browser PKCE login, SAS verification, approval/deny, approval expiry, revoked credentials, stale sessions, and reinstall with a new device ID; delegated approval uses wired encrypted enrollment transport but requires live homeserver validation first.
 - Test a browser and a native client through a forwarded local port, including multiple profiles and local port collision.
