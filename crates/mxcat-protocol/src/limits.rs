@@ -23,8 +23,11 @@ pub const TOTP_CODE_DIGITS: usize = 6;
 pub const MAX_SDP_BYTES: usize = 64 * 1024;
 /// Raw SDP fragment ceiling (12 KiB).
 pub const MAX_SDP_FRAGMENT_BYTES: usize = 12 * 1024;
-/// Maximum numbered SDP fragments (eight).
-pub const MAX_SDP_FRAGMENTS: usize = 8;
+/// Maximum numbered SDP fragments (nine).
+///
+/// Nine fragments let a valid 64 KiB SDP made entirely of JSON-escaped
+/// characters fit within the 16 KiB per-message control payload ceiling.
+pub const MAX_SDP_FRAGMENTS: usize = 9;
 /// Largest SDP sent inline in one control message.
 ///
 /// Also bounded by [`MAX_CONTROL_PAYLOAD_BYTES`] after JSON encoding. Larger
@@ -72,6 +75,8 @@ pub const MAX_HANDSHAKE_LIMIT_MS: u64 = 300_000;
 pub const MAX_HEARTBEAT_MS: u64 = 120_000;
 /// Maximum accepted grant lease timeout (1 hour).
 pub const MAX_LEASE_TIMEOUT_MS: u64 = 3_600_000;
+/// Minimum lease timeout expressed in heartbeat intervals.
+pub const MIN_LEASE_HEARTBEAT_INTERVALS: u64 = 3;
 /// Maximum optional busy/reject retry delay (matching default wait budget).
 pub const MAX_RETRY_AFTER_MS: u64 = 150_000;
 /// Maximum pending enrollment requests per listener (application cap).
@@ -188,6 +193,15 @@ pub fn validate_data_payload_len(len: usize, negotiated_max: usize) -> Result<()
 /// Validate an IPC frame length before parsing or allocation.
 pub fn validate_ipc_frame_len(len: usize) -> Result<(), ProtocolError> {
     validate_len("IPC frame", len, MAX_IPC_FRAME_BYTES)
+}
+
+/// Whether a lease timeout covers at least three heartbeat intervals.
+///
+/// Overflowing heartbeat multiplication fails closed as `false`.
+pub fn lease_timeout_covers_heartbeats(heartbeat_ms: u64, lease_timeout_ms: u64) -> bool {
+    heartbeat_ms
+        .checked_mul(MIN_LEASE_HEARTBEAT_INTERVALS)
+        .is_some_and(|minimum| lease_timeout_ms >= minimum)
 }
 
 /// Validate a service-message TTL.

@@ -427,7 +427,6 @@ pub fn messages_rtc_description(
     let sdp_text = mxcat_protocol::sdp::SdpText::new(local.sdp.clone())
         .map_err(|err| EngineError::Protocol(err.to_string()))?;
     let fingerprint = proto_fingerprint(&local.fingerprint)?;
-    let mut messages = Vec::new();
     if !sdp_text.needs_fragmentation() {
         let mut message = base_message(
             kind,
@@ -438,34 +437,35 @@ pub fn messages_rtc_description(
         )?;
         message.session = Some(proto_session_id(session)?);
         message.attempt = Some(proto_attempt_id(attempt)?);
-        message.sdp = Some(sdp_text);
-        message.dtls_fingerprints = Some(vec![fingerprint]);
+        message.sdp = Some(sdp_text.clone());
+        message.dtls_fingerprints = Some(vec![fingerprint.clone()]);
+        match message.validate() {
+            Ok(()) => return Ok(vec![message]),
+            Err(mxcat_protocol::ProtocolError::Oversized { .. }) => {}
+            Err(err) => return Err(EngineError::Protocol(err.to_string())),
+        }
+    }
+    let transfer = mxcat_protocol::TransferId::new(&random_hex_16()?)
+        .map_err(|err| EngineError::Protocol(err.to_string()))?;
+    let fragments = mxcat_protocol::sdp::fragment_sdp(transfer, &sdp_text)
+        .map_err(|err| EngineError::Protocol(err.to_string()))?;
+    let mut messages = Vec::with_capacity(fragments.len());
+    for fragment in fragments {
+        let mut message = base_message(
+            kind,
+            new_message_id()?,
+            to,
+            Some(proto_service(service)?),
+            now_ms,
+        )?;
+        message.session = Some(proto_session_id(session)?);
+        message.attempt = Some(proto_attempt_id(attempt)?);
+        message.sdp_fragment = Some(fragment);
+        message.dtls_fingerprints = Some(vec![fingerprint.clone()]);
         message
             .validate()
             .map_err(|err| EngineError::Protocol(err.to_string()))?;
         messages.push(message);
-    } else {
-        let transfer = mxcat_protocol::TransferId::new(&random_hex_16()?)
-            .map_err(|err| EngineError::Protocol(err.to_string()))?;
-        let fragments = mxcat_protocol::sdp::fragment_sdp(transfer, &sdp_text)
-            .map_err(|err| EngineError::Protocol(err.to_string()))?;
-        for fragment in fragments {
-            let mut message = base_message(
-                kind,
-                new_message_id()?,
-                to,
-                Some(proto_service(service)?),
-                now_ms,
-            )?;
-            message.session = Some(proto_session_id(session)?);
-            message.attempt = Some(proto_attempt_id(attempt)?);
-            message.sdp_fragment = Some(fragment);
-            message.dtls_fingerprints = Some(vec![fingerprint.clone()]);
-            message
-                .validate()
-                .map_err(|err| EngineError::Protocol(err.to_string()))?;
-            messages.push(message);
-        }
     }
     Ok(messages)
 }
@@ -886,5 +886,56 @@ pub fn network_disclosure_from_policy(policy: &mxcat_rtc::NetworkPolicy) -> Netw
         },
         contacts_external: disclosure.requires_confirmation(),
         observed_metadata: disclosure.observed_metadata(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mxcat_protocol::{MAX_CONTROL_PAYLOAD_BYTES, reassemble_sdp};
+
+    fn escaped_description(sdp: String) -> mxcat_rtc::LocalDescriptionSignal {
+        let fingerprint = (0..32).map(|_| "AB").collect::<Vec<_>>().join(":");
+        mxcat_rtc::LocalDescriptionSignal {
+            version: mxcat_rtc::SIGNAL_VERSION,
+            generation: mxcat_rtc::Generation::new(1),
+            sdp_type: mxcat_rtc::SdpType::Offer,
+            sdp,
+            fingerprint: mxcat_rtc::DtlsFingerprint::new("sha-256", fingerprint)
+                .expect("valid fingerprint"),
+        }
+    }
+
+    #[test]
+    fn escaped_inline_sdp_uses_bounded_fragments() {
+        let escaped = "\n".repeat(12 * 1024);
+        let sdp = mxcat_protocol::SdpText::new(escaped.clone()).expect("valid sdp");
+        assert!(sdp.needs_fragmentation());
+        let service = core::ServiceName::new("foo").expect("service");
+        let session = core::SessionId::new("11111111111111111111111111111111").expect("session");
+        let attempt = core::AttemptId::new("22222222222222222222222222222222").expect("attempt");
+        let messages = messages_rtc_description(
+            "HOME_ID",
+            MessageKind::RtcOffer,
+            &service,
+            &session,
+            &attempt,
+            &escaped_description(escaped.clone()),
+            1_800_000_000_000,
+        )
+        .expect("fragment messages");
+        assert!(messages.len() >= 2);
+        let mut fragments = Vec::new();
+        for message in &messages {
+            message.validate().expect("valid fragment message");
+            let bytes = message.to_json_bytes().expect("encodes");
+            assert!(bytes.len() <= MAX_CONTROL_PAYLOAD_BYTES);
+            assert!(message.sdp.is_none());
+            fragments.push(message.sdp_fragment.clone().expect("fragment"));
+        }
+        assert_eq!(
+            reassemble_sdp(&fragments).expect("reassembles").as_str(),
+            escaped
+        );
     }
 }

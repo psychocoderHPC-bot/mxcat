@@ -4,8 +4,10 @@
 //! SDP validation, fragmentation, digesting and bounded reassembly.
 //!
 //! Small SDP travels inline in one control message. Larger SDP is split into
-//! at most eight numbered fragments of at most 12 KiB raw each sharing one
-//! transfer ID, part count and SHA-256 digest of the complete SDP.
+//! at most nine numbered fragments of at most 12 KiB raw each sharing one
+//! transfer ID, part count and SHA-256 digest of the complete SDP. Fragment
+//! splitting accounts for JSON string escaping so every fragment stays within
+//! the 16 KiB control payload ceiling.
 
 use std::fmt;
 use std::str::FromStr;
@@ -20,6 +22,26 @@ use crate::limits::{
     validate_sdp_fragment_len, validate_sdp_len,
 };
 use crate::messages::{SessionId, TimestampMs, TransferId};
+
+/// Reserved JSON byte budget for the enclosing RTC message fields.
+///
+/// The worst-case fixed fields (maximal recipient and service, identifiers,
+/// timestamps and four SHA-384 DTLS fingerprints) need under 1.3 KiB both for
+/// inline SDP and for an embedded fragment. 1.5 KiB leaves margin while still
+/// keeping a plain 12 KiB SDP inline and allowing nine worst-case escaped
+/// fragments to cover the 64 KiB SDP ceiling.
+const INLINE_RTC_JSON_OVERHEAD_BYTES: usize = 1536;
+
+/// Length in bytes of a JSON string literal for already-validated SDP text.
+fn json_string_len(text: &str) -> usize {
+    2 + text
+        .bytes()
+        .map(|byte| match byte {
+            b'"' | b'\\' | b'\t' | b'\r' | b'\n' => 2,
+            _ => 1,
+        })
+        .sum::<usize>()
+}
 
 /// Validated SDP text, bounded by the 64 KiB total SDP limit.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -48,9 +70,14 @@ impl SdpText {
         self.0.is_empty()
     }
 
-    /// Whether this SDP exceeds the single-message inline limit.
+    /// Whether this SDP cannot be sent inline in one control message.
+    ///
+    /// Accounts for both the raw 12 KiB inline limit and JSON string escaping
+    /// in the enclosing RTC control message.
     pub fn needs_fragmentation(&self) -> bool {
         self.0.len() > MAX_INLINE_SDP_BYTES
+            || json_string_len(&self.0).saturating_add(INLINE_RTC_JSON_OVERHEAD_BYTES)
+                > MAX_CONTROL_PAYLOAD_BYTES
     }
 }
 
@@ -277,14 +304,14 @@ pub fn fragment_sdp(
     })
     .map_err(|_| ProtocolError::EncodingFailed)?
     .len();
-    let data_budget =
-        MAX_CONTROL_PAYLOAD_BYTES
-            .checked_sub(overhead)
-            .ok_or(ProtocolError::Oversized {
-                what: "control payload",
-                size: overhead,
-                limit: MAX_CONTROL_PAYLOAD_BYTES,
-            })?;
+    let data_budget = MAX_CONTROL_PAYLOAD_BYTES
+        .checked_sub(overhead)
+        .and_then(|budget| budget.checked_sub(INLINE_RTC_JSON_OVERHEAD_BYTES))
+        .ok_or(ProtocolError::Oversized {
+            what: "control payload",
+            size: overhead.saturating_add(INLINE_RTC_JSON_OVERHEAD_BYTES),
+            limit: MAX_CONTROL_PAYLOAD_BYTES,
+        })?;
     let mut chunks = Vec::new();
     let mut offset = 0usize;
     while offset < bytes.len() {

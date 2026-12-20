@@ -8,9 +8,12 @@
 //! length-prefixed UTF-8 JSON frames capped at 32 KiB before allocation. The
 //! logical message ceiling remains the 16 KiB control payload limit.
 //!
-//! [`LocalMessage`] mirrors the versioned service-message semantics without a
-//! Matrix recipient device identifier and with an explicit local authorization
-//! method. Unknown fields, including a Matrix `to` field, are rejected.
+//! [`LocalMessage`] is the canonical local wire envelope shared with
+//! `mxcat-local::Envelope`: it always carries an exact `service` name, uses
+//! `auth_method` (`local-mtls-v1`), requires `attempt` on `reserve` and
+//! `grant`, and omits Matrix recipient fields (`to`), timestamps and TTLs,
+//! list discovery, and the Matrix offer `name` alias. Unknown fields are
+//! rejected.
 
 use std::fmt;
 use std::str::FromStr;
@@ -18,13 +21,13 @@ use std::str::FromStr;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::limits::{
-    MAX_CLOCK_SKEW_MS, MAX_DTLS_FINGERPRINTS, MAX_HANDSHAKE_LIMIT_MS, MAX_HEARTBEAT_MS,
-    MAX_INLINE_SDP_BYTES, MAX_LEASE_TIMEOUT_MS, MAX_RETRY_AFTER_MS, validate_candidate_count,
-    validate_control_payload_len, validate_ttl_ms,
+    MAX_DTLS_FINGERPRINTS, MAX_HANDSHAKE_LIMIT_MS, MAX_HEARTBEAT_MS, MAX_INLINE_SDP_BYTES,
+    MAX_LEASE_TIMEOUT_MS, MAX_RETRY_AFTER_MS, lease_timeout_covers_heartbeats,
+    validate_candidate_count, validate_control_payload_len,
 };
 use crate::messages::{
     AttemptId, Availability, DurationMs, IceCandidate, IceGeneration, InstanceId, MessageId,
-    MessageKind, Port, RefusalReason, RequestId, ServiceMode, ServiceName, SessionId, TimestampMs,
+    MessageKind, Port, RefusalReason, RequestId, ServiceMode, ServiceName, SessionId,
     validate_not_reserved_totp_identifier,
 };
 use crate::sdp::{DtlsFingerprint, SdpFragment, SdpText};
@@ -40,7 +43,7 @@ pub const SIGNAL_FRAME_LENGTH_BYTES: usize = 4;
 /// Maximum signaling frame size before allocation (32 KiB).
 pub const MAX_SIGNAL_FRAME_BYTES: usize = 32 * 1024;
 /// Maximum concurrent pending local signaling handshakes.
-pub const MAX_PENDING_SIGNAL_HANDSHAKES: usize = 8;
+pub const MAX_PENDING_SIGNAL_HANDSHAKES: usize = 16;
 
 /// Default local wire authorization method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -53,6 +56,9 @@ pub enum LocalAuthorizationMethod {
 impl LocalAuthorizationMethod {
     /// Canonical wire identifier.
     pub const ID: &'static str = "local-mtls-v1";
+    /// Backwards-compatible name for the sole local certificate method.
+    #[allow(non_upper_case_globals)]
+    pub const CertificateV1: Self = Self::LocalMtlsV1;
 
     /// Parse a local authorization method identifier.
     ///
@@ -255,12 +261,14 @@ impl SignalFrameDecoder {
     }
 }
 
-/// Protocol v1 local service signaling message.
+/// Canonical protocol v1 local service signaling envelope.
 ///
-/// Mirrors the Matrix service-message semantics without a recipient Matrix
-/// device identifier and with the local authorization method. Unknown fields
-/// (including `to`) are rejected by serde, and [`Self::validate`] enforces
-/// per-kind field presence, freshness inputs and the 16 KiB logical ceiling.
+/// The local wire schema is shared byte-for-byte with `mxcat-local::Envelope`.
+/// It carries an exact `service` name, omits Matrix recipient fields (`to`),
+/// `sent_ms`/`ttl_ms` freshness fields, list discovery and the Matrix offer
+/// `name` alias, and uses `auth_method` (`local-mtls-v1`). `reserve` and
+/// `grant` require `attempt`; [`Self::validate`] enforces per-kind presence,
+/// grant timing, payload values and the 16 KiB logical ceiling.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LocalMessage {
@@ -270,13 +278,8 @@ pub struct LocalMessage {
     pub kind: MessageKind,
     /// Unique logical message identifier.
     pub id: MessageId,
-    /// Service name; omitted only for list discovery.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub service: Option<ServiceName>,
-    /// Sender wall-clock timestamp.
-    pub sent_ms: TimestampMs,
-    /// Message TTL in milliseconds (1..=30_000).
-    pub ttl_ms: DurationMs,
+    /// Exact selected service name.
+    pub service: ServiceName,
     /// Correlates a reply to a prior message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<RequestId>,
@@ -289,9 +292,6 @@ pub struct LocalMessage {
     /// Granted session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<SessionId>,
-    /// Offer service name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<ServiceName>,
     /// Offer TCP port.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<Port>,
@@ -307,9 +307,9 @@ pub struct LocalMessage {
     /// Optional busy/reject retry delay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_ms: Option<DurationMs>,
-    /// Required local authorization method.
+    /// Grant local authorization method marker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub authorization_method: Option<LocalAuthorizationMethod>,
+    pub auth_method: Option<LocalAuthorizationMethod>,
     /// Handshake reservation deadline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handshake_limit_ms: Option<DurationMs>,
@@ -331,28 +331,26 @@ pub struct LocalMessage {
     /// Batched ICE candidates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidates: Option<Vec<IceCandidate>>,
-    /// ICE generation for candidates or `ice_done`.
+    /// ICE generation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ice_generation: Option<IceGeneration>,
 }
 
-const LOCAL_MESSAGE_FIELDS: usize = 20;
+const LOCAL_MESSAGE_FIELDS: usize = 18;
 
 impl LocalMessage {
     fn present_fields(&self) -> [(&'static str, bool); LOCAL_MESSAGE_FIELDS] {
         [
-            ("service", self.service.is_some()),
             ("request_id", self.request_id.is_some()),
             ("instance", self.instance.is_some()),
             ("attempt", self.attempt.is_some()),
             ("session", self.session.is_some()),
-            ("name", self.name.is_some()),
             ("port", self.port.is_some()),
             ("mode", self.mode.is_some()),
             ("availability", self.availability.is_some()),
             ("reason", self.reason.is_some()),
             ("retry_after_ms", self.retry_after_ms.is_some()),
-            ("authorization_method", self.authorization_method.is_some()),
+            ("auth_method", self.auth_method.is_some()),
             ("handshake_limit_ms", self.handshake_limit_ms.is_some()),
             ("heartbeat_ms", self.heartbeat_ms.is_some()),
             ("lease_timeout_ms", self.lease_timeout_ms.is_some()),
@@ -371,10 +369,7 @@ impl LocalMessage {
             return Err(ProtocolError::UnsupportedVersion(self.v));
         }
         self.id.validate()?;
-        if let Some(service) = &self.service {
-            service.validate()?;
-        }
-        validate_ttl_ms(self.ttl_ms.as_millis())?;
+        self.service.validate()?;
         if let Some(request_id) = &self.request_id {
             request_id.validate()?;
         }
@@ -395,54 +390,30 @@ impl LocalMessage {
         let fields = self.present_fields();
         match self.kind {
             MessageKind::Discover => {
-                check_presence(&fields, &[], &["service"])?;
+                check_presence(&fields, &[], &[])?;
             }
             MessageKind::Offer => {
                 check_presence(
                     &fields,
-                    &[
-                        "service",
-                        "request_id",
-                        "instance",
-                        "name",
-                        "port",
-                        "mode",
-                        "availability",
-                    ],
-                    &[
-                        "service",
-                        "request_id",
-                        "instance",
-                        "name",
-                        "port",
-                        "mode",
-                        "availability",
-                    ],
+                    &["request_id", "instance", "port", "mode", "availability"],
+                    &["request_id", "instance", "port", "mode", "availability"],
                 )?;
-                if self.name.as_ref() != self.service.as_ref() {
-                    return Err(ProtocolError::FieldMismatch("name"));
-                }
-                let port = self.port.ok_or(ProtocolError::MissingField("port"))?;
-                port.validate()?;
+                self.port
+                    .ok_or(ProtocolError::MissingField("port"))?
+                    .validate()?;
             }
             MessageKind::Reserve => {
                 check_presence(
                     &fields,
-                    &["service", "request_id", "instance"],
-                    &["service", "request_id", "instance"],
+                    &["request_id", "instance", "attempt"],
+                    &["request_id", "instance", "attempt"],
                 )?;
             }
             MessageKind::Busy => {
                 check_presence(
                     &fields,
-                    &["service", "request_id", "instance", "reason"],
-                    &[
-                        "service",
-                        "request_id",
-                        "instance",
-                        "reason",
-                        "retry_after_ms",
-                    ],
+                    &["request_id", "instance", "reason"],
+                    &["request_id", "instance", "reason", "retry_after_ms"],
                 )?;
                 let reason = self.reason.ok_or(ProtocolError::MissingField("reason"))?;
                 if reason != RefusalReason::Busy {
@@ -453,14 +424,8 @@ impl LocalMessage {
             MessageKind::Reject => {
                 check_presence(
                     &fields,
-                    &["service", "request_id", "instance", "reason"],
-                    &[
-                        "service",
-                        "request_id",
-                        "instance",
-                        "reason",
-                        "retry_after_ms",
-                    ],
+                    &["request_id", "instance", "reason"],
+                    &["request_id", "instance", "reason", "retry_after_ms"],
                 )?;
                 let reason = self.reason.ok_or(ProtocolError::MissingField("reason"))?;
                 if reason == RefusalReason::Busy {
@@ -472,33 +437,31 @@ impl LocalMessage {
                 check_presence(
                     &fields,
                     &[
-                        "service",
                         "request_id",
                         "instance",
+                        "attempt",
                         "session",
-                        "authorization_method",
+                        "auth_method",
                         "handshake_limit_ms",
                         "heartbeat_ms",
                         "lease_timeout_ms",
                     ],
                     &[
-                        "service",
                         "request_id",
                         "instance",
+                        "attempt",
                         "session",
-                        "authorization_method",
+                        "auth_method",
                         "handshake_limit_ms",
                         "heartbeat_ms",
                         "lease_timeout_ms",
                     ],
                 )?;
                 let method = self
-                    .authorization_method
-                    .ok_or(ProtocolError::MissingField("authorization_method"))?;
+                    .auth_method
+                    .ok_or(ProtocolError::MissingField("auth_method"))?;
                 if method != LocalAuthorizationMethod::LocalMtlsV1 {
-                    return Err(ProtocolError::UnsupportedAuthorizationMethod(
-                        method.to_string(),
-                    ));
+                    return Err(ProtocolError::InvalidField("auth_method"));
                 }
                 let handshake = self
                     .handshake_limit_ms
@@ -517,7 +480,7 @@ impl LocalMessage {
                     .ok_or(ProtocolError::MissingField("lease_timeout_ms"))?;
                 if lease.is_zero()
                     || lease.as_millis() > MAX_LEASE_TIMEOUT_MS
-                    || heartbeat.as_millis() >= lease.as_millis()
+                    || !lease_timeout_covers_heartbeats(heartbeat.as_millis(), lease.as_millis())
                 {
                     return Err(ProtocolError::InvalidField("lease_timeout_ms"));
                 }
@@ -525,9 +488,8 @@ impl LocalMessage {
             MessageKind::RtcOffer | MessageKind::RtcAnswer => {
                 check_presence(
                     &fields,
-                    &["service", "session", "attempt", "dtls_fingerprints"],
+                    &["session", "attempt", "dtls_fingerprints"],
                     &[
-                        "service",
                         "session",
                         "attempt",
                         "sdp",
@@ -572,20 +534,8 @@ impl LocalMessage {
             MessageKind::Ice => {
                 check_presence(
                     &fields,
-                    &[
-                        "service",
-                        "session",
-                        "attempt",
-                        "ice_generation",
-                        "candidates",
-                    ],
-                    &[
-                        "service",
-                        "session",
-                        "attempt",
-                        "ice_generation",
-                        "candidates",
-                    ],
+                    &["session", "attempt", "ice_generation", "candidates"],
+                    &["session", "attempt", "ice_generation", "candidates"],
                 )?;
                 let candidates = self
                     .candidates
@@ -602,15 +552,15 @@ impl LocalMessage {
             MessageKind::IceDone => {
                 check_presence(
                     &fields,
-                    &["service", "session", "attempt", "ice_generation"],
-                    &["service", "session", "attempt", "ice_generation"],
+                    &["session", "attempt", "ice_generation"],
+                    &["session", "attempt", "ice_generation"],
                 )?;
             }
             MessageKind::Cancel => {
-                check_presence(&fields, &["service", "attempt"], &["service", "attempt"])?;
+                check_presence(&fields, &["attempt"], &["attempt"])?;
             }
             MessageKind::Close => {
-                check_presence(&fields, &["service", "session"], &["service", "session"])?;
+                check_presence(&fields, &["session"], &["session"])?;
             }
         }
         Ok(())
@@ -628,17 +578,6 @@ impl LocalMessage {
     fn validate_encoded_size(&self) -> Result<(), ProtocolError> {
         let bytes = serde_json::to_vec(self).map_err(|_| ProtocolError::EncodingFailed)?;
         validate_control_payload_len(bytes.len())
-    }
-
-    /// Validate message constraints and freshness at an injected wall clock.
-    pub fn validate_freshness(&self, now_ms: TimestampMs) -> Result<(), ProtocolError> {
-        self.validate()?;
-        check_freshness(self.sent_ms, self.ttl_ms, now_ms)
-    }
-
-    /// Whether the message is fresh at `now_ms`.
-    pub fn is_fresh(&self, now_ms: TimestampMs) -> bool {
-        self.validate_freshness(now_ms).is_ok()
     }
 
     /// Validate that `sender` is allowed to send this message kind.
@@ -742,25 +681,6 @@ fn check_presence(
         if !present {
             return Err(ProtocolError::MissingField(name));
         }
-    }
-    Ok(())
-}
-
-fn check_freshness(
-    sent_ms: TimestampMs,
-    ttl_ms: DurationMs,
-    now_ms: TimestampMs,
-) -> Result<(), ProtocolError> {
-    let sent = sent_ms.as_millis();
-    let now = now_ms.as_millis();
-    if sent > now && sent - now > MAX_CLOCK_SKEW_MS {
-        return Err(ProtocolError::ClockSkew(MAX_CLOCK_SKEW_MS));
-    }
-    let deadline = sent
-        .saturating_add(ttl_ms.as_millis())
-        .saturating_add(MAX_CLOCK_SKEW_MS);
-    if now > deadline {
-        return Err(ProtocolError::Expired);
     }
     Ok(())
 }

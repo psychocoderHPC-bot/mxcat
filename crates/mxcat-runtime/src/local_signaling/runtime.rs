@@ -678,38 +678,35 @@ async fn send_control(
     channel.send(bytes).await
 }
 
-async fn send_rtc_description(
-    session: &mut Session,
+fn build_rtc_description_envelopes(
+    service: ProtoService,
+    session_id: mxcat_protocol::SessionId,
+    attempt: mxcat_protocol::AttemptId,
     kind: EnvelopeKind,
     description: &mxcat_rtc::LocalDescriptionSignal,
-) -> Result<(), EngineError> {
-    let service = session.service().clone();
-    let session_id = session.session_id().clone();
-    let attempt = session.attempt_id().clone();
+) -> Result<Vec<Envelope>, EngineError> {
     let sdp = SdpText::new(description.sdp.clone())
         .map_err(|error| EngineError::Protocol(error.to_string()))?;
     let fingerprint = proto::proto_fingerprint(&description.fingerprint)?;
     if !sdp.needs_fragmentation() {
         let mut envelope =
-            Envelope::new(kind, service).map_err(|error| map_local_error(error, "send"))?;
-        envelope.session = Some(session_id);
-        envelope.attempt = Some(attempt);
-        envelope.sdp = Some(sdp);
-        envelope.dtls_fingerprints = Some(vec![fingerprint]);
-        session
-            .send(&envelope)
-            .await
-            .map_err(|error| map_local_error(error, "send"))?;
-        return Ok(());
+            Envelope::new(kind, service.clone()).map_err(|error| map_local_error(error, "send"))?;
+        envelope.session = Some(session_id.clone());
+        envelope.attempt = Some(attempt.clone());
+        envelope.sdp = Some(sdp.clone());
+        envelope.dtls_fingerprints = Some(vec![fingerprint.clone()]);
+        match envelope.validate() {
+            Ok(()) => return Ok(vec![envelope]),
+            Err(mxcat_protocol::ProtocolError::Oversized { .. }) => {}
+            Err(error) => return Err(EngineError::Protocol(error.to_string())),
+        }
     }
     let transfer_hex = proto::random_hex_16()?;
     let transfer =
         TransferId::new(&transfer_hex).map_err(|error| EngineError::Protocol(error.to_string()))?;
-    let fragments = mxcat_protocol::sdp::fragment_sdp(transfer, &sdp);
-    let fragments = match fragments {
-        Ok(fragments) => fragments,
-        Err(error) => return Err(EngineError::Protocol(error.to_string())),
-    };
+    let fragments = mxcat_protocol::sdp::fragment_sdp(transfer, &sdp)
+        .map_err(|error| EngineError::Protocol(error.to_string()))?;
+    let mut envelopes = Vec::with_capacity(fragments.len());
     for fragment in fragments {
         let mut envelope =
             Envelope::new(kind, service.clone()).map_err(|error| map_local_error(error, "send"))?;
@@ -717,6 +714,27 @@ async fn send_rtc_description(
         envelope.attempt = Some(attempt.clone());
         envelope.sdp_fragment = Some(fragment);
         envelope.dtls_fingerprints = Some(vec![fingerprint.clone()]);
+        envelope
+            .validate()
+            .map_err(|error| EngineError::Protocol(error.to_string()))?;
+        envelopes.push(envelope);
+    }
+    Ok(envelopes)
+}
+
+async fn send_rtc_description(
+    session: &mut Session,
+    kind: EnvelopeKind,
+    description: &mxcat_rtc::LocalDescriptionSignal,
+) -> Result<(), EngineError> {
+    let envelopes = build_rtc_description_envelopes(
+        session.service().clone(),
+        session.session_id().clone(),
+        session.attempt_id().clone(),
+        kind,
+        description,
+    )?;
+    for envelope in envelopes {
         session
             .send(&envelope)
             .await
@@ -2933,6 +2951,50 @@ pub(crate) async fn run_job(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escaped_inline_sdp_builds_bounded_local_fragments() {
+        let escaped = "\n".repeat(12 * 1024);
+        let sdp = SdpText::new(escaped.clone()).expect("valid sdp");
+        assert!(sdp.needs_fragmentation());
+        let fingerprint = (0..32).map(|_| "AB").collect::<Vec<_>>().join(":");
+        let description = mxcat_rtc::LocalDescriptionSignal {
+            version: mxcat_rtc::SIGNAL_VERSION,
+            generation: mxcat_rtc::Generation::new(1),
+            sdp_type: mxcat_rtc::SdpType::Offer,
+            sdp: escaped.clone(),
+            fingerprint: mxcat_rtc::DtlsFingerprint::new("sha-256", fingerprint)
+                .expect("valid fingerprint"),
+        };
+        let service = ProtoService::new("foo").expect("service");
+        let session_id =
+            mxcat_protocol::SessionId::new("11111111111111111111111111111111").expect("session");
+        let attempt =
+            mxcat_protocol::AttemptId::new("22222222222222222222222222222222").expect("attempt");
+        let envelopes = build_rtc_description_envelopes(
+            service,
+            session_id,
+            attempt,
+            EnvelopeKind::RtcOffer,
+            &description,
+        )
+        .expect("fragment envelopes");
+        assert!(envelopes.len() >= 2);
+        let mut fragments = Vec::new();
+        for envelope in &envelopes {
+            envelope.validate().expect("valid fragment envelope");
+            let bytes = envelope.to_json_bytes().expect("encodes");
+            assert!(bytes.len() <= mxcat_protocol::MAX_CONTROL_PAYLOAD_BYTES);
+            assert!(envelope.sdp.is_none());
+            fragments.push(envelope.sdp_fragment.clone().expect("fragment"));
+        }
+        assert_eq!(
+            mxcat_protocol::reassemble_sdp(&fragments)
+                .expect("reassembles")
+                .as_str(),
+            escaped
+        );
+    }
 
     #[test]
     fn mdns_errors_map_to_typed_policy_and_ambiguity_errors() {

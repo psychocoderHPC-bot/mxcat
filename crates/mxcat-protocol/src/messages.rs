@@ -17,9 +17,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::limits::{
     MAX_CLOCK_SKEW_MS, MAX_DEVICE_ID_BYTES, MAX_DTLS_FINGERPRINTS, MAX_HANDSHAKE_LIMIT_MS,
     MAX_HEARTBEAT_MS, MAX_ICE_CANDIDATE_BYTES, MAX_INLINE_SDP_BYTES, MAX_LEASE_TIMEOUT_MS,
-    MAX_RETRY_AFTER_MS, MAX_SERVICE_NAME_LEN, validate_candidate_count,
-    validate_control_payload_len, validate_enrollment_payload_len, validate_enrollment_ttl_ms,
-    validate_ttl_ms,
+    MAX_RETRY_AFTER_MS, MAX_SERVICE_NAME_LEN, lease_timeout_covers_heartbeats,
+    validate_candidate_count, validate_control_payload_len, validate_enrollment_payload_len,
+    validate_enrollment_ttl_ms, validate_ttl_ms,
 };
 use crate::sdp::{DtlsFingerprint, SdpFragment, SdpText};
 use crate::strict_json::reject_duplicate_json_keys;
@@ -1048,7 +1048,7 @@ impl Message {
                     .ok_or(ProtocolError::MissingField("lease_timeout_ms"))?;
                 if lease.is_zero()
                     || lease.as_millis() > MAX_LEASE_TIMEOUT_MS
-                    || heartbeat.as_millis() >= lease.as_millis()
+                    || !lease_timeout_covers_heartbeats(heartbeat.as_millis(), lease.as_millis())
                 {
                     return Err(ProtocolError::InvalidField("lease_timeout_ms"));
                 }
