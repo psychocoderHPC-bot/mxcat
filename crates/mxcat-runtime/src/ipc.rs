@@ -1320,12 +1320,130 @@ impl PrivateRequestFrame {
         (self.request_id, self.request)
     }
 
+    fn encoded_body_len(&self) -> Result<usize, IpcError> {
+        let request_id = self.request_id.as_str().as_bytes();
+        u16::try_from(request_id.len())
+            .map_err(|_| IpcError::invalid_request("private frame request id too long"))?;
+        let mut len = PRIVATE_REQUEST_MAGIC
+            .len()
+            .checked_add(2 + 1 + 2 + request_id.len() + 1)
+            .ok_or_else(|| IpcError::oversized("private client request frame exceeds IPC limit"))?;
+        let mut add = |size: usize| -> Result<(), IpcError> {
+            len = len.checked_add(size).ok_or_else(|| {
+                IpcError::oversized("private client request frame exceeds IPC limit")
+            })?;
+            Ok(())
+        };
+        match &self.request {
+            IpcRequest::Login {
+                user,
+                homeserver,
+                passphrase,
+                strict_isolation: _,
+                device_name,
+            } => {
+                add(encoded_str_len(user, 512)?)?;
+                add(encoded_opt_str_len(homeserver.as_deref(), 1024)?)?;
+                add(encoded_opt_secret_len(passphrase.as_ref(), 1024)?)?;
+                add(1)?;
+                if let Some(device_name) = device_name {
+                    add(encoded_opt_str_len(Some(device_name.as_str()), 400)?)?;
+                }
+            }
+            IpcRequest::Unlock { passphrase } => {
+                add(encoded_secret_len(passphrase, 1024)?)?;
+            }
+            IpcRequest::TotpInitConfirm {
+                enrollment_id,
+                nonce,
+                code,
+            } => {
+                add(encoded_str_len(enrollment_id, 64)?)?;
+                add(encoded_str_len(nonce, 64)?)?;
+                add(encoded_secret_len(code, 16)?)?;
+            }
+            IpcRequest::TotpVerify { name, code } => {
+                add(encoded_str_len(name, 256)?)?;
+                add(encoded_secret_len(code, 16)?)?;
+            }
+            IpcRequest::TotpRotateBegin {
+                name,
+                issuer,
+                account,
+                current_code,
+                recovery: _,
+                confirm_recovery: _,
+                reauth,
+            } => {
+                add(encoded_str_len(name, 256)?)?;
+                add(encoded_opt_str_len(issuer.as_deref(), 256)?)?;
+                add(encoded_opt_str_len(account.as_deref(), 512)?)?;
+                add(encoded_opt_secret_len(current_code.as_ref(), 16)?)?;
+                add(2)?;
+                add(encoded_opt_secret_len(reauth.as_ref(), 1024)?)?;
+            }
+            IpcRequest::TotpRotateConfirm {
+                enrollment_id,
+                nonce,
+                code,
+            } => {
+                add(encoded_str_len(enrollment_id, 64)?)?;
+                add(encoded_str_len(nonce, 64)?)?;
+                add(encoded_secret_len(code, 16)?)?;
+            }
+            IpcRequest::TotpRemove {
+                name,
+                code,
+                confirmed: _,
+            } => {
+                add(encoded_str_len(name, 256)?)?;
+                add(encoded_secret_len(code, 16)?)?;
+                add(1)?;
+            }
+            IpcRequest::TotpBind {
+                service,
+                factor,
+                reauth,
+            } => {
+                add(encoded_str_len(service, 256)?)?;
+                add(encoded_str_len(factor, 256)?)?;
+                add(encoded_opt_secret_len(reauth.as_ref(), 1024)?)?;
+            }
+            IpcRequest::TotpUnbind {
+                service,
+                reauth,
+                confirmed: _,
+            } => {
+                add(encoded_str_len(service, 256)?)?;
+                add(encoded_opt_secret_len(reauth.as_ref(), 1024)?)?;
+                add(1)?;
+            }
+            IpcRequest::TotpRespond { job, nonce, code } => {
+                add(encoded_str_len(job, 256)?)?;
+                add(encoded_str_len(nonce, 64)?)?;
+                add(encoded_secret_len(code, 16)?)?;
+            }
+            _ => {
+                return Err(IpcError::invalid_request(
+                    "request does not require the private client frame",
+                ));
+            }
+        }
+        Ok(len)
+    }
+
     /// Encode the binary body with zeroizing storage.
     pub fn encode_body(&self) -> Result<Zeroizing<Vec<u8>>, IpcError> {
+        let total = self.encoded_body_len()?;
+        if total > MAX_IPC_FRAME_BYTES {
+            return Err(IpcError::oversized(
+                "private client request frame exceeds IPC limit",
+            ));
+        }
         let request_id = self.request_id.as_str().as_bytes();
         let request_len = u16::try_from(request_id.len())
             .map_err(|_| IpcError::invalid_request("private frame request id too long"))?;
-        let mut body = Zeroizing::new(Vec::with_capacity(256));
+        let mut body = Zeroizing::new(Vec::with_capacity(total));
         body.extend_from_slice(PRIVATE_REQUEST_MAGIC);
         body.extend_from_slice(&IPC_PROTOCOL_VERSION.to_be_bytes());
         body.push(PRIVATE_REQUEST_KIND_SECRET);
@@ -1437,6 +1555,11 @@ impl PrivateRequestFrame {
                 ));
             }
         }
+        if body.len() != total {
+            return Err(IpcError::invalid_request(
+                "private client request frame length mismatch",
+            ));
+        }
         if body.len() > MAX_IPC_FRAME_BYTES {
             return Err(IpcError::oversized(
                 "private client request frame exceeds IPC limit",
@@ -1480,7 +1603,12 @@ impl PrivateRequestFrame {
                 let passphrase = take_opt_secret(body, &mut offset, 1024)?;
                 let strict_isolation = take_bool(body, &mut offset)?;
                 let device_name = if offset < body.len() {
-                    take_opt_str(body, &mut offset, 400)?
+                    if take_u8(body, &mut offset)? != 1 {
+                        return Err(IpcError::malformed(
+                            "invalid private frame device name option",
+                        ));
+                    }
+                    Some(take_str(body, &mut offset, 400)?)
                 } else {
                     None
                 };
@@ -1550,6 +1678,39 @@ impl PrivateRequestFrame {
             request_id,
             request,
         })
+    }
+}
+
+fn encoded_str_len(value: &str, max: usize) -> Result<usize, IpcError> {
+    if value.len() > max {
+        return Err(IpcError::invalid_request("private frame field too long"));
+    }
+    u16::try_from(value.len())
+        .map_err(|_| IpcError::invalid_request("private frame field too long"))?;
+    Ok(2 + value.len())
+}
+
+fn encoded_opt_str_len(value: Option<&str>, max: usize) -> Result<usize, IpcError> {
+    match value {
+        Some(value) => Ok(1 + encoded_str_len(value, max)?),
+        None => Ok(1),
+    }
+}
+
+fn encoded_secret_len(value: &SecretText, max: usize) -> Result<usize, IpcError> {
+    let bytes = value.expose().as_bytes();
+    if bytes.len() > max {
+        return Err(IpcError::invalid_request("private frame secret too long"));
+    }
+    u16::try_from(bytes.len())
+        .map_err(|_| IpcError::invalid_request("private frame secret too long"))?;
+    Ok(2 + bytes.len())
+}
+
+fn encoded_opt_secret_len(value: Option<&SecretText>, max: usize) -> Result<usize, IpcError> {
+    match value {
+        Some(value) => Ok(1 + encoded_secret_len(value, max)?),
+        None => Ok(1),
     }
 }
 
@@ -1709,6 +1870,34 @@ impl RequestFrame {
             if !self.required_features.contains(&mandatory) {
                 return Err(IpcError::missing_feature(&mandatory));
             }
+        }
+        Ok(())
+    }
+
+    fn validate_private_envelope(&self) -> Result<(), IpcError> {
+        if self.protocol != IPC_PROTOCOL_VERSION {
+            return Err(IpcError::version_mismatch());
+        }
+        let mandatory = self.request.mandatory_features();
+        for feature in &self.required_features {
+            if !validate_feature_id(feature) {
+                return Err(IpcError::invalid_request("invalid capability feature"));
+            }
+        }
+        for feature in &mandatory {
+            if !self.required_features.contains(feature) {
+                return Err(IpcError::missing_feature(feature));
+            }
+        }
+        if self.required_features.len() != mandatory.len()
+            || self
+                .required_features
+                .iter()
+                .any(|feature| !mandatory.contains(feature))
+        {
+            return Err(IpcError::invalid_request(
+                "private client frame cannot carry non-mandatory required features",
+            ));
         }
         Ok(())
     }
@@ -2937,11 +3126,11 @@ async fn read_frame_body_zeroizing<R: AsyncRead + Unpin>(
     Ok(body)
 }
 
-/// Read one bounded length-prefixed frame.
+/// Read one bounded length-prefixed frame into zeroizing storage.
 pub async fn read_frame_bytes<R: AsyncRead + Unpin>(
     reader: &mut R,
-) -> Result<Vec<u8>, FrameReadError> {
-    Ok((*read_frame_body_zeroizing(reader).await?).clone())
+) -> Result<Zeroizing<Vec<u8>>, FrameReadError> {
+    read_frame_body_zeroizing(reader).await
 }
 
 /// Decode a client request body from either the ordinary strict JSON frame or
@@ -3991,6 +4180,7 @@ impl IpcClient {
     /// through the private non-JSON client frame and never serialized as JSON.
     pub async fn send_request(&mut self, frame: &RequestFrame) -> Result<(), IpcError> {
         if frame.request.requires_private_transport() {
+            frame.validate_private_envelope()?;
             let private = PrivateRequestFrame::new(frame.id.clone(), frame.request.clone())?;
             return self.send_private_request(&private).await;
         }
@@ -4313,6 +4503,60 @@ mod tests {
             panic!("expected login");
         };
         assert_eq!(device_name.as_deref(), Some("mxcat on my-laptop"));
+    }
+
+    #[test]
+    fn private_login_rejects_ambiguous_device_name_markers_and_trailing_bytes() {
+        let login = IpcRequest::Login {
+            user: "@alice:example.org".into(),
+            homeserver: None,
+            passphrase: Some(SecretText::new("SECRET-PASSPHRASE")),
+            strict_isolation: true,
+            device_name: None,
+        };
+        let body = PrivateRequestFrame::new(RequestId::new("trailing-login").unwrap(), login)
+            .unwrap()
+            .encode_body()
+            .unwrap();
+        for trailing in [0x00u8, 0x01u8] {
+            let mut malformed = (*body).clone();
+            malformed.push(trailing);
+            let error = PrivateRequestFrame::decode_body(&malformed)
+                .expect_err("ambiguous login trailer must be rejected");
+            assert_eq!(error.code, "MALFORMED_FRAME");
+        }
+    }
+
+    #[test]
+    fn private_frames_reserve_exact_capacity_before_secret_fields() {
+        let login = IpcRequest::Login {
+            user: "u".repeat(512),
+            homeserver: Some("h".repeat(1024)),
+            passphrase: Some(SecretText::new("p".repeat(1024))),
+            strict_isolation: true,
+            device_name: Some("d".repeat(400)),
+        };
+        let rotate = IpcRequest::TotpRotateBegin {
+            name: "n".repeat(256),
+            issuer: Some("i".repeat(256)),
+            account: Some("a".repeat(512)),
+            current_code: Some(SecretText::new("7".repeat(16))),
+            recovery: true,
+            confirm_recovery: true,
+            reauth: Some(SecretText::new("r".repeat(1024))),
+        };
+        for (label, request) in [("login", login), ("rotate", rotate)] {
+            let id = RequestId::new(&format!("max-{label}")).unwrap();
+            let frame = PrivateRequestFrame::new(id, request.clone()).unwrap();
+            let body = frame.encode_body().expect("encode max private frame");
+            assert_eq!(
+                body.capacity(),
+                body.len(),
+                "private frame must reserve its exact encoded size before secrets"
+            );
+            let decoded = PrivateRequestFrame::decode_body(&body).expect("decode max frame");
+            assert_eq!(decoded.request(), &request);
+        }
     }
 
     struct PendingHandler {
