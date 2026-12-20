@@ -18,7 +18,9 @@ use thiserror::Error;
 use crate::identity::{DeviceDirectory, DeviceId, DeviceKey, UserId};
 use crate::{RandomError, RandomSource, is_lowercase_hex_32};
 pub use mxcat_protocol::{EnrollmentKind, EnrollmentMessage as EnrollmentEnvelope};
-use mxcat_protocol::{EnrollmentMessage, ProtocolError, TimestampMs as ProtoTimestampMs};
+use mxcat_protocol::{
+    EnrollmentMessage, ProtocolError, TimestampMs as ProtoTimestampMs, reject_duplicate_json_keys,
+};
 
 /// Canonical protocol v1 event namespace and event types.
 pub use crate::event_namespace::{EVENT_NAMESPACE, EVENT_TYPE_ENROLLMENT, EVENT_TYPE_SIGNAL};
@@ -1046,6 +1048,7 @@ pub fn decode_protocol_payload(
     if bytes.len() > MAX_CONTROL_PAYLOAD {
         return Err(RejectReason::PayloadTooLarge);
     }
+    reject_duplicate_json_keys(bytes).map_err(|_| RejectReason::MalformedPayload)?;
     let value: Value = serde_json::from_slice(bytes).map_err(|_| RejectReason::MalformedPayload)?;
     let object = value.as_object().ok_or(RejectReason::MalformedPayload)?;
     let v = object
@@ -1113,6 +1116,7 @@ pub fn decode_enrollment_payload(
     if bytes.len() > MAX_CONTROL_PAYLOAD {
         return Err(RejectReason::PayloadTooLarge);
     }
+    reject_duplicate_json_keys(bytes).map_err(|_| RejectReason::MalformedPayload)?;
     let value: Value = serde_json::from_slice(bytes).map_err(|_| RejectReason::MalformedPayload)?;
     let object = value.as_object().ok_or(RejectReason::MalformedPayload)?;
     match object.get("v") {
@@ -1641,6 +1645,52 @@ mod tests {
                 message
             );
         }
+    }
+
+    #[test]
+    fn duplicate_json_keys_are_rejected_in_protocol_and_enrollment_payloads() {
+        let (user, local, peer, _peer2) = ids();
+        let key = DeviceKey::parse("peer-curve-key").unwrap();
+        let directory = directory_with_peer(&peer, &key, true);
+        let mut service = SignalingService::new(user.clone(), local.clone());
+        let mut random = SequenceRandom { byte: 11 };
+        let envelope = ProtocolEnvelope::new(
+            ProtocolKind::Discover,
+            random_id(&mut random),
+            local.clone(),
+            Some("foo".into()),
+            10_000,
+            30_000,
+        );
+        let payload = encode_protocol_payload(&envelope, &local, 10_000).unwrap();
+        let text = String::from_utf8(payload).unwrap();
+        let duplicate = text.replacen("\"v\":1", "\"v\":1,\"v\":1", 1);
+        assert_ne!(duplicate, text);
+        assert_eq!(
+            decode_protocol_payload(duplicate.as_bytes(), &local, 10_000),
+            Err(RejectReason::MalformedPayload)
+        );
+        let event = encrypted_event(
+            EVENT_TYPE_SIGNAL,
+            &local,
+            &peer,
+            &key,
+            &user,
+            duplicate.as_bytes(),
+        );
+        assert_eq!(
+            service.receive_protocol(&directory, event, 10_000),
+            Err(RejectReason::MalformedPayload)
+        );
+
+        let message = enrollment_challenge_message();
+        let payload = encode_enrollment_payload(&message, &local, 5_000).unwrap();
+        let text = String::from_utf8(payload).unwrap();
+        let duplicate = text.replacen("\"v\":1", "\"v\":1,\"v\":1", 1);
+        assert_eq!(
+            decode_enrollment_payload(duplicate.as_bytes(), &local, 5_000),
+            Err(RejectReason::MalformedPayload)
+        );
     }
 
     #[test]

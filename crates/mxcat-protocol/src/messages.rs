@@ -22,6 +22,7 @@ use crate::limits::{
     validate_ttl_ms,
 };
 use crate::sdp::{DtlsFingerprint, SdpFragment, SdpText};
+use crate::strict_json::reject_duplicate_json_keys;
 use crate::{PROTOCOL_VERSION, ProtocolError};
 
 /// TOTP-related identifiers reserved until the deferred TOTP design ships.
@@ -531,6 +532,8 @@ impl<'de> Deserialize<'de> for AuthorizationMethod {
 }
 
 /// Bounded opaque peer key binding used by enrollment.
+///
+/// Accepts 1..=256 ASCII bytes from `[A-Za-z0-9+/=._:-]`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PeerKey(String);
 
@@ -1209,6 +1212,7 @@ impl Message {
     /// Parse bounded JSON bytes, then run explicit validation.
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, ProtocolError> {
         validate_control_payload_len(bytes.len())?;
+        reject_duplicate_json_keys(bytes)?;
         let message: Self = serde_json::from_slice(bytes)
             .map_err(|err| ProtocolError::MalformedJson(err.to_string()))?;
         message.validate()?;
@@ -1217,11 +1221,7 @@ impl Message {
 
     /// Parse bounded JSON text, then run explicit validation.
     pub fn from_json_str(text: &str) -> Result<Self, ProtocolError> {
-        validate_control_payload_len(text.len())?;
-        let message: Self = serde_json::from_str(text)
-            .map_err(|err| ProtocolError::MalformedJson(err.to_string()))?;
-        message.validate()?;
-        Ok(message)
+        Self::from_json_bytes(text.as_bytes())
     }
 
     /// Validate and serialize to bounded control JSON bytes.
@@ -1612,6 +1612,7 @@ impl EnrollmentMessage {
     /// Parse bounded JSON bytes, then run explicit validation.
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, ProtocolError> {
         validate_control_payload_len(bytes.len())?;
+        reject_duplicate_json_keys(bytes)?;
         let message: Self = serde_json::from_slice(bytes)
             .map_err(|err| ProtocolError::MalformedJson(err.to_string()))?;
         message.validate()?;
@@ -1620,11 +1621,7 @@ impl EnrollmentMessage {
 
     /// Parse bounded JSON text, then run explicit validation.
     pub fn from_json_str(text: &str) -> Result<Self, ProtocolError> {
-        validate_control_payload_len(text.len())?;
-        let message: Self = serde_json::from_str(text)
-            .map_err(|err| ProtocolError::MalformedJson(err.to_string()))?;
-        message.validate()?;
-        Ok(message)
+        Self::from_json_bytes(text.as_bytes())
     }
 
     /// Validate and serialize to bounded enrollment JSON bytes.

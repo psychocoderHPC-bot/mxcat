@@ -944,6 +944,127 @@ fn t19_enrollment_schema_expiry_and_challenge() {
 }
 
 #[test]
+fn r03b_service_name_contract_is_ascii_and_length_bounded() {
+    // The grammar accepts 1..=63 ASCII characters; non-ASCII strings are
+    // rejected by the character class regardless of their UTF-8 byte length.
+    let multibyte = "é".repeat(21);
+    assert!(!multibyte.is_ascii());
+    assert!(multibyte.len() <= 63);
+    assert!(matches!(
+        ServiceName::new(&multibyte),
+        Err(ProtocolError::InvalidServiceName)
+    ));
+    let mixed = format!("a{}", "é".repeat(20));
+    assert!(mixed.len() <= 63);
+    assert!(matches!(
+        ServiceName::new(&mixed),
+        Err(ProtocolError::InvalidServiceName)
+    ));
+    assert!(matches!(
+        DeviceId::new(&multibyte),
+        Err(ProtocolError::InvalidDeviceId("characters"))
+    ));
+    assert!(matches!(
+        PeerKey::new(&multibyte),
+        Err(ProtocolError::InvalidPeerKey)
+    ));
+    assert!(ServiceName::new(&"a".repeat(63)).is_ok());
+    assert!(matches!(
+        ServiceName::new(&"a".repeat(64)),
+        Err(ProtocolError::InvalidServiceName)
+    ));
+    assert_eq!(
+        DeviceId::new(&"A".repeat(255)).expect("max").as_str().len(),
+        255
+    );
+    assert!(DeviceId::new(&"A".repeat(256)).is_err());
+    assert!(PeerKey::new(&"A".repeat(256)).is_ok());
+    assert!(PeerKey::new(&"A".repeat(257)).is_err());
+}
+
+#[test]
+fn r03b_duplicate_json_keys_rejected_for_protocol_and_enrollment() {
+    let msg_text = discover_list().to_json_string().expect("json");
+    let dup_msg = msg_text.replacen("\"v\":1", "\"v\":1,\"v\":1", 1);
+    assert_ne!(dup_msg, msg_text);
+    assert!(matches!(
+        Message::from_json_bytes(dup_msg.as_bytes()),
+        Err(ProtocolError::MalformedJson(_))
+    ));
+    assert!(matches!(
+        Message::from_json_str(&dup_msg),
+        Err(ProtocolError::MalformedJson(_))
+    ));
+    let conflicting_msg = msg_text.replacen("\"v\":1", "\"v\":1,\"v\":2", 1);
+    assert!(matches!(
+        Message::from_json_str(&conflicting_msg),
+        Err(ProtocolError::MalformedJson(_))
+    ));
+
+    let enrollment_text = enrollment_request().to_json_string().expect("json");
+    let dup_enrollment = enrollment_text.replacen("\"v\":1", "\"v\":1,\"v\":1", 1);
+    assert_ne!(dup_enrollment, enrollment_text);
+    assert!(matches!(
+        EnrollmentMessage::from_json_bytes(dup_enrollment.as_bytes()),
+        Err(ProtocolError::MalformedJson(_))
+    ));
+    assert!(matches!(
+        EnrollmentMessage::from_json_str(&dup_enrollment),
+        Err(ProtocolError::MalformedJson(_))
+    ));
+}
+
+#[test]
+fn r03b_offer_and_grant_forbid_retry_after_ms() {
+    for kind in [MessageKind::Offer, MessageKind::Grant] {
+        let mut msg = match kind {
+            MessageKind::Offer => offer(),
+            MessageKind::Grant => grant(),
+            _ => unreachable!(),
+        };
+        msg.retry_after_ms = Some(DurationMs::from_millis(1_000));
+        assert_eq!(
+            msg.validate(),
+            Err(ProtocolError::ForbiddenField("retry_after_ms")),
+            "{}",
+            kind.as_str()
+        );
+        let json = serde_json::to_string(&msg).expect("json");
+        assert_eq!(
+            Message::from_json_str(&json).unwrap_err(),
+            ProtocolError::ForbiddenField("retry_after_ms"),
+            "{} json",
+            kind.as_str()
+        );
+    }
+    busy().validate().expect("busy may carry retry_after_ms");
+    reject().validate().expect("reject may omit retry_after_ms");
+}
+
+#[test]
+fn r03b_ice_batch_post_done_wrong_generation_reports_mismatch() {
+    let mut state = IceBatchState::new(session_id(), attempt_id());
+    state.accept(&ice_done()).expect("ice_done");
+    assert!(state.is_done());
+    assert_eq!(
+        state.accept(&ice_done()),
+        Err(ProtocolError::IceAlreadyDone)
+    );
+    let mut wrong_generation = ice();
+    wrong_generation.ice_generation = Some(IceGeneration::new(2));
+    assert_eq!(
+        state.accept(&wrong_generation),
+        Err(ProtocolError::IceGenerationMismatch)
+    );
+    let mut wrong_done = ice_done();
+    wrong_done.ice_generation = Some(IceGeneration::new(2));
+    assert_eq!(
+        state.accept(&wrong_done),
+        Err(ProtocolError::IceGenerationMismatch)
+    );
+}
+
+#[test]
 fn t19_timestamp_and_duration_serde_validation() {
     let sent = TimestampMs::from_millis(1_800_000_000_000);
     let ttl = DurationMs::from_millis(30_000);

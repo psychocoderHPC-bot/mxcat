@@ -15,8 +15,8 @@ use mxcat_protocol::{
     AttemptId, Availability, DurationMs, IceCandidate, IceGeneration, InstanceId,
     MAX_DTLS_FINGERPRINTS, MAX_HANDSHAKE_LIMIT_MS, MAX_HEARTBEAT_MS, MAX_INLINE_SDP_BYTES,
     MAX_LEASE_TIMEOUT_MS, MAX_RETRY_AFTER_MS, MessageId, PROTOCOL_VERSION, Port, ProtocolError,
-    RefusalReason, RequestId, ServiceMode, ServiceName, SessionId, validate_candidate_count,
-    validate_control_payload_len,
+    RefusalReason, RequestId, ServiceMode, ServiceName, SessionId, reject_duplicate_json_keys,
+    validate_candidate_count, validate_control_payload_len,
 };
 
 /// Wiring name of the direct signaling ALPN and protocol version.
@@ -476,6 +476,7 @@ impl Envelope {
         validate_control_payload_len(bytes.len())?;
         let text = std::str::from_utf8(bytes)
             .map_err(|_| ProtocolError::MalformedJson("invalid UTF-8".to_string()))?;
+        reject_duplicate_json_keys(bytes)?;
         let envelope: Self = serde_json::from_str(text)
             .map_err(|_| ProtocolError::MalformedJson("invalid envelope".to_string()))?;
         envelope.validate()?;
