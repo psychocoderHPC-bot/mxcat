@@ -774,7 +774,7 @@ async fn raw_tls_client(lab: &Lab, address: SocketAddr) -> SignalChannel {
     let (stream, peer) = mxcat_local::tls::connect_tls(&connector, &server_name, &expected, tcp)
         .await
         .unwrap();
-    SignalChannel::new(stream, peer)
+    SignalChannel::new(stream, peer).unwrap()
 }
 
 async fn spawn_scripted_tls_server(
@@ -795,10 +795,57 @@ async fn spawn_scripted_tls_server(
         let (stream, peer) = mxcat_local::tls::accept_tls(&acceptor, tcp, &names)
             .await
             .unwrap();
-        let channel = SignalChannel::new(stream, peer);
+        let channel = SignalChannel::new(stream, peer).unwrap();
         handler(channel).await;
     });
     (address, handle)
+}
+
+#[tokio::test]
+async fn tls_exporter_channel_binding_is_unique_per_connection_and_matches_peers() {
+    let lab = Lab::new();
+    let mut listener = DirectListener::bind(config(&lab, ServiceMode::Multi))
+        .await
+        .unwrap();
+    let address = listener.local_addr();
+    let client = DirectClient::from_identity_dir(&lab.connector_dir).unwrap();
+
+    // Same certificate, listener instance, service and roles; only the TLS
+    // handshake differs. Exported channel bindings must still be distinct.
+    let first_client = client
+        .connect(address, &service("foo"), deadline(2000))
+        .await
+        .unwrap();
+    let mut first_listener = accept_session(&mut listener).await;
+    let second_client = client
+        .connect(address, &service("foo"), deadline(2000))
+        .await
+        .unwrap();
+    let mut second_listener = accept_session(&mut listener).await;
+
+    assert_eq!(
+        first_client.channel_binding(),
+        first_listener.channel_binding()
+    );
+    assert_eq!(
+        second_client.channel_binding(),
+        second_listener.channel_binding()
+    );
+    assert_ne!(
+        first_client.channel_binding(),
+        second_client.channel_binding()
+    );
+    assert_ne!(
+        first_listener.channel_binding(),
+        second_listener.channel_binding()
+    );
+    assert_ne!(first_client.channel_binding(), &[0u8; 32]);
+
+    first_client.close().await.unwrap();
+    second_client.close().await.unwrap();
+    let _ = first_listener.recv().await;
+    let _ = second_listener.recv().await;
+    listener.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

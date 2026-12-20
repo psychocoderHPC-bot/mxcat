@@ -9,7 +9,7 @@
 //! `deny_unknown_fields` rejects peer-supplied target addresses or other
 //! unexpected extensions.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use mxcat_protocol::{
     AttemptId, Availability, DurationMs, IceCandidate, IceGeneration, InstanceId,
@@ -23,17 +23,41 @@ use mxcat_protocol::{
 pub const PROTOCOL_KIND: &str = "mxcat-direct";
 
 /// Local grant authorization method (certificate mutual TLS identity).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LocalAuthMethod {
     /// Verified client certificate identity bound to the TLS channel.
     CertificateV1,
 }
 
 impl LocalAuthMethod {
+    /// Canonical wire identifier shared with `mxcat-protocol` and the local HELLO.
+    pub const ID: &'static str = "local-mtls-v1";
+
     /// Canonical wire name.
     pub const fn as_str(self) -> &'static str {
-        "certificate-v1"
+        Self::ID
+    }
+
+    /// Parse the only accepted local grant authorization method.
+    ///
+    /// Matrix `device-v1`, reserved TOTP identifiers, and the legacy
+    /// `certificate-v1` spelling are rejected.
+    pub fn parse(value: &str) -> Result<Self, ProtocolError> {
+        mxcat_protocol::local::LocalAuthorizationMethod::parse(value)?;
+        Ok(Self::CertificateV1)
+    }
+}
+
+impl Serialize for LocalAuthMethod {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for LocalAuthMethod {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        Self::parse(&value).map_err(serde::de::Error::custom)
     }
 }
 

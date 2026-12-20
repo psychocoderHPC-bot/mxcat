@@ -59,14 +59,29 @@ fn verify(
     verify_local_certificate(evidence, &expected).expect("verified principal")
 }
 
-fn local_principal(name: &str, fp_byte: u8) -> VerifiedCertificate {
+fn principal_for(
+    local_role: LocalRole,
+    name: &str,
+    fp_byte: u8,
+    binding_byte: u8,
+) -> VerifiedCertificate {
     verify(
-        LocalRole::Listener,
+        local_role,
         &[name],
         fingerprint(fp_byte),
-        0x22,
+        binding_byte,
         &[name],
     )
+}
+
+/// Verified connector peer as seen by a listener (the principal's peer role is Connector).
+fn local_principal(name: &str, fp_byte: u8) -> VerifiedCertificate {
+    principal_for(LocalRole::Listener, name, fp_byte, 0x22)
+}
+
+/// Verified listener peer as seen by a connector (the principal's peer role is Listener).
+fn listener_principal(name: &str, fp_byte: u8) -> VerifiedCertificate {
+    principal_for(LocalRole::Connector, name, fp_byte, 0x22)
 }
 
 fn expected_one(name: &str) -> ExpectedPeerNames {
@@ -531,12 +546,38 @@ fn local_authorizer_capability_and_policy_boundaries() {
         Admission::Denied(mxcat_core::DenialCode::DtlsNotBound)
     ));
 
+    // Replaying the same session/generation metadata with a different TLS
+    // channel binding must not return the previously granted capability.
+    let replayed_binding = local_context(
+        0x01,
+        1,
+        principal_for(LocalRole::Listener, "connector.mxcat.test", 0x44, 0x23),
+        LocalAuthorizationMethod::LocalMtlsV1,
+    );
+    assert!(matches!(
+        authorizer.authorize_local(replayed_binding),
+        Admission::Denied(mxcat_core::DenialCode::DuplicateSession)
+    ));
+
     assert_eq!(
         authorizer.revoke_peer(&LocalPeerName::new("connector.mxcat.test").expect("name")),
         1
     );
     assert!(!capability.is_live());
     assert_eq!(authorizer.live_session_count(), 0);
+
+    // Revocation persists for the peer name: a fresh authenticated context
+    // cannot be approved again under the unchanged policy.
+    let fresh_after_revoke = local_context(
+        0x06,
+        1,
+        local_principal("connector.mxcat.test", 0x44),
+        LocalAuthorizationMethod::LocalMtlsV1,
+    );
+    assert!(matches!(
+        authorizer.authorize_local(fresh_after_revoke),
+        Admission::Denied(mxcat_core::DenialCode::UnapprovedPeer)
+    ));
 }
 
 #[test]
@@ -608,8 +649,8 @@ fn local_discovery_offers_resolve_ambiguity_without_matrix_identifiers() {
     let service = ServiceName::new("foo").expect("service");
     let request_id = RequestId::new("0123456789abcdef0123456789abcdef").expect("request");
     let port = Port::new(18080).expect("port");
-    let first = local_principal("listener-a.mxcat.test", 0x81);
-    let second = local_principal("listener-b.mxcat.test", 0x82);
+    let first = listener_principal("listener-a.mxcat.test", 0x81);
+    let second = listener_principal("listener-b.mxcat.test", 0x82);
     let offer_a = LocalDiscoveryOffer::new(
         service.clone(),
         request_id.clone(),
@@ -621,7 +662,7 @@ fn local_discovery_offers_resolve_ambiguity_without_matrix_identifiers() {
     );
     let offer_b = LocalDiscoveryOffer::new(
         service.clone(),
-        request_id,
+        request_id.clone(),
         Generation::new(1).expect("generation"),
         second.clone(),
         port,
@@ -629,6 +670,23 @@ fn local_discovery_offers_resolve_ambiguity_without_matrix_identifiers() {
         true,
     );
     let mut offers = LocalDiscoveryOffers::new();
+    let connector_role = local_principal("connector.mxcat.test", 0x83);
+    assert_eq!(connector_role.peer_role(), LocalRole::Connector);
+    let connector_offer = LocalDiscoveryOffer::new(
+        service.clone(),
+        request_id,
+        Generation::new(1).expect("generation"),
+        connector_role,
+        port,
+        Mode::Exclusive,
+        true,
+    );
+    assert!(connector_offer.validate().is_err());
+    assert!(!offers.insert(connector_offer));
+    assert!(matches!(
+        offers.resolve(&service, None),
+        LocalDiscoveryResolution::Empty
+    ));
     assert!(offers.insert(offer_a.clone()));
     assert!(offers.insert(offer_b.clone()));
     assert_eq!(offers.len(), 2);

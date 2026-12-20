@@ -24,6 +24,36 @@ pub const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 type TlsStreamTcp = TlsStream<TcpStream>;
 
+/// RFC 5705 / RFC 8446 TLS exporter label for local signaling channel binding.
+const CHANNEL_BINDING_LABEL: &[u8] = b"mxcat-local-channel-binding-v1";
+/// Exporter context domain-separating mxcat direct signaling.
+const CHANNEL_BINDING_CONTEXT: &[u8] = b"mxcat-direct-signaling-v1";
+/// Length of an exported SHA-256 channel binding.
+pub const CHANNEL_BINDING_BYTES: usize = 32;
+
+/// Derive the per-connection TLS exporter channel binding.
+///
+/// Both peers derive the same 32 bytes from the agreed TLS secrets and fresh
+/// handshake randoms; replayed metadata or a proof from another connection
+/// cannot reproduce the value.
+pub fn export_channel_binding(stream: &TlsStreamTcp) -> LocalResult<[u8; CHANNEL_BINDING_BYTES]> {
+    let mut binding = [0u8; CHANNEL_BINDING_BYTES];
+    let result = match stream {
+        TlsStream::Client(client) => client.get_ref().1.export_keying_material(
+            binding.as_mut_slice(),
+            CHANNEL_BINDING_LABEL,
+            Some(CHANNEL_BINDING_CONTEXT),
+        ),
+        TlsStream::Server(server) => server.get_ref().1.export_keying_material(
+            binding.as_mut_slice(),
+            CHANNEL_BINDING_LABEL,
+            Some(CHANNEL_BINDING_CONTEXT),
+        ),
+    };
+    result.map_err(|_| LocalError::Tls("TLS channel binding export failed".to_string()))?;
+    Ok(binding)
+}
+
 #[allow(deprecated)] // ring matches the workspace WebRTC provider; keeps local builds light
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
@@ -123,6 +153,7 @@ pub async fn accept_tls(
         .map_err(|_| LocalError::Tls("handshake failed".to_string()))?;
     let stream = TlsStream::Server(raw);
     let peer = verify_peer_stream(&stream, CertUsage::Client, allowed_connector_names)?;
+    let _binding = export_channel_binding(&stream)?;
     Ok((stream, peer))
 }
 
@@ -144,6 +175,7 @@ pub async fn connect_tls(
     let stream = TlsStream::Client(raw);
     let allowed = [expected_server_name.to_owned()];
     let peer = verify_peer_stream(&stream, CertUsage::Server, &allowed)?;
+    let _binding = export_channel_binding(&stream)?;
     Ok((stream, peer))
 }
 

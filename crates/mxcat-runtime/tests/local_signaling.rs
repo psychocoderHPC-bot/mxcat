@@ -453,6 +453,189 @@ async fn echo_roundtrip(port: u16, payload: &[u8]) {
     assert_eq!(received, payload);
 }
 
+fn runtime_grant_frame(auth_method: Option<mxcat_local::LocalAuthMethod>) -> serde_json::Value {
+    let service = mxcat_protocol::ServiceName::new("foo").expect("service");
+    let mut grant = mxcat_local::Envelope::new(mxcat_local::EnvelopeKind::Grant, service)
+        .expect("grant envelope");
+    grant.request_id = Some(
+        mxcat_protocol::RequestId::new("11111111111111111111111111111111").expect("request id"),
+    );
+    grant.instance = Some(mxcat_local::fresh_instance_id().expect("instance id"));
+    grant.attempt = Some(mxcat_local::fresh_attempt_id().expect("attempt id"));
+    grant.session = Some(mxcat_local::fresh_session_id().expect("session id"));
+    grant.auth_method = auth_method;
+    grant.handshake_limit_ms = Some(mxcat_protocol::DurationMs::from_millis(30_000));
+    grant.heartbeat_ms = Some(mxcat_protocol::DurationMs::from_millis(20_000));
+    grant.lease_timeout_ms = Some(mxcat_protocol::DurationMs::from_millis(120_000));
+    serde_json::to_value(&grant).expect("grant json")
+}
+
+async fn spawn_method_scripted_server(
+    lab: &lab::Lab,
+    foreign_method: &'static str,
+) -> (SocketAddr, JoinHandle<()>) {
+    let identity = mxcat_local::Identity::load(&lab.listener_dir).expect("listener identity");
+    let acceptor = mxcat_local::tls::build_server_tls(&identity).expect("server tls");
+    let names = vec![lab.connector_san.clone()];
+    let raw = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind scripted");
+    let address = raw.local_addr().expect("scripted addr");
+    let handle = tokio::spawn(async move {
+        let (tcp, _) = raw.accept().await.expect("accept connector");
+        let (mut stream, _) = mxcat_local::tls::accept_tls(&acceptor, tcp, &names)
+            .await
+            .expect("accept tls");
+        let payload = mxcat_local::read_frame(&mut stream)
+            .await
+            .expect("discover frame");
+        let discover = mxcat_local::decode_envelope(&payload).expect("discover envelope");
+        assert_eq!(discover.kind, mxcat_local::EnvelopeKind::Discover);
+        let service = discover.service.clone();
+        let mut offer =
+            mxcat_local::Envelope::new(mxcat_local::EnvelopeKind::Offer, service.clone())
+                .expect("offer envelope");
+        offer.request_id = Some(mxcat_protocol::RequestId::from(discover.id.clone()));
+        offer.instance = Some(mxcat_local::fresh_instance_id().expect("offer instance"));
+        offer.port = Some(mxcat_protocol::Port::new(18080).expect("offer port"));
+        offer.mode = Some(mxcat_protocol::ServiceMode::Exclusive);
+        offer.availability = Some(mxcat_protocol::Availability::Available);
+        let offer_bytes = mxcat_local::encode_envelope(&offer).expect("offer bytes");
+        mxcat_local::write_frame(&mut stream, &offer_bytes)
+            .await
+            .expect("offer frame");
+        let payload = mxcat_local::read_frame(&mut stream)
+            .await
+            .expect("reserve frame");
+        let reserve = mxcat_local::decode_envelope(&payload).expect("reserve envelope");
+        assert_eq!(reserve.kind, mxcat_local::EnvelopeKind::Reserve);
+        let mut grant = mxcat_local::Envelope::new(mxcat_local::EnvelopeKind::Grant, service)
+            .expect("grant envelope");
+        grant.request_id = Some(mxcat_protocol::RequestId::from(reserve.id.clone()));
+        grant.instance = reserve.instance.clone();
+        grant.attempt = reserve.attempt.clone();
+        grant.session = Some(mxcat_local::fresh_session_id().expect("grant session"));
+        grant.auth_method = Some(mxcat_local::LocalAuthMethod::CertificateV1);
+        grant.handshake_limit_ms = Some(mxcat_protocol::DurationMs::from_millis(30_000));
+        grant.heartbeat_ms = Some(mxcat_protocol::DurationMs::from_millis(20_000));
+        grant.lease_timeout_ms = Some(mxcat_protocol::DurationMs::from_millis(120_000));
+        let mut value = serde_json::to_value(&grant).expect("grant json");
+        value["auth_method"] = serde_json::Value::String(foreign_method.to_owned());
+        mxcat_local::write_frame(
+            &mut stream,
+            serde_json::to_string(&value).unwrap().as_bytes(),
+        )
+        .await
+        .expect("bad grant frame");
+        let _ = stream.shutdown().await;
+    });
+    (address, handle)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn runtime_grant_frame_uses_local_mtls_v1_and_rejects_foreign_methods() {
+    let lab = lab::Lab::new();
+    let env = common::TestEnv::new();
+    let (target_port, target_cancel, target_task) = spawn_echo_target().await;
+
+    // Positive: full runtime listener emits the exact local-mtls-v1 Grant frame.
+    let mut listener_daemon = DaemonHandle::start(&env, "local-grant-listener").await;
+    let listen = local_listen(
+        &lab.listener_dir,
+        direct_signal(
+            true,
+            Some("127.0.0.1:0".into()),
+            None,
+            Some("lo"),
+            &lab.listener_dir,
+            true,
+        ),
+        target_port,
+    );
+    let listener_job = accepted_job(
+        listener_daemon
+            .call(IpcRequest::LocalListen { job: listen })
+            .await,
+    );
+    let status = listener_daemon
+        .wait_job(&listener_job, |job| job.signaling_endpoint.is_some())
+        .await;
+    let addr: SocketAddr = status.signaling_endpoint.unwrap().parse().unwrap();
+
+    let identity = mxcat_local::Identity::load(&lab.connector_dir).expect("connector identity");
+    let (connector, server_name, expected) =
+        mxcat_local::tls::build_client_tls(&identity).expect("client tls");
+    let tcp = TcpStream::connect(addr).await.expect("raw connect");
+    let (stream, peer) = mxcat_local::tls::connect_tls(&connector, &server_name, &expected, tcp)
+        .await
+        .expect("raw tls");
+    let mut channel = mxcat_local::SignalChannel::new(stream, peer).expect("signal channel");
+    let service = mxcat_protocol::ServiceName::new("foo").expect("service");
+    let discover = mxcat_local::Envelope::discover(service.clone()).expect("discover");
+    channel.send(&discover).await.expect("send discover");
+    let offer = channel.recv().await.expect("recv offer");
+    assert_eq!(offer.kind, mxcat_local::EnvelopeKind::Offer);
+    let mut reserve =
+        mxcat_local::Envelope::new(mxcat_local::EnvelopeKind::Reserve, service).expect("reserve");
+    reserve.request_id = Some(mxcat_protocol::RequestId::from(offer.id.clone()));
+    reserve.instance = offer.instance.clone();
+    reserve.attempt = Some(mxcat_local::fresh_attempt_id().expect("attempt"));
+    channel.send(&reserve).await.expect("send reserve");
+    let grant = channel.recv().await.expect("recv grant");
+    assert_eq!(grant.kind, mxcat_local::EnvelopeKind::Grant);
+    assert_eq!(
+        grant.auth_method,
+        Some(mxcat_local::LocalAuthMethod::CertificateV1)
+    );
+    assert_eq!(
+        serde_json::to_value(&grant).unwrap()["auth_method"],
+        "local-mtls-v1"
+    );
+    assert_eq!(
+        mxcat_local::LocalAuthMethod::CertificateV1.as_str(),
+        "local-mtls-v1"
+    );
+    drop(channel);
+    let _ = listener_daemon
+        .call(IpcRequest::Stop {
+            selector: StopSelectorWire::Name { name: "foo".into() },
+        })
+        .await;
+    listener_daemon.shutdown().await;
+
+    // Negative: a full runtime connector rejects device-v1 and totp-v1 Grants.
+    let mut client_daemon = DaemonHandle::start(&env, "local-grant-connector").await;
+    let valid = runtime_grant_frame(Some(mxcat_local::LocalAuthMethod::CertificateV1));
+    assert_eq!(valid["auth_method"], "local-mtls-v1");
+    for foreign in ["device-v1", "totp-v1"] {
+        assert!(mxcat_local::LocalAuthMethod::parse(foreign).is_err());
+        let (bad_addr, server_task) = spawn_method_scripted_server(&lab, foreign).await;
+        let connect = local_connect(
+            &lab.connector_dir,
+            direct_signal(
+                false,
+                None,
+                Some(bad_addr.to_string()),
+                Some("lo"),
+                &lab.connector_dir,
+                true,
+            ),
+            Some(format!("127.0.0.1:{}", free_port())),
+        );
+        let _ = accepted_job(
+            client_daemon
+                .call(IpcRequest::LocalConnect { job: connect })
+                .await,
+        );
+        let error = wait_ended_error(&mut client_daemon.client, Duration::from_secs(5)).await;
+        assert_eq!(error.code, "PROTOCOL_ERROR", "{foreign}: {error:?}");
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    }
+    client_daemon.shutdown().await;
+    target_cancel.cancel();
+    let _ = target_task.await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn local_direct_loopback_forwarding_status_redaction_and_reconnect() {
     let lab = lab::Lab::new();
