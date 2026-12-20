@@ -50,13 +50,13 @@ pub use auth_refresh::{
     MAX_OAUTH_REFRESH_WAIT_MS, TokioAuthRefreshTimer,
 };
 pub use backend::{
-    BackendFuture, DirectoryDevice, InboundEnrollment, InboundEvent, InboundProtocol,
-    InstalledSession, LoginConfirmation, LoginPollOutcome, LoginStart, LoginStartRequest,
-    MatrixBackend, OwnIdentity, ProductionMatrixBackend, RefreshOutcome, RestoreFailure,
-    RestoreFuture, RestoreOutcome, RestoreSessionRequest, SasEmojiPrompt, SasPrompt,
-    SessionGeneration, SharedBackend, TurnCredentialsLease, VerificationCancelKind,
-    VerificationFailure, VerificationFailureKind, VerificationOutcome, VerificationSnapshot,
-    VerificationStatus,
+    AuthRefreshCallback, AuthRefreshFuture, BackendFuture, DirectoryDevice, InboundEnrollment,
+    InboundEvent, InboundProtocol, InstalledSession, LoginConfirmation, LoginPollOutcome,
+    LoginStart, LoginStartRequest, MatrixBackend, OwnIdentity, ProductionMatrixBackend,
+    RefreshOutcome, RestoreFailure, RestoreFuture, RestoreOutcome, RestoreSessionRequest,
+    SasEmojiPrompt, SasPrompt, SessionGeneration, SharedBackend, TurnCredentialsLease,
+    VerificationCancelKind, VerificationFailure, VerificationFailureKind, VerificationOutcome,
+    VerificationSnapshot, VerificationStatus,
 };
 pub use control::{ControlError, ControlMessage};
 pub use rtc::{
@@ -1314,53 +1314,76 @@ impl RuntimeEngine {
         timer: Arc<dyn auth_refresh::AuthRefreshTimer>,
         policy: auth_refresh::AuthRefreshPolicy,
     ) -> Self {
-        Self {
-            inner: Arc::new(EngineInner {
-                backend,
-                rtc,
-                auth: Arc::new(Mutex::new(AuthState::new())),
-                approval_gate: Arc::new(approval::ApprovalGate::new()),
-                login: tokio::sync::Mutex::new(None),
-                login_start_lock: tokio::sync::Mutex::new(()),
-                shutdown_token: CancellationToken::new(),
-                actor_tx: Mutex::new(None),
-                actor_task: Mutex::new(None),
-                start_lock: tokio::sync::Mutex::new(()),
-                lifecycle_lock: tokio::sync::Mutex::new(()),
-                active_local_jobs: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
-                totp_policy_lock: Arc::new(Mutex::new(())),
-                refresh_coordinator: Mutex::new(auth_refresh::RefreshCoordinator::default()),
-                refresh_notice: tokio::sync::watch::channel(None).0,
-                refresh_waiter_notify: tokio::sync::Notify::new(),
-                refresh_timer: timer,
-                refresh_policy: policy,
-                auth_refresh_status: tokio::sync::watch::channel(
-                    auth_refresh::AuthRefreshStatus::Idle,
-                )
+        let callback_backend = Arc::clone(&backend);
+        let inner = Arc::new(EngineInner {
+            backend,
+            rtc,
+            auth: Arc::new(Mutex::new(AuthState::new())),
+            approval_gate: Arc::new(approval::ApprovalGate::new()),
+            login: tokio::sync::Mutex::new(None),
+            login_start_lock: tokio::sync::Mutex::new(()),
+            shutdown_token: CancellationToken::new(),
+            actor_tx: Mutex::new(None),
+            actor_task: Mutex::new(None),
+            start_lock: tokio::sync::Mutex::new(()),
+            lifecycle_lock: tokio::sync::Mutex::new(()),
+            active_local_jobs: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
+            totp_policy_lock: Arc::new(Mutex::new(())),
+            refresh_coordinator: Mutex::new(auth_refresh::RefreshCoordinator::default()),
+            refresh_notice: tokio::sync::watch::channel(None).0,
+            refresh_waiter_notify: tokio::sync::Notify::new(),
+            refresh_timer: timer,
+            refresh_policy: policy,
+            auth_refresh_status: tokio::sync::watch::channel(auth_refresh::AuthRefreshStatus::Idle)
                 .0,
-                auth_refresh_task: Mutex::new(None),
-                clock,
-                monotonic_clock,
-                store: Arc::new(Mutex::new(None)),
-                credential_lock: CredentialLock::new(),
-                session_restore_lock: CredentialLock::new(),
-                refresh_wakeup: tokio::sync::Notify::new(),
-                verification_timeout_ms: u64::try_from(verification_timeout.as_millis())
-                    .unwrap_or(u64::MAX)
-                    .max(1),
-                totp: Arc::new(Mutex::new(None)),
-                totp_clock_monitor: Arc::new(TotpClockMonitor::default()),
-                totp_purge_task: Mutex::new(None),
-                enrollment_decision_fetches: Arc::new(AtomicU64::new(0)),
-                enrollment_decision_processed: Arc::new(AtomicU64::new(0)),
-                sync_controls_processed: Arc::new(AtomicU64::new(0)),
-                protocol_events_processed: Arc::new(AtomicU64::new(0)),
-                heartbeat_pongs_processed: Arc::new(AtomicU64::new(0)),
-                daemon_queue_budget: DaemonQueueBudget::new(&StreamConfig::default())
-                    .expect("default daemon queue budget configuration is valid"),
-                connection_closed_count: AtomicU64::new(0),
-            }),
-        }
+            auth_refresh_task: Mutex::new(None),
+            clock,
+            monotonic_clock,
+            store: Arc::new(Mutex::new(None)),
+            credential_lock: CredentialLock::new(),
+            session_restore_lock: CredentialLock::new(),
+            refresh_wakeup: tokio::sync::Notify::new(),
+            verification_timeout_ms: u64::try_from(verification_timeout.as_millis())
+                .unwrap_or(u64::MAX)
+                .max(1),
+            totp: Arc::new(Mutex::new(None)),
+            totp_clock_monitor: Arc::new(TotpClockMonitor::default()),
+            totp_purge_task: Mutex::new(None),
+            enrollment_decision_fetches: Arc::new(AtomicU64::new(0)),
+            enrollment_decision_processed: Arc::new(AtomicU64::new(0)),
+            sync_controls_processed: Arc::new(AtomicU64::new(0)),
+            protocol_events_processed: Arc::new(AtomicU64::new(0)),
+            heartbeat_pongs_processed: Arc::new(AtomicU64::new(0)),
+            daemon_queue_budget: DaemonQueueBudget::new(&StreamConfig::default())
+                .expect("default daemon queue budget configuration is valid"),
+            connection_closed_count: AtomicU64::new(0),
+        });
+        // Weak callback avoids a backend <-> engine reference cycle. The
+        // callback invokes the engine's single-owner OAuth refresh and
+        // persistence path when the production SDK sees auth rejection.
+        let weak = Arc::downgrade(&inner);
+        callback_backend.set_auth_refresh_callback(Arc::new(
+            move || -> backend::AuthRefreshFuture {
+                let weak = weak.clone();
+                Box::pin(async move {
+                    let Some(inner) = weak.upgrade() else {
+                        return Err(EngineError::BackendUnavailable(
+                            "engine stopped before credential refresh".into(),
+                        ));
+                    };
+                    let store = inner
+                        .store
+                        .lock()
+                        .expect("store slot mutex poisoned")
+                        .clone()
+                        .ok_or(EngineError::Storage(StoreError::InvalidMetadata(
+                            "profile store unavailable",
+                        )))?;
+                    inner.refresh_session_with_store(&store).await.map(|_| ())
+                })
+            },
+        ));
+        Self { inner }
     }
 
     /// Compose a test engine with explicit backend, RTC adapter and bounded

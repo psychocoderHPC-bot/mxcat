@@ -225,6 +225,51 @@ fn pauses_reads_at_high_water_and_resumes_below_low_water() {
 }
 
 #[test]
+fn tiny_flow_windows_clamp_nonzero_watermarks_and_never_stick_paused_empty() {
+    assert_eq!(high_water(0), 0);
+    assert_eq!(low_water(0), 0);
+    for (capacity, expected_high, expected_low) in [(1, 1, 1), (2, 1, 1), (3, 2, 1)] {
+        assert_eq!(
+            high_water(capacity),
+            expected_high,
+            "high_water({capacity})"
+        );
+        assert_eq!(low_water(capacity), expected_low, "low_water({capacity})");
+
+        let mut flow = FlowWindow::new(capacity as u32);
+        assert_eq!(flow.high_water(), expected_high);
+        assert_eq!(flow.low_water(), expected_low);
+        assert!(flow.high_water() > 0);
+        assert!(flow.low_water() > 0);
+        assert!(flow.low_water() <= flow.high_water());
+        assert!(!flow.reads_paused());
+
+        flow.accept_data(expected_high).unwrap();
+        assert_eq!(flow.queued_bytes(), expected_high);
+        assert!(
+            flow.reads_paused(),
+            "capacity {capacity} must pause at high-water mark"
+        );
+
+        flow.acknowledge_tcp_write(expected_high).unwrap();
+        assert_eq!(flow.queued_bytes(), 0);
+        assert!(
+            !flow.reads_paused(),
+            "capacity {capacity} must resume on empty queue"
+        );
+        assert_eq!(flow.advertised_remaining(), capacity as u32);
+
+        // A full-capacity frame also resumes cleanly after being drained.
+        flow.accept_data(capacity).unwrap();
+        assert!(flow.reads_paused());
+        flow.acknowledge_tcp_write(capacity).unwrap();
+        assert_eq!(flow.queued_bytes(), 0);
+        assert!(!flow.reads_paused());
+        assert_eq!(flow.advertised_remaining(), capacity as u32);
+    }
+}
+
+#[test]
 fn flow_window_reserve_and_release_bounds() {
     let mut flow = FlowWindow::new(2048);
     assert_eq!(flow.pending_reserved(), 2048);

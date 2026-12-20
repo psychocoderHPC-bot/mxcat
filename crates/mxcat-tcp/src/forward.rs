@@ -19,12 +19,14 @@
 
 use std::collections::VecDeque;
 use std::io;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
+use std::time::Duration;
 
 use mxcat_protocol::ProtocolError;
 use mxcat_protocol::codec::{CloseCode, Frame, FrameOpcode, NegotiatedLimits};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{Mutex, Notify, mpsc};
+use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::budget::{DaemonQueueBudget, DirectionQueueBudget, SessionQueueBudget};
@@ -89,6 +91,416 @@ struct Shared {
     stop: CancellationToken,
     external: CancellationToken,
     expiry: Option<Arc<dyn SessionExpiry>>,
+    graceful: AtomicBool,
+    transport_closed: mpsc::Sender<Frame>,
+}
+
+const TEARDOWN_FLUSH_TIMEOUT: Duration = Duration::from_millis(200);
+
+#[derive(Debug, Default)]
+struct PendingControl {
+    reset: Option<CloseCode>,
+    window_update: u32,
+    fin_ack: bool,
+}
+
+impl PendingControl {
+    fn has_pending(&self) -> bool {
+        self.reset.is_some() || self.window_update != 0 || self.fin_ack
+    }
+
+    fn has_reset(&self) -> bool {
+        self.reset.is_some()
+    }
+
+    fn push_reset(&mut self, code: CloseCode) {
+        self.reset = Some(code);
+        self.window_update = 0;
+        self.fin_ack = false;
+    }
+
+    fn push_window_update(&mut self, increment: u32) -> Result<(), StreamStateError> {
+        if self.reset.is_some() {
+            return Ok(());
+        }
+        let Some(total) = self.window_update.checked_add(increment) else {
+            return Err(StreamStateError::WindowOverflow);
+        };
+        self.window_update = total;
+        Ok(())
+    }
+
+    fn push_fin_ack(&mut self) {
+        if self.reset.is_none() {
+            self.fin_ack = true;
+        }
+    }
+
+    fn pop_next(&mut self) -> Option<Frame> {
+        if let Some(code) = self.reset.take() {
+            self.window_update = 0;
+            self.fin_ack = false;
+            return Some(Frame::Reset(code));
+        }
+        if self.window_update != 0 {
+            let increment = self.window_update;
+            self.window_update = 0;
+            return Some(Frame::WindowUpdate { increment });
+        }
+        if self.fin_ack {
+            self.fin_ack = false;
+            return Some(Frame::FinAck);
+        }
+        None
+    }
+}
+
+/// Out-of-band control state for WINDOW_UPDATE, FIN_ACK and RESET.
+///
+/// Producers enqueue control frames without waiting on the bounded outbound
+/// queue. The outbound pump gives control frames priority and reserves one
+/// outbound slot for them whenever the queue capacity permits, so a full DATA
+/// writer cannot block the downlink from reading peer frames or sending
+/// flow-control replies.
+struct OutboundControl {
+    pending: StdMutex<PendingControl>,
+    notify: Notify,
+}
+
+impl OutboundControl {
+    fn new() -> Self {
+        Self {
+            pending: StdMutex::new(PendingControl::default()),
+            notify: Notify::new(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, PendingControl> {
+        self.pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn has_pending(&self) -> bool {
+        self.lock().has_pending()
+    }
+
+    fn has_reset(&self) -> bool {
+        self.lock().has_reset()
+    }
+
+    fn queue_reset(&self, code: CloseCode) {
+        self.lock().push_reset(code);
+        self.notify.notify_one();
+    }
+
+    fn queue_window_update(&self, increment: u32) -> Result<(), ForwardError> {
+        self.lock().push_window_update(increment)?;
+        self.notify.notify_one();
+        Ok(())
+    }
+
+    fn queue_fin_ack(&self) {
+        self.lock().push_fin_ack();
+        self.notify.notify_one();
+    }
+
+    fn pop_next(&self) -> Option<Frame> {
+        self.lock().pop_next()
+    }
+
+    fn clear(&self) {
+        let mut pending = self.lock();
+        while pending.pop_next().is_some() {}
+    }
+}
+
+struct DataRequest {
+    frame: Frame,
+    ack: oneshot::Sender<()>,
+}
+
+/// Producer side of the split outbound path.
+///
+/// DATA and FIN travel on the ordered data lane so FIN can never overtake
+/// earlier DATA. Control frames use [`OutboundControl`] and bypass queued DATA.
+#[derive(Clone)]
+struct OutboundSender {
+    control: Arc<OutboundControl>,
+    data: mpsc::Sender<DataRequest>,
+}
+
+impl OutboundSender {
+    fn queue_reset(&self, code: CloseCode) {
+        self.control.queue_reset(code);
+    }
+
+    fn queue_window_update(&self, increment: u32) -> Result<(), ForwardError> {
+        self.control.queue_window_update(increment)
+    }
+
+    fn queue_fin_ack(&self) {
+        self.control.queue_fin_ack();
+    }
+}
+
+enum SendOutcome {
+    Queued,
+    Stopped,
+}
+
+enum ReserveOutcome {
+    Permit(mpsc::OwnedPermit<Frame>),
+    Stopped,
+    Closed,
+}
+
+enum DataPermitOutcome {
+    Permit(mpsc::OwnedPermit<Frame>),
+    Stopped,
+    ControlReady,
+    Closed,
+}
+
+async fn reserve_outbound(
+    transport_out: &mpsc::Sender<Frame>,
+    stop: &CancellationToken,
+) -> ReserveOutcome {
+    tokio::select! {
+        biased;
+        () = stop.cancelled() => ReserveOutcome::Stopped,
+        result = transport_out.clone().reserve_owned() => match result {
+            Ok(permit) => ReserveOutcome::Permit(permit),
+            Err(_) => ReserveOutcome::Closed,
+        },
+    }
+}
+
+async fn reserve_data_permit(
+    transport_out: &mpsc::Sender<Frame>,
+    control: &OutboundControl,
+    stop: &CancellationToken,
+) -> DataPermitOutcome {
+    let notified = control.notify.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    if control.has_pending() {
+        return DataPermitOutcome::ControlReady;
+    }
+    tokio::select! {
+        biased;
+        () = stop.cancelled() => DataPermitOutcome::Stopped,
+        _ = &mut notified => DataPermitOutcome::ControlReady,
+        result = transport_out.clone().reserve_owned() => match result {
+            Ok(permit) => DataPermitOutcome::Permit(permit),
+            Err(_) => DataPermitOutcome::Closed,
+        },
+    }
+}
+
+async fn finish_outbound(
+    shared: &Shared,
+    control: &OutboundControl,
+    transport_out: &mpsc::Sender<Frame>,
+    mut control_permit: Option<mpsc::OwnedPermit<Frame>>,
+) -> Result<(), ForwardError> {
+    if shared.external.is_cancelled() {
+        return Ok(());
+    }
+    let graceful = shared.graceful.load(Ordering::SeqCst);
+    loop {
+        if !control.has_pending() {
+            return Ok(());
+        }
+        let sending_reset = control.has_reset();
+        if !sending_reset && !graceful {
+            return Ok(());
+        }
+        let permit = match control_permit.take() {
+            Some(permit) => permit,
+            None => match transport_out.clone().try_reserve_owned() {
+                Ok(permit) => permit,
+                Err(mpsc::error::TrySendError::Closed(_)) => return Ok(()),
+                Err(mpsc::error::TrySendError::Full(sender)) => {
+                    if sending_reset {
+                        match tokio::time::timeout(TEARDOWN_FLUSH_TIMEOUT, sender.reserve_owned())
+                            .await
+                        {
+                            Ok(Ok(permit)) => permit,
+                            Ok(Err(_)) | Err(_) => return Ok(()),
+                        }
+                    } else {
+                        let reserved = tokio::select! {
+                            biased;
+                            () = shared.external.cancelled() => return Ok(()),
+                            result = sender.reserve_owned() => result,
+                        };
+                        match reserved {
+                            Ok(permit) => permit,
+                            Err(_) => return Ok(()),
+                        }
+                    }
+                }
+            },
+        };
+        if shared.external.is_cancelled() {
+            return Ok(());
+        }
+        let Some(frame) = control.pop_next() else {
+            return Ok(());
+        };
+        permit.send(frame);
+    }
+}
+
+async fn outbound_pump(
+    shared: &Shared,
+    control: &OutboundControl,
+    mut data_rx: mpsc::Receiver<DataRequest>,
+    transport_out: mpsc::Sender<Frame>,
+) -> Result<(), ForwardError> {
+    let reserve_control_slot = transport_out.max_capacity() > 1;
+    let mut outbound_closed = false;
+    let mut control_permit = if reserve_control_slot {
+        match transport_out.clone().try_reserve_owned() {
+            Ok(permit) => Some(permit),
+            Err(mpsc::error::TrySendError::Full(_)) => None,
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                outbound_closed = true;
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let mut pending_data: Option<DataRequest> = None;
+    let mut data_closed = false;
+
+    loop {
+        if shared.external.is_cancelled() {
+            return Ok(());
+        }
+        if shared.stop.is_cancelled() {
+            return finish_outbound(shared, control, &transport_out, control_permit).await;
+        }
+        if outbound_closed {
+            control.clear();
+            drop(pending_data.take());
+            if !data_closed {
+                tokio::select! {
+                    biased;
+                    () = shared.stop.cancelled() => continue,
+                    received = data_rx.recv() => match received {
+                        Some(request) => drop(request),
+                        None => data_closed = true,
+                    },
+                }
+            } else {
+                shared.stop.cancelled().await;
+            }
+            continue;
+        }
+
+        if control.has_pending() {
+            let permit = match control_permit.take() {
+                Some(permit) => permit,
+                None => match reserve_outbound(&transport_out, &shared.stop).await {
+                    ReserveOutcome::Permit(permit) => permit,
+                    ReserveOutcome::Stopped => continue,
+                    ReserveOutcome::Closed => {
+                        outbound_closed = true;
+                        continue;
+                    }
+                },
+            };
+            if shared.external.is_cancelled() || shared.stop.is_cancelled() {
+                continue;
+            }
+            if let Some(frame) = control.pop_next() {
+                permit.send(frame);
+            } else {
+                drop(permit);
+            }
+            if reserve_control_slot && control_permit.is_none() {
+                match transport_out.clone().try_reserve_owned() {
+                    Ok(permit) => control_permit = Some(permit),
+                    Err(mpsc::error::TrySendError::Full(_)) => {}
+                    Err(mpsc::error::TrySendError::Closed(_)) => outbound_closed = true,
+                }
+            }
+            continue;
+        }
+
+        if reserve_control_slot && control_permit.is_none() {
+            match transport_out.clone().try_reserve_owned() {
+                Ok(permit) => control_permit = Some(permit),
+                Err(mpsc::error::TrySendError::Full(_)) => {}
+                Err(mpsc::error::TrySendError::Closed(_)) => outbound_closed = true,
+            }
+        }
+
+        if pending_data.is_some() {
+            if reserve_control_slot && control_permit.is_none() {
+                match reserve_outbound(&transport_out, &shared.stop).await {
+                    ReserveOutcome::Permit(permit) => {
+                        if control.has_pending() {
+                            if let Some(frame) = control.pop_next() {
+                                permit.send(frame);
+                            }
+                        } else {
+                            control_permit = Some(permit);
+                        }
+                        continue;
+                    }
+                    ReserveOutcome::Stopped => continue,
+                    ReserveOutcome::Closed => {
+                        outbound_closed = true;
+                        continue;
+                    }
+                }
+            }
+            let data_permit = match reserve_data_permit(&transport_out, control, &shared.stop).await
+            {
+                DataPermitOutcome::Permit(permit) => permit,
+                DataPermitOutcome::Stopped | DataPermitOutcome::ControlReady => continue,
+                DataPermitOutcome::Closed => {
+                    outbound_closed = true;
+                    continue;
+                }
+            };
+            if shared.external.is_cancelled() || shared.stop.is_cancelled() {
+                continue;
+            }
+            if control.has_pending() {
+                if let Some(frame) = control.pop_next() {
+                    data_permit.send(frame);
+                } else {
+                    drop(data_permit);
+                }
+                continue;
+            }
+            let request = pending_data.take().expect("pending data checked");
+            data_permit.send(request.frame);
+            let _ = request.ack.send(());
+            continue;
+        }
+
+        let notified = control.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if control.has_pending() {
+            continue;
+        }
+        tokio::select! {
+            biased;
+            () = shared.stop.cancelled() => continue,
+            received = data_rx.recv(), if !data_closed => match received {
+                Some(request) => pending_data = Some(request),
+                None => data_closed = true,
+            },
+            _ = &mut notified => {}
+        }
+    }
 }
 
 impl Shared {
@@ -317,12 +729,20 @@ where
         stop: cancel.child_token(),
         external: cancel,
         expiry,
+        graceful: AtomicBool::new(false),
+        transport_closed: transport_out.clone(),
     };
     shared.check_expiry()?;
 
+    let control = Arc::new(OutboundControl::new());
+    let (data_tx, data_rx) = mpsc::channel::<DataRequest>(1);
+    let outbound = OutboundSender {
+        control: Arc::clone(&control),
+        data: data_tx,
+    };
+
     let uplink = async {
-        let result =
-            tcp_to_transport(&shared, &mut tcp_read, &transport_out, config, max_chunk).await;
+        let result = tcp_to_transport(&shared, &mut tcp_read, &outbound, config, max_chunk).await;
         if result.is_err() {
             shared.stop.cancel();
         }
@@ -333,7 +753,7 @@ where
             &shared,
             &mut tcp_write,
             &mut transport_in,
-            &transport_out,
+            &outbound,
             &limits,
         )
         .await;
@@ -342,8 +762,15 @@ where
         }
         result
     };
+    let pump = async {
+        let result = outbound_pump(&shared, &control, data_rx, transport_out).await;
+        if result.is_err() {
+            shared.stop.cancel();
+        }
+        result
+    };
 
-    let (uplink_result, downlink_result) = tokio::join!(uplink, downlink);
+    let (uplink_result, downlink_result, pump_result) = tokio::join!(uplink, downlink, pump);
 
     {
         let mut state = shared.state.lock().await;
@@ -355,36 +782,48 @@ where
         );
     }
 
-    match (uplink_result, downlink_result) {
-        (Err(error), _) => Err(error),
-        (_, Err(error)) => Err(error),
-        (Ok(()), Ok(())) => Ok(()),
+    match (uplink_result, downlink_result, pump_result) {
+        (Err(error), _, _) => Err(error),
+        (_, Err(error), _) => Err(error),
+        (_, _, Err(error)) => Err(error),
+        (Ok(()), Ok(()), Ok(())) => Ok(()),
     }
 }
 
 fn fail_stream<T>(
     shared: &Shared,
-    transport_out: &mpsc::Sender<Frame>,
+    outbound: &OutboundSender,
     code: CloseCode,
     error: ForwardError,
 ) -> Result<T, ForwardError> {
-    let _ = transport_out.try_send(Frame::Reset(code));
+    outbound.queue_reset(code);
     shared.stop.cancel();
     Err(error)
 }
 
-async fn send_frame(
+async fn send_ordered_frame(
     shared: &Shared,
-    transport_out: &mpsc::Sender<Frame>,
+    outbound: &OutboundSender,
     frame: Frame,
-) -> Result<(), ForwardError> {
-    let result = tokio::select! {
+) -> Result<SendOutcome, ForwardError> {
+    let (ack_tx, ack_rx) = oneshot::channel();
+    let request = DataRequest { frame, ack: ack_tx };
+    let queued = tokio::select! {
         biased;
-        () = shared.stop.cancelled() => return shared.stop_result(),
-        result = transport_out.send(frame) => result,
+        () = shared.stop.cancelled() => return Ok(SendOutcome::Stopped),
+        result = outbound.data.send(request) => result,
     };
-    match result {
-        Ok(()) => Ok(()),
+    if queued.is_err() {
+        shared.stop.cancel();
+        return Err(ForwardError::TransportClosed);
+    }
+    let acked = tokio::select! {
+        biased;
+        () = shared.stop.cancelled() => return Ok(SendOutcome::Stopped),
+        result = ack_rx => result,
+    };
+    match acked {
+        Ok(()) => Ok(SendOutcome::Queued),
         Err(_) => {
             shared.stop.cancel();
             Err(ForwardError::TransportClosed)
@@ -394,19 +833,28 @@ async fn send_frame(
 
 async fn emit_uplink_events(
     shared: &Shared,
-    transport_out: &mpsc::Sender<Frame>,
+    outbound: &OutboundSender,
     events: Vec<StreamEvent>,
 ) -> Result<bool, ForwardError> {
     let mut closed = false;
     for event in events {
         match event {
-            StreamEvent::SendFin => {
-                send_frame(shared, transport_out, Frame::Fin).await?;
-            }
+            StreamEvent::SendFin => match send_ordered_frame(shared, outbound, Frame::Fin).await? {
+                SendOutcome::Queued => {}
+                SendOutcome::Stopped => {
+                    shared.stop_result()?;
+                    return Ok(true);
+                }
+            },
             StreamEvent::SendFinAck => {
-                send_frame(shared, transport_out, Frame::FinAck).await?;
+                outbound.queue_fin_ack();
             }
-            StreamEvent::Close | StreamEvent::Reset | StreamEvent::SessionClosed => {
+            StreamEvent::Close => {
+                shared.graceful.store(true, Ordering::SeqCst);
+                shared.stop.cancel();
+                closed = true;
+            }
+            StreamEvent::Reset | StreamEvent::SessionClosed => {
                 shared.stop.cancel();
                 closed = true;
             }
@@ -418,11 +866,13 @@ async fn emit_uplink_events(
 async fn tcp_to_transport<R: AsyncRead + Unpin>(
     shared: &Shared,
     tcp_read: &mut R,
-    transport_out: &mpsc::Sender<Frame>,
+    outbound: &OutboundSender,
     config: StreamConfig,
     max_chunk: usize,
 ) -> Result<(), ForwardError> {
     let mut buf = vec![0u8; max_chunk];
+    let mut peek_buf = [0u8; 1];
+    let mut peeked: Option<u8> = None;
     loop {
         shared.check_expiry()?;
         if shared.stop.is_cancelled() {
@@ -444,11 +894,64 @@ async fn tcp_to_transport<R: AsyncRead + Unpin>(
             let budget_available = state.outbound_budget.available();
             max_chunk.min(send_available).min(budget_available)
         };
+        if read_limit == 0 && peeked.is_none() {
+            // With no send credit or budget, a bounded one-byte read still
+            // detects local EOF so FIN is queued after any sent DATA without
+            // waiting for a WINDOW_UPDATE that peer may withhold until FIN.
+            let read_result = tokio::select! {
+                biased;
+                () = shared.stop.cancelled() => return shared.stop_result(),
+                _ = shared.transport_closed.closed() => {
+                    shared.stop.cancel();
+                    return Err(ForwardError::TransportClosed);
+                }
+                _ = &mut window_notified => continue,
+                _ = &mut session_notified => continue,
+                _ = &mut daemon_notified => continue,
+                result = tcp_read.read(&mut peek_buf) => result,
+            };
+            shared.check_expiry()?;
+            match read_result {
+                Ok(0) => {
+                    let events = {
+                        let mut state = shared.state.lock().await;
+                        if shared.stop.is_cancelled() {
+                            return shared.stop_result();
+                        }
+                        match state.half_close.on_local_eof() {
+                            Ok(events) => events,
+                            Err(error) => {
+                                return fail_stream(
+                                    shared,
+                                    outbound,
+                                    CloseCode::LocalIo,
+                                    error.into(),
+                                );
+                            }
+                        }
+                    };
+                    emit_uplink_events(shared, outbound, events).await?;
+                    return Ok(());
+                }
+                Ok(_) => {
+                    peeked = Some(peek_buf[0]);
+                    continue;
+                }
+                Err(error) => {
+                    return fail_stream(
+                        shared,
+                        outbound,
+                        CloseCode::LocalIo,
+                        ForwardError::TcpRead(error),
+                    );
+                }
+            }
+        }
         if read_limit == 0 {
             tokio::select! {
                 biased;
                 () = shared.stop.cancelled() => return shared.stop_result(),
-                _ = transport_out.closed() => {
+                _ = shared.transport_closed.closed() => {
                     shared.stop.cancel();
                     return Err(ForwardError::TransportClosed);
                 }
@@ -459,50 +962,56 @@ async fn tcp_to_transport<R: AsyncRead + Unpin>(
             continue;
         }
 
-        let read_result = tokio::select! {
-            biased;
-            () = shared.stop.cancelled() => return shared.stop_result(),
-            _ = transport_out.closed() => {
-                shared.stop.cancel();
-                return Err(ForwardError::TransportClosed);
-            }
-            result = tcp_read.read(&mut buf[..read_limit]) => result,
-        };
-        shared.check_expiry()?;
-        let read_len = match read_result {
-            Ok(0) => {
-                let events = {
-                    let mut state = shared.state.lock().await;
-                    if shared.stop.is_cancelled() {
-                        return shared.stop_result();
-                    }
-                    match state.half_close.on_local_eof() {
-                        Ok(events) => events,
-                        Err(error) => {
-                            return fail_stream(
-                                shared,
-                                transport_out,
-                                CloseCode::LocalIo,
-                                error.into(),
-                            );
+        let mut single = [0u8; 1];
+        let slice: &[u8] = if let Some(byte) = peeked.take() {
+            single[0] = byte;
+            &single[..]
+        } else {
+            let read_result = tokio::select! {
+                biased;
+                () = shared.stop.cancelled() => return shared.stop_result(),
+                _ = shared.transport_closed.closed() => {
+                    shared.stop.cancel();
+                    return Err(ForwardError::TransportClosed);
+                }
+                result = tcp_read.read(&mut buf[..read_limit]) => result,
+            };
+            shared.check_expiry()?;
+            match read_result {
+                Ok(0) => {
+                    let events = {
+                        let mut state = shared.state.lock().await;
+                        if shared.stop.is_cancelled() {
+                            return shared.stop_result();
                         }
-                    }
-                };
-                emit_uplink_events(shared, transport_out, events).await?;
-                return Ok(());
-            }
-            Ok(read_len) => read_len,
-            Err(error) => {
-                return fail_stream(
-                    shared,
-                    transport_out,
-                    CloseCode::LocalIo,
-                    ForwardError::TcpRead(error),
-                );
+                        match state.half_close.on_local_eof() {
+                            Ok(events) => events,
+                            Err(error) => {
+                                return fail_stream(
+                                    shared,
+                                    outbound,
+                                    CloseCode::LocalIo,
+                                    error.into(),
+                                );
+                            }
+                        }
+                    };
+                    emit_uplink_events(shared, outbound, events).await?;
+                    return Ok(());
+                }
+                Ok(read_len) => &buf[..read_len],
+                Err(error) => {
+                    return fail_stream(
+                        shared,
+                        outbound,
+                        CloseCode::LocalIo,
+                        ForwardError::TcpRead(error),
+                    );
+                }
             }
         };
 
-        let chunks = chunk_data(&buf[..read_len], config.max_data_payload)?;
+        let chunks = chunk_data(slice, config.max_data_payload)?;
         for chunk in chunks {
             shared.check_expiry()?;
             let len = chunk.len();
@@ -514,33 +1023,24 @@ async fn tcp_to_transport<R: AsyncRead + Unpin>(
                 let reservation = match state.outbound_budget.try_reserve(len) {
                     Ok(reservation) => reservation,
                     Err(error) => {
-                        return fail_stream(shared, transport_out, CloseCode::Limit, error.into());
+                        return fail_stream(shared, outbound, CloseCode::Limit, error.into());
                     }
                 };
                 if let Err(error) = state.flow.consume_send_credit(len) {
                     drop(reservation);
-                    return fail_stream(shared, transport_out, CloseCode::Protocol, error.into());
+                    return fail_stream(shared, outbound, CloseCode::Protocol, error.into());
                 }
                 if let Err(error) = state.half_close.enqueue_local_data(len) {
                     drop(reservation);
-                    return fail_stream(shared, transport_out, CloseCode::Protocol, error.into());
+                    return fail_stream(shared, outbound, CloseCode::Protocol, error.into());
                 }
                 reservation
             };
 
             let frame = Frame::Data(chunk.to_vec());
-            let send_result = tokio::select! {
-                biased;
-                () = shared.stop.cancelled() => None,
-                result = transport_out.send(frame) => Some(result),
-            };
-            match send_result {
-                None => return shared.stop_result(),
-                Some(Err(_)) => {
-                    shared.stop.cancel();
-                    return Err(ForwardError::TransportClosed);
-                }
-                Some(Ok(())) => {}
+            match send_ordered_frame(shared, outbound, frame).await? {
+                SendOutcome::Queued => {}
+                SendOutcome::Stopped => return shared.stop_result(),
             }
             drop(reservation);
 
@@ -549,16 +1049,11 @@ async fn tcp_to_transport<R: AsyncRead + Unpin>(
                 match state.half_close.on_local_data_sent(len) {
                     Ok(events) => events,
                     Err(error) => {
-                        return fail_stream(
-                            shared,
-                            transport_out,
-                            CloseCode::Protocol,
-                            error.into(),
-                        );
+                        return fail_stream(shared, outbound, CloseCode::Protocol, error.into());
                     }
                 }
             };
-            if emit_uplink_events(shared, transport_out, events).await? {
+            if emit_uplink_events(shared, outbound, events).await? {
                 return Ok(());
             }
         }
@@ -579,7 +1074,7 @@ async fn transport_to_tcp<W: AsyncWrite + Unpin>(
     shared: &Shared,
     tcp_write: &mut W,
     transport_in: &mut mpsc::Receiver<Frame>,
-    transport_out: &mpsc::Sender<Frame>,
+    outbound: &OutboundSender,
     limits: &NegotiatedLimits,
 ) -> Result<(), ForwardError> {
     let mut current: Option<DownlinkChunk> = None;
@@ -604,7 +1099,7 @@ async fn transport_to_tcp<W: AsyncWrite + Unpin>(
             let events = match events {
                 Ok(events) => events,
                 Err(error) => {
-                    return fail_stream(shared, transport_out, CloseCode::Protocol, error.into());
+                    return fail_stream(shared, outbound, CloseCode::Protocol, error.into());
                 }
             };
             let send_ack = events.contains(&StreamEvent::SendFinAck);
@@ -613,7 +1108,7 @@ async fn transport_to_tcp<W: AsyncWrite + Unpin>(
                 let shutdown_result = tokio::select! {
                     biased;
                     () = shared.stop.cancelled() => return shared.stop_result(),
-                    _ = transport_out.closed() => {
+                    _ = shared.transport_closed.closed() => {
                         shared.stop.cancel();
                         return Err(ForwardError::TransportClosed);
                     }
@@ -622,15 +1117,16 @@ async fn transport_to_tcp<W: AsyncWrite + Unpin>(
                 if let Err(error) = shutdown_result {
                     return fail_stream(
                         shared,
-                        transport_out,
+                        outbound,
                         CloseCode::LocalIo,
                         ForwardError::TcpShutdown(error),
                     );
                 }
-                send_frame(shared, transport_out, Frame::FinAck).await?;
+                outbound.queue_fin_ack();
             }
             remote_fin_pending = false;
             if close {
+                shared.graceful.store(true, Ordering::SeqCst);
                 shared.stop.cancel();
                 return Ok(());
             }
@@ -661,7 +1157,7 @@ async fn transport_to_tcp<W: AsyncWrite + Unpin>(
                 () = shared.stop.cancelled() => return shared.stop_result(),
                 result = tcp_write.write(write_data) => DownlinkStep::Wrote(result),
                 frame = transport_in.recv(), if can_read => DownlinkStep::Frame(frame),
-                _ = transport_out.closed() => {
+                _ = shared.transport_closed.closed() => {
                     shared.stop.cancel();
                     return Err(ForwardError::TransportClosed);
                 }
@@ -671,7 +1167,7 @@ async fn transport_to_tcp<W: AsyncWrite + Unpin>(
                 biased;
                 () = shared.stop.cancelled() => return shared.stop_result(),
                 frame = transport_in.recv() => DownlinkStep::Frame(frame),
-                _ = transport_out.closed() => {
+                _ = shared.transport_closed.closed() => {
                     shared.stop.cancel();
                     return Err(ForwardError::TransportClosed);
                 }
@@ -684,7 +1180,7 @@ async fn transport_to_tcp<W: AsyncWrite + Unpin>(
                 Ok(0) => {
                     return fail_stream(
                         shared,
-                        transport_out,
+                        outbound,
                         CloseCode::LocalIo,
                         ForwardError::TcpWrite(io::Error::new(
                             io::ErrorKind::WriteZero,
@@ -711,23 +1207,24 @@ async fn transport_to_tcp<W: AsyncWrite + Unpin>(
                                 Err(error) => {
                                     return fail_stream(
                                         shared,
-                                        transport_out,
+                                        outbound,
                                         CloseCode::Protocol,
                                         error.into(),
                                     );
                                 }
                             }
                         };
-                        if increment > 0 {
-                            send_frame(shared, transport_out, Frame::WindowUpdate { increment })
-                                .await?;
+                        if increment > 0
+                            && let Err(error) = outbound.queue_window_update(increment)
+                        {
+                            return fail_stream(shared, outbound, CloseCode::Protocol, error);
                         }
                     }
                 }
                 Err(error) => {
                     return fail_stream(
                         shared,
-                        transport_out,
+                        outbound,
                         CloseCode::LocalIo,
                         ForwardError::TcpWrite(error),
                     );
@@ -745,7 +1242,7 @@ async fn transport_to_tcp<W: AsyncWrite + Unpin>(
                 if let Err(error) = frame.validate(limits) {
                     return fail_stream(
                         shared,
-                        transport_out,
+                        outbound,
                         CloseCode::Protocol,
                         ForwardError::Protocol(error),
                     );
@@ -766,7 +1263,7 @@ async fn transport_to_tcp<W: AsyncWrite + Unpin>(
                             }
                         };
                         if let Err(error) = accepted {
-                            return fail_stream(shared, transport_out, CloseCode::Protocol, error);
+                            return fail_stream(shared, outbound, CloseCode::Protocol, error);
                         }
                         pending.push_back(payload);
                     }
@@ -781,7 +1278,7 @@ async fn transport_to_tcp<W: AsyncWrite + Unpin>(
                         if let Err(error) = outcome {
                             return fail_stream(
                                 shared,
-                                transport_out,
+                                outbound,
                                 CloseCode::Protocol,
                                 error.into(),
                             );
@@ -804,13 +1301,14 @@ async fn transport_to_tcp<W: AsyncWrite + Unpin>(
                             Err(error) => {
                                 return fail_stream(
                                     shared,
-                                    transport_out,
+                                    outbound,
                                     CloseCode::Protocol,
                                     error.into(),
                                 );
                             }
                         };
                         if events.contains(&StreamEvent::Close) {
+                            shared.graceful.store(true, Ordering::SeqCst);
                             shared.stop.cancel();
                             return Ok(());
                         }
@@ -826,7 +1324,7 @@ async fn transport_to_tcp<W: AsyncWrite + Unpin>(
                     Frame::Open { .. } | Frame::OpenOk { .. } | Frame::OpenErr(_) => {
                         return fail_stream(
                             shared,
-                            transport_out,
+                            outbound,
                             CloseCode::Protocol,
                             ForwardError::UnexpectedFrame(frame.opcode()),
                         );

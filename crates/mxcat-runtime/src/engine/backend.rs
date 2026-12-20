@@ -23,6 +23,14 @@ use crate::store::{ApprovalState, SecretText, StoredCredentials};
 /// Boxed backend future.
 pub type BackendFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, EngineError>> + Send + 'a>>;
 
+/// Boxed credential refresh future used by live-session auth recovery.
+pub type AuthRefreshFuture =
+    Pin<Box<dyn Future<Output = Result<(), EngineError>> + Send + 'static>>;
+
+/// Callback that invokes the engine's single-owner OAuth refresh and
+/// persistence path when the live SDK observes authentication rejection.
+pub type AuthRefreshCallback = Arc<dyn Fn() -> AuthRefreshFuture + Send + Sync>;
+
 /// Boxed result future for session restore, whose failure may still carry
 /// credentials rotated by a successful OAuth refresh.
 pub type RestoreFuture<'a> =
@@ -760,6 +768,10 @@ pub trait MatrixBackend: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
+    /// Install the engine-owned single-owner OAuth refresh callback used when
+    /// a live sync or TURN request is rejected with authentication-required.
+    fn set_auth_refresh_callback(&self, _callback: AuthRefreshCallback) {}
+
     /// Stop background Matrix tasks (sync, subscriptions, pending login).
     ///
     /// This is a local cancellation only; it does not revoke the Matrix
@@ -1182,6 +1194,17 @@ impl MatrixBackend for ProductionMatrixBackend {
         }
     }
 
+    fn set_auth_refresh_callback(&self, callback: AuthRefreshCallback) {
+        #[cfg(feature = "matrix-sdk")]
+        {
+            self.inner.set_auth_refresh_callback(callback);
+        }
+        #[cfg(not(feature = "matrix-sdk"))]
+        {
+            let _ = callback;
+        }
+    }
+
     fn shutdown<'a>(&'a self) -> BackendFuture<'a, ()> {
         #[cfg(feature = "matrix-sdk")]
         {
@@ -1220,7 +1243,7 @@ mod production {
         EventFamily, IncomingTransportEvent, ProtocolEnvelope, ProtocolKind, SignalingError,
         SignalingService,
     };
-    use mxcat_matrix::turn::TurnCredentials as MatrixTurnCredentials;
+    use mxcat_matrix::turn::{TurnCredentials as MatrixTurnCredentials, TurnError};
     use mxcat_protocol::{EnrollmentKind, EnrollmentMessage, Message};
     use serde_json::{Map, Value};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1256,6 +1279,23 @@ mod production {
         own_key: StdMutex<Option<DeviceKey>>,
         signaling: StdMutex<SignalingService>,
         directory: StdMutex<DeviceDirectory>,
+        local_sequence: AtomicU64,
+        local_mutations: StdMutex<BTreeMap<MatrixDeviceId, u64>>,
+        next_fetch_generation: AtomicU64,
+        applied_fetch_generation: AtomicU64,
+    }
+
+    fn previous_generation_conflicts(
+        expected: Option<super::SessionGeneration>,
+        current: Option<super::SessionGeneration>,
+    ) -> bool {
+        current != expected
+    }
+
+    struct DirectoryFetchContext {
+        generation: u64,
+        before_ids: Vec<MatrixDeviceId>,
+        local_mutations: BTreeMap<MatrixDeviceId, u64>,
     }
 
     impl LiveShared {
@@ -1273,6 +1313,10 @@ mod production {
                 own_key: StdMutex::new(None),
                 signaling: StdMutex::new(SignalingService::new(own_user, own_device)),
                 directory: StdMutex::new(DeviceDirectory::new()),
+                local_sequence: AtomicU64::new(0),
+                local_mutations: StdMutex::new(BTreeMap::new()),
+                next_fetch_generation: AtomicU64::new(0),
+                applied_fetch_generation: AtomicU64::new(0),
             }
         }
 
@@ -1283,28 +1327,128 @@ mod production {
                 .clone()
         }
 
+        fn mark_local_mutation(&self, device_id: &MatrixDeviceId) {
+            let sequence = self
+                .local_sequence
+                .fetch_add(1, Ordering::SeqCst)
+                .wrapping_add(1);
+            self.local_mutations
+                .lock()
+                .expect("local mutation mutex poisoned")
+                .insert(device_id.clone(), sequence);
+        }
+
         fn apply_approvals(&self, approvals: &ApprovalState) {
             let mut directory = self.directory.lock().expect("directory mutex poisoned");
-            apply_approvals_to_directory(&mut directory, approvals);
+            let changed = apply_approvals_to_directory(&mut directory, approvals);
+            for device_id in changed {
+                if let Ok(device_id) = MatrixDeviceId::parse(&device_id) {
+                    self.mark_local_mutation(&device_id);
+                }
+            }
+        }
+
+        fn begin_directory_fetch(&self) -> DirectoryFetchContext {
+            let generation = self
+                .next_fetch_generation
+                .fetch_add(1, Ordering::SeqCst)
+                .wrapping_add(1)
+                .max(1);
+            let directory = self.directory.lock().expect("directory mutex poisoned");
+            let before_ids = directory
+                .list()
+                .into_iter()
+                .map(|summary| summary.device_id)
+                .collect();
+            let local_mutations = self
+                .local_mutations
+                .lock()
+                .expect("local mutation mutex poisoned")
+                .clone();
+            DirectoryFetchContext {
+                generation,
+                before_ids,
+                local_mutations,
+            }
+        }
+
+        fn finish_directory_fetch_inner(
+            &self,
+            context: DirectoryFetchContext,
+            fetched: &[FetchedDevice],
+        ) -> (Vec<MatrixDeviceUpdate>, Vec<MatrixDeviceId>) {
+            let mut directory = self.directory.lock().expect("directory mutex poisoned");
+            let applied = self.applied_fetch_generation.load(Ordering::SeqCst);
+            if applied != 0 && context.generation <= applied {
+                tracing::debug!(
+                    fetch_generation = context.generation,
+                    applied_fetch_generation = applied,
+                    "discarding older device directory fetch result"
+                );
+                return (Vec::new(), Vec::new());
+            }
+            let current_local_mutations = self
+                .local_mutations
+                .lock()
+                .expect("local mutation mutex poisoned")
+                .clone();
+            let (updates, missing, own_key) = revalidate_directory_with_fetch_preserving_local(
+                &mut directory,
+                &self.own_device,
+                &context.before_ids,
+                &context.local_mutations,
+                &current_local_mutations,
+                fetched,
+            );
+            // Clearing the cache when the own device is absent or has no key
+            // prevents a removed device key from remaining live.
+            *self.own_key.lock().expect("own key mutex poisoned") = own_key;
+            self.applied_fetch_generation
+                .store(context.generation, Ordering::SeqCst);
+            (updates, missing)
+        }
+
+        #[cfg(test)]
+        fn finish_directory_fetch(
+            &self,
+            context: DirectoryFetchContext,
+            fetched: &[FetchedDevice],
+        ) -> Result<(Vec<MatrixDeviceUpdate>, Vec<MatrixDeviceId>), SdkError> {
+            Ok(self.finish_directory_fetch_inner(context, fetched))
         }
 
         async fn refresh_directory(
             &self,
         ) -> Result<(Vec<MatrixDeviceUpdate>, Vec<MatrixDeviceId>), SdkError> {
+            let context = self.begin_directory_fetch();
             let fetched = self.sdk.fetch_device_directory(&self.own_user).await?;
-            let mut directory = self.directory.lock().expect("directory mutex poisoned");
-            let (updates, missing, own_key) =
-                revalidate_directory_with_fetch(&mut directory, &self.own_device, &fetched);
-            if let Some(key) = own_key {
-                *self.own_key.lock().expect("own key mutex poisoned") = Some(key);
-            }
-            Ok((updates, missing))
+            Ok(self.finish_directory_fetch_inner(context, &fetched))
         }
     }
 
+    #[cfg(test)]
     fn revalidate_directory_with_fetch(
         directory: &mut DeviceDirectory,
         own_device: &MatrixDeviceId,
+        fetched: &[FetchedDevice],
+    ) -> (
+        Vec<MatrixDeviceUpdate>,
+        Vec<MatrixDeviceId>,
+        Option<DeviceKey>,
+    ) {
+        let before_ids: Vec<MatrixDeviceId> = directory
+            .list()
+            .into_iter()
+            .map(|summary| summary.device_id)
+            .collect();
+        revalidate_directory_with_fetch_known_before(directory, own_device, &before_ids, fetched)
+    }
+
+    #[cfg(test)]
+    fn revalidate_directory_with_fetch_known_before(
+        directory: &mut DeviceDirectory,
+        own_device: &MatrixDeviceId,
+        before_ids: &[MatrixDeviceId],
         fetched: &[FetchedDevice],
     ) -> (
         Vec<MatrixDeviceUpdate>,
@@ -1316,8 +1460,16 @@ mod production {
         let mut own_key = None;
         for device in fetched {
             seen.insert(device.device_id.clone());
-            if &device.device_id == own_device {
+            let already_revoked = directory
+                .get(&device.device_id)
+                .is_some_and(|record| record.session_revoked);
+            if &device.device_id == own_device && !already_revoked {
                 own_key = device.key.clone();
+            }
+            if already_revoked {
+                // Revocation is sticky; a stale directory snapshot must not
+                // restore a revoked device session or its trust state.
+                continue;
             }
             updates.push(directory.update_device(
                 device.device_id.clone(),
@@ -1327,18 +1479,88 @@ mod production {
                 device.cross_signed_by_owner,
             ));
         }
-        let before: Vec<MatrixDeviceId> = directory
-            .list()
-            .into_iter()
-            .map(|summary| summary.device_id)
-            .collect();
         let mut missing = Vec::new();
-        for device_id in before {
-            if !seen.contains(&device_id) {
-                if let Ok(update) = directory.revoke_matrix_session(&device_id) {
-                    updates.push(update);
-                }
-                missing.push(device_id);
+        for device_id in before_ids {
+            if seen.contains(device_id) {
+                continue;
+            }
+            let already_revoked = directory
+                .get(device_id)
+                .is_some_and(|record| record.session_revoked);
+            if let Ok(update) = directory.revoke_matrix_session(device_id)
+                && !already_revoked
+            {
+                updates.push(update);
+            }
+            if !already_revoked {
+                missing.push(device_id.clone());
+            }
+        }
+        (updates, missing, own_key)
+    }
+
+    fn revalidate_directory_with_fetch_preserving_local(
+        directory: &mut DeviceDirectory,
+        own_device: &MatrixDeviceId,
+        before_ids: &[MatrixDeviceId],
+        before_local_mutations: &BTreeMap<MatrixDeviceId, u64>,
+        current_local_mutations: &BTreeMap<MatrixDeviceId, u64>,
+        fetched: &[FetchedDevice],
+    ) -> (
+        Vec<MatrixDeviceUpdate>,
+        Vec<MatrixDeviceId>,
+        Option<DeviceKey>,
+    ) {
+        let mut seen = BTreeSet::new();
+        let mut updates = Vec::with_capacity(fetched.len());
+        let mut own_key = None;
+        for device in fetched {
+            seen.insert(device.device_id.clone());
+            let already_revoked = directory
+                .get(&device.device_id)
+                .is_some_and(|record| record.session_revoked);
+            if &device.device_id == own_device && !already_revoked {
+                own_key = device.key.clone();
+            }
+            if already_revoked {
+                continue;
+            }
+            let locally_changed = before_local_mutations.get(&device.device_id)
+                != current_local_mutations.get(&device.device_id);
+            let update = if locally_changed {
+                directory.update_device_preserving_local_trust(
+                    device.device_id.clone(),
+                    device.label.clone(),
+                    device.key.clone(),
+                    device.verified,
+                    device.cross_signed_by_owner,
+                )
+            } else {
+                directory.update_device(
+                    device.device_id.clone(),
+                    device.label.clone(),
+                    device.key.clone(),
+                    device.verified,
+                    device.cross_signed_by_owner,
+                )
+            };
+            updates.push(update);
+        }
+        let mut missing = Vec::new();
+        for device_id in before_ids {
+            if seen.contains(device_id) {
+                continue;
+            }
+            let already_revoked = directory
+                .get(device_id)
+                .is_some_and(|record| record.session_revoked);
+            if let Ok(update) = directory.revoke_matrix_session(device_id)
+                && !already_revoked
+            {
+                updates.push(update);
+            }
+            if !already_revoked {
+                missing.push(device_id.clone());
             }
         }
         (updates, missing, own_key)
@@ -1408,7 +1630,11 @@ mod production {
         }
     }
 
-    fn apply_approvals_to_directory(directory: &mut DeviceDirectory, approvals: &ApprovalState) {
+    fn apply_approvals_to_directory(
+        directory: &mut DeviceDirectory,
+        approvals: &ApprovalState,
+    ) -> BTreeSet<String> {
+        let mut changed = BTreeSet::new();
         let approved_ids: BTreeMap<&str, &str> = approvals
             .approved_devices
             .iter()
@@ -1434,21 +1660,72 @@ mod production {
                 if key.short_fingerprint() != expected {
                     continue;
                 }
-                if !record.approval.is_approved() {
-                    let _ = directory.trust_device(&device_id, &key, now);
+                if !record.approval.is_approved()
+                    && directory.trust_device(&device_id, &key, now).is_ok()
+                {
+                    changed.insert(device_id.as_str().to_owned());
                 }
             } else if directory
                 .get(&device_id)
                 .is_some_and(|record| record.approval.is_approved())
+                && matches!(directory.revoke_trust(&device_id), Ok(true))
             {
-                let _ = directory.revoke_trust(&device_id);
+                changed.insert(device_id.as_str().to_owned());
             }
         }
+        changed
+    }
+
+    fn validate_verification_binding_fields(
+        expected_generation: super::SessionGeneration,
+        current_generation: Option<super::SessionGeneration>,
+        directory: Option<&DeviceDirectory>,
+        device: &str,
+        expected_key_fingerprint: Option<&str>,
+    ) -> Result<(), EngineError> {
+        if current_generation != Some(expected_generation) {
+            return Err(EngineError::LoginRequired(
+                "Matrix session changed while SAS verification was active; verify again".into(),
+            ));
+        }
+        let directory = directory.ok_or_else(|| {
+            EngineError::LoginRequired(
+                "Matrix session ended while SAS verification was active".into(),
+            )
+        })?;
+        let expected = expected_key_fingerprint.ok_or_else(|| {
+            EngineError::TrustRequired(
+                "target device key was unavailable when SAS verification started".into(),
+            )
+        })?;
+        let device_id = MatrixDeviceId::parse(device)
+            .map_err(|err| EngineError::InvalidRequest(format!("invalid device id: {err}")))?;
+        let record = directory.get(&device_id).ok_or_else(|| {
+            EngineError::TrustRequired(
+                "target device is no longer known during SAS verification".into(),
+            )
+        })?;
+        if record.session_revoked {
+            return Err(EngineError::TrustRequired(
+                "device session was revoked during SAS verification".into(),
+            ));
+        }
+        let key = record.key.as_ref().ok_or_else(|| {
+            EngineError::TrustRequired("target device has no key during SAS verification".into())
+        })?;
+        if key.short_fingerprint() != expected {
+            return Err(EngineError::TrustRequired(
+                "device key changed during verification; verification cannot restore trust".into(),
+            ));
+        }
+        Ok(())
     }
 
     struct ProductionSyncSource {
         live: Arc<LiveShared>,
         approvals: Arc<StdMutex<ApprovalState>>,
+        approval_directory: Arc<Mutex<()>>,
+        auth_refresh: Arc<StdMutex<Option<super::AuthRefreshCallback>>>,
     }
 
     fn fail_closed_device_updates(_error: SdkError) -> SyncFailure {
@@ -1492,6 +1769,49 @@ mod production {
         }
     }
 
+    async fn refresh_live_credentials(
+        live: &Arc<LiveShared>,
+        auth_refresh: &Arc<StdMutex<Option<super::AuthRefreshCallback>>>,
+        now_ms: u64,
+    ) -> Result<(), EngineError> {
+        let callback = auth_refresh
+            .lock()
+            .expect("auth refresh callback mutex poisoned")
+            .clone();
+        if let Some(callback) = callback {
+            return callback().await;
+        }
+        // Backends constructed directly without an engine still refresh the
+        // SDK client's in-memory tokens once before retrying.
+        match live
+            .sdk
+            .refresh_oauth_session_async(now_ms)
+            .await
+            .map_err(|err| EngineError::Backend(err.to_string()))?
+        {
+            Ok(_) => Ok(()),
+            Err(RefreshClass::Terminal(reason)) => Err(EngineError::LoginRequired(format!(
+                "Matrix session refresh rejected: {reason}; run mxcat login"
+            ))),
+            Err(RefreshClass::Transient(reason)) => Err(EngineError::Network(format!(
+                "Matrix session refresh failed: {reason}"
+            ))),
+        }
+    }
+
+    fn map_auth_refresh_failure(error: EngineError) -> SyncFailure {
+        match error {
+            EngineError::LoginRequired(_)
+            | EngineError::LoginAccountMismatch(_)
+            | EngineError::Storage(_) => {
+                SyncFailure::Terminal("matrix authentication required".to_owned())
+            }
+            other => {
+                SyncFailure::Transient(format!("matrix authentication refresh failed: {other}"))
+            }
+        }
+    }
+
     impl FilteredSyncSource for ProductionSyncSource {
         fn start<'a>(&'a self) -> SyncFuture<'a, SyncSubscriptions> {
             Box::pin(async move {
@@ -1528,11 +1848,27 @@ mod production {
             plan: &'a SyncSettingsPlan,
         ) -> SyncFuture<'a, AllowedSyncSummary> {
             Box::pin(async move {
-                self.live
-                    .sdk
-                    .sync_once_with_plan(plan)
-                    .await
-                    .map_err(map_sync_sdk_failure)
+                match self.live.sdk.sync_once_with_plan(plan).await {
+                    Ok(summary) => Ok(summary),
+                    Err(SdkError::AuthenticationRequired) => {
+                        // The live access token was rejected before its modeled
+                        // expiry. Trigger the engine's single-owner refresh and
+                        // retry this sync once with the rotated token.
+                        refresh_live_credentials(
+                            &self.live,
+                            &self.auth_refresh,
+                            crate::engine::proto::now_ms(),
+                        )
+                        .await
+                        .map_err(map_auth_refresh_failure)?;
+                        self.live
+                            .sdk
+                            .sync_once_with_plan(plan)
+                            .await
+                            .map_err(map_sync_sdk_failure)
+                    }
+                    Err(error) => Err(map_sync_sdk_failure(error)),
+                }
             })
         }
 
@@ -1541,26 +1877,51 @@ mod production {
                 // Unreachable/unknown directory state fails closed: a failed SDK
                 // device query is returned as a typed SyncFailure and the sync
                 // loop stops admissions until a later revalidation succeeds.
-                let (updates, missing) = self
-                    .live
-                    .refresh_directory()
-                    .await
-                    .map_err(map_sync_sdk_failure)?;
-                let directory = self.live.directory_snapshot();
-                let (approvals, approval_revoked, approval_changed) = {
-                    let mut guard = self.approvals.lock().expect("approvals mutex poisoned");
-                    let (revoked, changed) =
-                        reconcile_approvals_with_directory(&mut guard, &directory);
-                    (guard.clone(), revoked, changed)
+                let (updates, missing) = match self.live.refresh_directory().await {
+                    Ok(result) => result,
+                    Err(SdkError::AuthenticationRequired) => {
+                        refresh_live_credentials(
+                            &self.live,
+                            &self.auth_refresh,
+                            crate::engine::proto::now_ms(),
+                        )
+                        .await
+                        .map_err(map_auth_refresh_failure)?;
+                        self.live
+                            .refresh_directory()
+                            .await
+                            .map_err(map_sync_sdk_failure)?
+                    }
+                    Err(error) => return Err(map_sync_sdk_failure(error)),
                 };
-                self.live.apply_approvals(&approvals);
-                Ok(trust_refresh_from_revalidation(
-                    updates,
-                    missing,
-                    approval_revoked,
-                    approval_changed,
-                ))
+                self.apply_trust_refresh(updates, missing).await
             })
+        }
+    }
+
+    impl ProductionSyncSource {
+        /// Reconcile the current approval snapshot and apply it to the live
+        /// directory under one common serialization lock so a stale refresh
+        /// snapshot cannot overwrite a concurrent approval revocation/grant.
+        async fn apply_trust_refresh(
+            &self,
+            updates: Vec<MatrixDeviceUpdate>,
+            missing: Vec<MatrixDeviceId>,
+        ) -> Result<TrustRefresh, SyncFailure> {
+            let _approval_guard = self.approval_directory.lock().await;
+            let directory = self.live.directory_snapshot();
+            let (approvals, approval_revoked, approval_changed) = {
+                let mut guard = self.approvals.lock().expect("approvals mutex poisoned");
+                let (revoked, changed) = reconcile_approvals_with_directory(&mut guard, &directory);
+                (guard.clone(), revoked, changed)
+            };
+            self.live.apply_approvals(&approvals);
+            Ok(trust_refresh_from_revalidation(
+                updates,
+                missing,
+                approval_revoked,
+                approval_changed,
+            ))
         }
     }
 
@@ -1587,12 +1948,16 @@ mod production {
 
     struct ActiveProductionVerification {
         device: String,
+        key_fingerprint: Option<String>,
+        generation: super::SessionGeneration,
         handle: Arc<Mutex<SdkVerification>>,
     }
 
     pub struct ProductionInner {
         live: StdMutex<Option<Arc<LiveShared>>>,
         approvals: Arc<StdMutex<ApprovalState>>,
+        approval_directory: Arc<Mutex<()>>,
+        auth_refresh: Arc<StdMutex<Option<super::AuthRefreshCallback>>>,
         login_store: Mutex<Option<LoginStoreConfig>>,
         pending_login: Mutex<Option<ProductionPendingLogin>>,
         /// Serializes backend login start and poll transitions without taking
@@ -1630,6 +1995,8 @@ mod production {
             Self {
                 live: StdMutex::new(None),
                 approvals: Arc::new(StdMutex::new(ApprovalState::empty())),
+                approval_directory: Arc::new(Mutex::new(())),
+                auth_refresh: Arc::new(StdMutex::new(None)),
                 login_store: Mutex::new(None),
                 pending_login: Mutex::new(None),
                 login_op_lock: Mutex::new(()),
@@ -1645,6 +2012,13 @@ mod production {
                 #[cfg(test)]
                 install_failure_cleanups: AtomicU64::new(0),
             }
+        }
+
+        pub fn set_auth_refresh_callback(&self, callback: super::AuthRefreshCallback) {
+            *self
+                .auth_refresh
+                .lock()
+                .expect("auth refresh callback mutex poisoned") = Some(callback);
         }
 
         pub fn set_login_store(&mut self, state_dir: PathBuf, passphrase: String) {
@@ -1689,6 +2063,38 @@ mod production {
                 handle.shutdown().await;
             }
             *self.inbound_rx.lock().await = None;
+        }
+
+        fn take_verifications(
+            &self,
+            generation: Option<super::SessionGeneration>,
+        ) -> Vec<(String, Arc<Mutex<SdkVerification>>)> {
+            let mut map = self
+                .verifications
+                .lock()
+                .expect("verifications mutex poisoned");
+            let ids: Vec<String> = map
+                .iter()
+                .filter(|(_, entry)| generation.is_none_or(|value| entry.generation == value))
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| map.remove(&id).map(|entry| (id, entry.handle)))
+                .collect()
+        }
+
+        async fn cancel_verifications(&self, generation: Option<super::SessionGeneration>) {
+            for (verification_id, handle) in self.take_verifications(generation) {
+                let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                    let mut verification = handle.lock().await;
+                    let _ = verification.cancel().await;
+                })
+                .await;
+                tracing::debug!(
+                    verification_id = %verification_id,
+                    "cancelled active Matrix verification during lifecycle change"
+                );
+            }
         }
 
         async fn cancel_pending_login(&self) {
@@ -1747,9 +2153,10 @@ mod production {
                     .expect("live mutex poisoned")
                     .as_ref()
                     .map(|live| live.generation);
-                if let Some(current) = current
-                    && expected != Some(current)
-                {
+                // Compare Option values directly so a logout that removed the
+                // previous session (current == None) conflicts with an
+                // expected installed generation instead of being accepted.
+                if previous_generation_conflicts(expected, current) {
                     return Err(EngineError::Busy(
                         "Matrix session changed during restore; retry".into(),
                     ));
@@ -1783,28 +2190,49 @@ mod production {
                 .refresh_directory()
                 .await
                 .map_err(|error| EngineError::Backend(error.to_string()))?;
-            {
-                let approvals = self
-                    .approvals
-                    .lock()
-                    .expect("approvals mutex poisoned")
-                    .clone();
-                live.apply_approvals(&approvals);
-            }
             let own_key = live.own_key.lock().expect("own key mutex poisoned").clone();
             let identity = OwnIdentity {
                 user_id: own_user.as_str().to_owned(),
                 device_id: own_device.as_str().to_owned(),
                 device_key: own_key.as_ref().map(|key| key.as_str().to_owned()),
             };
+            let previous_generation = self
+                .live
+                .lock()
+                .expect("live mutex poisoned")
+                .as_ref()
+                .map(|current| current.generation);
             self.stop_sync().await;
-            self.privacy_poisoned.store(false, Ordering::SeqCst);
-            *self.live.lock().expect("live mutex poisoned") = Some(live.clone());
+            self.cancel_verifications(None).await;
             let (tx, rx) = mpsc::channel(64);
-            *self.inbound_rx.lock().await = Some(rx);
+            {
+                // Hold the common approval/directory serialization across
+                // snapshotting approvals, applying them to the new directory
+                // and publishing the live session so a concurrent
+                // sync_approvals cannot target the old session and leave the
+                // new directory with an older approval snapshot.
+                let _approval_guard = self.approval_directory.lock().await;
+                let approvals = self
+                    .approvals
+                    .lock()
+                    .expect("approvals mutex poisoned")
+                    .clone();
+                live.apply_approvals(&approvals);
+                self.privacy_poisoned.store(false, Ordering::SeqCst);
+                *self.live.lock().expect("live mutex poisoned") = Some(live.clone());
+                *self.inbound_rx.lock().await = Some(rx);
+            }
+            if let Some(previous_generation) = previous_generation {
+                // Cancel any verification that raced the install while still
+                // bound to the previous live generation; never touch flows
+                // started on the newly published generation.
+                self.cancel_verifications(Some(previous_generation)).await;
+            }
             let source: Arc<dyn FilteredSyncSource> = Arc::new(ProductionSyncSource {
                 live,
                 approvals: self.approvals.clone(),
+                approval_directory: self.approval_directory.clone(),
+                auth_refresh: self.auth_refresh.clone(),
             });
             let handle =
                 spawn_filtered_sync(source, tx, CancellationToken::new(), SyncTiming::default());
@@ -2294,32 +2722,10 @@ mod production {
                             .into(),
                     )));
                 }
-                let restore_error = |sdk_error: SdkError,
-                                     rotated: Option<MatrixCredentials>|
-                 -> RestoreFailure {
-                    let error = match sdk_error {
-                        SdkError::AccountMismatch
-                        | SdkError::NotLoggedIn
-                        | SdkError::HomeserverMismatch
-                        | SdkError::SessionAlreadyRestored
-                        | SdkError::MalformedSession
-                        | SdkError::RefreshTerminal => EngineError::LoginRequired(
-                            "stored Matrix session cannot be restored; run mxcat login".into(),
-                        ),
-                        SdkError::PrivacyPoisonedStore => EngineError::BackendUnavailable(
-                            "privacy policy violation poisoned the SDK store; discard the profile state and log in with a fresh store"
-                                .into(),
-                        ),
-                        other => EngineError::Backend(other.to_string()),
+                let restore_error =
+                    |sdk_error: SdkError, rotated: Option<MatrixCredentials>| -> RestoreFailure {
+                        restore_failure_from_sdk_error(sdk_error, rotated, &stored, request.now_ms)
                     };
-                    let refreshed_credentials = rotated.and_then(|credentials| {
-                        validated_refreshed_stored(&stored, credentials, request.now_ms)
-                    });
-                    RestoreFailure {
-                        error,
-                        refreshed_credentials,
-                    }
-                };
                 let mut refreshed_credentials = None;
                 let refreshed = match sdk
                     .restore_oauth_session(&matrix_credentials, request.now_ms)
@@ -2348,14 +2754,13 @@ mod production {
                     .confirm_identity(Some(&expected_user), Some(&expected_device))
                     .await
                 {
-                    let keep_rotated = !matches!(error, SdkError::AccountMismatch);
+                    // Reuse restore-error classification so a second identity
+                    // authentication failure is LoginRequired instead of a
+                    // generic backend error, while preserving any rotated
+                    // credentials captured and validated before this step.
                     return Err(RestoreFailure {
-                        error: EngineError::Backend(error.to_string()),
-                        refreshed_credentials: if keep_rotated {
-                            refreshed_credentials
-                        } else {
-                            None
-                        },
+                        error: classify_restore_sdk_error(error),
+                        refreshed_credentials: refreshed_credentials.take(),
                     });
                 }
                 let session = match self
@@ -2419,15 +2824,18 @@ mod production {
                                 .is_some_and(|current| current.generation == live.generation);
                             if current_matches {
                                 self.stop_sync().await;
-                                let mut slot = self.live.lock().expect("live mutex poisoned");
-                                if slot
-                                    .as_ref()
-                                    .is_some_and(|current| current.generation == live.generation)
-                                {
-                                    slot.take()
-                                } else {
-                                    None
-                                }
+                                let removed = {
+                                    let mut slot = self.live.lock().expect("live mutex poisoned");
+                                    if slot.as_ref().is_some_and(|current| {
+                                        current.generation == live.generation
+                                    }) {
+                                        slot.take()
+                                    } else {
+                                        None
+                                    }
+                                };
+                                self.cancel_verifications(Some(live.generation)).await;
+                                removed
                             } else {
                                 None
                             }
@@ -2447,11 +2855,23 @@ mod production {
         pub fn list_devices<'a>(&'a self) -> BackendFuture<'a, Vec<DirectoryDevice>> {
             Box::pin(async move {
                 let live = self.ensure_live()?;
-                let (_, _) = live
-                    .refresh_directory()
-                    .await
-                    .map_err(|err| EngineError::Backend(err.to_string()))?;
+                let _ = match live.refresh_directory().await {
+                    Ok(result) => result,
+                    Err(SdkError::AuthenticationRequired) => {
+                        refresh_live_credentials(
+                            &live,
+                            &self.auth_refresh,
+                            crate::engine::proto::now_ms(),
+                        )
+                        .await?;
+                        live.refresh_directory()
+                            .await
+                            .map_err(|err| EngineError::Backend(err.to_string()))?
+                    }
+                    Err(err) => return Err(EngineError::Backend(err.to_string())),
+                };
                 {
+                    let _approval_guard = self.approval_directory.lock().await;
                     let approvals = self
                         .approvals
                         .lock()
@@ -2488,8 +2908,9 @@ mod production {
                 let live = {
                     let _guard = self.install_lock.lock().await;
                     self.stop_sync().await;
-                    let mut slot = self.live.lock().expect("live mutex poisoned");
-                    slot.take()
+                    let live = self.live.lock().expect("live mutex poisoned").take();
+                    self.cancel_verifications(None).await;
+                    live
                 };
                 let Some(live) = live else {
                     return Err(EngineError::BackendUnavailable(
@@ -2524,8 +2945,9 @@ mod production {
                         return Ok(false);
                     }
                     self.stop_sync().await;
-                    let mut slot = self.live.lock().expect("live mutex poisoned");
-                    slot.take()
+                    let live = self.live.lock().expect("live mutex poisoned").take();
+                    self.cancel_verifications(Some(expected.generation)).await;
+                    live
                 };
                 let Some(live) = live else {
                     return Ok(false);
@@ -2718,14 +3140,59 @@ mod production {
             })
         }
 
+        async fn deliver_control_event(
+            &self,
+            control: super::super::sync::SyncControl,
+        ) -> Result<InboundEvent, EngineError> {
+            if matches!(control, super::super::sync::SyncControl::PrivacyPoisoned(_)) {
+                self.privacy_poisoned.store(true, Ordering::SeqCst);
+                if let Some(live) = self.live_snapshot()
+                    && let Err(error) = live.sdk.mark_store_poisoned()
+                {
+                    tracing::error!(
+                        %error,
+                        "failed to persist privacy poison marker; failing closed"
+                    );
+                    return Err(EngineError::PoisonPersistence(error.to_string()));
+                }
+            }
+            Ok(InboundEvent::Sync(control))
+        }
+
         pub fn next_inbound<'a>(&'a self) -> BackendFuture<'a, Option<InboundEvent>> {
             Box::pin(async move {
-                if self.privacy_poisoned.load(Ordering::SeqCst)
+                let poisoned = self.privacy_poisoned.load(Ordering::SeqCst)
                     || self
                         .live_snapshot()
-                        .is_some_and(|live| live.sdk.is_store_poisoned())
-                {
+                        .is_some_and(|live| live.sdk.is_store_poisoned());
+                if poisoned {
                     self.privacy_poisoned.store(true, Ordering::SeqCst);
+                    // A concurrent operation can set the poison flag after the
+                    // sync loop queued its typed control event. Drain queued
+                    // control events (dropping any queued inbound payloads)
+                    // before returning the suppressed BackendUnavailable so the
+                    // actor still observes PrivacyPoisoned and stops admissions.
+                    let queued_control = {
+                        let mut rx_guard = self.inbound_rx.lock().await;
+                        let mut found = None;
+                        if let Some(rx) = rx_guard.as_mut() {
+                            loop {
+                                match rx.try_recv() {
+                                    Ok(SyncLoopEvent::Control(control)) => {
+                                        found = Some(control);
+                                        break;
+                                    }
+                                    Ok(SyncLoopEvent::Inbound(_)) => continue,
+                                    Err(mpsc::error::TryRecvError::Empty)
+                                    | Err(mpsc::error::TryRecvError::Disconnected) => break,
+                                }
+                            }
+                        }
+                        found
+                    };
+                    if let Some(control) = queued_control {
+                        return self.deliver_control_event(control).await.map(Some);
+                    }
                     return Err(EngineError::BackendUnavailable(
                         "privacy policy violation poisoned the live sync session; logout and login with a fresh store"
                             .into(),
@@ -2746,22 +3213,7 @@ mod production {
                     };
                     match loop_event {
                         SyncLoopEvent::Control(control) => {
-                            if matches!(
-                                control,
-                                super::super::sync::SyncControl::PrivacyPoisoned(_)
-                            ) {
-                                self.privacy_poisoned.store(true, Ordering::SeqCst);
-                                if let Some(live) = self.live_snapshot()
-                                    && let Err(error) = live.sdk.mark_store_poisoned()
-                                {
-                                    tracing::error!(
-                                        %error,
-                                        "failed to persist privacy poison marker; failing closed"
-                                    );
-                                    return Err(EngineError::PoisonPersistence(error.to_string()));
-                                }
-                            }
-                            return Ok(Some(InboundEvent::Sync(control)));
+                            return self.deliver_control_event(control).await.map(Some);
                         }
                         SyncLoopEvent::Inbound(event) => {
                             let event_type = event.event_type.clone();
@@ -2877,14 +3329,38 @@ mod production {
             })
         }
 
+        async fn fetch_turn_wire_with_refresh(
+            &self,
+            live: &Arc<LiveShared>,
+        ) -> Result<mxcat_matrix::turn::TurnServerWire, EngineError> {
+            match live.sdk.fetch_turn_server().await {
+                Ok(wire) => Ok(wire),
+                Err(TurnError::AuthenticationRequired) => {
+                    refresh_live_credentials(
+                        live,
+                        &self.auth_refresh,
+                        crate::engine::proto::now_ms(),
+                    )
+                    .await?;
+                    live.sdk
+                        .fetch_turn_server()
+                        .await
+                        .map_err(|error| match error {
+                            TurnError::AuthenticationRequired => EngineError::LoginRequired(
+                                "Matrix authentication is required to fetch TURN credentials"
+                                    .into(),
+                            ),
+                            other => EngineError::Backend(other.to_string()),
+                        })
+                }
+                Err(error) => Err(EngineError::Backend(error.to_string())),
+            }
+        }
+
         pub fn turn_credentials<'a>(&'a self) -> BackendFuture<'a, mxcat_rtc::TurnCredentials> {
             Box::pin(async move {
                 let live = self.ensure_live()?;
-                let wire = live
-                    .sdk
-                    .fetch_turn_server()
-                    .await
-                    .map_err(|err| EngineError::Backend(err.to_string()))?;
+                let wire = self.fetch_turn_wire_with_refresh(&live).await?;
                 let credentials = MatrixTurnCredentials::from_wire(wire)
                     .map_err(|err| EngineError::Backend(err.to_string()))?;
                 let uris: Vec<String> = credentials
@@ -2904,11 +3380,7 @@ mod production {
         pub fn turn_lease<'a>(&'a self, now_ms: u64) -> BackendFuture<'a, TurnCredentialsLease> {
             Box::pin(async move {
                 let live = self.ensure_live()?;
-                let wire = live
-                    .sdk
-                    .fetch_turn_server()
-                    .await
-                    .map_err(|err| EngineError::Backend(err.to_string()))?;
+                let wire = self.fetch_turn_wire_with_refresh(&live).await?;
                 let lease = mxcat_matrix::turn::TurnLease::from_wire(wire, now_ms)
                     .map_err(|err| EngineError::Backend(err.to_string()))?;
                 let credentials = lease.credentials();
@@ -2934,6 +3406,10 @@ mod production {
 
         pub fn sync_approvals<'a>(&'a self, approvals: &'a ApprovalState) -> BackendFuture<'a, ()> {
             Box::pin(async move {
+                // Hold the common approval/directory serialization across the
+                // approval snapshot update and directory application so a
+                // trust refresh cannot apply an older snapshot afterward.
+                let _approval_guard = self.approval_directory.lock().await;
                 *self.approvals.lock().expect("approvals mutex poisoned") = approvals.clone();
                 if let Some(live) = self.live_snapshot() {
                     live.apply_approvals(approvals);
@@ -2970,6 +3446,8 @@ mod production {
             map.get(verification_id)
                 .map(|entry| ActiveProductionVerification {
                     device: entry.device.clone(),
+                    key_fingerprint: entry.key_fingerprint.clone(),
+                    generation: entry.generation,
                     handle: entry.handle.clone(),
                 })
                 .ok_or_else(|| EngineError::NotFound("verification flow is not active".into()))
@@ -2982,6 +3460,36 @@ mod production {
                 .remove(verification_id);
         }
 
+        async fn remove_and_cancel_verification(&self, verification_id: &str) {
+            let entry = self
+                .verifications
+                .lock()
+                .expect("verifications mutex poisoned")
+                .remove(verification_id);
+            if let Some(entry) = entry {
+                let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                    let mut verification = entry.handle.lock().await;
+                    let _ = verification.cancel().await;
+                })
+                .await;
+            }
+        }
+
+        fn validate_verification_binding(
+            &self,
+            entry: &ActiveProductionVerification,
+        ) -> Result<(), EngineError> {
+            let live = self.live_snapshot();
+            let directory = live.as_ref().map(|live| live.directory_snapshot());
+            validate_verification_binding_fields(
+                entry.generation,
+                live.as_ref().map(|live| live.generation),
+                directory.as_ref(),
+                &entry.device,
+                entry.key_fingerprint.as_deref(),
+            )
+        }
+
         pub fn verification_start<'a>(
             &'a self,
             device: String,
@@ -2991,6 +3499,10 @@ mod production {
                 let device_id = MatrixDeviceId::parse(&device).map_err(|err| {
                     EngineError::InvalidRequest(format!("invalid device id: {err}"))
                 })?;
+                let key_fingerprint = live
+                    .directory_snapshot()
+                    .get(&device_id)
+                    .and_then(|record| record.key.as_ref().map(DeviceKey::short_fingerprint));
                 let mut verification = live
                     .sdk
                     .start_device_sas_verification(&live.own_user, &device_id)
@@ -2998,16 +3510,42 @@ mod production {
                     .map_err(map_verification_error)?;
                 let flow_id = verification.flow_id();
                 let snapshot = map_matrix_verification(&device, verification.snapshot());
+                let entry = ActiveProductionVerification {
+                    device,
+                    key_fingerprint,
+                    generation: live.generation,
+                    handle: Arc::new(Mutex::new(verification)),
+                };
+                let live_is_current = |inner: &ProductionInner| {
+                    inner
+                        .live
+                        .lock()
+                        .expect("live mutex poisoned")
+                        .as_ref()
+                        .is_some_and(|current| current.generation == live.generation)
+                };
+                if !live_is_current(self) {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                        let mut verification = entry.handle.lock().await;
+                        let _ = verification.cancel().await;
+                    })
+                    .await;
+                    return Err(EngineError::LoginRequired(
+                        "Matrix session changed while SAS verification was starting; verify again"
+                            .into(),
+                    ));
+                }
                 self.verifications
                     .lock()
                     .expect("verifications mutex poisoned")
-                    .insert(
-                        flow_id,
-                        ActiveProductionVerification {
-                            device,
-                            handle: Arc::new(Mutex::new(verification)),
-                        },
-                    );
+                    .insert(flow_id.clone(), entry);
+                if !live_is_current(self) {
+                    self.remove_and_cancel_verification(&flow_id).await;
+                    return Err(EngineError::LoginRequired(
+                        "Matrix session changed while SAS verification was starting; verify again"
+                            .into(),
+                    ));
+                }
                 Ok(snapshot)
             })
         }
@@ -3018,10 +3556,18 @@ mod production {
         ) -> BackendFuture<'a, VerificationSnapshot> {
             Box::pin(async move {
                 let entry = self.verification_entry(&verification_id)?;
+                if let Err(error) = self.validate_verification_binding(&entry) {
+                    self.remove_and_cancel_verification(&verification_id).await;
+                    return Err(error);
+                }
                 let matrix_snapshot = {
                     let mut verification = entry.handle.lock().await;
                     verification.poll().await.map_err(map_verification_error)?
                 };
+                if let Err(error) = self.validate_verification_binding(&entry) {
+                    self.remove_and_cancel_verification(&verification_id).await;
+                    return Err(error);
+                }
                 let terminal = matrix_snapshot.is_terminal();
                 let snapshot = map_matrix_verification(&entry.device, matrix_snapshot);
                 if terminal {
@@ -3037,6 +3583,10 @@ mod production {
         ) -> BackendFuture<'a, VerificationSnapshot> {
             Box::pin(async move {
                 let entry = self.verification_entry(&verification_id)?;
+                if let Err(error) = self.validate_verification_binding(&entry) {
+                    self.remove_and_cancel_verification(&verification_id).await;
+                    return Err(error);
+                }
                 let matrix_snapshot = {
                     let mut verification = entry.handle.lock().await;
                     verification
@@ -3044,6 +3594,10 @@ mod production {
                         .await
                         .map_err(map_verification_error)?
                 };
+                if let Err(error) = self.validate_verification_binding(&entry) {
+                    self.remove_and_cancel_verification(&verification_id).await;
+                    return Err(error);
+                }
                 let terminal = matrix_snapshot.is_terminal();
                 let snapshot = map_matrix_verification(&entry.device, matrix_snapshot);
                 if terminal {
@@ -3059,6 +3613,10 @@ mod production {
         ) -> BackendFuture<'a, VerificationSnapshot> {
             Box::pin(async move {
                 let entry = self.verification_entry(&verification_id)?;
+                if let Err(error) = self.validate_verification_binding(&entry) {
+                    self.remove_and_cancel_verification(&verification_id).await;
+                    return Err(error);
+                }
                 let _guard = VerificationFlowGuard {
                     inner: self,
                     verification_id: &verification_id,
@@ -3127,9 +3685,14 @@ mod production {
                             .into(),
                     ));
                 }
-                directory
+                let result = directory
                     .mark_verified(&device_id, &key, true)
-                    .map_err(|err| EngineError::TrustRequired(err.to_string()))?;
+                    .map_err(|err| EngineError::TrustRequired(err.to_string()));
+                if result.is_ok() {
+                    live.mark_local_mutation(&device_id);
+                }
+                drop(directory);
+                result?;
                 Ok(())
             })
         }
@@ -3165,14 +3728,17 @@ mod production {
                     return Ok(());
                 }
                 self.stop_sync().await;
-                let mut live = self.live.lock().expect("live mutex poisoned");
-                if live.as_ref().is_some_and(|live| {
-                    live.generation == session.generation
-                        && live.own_user.as_str() == session.identity.user_id
-                        && live.own_device.as_str() == session.identity.device_id
-                }) {
-                    live.take();
+                {
+                    let mut live = self.live.lock().expect("live mutex poisoned");
+                    if live.as_ref().is_some_and(|live| {
+                        live.generation == session.generation
+                            && live.own_user.as_str() == session.identity.user_id
+                            && live.own_device.as_str() == session.identity.device_id
+                    }) {
+                        live.take();
+                    }
                 }
+                self.cancel_verifications(Some(session.generation)).await;
                 Ok(())
             })
         }
@@ -3183,9 +3749,7 @@ mod production {
                 self.stop_sync().await;
                 self.cancel_pending_login().await;
                 self.live.lock().expect("live mutex poisoned").take();
-                if let Ok(mut verifications) = self.verifications.lock() {
-                    verifications.clear();
-                }
+                self.cancel_verifications(None).await;
                 Ok(())
             })
         }
@@ -3440,6 +4004,39 @@ mod production {
         }
     }
 
+    fn classify_restore_sdk_error(sdk_error: SdkError) -> EngineError {
+        match sdk_error {
+            SdkError::AccountMismatch
+            | SdkError::NotLoggedIn
+            | SdkError::HomeserverMismatch
+            | SdkError::SessionAlreadyRestored
+            | SdkError::MalformedSession
+            | SdkError::RefreshTerminal => EngineError::LoginRequired(
+                "stored Matrix session cannot be restored; run mxcat login".into(),
+            ),
+            SdkError::PrivacyPoisonedStore => EngineError::BackendUnavailable(
+                "privacy policy violation poisoned the SDK store; discard the profile state and log in with a fresh store"
+                    .into(),
+            ),
+            other => EngineError::Backend(other.to_string()),
+        }
+    }
+
+    fn restore_failure_from_sdk_error(
+        sdk_error: SdkError,
+        rotated: Option<MatrixCredentials>,
+        stored: &StoredCredentials,
+        now_ms: u64,
+    ) -> RestoreFailure {
+        let error = classify_restore_sdk_error(sdk_error);
+        let refreshed_credentials =
+            rotated.and_then(|credentials| validated_refreshed_stored(stored, credentials, now_ms));
+        RestoreFailure {
+            error,
+            refreshed_credentials,
+        }
+    }
+
     fn validated_refreshed_stored(
         original: &StoredCredentials,
         credentials: MatrixCredentials,
@@ -3534,8 +4131,44 @@ mod production {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use crate::engine::sync::{SyncControl, SyncLoopEvent};
         use crate::store::{ApprovedDevice, ApproverRecord, CREDENTIALS_SCHEMA_VERSION};
+        use mxcat_matrix::privacy::PrivacyViolation;
         use mxcat_matrix::sdk::{SdkConfig, mark_store_poisoned, store_is_poisoned};
+
+        async fn offline_production_live(
+            device: &str,
+            generation: super::super::SessionGeneration,
+        ) -> (Arc<ProductionInner>, Arc<LiveShared>, std::path::PathBuf) {
+            let base = std::env::temp_dir().join(format!(
+                "mxcat-runtime-backend-test-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let state_dir = base.join("profile");
+            let server = mxcat_matrix::identity::ServerName::parse("example.org").unwrap();
+            let config = SdkConfig::new(server, &state_dir, "passphrase")
+                .unwrap()
+                .with_homeserver_override("https://matrix.example.org")
+                .unwrap();
+            let sdk = Arc::new(
+                SdkMatrix::connect(&config)
+                    .await
+                    .expect("offline sdk connect"),
+            );
+            let live = Arc::new(LiveShared::new(
+                sdk,
+                UserId::parse("@alice:example.org").unwrap(),
+                MatrixDeviceId::parse(device).unwrap(),
+                generation,
+            ));
+            let inner = Arc::new(ProductionInner::new());
+            *inner.live.lock().expect("live mutex poisoned") = Some(live.clone());
+            (inner, live, base)
+        }
 
         #[tokio::test]
         async fn poll_login_install_failure_cleans_up_sdk_and_pending_flow() {
@@ -4097,6 +4730,352 @@ mod production {
                     .get(&device_id)
                     .is_some_and(|record| record.approval.is_approved())
             );
+        }
+
+        #[tokio::test]
+        async fn queued_privacy_poison_control_is_delivered_when_flag_already_set() {
+            let (inner, live, base) = offline_production_live("DEV", 1).await;
+            let (tx, rx) = mpsc::channel(4);
+            tx.send(SyncLoopEvent::Control(SyncControl::PrivacyPoisoned(
+                PrivacyViolation::RoomContent,
+            )))
+            .await
+            .unwrap();
+            *inner.inbound_rx.lock().await = Some(rx);
+            inner.privacy_poisoned.store(true, Ordering::SeqCst);
+            let event = inner
+                .next_inbound()
+                .await
+                .expect("queued control must not be starved by poison short-circuit")
+                .expect("event present");
+            assert!(matches!(
+                event,
+                InboundEvent::Sync(SyncControl::PrivacyPoisoned(PrivacyViolation::RoomContent))
+            ));
+            assert!(live.sdk.is_store_poisoned());
+            drop(inner);
+            drop(live);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn revalidation_revokes_only_devices_known_before_the_fetch() {
+            let old = MatrixDeviceId::parse("OLD").unwrap();
+            let fresh = MatrixDeviceId::parse("FRESH").unwrap();
+            let self_id = MatrixDeviceId::parse("SELF").unwrap();
+            let key = DeviceKey::parse("curve-key-old").unwrap();
+            let fresh_key = DeviceKey::parse("curve-key-fresh").unwrap();
+            let mut directory = DeviceDirectory::new();
+            directory.update_device(old.clone(), None, Some(key), true, false);
+            directory.update_device(fresh.clone(), None, Some(fresh_key), true, false);
+            let (updates, missing, _) = revalidate_directory_with_fetch_known_before(
+                &mut directory,
+                &self_id,
+                std::slice::from_ref(&old),
+                &[],
+            );
+            assert_eq!(missing, vec![old.clone()]);
+            assert!(directory.get(&old).unwrap().session_revoked);
+            assert!(updates.iter().any(|update| {
+                update.device_id.as_ref() == Some(&old) && update.session_revoked
+            }));
+            assert!(
+                !directory.get(&fresh).unwrap().session_revoked,
+                "a device added after the fetch snapshot must not be revoked"
+            );
+            assert!(
+                updates
+                    .iter()
+                    .all(|update| update.device_id.as_ref() != Some(&fresh))
+            );
+        }
+
+        #[tokio::test]
+        async fn concurrent_directory_fetches_discard_stale_result_and_clear_own_key() {
+            let (inner, live, base) = offline_production_live("SELF", 1).await;
+            let older = live.begin_directory_fetch();
+            let newer = live.begin_directory_fetch();
+            let new_device = MatrixDeviceId::parse("NEW").unwrap();
+            let fetched_new = vec![FetchedDevice {
+                device_id: new_device.clone(),
+                label: Some("new".into()),
+                key: Some(DeviceKey::parse("curve-key-new").unwrap()),
+                verified: true,
+                cross_signed_by_owner: false,
+            }];
+            let (updates, _missing) = live
+                .finish_directory_fetch(newer, &fetched_new)
+                .expect("apply newer fetch");
+            assert!(
+                updates
+                    .iter()
+                    .any(|update| { update.device_id.as_ref() == Some(&new_device) })
+            );
+            // The older fetch is missing NEW and finishes last.
+            let (updates, missing) = live
+                .finish_directory_fetch(older, &[])
+                .expect("stale fetch discarded");
+            assert!(updates.is_empty() && missing.is_empty());
+            let directory = live.directory_snapshot();
+            let record = directory.get(&new_device).expect("newer device remains");
+            assert!(!record.session_revoked);
+            assert_eq!(record.verification, VerificationState::Verified);
+
+            *live.own_key.lock().unwrap() = Some(DeviceKey::parse("curve-key-self").unwrap());
+            let latest = live.begin_directory_fetch();
+            live.finish_directory_fetch(latest, &[])
+                .expect("empty fetch clears own key");
+            assert!(
+                live.own_key.lock().unwrap().is_none(),
+                "removed own device must clear the cached own key"
+            );
+            drop(inner);
+            drop(live);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[tokio::test]
+        async fn delayed_directory_fetch_does_not_overwrite_local_verification() {
+            let (inner, live, base) = offline_production_live("SELF", 1).await;
+            let peer = MatrixDeviceId::parse("PEER").unwrap();
+            let key = DeviceKey::parse("curve-key-peer").unwrap();
+            let fingerprint = key.short_fingerprint();
+            {
+                let mut directory = live.directory.lock().expect("directory mutex poisoned");
+                directory.update_device(peer.clone(), None, Some(key.clone()), false, false);
+            }
+            let stale_context = live.begin_directory_fetch();
+            inner
+                .mark_device_verified("PEER".to_owned(), fingerprint)
+                .await
+                .expect("local verification");
+            let stale_fetch = vec![FetchedDevice {
+                device_id: peer.clone(),
+                label: None,
+                key: Some(key.clone()),
+                verified: false,
+                cross_signed_by_owner: false,
+            }];
+            let (updates, missing) = live
+                .finish_directory_fetch(stale_context, &stale_fetch)
+                .expect("stale fetch preserved local state");
+            assert!(missing.is_empty());
+            assert!(updates.iter().all(|update| {
+                !update.key_changed
+                    && !update.verification_reset
+                    && !update.approval_removed
+                    && !update.session_revoked
+            }));
+            let directory = live.directory_snapshot();
+            assert_eq!(
+                directory.get(&peer).unwrap().verification,
+                VerificationState::Verified,
+                "stale fetch must not reset newer local verification"
+            );
+            drop(inner);
+            drop(live);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn sas_binding_rejects_key_rotation_and_session_replacement() {
+            let device = MatrixDeviceId::parse("PEER").unwrap();
+            let key = DeviceKey::parse("curve-key-peer").unwrap();
+            let fingerprint = key.short_fingerprint();
+            let mut directory = DeviceDirectory::new();
+            directory.update_device(device.clone(), None, Some(key.clone()), false, false);
+            validate_verification_binding_fields(
+                1,
+                Some(1),
+                Some(&directory),
+                "PEER",
+                Some(&fingerprint),
+            )
+            .expect("unchanged key and session match");
+            directory.update_device(
+                device.clone(),
+                None,
+                Some(DeviceKey::parse("curve-key-rotated").unwrap()),
+                false,
+                false,
+            );
+            assert!(matches!(
+                validate_verification_binding_fields(
+                    1,
+                    Some(1),
+                    Some(&directory),
+                    "PEER",
+                    Some(&fingerprint)
+                ),
+                Err(EngineError::TrustRequired(_))
+            ));
+            let mut directory = DeviceDirectory::new();
+            directory.update_device(device, None, Some(key), false, false);
+            assert!(matches!(
+                validate_verification_binding_fields(
+                    1,
+                    Some(2),
+                    Some(&directory),
+                    "PEER",
+                    Some(&fingerprint)
+                ),
+                Err(EngineError::LoginRequired(_))
+            ));
+            assert!(matches!(
+                validate_verification_binding_fields(1, None, None, "PEER", Some(&fingerprint)),
+                Err(EngineError::LoginRequired(_))
+            ));
+        }
+
+        #[test]
+        fn restore_generation_guard_conflicts_when_live_session_was_removed() {
+            assert!(previous_generation_conflicts(Some(1), None));
+            assert!(previous_generation_conflicts(None, Some(1)));
+            assert!(previous_generation_conflicts(Some(1), Some(2)));
+            assert!(!previous_generation_conflicts(Some(1), Some(1)));
+            assert!(!previous_generation_conflicts(None, None));
+        }
+
+        #[test]
+        fn restore_identity_mismatch_is_login_required_and_keeps_rotated_credentials() {
+            let stored = StoredCredentials {
+                schema_version: CREDENTIALS_SCHEMA_VERSION,
+                user_id: "@alice:example.org".to_owned(),
+                device_id: "LOCAL".to_owned(),
+                homeserver: "https://matrix.example.org".to_owned(),
+                access_token: SecretText::new("old-access".to_owned()),
+                refresh_token: Some(SecretText::new("old-refresh".to_owned())),
+                oauth_session_json: Some(SecretText::new("{\"session\":\"old\"}".to_owned())),
+                access_token_expires_at_ms: None,
+                saved_at_ms: 1,
+            };
+            let rotated = MatrixCredentials {
+                user_id: UserId::parse("@alice:example.org").unwrap(),
+                device_id: MatrixDeviceId::parse("LOCAL").unwrap(),
+                homeserver: "https://matrix.example.org".to_owned(),
+                access_token: "new-access".to_owned(),
+                refresh_token: Some("new-refresh".to_owned()),
+                oauth_session_json: Some("{\"session\":\"rotated\"}".to_owned()),
+                saved_at_ms: 2,
+            };
+            let failure = restore_failure_from_sdk_error(
+                SdkError::AccountMismatch,
+                Some(rotated),
+                &stored,
+                3,
+            );
+            assert!(matches!(failure.error, EngineError::LoginRequired(_)));
+            let refreshed = failure
+                .refreshed_credentials
+                .expect("rotated credentials preserved on identity mismatch");
+            assert_eq!(refreshed.access_token.expose(), "new-access");
+            assert_eq!(
+                refreshed.refresh_token.as_ref().map(SecretText::expose),
+                Some("new-refresh")
+            );
+        }
+
+        #[tokio::test]
+        async fn auth_refresh_callback_runs_and_refresh_errors_map_typed() {
+            let (_inner, live, base) = offline_production_live("SELF", 1).await;
+            let calls = Arc::new(AtomicU64::new(0));
+            let counter = calls.clone();
+            let callback: crate::engine::backend::AuthRefreshCallback = Arc::new(move || {
+                let counter = counter.clone();
+                Box::pin(async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+            });
+            let holder = Arc::new(StdMutex::new(Some(callback)));
+            refresh_live_credentials(&live, &holder, 1)
+                .await
+                .expect("callback refresh");
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert!(matches!(
+                map_auth_refresh_failure(EngineError::LoginRequired("revoked".into())),
+                SyncFailure::Terminal(_)
+            ));
+            assert!(matches!(
+                map_auth_refresh_failure(EngineError::Network("offline".into())),
+                SyncFailure::Transient(_)
+            ));
+            drop(live);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[tokio::test]
+        async fn concurrent_approval_revoke_and_trust_refresh_share_serialization() {
+            let (inner, live, base) = offline_production_live("SELF", 1).await;
+            let peer = MatrixDeviceId::parse("PEER").unwrap();
+            let key = DeviceKey::parse("curve-key-peer").unwrap();
+            let fingerprint = key.short_fingerprint();
+            {
+                let mut directory = live.directory.lock().expect("directory mutex poisoned");
+                directory.update_device(peer.clone(), None, Some(key.clone()), true, false);
+                directory
+                    .mark_verified(&peer, &key, true)
+                    .expect("verify peer");
+            }
+            let approved = ApprovalState {
+                schema_version: 1,
+                approved_devices: vec![ApprovedDevice {
+                    device_id: "PEER".into(),
+                    key_fingerprint: fingerprint,
+                    delegated_by: None,
+                    approved_at_ms: 1,
+                }],
+                approvers: Vec::new(),
+            };
+            inner
+                .sync_approvals(&approved)
+                .await
+                .expect("initial approval");
+            assert!(
+                live.directory_snapshot()
+                    .get(&peer)
+                    .is_some_and(|record| record.approval.is_approved())
+            );
+            let source = ProductionSyncSource {
+                live: live.clone(),
+                approvals: inner.approvals.clone(),
+                approval_directory: inner.approval_directory.clone(),
+                auth_refresh: inner.auth_refresh.clone(),
+            };
+            let guard = inner.approval_directory.lock().await;
+            let sync_inner = inner.clone();
+            let sync_task = tokio::spawn(async move {
+                sync_inner
+                    .sync_approvals(&ApprovalState::empty())
+                    .await
+                    .expect("revoke approvals");
+            });
+            let refresh_task = tokio::spawn(async move {
+                source
+                    .apply_trust_refresh(Vec::new(), Vec::new())
+                    .await
+                    .expect("trust refresh applies approvals")
+            });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(
+                live.directory_snapshot()
+                    .get(&peer)
+                    .is_some_and(|record| record.approval.is_approved()),
+                "both approval paths must wait for the shared serialization lock"
+            );
+            drop(guard);
+            sync_task.await.expect("sync task join");
+            refresh_task.await.expect("refresh task join");
+            assert!(
+                !live
+                    .directory_snapshot()
+                    .get(&peer)
+                    .is_some_and(|record| record.approval.is_approved()),
+                "concurrent trust refresh must not re-approve a revoked device"
+            );
+            drop(inner);
+            drop(live);
+            let _ = std::fs::remove_dir_all(&base);
         }
     }
 }

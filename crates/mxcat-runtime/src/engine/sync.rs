@@ -244,6 +244,7 @@ async fn wait_for_delay(
 pub struct SyncLoopHandle {
     cancel: CancellationToken,
     task: Option<JoinHandle<()>>,
+    detached: bool,
 }
 
 impl SyncLoopHandle {
@@ -260,6 +261,21 @@ impl SyncLoopHandle {
 
     /// Cancel and wait for the loop task to finish.
     pub async fn shutdown(mut self) {
+        if self
+            .task
+            .as_ref()
+            .is_some_and(|task| tokio::task::try_id() == Some(task.id()))
+        {
+            // A single-owner auth recovery callback can clear the live session
+            // from inside the sync task itself. Do not cancel or join the
+            // current task: cancelling would drop the in-flight refresh future
+            // at the outer select, and joining would deadlock. Detach the
+            // handle so the callback can finish fail-closed cleanup and then
+            // the sync loop ends on its returned error.
+            self.task.take();
+            self.detached = true;
+            return;
+        }
         self.cancel.cancel();
         if let Some(mut task) = self.task.take()
             && tokio::time::timeout(Duration::from_secs(1), &mut task)
@@ -290,6 +306,9 @@ impl SyncLoopHandle {
 
 impl Drop for SyncLoopHandle {
     fn drop(&mut self) {
+        if self.detached {
+            return;
+        }
         self.cancel.cancel();
         if let Some(task) = self.task.take() {
             task.abort();
@@ -315,6 +334,7 @@ pub fn spawn_filtered_sync(
     SyncLoopHandle {
         cancel,
         task: Some(task),
+        detached: false,
     }
 }
 
@@ -338,11 +358,23 @@ async fn run_sync_loop(
         return;
     }
 
+    let mut guard = PrivacyGuard::new();
     let subscriptions = tokio::select! {
         biased;
         () = cancel.cancelled() => return,
         result = source.start() => match result {
             Ok(subscriptions) => subscriptions,
+            Err(SyncFailure::Privacy(violation)) => {
+                let violation = guard.record_violation(violation);
+                tracing::warn!(%violation, "privacy violation while subscribing to Matrix sync; stopping");
+                let _ = send_event(
+                    &out,
+                    SyncLoopEvent::Control(SyncControl::PrivacyPoisoned(violation)),
+                    &cancel,
+                )
+                .await;
+                return;
+            }
             Err(error) => {
                 tracing::debug!(%error, "failed to subscribe to live Matrix events");
                 let _ = send_event(
@@ -359,7 +391,6 @@ async fn run_sync_loop(
     };
     let mut events = Some(subscriptions.events);
     let mut device_updates = Some(subscriptions.device_updates);
-    let mut guard = PrivacyGuard::new();
     let mut backoff = timing.backoff_initial;
     let mut failed = false;
     let mut trust_refresh_pending = false;
@@ -426,111 +457,128 @@ async fn run_sync_loop(
                 let attempt_device_refresh = device_update_pending || summary_changed;
                 device_update_pending = false;
                 if trust_refresh_pending || attempt_device_refresh {
-                    let refresh_future = source.refresh_trust();
-                    tokio::pin!(refresh_future);
-                    let refresh_result = loop {
-                        tokio::select! {
-                            biased;
-                            () = cancel.cancelled() => return,
-                            result = &mut refresh_future => break result,
-                            event = next_stream(&mut events) => match event {
-                                StreamYield::Item(event) => {
-                                    if !send_event(&out, SyncLoopEvent::Inbound(event), &cancel).await {
-                                        return;
-                                    }
-                                }
-                                StreamYield::Ended => {
-                                    fail_event_stream_unavailable(&out, &cancel).await;
-                                    return;
-                                }
-                            },
-                            update = next_stream(&mut device_updates) => match update {
-                                StreamYield::Item(()) => {
-                                    device_update_pending = true;
-                                }
-                                StreamYield::Ended => {
-                                    fail_device_stream_unavailable(&out, &cancel).await;
-                                    return;
-                                }
-                            },
-                        }
-                    };
-                    match refresh_result {
-                        Ok(refresh) => {
-                            if !refresh.revoked_devices.is_empty()
-                                || !refresh.changed_devices.is_empty()
-                            {
-                                let control = SyncControl::TrustChanged {
-                                    revoked_devices: refresh.revoked_devices,
-                                    changed_devices: refresh.changed_devices,
-                                };
-                                if !send_event(&out, SyncLoopEvent::Control(control), &cancel).await
-                                {
-                                    return;
-                                }
-                            }
-                            if trust_refresh_pending {
-                                trust_refresh_pending = false;
-                                if !send_event(
-                                    &out,
-                                    SyncLoopEvent::Control(SyncControl::TrustRefreshed),
-                                    &cancel,
-                                )
-                                .await
-                                {
-                                    return;
-                                }
-                            }
-                        }
-                        Err(SyncFailure::Privacy(violation)) => {
-                            let violation = guard.record_violation(violation);
-                            tracing::warn!(%violation, "privacy guard poisoned during trust refresh");
-                            let _ = send_event(
-                                &out,
-                                SyncLoopEvent::Control(SyncControl::PrivacyPoisoned(violation)),
-                                &cancel,
-                            )
-                            .await;
-                            return;
-                        }
-                        Err(error) => {
-                            tracing::warn!(%error, "trust refresh failed; stopping admissions until trust is revalidated");
-                            match error {
-                                SyncFailure::Terminal(message) => {
-                                    if !failed {
-                                        let _ = send_event(
-                                            &out,
-                                            SyncLoopEvent::Control(SyncControl::Failed {
-                                                reason: SyncFailure::Terminal(message.clone()),
-                                            }),
-                                            &cancel,
-                                        )
-                                        .await;
-                                    }
-                                    tracing::warn!(reason = %message, "terminal trust refresh failure; stopping sync");
-                                    return;
-                                }
-                                SyncFailure::Transient(message) => {
-                                    if !failed {
-                                        failed = true;
-                                        if !send_event(
-                                            &out,
-                                            SyncLoopEvent::Control(SyncControl::Failed {
-                                                reason: SyncFailure::Transient(message.clone()),
-                                            }),
-                                            &cancel,
-                                        )
-                                        .await
-                                        {
+                    loop {
+                        device_update_pending = false;
+                        let refresh_future = source.refresh_trust();
+                        tokio::pin!(refresh_future);
+                        let refresh_result = loop {
+                            tokio::select! {
+                                biased;
+                                () = cancel.cancelled() => return,
+                                result = &mut refresh_future => break result,
+                                event = next_stream(&mut events) => match event {
+                                    StreamYield::Item(event) => {
+                                        if !send_event(&out, SyncLoopEvent::Inbound(event), &cancel).await {
                                             return;
                                         }
                                     }
-                                    tracing::debug!(reason = %message, "trust refresh failed; will retry before readmission");
-                                    device_update_pending = true;
+                                    StreamYield::Ended => {
+                                        fail_event_stream_unavailable(&out, &cancel).await;
+                                        return;
+                                    }
+                                },
+                                update = next_stream(&mut device_updates) => match update {
+                                    StreamYield::Item(()) => {
+                                        device_update_pending = true;
+                                    }
+                                    StreamYield::Ended => {
+                                        fail_device_stream_unavailable(&out, &cancel).await;
+                                        return;
+                                    }
+                                },
+                            }
+                        };
+                        match refresh_result {
+                            Ok(refresh) => {
+                                if !refresh.revoked_devices.is_empty()
+                                    || !refresh.changed_devices.is_empty()
+                                {
+                                    let control = SyncControl::TrustChanged {
+                                        revoked_devices: refresh.revoked_devices,
+                                        changed_devices: refresh.changed_devices,
+                                    };
+                                    if !send_event(&out, SyncLoopEvent::Control(control), &cancel)
+                                        .await
+                                    {
+                                        return;
+                                    }
                                 }
-                                SyncFailure::Privacy(_) => {
-                                    unreachable!("privacy trust refresh failure handled above")
+                                if device_update_pending {
+                                    // A device-list update arrived while this
+                                    // refresh snapshot was in flight. Re-run
+                                    // trust refresh before readmitting or
+                                    // emitting TrustRefreshed for the stale
+                                    // snapshot.
+                                    tracing::debug!(
+                                        "device update arrived during trust refresh; refreshing again before readmission"
+                                    );
+                                    continue;
                                 }
+                                if trust_refresh_pending {
+                                    trust_refresh_pending = false;
+                                    if !send_event(
+                                        &out,
+                                        SyncLoopEvent::Control(SyncControl::TrustRefreshed),
+                                        &cancel,
+                                    )
+                                    .await
+                                    {
+                                        return;
+                                    }
+                                }
+                                break;
+                            }
+                            Err(SyncFailure::Privacy(violation)) => {
+                                let violation = guard.record_violation(violation);
+                                tracing::warn!(%violation, "privacy guard poisoned during trust refresh");
+                                let _ = send_event(
+                                    &out,
+                                    SyncLoopEvent::Control(SyncControl::PrivacyPoisoned(violation)),
+                                    &cancel,
+                                )
+                                .await;
+                                return;
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, "trust refresh failed; stopping admissions until trust is revalidated");
+                                match error {
+                                    SyncFailure::Terminal(message) => {
+                                        if !failed {
+                                            let _ = send_event(
+                                                &out,
+                                                SyncLoopEvent::Control(SyncControl::Failed {
+                                                    reason: SyncFailure::Terminal(message.clone()),
+                                                }),
+                                                &cancel,
+                                            )
+                                            .await;
+                                        }
+                                        tracing::warn!(reason = %message, "terminal trust refresh failure; stopping sync");
+                                        return;
+                                    }
+                                    SyncFailure::Transient(message) => {
+                                        if !failed {
+                                            failed = true;
+                                            if !send_event(
+                                                &out,
+                                                SyncLoopEvent::Control(SyncControl::Failed {
+                                                    reason: SyncFailure::Transient(message.clone()),
+                                                }),
+                                                &cancel,
+                                            )
+                                            .await
+                                            {
+                                                return;
+                                            }
+                                        }
+                                        tracing::debug!(reason = %message, "trust refresh failed; will retry before readmission");
+                                        device_update_pending = true;
+                                    }
+                                    SyncFailure::Privacy(_) => {
+                                        unreachable!("privacy trust refresh failure handled above")
+                                    }
+                                }
+                                break;
                             }
                         }
                     }

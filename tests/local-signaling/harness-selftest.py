@@ -498,8 +498,17 @@ child = subprocess.Popen(
     stdout=subprocess.DEVNULL,
     stderr=subprocess.DEVNULL,
 )
+detached = subprocess.Popen(
+    [sys.executable, "-c", "import time; time.sleep(60)", "daemon"],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+    start_new_session=True,
+)
 with open(os.path.join(os.environ["TMPDIR"], "child.pid"), "w", encoding="utf-8") as handle:
     handle.write(str(child.pid))
+with open(os.path.join(os.environ["TMPDIR"], "daemon.pid"), "w", encoding="utf-8") as handle:
+    handle.write(str(detached.pid))
 if "hang" in args:
     time.sleep(60)
 sys.exit(8)
@@ -516,6 +525,13 @@ sys.exit(8)
             child_pid = int(pid_path.read_text(encoding="utf-8"))
             if not wait_pid_dead(child_pid):
                 errors.append("run_profile left auto-started process group child alive")
+        daemon_path = root / "tmp" / "daemon.pid"
+        if not daemon_path.is_file():
+            errors.append("run_profile fake did not write detached daemon pid")
+        else:
+            daemon_pid = int(daemon_path.read_text(encoding="utf-8"))
+            if not wait_pid_dead(daemon_pid):
+                errors.append("run_profile left detached auto-started daemon alive")
 
         timeout_root = run_matrix.make_profile_root(tmp, "profile-timeout")
         began = time.monotonic()
@@ -530,6 +546,11 @@ sys.exit(8)
             timeout_pid = int(timeout_pid_path.read_text(encoding="utf-8"))
             if not wait_pid_dead(timeout_pid):
                 errors.append("run_profile timeout left process group child alive")
+        timeout_daemon_path = timeout_root / "tmp" / "daemon.pid"
+        if timeout_daemon_path.is_file():
+            timeout_daemon = int(timeout_daemon_path.read_text(encoding="utf-8"))
+            if not wait_pid_dead(timeout_daemon):
+                errors.append("run_profile timeout left detached daemon alive")
 
         stop_root = run_matrix.make_profile_root(tmp, "profile-stop")
         proc, _, _, out_h, err_h = run_matrix.start_listener(
@@ -547,6 +568,13 @@ sys.exit(8)
                 run_matrix.stop_listener(fake, stop_root, "lab-test", "foo", proc, [])
                 if not wait_pid_dead(child_pid):
                     errors.append("stop_listener failed to kill saved process group after leader exit")
+                daemon_path = stop_root / "tmp" / "daemon.pid"
+                if daemon_path.is_file():
+                    daemon_pid = int(daemon_path.read_text(encoding="utf-8"))
+                    if not wait_pid_dead(daemon_pid):
+                        errors.append("stop_listener failed to kill detached daemon after leader exit")
+                else:
+                    errors.append("stop_listener fake did not write detached daemon pid")
         finally:
             out_h.close()
             err_h.close()

@@ -1332,13 +1332,6 @@ fn normalize_connect(args: ConnectArgs) -> Result<(ConnectJob, SignalingConfig),
         parse_duration_or_default(wait.as_deref(), "--wait", DEFAULT_WAIT_MS, true)?
     };
 
-    let (discovery_timeout, discovery_timeout_explicit) = parse_duration_or_default(
-        discovery_timeout.as_deref(),
-        "--discovery-timeout",
-        DEFAULT_DISCOVERY_TIMEOUT_MS,
-        false,
-    )?;
-
     let signaling = normalize_signaling(
         signaling,
         signal_bind,
@@ -1349,6 +1342,18 @@ fn normalize_connect(args: ConnectArgs) -> Result<(ConnectJob, SignalingConfig),
         identity_dir,
         startup_timeout,
         SignalingRole::Connect,
+    )?;
+    if signaling.is_local() && discovery_timeout.is_some() {
+        return Err(CliError::new(
+            INVALID_ARGUMENT,
+            "`--discovery-timeout` is only valid for Matrix signaling; use `--startup-timeout` for local signaling",
+        ));
+    }
+    let (discovery_timeout, discovery_timeout_explicit) = parse_duration_or_default(
+        discovery_timeout.as_deref(),
+        "--discovery-timeout",
+        DEFAULT_DISCOVERY_TIMEOUT_MS,
+        false,
     )?;
     if signaling.is_local() && device.is_some() {
         return Err(CliError::policy_unsupported(
