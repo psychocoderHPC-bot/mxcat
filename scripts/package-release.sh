@@ -29,6 +29,11 @@ Options:
   --build                 Build target/release/mxcat with cargo (default)
   --target TRIPLE         Linux release target (default:
                           x86_64-unknown-linux-gnu)
+  --runner COMMAND        Run the binary through an emulator/runner for the
+                          --version/--help checks (for example
+                          "qemu-aarch64-static -L /usr/aarch64-linux-gnu").
+                          Cross-target binaries are not executed on the host
+                          without an explicit runner
   --allow-dirty           Allow packaging with a dirty working tree
                           (pre-release preparation only; not for a release)
   --allow-untagged        Allow packaging a commit that is not an exact tag
@@ -40,17 +45,20 @@ Options:
 
 Artifacts written to OUTPUT_DIR:
   mxcat-<version>.tar.gz
-  mxcat-<version>-linux-<arch>.tar.gz
-  mxcat-<version>-licenses.tar.gz
+  mxcat-<version>-<target>.tar.gz
+  mxcat-<version>-licenses-<target>.tar.gz
   mxcat.1
-  THIRD-PARTY-NOTICES.md
-  SHA256SUMS
+  THIRD-PARTY-NOTICES-<target>.md
+  SHA256SUMS-<target>
 
-The source archive contains tracked files from the release ref plus generated
-third-party notices and license files. The binary archive contains bin/mxcat,
-share/man/man1/mxcat.1, README, docs/release.md, and the license/notice bundle.
-The man page is generated through mxcat_cli::output::man_page() by the
-mxcat-cli example rather than a hand-written template.
+The source archive is target-neutral and contains tracked files from the
+release ref, including the project LICENSE and LICENSES/MPL-2.0.txt. The
+target-specific binary archive contains bin/mxcat, share/man/man1/mxcat.1,
+README, docs/release.md, and the license/notice bundle. The target-specific
+licenses archive and THIRD-PARTY-NOTICES file contain the dependency license
+bundle for that target. The man page is generated through
+mxcat_cli::output::man_page() by the mxcat-cli example rather than a
+hand-written template.
 EOF
 }
 
@@ -80,6 +88,7 @@ allow_untagged=0
 force=0
 dry_run=0
 target="x86_64-unknown-linux-gnu"
+runner_arg=""
 declare -a positional=()
 
 while (($# > 0)); do
@@ -150,6 +159,15 @@ while (($# > 0)); do
             target="${1#*=}"
             shift
             ;;
+        --runner)
+            (($# >= 2)) || die "--runner requires an argument"
+            runner_arg="$2"
+            shift 2
+            ;;
+        --runner=*)
+            runner_arg="${1#*=}"
+            shift
+            ;;
         --allow-dirty)
             allow_dirty=1
             shift
@@ -212,8 +230,28 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 [[ -f "$repo_root/Cargo.toml" ]] || die "Cargo.toml not found under $repo_root"
 git -C "$repo_root" rev-parse --verify HEAD >/dev/null 2>&1 || die "$repo_root is not a Git worktree"
 
+host_target="$(rustc -vV | sed -n 's/^host: //p')"
+[[ -n "$host_target" ]] || die "could not determine host target from rustc -vV"
+
+declare -a runner_cmd=()
+if [[ -n "$runner_arg" ]]; then
+    read -r -a runner_cmd <<< "$runner_arg"
+    ((${#runner_cmd[@]} > 0)) || die "--runner requires a non-empty command"
+fi
+
 workspace_version() {
-    python3 -c 'import sys, tomllib; data = tomllib.loads(sys.stdin.read()); print(data["workspace"]["package"]["version"])'
+    python3 -c '
+import re
+import sys
+text = sys.stdin.read()
+section = re.search(r"^\[workspace\.package\][ \t]*\r?\n(.*?)(?=^\[|\Z)", text, re.M | re.S)
+if not section:
+    raise SystemExit("workspace.package section missing")
+match = re.search(r"^\s*version\s*=\s*[\"\x27]([^\"\x27]+)[\"\x27]", section.group(1), re.M)
+if not match:
+    raise SystemExit("workspace.package.version missing")
+print(match.group(1))
+'
 }
 
 if [[ -z "$version_arg" ]]; then
@@ -254,6 +292,7 @@ if [[ -n "$(git -C "$repo_root" status --porcelain --untracked-files=normal)" ]]
     log "WARNING: working tree is dirty; archives use commit $commit, while build/man/notices use the current worktree"
 fi
 
+[[ "$target" =~ ^[A-Za-z0-9_.-]+$ ]] || die "invalid target triple '$target'"
 arch="${target%%-*}"
 case "$arch" in
     x86_64|aarch64) ;;
@@ -280,33 +319,41 @@ else
     binary_input=""
 fi
 
-asset_arch="$arch"
 source_archive="mxcat-$version.tar.gz"
-binary_archive="mxcat-$version-linux-$asset_arch.tar.gz"
-licenses_archive="mxcat-$version-licenses.tar.gz"
+binary_archive="mxcat-$version-$target.tar.gz"
+licenses_archive="mxcat-$version-licenses-$target.tar.gz"
+notices_file="THIRD-PARTY-NOTICES-$target.md"
+checksums_file="SHA256SUMS-$target"
 
 if [[ "$dry_run" == 1 ]]; then
     printf 'package-release: dry-run plan\n'
     printf '  version: %s\n' "$version"
     printf '  source ref: %s (commit %s, tag: %s)\n' "$source_ref" "$commit" "${exact_tag:-none}"
-    printf '  target: %s (%s)\n' "$target" "$asset_arch"
+    printf '  target: %s (%s)\n' "$target" "$arch"
     printf '  output dir: %s\n' "$output_dir"
     if [[ "$build_mode" == 1 ]]; then
         printf '  binary: would run cargo build --release --locked -p mxcat-cli --bin mxcat'
-        if [[ "$target" != "$(rustc -vV | sed -n 's/^host: //p')" ]]; then
+        if [[ "$target" != "$host_target" ]]; then
             printf ' --target %s' "$target"
         fi
         printf '\n'
     else
         printf '  binary: reuse %s (sha256 %s)\n' "$binary_input" "$actual_binary_sha"
     fi
-    printf '  artifacts: %s, %s, %s, mxcat.1, THIRD-PARTY-NOTICES.md, SHA256SUMS\n' \
-        "$source_archive" "$binary_archive" "$licenses_archive"
+    if [[ ${#runner_cmd[@]} -gt 0 ]]; then
+        printf '  binary check: run through runner %s\n' "$runner_arg"
+    elif [[ "$target" != "$host_target" ]]; then
+        printf '  binary check: skipped (target %s differs from host %s; no --runner configured)\n' \
+            "$target" "$host_target"
+    else
+        printf '  binary check: run directly on host\n'
+    fi
+    printf '  artifacts: %s, %s, %s, mxcat.1, %s, %s\n' \
+        "$source_archive" "$binary_archive" "$licenses_archive" "$notices_file" "$checksums_file"
     exit 0
 fi
 
 if [[ "$build_mode" == 1 ]]; then
-    host_target="$(rustc -vV | sed -n 's/^host: //p')"
     target_dir="$(cd "$repo_root" && cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
     build_cmd=(cargo build --release --locked -p mxcat-cli --bin mxcat)
     if [[ "$target" != "$host_target" ]]; then
@@ -363,10 +410,19 @@ if expected is None or machine != expected:
     )
 PY
 
-binary_version="$(cd "$work" && env -u MXCAT_CONFIG -u MXCAT_PROFILE ./bin/mxcat --version)"
-[[ "$binary_version" == "mxcat $version" ]] || die "binary version mismatch: expected 'mxcat $version', got '$binary_version'"
-(cd "$work" && env -u MXCAT_CONFIG -u MXCAT_PROFILE ./bin/mxcat --help >/dev/null) || die "packaged binary --help failed"
-log "binary version/help verified: $binary_version (sha256 $packaged_binary_sha)"
+if [[ ${#runner_cmd[@]} -gt 0 ]]; then
+    binary_version="$(cd "$work" && env -u MXCAT_CONFIG -u MXCAT_PROFILE "${runner_cmd[@]}" ./bin/mxcat --version)"
+    [[ "$binary_version" == "mxcat $version" ]] || die "binary version mismatch: expected 'mxcat $version', got '$binary_version'"
+    (cd "$work" && env -u MXCAT_CONFIG -u MXCAT_PROFILE "${runner_cmd[@]}" ./bin/mxcat --help >/dev/null) || die "packaged binary --help failed"
+    log "binary version/help verified through runner: $binary_version (sha256 $packaged_binary_sha)"
+elif [[ "$target" == "$host_target" ]]; then
+    binary_version="$(cd "$work" && env -u MXCAT_CONFIG -u MXCAT_PROFILE ./bin/mxcat --version)"
+    [[ "$binary_version" == "mxcat $version" ]] || die "binary version mismatch: expected 'mxcat $version', got '$binary_version'"
+    (cd "$work" && env -u MXCAT_CONFIG -u MXCAT_PROFILE ./bin/mxcat --help >/dev/null) || die "packaged binary --help failed"
+    log "binary version/help verified: $binary_version (sha256 $packaged_binary_sha)"
+else
+    log "skipping binary --version/--help checks: target $target does not match host target $host_target; pass --runner COMMAND to execute it through an emulator"
+fi
 
 log "generating man page through mxcat_cli::output::man_page()"
 (cd "$repo_root" && cargo run --locked --quiet --release -p mxcat-cli --example mxcat-man -- "$work/mxcat.1")
@@ -382,7 +438,7 @@ log "reading locked release dependency metadata and license files"
 (cd "$repo_root" && cargo tree -p mxcat-cli --locked --target "$target" -e normal,build --prefix none --format '{p}' > "$work/tree.txt")
 
 python3 - "$repo_root" "$commit" "$version" "$target" "$source_archive" "$binary_archive" "$licenses_archive" \
-    "$work/metadata.json" "$work/tree.txt" "$work/bundle" "$work/notes.txt" <<'PY'
+    "$notices_file" "$checksums_file" "$work/metadata.json" "$work/tree.txt" "$work/bundle" "$work/notes.txt" <<'PY'
 import json
 import os
 import re
@@ -398,11 +454,13 @@ from pathlib import Path
     source_archive,
     binary_archive,
     licenses_archive,
+    notices_file,
+    checksums_file,
     metadata_path,
     tree_path,
     bundle_arg,
     notes_path,
-) = sys.argv[1:12]
+) = sys.argv[1:14]
 
 repo = Path(repo)
 bundle = Path(bundle_arg)
@@ -452,18 +510,28 @@ license_dir_re = re.compile(r"(?i)^licen[cs]es$")
 
 def package_license_files(root):
     found = []
-    for entry in sorted(root.iterdir(), key=lambda item: item.name):
-        if entry.is_symlink():
-            raise SystemExit(f"package-release: error: refusing symlink in license bundle: {entry}")
-        if entry.is_file() and license_file_re.match(entry.name):
-            found.append(entry)
-        elif entry.is_dir() and license_dir_re.match(entry.name):
-            for sub in sorted(entry.rglob("*"), key=lambda item: item.as_posix()):
-                if sub.is_symlink():
-                    raise SystemExit(f"package-release: error: refusing symlink in license bundle: {sub}")
-                if sub.is_file():
-                    found.append(sub)
-    return found
+    if root.is_symlink():
+        raise SystemExit(f"package-release: error: refusing symlink in license bundle: {root}")
+    for current, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+        current_path = Path(current)
+        dirnames.sort()
+        filenames.sort()
+        for dirname in dirnames:
+            path = current_path / dirname
+            if path.is_symlink():
+                raise SystemExit(f"package-release: error: refusing symlink in license bundle: {path}")
+        in_license_dir = any(
+            license_dir_re.match(part) for part in current_path.relative_to(root).parts
+        )
+        for filename in filenames:
+            path = current_path / filename
+            if path.is_symlink():
+                raise SystemExit(f"package-release: error: refusing symlink in license bundle: {path}")
+            if not path.is_file():
+                continue
+            if in_license_dir or license_file_re.match(filename):
+                found.append(path)
+    return sorted(set(found), key=lambda item: item.relative_to(root).as_posix())
 
 def split_ids(expression):
     if not expression:
@@ -626,7 +694,8 @@ lines.append(
     f"This bundle accompanies mxcat {version} built for `{target}` from source commit `{commit}`."
 )
 lines.append(
-    f"Release files: `{source_archive}`, `{binary_archive}`, `{licenses_archive}`, and `mxcat.1`."
+    f"Release files: `{source_archive}`, `{binary_archive}`, `{licenses_archive}`, "
+    f"`{notices_file}`, `mxcat.1`, and `{checksums_file}`."
 )
 lines.append("")
 lines.append("## Project license and source availability")
@@ -731,14 +800,11 @@ notes.write_text(
 PY
 sed -n '1,20p' "$work/notes.txt" >&2
 
-mkdir -p "$work/stage-source/mxcat-$version" "$work/stage-binary/mxcat-$version-linux-$asset_arch" \
-    "$work/stage-licenses/mxcat-$version-licenses"
+mkdir -p "$work/stage-source/mxcat-$version" "$work/stage-binary/mxcat-$version-$target" \
+    "$work/stage-licenses/mxcat-$version-licenses-$target"
 git -C "$repo_root" archive --format=tar "$commit" | tar -x -C "$work/stage-source/mxcat-$version"
-cp "$work/bundle/THIRD-PARTY-NOTICES.md" "$work/stage-source/mxcat-$version/"
-mkdir -p "$work/stage-source/mxcat-$version/LICENSES"
-cp -R "$work/bundle/LICENSES/third-party" "$work/stage-source/mxcat-$version/LICENSES/"
 
-binary_stage="$work/stage-binary/mxcat-$version-linux-$asset_arch"
+binary_stage="$work/stage-binary/mxcat-$version-$target"
 mkdir -p "$binary_stage/bin" "$binary_stage/share/man/man1" "$binary_stage/share/doc/mxcat/docs"
 install -m 0755 "$work/bin/mxcat" "$binary_stage/bin/mxcat"
 install -m 0644 "$work/mxcat.1" "$binary_stage/share/man/man1/mxcat.1"
@@ -748,7 +814,7 @@ cp "$work/bundle/THIRD-PARTY-NOTICES.md" "$binary_stage/share/doc/mxcat/"
 cp "$work/bundle/LICENSE" "$binary_stage/share/doc/mxcat/"
 cp -R "$work/bundle/LICENSES" "$binary_stage/share/doc/mxcat/"
 
-license_stage="$work/stage-licenses/mxcat-$version-licenses"
+license_stage="$work/stage-licenses/mxcat-$version-licenses-$target"
 cp "$work/bundle/THIRD-PARTY-NOTICES.md" "$license_stage/"
 cp "$work/bundle/LICENSE" "$license_stage/"
 cp -R "$work/bundle/LICENSES" "$license_stage/"
@@ -827,19 +893,19 @@ for output, stage in pairs:
 PY
 
 install -m 0644 "$work/mxcat.1" "$output_abs/mxcat.1"
-install -m 0644 "$work/bundle/THIRD-PARTY-NOTICES.md" "$output_abs/THIRD-PARTY-NOTICES.md"
+install -m 0644 "$work/bundle/THIRD-PARTY-NOTICES.md" "$output_abs/$notices_file"
 
 artifacts=(
     "$source_archive"
     "$binary_archive"
     "$licenses_archive"
     "mxcat.1"
-    "THIRD-PARTY-NOTICES.md"
+    "$notices_file"
 )
 (
     cd "$output_abs"
-    sha256sum "${artifacts[@]}" > SHA256SUMS
-    sha256sum -c SHA256SUMS
+    sha256sum "${artifacts[@]}" > "$checksums_file"
+    sha256sum -c "$checksums_file"
 )
 
 log "release artifacts prepared in $output_abs"
@@ -852,4 +918,4 @@ fi
 for artifact in "${artifacts[@]}"; do
     printf '%s\n' "$output_abs/$artifact"
 done
-printf '%s\n' "$output_abs/SHA256SUMS"
+printf '%s\n' "$output_abs/$checksums_file"
