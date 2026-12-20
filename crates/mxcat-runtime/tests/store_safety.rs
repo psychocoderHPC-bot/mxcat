@@ -229,6 +229,10 @@ fn store_files_reject_symlinks_and_unsafe_permissions() {
     set_mode(&outside, 0o600);
     symlink(&outside, &approvals_path).unwrap();
     assert_eq!(store.load_approvals(), Err(StoreError::Symlink));
+    let outside_approvals = fs::read(&outside).unwrap();
+    let replacement = mxcat_runtime::ApprovalState::empty();
+    assert_eq!(store.save_approvals(&replacement), Err(StoreError::Symlink));
+    assert_eq!(fs::read(&outside).unwrap(), outside_approvals);
     fs::remove_file(&approvals_path).unwrap();
 
     fs::write(
@@ -247,6 +251,11 @@ fn store_files_reject_symlinks_and_unsafe_permissions() {
     set_mode(&outside_policy, 0o600);
     symlink(&outside_policy, &policies_path).unwrap();
     assert_eq!(store.load_service_policies(), Err(StoreError::Symlink));
+    assert_eq!(
+        store.save_service_policy(&sample_policy("write-attempt")),
+        Err(StoreError::Symlink)
+    );
+    assert_eq!(fs::read(&outside_policy).unwrap(), b"{}");
 }
 
 #[test]

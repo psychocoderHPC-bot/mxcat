@@ -4,19 +4,61 @@
 mod common;
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common::*;
 use mxcat_core::{CoreError, ErrorCode};
 use mxcat_runtime::{
-    DaemonConfig, FEATURE_FORWARDING_V1, FixedPeerUid, FrameReadError, IpcClient, IpcError,
-    IpcRequest, IpcResponse, IpcResult, LinuxPeerUid, MAX_IPC_FRAME_BYTES, PeerUidSource,
+    DaemonConfig, DaemonExitReason, FEATURE_FORWARDING_V1, FixedPeerUid, FrameReadError, IpcClient,
+    IpcError, IpcRequest, IpcResponse, IpcResult, LinuxPeerUid, MAX_IPC_FRAME_BYTES, PeerUidSource,
     RequestFrame, ResponseFrame, ServerFrame, WirePath, decode_frame, encode_frame,
     read_frame_bytes, write_frame_body,
 };
 use mxcat_tcp::TcpError;
 use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
+
+struct SequencedPeerUid {
+    expected: u32,
+    calls: AtomicUsize,
+}
+
+impl PeerUidSource for SequencedPeerUid {
+    fn peer_uid(&self, _stream: &UnixStream) -> Result<u32, String> {
+        match self.calls.fetch_add(1, Ordering::SeqCst) {
+            0 => Ok(self.expected.wrapping_add(1)),
+            1 => Err("peer credentials unavailable".into()),
+            _ => Ok(self.expected),
+        }
+    }
+}
+
+async fn connect_raw_when_bound(socket_path: &std::path::Path) -> UnixStream {
+    for _ in 0..200 {
+        if let Ok(stream) = UnixStream::connect(socket_path).await {
+            return stream;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("socket bound");
+}
+
+async fn assert_peer_dropped(mut stream: UnixStream, label: &str) {
+    let frame = RequestFrame::new(request_id(label), IpcRequest::Devices);
+    let _ = write_frame_body(&mut stream, &serde_json::to_vec(&frame).unwrap()).await;
+    let mut buffer = [0u8; 1];
+    let read = tokio::time::timeout(
+        Duration::from_millis(500),
+        tokio::io::AsyncReadExt::read(&mut stream, &mut buffer),
+    )
+    .await;
+    assert!(
+        matches!(read, Ok(Ok(0)) | Ok(Err(_))),
+        "{label} peer must be dropped, got {read:?}"
+    );
+}
 
 #[tokio::test]
 async fn frame_size_malformed_and_unknown_fields_rejected() {
@@ -307,45 +349,59 @@ async fn peer_uid_accept_and_reject_via_injected_credentials() {
         matches!(LinuxPeerUid.peer_uid(&UnixStream::connect(&paths.socket_path).await.unwrap()), Ok(found) if found == uid)
     );
     cancel.cancel();
-    let _ = handle.await.unwrap();
+    let report = handle.await.unwrap().unwrap();
+    assert_eq!(report.reason, DaemonExitReason::ShutdownRequested);
 
-    // Injected foreign UID is rejected without executing requests.
+    // Sequenced credentials: foreign UID, credential error, then the expected
+    // UID. Both rejected peers must be dropped before the daemon accepts Ping.
     let env = TestEnv::new();
     let paths = env.paths("default");
+    let sequenced = Arc::new(SequencedPeerUid {
+        expected: uid,
+        calls: AtomicUsize::new(0),
+    });
     let config = DaemonConfig::new(paths.clone())
         .unwrap()
-        .with_peer_uid_source(std::sync::Arc::new(FixedPeerUid(uid.wrapping_add(1))));
+        .with_peer_uid_source(sequenced.clone());
     let engine = std::sync::Arc::new(MockEngine::new());
     let store = env.store(&paths);
     let cancel = tokio_util::sync::CancellationToken::new();
     let handle = spawn_daemon(config, engine.clone(), store, cancel.clone()).await;
-    // The daemon binds asynchronously; wait for socket existence with a real
-    // short sleep rather than peer-accepting requests.
-    let mut raw = None;
-    for _ in 0..200 {
-        if let Ok(stream) = UnixStream::connect(&paths.socket_path).await {
-            raw = Some(stream);
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    let mut stream = raw.expect("socket bound");
-    let frame = RequestFrame::new(request_id("denied"), IpcRequest::Devices);
-    let _ = write_frame_body(&mut stream, &serde_json::to_vec(&frame).unwrap()).await;
-    let mut buffer = [0u8; 1];
-    let read = tokio::time::timeout(
-        Duration::from_millis(500),
-        tokio::io::AsyncReadExt::read(&mut stream, &mut buffer),
-    )
-    .await;
-    assert!(
-        matches!(read, Ok(Ok(0)) | Ok(Err(_))),
-        "foreign peer must be dropped"
-    );
+
+    // The daemon binds asynchronously; the first successful connect consumes
+    // the foreign-UID rejection branch.
+    let foreign = connect_raw_when_bound(&paths.socket_path).await;
+    assert_peer_dropped(foreign, "foreign-uid").await;
     assert_eq!(engine.device_calls(), 0);
+
+    let unverified = UnixStream::connect(&paths.socket_path)
+        .await
+        .expect("second peer connection");
+    assert_peer_dropped(unverified, "credential-error").await;
+    assert_eq!(engine.device_calls(), 0);
+    assert_eq!(sequenced.calls.load(Ordering::SeqCst), 2);
+
+    let mut client = IpcClient::connect(&paths.socket_path)
+        .await
+        .expect("expected peer accepted");
+    let pong = client
+        .call(IpcRequest::Ping)
+        .await
+        .expect("expected peer ping");
+    assert!(matches!(pong, IpcResult::Pong { .. }));
+    assert_eq!(sequenced.calls.load(Ordering::SeqCst), 3);
     assert!(engine.started_jobs().is_empty());
+    drop(client);
+
     cancel.cancel();
-    let _ = handle.await.unwrap();
+    let report = handle
+        .await
+        .expect("daemon join")
+        .expect("clean daemon exit");
+    assert_eq!(report.reason, DaemonExitReason::ShutdownRequested);
+    assert_eq!(report.remaining_tasks, 0);
+    assert!(!report.shutdown_timed_out);
+    assert!(report.socket_removed);
 }
 
 #[tokio::test]

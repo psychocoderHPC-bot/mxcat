@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use common::*;
 use mxcat_core::{CoreError, ErrorCode, ExitStatus};
+use mxcat_runtime::shutdown::MAX_LOG_LINE_BYTES;
 use mxcat_runtime::{
     DaemonError, LogError, LogLevel, LogOptions, StoreError, build_dispatch,
     exit_code_for_daemon_error, exit_code_for_ipc, exit_code_for_status, redact_log_line,
@@ -38,10 +39,19 @@ fn redaction_removes_secrets_sdp_private_addresses_and_long_tokens() {
     let redacted = redact_log_line(sdp);
     assert_eq!(redacted, "[redacted: sdp or payload omitted]");
 
-    let v6 = redact_log_line("peer [fd00::1]:8080 and 2001:db8::5 connected");
+    let v6 = redact_log_line(
+        "peer [fd00::1]:8080 and 2001:db8::5 and 2001:4860:4860:0:0:0:0:8888 connected",
+    );
     assert!(!v6.contains("fd00::1"));
     assert!(!v6.contains("2001:db8::5"));
+    assert!(
+        !v6.contains("2001:4860:4860:0:0:0:0:8888"),
+        "full numeric IPv6 must be redacted: {v6}"
+    );
     assert!(v6.contains("<redacted-ip>"));
+    let non_ipv6 = redact_log_line("time 12:34:56 and not-ip 1:2:3:4:5:6:7:8:9");
+    assert!(non_ipv6.contains("12:34:56"), "{non_ipv6}");
+    assert!(non_ipv6.contains("1:2:3:4:5:6:7:8:9"), "{non_ipv6}");
 
     let payload = redact_log_line("payload=RAW-PAYLOAD-SECRET sdp=offer-body");
     assert!(!payload.contains("RAW-PAYLOAD-SECRET"));
@@ -217,13 +227,26 @@ fn long_log_lines_are_truncated_and_redacted() {
     })
     .unwrap();
     tracing::dispatcher::with_default(&dispatch, || {
-        let huge = "A".repeat(16 * 1024);
+        // Non-redactable filler so only the truncation path bounds the line.
+        let huge = "filler ".repeat(3000);
         tracing::warn!("start access_token=LEAKME {} end", huge);
     });
     let contents = fs::read_to_string(&log_path).unwrap();
     assert!(!contents.contains("LEAKME"));
-    assert!(!contents.contains(&"A".repeat(1024)));
-    assert!(contents.contains("[truncated]") || contents.contains("<redacted"));
+    assert!(contents.contains("<redacted>"), "token redaction must run");
+    assert!(
+        !contents.contains("<redacted-token>"),
+        "filler must not be collapsed as a long token"
+    );
+    assert!(
+        contents.contains("[truncated]"),
+        "long line must be marked truncated"
+    );
+    assert!(
+        contents.len() <= MAX_LOG_LINE_BYTES + 128,
+        "truncated output must stay bounded, got {} bytes",
+        contents.len()
+    );
 }
 
 #[test]
