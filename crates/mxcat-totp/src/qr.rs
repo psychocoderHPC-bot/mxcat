@@ -18,6 +18,12 @@ use zeroize::Zeroizing;
 
 use crate::error::TotpError;
 
+/// Explicit black foreground on white background for scanner polarity,
+/// independent of the terminal's configured light or dark palette.
+const QR_SGR_BLACK_ON_WHITE: &[u8] = b"\x1b[30;47m";
+/// Reset any SGR attributes after the QR block.
+const QR_SGR_RESET: &[u8] = b"\x1b[0m";
+
 /// Rendered terminal QR code.
 ///
 /// `Debug` is redacted. Use [`TerminalQr::write_to`] or
@@ -30,11 +36,23 @@ pub struct TerminalQr {
 impl TerminalQr {
     /// Write the rendered QR code to a writer such as a trusted terminal.
     ///
+    /// Emits explicit black-on-white SGR attributes before the matrix and
+    /// resets them afterwards so terminal light/dark profiles cannot invert
+    /// the QR polarity. The reset is attempted even when writing the body
+    /// fails.
+    ///
     /// # Errors
     ///
     /// Returns the writer error unchanged.
     pub fn write_to<W: Write>(&self, writer: &mut W) -> std::io::Result<()> {
-        writer.write_all(self.text.as_bytes())?;
+        writer.write_all(QR_SGR_BLACK_ON_WHITE)?;
+        let result = writer
+            .write_all(self.text.as_bytes())
+            .and_then(|()| writer.write_all(QR_SGR_RESET));
+        if result.is_err() {
+            let _ = writer.write_all(QR_SGR_RESET);
+            return result;
+        }
         writer.flush()
     }
 
@@ -82,6 +100,11 @@ mod tests {
         assert!(qr.as_str().contains('█'));
         let mut out = Vec::new();
         qr.write_to(&mut out).expect("write");
-        assert_eq!(out, qr.as_str().as_bytes());
+        assert!(out.starts_with(QR_SGR_BLACK_ON_WHITE));
+        assert!(out.ends_with(QR_SGR_RESET));
+        assert_eq!(
+            &out[QR_SGR_BLACK_ON_WHITE.len()..out.len() - QR_SGR_RESET.len()],
+            qr.as_str().as_bytes()
+        );
     }
 }

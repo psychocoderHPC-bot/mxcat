@@ -318,6 +318,9 @@ struct TtyTermiosGuard {
 
 impl Drop for TtyTermiosGuard {
     fn drop(&mut self) {
+        // Drop unread terminal input (for example the remainder of a pasted
+        // overlong line) before restoring echo so it cannot reach the shell.
+        let _ = nix::sys::termios::tcflush(self.fd.as_fd(), nix::sys::termios::FlushArg::TCIFLUSH);
         let _ = nix::sys::termios::tcsetattr(
             self.fd.as_fd(),
             nix::sys::termios::SetArg::TCSANOW,

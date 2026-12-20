@@ -805,6 +805,46 @@ async fn totp_ipc_clock_jump_warns_and_monotonic_rate_window_survives() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn totp_ipc_list_samples_wall_clock_jump_without_prior_verify() {
+    let env = TestEnv::new("clock-jump-list");
+    let wall = SharedClock::new(BASE_UNIX);
+    let mono = SharedMonotonic::new(3_000);
+    let (mut client, cancel, handle, _engine) =
+        spawn_env_with_clocks(&env, wall.clone(), Arc::new(mono)).await;
+    client
+        .call(IpcRequest::Unlock {
+            passphrase: SecretText::new(PASSPHRASE),
+        })
+        .await
+        .expect("unlock");
+    let _ = enroll_profile(&mut client, "work", BASE_UNIX).await;
+    match client.call(IpcRequest::TotpList).await.expect("list") {
+        IpcResult::TotpList {
+            clock_jump_warning, ..
+        } => assert!(clock_jump_warning.is_none()),
+        other => panic!("unexpected list: {other:?}"),
+    }
+    wall.advance_secs(600);
+    match client
+        .call(IpcRequest::TotpList)
+        .await
+        .expect("list after jump")
+    {
+        IpcResult::TotpList {
+            clock_jump_warning, ..
+        } => assert!(
+            clock_jump_warning
+                .as_deref()
+                .is_some_and(|warning| warning.contains("wall-clock jump")),
+            "totp_list must sample the wall-clock jump observation"
+        ),
+        other => panic!("unexpected list: {other:?}"),
+    }
+    cancel.cancel();
+    let _ = handle.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn totp_pending_seed_timer_and_connection_close_purge() {
     let env = TestEnv::new("pending-purge");
     let wall = SharedClock::new(BASE_UNIX);

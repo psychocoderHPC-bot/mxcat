@@ -3193,6 +3193,31 @@ async fn notify_totp_policy_changed(actor_tx: &mpsc::Sender<ActorMsg>, services:
     }
 }
 
+/// Queue a policy-change notification immediately after a durable commit.
+///
+/// The detached task owns its actor sender and does not depend on the client
+/// request future, audit gate, connection liveness or audit persistence.
+fn queue_totp_policy_changed(actor_tx: &mpsc::Sender<ActorMsg>, services: Vec<String>) {
+    let services: Vec<mxcat_core::ServiceName> = services
+        .into_iter()
+        .filter_map(|service| mxcat_core::ServiceName::new(&service).ok())
+        .collect();
+    if services.is_empty() {
+        return;
+    }
+    let actor_tx = actor_tx.clone();
+    tokio::spawn(async move {
+        let (reply, reply_rx) = oneshot::channel();
+        if actor_tx
+            .send(ActorMsg::TotpPolicyChanged { services, reply })
+            .await
+            .is_ok()
+        {
+            let _ = reply_rx.await;
+        }
+    });
+}
+
 async fn totp_init(
     inner: &Arc<EngineInner>,
     ctx: &EngineContext,
@@ -3275,6 +3300,7 @@ async fn totp_list(
     require_totp_enabled()?;
     let policies = load_totp_policies(ctx)?;
     let service = inner.ensure_totp(&ctx.paths);
+    let _ = inner.totp_observe_clock();
     let clock_jump_warning = inner.totp_clock_jump_warning();
     let summary = service.list(&policies, inner.totp_now_mono_ms());
     Ok(IpcResult::TotpList {
@@ -3405,9 +3431,13 @@ async fn totp_rotate_confirm(
             )
             .map_err(EngineError::Totp)
     };
+    if let Ok(outcome) = &result {
+        // Notify as soon as the new generation is committed, before audit
+        // persistence or a client disconnect can cancel this request future.
+        queue_totp_policy_changed(actor_tx, outcome.invalidated_services.clone());
+    }
     audit_totp_action(inner, ctx, "rotate_confirm", result.is_ok()).await?;
     let outcome = result?;
-    notify_totp_policy_changed(actor_tx, outcome.invalidated_services.clone()).await;
     Ok(IpcResult::TotpRotated {
         name: outcome.name,
         generation: outcome.generation,

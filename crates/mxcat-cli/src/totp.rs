@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use mxcat_runtime::{IpcRequest, IpcResult, PrivateFrame, SecretText};
 use nix::errno::Errno;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
-use nix::sys::termios::{LocalFlags, SetArg, Termios, tcgetattr, tcsetattr};
+use nix::sys::termios::{FlushArg, LocalFlags, SetArg, Termios, tcflush, tcgetattr, tcsetattr};
 use tokio_util::sync::CancellationToken;
 
 /// Stable error code for missing interactive input.
@@ -27,6 +27,12 @@ pub const INVALID_REQUEST: &str = "INVALID_REQUEST";
 
 /// Maximum accepted TOTP input bytes (six digits plus CRLF).
 pub const MAX_TOTP_INPUT_BYTES: usize = 8;
+
+/// Explicit black foreground on white background so terminal light/dark
+/// profiles cannot invert the QR polarity.
+const QR_SGR_BLACK_ON_WHITE: &[u8] = b"\x1b[30;47m";
+/// Reset SGR attributes after the QR block.
+const QR_SGR_RESET: &[u8] = b"\x1b[0m";
 
 /// Enrollment terminal warning shown before displaying the secret QR.
 pub const ENROLLMENT_WARNING: &str = "TOTP enrollment displays a secret QR code in this terminal. Scrollback, terminal multiplexers, terminal recording and authenticator cloud synchronization may retain the secret; erasing the visible QR cannot guarantee deletion.";
@@ -50,6 +56,8 @@ pub enum TotpInputError {
     NoTerminal,
     /// Terminal or stream I/O failed.
     Io,
+    /// The terminal cannot display the QR without line wrapping.
+    TerminalTooNarrow,
 }
 
 impl TotpInputError {
@@ -80,6 +88,9 @@ impl TotpInputError {
                 "a controlling terminal is required to read the authenticator code with echo disabled; for connections use `mxcat connect --2fa-stdin` with a protected pipe"
             }
             Self::Io => "failed to read TOTP input",
+            Self::TerminalTooNarrow => {
+                "terminal width is too small to display the enrollment QR code without wrapping; widen the terminal and retry"
+            }
         }
     }
 
@@ -218,6 +229,10 @@ impl EchoOffGuard {
 
 impl Drop for EchoOffGuard {
     fn drop(&mut self) {
+        // Discard bytes left in the terminal input queue (for example the tail
+        // of a pasted malformed/overlong line) before restoring echo so they
+        // cannot be consumed by the shell after the CLI exits.
+        let _ = tcflush(self.fd.as_fd(), FlushArg::TCIFLUSH);
         let _ = tcsetattr(self.fd.as_fd(), SetArg::TCSANOW, &self.original);
     }
 }
@@ -445,7 +460,12 @@ pub fn write_warning_tty(text: &str) -> Result<(), TotpInputError> {
 /// terminal only.
 ///
 /// This function never falls back to stderr or stdout and never writes the QR
-/// to a file.
+/// to a file. It queries the TTY width before writing anything and fails
+/// closed with [`TotpInputError::TerminalTooNarrow`] when the widest QR row
+/// would exceed the terminal columns, because terminal line wrapping destroys
+/// the QR geometry. The caller cancels the pending enrollment on error, so
+/// the secret is neither committed nor displayed. Output wraps the matrix in
+/// explicit black-on-white SGR attributes and resets them afterwards.
 pub fn write_enrollment_qr_tty(qr: &SecretText) -> Result<(), TotpInputError> {
     let mut tty = OpenOptions::new()
         .read(true)
@@ -455,15 +475,32 @@ pub fn write_enrollment_qr_tty(qr: &SecretText) -> Result<(), TotpInputError> {
     if !tty.is_terminal() {
         return Err(TotpInputError::NoTerminal);
     }
+    let winsize = rustix::termios::tcgetwinsize(tty.as_fd()).map_err(|_| TotpInputError::Io)?;
+    let columns = usize::from(winsize.ws_col);
+    let widest_row = qr
+        .expose()
+        .lines()
+        .map(|line| line.chars().count())
+        .max()
+        .unwrap_or(0);
+    if columns == 0 || widest_row > columns {
+        return Err(TotpInputError::TerminalTooNarrow);
+    }
     tty.write_all(ENROLLMENT_WARNING.as_bytes())
         .map_err(|_| TotpInputError::Io)?;
     tty.write_all(b"\n").map_err(|_| TotpInputError::Io)?;
-    tty.write_all(qr.expose().as_bytes())
+    tty.write_all(QR_SGR_BLACK_ON_WHITE)
         .map_err(|_| TotpInputError::Io)?;
-    if !qr.expose().ends_with('\n') {
-        tty.write_all(b"\n").map_err(|_| TotpInputError::Io)?;
-    }
-    tty.flush().map_err(|_| TotpInputError::Io)
+    let body = tty.write_all(qr.expose().as_bytes()).and_then(|()| {
+        if qr.expose().ends_with('\n') {
+            Ok(())
+        } else {
+            tty.write_all(b"\n")
+        }
+    });
+    let reset = tty.write_all(QR_SGR_RESET).and_then(|()| tty.flush());
+    body.map_err(|_| TotpInputError::Io)?;
+    reset.map_err(|_| TotpInputError::Io)
 }
 
 #[cfg(test)]

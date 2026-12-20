@@ -13,7 +13,9 @@
 //! The OS keyring stores only the random 32-byte vault key. Data envelopes
 //! remain encrypted in the local store with namespace subkeys.
 
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::{Arc, Mutex, Weak};
 
 use constant_time_eq::constant_time_eq;
 use data_encoding::HEXLOWER;
@@ -22,6 +24,27 @@ use zeroize::Zeroizing;
 
 use crate::error::VaultError;
 use crate::vault::{DataEnvelope, VAULT_KEY_LEN, VaultKey};
+
+/// Serializes keyring first-open load/create/store sequences per
+/// service/account slot within the process so concurrent callers cannot
+/// observe a missing entry and publish different keys for the same slot.
+/// Distinct slots remain independent and can open concurrently.
+type SlotLockMap = BTreeMap<(String, String), Weak<Mutex<()>>>;
+
+static OPEN_OR_CREATE_LOCKS: Mutex<SlotLockMap> = Mutex::new(BTreeMap::new());
+
+fn open_or_create_slot_lock(service: &str, account: &str) -> Arc<Mutex<()>> {
+    let key = (service.to_owned(), account.to_owned());
+    let mut locks = OPEN_OR_CREATE_LOCKS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(key, Arc::downgrade(&lock));
+    lock
+}
 
 /// Secret Service service name used for the mxcat vault key.
 pub const KEYRING_SERVICE: &str = "mxcat.vault";
@@ -151,6 +174,13 @@ impl KeyringVault {
         service: &str,
         account: &str,
     ) -> Result<Self, VaultError> {
+        if !store.is_available() {
+            return Err(VaultError::KeyringUnavailable);
+        }
+        let slot_lock = open_or_create_slot_lock(service, account);
+        let _open_guard = slot_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if !store.is_available() {
             return Err(VaultError::KeyringUnavailable);
         }

@@ -290,6 +290,9 @@ impl VaultData {
             if record.generation != factor.generation {
                 return Err(TotpRuntimeError::Storage);
             }
+            if record.local_admin && record.peer.is_some() {
+                return Err(TotpRuntimeError::Storage);
+            }
             if let Some(peer) = &record.peer
                 && (peer.is_empty()
                     || peer.len() > 255
@@ -301,7 +304,8 @@ impl VaultData {
                 .state
                 .validate()
                 .map_err(|_| TotpRuntimeError::Storage)?;
-            if !rate_keys.insert((record.factor.as_str(), record.peer.as_deref())) {
+            let subject = record.subject().map_err(|_| TotpRuntimeError::Storage)?;
+            if !rate_keys.insert((record.factor.as_str(), subject)) {
                 return Err(TotpRuntimeError::Storage);
             }
         }
@@ -358,12 +362,12 @@ impl VaultData {
         &self,
         factor: &str,
         generation: u64,
-        peer: Option<&str>,
+        subject: &RateSubject,
     ) -> Result<Option<RateState>, TotpRuntimeError> {
         match self.rate.iter().find(|record| {
             record.factor == factor
                 && record.generation == generation
-                && record.peer.as_deref() == peer
+                && record.matches_subject(subject)
         }) {
             None => Ok(None),
             Some(record) => {
@@ -380,23 +384,29 @@ impl VaultData {
         &mut self,
         factor: &str,
         generation: u64,
-        peer: Option<&str>,
+        subject: &RateSubject,
         now_secs: u64,
     ) -> Result<&mut RateState, TotpRuntimeError> {
         if let Some(index) = self.rate.iter().position(|record| {
             record.factor == factor
                 && record.generation == generation
-                && record.peer.as_deref() == peer
+                && record.matches_subject(subject)
         }) {
             return Ok(&mut self.rate[index].state);
         }
         if self.rate.len() >= MAX_RATE_ENTRIES {
             return Err(TotpRuntimeError::RateLimited);
         }
+        let (local_admin, peer) = match subject {
+            RateSubject::Factor => (false, None),
+            RateSubject::LocalAdmin => (true, None),
+            RateSubject::Peer(peer) => (false, Some(peer.clone())),
+        };
         self.rate.push(RateRecord {
             factor: factor.to_owned(),
             generation,
-            peer: peer.map(str::to_owned),
+            local_admin,
+            peer,
             state: RateState::new(),
         });
         let last = self.rate.len() - 1;
@@ -442,14 +452,51 @@ struct ReplayRecord {
     state: ReplayState,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Typed durable rate-limit subject. Local administrative verification is a
+/// distinct key space from remote DeviceId peers so a printable peer name
+/// cannot collide with local verification state.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum RateSubject {
+    Factor,
+    LocalAdmin,
+    Peer(String),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RateRecord {
     factor: String,
     generation: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    local_admin: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     peer: Option<String>,
     state: RateState,
+}
+
+impl RateRecord {
+    fn subject(&self) -> Result<RateSubject, TotpRuntimeError> {
+        match (self.local_admin, self.peer.as_deref()) {
+            (true, None) => Ok(RateSubject::LocalAdmin),
+            (true, Some(_)) => Err(TotpRuntimeError::Storage),
+            (false, None) => Ok(RateSubject::Factor),
+            (false, Some(peer)) => Ok(RateSubject::Peer(peer.to_owned())),
+        }
+    }
+
+    fn matches_subject(&self, subject: &RateSubject) -> bool {
+        match subject {
+            RateSubject::Factor => !self.local_admin && self.peer.is_none(),
+            RateSubject::LocalAdmin => self.local_admin && self.peer.is_none(),
+            RateSubject::Peer(peer) => {
+                !self.local_admin && self.peer.as_deref() == Some(peer.as_str())
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -745,6 +792,41 @@ fn marker_from_data(data: &VaultData) -> BindingMarker {
     BindingMarker {
         schema_version: MARKER_SCHEMA_VERSION,
         services,
+    }
+}
+
+fn selected_backend_label(backend: VaultBackend) -> &'static str {
+    match backend {
+        VaultBackend::SecretService => "keyring",
+        VaultBackend::PassphraseRequired => "passphrase",
+    }
+}
+
+/// Derive the backend label from persisted artifacts. The live OS keyring
+/// probe is only consulted when no persisted TOTP state exists. A keyring
+/// backend marker identifies keyring vaults; a wrapped-key envelope identifies
+/// passphrase vaults; both or an initialized state without either fails closed
+/// as unavailable/inconsistent instead of misreporting the live probe.
+fn persisted_backend_label(
+    anchor_path: &Path,
+    root: &Path,
+) -> Result<Option<&'static str>, TotpRuntimeError> {
+    let backend_marker = load_backend_marker(anchor_path)?;
+    let marker = load_binding_marker(anchor_path)?;
+    let anchor = load_anchor_metadata(anchor_path)?;
+    let vault = VaultStore::open(root).map_err(map_vault)?;
+    let wrapped = vault.load_wrapped_key().map_err(map_vault)?;
+    match (backend_marker, wrapped) {
+        (Some(_), Some(_)) => Err(TotpRuntimeError::Incompatible),
+        (Some(_), None) => Ok(Some("keyring")),
+        (None, Some(_)) => Ok(Some("passphrase")),
+        (None, None) => {
+            if marker.is_some() || anchor.is_some() {
+                Err(TotpRuntimeError::Incompatible)
+            } else {
+                Ok(None)
+            }
+        }
     }
 }
 
@@ -1284,17 +1366,6 @@ impl TotpService {
 
     /// Non-secret store state summary for list/capability output.
     pub fn list(&self, policies: &ServicePolicyState, now_mono_ms: u64) -> TotpListSummary {
-        let backend = {
-            let inner = self
-                .inner
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match inner.backend.selected() {
-                VaultBackend::SecretService => "keyring",
-                VaultBackend::PassphraseRequired => "passphrase",
-            }
-        }
-        .to_owned();
         let mut bindings = Vec::new();
         for policy in &policies.policies {
             if policy.is_totp() {
@@ -1308,62 +1379,77 @@ impl TotpService {
                 });
             }
         }
-        let locked = {
+        let (unlocked_backend, locked_inputs) = {
             let inner = self
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if inner.key.is_some() {
-                None
-            } else {
-                let root = inner.root.clone();
-                let anchor_path = inner.anchor_path.clone();
-                let anchor = load_anchor_metadata(&anchor_path);
-                let state = match VaultStore::open(&root) {
-                    Err(_) => {
-                        return TotpListSummary {
-                            vault_state: "corrupt".to_owned(),
-                            backend,
-                            installation_id: None,
-                            profiles: Vec::new(),
-                            bindings,
-                            clock_jump_warning: None,
-                        };
-                    }
-                    Ok(vault) => match vault.load_data(KeyNamespace::Totp) {
-                        Err(VaultError::RollbackDetected) => "rollback",
-                        Err(_) => "corrupt",
-                        Ok(Some(stored)) => match anchor {
-                            Ok(Some(anchor))
-                                if anchor.data_generation > stored.marker.generation =>
-                            {
-                                "rollback"
-                            }
-                            Ok(Some(anchor))
-                                if anchor.data_generation != stored.marker.generation
-                                    || anchor.data_generation != stored.envelope.generation =>
-                            {
-                                "corrupt"
-                            }
-                            Ok(Some(_)) => "locked",
-                            Ok(None) => "rollback",
-                            Err(TotpRuntimeError::Rollback) => "rollback",
-                            Err(_) => "corrupt",
-                        },
-                        Ok(None) => match anchor {
-                            Ok(Some(anchor)) if anchor.data_generation > 0 => "rollback",
-                            _ => {
-                                if vault.load_wrapped_key().ok().flatten().is_some() {
-                                    "locked"
-                                } else {
-                                    "uninitialized"
-                                }
-                            }
-                        },
-                    },
-                };
-                Some(state)
+            match &inner.key {
+                Some(UnlockedKey::Passphrase(_)) => (Some("passphrase"), None),
+                Some(UnlockedKey::Keyring(_)) => (Some("keyring"), None),
+                None => (
+                    None,
+                    Some((
+                        inner.root.clone(),
+                        inner.anchor_path.clone(),
+                        Arc::clone(&inner.backend),
+                    )),
+                ),
             }
+        };
+        let (backend, locked) = if let Some(label) = unlocked_backend {
+            (label.to_owned(), None)
+        } else {
+            let (root, anchor_path, backend_impl) =
+                locked_inputs.expect("locked inputs when key is absent");
+            let backend = match persisted_backend_label(&anchor_path, &root) {
+                Ok(Some(label)) => label.to_owned(),
+                Ok(None) => selected_backend_label(backend_impl.selected()).to_owned(),
+                Err(_) => "unavailable".to_owned(),
+            };
+            let anchor = load_anchor_metadata(&anchor_path);
+            let state = match VaultStore::open(&root) {
+                Err(_) => {
+                    return TotpListSummary {
+                        vault_state: "corrupt".to_owned(),
+                        backend,
+                        installation_id: None,
+                        profiles: Vec::new(),
+                        bindings,
+                        clock_jump_warning: None,
+                    };
+                }
+                Ok(vault) => match vault.load_data(KeyNamespace::Totp) {
+                    Err(VaultError::RollbackDetected) => "rollback",
+                    Err(_) => "corrupt",
+                    Ok(Some(stored)) => match anchor {
+                        Ok(Some(anchor)) if anchor.data_generation > stored.marker.generation => {
+                            "rollback"
+                        }
+                        Ok(Some(anchor))
+                            if anchor.data_generation != stored.marker.generation
+                                || anchor.data_generation != stored.envelope.generation =>
+                        {
+                            "corrupt"
+                        }
+                        Ok(Some(_)) => "locked",
+                        Ok(None) => "rollback",
+                        Err(TotpRuntimeError::Rollback) => "rollback",
+                        Err(_) => "corrupt",
+                    },
+                    Ok(None) => match anchor {
+                        Ok(Some(anchor)) if anchor.data_generation > 0 => "rollback",
+                        _ => {
+                            if vault.load_wrapped_key().ok().flatten().is_some() {
+                                "locked"
+                            } else {
+                                "uninitialized"
+                            }
+                        }
+                    },
+                },
+            };
+            (backend, Some(state))
         };
         if let Some(state) = locked {
             for binding in &mut bindings {
@@ -1445,6 +1531,56 @@ impl TotpService {
         }
     }
 
+    fn pending_slot_available(
+        inner: &mut TotpInner,
+        name: &str,
+        now_mono_ms: u64,
+    ) -> Result<(), TotpRuntimeError> {
+        Self::purge_pending(inner, now_mono_ms);
+        if inner.pending.len() >= MAX_PENDING_ENROLLMENTS
+            || inner.pending.values().any(|entry| entry.name() == name)
+        {
+            return Err(TotpRuntimeError::InvalidRequest);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_pending_entry(
+        inner: &mut TotpInner,
+        kind: PendingKind,
+        connection_id: u64,
+        now_mono_ms: u64,
+        warning: Option<String>,
+        seed: Zeroizing<[u8; SEED_BYTES]>,
+        enrollment_id: String,
+        nonce: String,
+        staged_generation: Option<u64>,
+    ) -> TotpEnrollmentStarted {
+        let name = match &kind {
+            PendingKind::NewProfile { name, .. } | PendingKind::Rotate { name, .. } => name.clone(),
+        };
+        inner.pending.insert(
+            enrollment_id.clone(),
+            PendingEntry {
+                nonce: nonce.clone(),
+                connection_id,
+                kind,
+                seed,
+                staged_generation,
+                started_ms: now_mono_ms,
+                invalid_confirmations: 0,
+            },
+        );
+        TotpEnrollmentStarted {
+            enrollment_id,
+            nonce,
+            name,
+            expires_in_ms: ENROLLMENT_PENDING_TTL_MS,
+            warning,
+        }
+    }
+
     fn start_pending(
         &self,
         kind: PendingKind,
@@ -1475,34 +1611,21 @@ impl TotpService {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Self::purge_pending(&mut inner, now_mono_ms);
-        if inner.pending.len() >= MAX_PENDING_ENROLLMENTS
-            || inner.pending.values().any(|entry| entry.name() == name)
-        {
-            return Err(TotpRuntimeError::InvalidRequest);
-        }
+        Self::pending_slot_available(&mut inner, &name, now_mono_ms)?;
         let seed = Zeroizing::new(random_bytes::<SEED_BYTES>()?);
         let enrollment_id = random_hex_16()?;
         let nonce = random_hex_16()?;
-        inner.pending.insert(
-            enrollment_id.clone(),
-            PendingEntry {
-                nonce: nonce.clone(),
-                connection_id,
-                kind,
-                seed,
-                staged_generation,
-                started_ms: now_mono_ms,
-                invalid_confirmations: 0,
-            },
-        );
-        Ok(TotpEnrollmentStarted {
+        Ok(Self::insert_pending_entry(
+            &mut inner,
+            kind,
+            connection_id,
+            now_mono_ms,
+            warning,
+            seed,
             enrollment_id,
             nonce,
-            name,
-            expires_in_ms: ENROLLMENT_PENDING_TTL_MS,
-            warning,
-        })
+            staged_generation,
+        ))
     }
 
     /// Begin a new random profile enrollment. The seed stays in memory only.
@@ -1707,34 +1830,6 @@ impl TotpService {
         } else {
             self.reauthenticate(reauth)?;
         }
-        if let Some(code) = current_code
-            && !recovery
-        {
-            let outcome: Result<(), TotpRuntimeError> =
-                self.transact(now_mono_ms, |_inner, data, _generation, _key| {
-                    let factor = data.factor(&name).ok_or(TotpRuntimeError::NotFound)?;
-                    let generation = factor.generation;
-                    match verify_factor_in_data(
-                        data,
-                        &name,
-                        generation,
-                        "local-admin",
-                        code.expose(),
-                        now_unix_secs,
-                        now_rate_secs,
-                    )? {
-                        (FactorVerification::Approved { .. }, _) => Ok((Ok(()), true)),
-                        (FactorVerification::Rejected, _) => {
-                            Ok((Err(TotpRuntimeError::Denied), true))
-                        }
-                        (FactorVerification::RateLimited, dirty) => {
-                            Ok((Err(TotpRuntimeError::RateLimited), dirty))
-                        }
-                        (FactorVerification::Unavailable, _) => Err(TotpRuntimeError::Storage),
-                    }
-                })?;
-            outcome?;
-        }
         let warning = recovery.then(|| ROTATION_RECOVERY_WARNING.to_owned());
         if recovery {
             tracing::warn!(
@@ -1742,17 +1837,80 @@ impl TotpService {
                 "explicit local TOTP recovery started without current-code verification"
             );
         }
-        self.start_pending(
-            PendingKind::Rotate {
-                name,
-                issuer,
-                account,
-                recovery,
-            },
-            connection_id,
-            now_mono_ms,
-            warning,
-        )
+        let seed = Zeroizing::new(random_bytes::<SEED_BYTES>()?);
+        let enrollment_id = random_hex_16()?;
+        let nonce = random_hex_16()?;
+        let pending_name = name.clone();
+        let kind = PendingKind::Rotate {
+            name,
+            issuer,
+            account,
+            recovery,
+        };
+        // Verify the current code and stage the pending seed in one exclusive
+        // transaction. The staged generation is the factor generation observed
+        // in the same locked vault state; a concurrent confirm cannot slip
+        // between verification and staging and rebind stale authorization.
+        let outcome: Result<TotpEnrollmentStarted, TotpRuntimeError> =
+            self.transact(now_mono_ms, |inner, data, _generation, _key| {
+                Self::pending_slot_available(inner, &pending_name, now_mono_ms)?;
+                let factor = data
+                    .factor(&pending_name)
+                    .ok_or(TotpRuntimeError::NotFound)?;
+                let staged_generation = Some(factor.generation);
+                if let Some(code) = current_code
+                    && !recovery
+                {
+                    let generation = staged_generation.ok_or(TotpRuntimeError::InvalidRequest)?;
+                    match verify_factor_in_data(
+                        data,
+                        &pending_name,
+                        generation,
+                        &RateSubject::LocalAdmin,
+                        code.expose(),
+                        now_unix_secs,
+                        now_rate_secs,
+                    )? {
+                        (FactorVerification::Approved { .. }, dirty) => {
+                            let started = Self::insert_pending_entry(
+                                inner,
+                                kind,
+                                connection_id,
+                                now_mono_ms,
+                                warning.clone(),
+                                seed,
+                                enrollment_id,
+                                nonce,
+                                staged_generation,
+                            );
+                            Ok((Ok(started), dirty))
+                        }
+                        (FactorVerification::Rejected, dirty) => {
+                            Ok((Err(TotpRuntimeError::Denied), dirty))
+                        }
+                        (FactorVerification::RateLimited, dirty) => {
+                            Ok((Err(TotpRuntimeError::RateLimited), dirty))
+                        }
+                        (FactorVerification::Unavailable, _) => Err(TotpRuntimeError::Storage),
+                    }
+                } else if recovery {
+                    let started = Self::insert_pending_entry(
+                        inner,
+                        kind,
+                        connection_id,
+                        now_mono_ms,
+                        warning.clone(),
+                        seed,
+                        enrollment_id,
+                        nonce,
+                        staged_generation,
+                    );
+                    Ok((Ok(started), false))
+                } else {
+                    Ok((Err(TotpRuntimeError::InvalidRequest), false))
+                }
+            })?;
+        outcome
     }
 
     /// Confirm a staged rotation; atomically switches seed and generation and
@@ -1877,7 +2035,7 @@ impl TotpService {
                     data,
                     &name,
                     generation,
-                    "local-admin",
+                    &RateSubject::LocalAdmin,
                     code.expose(),
                     now_unix_secs,
                     now_rate_secs,
@@ -1922,7 +2080,7 @@ impl TotpService {
                     data,
                     &name,
                     generation,
-                    "local-admin",
+                    &RateSubject::LocalAdmin,
                     code.expose(),
                     now_unix_secs,
                     now_rate_secs,
@@ -1969,6 +2127,11 @@ impl TotpService {
         service: &str,
         existing_required_method: Option<&str>,
     ) -> Result<ListenerTotpResolution, TotpRuntimeError> {
+        // Read and validate every metadata artifact under one exclusive profile
+        // lock. acquire_lock creates the private vault root/lock when absent so
+        // concurrent first initialization is serialized against this snapshot.
+        let vault = VaultStore::open(root).map_err(map_vault)?;
+        let _lock = acquire_lock(root)?;
         let marker = load_binding_marker(anchor_path)?;
         if marker
             .as_ref()
@@ -1976,29 +2139,16 @@ impl TotpService {
         {
             return Err(TotpRuntimeError::Locked);
         }
-        let root_exists = match fs::symlink_metadata(root) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    return Err(TotpRuntimeError::Storage);
-                }
-                true
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-            Err(_) => return Err(TotpRuntimeError::Storage),
-        };
-        let (stored, wrapped) = if root_exists {
-            let vault = VaultStore::open(root).map_err(map_vault)?;
-            let _lock = acquire_lock(root)?;
-            let stored = vault.load_data(KeyNamespace::Totp).map_err(map_vault)?;
-            let wrapped = vault
-                .load_wrapped_key()
-                .map_err(map_vault)?
-                .map(|wrapped| wrapped.marker.generation);
-            (stored, wrapped)
-        } else {
-            (None, None)
-        };
+        let stored = vault.load_data(KeyNamespace::Totp).map_err(map_vault)?;
+        let wrapped = vault
+            .load_wrapped_key()
+            .map_err(map_vault)?
+            .map(|wrapped| wrapped.marker.generation);
         let anchor = load_anchor_metadata(anchor_path)?;
+        let backend_marker = load_backend_marker(anchor_path)?;
+        if backend_marker.is_some() && wrapped.is_some() {
+            return Err(TotpRuntimeError::Incompatible);
+        }
         if stored.is_none() {
             if anchor.is_some() || marker.is_some() {
                 return Err(TotpRuntimeError::Rollback);
@@ -2104,8 +2254,30 @@ impl TotpService {
                 return Err(TotpRuntimeError::Locked);
             }
             return self.transact(now_mono_ms, |inner, data, _gen, _key| {
+                let marker = load_binding_marker(&inner.anchor_path)?;
                 if data.binding_for_service(service.as_str()).is_some() {
                     return Err(TotpRuntimeError::Incompatible);
+                }
+                if marker.as_ref().is_some_and(|marker| {
+                    marker.services.iter().any(|item| item == service.as_str())
+                }) {
+                    return Err(TotpRuntimeError::Incompatible);
+                }
+                let mut expected: Vec<String> = data
+                    .bindings
+                    .iter()
+                    .map(|binding| binding.service.clone())
+                    .collect();
+                expected.sort();
+                expected.dedup();
+                match &marker {
+                    Some(marker) if marker.services != expected => {
+                        return Err(TotpRuntimeError::Incompatible);
+                    }
+                    None if !expected.is_empty() => {
+                        return Err(TotpRuntimeError::Incompatible);
+                    }
+                    _ => {}
                 }
                 let factor = data.factor(&requested).ok_or(TotpRuntimeError::NotFound)?;
                 if data.installation_id.is_empty() {
@@ -2354,11 +2526,12 @@ impl TotpService {
             if record.generation != generation {
                 return Ok((FactorVerification::Unavailable, false));
             }
+            let subject = RateSubject::Peer(peer.to_owned());
             match verify_factor_in_data(
                 data,
                 factor,
                 generation,
-                peer,
+                &subject,
                 code,
                 now_unix_secs,
                 now_rate_secs,
@@ -2453,23 +2626,23 @@ fn rate_check(
     data: &VaultData,
     factor: &str,
     generation: u64,
-    peer: &str,
+    subject: &RateSubject,
     now_secs: u64,
 ) -> Result<(), TotpRuntimeError> {
     let mut factor_state = data
-        .rate_entry(factor, generation, None)?
+        .rate_entry(factor, generation, &RateSubject::Factor)?
         .unwrap_or_default();
     factor_state.session_attempts = 0;
     factor_state.peer_factor_failures = FailureWindow::default();
     factor_state
         .check(now_secs)
         .map_err(|_| TotpRuntimeError::RateLimited)?;
-    let mut peer_state = data
-        .rate_entry(factor, generation, Some(peer))?
+    let mut subject_state = data
+        .rate_entry(factor, generation, subject)?
         .unwrap_or_default();
-    peer_state.session_attempts = 0;
-    peer_state.factor_failures = FailureWindow::default();
-    peer_state
+    subject_state.session_attempts = 0;
+    subject_state.factor_failures = FailureWindow::default();
+    subject_state
         .check(now_secs)
         .map_err(|_| TotpRuntimeError::RateLimited)?;
     Ok(())
@@ -2482,12 +2655,12 @@ fn record_rate_failure(
     data: &mut VaultData,
     factor: &str,
     generation: u64,
-    peer: &str,
+    subject: &RateSubject,
     now_secs: u64,
 ) -> Result<bool, TotpRuntimeError> {
     let mut threshold = false;
     {
-        let state = data.rate_entry_mut(factor, generation, None, now_secs)?;
+        let state = data.rate_entry_mut(factor, generation, &RateSubject::Factor, now_secs)?;
         state.session_attempts = 0;
         state.peer_factor_failures = FailureWindow::default();
         if state.record_failure(now_secs).is_err() {
@@ -2496,7 +2669,7 @@ fn record_rate_failure(
         state.peer_factor_failures = FailureWindow::default();
     }
     {
-        let state = data.rate_entry_mut(factor, generation, Some(peer), now_secs)?;
+        let state = data.rate_entry_mut(factor, generation, subject, now_secs)?;
         state.session_attempts = 0;
         state.factor_failures = FailureWindow::default();
         if state.record_failure(now_secs).is_err() {
@@ -2511,16 +2684,16 @@ fn record_rate_success(
     data: &mut VaultData,
     factor: &str,
     generation: u64,
-    peer: &str,
+    subject: &RateSubject,
     now_secs: u64,
 ) {
-    if let Ok(state) = data.rate_entry_mut(factor, generation, None, now_secs) {
+    if let Ok(state) = data.rate_entry_mut(factor, generation, &RateSubject::Factor, now_secs) {
         state.session_attempts = 0;
         state.peer_factor_failures = FailureWindow::default();
         state.record_success(now_secs);
     }
-    if let Ok(state) = data.rate_entry_mut(factor, generation, Some(peer), now_secs) {
-        // Clear only this peer's counter; factor-wide failures remain.
+    if let Ok(state) = data.rate_entry_mut(factor, generation, subject, now_secs) {
+        // Clear only this subject's counter; factor-wide failures remain.
         state.peer_factor_failures = FailureWindow::default();
         state.factor_failures = FailureWindow::default();
         state.cooldown_until_secs = None;
@@ -2536,7 +2709,7 @@ fn verify_factor_in_data(
     data: &mut VaultData,
     factor: &str,
     generation: u64,
-    peer: &str,
+    subject: &RateSubject,
     code: &str,
     now_unix_secs: u64,
     now_rate_secs: u64,
@@ -2544,7 +2717,7 @@ fn verify_factor_in_data(
     if validate_wall_time(now_unix_secs).is_err() {
         return Ok((FactorVerification::Unavailable, false));
     }
-    if rate_check(data, factor, generation, peer, now_rate_secs).is_err() {
+    if rate_check(data, factor, generation, subject, now_rate_secs).is_err() {
         return Ok((FactorVerification::RateLimited, false));
     }
     let seed = {
@@ -2557,7 +2730,7 @@ fn verify_factor_in_data(
     let step = match verify_seed_step(&seed, code, now_unix_secs) {
         Ok(step) => step,
         Err(_) => {
-            let threshold = record_rate_failure(data, factor, generation, peer, now_rate_secs)?;
+            let threshold = record_rate_failure(data, factor, generation, subject, now_rate_secs)?;
             let outcome = if threshold {
                 FactorVerification::RateLimited
             } else {
@@ -2570,7 +2743,7 @@ fn verify_factor_in_data(
     let acceptance = match base.check_and_accept(generation, step) {
         Ok(acceptance) => acceptance,
         Err(_) => {
-            let threshold = record_rate_failure(data, factor, generation, peer, now_rate_secs)?;
+            let threshold = record_rate_failure(data, factor, generation, subject, now_rate_secs)?;
             let outcome = if threshold {
                 FactorVerification::RateLimited
             } else {
@@ -2580,7 +2753,7 @@ fn verify_factor_in_data(
         }
     };
     data.set_replay(factor, acceptance.state);
-    record_rate_success(data, factor, generation, peer, now_rate_secs);
+    record_rate_success(data, factor, generation, subject, now_rate_secs);
     Ok((FactorVerification::Approved { step }, true))
 }
 

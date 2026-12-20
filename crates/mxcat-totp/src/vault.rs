@@ -969,6 +969,7 @@ impl VaultStore {
         artifact: &str,
         bytes: &[u8],
         generation: u64,
+        retain_backup: bool,
     ) -> Result<StoreMarker, VaultError> {
         if generation == 0 {
             return Err(VaultError::InvalidGeneration);
@@ -1002,8 +1003,19 @@ impl VaultStore {
         } else {
             None
         };
-        if let Some(old) = &previous {
-            self.atomic_write(&backup_path, old)?;
+        if retain_backup {
+            if let Some(old) = &previous {
+                self.atomic_write(&backup_path, old)?;
+            }
+        } else {
+            // Passphrase rewraps must not leave the old wrapped-key envelope
+            // behind: it still unwraps with the superseded passphrase. Remove
+            // any retained backup before publishing the new envelope and fail
+            // closed if it cannot be removed.
+            if backup_exists {
+                fs::remove_file(&backup_path).map_err(VaultError::Io)?;
+                Self::sync_dir(&self.root)?;
+            }
         }
         self.atomic_write(&current_path, bytes)?;
         let marker = StoreMarker {
@@ -1074,7 +1086,12 @@ impl VaultStore {
     pub fn store_data_atomic(&self, envelope: &DataEnvelope) -> Result<StoreMarker, VaultError> {
         envelope.validate_metadata()?;
         let bytes = envelope.to_bytes()?;
-        self.commit_atomic(envelope.namespace.artifact(), &bytes, envelope.generation)
+        self.commit_atomic(
+            envelope.namespace.artifact(),
+            &bytes,
+            envelope.generation,
+            true,
+        )
     }
 
     /// Roll back a data artifact one generation to its retained backup.
@@ -1161,17 +1178,21 @@ impl VaultStore {
         if wrapped.generation > marker.generation {
             return Err(VaultError::StoreInconsistent);
         }
-        if let Some(backup_bytes) = backup {
-            let backup_wrapped = WrappedVaultKey::from_bytes(&backup_bytes)?;
-            if backup_wrapped.generation > marker.generation {
-                return Err(VaultError::StoreInconsistent);
-            }
+        if backup.is_some() {
+            // A wrapped-key backup retains a superseded passphrase envelope.
+            // Current stores never retain one; reject any leftover backup.
+            return Err(VaultError::StoreInconsistent);
         }
         Ok(Some(StoredWrappedKey { wrapped, marker }))
     }
 
-    /// Atomically store a wrapped-key envelope using the same marker and backup
-    /// rules as data envelopes.
+    /// Atomically store a wrapped-key envelope with marker rollback
+    /// protection and without retaining the superseded envelope as a backup.
+    ///
+    /// A passphrase rewrap advances the wrapped-key generation with a new
+    /// passphrase. Keeping the previous wrapped envelope as `vault-key.vault.bak`
+    /// would leave the old passphrase able to unwrap the same vault key, so the
+    /// wrapped-key artifact never retains a backup envelope.
     ///
     /// # Errors
     ///
@@ -1182,6 +1203,6 @@ impl VaultStore {
         wrapped: &WrappedVaultKey,
     ) -> Result<StoreMarker, VaultError> {
         let bytes = wrapped.to_bytes()?;
-        self.commit_atomic(KEY_ARTIFACT, &bytes, wrapped.generation)
+        self.commit_atomic(KEY_ARTIFACT, &bytes, wrapped.generation, false)
     }
 }
