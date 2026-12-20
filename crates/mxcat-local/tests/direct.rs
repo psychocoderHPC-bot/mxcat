@@ -609,6 +609,32 @@ async fn pending_handshake_cap_rejects_excess_connections() {
 }
 
 #[test]
+fn default_pending_handshake_limit_matches_protocol_constant() {
+    assert_eq!(
+        mxcat_local::DEFAULT_MAX_PENDING_HANDSHAKES,
+        mxcat_protocol::MAX_PENDING_SIGNAL_HANDSHAKES
+    );
+}
+
+#[tokio::test]
+async fn listener_rejects_lease_shorter_than_three_heartbeats() {
+    let lab = Lab::new();
+    let mut cfg = config(&lab, ServiceMode::Exclusive);
+    cfg.heartbeat_ms = 20_000;
+    cfg.lease_timeout_ms = 59_999;
+    assert!(matches!(
+        DirectListener::bind(cfg).await,
+        Err(LocalError::EndpointRejected("invalid lease timeout"))
+    ));
+
+    let mut accepted = config(&lab, ServiceMode::Exclusive);
+    accepted.heartbeat_ms = 20_000;
+    accepted.lease_timeout_ms = 60_000;
+    let listener = DirectListener::bind(accepted).await.unwrap();
+    listener.shutdown().await;
+}
+
+#[test]
 fn direct_backoff_is_bounded_between_100ms_and_1s() {
     let mut backoff = DirectBackoff::new();
     let delays = (0..6).map(|_| backoff.next_delay()).collect::<Vec<_>>();

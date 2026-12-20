@@ -36,7 +36,7 @@ use crate::tls::{
 };
 
 /// Default maximum concurrent pending TLS handshakes.
-pub const DEFAULT_MAX_PENDING_HANDSHAKES: usize = 16;
+pub const DEFAULT_MAX_PENDING_HANDSHAKES: usize = mxcat_protocol::MAX_PENDING_SIGNAL_HANDSHAKES;
 /// Default maximum established signaling sessions.
 pub const DEFAULT_MAX_SESSIONS: usize = 16;
 /// Default multi-client capacity.
@@ -162,7 +162,10 @@ impl ListenerConfig {
         }
         if self.lease_timeout_ms == 0
             || self.lease_timeout_ms > MAX_LEASE_TIMEOUT_MS
-            || self.heartbeat_ms >= self.lease_timeout_ms
+            || !mxcat_protocol::lease_timeout_covers_heartbeats(
+                self.heartbeat_ms,
+                self.lease_timeout_ms,
+            )
         {
             return Err(LocalError::EndpointRejected("invalid lease timeout"));
         }

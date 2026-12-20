@@ -6,11 +6,12 @@ use mxcat_protocol::{
     MAX_DAEMON_APP_QUEUE_BYTES, MAX_DATA_FRAME_PAYLOAD_BYTES, MAX_IPC_FRAME_BYTES,
     MAX_QUEUED_BYTES_PER_STREAM_DIRECTION, MAX_SDP_BYTES, MAX_SDP_FRAGMENT_BYTES,
     MAX_SDP_FRAGMENTS, MAX_SESSION_APP_QUEUE_BYTES, MAX_STREAMS_PER_SESSION, MAX_TTL_MS,
-    ProtocolError, validate_candidate_count, validate_control_payload_len,
-    validate_daemon_queue_bytes, validate_data_payload_len, validate_enrollment_payload_len,
-    validate_enrollment_ttl_ms, validate_ipc_frame_len, validate_sdp_fragment_count,
-    validate_sdp_fragment_len, validate_sdp_len, validate_session_queue_bytes,
-    validate_stream_count, validate_stream_queue_bytes, validate_ttl_ms,
+    ProtocolError, lease_timeout_covers_heartbeats, validate_candidate_count,
+    validate_control_payload_len, validate_daemon_queue_bytes, validate_data_payload_len,
+    validate_enrollment_payload_len, validate_enrollment_ttl_ms, validate_ipc_frame_len,
+    validate_sdp_fragment_count, validate_sdp_fragment_len, validate_sdp_len,
+    validate_session_queue_bytes, validate_stream_count, validate_stream_queue_bytes,
+    validate_ttl_ms,
 };
 
 #[test]
@@ -18,7 +19,7 @@ fn t19_limit_constants_match_design() {
     assert_eq!(MAX_CONTROL_PAYLOAD_BYTES, 16 * 1024);
     assert_eq!(MAX_SDP_BYTES, 64 * 1024);
     assert_eq!(MAX_SDP_FRAGMENT_BYTES, 12 * 1024);
-    assert_eq!(MAX_SDP_FRAGMENTS, 8);
+    assert_eq!(MAX_SDP_FRAGMENTS, 9);
     assert_eq!(MAX_CANDIDATES_PER_PEER_GENERATION, 64);
     assert_eq!(INITIAL_RECEIVE_CREDIT_BYTES, 64 * 1024);
     assert_eq!(MAX_STREAMS_PER_SESSION, 32);
@@ -52,6 +53,9 @@ fn t19_limit_validation_helpers_enforce_boundaries() {
         validate_sdp_fragment_count(MAX_SDP_FRAGMENTS + 1),
         Err(ProtocolError::InvalidSdpFragment("too_many_parts"))
     ));
+    assert!(lease_timeout_covers_heartbeats(20_000, 60_000));
+    assert!(!lease_timeout_covers_heartbeats(20_000, 59_999));
+    assert!(!lease_timeout_covers_heartbeats(u64::MAX, u64::MAX));
 
     assert!(validate_candidate_count(MAX_CANDIDATES_PER_PEER_GENERATION).is_ok());
     assert_eq!(

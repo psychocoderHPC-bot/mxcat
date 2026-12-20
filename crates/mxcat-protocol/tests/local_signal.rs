@@ -7,12 +7,38 @@ use mxcat_protocol::local::{
     decode_signal_frame, decode_signal_length, encode_signal_frame,
 };
 use mxcat_protocol::{
-    AuthorizationMethod, Availability, DurationMs, MessageId, MessageKind, PROTOCOL_VERSION,
-    PeerRole, Port, ProtocolError, ServiceMode, ServiceName, TimestampMs,
+    AttemptId, AuthorizationMethod, Availability, DtlsFingerprint, DurationMs,
+    FingerprintAlgorithm, InstanceId, MessageId, MessageKind, PROTOCOL_VERSION, PeerRole, Port,
+    ProtocolError, RequestId, ServiceMode, ServiceName, SessionId, TransferId,
 };
 
 fn message_id() -> MessageId {
     MessageId::new("0123456789abcdef0123456789abcdef").expect("message id")
+}
+
+fn request_id() -> RequestId {
+    RequestId::new("11111111111111111111111111111111").expect("request id")
+}
+
+fn instance_id() -> InstanceId {
+    InstanceId::new("22222222222222222222222222222222").expect("instance id")
+}
+
+fn attempt_id() -> AttemptId {
+    AttemptId::new("33333333333333333333333333333333").expect("attempt id")
+}
+
+fn session_id() -> SessionId {
+    SessionId::new("44444444444444444444444444444444").expect("session id")
+}
+
+fn service(name: &str) -> ServiceName {
+    ServiceName::new(name).expect("service")
+}
+
+fn fingerprint() -> DtlsFingerprint {
+    let value = (0..32).map(|_| "AB").collect::<Vec<_>>().join(":");
+    DtlsFingerprint::new(FingerprintAlgorithm::Sha256, &value).expect("fingerprint")
 }
 
 fn local_message(kind: MessageKind) -> LocalMessage {
@@ -20,20 +46,17 @@ fn local_message(kind: MessageKind) -> LocalMessage {
         v: PROTOCOL_VERSION,
         kind,
         id: message_id(),
-        service: Some(ServiceName::new("foo").expect("service")),
-        sent_ms: TimestampMs::from_millis(1_000),
-        ttl_ms: DurationMs::from_millis(10_000),
+        service: service("foo"),
         request_id: None,
         instance: None,
         attempt: None,
         session: None,
-        name: None,
         port: None,
         mode: None,
         availability: None,
         reason: None,
         retry_after_ms: None,
-        authorization_method: None,
+        auth_method: None,
         handshake_limit_ms: None,
         heartbeat_ms: None,
         lease_timeout_ms: None,
@@ -45,13 +68,53 @@ fn local_message(kind: MessageKind) -> LocalMessage {
     }
 }
 
+fn local_offer() -> LocalMessage {
+    let mut offer = local_message(MessageKind::Offer);
+    offer.request_id = Some(request_id());
+    offer.instance = Some(instance_id());
+    offer.port = Some(Port::new(18080).expect("port"));
+    offer.mode = Some(ServiceMode::Exclusive);
+    offer.availability = Some(Availability::Available);
+    offer
+}
+
+fn local_reserve() -> LocalMessage {
+    let mut reserve = local_message(MessageKind::Reserve);
+    reserve.request_id = Some(request_id());
+    reserve.instance = Some(instance_id());
+    reserve.attempt = Some(attempt_id());
+    reserve
+}
+
+fn local_grant() -> LocalMessage {
+    let mut grant = local_message(MessageKind::Grant);
+    grant.request_id = Some(request_id());
+    grant.instance = Some(instance_id());
+    grant.attempt = Some(attempt_id());
+    grant.session = Some(session_id());
+    grant.auth_method = Some(LocalAuthorizationMethod::LocalMtlsV1);
+    grant.handshake_limit_ms = Some(DurationMs::from_millis(30_000));
+    grant.heartbeat_ms = Some(DurationMs::from_millis(20_000));
+    grant.lease_timeout_ms = Some(DurationMs::from_millis(120_000));
+    grant
+}
+
+fn local_rtc_offer() -> LocalMessage {
+    let mut offer = local_message(MessageKind::RtcOffer);
+    offer.session = Some(session_id());
+    offer.attempt = Some(attempt_id());
+    offer.sdp = Some(mxcat_protocol::SdpText::new("v=0\r\n").expect("sdp"));
+    offer.dtls_fingerprints = Some(vec![fingerprint()]);
+    offer
+}
+
 #[test]
 fn signaling_alpn_and_frame_constants_match_contract() {
     assert_eq!(SIGNAL_ALPN, "mxcat-signal/1");
     assert_eq!(SIGNAL_ALPN_BYTES, SIGNAL_ALPN.as_bytes());
     assert_eq!(SIGNAL_FRAME_LENGTH_BYTES, 4);
     assert_eq!(MAX_SIGNAL_FRAME_BYTES, 32 * 1024);
-    assert_eq!(MAX_PENDING_SIGNAL_HANDSHAKES, 8);
+    assert_eq!(MAX_PENDING_SIGNAL_HANDSHAKES, 16);
 }
 
 #[test]
@@ -152,11 +215,16 @@ fn incremental_decoder_handles_chunks_multiple_frames_and_partial_end() {
 }
 
 #[test]
-fn local_message_has_no_matrix_recipient_and_rejects_unknown_or_matrix_fields() {
+fn local_message_has_no_matrix_recipient_or_timestamps_and_rejects_unknown_fields() {
     let discover = local_message(MessageKind::Discover);
     discover.validate().expect("valid discover");
     let json = discover.to_json_string().expect("json");
-    assert!(!json.contains("\"to\""));
+    for forbidden in ["\"to\"", "\"sent_ms\"", "\"ttl_ms\"", "\"name\""] {
+        assert!(
+            !json.contains(forbidden),
+            "unexpected {forbidden} in {json}"
+        );
+    }
     let parsed = LocalMessage::from_json_str(&json).expect("roundtrip");
     assert_eq!(parsed, discover);
 
@@ -172,12 +240,30 @@ fn local_message_has_no_matrix_recipient_and_rejects_unknown_or_matrix_fields() 
     ));
     let matrix_json = json.replace("foo", "@alice:example.org");
     assert!(LocalMessage::from_json_str(&matrix_json).is_err());
+
+    // Known canonical fields remain subject to per-kind presence checks.
+    let mut value = serde_json::to_value(&discover).expect("value");
+    value["port"] = serde_json::json!(18080);
+    assert_eq!(
+        LocalMessage::from_json_str(&value.to_string()),
+        Err(ProtocolError::ForbiddenField("port"))
+    );
+    let mut missing = serde_json::to_value(&discover).expect("value");
+    missing.as_object_mut().expect("object").remove("service");
+    assert!(matches!(
+        LocalMessage::from_json_str(&missing.to_string()),
+        Err(ProtocolError::MalformedJson(_))
+    ));
 }
 
 #[test]
 fn local_grant_accepts_only_local_method_and_matrix_rejects_it() {
     assert_eq!(
         LocalAuthorizationMethod::parse("local-mtls-v1").expect("local method"),
+        LocalAuthorizationMethod::LocalMtlsV1
+    );
+    assert_eq!(
+        LocalAuthorizationMethod::CertificateV1,
         LocalAuthorizationMethod::LocalMtlsV1
     );
     assert!(matches!(
@@ -193,18 +279,7 @@ fn local_grant_accepts_only_local_method_and_matrix_rejects_it() {
         Err(ProtocolError::UnsupportedAuthorizationMethod(_))
     ));
 
-    let mut grant = local_message(MessageKind::Grant);
-    grant.request_id =
-        Some(mxcat_protocol::RequestId::new("11111111111111111111111111111111").expect("request"));
-    grant.instance = Some(
-        mxcat_protocol::InstanceId::new("22222222222222222222222222222222").expect("instance"),
-    );
-    grant.session =
-        Some(mxcat_protocol::SessionId::new("33333333333333333333333333333333").expect("session"));
-    grant.authorization_method = Some(LocalAuthorizationMethod::LocalMtlsV1);
-    grant.handshake_limit_ms = Some(DurationMs::from_millis(30_000));
-    grant.heartbeat_ms = Some(DurationMs::from_millis(20_000));
-    grant.lease_timeout_ms = Some(DurationMs::from_millis(120_000));
+    let grant = local_grant();
     let encoded = grant.to_signal_frame().expect("framed grant");
     let decoded = LocalMessage::from_signal_frame(&encoded).expect("decode grant");
     assert_eq!(decoded, grant);
@@ -215,6 +290,7 @@ fn local_grant_accepts_only_local_method_and_matrix_rejects_it() {
     ));
 
     let json = grant.to_json_string().expect("json");
+    assert!(json.contains("\"auth_method\":\"local-mtls-v1\""));
     let replaced = json.replace("local-mtls-v1", "device-v1");
     assert!(LocalMessage::from_json_str(&replaced).is_err());
     let matrix_json = json.replacen('{', r#"{"to":"MATRIXDEVICE","#, 1);
@@ -236,31 +312,44 @@ fn local_grant_accepts_only_local_method_and_matrix_rejects_it() {
 }
 
 #[test]
+fn local_grant_requires_at_least_three_heartbeat_intervals() {
+    for (heartbeat_ms, lease_ms, valid) in [
+        (20_000, 60_000, true),
+        (20_000, 59_999, false),
+        (60_000, 180_000, true),
+        (60_000, 179_999, false),
+        (120_000, 120_001, false),
+    ] {
+        let mut grant = local_grant();
+        grant.heartbeat_ms = Some(DurationMs::from_millis(heartbeat_ms));
+        grant.lease_timeout_ms = Some(DurationMs::from_millis(lease_ms));
+        if valid {
+            grant
+                .validate()
+                .unwrap_or_else(|err| panic!("{heartbeat_ms}/{lease_ms}: {err}"));
+            let json = grant.to_json_string().expect("json");
+            LocalMessage::from_json_str(&json).expect("roundtrip");
+        } else {
+            assert_eq!(
+                grant.validate(),
+                Err(ProtocolError::InvalidField("lease_timeout_ms")),
+                "{heartbeat_ms}/{lease_ms}"
+            );
+            let json = serde_json::to_string(&grant).expect("json");
+            assert_eq!(
+                LocalMessage::from_json_str(&json),
+                Err(ProtocolError::InvalidField("lease_timeout_ms"))
+            );
+        }
+    }
+}
+
+#[test]
 fn local_offer_and_grant_forbid_retry_after_ms() {
-    let mut offer = local_message(MessageKind::Offer);
-    offer.request_id =
-        Some(mxcat_protocol::RequestId::new("11111111111111111111111111111111").expect("request"));
-    offer.instance = Some(
-        mxcat_protocol::InstanceId::new("22222222222222222222222222222222").expect("instance"),
-    );
-    offer.name = Some(ServiceName::new("foo").expect("name"));
-    offer.port = Some(Port::new(18080).expect("port"));
-    offer.mode = Some(ServiceMode::Exclusive);
-    offer.availability = Some(Availability::Available);
+    let offer = local_offer();
     offer.validate().expect("offer");
 
-    let mut grant = local_message(MessageKind::Grant);
-    grant.request_id =
-        Some(mxcat_protocol::RequestId::new("11111111111111111111111111111111").expect("request"));
-    grant.instance = Some(
-        mxcat_protocol::InstanceId::new("22222222222222222222222222222222").expect("instance"),
-    );
-    grant.session =
-        Some(mxcat_protocol::SessionId::new("33333333333333333333333333333333").expect("session"));
-    grant.authorization_method = Some(LocalAuthorizationMethod::LocalMtlsV1);
-    grant.handshake_limit_ms = Some(DurationMs::from_millis(30_000));
-    grant.heartbeat_ms = Some(DurationMs::from_millis(20_000));
-    grant.lease_timeout_ms = Some(DurationMs::from_millis(120_000));
+    let grant = local_grant();
     grant.validate().expect("grant");
 
     for mut msg in [offer, grant] {
@@ -280,17 +369,8 @@ fn local_offer_and_grant_forbid_retry_after_ms() {
 }
 
 #[test]
-fn local_offer_and_rtc_field_rules_match_matrix_semantics() {
-    let mut offer = local_message(MessageKind::Offer);
-    offer.request_id =
-        Some(mxcat_protocol::RequestId::new("11111111111111111111111111111111").expect("request"));
-    offer.instance = Some(
-        mxcat_protocol::InstanceId::new("22222222222222222222222222222222").expect("instance"),
-    );
-    offer.name = Some(ServiceName::new("foo").expect("name"));
-    offer.port = Some(Port::new(18080).expect("port"));
-    offer.mode = Some(ServiceMode::Exclusive);
-    offer.availability = Some(Availability::Available);
+fn local_offer_reserve_and_rtc_field_rules_match_canonical_schema() {
+    let offer = local_offer();
     offer.validate().expect("offer");
     let offer_frame = offer.to_signal_frame().expect("frame");
     assert_eq!(
@@ -298,22 +378,64 @@ fn local_offer_and_rtc_field_rules_match_matrix_semantics() {
         offer
     );
 
-    let mut mismatch = offer.clone();
-    mismatch.name = Some(ServiceName::new("bar").expect("name"));
+    let mut with_attempt = offer.clone();
+    with_attempt.attempt = Some(attempt_id());
+    assert_eq!(
+        with_attempt.validate(),
+        Err(ProtocolError::ForbiddenField("attempt"))
+    );
+
+    let mut offer_with_name = serde_json::to_value(&offer).expect("value");
+    offer_with_name["name"] = serde_json::json!("foo");
     assert!(matches!(
-        mismatch.validate(),
-        Err(ProtocolError::FieldMismatch("name"))
+        LocalMessage::from_json_str(&offer_with_name.to_string()),
+        Err(ProtocolError::MalformedJson(_))
     ));
 
-    let mut reserve = local_message(MessageKind::Reserve);
-    reserve.request_id =
-        Some(mxcat_protocol::RequestId::new("11111111111111111111111111111111").expect("request"));
-    reserve.instance = Some(
-        mxcat_protocol::InstanceId::new("22222222222222222222222222222222").expect("instance"),
+    let reserve = local_reserve();
+    reserve.validate().expect("reserve");
+    let mut reserve_without_attempt = reserve.clone();
+    reserve_without_attempt.attempt = None;
+    assert_eq!(
+        reserve_without_attempt.validate(),
+        Err(ProtocolError::MissingField("attempt"))
     );
-    reserve.port = Some(Port::new(18080).expect("port"));
-    assert!(matches!(
-        reserve.validate(),
+    let mut reserve_with_port = reserve;
+    reserve_with_port.port = Some(Port::new(18080).expect("port"));
+    assert_eq!(
+        reserve_with_port.validate(),
         Err(ProtocolError::ForbiddenField("port"))
-    ));
+    );
+
+    let rtc_offer = local_rtc_offer();
+    rtc_offer.validate().expect("rtc offer");
+    let transfer = TransferId::new("ffffffffffffffffffffffffffffffff").expect("transfer");
+    let digest = mxcat_protocol::Sha256Digest::of("v=0\r\n");
+    let fragments = mxcat_protocol::fragment_sdp(
+        transfer,
+        &mxcat_protocol::SdpText::new("v=0\r\n").expect("sdp"),
+    )
+    .expect("fragments");
+
+    let mut both = rtc_offer.clone();
+    both.sdp_fragment = Some(
+        mxcat_protocol::SdpFragment::new(
+            fragments[0].transfer_id().clone(),
+            fragments[0].part_count(),
+            fragments[0].part_index(),
+            fragments[0].data(),
+            digest,
+        )
+        .expect("fragment"),
+    );
+    assert_eq!(
+        both.validate(),
+        Err(ProtocolError::ForbiddenField("sdp_fragment"))
+    );
+    let mut missing_fingerprints = rtc_offer;
+    missing_fingerprints.dtls_fingerprints = None;
+    assert_eq!(
+        missing_fingerprints.validate(),
+        Err(ProtocolError::MissingField("dtls_fingerprints"))
+    );
 }

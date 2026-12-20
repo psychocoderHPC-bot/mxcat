@@ -309,13 +309,13 @@ fn inline_sdp_and_fragmentation_limits_are_enforced() {
     offer.sdp_fragment = None;
     assert!(offer.validate().is_err());
 
-    // Larger SDP is fragmented into at most eight 12 KiB chunks and reassembles.
+    // Larger SDP is fragmented into bounded chunks and reassembles.
     let large_sdp_text = format!("v=0\r\ns={}\r\n", "b".repeat(30 * 1024));
     let large_sdp = SdpText::new(large_sdp_text.clone()).unwrap();
     assert!(large_sdp.needs_fragmentation());
     let transfer_id = TransferId::new(&"a".repeat(32)).unwrap();
     let fragments = fragment_sdp(transfer_id, &large_sdp).unwrap();
-    assert!(fragments.len() <= 8);
+    assert!(fragments.len() <= mxcat_protocol::MAX_SDP_FRAGMENTS);
     for fragment in &fragments {
         let mut message = Envelope::new(EnvelopeKind::RtcOffer, svc.clone()).unwrap();
         message.session = Some(session.clone());
@@ -420,4 +420,125 @@ fn candidate_limits_and_ice_tracker_are_enforced() {
     let mut wrong_session = first_batch;
     wrong_session.session = Some(fresh_session_id().unwrap());
     assert!(mismatch_tracker.accept(&wrong_session).is_err());
+}
+
+#[test]
+fn r09_local_message_and_envelope_share_identical_json_for_all_kinds() {
+    use mxcat_protocol::LocalMessage;
+
+    let svc = service("foo");
+    let session = fresh_session_id().unwrap();
+    let attempt = fresh_attempt_id().unwrap();
+
+    let mut offer = Envelope::new(EnvelopeKind::Offer, svc.clone()).unwrap();
+    offer.request_id = Some(fresh_request_id().unwrap());
+    offer.instance = Some(fresh_instance_id().unwrap());
+    offer.port = Some(Port::new(18080).unwrap());
+    offer.mode = Some(ServiceMode::Exclusive);
+    offer.availability = Some(Availability::Available);
+
+    let mut reserve = Envelope::new(EnvelopeKind::Reserve, svc.clone()).unwrap();
+    reserve.request_id = Some(fresh_request_id().unwrap());
+    reserve.instance = Some(fresh_instance_id().unwrap());
+    reserve.attempt = Some(attempt.clone());
+
+    let mut busy = Envelope::new(EnvelopeKind::Busy, svc.clone()).unwrap();
+    busy.request_id = Some(fresh_request_id().unwrap());
+    busy.instance = Some(fresh_instance_id().unwrap());
+    busy.reason = Some(RefusalReason::Busy);
+    busy.retry_after_ms = Some(DurationMs::from_millis(5_000));
+
+    let mut reject = Envelope::new(EnvelopeKind::Reject, svc.clone()).unwrap();
+    reject.request_id = Some(fresh_request_id().unwrap());
+    reject.instance = Some(fresh_instance_id().unwrap());
+    reject.reason = Some(RefusalReason::NoSuchService);
+
+    let grant = base_grant(svc.clone());
+
+    let mut rtc_offer = Envelope::new(EnvelopeKind::RtcOffer, svc.clone()).unwrap();
+    rtc_offer.session = Some(session.clone());
+    rtc_offer.attempt = Some(attempt.clone());
+    rtc_offer.dtls_fingerprints = Some(vec![fingerprint()]);
+    rtc_offer.sdp = Some(SdpText::new("v=0\r\n").unwrap());
+
+    let small_sdp = SdpText::new("v=0\r\n").unwrap();
+    let transfer = TransferId::new(&"a".repeat(32)).unwrap();
+    let fragments = fragment_sdp(transfer, &small_sdp).unwrap();
+    let mut rtc_answer = Envelope::new(EnvelopeKind::RtcAnswer, svc.clone()).unwrap();
+    rtc_answer.session = Some(session.clone());
+    rtc_answer.attempt = Some(attempt.clone());
+    rtc_answer.dtls_fingerprints = Some(vec![fingerprint()]);
+    rtc_answer.sdp_fragment = Some(fragments[0].clone());
+
+    let mut ice = Envelope::new(EnvelopeKind::Ice, svc.clone()).unwrap();
+    ice.session = Some(session.clone());
+    ice.attempt = Some(attempt.clone());
+    ice.ice_generation = Some(IceGeneration::new(1));
+    ice.candidates = Some(vec![candidate()]);
+
+    let mut ice_done = Envelope::new(EnvelopeKind::IceDone, svc.clone()).unwrap();
+    ice_done.session = Some(session.clone());
+    ice_done.attempt = Some(attempt.clone());
+    ice_done.ice_generation = Some(IceGeneration::new(1));
+
+    let mut cancel = Envelope::new(EnvelopeKind::Cancel, svc.clone()).unwrap();
+    cancel.attempt = Some(attempt);
+
+    let mut close = Envelope::new(EnvelopeKind::Close, svc.clone()).unwrap();
+    close.session = Some(session);
+
+    let all = vec![
+        Envelope::discover(svc).unwrap(),
+        offer,
+        reserve,
+        busy,
+        reject,
+        grant,
+        rtc_offer,
+        rtc_answer,
+        ice,
+        ice_done,
+        cancel,
+        close,
+    ];
+    assert_eq!(all.len(), 12);
+    let mut seen = HashSet::new();
+    for envelope in all {
+        envelope.validate().expect("envelope valid");
+        let envelope_bytes = envelope.to_json_bytes().expect("envelope bytes");
+        let message =
+            LocalMessage::from_json_bytes(&envelope_bytes).expect("decode canonical message");
+        let message_bytes = message.to_json_bytes().expect("message bytes");
+        assert_eq!(envelope_bytes, message_bytes, "{:?}", envelope.kind);
+        assert_eq!(
+            Envelope::from_json_bytes(&message_bytes).expect("decode envelope"),
+            envelope
+        );
+        assert_eq!(
+            LocalMessage::from_json_bytes(&envelope_bytes).expect("re-decode message"),
+            message
+        );
+        seen.insert(envelope.kind.as_str());
+    }
+    assert_eq!(seen.len(), 12);
+}
+
+#[test]
+fn local_grant_rejects_lease_shorter_than_three_heartbeats() {
+    let mut grant = base_grant(service("foo"));
+    grant.heartbeat_ms = Some(DurationMs::from_millis(20_000));
+    grant.lease_timeout_ms = Some(DurationMs::from_millis(59_999));
+    assert_eq!(
+        grant.validate(),
+        Err(mxcat_protocol::ProtocolError::InvalidField(
+            "lease_timeout_ms"
+        ))
+    );
+    let json = serde_json::to_vec(&grant).unwrap();
+    assert!(decode_envelope(&json).is_err());
+
+    grant.lease_timeout_ms = Some(DurationMs::from_millis(60_000));
+    grant.validate().unwrap();
+    let json = grant.to_json_bytes().unwrap();
+    assert_eq!(Envelope::from_json_bytes(&json).unwrap(), grant);
 }

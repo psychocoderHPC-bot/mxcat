@@ -462,6 +462,28 @@ fn c06_grant_accepts_device_v1_and_totp_v1_and_rejects_unknown_methods() {
         assert_eq!(msg.validate(), Err(ProtocolError::InvalidField(field)));
     }
 
+    for (heartbeat_ms, lease_ms, valid) in [
+        (20_000, 60_000, true),
+        (20_000, 59_999, false),
+        (60_000, 180_000, true),
+        (60_000, 179_999, false),
+        (120_000, 120_001, false),
+    ] {
+        let mut msg = grant();
+        msg.heartbeat_ms = Some(DurationMs::from_millis(heartbeat_ms));
+        msg.lease_timeout_ms = Some(DurationMs::from_millis(lease_ms));
+        if valid {
+            msg.validate()
+                .unwrap_or_else(|err| panic!("{heartbeat_ms}/{lease_ms}: {err}"));
+        } else {
+            assert_eq!(
+                msg.validate(),
+                Err(ProtocolError::InvalidField("lease_timeout_ms")),
+                "{heartbeat_ms}/{lease_ms}"
+            );
+        }
+    }
+
     let mut json = serde_json::to_value(grant()).expect("json");
     json["authorization_method"] = serde_json::json!("totp-v1");
     let totp_grant = Message::from_json_str(&json.to_string()).expect("totp grant");

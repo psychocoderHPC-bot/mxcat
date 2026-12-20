@@ -6,8 +6,8 @@ mod common;
 use common::*;
 use mxcat_protocol::{
     FingerprintHash, MAX_CONTROL_PAYLOAD_BYTES, MAX_INLINE_SDP_BYTES, MAX_SDP_BYTES,
-    MAX_SDP_FRAGMENT_BYTES, ProtocolError, SdpFragment, SdpReassembler, SdpText, SessionId,
-    Sha256Digest, TimestampMs, TransferId, decode_sdp_fragments, encode_sdp_fragments,
+    MAX_SDP_FRAGMENT_BYTES, MAX_SDP_FRAGMENTS, ProtocolError, SdpFragment, SdpReassembler, SdpText,
+    SessionId, Sha256Digest, TimestampMs, TransferId, decode_sdp_fragments, encode_sdp_fragments,
     fragment_sdp, reassemble_sdp,
 };
 
@@ -26,6 +26,9 @@ fn t19_sdp_text_boundaries_and_character_validation() {
     assert!(!inline.needs_fragmentation());
     let split = SdpText::new("A".repeat(MAX_INLINE_SDP_BYTES + 1)).expect("above inline");
     assert!(split.needs_fragmentation());
+    let escaped_inline =
+        SdpText::new("\n".repeat(MAX_INLINE_SDP_BYTES)).expect("escaped inline max");
+    assert!(escaped_inline.needs_fragmentation());
     let max = SdpText::new("A".repeat(MAX_SDP_BYTES)).expect("total max");
     assert_eq!(max.len(), 64 * 1024);
     assert!(matches!(
@@ -70,7 +73,7 @@ fn t19_sdp_fragment_boundaries() {
     let max = SdpText::new("B".repeat(MAX_SDP_BYTES)).expect("64k");
     let max_parts = fragment_sdp(transfer_id(), &max).expect("64k split");
     assert_eq!(max_parts.len(), 6);
-    assert!(max_parts.len() <= 8);
+    assert!(max_parts.len() <= MAX_SDP_FRAGMENTS);
     assert_eq!(reassemble_sdp(&max_parts).expect("64k reassembled"), max);
     assert_eq!(
         max_parts
@@ -84,7 +87,7 @@ fn t19_sdp_fragment_boundaries() {
 #[test]
 fn t19_sdp_fragment_raw_validation_and_limits() {
     assert!(matches!(
-        SdpFragment::new(transfer_id(), 9, 0, "A", Sha256Digest::of("A")),
+        SdpFragment::new(transfer_id(), 10, 0, "A", Sha256Digest::of("A")),
         Err(ProtocolError::InvalidSdpFragment("too_many_parts"))
     ));
     assert!(matches!(
@@ -102,7 +105,7 @@ fn t19_sdp_fragment_raw_validation_and_limits() {
 
     // Serde accepts the shape; explicit validation rejects bad values.
     let raw_too_many: SdpFragment =
-        serde_json::from_str(&fragment_json(9, 0, "A")).expect("serde shape");
+        serde_json::from_str(&fragment_json(10, 0, "A")).expect("serde shape");
     assert!(raw_too_many.validate().is_err());
     let raw_bad_index: SdpFragment =
         serde_json::from_str(&fragment_json(1, 1, "A")).expect("serde shape");
@@ -289,9 +292,9 @@ fn t19_sdp_fragment_json_encode_decode_helpers() {
             ..
         })
     ));
-    let nine = vec![encoded[0].as_slice(); 9];
+    let too_many = vec![encoded[0].as_slice(); mxcat_protocol::MAX_SDP_FRAGMENTS + 1];
     assert!(matches!(
-        decode_sdp_fragments(&nine),
+        decode_sdp_fragments(&too_many),
         Err(ProtocolError::InvalidSdpFragment("too_many_parts"))
     ));
 }
@@ -487,9 +490,10 @@ fn r03b_sdp_reassembler_deadline_clear_and_restart_after_expiry() {
 
 #[test]
 fn r01_reassemble_accepts_duplicate_when_part_count_is_at_limit() {
+    let part_count = u8::try_from(MAX_SDP_FRAGMENTS).expect("fits u8");
     let mut parts = Vec::new();
     let mut sdp_text = String::new();
-    for index in 0..8u8 {
+    for index in 0..part_count {
         let data = format!("part-{index}\r\n");
         sdp_text.push_str(&data);
         parts.push(data);
@@ -499,17 +503,24 @@ fn r01_reassemble_accepts_duplicate_when_part_count_is_at_limit() {
         .iter()
         .enumerate()
         .map(|(index, data)| {
-            SdpFragment::new(transfer_id(), 8, index as u8, data.clone(), digest.clone())
-                .expect("fragment")
+            SdpFragment::new(
+                transfer_id(),
+                part_count,
+                u8::try_from(index).expect("index fits u8"),
+                data.clone(),
+                digest.clone(),
+            )
+            .expect("fragment")
         })
         .collect::<Vec<_>>();
-    fragments.push(fragments[7].clone());
+    fragments.push(fragments[usize::from(part_count - 1)].clone());
     assert_eq!(
         reassemble_sdp(&fragments).expect("duplicate at max part count"),
         SdpText::new(sdp_text).expect("sdp")
     );
 
-    let conflict = SdpFragment::new(transfer_id(), 8, 0, "Z", digest.clone()).expect("conflict");
+    let conflict =
+        SdpFragment::new(transfer_id(), part_count, 0, "Z", digest.clone()).expect("conflict");
     fragments.push(conflict);
     assert_eq!(
         reassemble_sdp(&fragments),
@@ -529,7 +540,7 @@ fn r01_fragment_sdp_accounts_for_json_escaping_and_reassembles() {
     let sdp = SdpText::new(sdp_text).expect("sdp");
     assert!(sdp.needs_fragmentation());
     let fragments = fragment_sdp(transfer_id(), &sdp).expect("fragments");
-    assert!(fragments.len() >= 2 && fragments.len() <= 8);
+    assert!(fragments.len() >= 2 && fragments.len() <= MAX_SDP_FRAGMENTS);
     assert!(
         fragments
             .iter()
@@ -545,4 +556,33 @@ fn r01_fragment_sdp_accounts_for_json_escaping_and_reassembles() {
     let decoded = decode_sdp_fragments(&borrowed).expect("decode");
     assert_eq!(decoded, fragments);
     assert_eq!(reassemble_sdp(&decoded).expect("reassemble"), sdp);
+}
+
+#[test]
+fn r09_max_size_escaped_sdp_is_fragmentable_within_control_limit() {
+    let escaped = "\"".repeat(MAX_SDP_BYTES);
+    let sdp = SdpText::new(escaped.clone()).expect("max escaped sdp");
+    assert!(sdp.needs_fragmentation());
+    let fragments = fragment_sdp(transfer_id(), &sdp).expect("max escaped fragments");
+    assert_eq!(fragments.len(), MAX_SDP_FRAGMENTS);
+    assert!(
+        fragments
+            .iter()
+            .all(|fragment| fragment.data().len() <= MAX_SDP_FRAGMENT_BYTES)
+    );
+    let encoded = encode_sdp_fragments(&fragments).expect("encode max escaped fragments");
+    assert!(
+        encoded
+            .iter()
+            .all(|bytes| bytes.len() <= MAX_CONTROL_PAYLOAD_BYTES)
+    );
+    let borrowed: Vec<&[u8]> = encoded.iter().map(Vec::as_slice).collect();
+    let decoded = decode_sdp_fragments(&borrowed).expect("decode max escaped fragments");
+    assert_eq!(decoded, fragments);
+    assert_eq!(
+        reassemble_sdp(&decoded)
+            .expect("reassemble max escaped")
+            .as_str(),
+        escaped
+    );
 }
