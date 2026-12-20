@@ -1152,3 +1152,37 @@ async fn peer_reset_after_fin_is_observed_while_pending_data_blocks_tcp_write() 
         .expect("forwarder task panicked");
     assert!(matches!(result, Err(ForwardError::Reset(CloseCode::Limit))));
 }
+
+#[tokio::test]
+async fn data_after_fin_while_pending_data_blocks_tcp_write_is_rejected() {
+    let config = StreamConfig {
+        initial_receive_window: 1024,
+        max_data_payload: 64,
+        ..StreamConfig::default()
+    };
+    let (mut fwd, _client_io) = spawn_single_with_duplex(config, 4, 8).await;
+    fwd.peer_tx
+        .send(Frame::Data(vec![0x5a; 64]))
+        .await
+        .expect("send inbound DATA");
+    fwd.peer_tx
+        .send(Frame::Fin)
+        .await
+        .expect("send inbound FIN");
+    fwd.peer_tx
+        .send(Frame::Data(vec![0x7b]))
+        .await
+        .expect("send inbound DATA after FIN");
+    let result = tokio::time::timeout(Duration::from_secs(2), fwd.handle)
+        .await
+        .expect("forwarder timed out with blocked TCP write and DATA after FIN")
+        .expect("forwarder task panicked");
+    assert!(matches!(
+        result,
+        Err(ForwardError::State(StreamStateError::RemoteDataAfterFin))
+    ));
+    assert_eq!(
+        recv_frame(&mut fwd.peer_rx).await,
+        Frame::Reset(CloseCode::Protocol)
+    );
+}

@@ -831,8 +831,14 @@ async fn run_channel_token_close_case(seed: u8, port_base: u16, close_connector:
         .await
         .expect("target task timed out")
         .expect("target task panicked");
-    connector.shutdown().await;
-    listener.shutdown().await;
+    tokio::time::timeout(Duration::from_secs(3), connector.shutdown())
+        .await
+        .expect("connector shutdown timed out");
+    tokio::time::timeout(Duration::from_secs(3), listener.shutdown())
+        .await
+        .expect("listener shutdown timed out");
+    assert_eq!(connector.tracked_tasks(), 0);
+    assert_eq!(listener.tracked_tasks(), 0);
 }
 
 #[tokio::test]

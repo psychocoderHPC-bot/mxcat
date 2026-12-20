@@ -1410,6 +1410,10 @@ mod tests {
             request.ack.send(()).expect("ack queued DATA");
             tokio::task::yield_now().await;
             let _ = state.half_close.on_reset();
+            drop(state);
+            // Let the uplink observe the terminal half-close state before
+            // stop cancellation, matching the production reset ordering.
+            tokio::task::yield_now().await;
             shared.stop.cancel();
         };
         let (result, ()) = tokio::join!(
