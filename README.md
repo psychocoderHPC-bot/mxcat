@@ -7,12 +7,13 @@ Encrypted TCP tunneling between machines you control.
 
 mxcat uses Matrix-signaled authenticated WebRTC (DTLS DataChannels), with optional TURN relay fallback, optional local mDNS/mTLS signaling, and optional feature-gated TOTP. Developers and operators can reach a fixed TCP service on a remote host, container, or private LAN without opening a public inbound port.
 
+![mxcat logo](docs/logo/mxcat-log.svg)
+
 ## Quick start
 
 Prerequisites: Linux at both ends, Rust stable (workspace MSRV 1.96), a C/C++ compiler, CMake, `pkg-config`, and `perl`; SQLite is built from the bundled source through `cc`. The optional local HTTP fixture also requires Python 3. You also need a Matrix account whose homeserver supports OAuth device authorization or browser PKCE in `auth_metadata` plus device verification, and an existing verified Element session for SAS verification. See [dependencies](docs/dependencies.md) and [getting started](docs/getting-started.md).
 
 **Install once on each machine:**
-
 ```bash
 git clone https://github.com/psychocoderHPC-bot/mxcat.git
 cd mxcat

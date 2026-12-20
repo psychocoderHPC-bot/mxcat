@@ -20,3 +20,9 @@ path = ["tests/2fa/**"]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2026 mxcat contributors"
 SPDX-License-Identifier = "MPL-2.0"
+
+[[annotations]]
+path = ["docs/logo/**"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 mxcat contributors"
+SPDX-License-Identifier = "MPL-2.0"
