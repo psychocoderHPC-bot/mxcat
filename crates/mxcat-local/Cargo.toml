@@ -34,11 +34,12 @@ tokio = { workspace = true, features = [
     "time",
 ] }
 tokio-rustls.workspace = true
+tokio-util = { workspace = true, features = ["rt"] }
 x509-parser.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "=0.31.4", features = ["net", "user"] }
+nix = { version = "=0.31.4", features = ["fs", "net", "user"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 mdns-sd = { version = "=0.23.1", default-features = false, features = [

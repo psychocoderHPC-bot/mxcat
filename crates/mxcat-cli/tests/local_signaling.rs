@@ -13,7 +13,7 @@ use common::{TestEnv, output_text};
 use mxcat_cli::cli::{
     Action, DEFAULT_STARTUP_TIMEOUT_MS, DurationMs, INVALID_ARGUMENT, INVALID_DURATION,
     INVALID_ENDPOINT, INVALID_SPEC, LOCAL_POLICY_UNSUPPORTED, ParseError, ParsedInvocation, Shell,
-    SignalingMode, TurnMode, parse_invocation_from,
+    SignalingMode, TurnMode, parse_invocation_from, signal_ip_is_permitted,
 };
 use mxcat_cli::config::{ResolvedInvocation, resolve_invocation_with_env};
 use mxcat_cli::output::{
@@ -159,6 +159,71 @@ fn local_signaling_args_normalize_by_role_and_mode() {
     assert_eq!(signaling_of(&matrix).mode, SignalingMode::Matrix);
     assert!(!signaling_of(&matrix).is_local());
     assert!(signaling_of(&matrix).identity_dir.is_none());
+}
+
+#[test]
+fn local_direct_signaling_accepts_link_local_bind_and_peer() {
+    let bind = parse(&[
+        "listen",
+        "foo",
+        "-p",
+        "18080",
+        "--signaling",
+        "direct",
+        "--signal-bind",
+        "169.254.10.20:19000",
+        "--identity-dir",
+        "/tmp/mxcat-listener",
+        "--ice-interface",
+        "eth0",
+    ]);
+    assert_eq!(
+        signaling_of(&bind).signal_bind.as_deref(),
+        Some("169.254.10.20:19000")
+    );
+
+    let peer_v4 = parse(&[
+        "discover",
+        "foo",
+        "--signaling",
+        "direct",
+        "--peer",
+        "169.254.10.20:19000",
+        "--identity-dir",
+        "/tmp/mxcat-connector",
+    ]);
+    assert_eq!(
+        signaling_of(&peer_v4).peer.as_deref(),
+        Some("169.254.10.20:19000")
+    );
+
+    let peer_v6 = parse(&[
+        "connect",
+        "foo",
+        "--signaling",
+        "direct",
+        "--peer",
+        "[fe80::1]:19000",
+        "--identity-dir",
+        "/tmp/mxcat-connector",
+    ]);
+    assert_eq!(
+        signaling_of(&peer_v6).peer.as_deref(),
+        Some("[fe80::1]:19000")
+    );
+
+    assert!(signal_ip_is_permitted("169.254.1.1".parse().unwrap()));
+    assert!(signal_ip_is_permitted("fe80::1".parse().unwrap()));
+    assert!(signal_ip_is_permitted("192.168.1.1".parse().unwrap()));
+    assert!(!signal_ip_is_permitted("8.8.8.8".parse().unwrap()));
+    assert!(!signal_ip_is_permitted("0.0.0.0".parse().unwrap()));
+    assert!(!signal_ip_is_permitted("224.0.0.251".parse().unwrap()));
+    assert!(!signal_ip_is_permitted("ff02::1".parse().unwrap()));
+    assert!(!signal_ip_is_permitted("2001:db8::1".parse().unwrap()));
+
+    // Application targets still reject link-local addresses.
+    let target = parse_err(&["listen", "foo", "--target", "169.254.1.1:80"]);
+    assert_eq!(target.exit_code(), 2);
 }
 
 #[test]

@@ -9,8 +9,8 @@
 //! browsers authenticate each candidate over mutual TLS and query the exact
 //! service name only after authentication.
 
-use std::collections::{HashMap, HashSet};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,6 +19,7 @@ use mdns_sd::{DaemonStatus, IfKind, ResolvedService, ServiceDaemon, ServiceEvent
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use mxcat_protocol::{InstanceId, Port, ServiceName};
 
@@ -63,6 +64,12 @@ pub enum MdnsError {
     /// More than one trusted listener matched.
     #[error("AMBIGUOUS: multiple trusted listeners matched; use explicit direct mode")]
     Ambiguous,
+    /// Configured subnet does not contain the selected interface IPv4 address.
+    #[error("configured mDNS subnet does not contain selected interface IPv4 address")]
+    SubnetMismatch,
+    /// Discovery was cancelled.
+    #[error("mDNS discovery cancelled")]
+    Cancelled,
     /// Local transport/configuration error.
     #[error(transparent)]
     Local(#[from] LocalError),
@@ -93,6 +100,8 @@ pub struct MdnsStatus {
     pub join_error: Option<String>,
     /// Whether the selected interface scope is usable.
     pub scoped_ok: bool,
+    /// Whether the daemon interface membership includes the selected IPv4.
+    pub ipv4_membership_matches: bool,
     /// Explicit direct-mode suggestion when scope is unavailable.
     pub direct_mode_suggestion: Option<&'static str>,
 }
@@ -107,7 +116,7 @@ impl MdnsStatus {
             None => "unknown",
         };
         format!(
-            "interface={} ipv4={} avahi_detected={} ipv4_socket_bound={} ipv6_socket_bound={} ipv4_bind_error={} ipv6_bind_error={} interface_enabled={} ipv4_joined={} join_error={}",
+            "interface={} ipv4={} avahi_detected={} ipv4_socket_bound={} ipv6_socket_bound={} ipv4_bind_error={} ipv6_bind_error={} interface_enabled={} ipv4_joined={} ipv4_membership_matches={} join_error={}",
             self.interface,
             self.interface_ipv4,
             self.avahi_detected,
@@ -117,6 +126,7 @@ impl MdnsStatus {
             self.ipv6_bind_error.as_deref().unwrap_or("none"),
             self.interface_enabled,
             joined,
+            self.ipv4_membership_matches,
             self.join_error.as_deref().unwrap_or("none"),
         )
     }
@@ -464,15 +474,34 @@ impl MdnsDaemonGuard {
         if let Some(daemon) = &self.daemon
             && let Ok(receiver) = daemon.unregister(fullname)
         {
-            let _ = receiver.recv_timeout(Duration::from_secs(2));
+            // Drop paths must never block an async worker thread. The daemon
+            // processes unregister before shutdown in queue order.
+            let _ = receiver.try_recv();
         }
     }
 
-    fn shutdown(&mut self) {
-        if let Some(daemon) = self.daemon.take()
-            && let Ok(receiver) = daemon.shutdown()
+    async fn unregister_async(&self, fullname: &str) {
+        if let Some(daemon) = &self.daemon
+            && let Ok(receiver) = daemon.unregister(fullname)
         {
-            let _ = receiver.recv_timeout(Duration::from_secs(2));
+            let _ = tokio::time::timeout(Duration::from_secs(2), receiver.recv_async()).await;
+        }
+    }
+
+    fn take_shutdown_receiver(&mut self) -> Option<mdns_sd::Receiver<DaemonStatus>> {
+        let daemon = self.daemon.take()?;
+        daemon.shutdown().ok()
+    }
+
+    fn shutdown(&mut self) {
+        if let Some(receiver) = self.take_shutdown_receiver() {
+            let _ = receiver.try_recv();
+        }
+    }
+
+    async fn shutdown_async(&mut self) {
+        if let Some(receiver) = self.take_shutdown_receiver() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), receiver.recv_async()).await;
         }
     }
 }
@@ -499,6 +528,7 @@ fn daemon_status(
     daemon: &ServiceDaemon,
     interface: &str,
     interface_ipv4: Ipv4Addr,
+    require_membership: bool,
 ) -> Result<MdnsStatus, MdnsError> {
     let receiver = daemon
         .status()
@@ -519,14 +549,20 @@ fn daemon_status(
         .iter()
         .find(|intf| intf.name() == interface);
     let interface_enabled = enabled.is_some();
-    let (ipv4_joined, join_error) = match enabled.and_then(|intf| intf.ipv4()) {
+    let membership = enabled.and_then(|intf| intf.ipv4());
+    let (ipv4_joined, join_error) = match membership {
         Some(membership) => (
             Some(membership.is_joined()),
             membership.join_error().map(str::to_owned),
         ),
         None => (Some(false), Some("interface not joined".to_owned())),
     };
-    let scoped_ok = ipv4_socket_bound && interface_enabled && ipv4_joined == Some(true);
+    let ipv4_membership_matches = membership
+        .is_some_and(|membership| membership.addrs().contains(&IpAddr::V4(interface_ipv4)));
+    let scoped_ok = ipv4_socket_bound
+        && interface_enabled
+        && ipv4_joined == Some(true)
+        && (!require_membership || ipv4_membership_matches);
     Ok(MdnsStatus {
         interface: interface.to_owned(),
         interface_ipv4,
@@ -538,6 +574,7 @@ fn daemon_status(
         interface_enabled,
         ipv4_joined,
         join_error,
+        ipv4_membership_matches,
         scoped_ok,
         direct_mode_suggestion: if scoped_ok {
             None
@@ -597,6 +634,44 @@ impl MdnsAdvertiser {
     /// No service name is accepted or published; TXT contains only `v=1`.
     pub fn start(interface: &str, service_port: Port) -> Result<Self, MdnsError> {
         let interface_ipv4 = interface_ipv4(interface)?;
+        Self::start_with_ipv4_inner(interface, interface_ipv4, service_port, true)
+    }
+
+    /// Bind the mDNS daemon scope and advertise a pre-selected bound IPv4.
+    ///
+    /// The selected address must be the eligible private IPv4 of `interface`
+    /// and must appear in the daemon interface membership. Runtime listeners
+    /// use this to advertise the exact address their signaling socket bound.
+    pub fn start_with_ipv4(
+        interface: &str,
+        interface_ipv4: Ipv4Addr,
+        service_port: Port,
+    ) -> Result<Self, MdnsError> {
+        Self::start_with_ipv4_inner(interface, interface_ipv4, service_port, true)
+    }
+
+    /// Test fixture helper: advertise a synthetic same-link A record on a
+    /// scoped interface without requiring membership of that address on the
+    /// local host. Production code must use [`Self::start`] or
+    /// [`Self::start_with_ipv4`].
+    #[doc(hidden)]
+    pub fn fixture_advertise_ipv4(
+        interface: &str,
+        advertised_ipv4: Ipv4Addr,
+        service_port: Port,
+    ) -> Result<Self, MdnsError> {
+        Self::start_with_ipv4_inner(interface, advertised_ipv4, service_port, false)
+    }
+
+    fn start_with_ipv4_inner(
+        interface: &str,
+        interface_ipv4: Ipv4Addr,
+        service_port: Port,
+        require_membership: bool,
+    ) -> Result<Self, MdnsError> {
+        if !is_private_ipv4(interface_ipv4) {
+            return Err(MdnsError::Interface(InterfaceError::NoAddress));
+        }
         let instance_label = random_label()?;
         let hostname = format!("{}.local.", random_label()?);
         let daemon = MdnsDaemonGuard::new()?;
@@ -613,7 +688,12 @@ impl MdnsAdvertiser {
             .daemon()
             .register(info)
             .map_err(|_| MdnsError::Unavailable("service registration"))?;
-        let status = daemon_status(daemon.daemon(), interface, interface_ipv4)?;
+        let status = daemon_status(
+            daemon.daemon(),
+            interface,
+            interface_ipv4,
+            require_membership,
+        )?;
         if !status.scoped_ok {
             daemon.unregister(&fullname);
             return Err(status.scope_error());
@@ -661,7 +741,7 @@ impl MdnsAdvertiser {
             .daemon
             .as_ref()
             .ok_or(MdnsError::Unavailable("advertiser shut down"))?;
-        daemon_status(daemon.daemon(), &self.interface, self.interface_ipv4)
+        daemon_status(daemon.daemon(), &self.interface, self.interface_ipv4, true)
     }
 
     fn shutdown_internal(&mut self) {
@@ -675,9 +755,20 @@ impl MdnsAdvertiser {
         }
     }
 
+    async fn shutdown_internal_async(&mut self) {
+        if self.shutdown_done {
+            return;
+        }
+        self.shutdown_done = true;
+        if let Some(mut daemon) = self.daemon.take() {
+            daemon.unregister_async(&self.fullname).await;
+            daemon.shutdown_async().await;
+        }
+    }
+
     /// Remove the advertisement and shut down the daemon.
     pub async fn shutdown(mut self) -> Result<(), MdnsError> {
-        self.shutdown_internal();
+        self.shutdown_internal_async().await;
         Ok(())
     }
 }
@@ -706,7 +797,7 @@ impl MdnsBrowser {
             .daemon()
             .browse(SERVICE_TYPE)
             .map_err(|_| MdnsError::Unavailable("browse"))?;
-        let status = daemon_status(daemon.daemon(), interface, interface_ipv4)?;
+        let status = daemon_status(daemon.daemon(), interface, interface_ipv4, true)?;
         if !status.scoped_ok {
             return Err(status.scope_error());
         }
@@ -720,19 +811,28 @@ impl MdnsBrowser {
 
     /// Current status and Avahi/scope diagnostics.
     pub fn status(&self) -> Result<MdnsStatus, MdnsError> {
-        daemon_status(self.daemon.daemon(), &self.interface, self.interface_ipv4)
+        daemon_status(
+            self.daemon.daemon(),
+            &self.interface,
+            self.interface_ipv4,
+            true,
+        )
+    }
+
+    fn shutdown_prompt(&mut self) {
+        self.daemon.stop_browse(SERVICE_TYPE);
+        self.daemon.shutdown();
     }
 
     async fn shutdown_internal(mut self) {
         self.daemon.stop_browse(SERVICE_TYPE);
-        self.daemon.shutdown();
+        self.daemon.shutdown_async().await;
     }
 }
 
 impl Drop for MdnsBrowser {
     fn drop(&mut self) {
-        self.daemon.stop_browse(SERVICE_TYPE);
-        self.daemon.shutdown();
+        self.shutdown_prompt();
     }
 }
 
@@ -744,7 +844,8 @@ impl Drop for MdnsBrowser {
 /// are ignored. Two distinct trusted matching listeners yield `Ambiguous`.
 pub async fn discover_mdns(config: &MdnsDiscoveryConfig) -> Result<MdnsMatch, MdnsError> {
     let subnet = MdnsIpv4Subnet::for_interface(&config.interface)?;
-    discover_mdns_scoped(config, Some(subnet)).await
+    let cancel = CancellationToken::new();
+    discover_mdns_scoped_cancellable(config, Some(subnet), &cancel).await
 }
 
 /// Discover one trusted matching listener, filtering resolved candidates to
@@ -753,13 +854,33 @@ pub async fn discover_mdns_scoped(
     config: &MdnsDiscoveryConfig,
     subnet: Option<MdnsIpv4Subnet>,
 ) -> Result<MdnsMatch, MdnsError> {
+    let cancel = CancellationToken::new();
+    discover_mdns_scoped_cancellable(config, subnet, &cancel).await
+}
+
+/// Discover one trusted matching listener with prompt cancellation.
+///
+/// The configured subnet must contain the selected interface IPv4 address.
+/// Only candidates that acquire one of the bounded probe permits are spawned;
+/// remaining candidates wait in a bounded queue and are drained while active
+/// probes complete. Cancellation aborts probes and stops the browser without
+/// blocking the async runtime on daemon acknowledgements.
+pub async fn discover_mdns_scoped_cancellable(
+    config: &MdnsDiscoveryConfig,
+    subnet: Option<MdnsIpv4Subnet>,
+    cancel: &CancellationToken,
+) -> Result<MdnsMatch, MdnsError> {
     let client = DirectClient::from_identity_dir(&config.identity_dir)?;
-    let _ipv4 = interface_ipv4(&config.interface)?;
+    let interface_ipv4 = interface_ipv4(&config.interface)?;
     let subnet = match subnet {
-        Some(subnet) => subnet,
+        Some(subnet) if subnet.contains(interface_ipv4) => subnet,
+        Some(_) => return Err(MdnsError::SubnetMismatch),
         None => MdnsIpv4Subnet::for_interface(&config.interface)?,
     };
-    let browser = MdnsBrowser::start(&config.interface)?;
+    if cancel.is_cancelled() {
+        return Err(MdnsError::Cancelled);
+    }
+    let mut browser = MdnsBrowser::start(&config.interface)?;
     let mut collector = DiscoveryCollector::new(
         config.local_instance_label.clone(),
         config.local_hostname.clone(),
@@ -767,12 +888,32 @@ pub async fn discover_mdns_scoped(
     )
     .with_subnet(subnet);
     let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_MDNS_PROBES));
+    let mut pending: VecDeque<MdnsCandidate> = VecDeque::new();
     let mut probes: JoinSet<Option<MdnsMatch>> = JoinSet::new();
     let mut matches: Vec<MdnsMatch> = Vec::new();
     let deadline = config.deadline;
     loop {
+        if cancel.is_cancelled() {
+            probes.abort_all();
+            while probes.join_next().await.is_some() {}
+            browser.shutdown_prompt();
+            return Err(MdnsError::Cancelled);
+        }
+        spawn_pending_probes(
+            &mut pending,
+            &mut probes,
+            &semaphore,
+            &client,
+            &config.service,
+        );
         tokio::select! {
             biased;
+            () = cancel.cancelled() => {
+                probes.abort_all();
+                while probes.join_next().await.is_some() {}
+                browser.shutdown_prompt();
+                return Err(MdnsError::Cancelled);
+            }
             _ = tokio::time::sleep_until(deadline) => break,
             joined = probes.join_next(), if !probes.is_empty() => {
                 if let Some(Ok(Some(found))) = joined {
@@ -786,36 +927,7 @@ pub async fn discover_mdns_scoped(
                         let Ok(candidates) = collector.push_announcement(&announcement) else {
                             continue;
                         };
-                        for candidate in candidates {
-                            let client = client.clone();
-                            let service = config.service.clone();
-                            let semaphore = semaphore.clone();
-                            probes.spawn(async move {
-                                let Ok(_permit) = semaphore.acquire_owned().await else {
-                                    return None;
-                                };
-                                // Probe authentication is a handshake step with
-                                // its own independent timeout; the startup
-                                // deadline bounds endpoint appearance only.
-                                let timeout_budget = crate::tls::TLS_HANDSHAKE_TIMEOUT;
-                                let (offer, peer) = probe_offer(
-                                    &client,
-                                    candidate.endpoint,
-                                    &service,
-                                    timeout_budget,
-                                )
-                                .await
-                                .ok()?;
-                                if offer.service != service {
-                                    return None;
-                                }
-                                Some(MdnsMatch {
-                                    endpoint: candidate.endpoint,
-                                    offer,
-                                    peer,
-                                })
-                            });
-                        }
+                        pending.extend(candidates);
                     }
                     Ok(_) => {}
                     Err(_) => break,
@@ -823,25 +935,91 @@ pub async fn discover_mdns_scoped(
             }
         }
     }
-    // Let probes already started for candidates announced before the startup
-    // deadline finish under their independent handshake timeout. New events
-    // are no longer accepted after the deadline; total drain time is bounded.
-    let drain_result = {
+    // Stop accepting new announcements, then drain admitted candidates while
+    // bounded permits are available. Cancellation stops promptly without
+    // waiting for daemon acknowledgement; the drain itself is time-bounded.
+    let drain_outcome = {
         let drain = async {
-            while let Some(joined) = probes.join_next().await {
+            loop {
+                spawn_pending_probes(
+                    &mut pending,
+                    &mut probes,
+                    &semaphore,
+                    &client,
+                    &config.service,
+                );
+                let Some(joined) = probes.join_next().await else {
+                    break;
+                };
                 if let Ok(Some(found)) = joined {
                     matches.push(found);
                 }
             }
         };
-        tokio::time::timeout(crate::tls::TLS_HANDSHAKE_TIMEOUT, drain).await
+        tokio::pin!(drain);
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => 1u8,
+            result = tokio::time::timeout(crate::tls::TLS_HANDSHAKE_TIMEOUT, &mut drain) => {
+                if result.is_ok() { 0u8 } else { 2u8 }
+            }
+        }
     };
-    if drain_result.is_err() {
-        probes.abort_all();
-        while probes.join_next().await.is_some() {}
+    match drain_outcome {
+        0 => {
+            browser.shutdown_internal().await;
+            select_single_trusted(matches)
+        }
+        1 => {
+            probes.abort_all();
+            while probes.join_next().await.is_some() {}
+            browser.shutdown_prompt();
+            Err(MdnsError::Cancelled)
+        }
+        _ => {
+            probes.abort_all();
+            while probes.join_next().await.is_some() {}
+            browser.shutdown_internal().await;
+            select_single_trusted(matches)
+        }
     }
-    browser.shutdown_internal().await;
-    select_single_trusted(matches)
+}
+
+fn spawn_pending_probes(
+    pending: &mut VecDeque<MdnsCandidate>,
+    probes: &mut JoinSet<Option<MdnsMatch>>,
+    semaphore: &Arc<Semaphore>,
+    client: &DirectClient,
+    service: &ServiceName,
+) {
+    while !pending.is_empty() {
+        let Ok(permit) = semaphore.clone().try_acquire_owned() else {
+            break;
+        };
+        let Some(candidate) = pending.pop_front() else {
+            break;
+        };
+        let client = client.clone();
+        let service = service.clone();
+        probes.spawn(async move {
+            let _permit = permit;
+            // Probe authentication is a handshake step with its own
+            // independent timeout; the startup deadline bounds endpoint
+            // appearance only.
+            let timeout_budget = crate::tls::TLS_HANDSHAKE_TIMEOUT;
+            let (offer, peer) = probe_offer(&client, candidate.endpoint, &service, timeout_budget)
+                .await
+                .ok()?;
+            if offer.service != service {
+                return None;
+            }
+            Some(MdnsMatch {
+                endpoint: candidate.endpoint,
+                offer,
+                peer,
+            })
+        });
+    }
 }
 
 #[cfg(test)]
@@ -883,6 +1061,7 @@ mod tests {
             interface_enabled: true,
             ipv4_joined: Some(false),
             join_error: Some("no such device".to_owned()),
+            ipv4_membership_matches: false,
             scoped_ok: false,
             direct_mode_suggestion: Some("use explicit direct signaling mode with --peer IP:PORT"),
         };

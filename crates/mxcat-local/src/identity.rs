@@ -10,10 +10,15 @@
 //! errors and is zeroed on drop.
 
 use std::fmt;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
+use std::os::fd::AsFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
+use nix::errno::Errno;
+use nix::fcntl::{OFlag, open, openat};
+use nix::sys::stat::Mode;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use sha2::{Digest, Sha256};
@@ -245,15 +250,14 @@ struct SecretKey {
 
 impl SecretKey {
     fn from_pem(pem: &[u8]) -> Result<Self, IdentityError> {
-        let key: PrivateKeyDer<'static> =
-            PrivateKeyDer::from_pem_slice(pem).map_err(|_| IdentityError::InvalidPem(KEY_FILE))?;
-        match &key {
+        let key = Zeroizing::new(
+            PrivateKeyDer::from_pem_slice(pem).map_err(|_| IdentityError::InvalidPem(KEY_FILE))?,
+        );
+        match &*key {
             PrivateKeyDer::Pkcs1(_) | PrivateKeyDer::Sec1(_) | PrivateKeyDer::Pkcs8(_) => {}
             _ => return Err(IdentityError::UnsupportedKey),
         }
-        Ok(Self {
-            key: Zeroizing::new(key),
-        })
+        Ok(Self { key })
     }
 
     fn to_der(&self) -> PrivateKeyDer<'static> {
@@ -292,34 +296,23 @@ impl fmt::Debug for Identity {
 
 impl Identity {
     /// Load and validate an identity directory.
+    ///
+    /// The directory is opened once with `O_DIRECTORY|O_NOFOLLOW`; every
+    /// entry is opened relative to that descriptor with `O_NOFOLLOW`,
+    /// validated using descriptor metadata, and read from the same descriptor.
+    /// This closes path-swap and symlink TOCTOU windows between validation and
+    /// reading.
     pub fn load(dir: impl AsRef<Path>) -> Result<Self, IdentityError> {
-        let dir = dir.as_ref();
-        let dir_meta = fs::symlink_metadata(dir).map_err(|err| {
-            if err.kind() == std::io::ErrorKind::NotFound {
-                IdentityError::Missing("identity directory")
-            } else {
-                IdentityError::ReadFailed("identity directory")
-            }
-        })?;
-        if dir_meta.file_type().is_symlink() {
-            return Err(IdentityError::Symlink("identity directory"));
-        }
-        if !dir_meta.is_dir() {
-            return Err(IdentityError::NotDirectory);
-        }
-        check_owner(&dir_meta, "identity directory")?;
-        let dir_mode = dir_meta.mode() & 0o7777;
-        if dir_mode != IDENTITY_DIR_MODE {
-            return Err(IdentityError::UnsafePermissions {
-                file: "identity directory",
-                mode: dir_mode,
-            });
-        }
+        let dir_file = open_identity_dir(dir.as_ref())?;
 
-        let ca_bytes = read_identity_file(dir, CA_FILE, false)?;
-        let cert_bytes = read_identity_file(dir, CERT_FILE, false)?;
-        let key_bytes = Zeroizing::new(read_identity_file(dir, KEY_FILE, true)?);
-        let peer_bytes = read_identity_file(dir, PEER_NAME_FILE, false)?;
+        let mut ca_bytes = Vec::new();
+        read_identity_file_at(&dir_file, CA_FILE, false, &mut ca_bytes)?;
+        let mut cert_bytes = Vec::new();
+        read_identity_file_at(&dir_file, CERT_FILE, false, &mut cert_bytes)?;
+        let mut key_bytes = Zeroizing::new(Vec::new());
+        read_identity_file_at(&dir_file, KEY_FILE, true, &mut key_bytes)?;
+        let mut peer_bytes = Vec::new();
+        read_identity_file_at(&dir_file, PEER_NAME_FILE, false, &mut peer_bytes)?;
 
         let ca_certificates = CertificateDer::pem_slice_iter(&ca_bytes)
             .collect::<Result<Vec<_>, _>>()
@@ -463,26 +456,73 @@ fn check_owner(meta: &fs::Metadata, file: &'static str) -> Result<(), IdentityEr
     Ok(())
 }
 
-fn read_identity_file(
-    dir: &Path,
+fn classify_dir_open_error(path: &Path, errno: Errno) -> IdentityError {
+    if errno == Errno::ELOOP {
+        return IdentityError::Symlink("identity directory");
+    }
+    if errno == Errno::ENOENT {
+        return IdentityError::Missing("identity directory");
+    }
+    if errno == Errno::ENOTDIR {
+        return match fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                IdentityError::Symlink("identity directory")
+            }
+            Ok(_) => IdentityError::NotDirectory,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                IdentityError::Missing("identity directory")
+            }
+            Err(_) => IdentityError::ReadFailed("identity directory"),
+        };
+    }
+    IdentityError::ReadFailed("identity directory")
+}
+
+fn open_identity_dir(dir: &Path) -> Result<File, IdentityError> {
+    let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let fd =
+        open(dir, flags, Mode::empty()).map_err(|errno| classify_dir_open_error(dir, errno))?;
+    let file = File::from(fd);
+    let meta = file
+        .metadata()
+        .map_err(|_| IdentityError::ReadFailed("identity directory"))?;
+    if !meta.is_dir() {
+        return Err(IdentityError::NotDirectory);
+    }
+    check_owner(&meta, "identity directory")?;
+    let dir_mode = meta.mode() & 0o7777;
+    if dir_mode != IDENTITY_DIR_MODE {
+        return Err(IdentityError::UnsafePermissions {
+            file: "identity directory",
+            mode: dir_mode,
+        });
+    }
+    Ok(file)
+}
+
+fn open_identity_entry(dir: &File, name: &'static str) -> Result<File, IdentityError> {
+    let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let fd = openat(dir.as_fd(), name, flags, Mode::empty()).map_err(|errno| match errno {
+        Errno::ELOOP => IdentityError::Symlink(name),
+        Errno::ENOENT => IdentityError::Missing(name),
+        Errno::ENOTDIR => IdentityError::NotRegularFile(name),
+        _ => IdentityError::ReadFailed(name),
+    })?;
+    Ok(File::from(fd))
+}
+
+fn validate_identity_metadata(
+    meta: &fs::Metadata,
     name: &'static str,
     is_key: bool,
-) -> Result<Vec<u8>, IdentityError> {
-    let path = dir.join(name);
-    let meta = fs::symlink_metadata(&path).map_err(|err| {
-        if err.kind() == std::io::ErrorKind::NotFound {
-            IdentityError::Missing(name)
-        } else {
-            IdentityError::ReadFailed(name)
-        }
-    })?;
+) -> Result<(), IdentityError> {
     if meta.file_type().is_symlink() {
         return Err(IdentityError::Symlink(name));
     }
     if !meta.is_file() {
         return Err(IdentityError::NotRegularFile(name));
     }
-    check_owner(&meta, name)?;
+    check_owner(meta, name)?;
     if meta.len() > MAX_IDENTITY_FILE_BYTES {
         return Err(IdentityError::FileTooLarge(name));
     }
@@ -494,7 +534,40 @@ fn read_identity_file(
     } else if mode & 0o7000 != 0 || mode & 0o022 != 0 || mode & 0o111 != 0 {
         return Err(IdentityError::UnsafePermissions { file: name, mode });
     }
-    fs::read(&path).map_err(|_| IdentityError::ReadFailed(name))
+    Ok(())
+}
+
+fn read_identity_file_at_with<F: FnOnce()>(
+    dir: &File,
+    name: &'static str,
+    is_key: bool,
+    out: &mut Vec<u8>,
+    after_validate: F,
+) -> Result<(), IdentityError> {
+    let file = open_identity_entry(dir, name)?;
+    let meta = file
+        .metadata()
+        .map_err(|_| IdentityError::ReadFailed(name))?;
+    validate_identity_metadata(&meta, name, is_key)?;
+    after_validate();
+    out.clear();
+    let mut limited = (&file).take(MAX_IDENTITY_FILE_BYTES + 1);
+    limited
+        .read_to_end(out)
+        .map_err(|_| IdentityError::ReadFailed(name))?;
+    if out.len() as u64 > MAX_IDENTITY_FILE_BYTES {
+        return Err(IdentityError::FileTooLarge(name));
+    }
+    Ok(())
+}
+
+fn read_identity_file_at(
+    dir: &File,
+    name: &'static str,
+    is_key: bool,
+    out: &mut Vec<u8>,
+) -> Result<(), IdentityError> {
+    read_identity_file_at_with(dir, name, is_key, out, || {})
 }
 
 #[cfg(test)]
@@ -516,6 +589,46 @@ mod tests {
         let mut pem = Zeroizing::new(b"secret-key-material".to_vec());
         zeroize::Zeroize::zeroize(&mut pem[..]);
         assert!(pem.iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn descriptor_read_keeps_validated_inode_across_path_swap() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "mxcat-identity-descriptor-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&root).expect("create temp dir");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("chmod temp dir");
+        let original = b"ORIGINAL VALIDATED KEY MATERIAL";
+        let key_path = root.join(KEY_FILE);
+        fs::write(&key_path, original).expect("write key");
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).expect("chmod key");
+        let swapped_target = root.join("swapped-secret.pem");
+        fs::write(&swapped_target, b"SWAPPED SECRET MUST NOT BE READ").expect("write target");
+        fs::set_permissions(&swapped_target, fs::Permissions::from_mode(0o600))
+            .expect("chmod target");
+
+        let dir = open_identity_dir(&root).expect("open identity dir");
+        let mut out = zeroize::Zeroizing::new(Vec::new());
+        read_identity_file_at_with(&dir, KEY_FILE, true, &mut out, || {
+            fs::remove_file(&key_path).expect("remove original");
+            symlink(&swapped_target, &key_path).expect("swap to symlink");
+        })
+        .expect("read original opened descriptor");
+        assert_eq!(&out[..], original);
+        assert!(!out.windows(7).any(|window| window == b"SWAPPED"));
+        // A subsequent open must reject the swapped symlink itself.
+        let mut after = Vec::new();
+        assert_eq!(
+            read_identity_file_at(&dir, KEY_FILE, true, &mut after),
+            Err(IdentityError::Symlink(KEY_FILE))
+        );
+        fs::remove_dir_all(&root).expect("cleanup temp dir");
     }
 
     #[test]
