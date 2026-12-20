@@ -5,7 +5,8 @@
 //! public `mxcat-matrix` exports.
 
 use mxcat_matrix::identity::{
-    ApprovalState, DeviceDirectory, DeviceId, DeviceKey, IdentityError, VerificationState,
+    ApprovalState, DeviceDirectory, DeviceId, DeviceKey, DeviceUpdate, IdentityError,
+    VerificationState,
 };
 
 fn device(value: &str) -> DeviceId {
@@ -133,4 +134,11 @@ fn reinstall_same_display_name_needs_new_approval_and_key_change_resets_approval
         .trust_device(&new_id, &replacement_key, 500)
         .unwrap();
     assert!(restored.is_approved_with_key(&new_id, &replacement_key));
+
+    let approval_only = DeviceUpdate {
+        device_id: Some(old_id),
+        approval_removed: true,
+        ..DeviceUpdate::default()
+    };
+    assert!(approval_only.cancels_attempts());
 }

@@ -1342,23 +1342,31 @@ impl AuthState {
                 ));
             }
         }
+        let preserve_local = delegated_by.is_some()
+            && self.approvals.approved_devices.iter().any(|device| {
+                device.device_id == request.requester_device
+                    && device.delegated_by.is_none()
+                    && device.key_fingerprint == request.requester_key_fingerprint
+            });
         self.pending_requests.remove(request_id);
         self.mark_closed(request_id, "approved");
-        self.approvals
-            .approved_devices
-            .retain(|device| device.device_id != request.requester_device);
-        self.approvals.approved_devices.push(ApprovedDevice {
-            device_id: request.requester_device.clone(),
-            key_fingerprint: request.requester_key_fingerprint.clone(),
-            delegated_by: delegated_by.clone(),
-            approved_at_ms: now,
-        });
+        if !preserve_local {
+            self.approvals
+                .approved_devices
+                .retain(|device| device.device_id != request.requester_device);
+            self.approvals.approved_devices.push(ApprovedDevice {
+                device_id: request.requester_device.clone(),
+                key_fingerprint: request.requester_key_fingerprint.clone(),
+                delegated_by: delegated_by.clone(),
+                approved_at_ms: now,
+            });
+        }
         let mut adapter_updated = false;
         if let Ok(device_id) = MatrixDeviceId::parse(&request.requester_device)
             && let Ok(key) = DeviceKey::parse(&request.requester_key)
             && let Some(adapter) = self.adapter.as_mut()
         {
-            if let Some(delegated) = delegated_by {
+            if let Some(delegated) = delegated_by.filter(|_| !preserve_local) {
                 if let Ok(approver) = MatrixDeviceId::parse(&delegated)
                     && let Ok(matrix_request) = MatrixRequestId::parse(request_id)
                 {
@@ -2629,6 +2637,66 @@ mod tests {
             .find(|device| device.device_id == "B")
             .expect("legitimate direct delegated grant");
         assert_eq!(grant.delegated_by.as_deref(), Some("ADMIN"));
+    }
+
+    #[test]
+    fn delegated_approval_preserves_local_approval() {
+        let admin_key = DeviceKey::parse("curve-key-ADMIN").unwrap();
+        let peer_key = DeviceKey::parse("curve-key-PEER").unwrap();
+        let mut state = state_with_own_identity();
+        state.approvals = ApprovalState {
+            schema_version: 1,
+            approved_devices: vec![
+                ApprovedDevice {
+                    device_id: "ADMIN".into(),
+                    key_fingerprint: admin_key.short_fingerprint(),
+                    delegated_by: None,
+                    approved_at_ms: 1,
+                },
+                ApprovedDevice {
+                    device_id: "PEER".into(),
+                    key_fingerprint: peer_key.short_fingerprint(),
+                    delegated_by: None,
+                    approved_at_ms: 1,
+                },
+            ],
+            approvers: vec![ApproverRecord {
+                device_id: "ADMIN".into(),
+                key_fingerprint: admin_key.short_fingerprint(),
+                granted_at_ms: 1,
+            }],
+        };
+        let request_id = state
+            .insert_pending_request(
+                PendingApproval {
+                    request_id: String::new(),
+                    requester_device: "PEER".into(),
+                    requester_key: peer_key.as_str().to_owned(),
+                    requester_key_fingerprint: peer_key.short_fingerprint(),
+                    approver_device: "ADMIN".into(),
+                    approver_key_fingerprint: admin_key.short_fingerprint(),
+                    listener_device: "WORK".into(),
+                    challenge: String::new(),
+                    confirmation_phrase: String::new(),
+                    boot_generation: state.boot_generation,
+                    created_at_ms: 1_000,
+                    expires_at_ms: 10_000,
+                },
+                1_100,
+            )
+            .unwrap();
+        state.approve_pending(&request_id, 1_200).unwrap();
+        let grant = state
+            .approvals
+            .approved_devices
+            .iter()
+            .find(|device| device.device_id == "PEER")
+            .expect("local approval remains");
+        assert!(grant.delegated_by.is_none());
+        assert_eq!(grant.key_fingerprint, peer_key.short_fingerprint());
+        state.remove_approver("ADMIN", 1_300).unwrap();
+        assert!(state.is_approved("PEER"));
+        assert!(!state.is_approved("REQUESTER"));
     }
 
     #[test]

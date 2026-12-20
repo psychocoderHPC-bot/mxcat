@@ -10,7 +10,7 @@
 //! scheduling, credential persistence, refresh ownership, terminal revocation
 //! and the pinned verified device directory.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 use std::sync::Mutex;
@@ -1269,6 +1269,12 @@ impl ApprovalState {
     pub fn is_approved(&self) -> bool {
         !matches!(self, Self::None)
     }
+
+    /// Whether this state is a direct local approval (never delegated).
+    #[must_use]
+    pub fn is_locally_approved(&self) -> bool {
+        matches!(self, Self::LocalApproved { .. })
+    }
 }
 
 /// 128-bit lowercase hex request identifier.
@@ -1342,6 +1348,13 @@ impl DeviceRecord {
             && self.approval.is_approved()
             && self.pinned_key.as_ref() == Some(key)
     }
+
+    /// Whether the device is directly locally approved, verified and pinned to
+    /// `key`. Delegated grants never satisfy this check.
+    #[must_use]
+    pub fn is_locally_approved_with_key(&self, key: &DeviceKey) -> bool {
+        self.is_approved_with_key(key) && self.approval.is_locally_approved()
+    }
 }
 
 /// Result of a directory update that may invalidate approvals and attempts.
@@ -1360,7 +1373,7 @@ impl DeviceUpdate {
     /// cancelled.
     #[must_use]
     pub fn cancels_attempts(&self) -> bool {
-        self.key_changed || self.verification_reset || self.session_revoked
+        self.key_changed || self.verification_reset || self.approval_removed || self.session_revoked
     }
 }
 
@@ -1615,6 +1628,11 @@ impl DeviceDirectory {
         if record.verification != VerificationState::Verified || record.key.as_ref() != Some(key) {
             return Err(IdentityError::NotVerified);
         }
+        if record.approval.is_locally_approved() {
+            // A delegated grant never downgrades a direct local approval, so
+            // removing the approver cannot revoke a locally approved device.
+            return Ok(());
+        }
         record.pinned_key = Some(key.clone());
         record.approval = ApprovalState::DelegatedApproved {
             approved_at_ms: now_ms,
@@ -1682,17 +1700,37 @@ impl DeviceDirectory {
             .is_some_and(|record| record.is_verified_with_key(key))
     }
 
-    /// Revokes all delegated grants derived from an approver. Local approvals
-    /// remain intact. Returns the number of revoked grants.
+    /// Revokes all delegated grants derived from an approver, including any
+    /// legacy transitive descendants. Local approvals remain intact. Returns
+    /// the number of revoked grants.
     pub fn revoke_derived_grants(&mut self, approver_device: &DeviceId) -> usize {
+        let mut sources = BTreeSet::new();
+        sources.insert(approver_device.clone());
+        let mut revoked_ids = BTreeSet::new();
+        loop {
+            let mut added = false;
+            for (device_id, record) in &self.devices {
+                if sources.contains(device_id) || revoked_ids.contains(device_id) {
+                    continue;
+                }
+                if let ApprovalState::DelegatedApproved {
+                    approver_device: source,
+                    ..
+                } = &record.approval
+                    && sources.contains(source)
+                {
+                    revoked_ids.insert(device_id.clone());
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+            sources.extend(revoked_ids.iter().cloned());
+        }
         let mut revoked = 0;
-        for record in self.devices.values_mut() {
-            if let ApprovalState::DelegatedApproved {
-                approver_device: source,
-                ..
-            } = &record.approval
-                && source == approver_device
-            {
+        for device_id in revoked_ids {
+            if let Some(record) = self.devices.get_mut(&device_id) {
                 record.approval = ApprovalState::None;
                 record.pinned_key = None;
                 revoked += 1;
@@ -2607,6 +2645,64 @@ mod tests {
         assert!(directory.list().iter().any(|d| d.delegated));
         assert_eq!(directory.revoke_derived_grants(&approver), 1);
         assert!(!directory.is_approved_with_key(&peer, &peer_key));
+        assert!(directory.is_approved_with_key(&local, &local_key));
+    }
+
+    #[test]
+    fn delegated_grant_preserves_local_and_revoke_derived_is_transitive() {
+        let mut directory = DeviceDirectory::new();
+        let root = DeviceId::parse("ROOT").unwrap();
+        let root_key = DeviceKey::parse("root-key").unwrap();
+        let mid = DeviceId::parse("MID").unwrap();
+        let mid_key = DeviceKey::parse("mid-key").unwrap();
+        let leaf = DeviceId::parse("LEAF").unwrap();
+        let leaf_key = DeviceKey::parse("leaf-key").unwrap();
+        let local = DeviceId::parse("LOCAL").unwrap();
+        let local_key = DeviceKey::parse("local-key").unwrap();
+        for (id, key) in [
+            (&root, &root_key),
+            (&mid, &mid_key),
+            (&leaf, &leaf_key),
+            (&local, &local_key),
+        ] {
+            directory.update_device(id.clone(), None, Some(key.clone()), false, false);
+            directory.mark_verified(id, key, true).unwrap();
+        }
+        directory.trust_device(&local, &local_key, 1).unwrap();
+        directory
+            .apply_delegated_grant(
+                &mid,
+                &mid_key,
+                root.clone(),
+                RequestId::from_bytes([1u8; 16]),
+                2,
+            )
+            .unwrap();
+        directory
+            .apply_delegated_grant(
+                &leaf,
+                &leaf_key,
+                mid.clone(),
+                RequestId::from_bytes([2u8; 16]),
+                3,
+            )
+            .unwrap();
+        directory
+            .apply_delegated_grant(
+                &local,
+                &local_key,
+                root.clone(),
+                RequestId::from_bytes([3u8; 16]),
+                4,
+            )
+            .unwrap();
+        assert!(matches!(
+            directory.get(&local).unwrap().approval,
+            ApprovalState::LocalApproved { .. }
+        ));
+        assert_eq!(directory.revoke_derived_grants(&root), 2);
+        assert!(!directory.is_approved_with_key(&mid, &mid_key));
+        assert!(!directory.is_approved_with_key(&leaf, &leaf_key));
         assert!(directory.is_approved_with_key(&local, &local_key));
     }
 }
