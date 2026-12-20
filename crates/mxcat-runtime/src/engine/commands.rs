@@ -2365,6 +2365,37 @@ async fn approver_remove(
     })
 }
 
+async fn verify_own_device_fresh(
+    inner: &Arc<EngineInner>,
+    own_device: &str,
+    own_key: &DeviceKey,
+) -> Result<(), EngineError> {
+    let devices = inner.backend.list_devices().await?;
+    let own = devices
+        .iter()
+        .find(|entry| entry.device_id == own_device)
+        .ok_or_else(|| {
+            EngineError::TrustRequired(
+                "current device is missing from the Matrix device directory".into(),
+            )
+        })?;
+    if !own.verified {
+        return Err(EngineError::TrustRequired(
+            "current device is not Matrix-verified; verify it in Element first".into(),
+        ));
+    }
+    let directory_key = own
+        .key
+        .as_deref()
+        .and_then(|key| DeviceKey::parse(key).ok());
+    if directory_key.as_ref() != Some(own_key) {
+        return Err(EngineError::TrustRequired(
+            "current device key does not match the verified Matrix device directory".into(),
+        ));
+    }
+    Ok(())
+}
+
 async fn request_access(
     inner: &Arc<EngineInner>,
     ctx: &EngineContext,
@@ -2387,7 +2418,7 @@ async fn request_access(
             .ok_or_else(|| EngineError::LoginRequired("Matrix login is required".into()))?;
         own_key_fp = local_key_fingerprint(inner, &auth);
     }
-    let own_key = inner
+    let own_key_text = inner
         .backend
         .own_identity()
         .and_then(|identity| identity.device_key)
@@ -2396,9 +2427,12 @@ async fn request_access(
                 "local device key is unavailable for delegated enrollment".into(),
             )
         })?;
+    let own_key = DeviceKey::parse(&own_key_text)
+        .map_err(|err| EngineError::Backend(format!("local device key is invalid: {err}")))?;
     let _ = own_key_fp;
+    verify_own_device_fresh(inner, &own_device, &own_key).await?;
     let now = proto::now_ms();
-    let message = proto::enrollment_request(device, &own_device, &own_key, device, now)?;
+    let message = proto::enrollment_request(device, &own_device, own_key.as_str(), device, now)?;
     let request_id = message.id.as_str().to_owned();
     inner.backend.send_enrollment(device, message).await?;
     {

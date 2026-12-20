@@ -2210,7 +2210,7 @@ pub enum IpcResult {
         /// User-safe verification URL to display.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         verification_uri: Option<String>,
-        /// Optional complete verification URL (for QR encoding).
+        /// Optional complete verification URL.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         verification_uri_complete: Option<String>,
         /// User-safe verification code to display.
