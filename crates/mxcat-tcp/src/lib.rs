@@ -13,6 +13,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod budget;
 pub mod dial;
 pub mod endpoint;
 pub mod forward;
@@ -22,6 +23,10 @@ pub mod session;
 pub mod stream_state;
 pub mod transport;
 
+pub use budget::{
+    DaemonQueueBudget, DirectionQueueBudget, DirectionReservation, SessionBudgetGuard,
+    SessionQueueBudget,
+};
 pub use dial::{
     DialContext, DialError, OPEN_ERR_LIMIT, OPEN_ERR_LOCAL_IO, OPEN_ERR_PROTOCOL, OPEN_ERR_REFUSED,
     OPEN_ERR_TIMEOUT, OpenErrCode, dial_pinned_target, dial_pinned_target_at,
@@ -34,6 +39,7 @@ pub use endpoint::{
 pub use forward::{
     ForwardError, forward_tcp_stream, forward_tcp_stream_with_send_window,
     forward_tcp_stream_with_send_window_and_expiry,
+    forward_tcp_stream_with_send_window_and_expiry_and_budget,
 };
 pub use memory::MemoryTransport;
 pub use policy::{

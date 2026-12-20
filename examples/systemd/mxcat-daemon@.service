@@ -9,11 +9,14 @@
 #   systemctl --user enable --now mxcat-daemon@default.service
 #
 # %i is the mxcat profile name (for example "default" or "work"). Adjust
-# ExecStart if the binary is not installed at /usr/bin/mxcat. The daemon
-# exits with status 0 after 60 idle seconds with no jobs; Restart=on-failure
-# does not restart that clean idle exit. The daemon does not unlock the
-# encrypted profile store; run an interactive mxcat command that prompts for
-# the passphrase when the restarted daemon reports STORE_LOCKED.
+# ExecStart if the binary is not installed at /usr/bin/mxcat, for example
+# /usr/local/bin/mxcat from the release install procedure. The daemon exits
+# with status 0 after 60 idle seconds with no jobs or after a clean signal
+# shutdown without errors; Restart=on-failure does not restart that clean
+# exit. An accept-loop error or shutdown timeout exits 9 so Restart=on-failure
+# restarts the daemon. The daemon does not unlock the encrypted profile store;
+# run an interactive mxcat command that prompts for the passphrase when the
+# restarted daemon reports STORE_LOCKED.
 
 [Unit]
 Description=mxcat profile daemon (%i)
@@ -26,13 +29,14 @@ Type=simple
 ExecStart=/usr/bin/mxcat --profile %i daemon
 Restart=on-failure
 RestartSec=5
-# Safe user-level hardening. ~/.local/state/mxcat and ~/.config/mxcat stay
-# accessible; $XDG_RUNTIME_DIR/mxcat must remain writable for daemon.sock and
-# daemon.lock. Network access is intentionally not restricted because mxcat
-# needs Matrix HTTPS and WebRTC UDP sockets.
+# User-level hardening that applies without unprivileged user namespaces.
+# NoNewPrivileges and UMask take effect; filesystem namespacing such as
+# PrivateTmp= or ProtectSystem= generally requires PrivateUsers=yes in a user
+# unit and is not claimed here. ~/.local/state/mxcat and ~/.config/mxcat stay
+# accessible, and $XDG_RUNTIME_DIR/mxcat must remain writable for daemon.sock
+# and daemon.lock. Network access is intentionally not restricted because
+# mxcat needs Matrix HTTPS and WebRTC UDP sockets.
 NoNewPrivileges=yes
-PrivateTmp=yes
-ProtectSystem=full
 UMask=0077
 
 [Install]

@@ -64,7 +64,7 @@ pub struct CommandOutcome {
 }
 
 impl CommandOutcome {
-    fn result(action: &str, message: impl Into<String>) -> Self {
+    pub(crate) fn result(action: &str, message: impl Into<String>) -> Self {
         Self {
             event: Some(OutputEvent::Result(ResultEvent::new(action, message))),
             exit_status: 0,

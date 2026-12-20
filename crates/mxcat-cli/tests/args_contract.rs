@@ -366,13 +366,29 @@ fn design_workflow_examples_parse() {
     assert_eq!(
         parse(&["stop", "--name", "foo"]).action,
         Action::Stop {
-            selector: StopSelector::Name(mxcat_cli::ServiceName::new("foo").unwrap())
+            selector: StopSelector::Name(mxcat_cli::ServiceName::new("foo").unwrap()),
+            connect_only: false,
         }
     );
     assert_eq!(
         parse(&["stop", "--job", "c7"]).action,
         Action::Stop {
-            selector: StopSelector::Job("c7".to_string())
+            selector: StopSelector::Job("c7".to_string()),
+            connect_only: false,
+        }
+    );
+    assert_eq!(
+        parse(&["stop", "--name", "foo", "--connect-only"]).action,
+        Action::Stop {
+            selector: StopSelector::Name(mxcat_cli::ServiceName::new("foo").unwrap()),
+            connect_only: true,
+        }
+    );
+    assert_eq!(
+        parse(&["stop", "--connect-only", "--job", "c7"]).action,
+        Action::Stop {
+            selector: StopSelector::Job("c7".to_string()),
+            connect_only: true,
         }
     );
     assert_eq!(parse(&["daemon"]).action, Action::Daemon);
@@ -930,6 +946,7 @@ fn name_selectors_and_service_names_are_validated() {
         vec!["connect", "foo", "--name", "bar"],
         vec!["discover", "foo", "--name", "bar"],
         vec!["stop"],
+        vec!["stop", "--connect-only"],
         vec!["stop", "--name", "foo", "--job", "c7"],
         vec!["login"],
         vec!["approver"],

@@ -2367,13 +2367,18 @@ mod production {
                     .await
                     .map_err(|err| EngineError::Backend(err.to_string()))?
                 {
-                    Ok(credentials) => {
+                    Ok(refreshed) => {
                         let confirmation = LoginConfirmation {
-                            user_id: credentials.user_id.as_str().to_owned(),
-                            device_id: credentials.device_id.as_str().to_owned(),
-                            is_guest: false,
+                            user_id: refreshed.whoami.user_id.as_str().to_owned(),
+                            device_id: refreshed
+                                .whoami
+                                .device_id
+                                .as_ref()
+                                .map(|device| device.as_str().to_owned())
+                                .unwrap_or_default(),
+                            is_guest: refreshed.whoami.is_guest,
                         };
-                        let stored = stored_from_matrix_credentials(credentials, now_ms)?;
+                        let stored = stored_from_matrix_credentials(refreshed.credentials, now_ms)?;
                         Ok(RefreshOutcome::Refreshed {
                             confirmation,
                             credentials: stored,

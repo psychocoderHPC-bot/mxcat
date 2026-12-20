@@ -623,9 +623,9 @@ impl FlowWindow {
     }
 
     fn refresh_pause(&mut self) {
-        if self.queued_bytes >= self.high_water {
+        if self.queued_bytes > 0 && self.queued_bytes >= self.high_water {
             self.reads_paused = true;
-        } else if self.queued_bytes < self.low_water {
+        } else if self.queued_bytes < self.low_water || self.queued_bytes == 0 {
             self.reads_paused = false;
         }
     }

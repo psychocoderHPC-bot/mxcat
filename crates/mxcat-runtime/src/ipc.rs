@@ -2210,7 +2210,7 @@ pub enum IpcResult {
         /// User-safe verification URL to display.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         verification_uri: Option<String>,
-        /// Optional complete verification URL (for QR encoding).
+        /// Optional complete verification URL.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         verification_uri_complete: Option<String>,
         /// User-safe verification code to display.
@@ -3826,6 +3826,64 @@ impl IpcClient {
             ));
         }
         Ok(Self::from_stream(stream))
+    }
+
+    /// Connect only to an already-running profile daemon.
+    ///
+    /// Returns `Ok(None)` when the socket path is absent or nothing is
+    /// accepting connections (for example a stale socket after a crash), so
+    /// cleanup commands can be idempotent without spawning a daemon. Unsafe
+    /// socket paths, ownership, permissions and peer-identity mismatches stay
+    /// fail-closed errors.
+    pub async fn connect_if_running(path: impl AsRef<Path>) -> Result<Option<Self>, IpcError> {
+        let path = path.as_ref();
+        let expected_uid = crate::store::current_uid().map_err(|error| {
+            IpcError::ipc_failure(format!("cannot determine current user: {error}"))
+        })?;
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(IpcError::ipc_failure(format!(
+                    "IPC socket unavailable: {}",
+                    err.kind()
+                )));
+            }
+        }
+        if let Err(error) = validate_client_socket_path(path, expected_uid) {
+            if std::fs::symlink_metadata(path)
+                .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Ok(None);
+            }
+            return Err(error);
+        }
+        let stream = match UnixStream::connect(path).await {
+            Ok(stream) => stream,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(err) => {
+                return Err(IpcError::ipc_failure(format!(
+                    "daemon connection failed: {}",
+                    err.kind()
+                )));
+            }
+        };
+        let peer_uid = LinuxPeerUid.peer_uid(&stream).map_err(|reason| {
+            IpcError::ipc_failure(format!("cannot verify IPC peer identity: {reason}"))
+        })?;
+        if peer_uid != expected_uid {
+            return Err(IpcError::ipc_failure(
+                "IPC peer identity does not match the expected user",
+            ));
+        }
+        Ok(Some(Self::from_stream(stream)))
     }
 
     /// Wrap an existing stream (tests or inherited descriptors).

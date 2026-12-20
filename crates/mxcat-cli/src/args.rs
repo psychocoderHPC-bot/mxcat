@@ -497,6 +497,10 @@ pub struct StopArgs {
     /// Local job ID to stop, for example c7.
     #[arg(long = "job", value_name = "JOB")]
     pub job: Option<String>,
+
+    /// Do not auto-start the daemon; treat an absent daemon or job as success.
+    #[arg(long = "connect-only", action = ArgAction::SetTrue)]
+    pub connect_only: bool,
 }
 
 /// Raw arguments for `doctor`.

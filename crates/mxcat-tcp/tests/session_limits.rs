@@ -13,8 +13,9 @@ use std::time::Duration;
 
 use mxcat_protocol::codec::{CloseCode, Frame};
 use mxcat_tcp::{
-    ConnectorListener, ConnectorOptions, ConnectorSession, INITIAL_RECEIVE_WINDOW, InterfaceLookup,
-    ListenerSession, MemoryTransport, SessionConfig, StreamTransport, stream_label,
+    ConnectorListener, ConnectorOptions, ConnectorSession, DaemonQueueBudget,
+    INITIAL_RECEIVE_WINDOW, InterfaceLookup, ListenerSession, MemoryTransport, SessionConfig,
+    StreamConfig, StreamTransport, stream_label,
 };
 use session_common::{
     ManualTransport, TestLookup, authorized_session, loopback_bind, pin_literal_target, wait_for,
@@ -644,6 +645,173 @@ async fn manual_transport_duplicate_id_and_invalid_label_are_rejected() {
     assert_eq!(listener.active_streams(), 0);
     assert_eq!(listener.session_reserved_bytes(), 0);
     assert_eq!(listener.tracked_tasks(), 0);
+    target_task.abort();
+    let _ = target_task.await;
+}
+
+async fn raw_open(transport: &MemoryTransport, id: u64) -> mxcat_tcp::StreamChannel {
+    let channel = transport.open_stream(id).await.expect("open raw stream");
+    assert_eq!(channel.label(), stream_label(id));
+    channel
+        .send(Frame::Open {
+            receive_credit: INITIAL_RECEIVE_WINDOW,
+        })
+        .await
+        .expect("send OPEN");
+    channel
+}
+
+async fn recv_frame(channel: &mut mxcat_tcp::StreamChannel) -> Frame {
+    tokio::time::timeout(Duration::from_secs(2), channel.recv())
+        .await
+        .expect("frame recv timeout")
+        .expect("frame recv error")
+        .expect("frame missing")
+}
+
+#[tokio::test]
+async fn shared_daemon_budget_limits_streams_across_sessions_and_releases() {
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
+    let target_addr = target_listener.local_addr().expect("target address");
+    let target_task = tokio::spawn(echo_target(target_listener));
+
+    let width = INITIAL_RECEIVE_WINDOW as usize;
+    let stream_config = StreamConfig {
+        control_reserve: 0,
+        session_queue_limit: 4 * width,
+        daemon_queue_limit: 3 * width,
+        ..StreamConfig::default()
+    };
+    let daemon = DaemonQueueBudget::new(&stream_config).expect("shared daemon budget");
+    let mut config = fast_config();
+    config.stream = stream_config;
+
+    let (connector_a, listener_a) = MemoryTransport::pair();
+    let connector_a = Arc::new(connector_a);
+    let listener_a = Arc::new(listener_a);
+    let (_, _, generation) = authorized_session(61, 1);
+    let (auth_a, _, _) = authorized_session(62, 1);
+    let pin_a = pin_literal_target(target_addr, generation, Duration::from_secs(5));
+    let listener_one = ListenerSession::new_with_expiry_and_daemon_budget(
+        Arc::clone(&listener_a) as Arc<dyn StreamTransport>,
+        auth_a,
+        generation,
+        loopback_bind(41010),
+        pin_a,
+        "127.0.0.1".parse().expect("loopback IP"),
+        config.clone(),
+        None,
+        Some(Arc::clone(&daemon)),
+    )
+    .expect("first listener session");
+
+    let (connector_b, listener_b) = MemoryTransport::pair();
+    let connector_b = Arc::new(connector_b);
+    let listener_b = Arc::new(listener_b);
+    let (auth_b, _, _) = authorized_session(64, 1);
+    let pin_b = pin_literal_target(target_addr, generation, Duration::from_secs(5));
+    let listener_two = ListenerSession::new_with_expiry_and_daemon_budget(
+        Arc::clone(&listener_b) as Arc<dyn StreamTransport>,
+        auth_b,
+        generation,
+        loopback_bind(41011),
+        pin_b,
+        "127.0.0.1".parse().expect("loopback IP"),
+        config,
+        None,
+        Some(Arc::clone(&daemon)),
+    )
+    .expect("second listener session");
+
+    let mut first = raw_open(&connector_a, 1).await;
+    assert_eq!(
+        recv_frame(&mut first).await,
+        Frame::OpenOk {
+            receive_credit: INITIAL_RECEIVE_WINDOW
+        }
+    );
+    let mut second = raw_open(&connector_a, 2).await;
+    assert_eq!(
+        recv_frame(&mut second).await,
+        Frame::OpenOk {
+            receive_credit: INITIAL_RECEIVE_WINDOW
+        }
+    );
+    wait_for("first session two streams", Duration::from_secs(2), || {
+        listener_one.active_streams() == 2
+    })
+    .await;
+    assert_eq!(listener_one.session_reserved_bytes(), 2 * width);
+    assert_eq!(listener_one.daemon_reserved_bytes(), 2 * width);
+
+    let mut third = raw_open(&connector_b, 1).await;
+    assert_eq!(
+        recv_frame(&mut third).await,
+        Frame::OpenOk {
+            receive_credit: INITIAL_RECEIVE_WINDOW
+        }
+    );
+    wait_for("second session one stream", Duration::from_secs(2), || {
+        listener_two.active_streams() == 1
+    })
+    .await;
+    assert_eq!(listener_two.session_reserved_bytes(), width);
+    assert_eq!(listener_one.daemon_reserved_bytes(), 3 * width);
+    assert_eq!(listener_two.daemon_reserved_bytes(), 3 * width);
+    assert_eq!(daemon.used(), 3 * width);
+
+    // The second session has its own session budget available, but the shared
+    // daemon aggregate is exhausted, so its next stream is refused.
+    let mut refused = raw_open(&connector_b, 2).await;
+    assert_eq!(
+        recv_frame(&mut refused).await,
+        Frame::OpenErr(CloseCode::Limit)
+    );
+    let _ = refused.close().await;
+    assert_eq!(listener_two.active_streams(), 1);
+
+    // Reset releases the shared reservation and admits the queued stream.
+    first
+        .send(Frame::Reset(CloseCode::Refused))
+        .await
+        .expect("send RESET");
+    wait_for(
+        "first session stream release",
+        Duration::from_secs(2),
+        || listener_one.active_streams() == 1,
+    )
+    .await;
+    wait_for("shared daemon release", Duration::from_secs(2), || {
+        daemon.used() == 2 * width
+    })
+    .await;
+    assert_eq!(listener_one.daemon_reserved_bytes(), 2 * width);
+
+    let mut fourth = raw_open(&connector_b, 3).await;
+    assert_eq!(
+        recv_frame(&mut fourth).await,
+        Frame::OpenOk {
+            receive_credit: INITIAL_RECEIVE_WINDOW
+        }
+    );
+    wait_for("second session two streams", Duration::from_secs(2), || {
+        listener_two.active_streams() == 2
+    })
+    .await;
+    assert_eq!(daemon.used(), 3 * width);
+
+    listener_one.shutdown().await;
+    listener_two.shutdown().await;
+    assert_eq!(listener_one.active_streams(), 0);
+    assert_eq!(listener_two.active_streams(), 0);
+    assert_eq!(listener_one.session_reserved_bytes(), 0);
+    assert_eq!(listener_two.session_reserved_bytes(), 0);
+    assert_eq!(listener_one.daemon_reserved_bytes(), 0);
+    assert_eq!(listener_two.daemon_reserved_bytes(), 0);
+    assert_eq!(daemon.used(), 0);
+    assert_eq!(listener_one.tracked_tasks(), 0);
+    assert_eq!(listener_two.tracked_tasks(), 0);
+    drop((first, second, third, fourth));
     target_task.abort();
     let _ = target_task.await;
 }

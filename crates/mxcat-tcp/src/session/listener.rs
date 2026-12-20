@@ -17,8 +17,9 @@ use super::{
     SessionStreamState, StopController, StreamSlot, authorized_now, expiry_expired, recv_handshake,
     send_handshake, send_open_err, validate_live_session,
 };
+use crate::budget::DaemonQueueBudget;
 use crate::dial::{DialContext, DialError, OpenErrCode, dial_pinned_target};
-use crate::forward::{ForwardError, forward_tcp_stream_with_send_window_and_expiry};
+use crate::forward::{ForwardError, forward_tcp_stream_with_send_window_and_expiry_and_budget};
 use crate::policy::{EffectiveBind, PinnedConnectPlan, PinnedTarget, SourceDecision};
 use crate::stream_state::INITIAL_RECEIVE_WINDOW;
 use crate::transport::{StreamChannel, StreamTransport, TransportError, parse_stream_label};
@@ -81,6 +82,25 @@ impl ListenerSession {
         config: SessionConfig,
         expiry: Option<Arc<dyn SessionExpiry>>,
     ) -> Result<Self, SessionError> {
+        Self::new_with_expiry_and_daemon_budget(
+            transport, session, generation, bind, pin, peer_ip, config, expiry, None,
+        )
+    }
+
+    /// Start accepting incoming stream channels with a shared daemon-wide
+    /// queue budget and optional suspend-aware authorization deadline guard.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_expiry_and_daemon_budget(
+        transport: Arc<dyn StreamTransport>,
+        session: AuthorizedSession,
+        generation: Generation,
+        bind: EffectiveBind,
+        pin: PinnedTarget,
+        peer_ip: IpAddr,
+        config: SessionConfig,
+        expiry: Option<Arc<dyn SessionExpiry>>,
+        daemon_budget: Option<Arc<DaemonQueueBudget>>,
+    ) -> Result<Self, SessionError> {
         config.validate()?;
         if expiry_expired(expiry.as_deref()) {
             return Err(SessionError::Unauthorized);
@@ -93,7 +113,12 @@ impl ListenerSession {
         let limits = NegotiatedLimits::new(config.stream.max_data_payload)
             .map_err(|error| SessionError::InvalidConfig(error.to_string()))?;
         let plan = pin.connect_plan();
-        let state = SessionStreamState::new(&config.stream)?;
+        let state = match daemon_budget {
+            Some(daemon_budget) => {
+                SessionStreamState::new_with_daemon(&config.stream, daemon_budget)?
+            }
+            None => SessionStreamState::new(&config.stream)?,
+        };
         let cancel = CancellationToken::new();
         let stop = StopController::new(cancel.clone());
         let runtime = Arc::new(ListenerRuntime {
@@ -448,7 +473,7 @@ async fn run_listener_stream(
             }
             let (tcp_read, tcp_write) = stream.into_split();
             let (outbound, inbound) = channel.into_io();
-            match forward_tcp_stream_with_send_window_and_expiry(
+            match forward_tcp_stream_with_send_window_and_expiry_and_budget(
                 tcp_read,
                 tcp_write,
                 inbound,
@@ -457,6 +482,7 @@ async fn run_listener_stream(
                 receive_credit,
                 rt.cancel.clone(),
                 rt.expiry.clone(),
+                rt.state.session_budget(),
             )
             .await
             {

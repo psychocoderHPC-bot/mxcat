@@ -1370,6 +1370,21 @@ pub fn exit_code_for_daemon_error(error: &DaemonError) -> i32 {
     }
 }
 
+/// Map a daemon exit report to the process exit status.
+///
+/// A clean idle timeout or a clean signal-requested shutdown without an
+/// accept-loop failure or shutdown timeout returns success (0). An
+/// accept-loop error or shutdown timeout returns a daemon failure (9), so
+/// service managers can restart the daemon.
+#[must_use]
+pub fn exit_code_for_daemon_exit(report: &DaemonExitReport) -> i32 {
+    if report.accept_error || report.shutdown_timed_out {
+        exit_code_for_ipc(&IpcError::daemon_failure("daemon exit failure"))
+    } else {
+        0
+    }
+}
+
 /// Exclusive profile lock guard.
 pub struct DaemonLock {
     file: File,
@@ -1449,6 +1464,8 @@ pub struct DaemonExitReport {
     pub socket_removed: bool,
     /// Jobs removed/cancelled during shutdown.
     pub stopped_jobs: usize,
+    /// Whether the accept loop failed before shutdown.
+    pub accept_error: bool,
 }
 
 struct DaemonState {
@@ -2434,7 +2451,7 @@ impl Daemon {
             }
             Err(_) => false,
         };
-        if let Some(error) = accept_error {
+        if let Some(error) = &accept_error {
             tracing::error!(kind = ?error.kind(), "daemon accept loop failed");
         }
         let reason = if exit_reason.load(Ordering::SeqCst) == 1 {
@@ -2448,6 +2465,7 @@ impl Daemon {
             shutdown_timed_out: wait_report.timed_out,
             socket_removed,
             stopped_jobs,
+            accept_error: accept_error.is_some(),
         })
     }
 }

@@ -189,6 +189,15 @@ pub async fn connect_or_start_daemon(
     .map_err(daemon_error_to_ipc)
 }
 
+/// Connect only to an already-running profile daemon without auto-starting.
+///
+/// Returns `Ok(None)` when the daemon is absent or no process is accepting on
+/// the profile socket. Unsafe path, socket ownership/permission and peer
+/// identity failures remain errors.
+pub async fn connect_existing_daemon(paths: &ProfilePaths) -> Result<Option<IpcClient>, IpcError> {
+    IpcClient::connect_if_running(&paths.socket_path).await
+}
+
 /// Parse a SAS confirmation answer from the controlling terminal. Only an
 /// explicit "y" or "yes" (case-insensitive, surrounding whitespace ignored)
 /// confirms; every other answer, including empty input, declines.

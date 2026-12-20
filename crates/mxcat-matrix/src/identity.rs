@@ -353,6 +353,9 @@ fn parse_https_url(input: &str) -> Result<ParsedHttpsUrl, IdentityError> {
         return Err(IdentityError::InvalidHomeserverUrl);
     }
     let (host, port) = parse_authority(authority)?;
+    // Normalize away the redundant default HTTPS port so the resolved base
+    // URL matches the SDK URL parser, which drops an explicit `:443`.
+    let port = port.filter(|port| *port != 443);
     let mut normalized = String::from("https://");
     normalized.push_str(&host.to_ascii_lowercase());
     if let Some(port) = port {
@@ -803,7 +806,7 @@ impl DeviceCodeFlow {
         &self.verification_uri
     }
 
-    /// Optional complete verification URL (for example for QR encoding).
+    /// Optional complete verification URL.
     #[must_use]
     pub fn verification_uri_complete(&self) -> Option<&str> {
         self.verification_uri_complete.as_deref()
@@ -1976,6 +1979,10 @@ mod tests {
                 .authority(),
             "matrix.example.org:9443"
         );
+        let default_port =
+            resolve_explicit_homeserver(&server, "https://matrix.example.org:443/base/").unwrap();
+        assert_eq!(default_port.base_url(), "https://matrix.example.org/base");
+        assert_eq!(default_port.authority(), "matrix.example.org");
         let v6_server = ServerName::parse("[2001:db8::1]:8448").unwrap();
         assert_eq!(
             resolve_explicit_homeserver(&v6_server, "https://[2001:db8::1]:8448")

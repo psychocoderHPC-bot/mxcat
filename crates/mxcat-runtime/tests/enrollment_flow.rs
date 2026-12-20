@@ -1359,6 +1359,85 @@ async fn room_protocol_spoof_label_and_unauthorized_decision_do_not_grant() {
     trio.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn request_access_rejects_unverified_requester_before_sending() {
+    let env = EngineEnv::new("enroll-unverified-requester");
+    let hub = LoopbackHub::new();
+    hub.add_device(USER, "NEW", NEW_KEY, Some("new"), false);
+    hub.add_device(USER, "WORK", WORK_KEY, Some("work"), true);
+    let work_fp = key_fingerprint(WORK_KEY);
+    let new_paths = env.paths("new");
+    {
+        let store = env.store(&new_paths);
+        store
+            .save_credentials(&credentials_for(USER, "NEW"))
+            .unwrap();
+        store
+            .save_approvals(&approvals_for(&[("WORK", &work_fp)]))
+            .unwrap();
+    }
+    let work_paths = env.paths("work");
+    {
+        let store = env.store(&work_paths);
+        store
+            .save_credentials(&credentials_for(USER, "WORK"))
+            .unwrap();
+        store.save_approvals(&approvals_for(&[])).unwrap();
+    }
+    let mut new = spawn_device(&env, &hub, "new", "NEW", NEW_KEY).await;
+    let mut work = spawn_device(&env, &hub, "work", "WORK", WORK_KEY).await;
+
+    let error = new
+        .client
+        .call(IpcRequest::RequestAccess {
+            device: "WORK".into(),
+        })
+        .await
+        .expect_err("unverified requester must fail locally");
+    assert_eq!(error.code, "TRUST_REQUIRED");
+    assert!(
+        error
+            .message
+            .contains("current device is not Matrix-verified")
+    );
+    assert!(
+        hub.sent_enrollments().is_empty(),
+        "unverified requester must not send an enrollment event"
+    );
+
+    hub.set_device_key("NEW", "curve-key-NEW-mismatch", true);
+    let error = new
+        .client
+        .call(IpcRequest::RequestAccess {
+            device: "WORK".into(),
+        })
+        .await
+        .expect_err("key mismatch must fail locally");
+    assert_eq!(error.code, "TRUST_REQUIRED");
+    assert!(error.message.contains("key does not match"));
+    assert!(
+        hub.sent_enrollments().is_empty(),
+        "key-mismatched requester must not send an enrollment event"
+    );
+
+    hub.set_device_key("NEW", NEW_KEY, true);
+    let requested = new
+        .client
+        .call(IpcRequest::RequestAccess {
+            device: "WORK".into(),
+        })
+        .await
+        .expect("verified requester sends access request");
+    assert!(matches!(requested, IpcResult::AccessRequested { .. }));
+    wait_for_approval(&mut work.client, "NEW", None).await;
+
+    new.cancel.cancel();
+    work.cancel.cancel();
+    assert_eq!(new.handle.await.unwrap().unwrap().remaining_tasks, 0);
+    assert_eq!(work.handle.await.unwrap().unwrap().remaining_tasks, 0);
+    let _env = env;
+}
+
 #[tokio::test]
 async fn live_enrollment_transport_without_attached_session_fails_closed() {
     let backend = ProductionMatrixBackend::new();
