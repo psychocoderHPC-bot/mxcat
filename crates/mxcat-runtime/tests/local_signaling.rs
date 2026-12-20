@@ -4,6 +4,7 @@
 #![cfg(feature = "local-signaling")]
 
 mod common;
+mod engine_common;
 
 mod lab {
     use std::fs;
@@ -341,6 +342,38 @@ async fn spawn_echo_target() -> (u16, CancellationToken, JoinHandle<()>) {
     (port, cancel, task)
 }
 
+fn write_totp_binding_metadata(paths: &mxcat_runtime::ProfilePaths, service: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let anchor_root = paths.config_path.parent().expect("config root");
+    let dir = anchor_root.join("totp-anchors");
+    std::fs::create_dir_all(&dir).expect("anchor dir");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("anchor mode");
+    let marker = serde_json::json!({"schema_version": 1, "services": [service]});
+    let marker_path = dir.join(format!("{}.bindings", paths.profile));
+    std::fs::write(
+        &marker_path,
+        serde_json::to_vec(&marker).expect("marker json"),
+    )
+    .expect("marker write");
+    std::fs::set_permissions(&marker_path, std::fs::Permissions::from_mode(0o600))
+        .expect("marker mode");
+    let anchor = serde_json::json!({
+        "schema_version": 1,
+        "installation_id": "0123456789abcdef0123456789abcdef",
+        "data_generation": 1,
+        "wrapped_generation": 0,
+        "proof": {}
+    });
+    let anchor_path = dir.join(format!("{}.anchor", paths.profile));
+    std::fs::write(
+        &anchor_path,
+        serde_json::to_vec(&anchor).expect("anchor json"),
+    )
+    .expect("anchor write");
+    std::fs::set_permissions(&anchor_path, std::fs::Permissions::from_mode(0o600))
+        .expect("anchor mode");
+}
+
 struct DaemonHandle {
     client: IpcClient,
     cancel: CancellationToken,
@@ -358,7 +391,16 @@ impl DaemonHandle {
 
     async fn start_with_harness(env: &common::TestEnv, profile: &str, harness: bool) -> Self {
         let paths = env.paths(profile);
-        let store = env.store(&paths);
+        Self::start_with_store(env, profile, env.store(&paths), harness).await
+    }
+
+    async fn start_with_store(
+        env: &common::TestEnv,
+        profile: &str,
+        store: Arc<dyn mxcat_runtime::StateStore>,
+        harness: bool,
+    ) -> Self {
+        let paths = env.paths(profile);
         let engine = Arc::new(RuntimeEngine::production());
         let config = DaemonConfig::new(paths.clone())
             .expect("daemon config")
@@ -393,7 +435,7 @@ impl DaemonHandle {
     where
         F: Fn(&JobInfo) -> bool,
     {
-        for _ in 0..300 {
+        for _ in 0..750 {
             let jobs = self.jobs().await;
             if let Some(job) = jobs.into_iter().find(|job| job.job == job_id)
                 && predicate(&job)
@@ -1696,7 +1738,9 @@ async fn ready_event_redacts_owner_bind_from_observer_attached_before_ready() {
         ),
         Some(format!("127.0.0.1:{second_port}")),
     );
-    second_request.wait_ms = 5_000;
+    // The production listener advertises the documented 5-second busy retry,
+    // so the busy-wait budget must exceed one full retry interval.
+    second_request.wait_ms = 12_000;
     let connector_two = accepted_job(
         connector_daemon
             .call(IpcRequest::LocalConnect {
@@ -2346,6 +2390,27 @@ async fn busy_wait_budget_maps_to_busy_when_occupied_listener_stops() {
         .await
         .expect("occupy exclusive listener");
 
+    let busy_started = std::time::Instant::now();
+    let busy = raw_client
+        .connect(
+            addr,
+            &service,
+            tokio::time::Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .expect_err("busy production listener must refuse second session");
+    assert_eq!(
+        busy,
+        mxcat_local::LocalError::Busy {
+            retry_after_ms: mxcat_local::DEFAULT_BUSY_RETRY_MS
+        }
+    );
+    assert!(
+        busy_started.elapsed() < Duration::from_secs(1),
+        "busy response was delayed: {:?}",
+        busy_started.elapsed()
+    );
+
     let mut connect = local_connect(
         &lab.connector_dir,
         direct_signal(
@@ -2411,6 +2476,316 @@ async fn busy_wait_budget_maps_to_busy_when_occupied_listener_stops() {
     );
     listener_daemon.shutdown().await;
     connector_daemon.shutdown().await;
+    target_cancel.cancel();
+    let _ = target_task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_listener_rejects_bound_totp_marker_with_missing_or_empty_policy() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let lab = lab::Lab::new();
+    let env = common::TestEnv::new();
+    let (target_port, target_cancel, target_task) = spawn_echo_target().await;
+
+    for (tag, write_empty_policy) in [("marker-missing", false), ("marker-empty", true)] {
+        let profile = format!("local-{tag}");
+        let paths = env.paths(&profile);
+        if write_empty_policy {
+            std::fs::create_dir_all(&paths.profile_state_dir).expect("profile state dir");
+            std::fs::set_permissions(
+                &paths.profile_state_dir,
+                std::fs::Permissions::from_mode(0o700),
+            )
+            .expect("profile state mode");
+            let policies_path = paths.profile_state_dir.join("policies.json");
+            std::fs::write(
+                &policies_path,
+                serde_json::to_vec(&serde_json::json!({"schema_version": 1, "policies": []}))
+                    .expect("policies json"),
+            )
+            .expect("empty policy write");
+            std::fs::set_permissions(&policies_path, std::fs::Permissions::from_mode(0o600))
+                .expect("policy mode");
+        }
+        write_totp_binding_metadata(&paths, "foo");
+        let mut daemon = DaemonHandle::start(&env, &profile).await;
+        let error = daemon
+            .call(IpcRequest::LocalListen {
+                job: local_listen(
+                    &lab.listener_dir,
+                    direct_signal(
+                        true,
+                        Some("127.0.0.1:0".into()),
+                        None,
+                        Some("lo"),
+                        &lab.listener_dir,
+                        true,
+                    ),
+                    target_port,
+                ),
+            })
+            .await
+            .expect_err("bound TOTP marker must reject local listener");
+        assert_eq!(error.code, "LOCAL_POLICY_UNSUPPORTED", "{error:?}");
+        if write_empty_policy {
+            let policies = std::fs::read_to_string(paths.profile_state_dir.join("policies.json"))
+                .expect("policies unchanged");
+            let parsed: serde_json::Value = serde_json::from_str(&policies).expect("json");
+            assert_eq!(parsed["policies"].as_array().expect("array").len(), 0);
+        }
+        daemon.shutdown().await;
+    }
+    target_cancel.cancel();
+    let _ = target_task.await;
+}
+
+#[cfg(feature = "totp-v1")]
+fn local_totp_code_for(seed: [u8; 20], unix_secs: u64) -> String {
+    use totp_rs::{Algorithm, Builder, Secret};
+    Builder::new()
+        .with_algorithm(Algorithm::SHA1)
+        .with_digits(6)
+        .with_step_duration(30)
+        .with_secret(Secret::new_stack(seed))
+        .build()
+        .expect("profile")
+        .generate(unix_secs)
+        .to_string()
+}
+
+#[cfg(feature = "totp-v1")]
+fn local_decode_terminal_qr(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(!lines.is_empty(), "empty QR");
+    let width = lines[0].chars().count();
+    let height = lines.len() * 2;
+    let mut bitmap = vec![vec![false; width]; height];
+    for (row, line) in lines.iter().enumerate() {
+        for (col, ch) in line.chars().enumerate() {
+            let (top, bot) = match ch {
+                ' ' => (false, false),
+                '\u{2584}' => (false, true),
+                '\u{2580}' => (true, false),
+                '\u{2588}' => (true, true),
+                other => panic!("unexpected QR glyph {other:?}"),
+            };
+            bitmap[row * 2][col] = top;
+            bitmap[row * 2 + 1][col] = bot;
+        }
+    }
+    let mut image = rqrr::PreparedImage::prepare_from_bitmap(width, height, |x, y| bitmap[y][x]);
+    let grids = image.detect_grids();
+    assert_eq!(grids.len(), 1, "one QR grid expected");
+    grids[0].decode().expect("decode QR").1
+}
+
+#[cfg(feature = "totp-v1")]
+fn local_secret_from_uri(uri: &str) -> [u8; 20] {
+    let secret = uri
+        .split("secret=")
+        .nth(1)
+        .and_then(|rest| rest.split('&').next())
+        .expect("secret");
+    data_encoding::BASE32_NOPAD
+        .decode(secret.as_bytes())
+        .expect("base32")
+        .try_into()
+        .expect("seed")
+}
+
+#[cfg(feature = "totp-v1")]
+async fn local_fetch_private_qr(
+    client: &mut IpcClient,
+    enrollment_id: &str,
+    nonce: &str,
+) -> String {
+    let (result, private) = client
+        .call_with_private(IpcRequest::TotpEnrollmentQr {
+            enrollment_id: enrollment_id.to_owned(),
+            nonce: nonce.to_owned(),
+        })
+        .await
+        .expect("private qr");
+    assert!(matches!(result, IpcResult::TotpEnrollmentQr { .. }));
+    private
+        .expect("private frame")
+        .payload()
+        .expose()
+        .to_owned()
+}
+
+#[cfg(feature = "totp-v1")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_listen_and_totp_bind_are_serialized() {
+    use mxcat_runtime::{SecretKeyProvider, SecretText, StateStore};
+
+    const PASSPHRASE: &str = "local-race-passphrase-not-a-secret";
+    let lab = lab::Lab::new();
+    let env = common::TestEnv::new();
+    let (target_port, target_cancel, target_task) = spawn_echo_target().await;
+    let profile = "local-totp-race";
+    let paths = env.paths(profile);
+    let provider = Arc::new(mxcat_runtime::UnlockablePassphraseKeyProvider::with_iterations(500));
+    provider.unlock(PASSPHRASE).expect("provider unlock");
+    let profile_store = mxcat_runtime::ProfileStateStore::open(&paths, provider).expect("store");
+    let store = engine_common::ControlledStore::new(Arc::new(profile_store));
+    let mut daemon = DaemonHandle::start_with_store(&env, profile, store.clone(), true).await;
+    daemon
+        .call(IpcRequest::Unlock {
+            passphrase: SecretText::new(PASSPHRASE),
+        })
+        .await
+        .expect("unlock");
+    let started = match daemon
+        .call(IpcRequest::TotpInit {
+            name: "work".into(),
+            issuer: None,
+            account: None,
+        })
+        .await
+        .expect("init")
+    {
+        IpcResult::TotpEnrollmentStarted {
+            enrollment_id,
+            nonce,
+            ..
+        } => (enrollment_id, nonce),
+        other => panic!("unexpected init: {other:?}"),
+    };
+    let qr = local_fetch_private_qr(&mut daemon.client, &started.0, &started.1).await;
+    let seed = local_secret_from_uri(&local_decode_terminal_qr(&qr));
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("time")
+        .as_secs();
+    daemon
+        .call(IpcRequest::TotpInitConfirm {
+            enrollment_id: started.0,
+            nonce: started.1,
+            code: SecretText::new(local_totp_code_for(seed, now_unix)),
+        })
+        .await
+        .expect("confirm");
+
+    // Bind wins the lifecycle lock and pauses in policy persistence. The
+    // local listener request fails closed either at the metadata guard or
+    // when start resolution re-reads the committed TOTP policy.
+    store.arm_block_next_service_policy_save();
+    let mut binder = common::ready_client(&paths).await;
+    let bind_task = tokio::spawn(async move {
+        binder
+            .call(IpcRequest::TotpBind {
+                service: "foo".into(),
+                factor: "work".into(),
+                reauth: Some(SecretText::new(PASSPHRASE)),
+            })
+            .await
+    });
+    let blocked_store = store.clone();
+    let blocked = tokio::task::spawn_blocking(move || {
+        blocked_store.wait_for_blocked_service_policy_save(Duration::from_secs(5))
+    })
+    .await
+    .expect("wait save");
+    assert!(blocked, "bind did not reach policy save");
+    let foo_request = local_listen(
+        &lab.listener_dir,
+        direct_signal(
+            true,
+            Some("127.0.0.1:0".into()),
+            None,
+            Some("lo"),
+            &lab.listener_dir,
+            true,
+        ),
+        target_port,
+    );
+    let foo_listen = daemon
+        .call(IpcRequest::LocalListen { job: foo_request })
+        .await;
+    store.release_blocked_service_policy_save();
+    bind_task.await.expect("bind task").expect("bind succeeds");
+    match foo_listen {
+        Err(error) => assert_eq!(error.code, "LOCAL_POLICY_UNSUPPORTED", "{error:?}"),
+        Ok(IpcResult::JobAccepted { .. }) => {
+            let error = wait_ended_error(&mut daemon.client, Duration::from_secs(5)).await;
+            assert_eq!(error.code, "LOCAL_POLICY_UNSUPPORTED", "{error:?}");
+        }
+        Ok(other) => panic!("unexpected local listen result: {other:?}"),
+    }
+    let policies = store.load_service_policies().expect("policies");
+    assert!(
+        policies
+            .policies
+            .iter()
+            .any(|record| record.service == "foo" && record.is_totp()),
+        "bind policy must remain authoritative"
+    );
+
+    // Local listener wins the lifecycle lock and pauses in policy validation.
+    // Bind waits on the same lock, then observes the active local service and
+    // fails without changing the final policy.
+    store.arm_block_service_policy_load_after(1);
+    let mut bar_request = local_listen(
+        &lab.listener_dir,
+        direct_signal(
+            true,
+            Some("127.0.0.1:0".into()),
+            None,
+            Some("lo"),
+            &lab.listener_dir,
+            true,
+        ),
+        target_port,
+    );
+    bar_request.name = "bar".into();
+    let bar_job = accepted_job(
+        daemon
+            .call(IpcRequest::LocalListen { job: bar_request })
+            .await,
+    );
+    let blocked_store = store.clone();
+    let blocked = tokio::task::spawn_blocking(move || {
+        blocked_store.wait_for_blocked_service_policy_load(Duration::from_secs(5))
+    })
+    .await
+    .expect("wait load");
+    assert!(blocked, "local validation did not reach policy load");
+    let mut binder = common::ready_client(&paths).await;
+    let bind_task = tokio::spawn(async move {
+        binder
+            .call(IpcRequest::TotpBind {
+                service: "bar".into(),
+                factor: "work".into(),
+                reauth: Some(SecretText::new(PASSPHRASE)),
+            })
+            .await
+    });
+    store.release_blocked_service_policy_load();
+    let bind_error = bind_task
+        .await
+        .expect("bind task")
+        .expect_err("bind must fail while local service is active");
+    assert_eq!(bind_error.code, "INVALID_REQUEST", "{bind_error:?}");
+    daemon
+        .wait_job(&bar_job, |job| job.state == "listening")
+        .await;
+    let policies = store.load_service_policies().expect("policies");
+    assert!(
+        policies
+            .policies
+            .iter()
+            .all(|record| record.service != "bar"),
+        "failed bind must not add a bar policy"
+    );
+    daemon
+        .call(IpcRequest::Stop {
+            selector: StopSelectorWire::Name { name: "bar".into() },
+        })
+        .await
+        .expect("stop bar");
+    daemon.shutdown().await;
     target_cancel.cancel();
     let _ = target_task.await;
 }

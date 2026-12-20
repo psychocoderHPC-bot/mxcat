@@ -587,6 +587,27 @@ impl TotpClockMonitor {
     }
 }
 
+/// RAII registration of an active local signaling job name.
+pub(crate) struct LocalJobRegistration {
+    active: Arc<Mutex<std::collections::BTreeMap<String, usize>>>,
+    service: String,
+}
+
+impl Drop for LocalJobRegistration {
+    fn drop(&mut self) {
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(count) = active.get_mut(&self.service) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                active.remove(&self.service);
+            }
+        }
+    }
+}
+
 /// Shared engine internals used by commands and the actor.
 pub struct EngineInner {
     pub(crate) backend: SharedBackend,
@@ -603,9 +624,12 @@ pub struct EngineInner {
     actor_task: Mutex<Option<JoinHandle<()>>>,
     start_lock: tokio::sync::Mutex<()>,
     /// Serializes binding/policy/lifecycle changes (bind, unbind, implicit
-    /// listener binding, listener start) so an active service cannot be
-    /// rebound or unbound while a listener is starting or running.
+    /// listener binding, listener start, Lock cleanup) so an active service
+    /// cannot be rebound or unbound while a listener is starting or running.
     pub(crate) lifecycle_lock: tokio::sync::Mutex<()>,
+    /// Active local listener/connector job names registered under the
+    /// lifecycle lock so bind/unbind active checks include local jobs.
+    active_local_jobs: Arc<Mutex<std::collections::BTreeMap<String, usize>>>,
     /// Synchronous serialization between TOTP authorization verify/recheck/
     /// grant and rotation/revoke/lock administrative mutations. Always acquire
     /// before the TOTP service/auth/store locks and never across awaits.
@@ -783,6 +807,27 @@ impl EngineInner {
             .lock()
             .ok()
             .and_then(|slot| slot.as_ref().map(Arc::clone))
+    }
+
+    fn register_local_job(&self, service: &str) -> LocalJobRegistration {
+        *self
+            .active_local_jobs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(service.to_owned())
+            .or_insert(0) += 1;
+        LocalJobRegistration {
+            active: Arc::clone(&self.active_local_jobs),
+            service: service.to_owned(),
+        }
+    }
+
+    pub(crate) fn local_job_active(&self, service: &str) -> bool {
+        self.active_local_jobs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(service)
+            .is_some_and(|count| *count > 0)
     }
 
     /// Test/diagnostic hook: number of pending enrollment seeds currently held.
@@ -1213,6 +1258,7 @@ impl RuntimeEngine {
                 actor_task: Mutex::new(None),
                 start_lock: tokio::sync::Mutex::new(()),
                 lifecycle_lock: tokio::sync::Mutex::new(()),
+                active_local_jobs: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
                 totp_policy_lock: Arc::new(Mutex::new(())),
                 refresh_coordinator: Mutex::new(auth_refresh::RefreshCoordinator::default()),
                 refresh_notice: tokio::sync::watch::channel(None).0,
@@ -1814,7 +1860,20 @@ impl EngineHandler for RuntimeEngine {
         events: JobEventSender,
     ) -> EngineFuture<'a, Result<(), IpcError>> {
         Box::pin(async move {
-            crate::local_signaling::run_local_job(ctx, job, spec, cancel, events).await
+            let service = spec.name().to_owned();
+            // Local admission and active-service registration are the local
+            // listener-start ack under the same lifecycle lock used by TOTP
+            // bind/unbind and Matrix listener start.
+            let registration = {
+                let _lifecycle = self.inner.lifecycle_lock.lock().await;
+                crate::local_signaling::validate_local_job_admission(ctx, &spec)
+                    .map_err(|error| error.to_ipc_error())?;
+                self.inner.register_local_job(&service)
+            };
+            let result =
+                crate::local_signaling::run_local_job(ctx, job, spec, cancel, events).await;
+            drop(registration);
+            result
         })
     }
 }

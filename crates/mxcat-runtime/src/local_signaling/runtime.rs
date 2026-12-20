@@ -1623,7 +1623,6 @@ async fn run_listener_job(
     config.handshake_limit_ms = handshake_timeout_ms;
     config.heartbeat_ms = heartbeat_ms;
     config.lease_timeout_ms = lease_timeout_ms;
-    config.busy_retry_ms = 200;
     let listener = bind_direct_with_retry(config).await?;
     let local_addr = listener.local_addr();
     let instance = listener.instance_id().clone();
@@ -2615,6 +2614,47 @@ pub(crate) async fn handle_discover(
     })
 }
 
+pub(crate) fn validate_job_admission(
+    ctx: &EngineContext,
+    spec: &LocalJobSpec,
+) -> Result<(), EngineError> {
+    validate_service_admission(ctx, spec.name(), matches!(spec, LocalJobSpec::Listen(_)))
+}
+
+pub(crate) fn validate_service_admission(
+    ctx: &EngineContext,
+    service: &str,
+    listener: bool,
+) -> Result<(), EngineError> {
+    let policies = match ctx.store.load_service_policies() {
+        Ok(policies) => policies,
+        Err(crate::store::StoreError::UnsupportedPolicy) => {
+            return Err(EngineError::AuthUnsupported(
+                "stored service policy uses an unsupported TOTP or unknown method".into(),
+            ));
+        }
+        Err(error) => return Err(EngineError::Storage(error)),
+    };
+    if let Some(record) = policies
+        .policies
+        .iter()
+        .find(|record| record.service == service)
+    {
+        return Err(EngineError::LocalPolicyUnsupported(format!(
+            "service `{service}` has an existing Matrix policy `{}`; local signaling does not substitute or weaken it and requires a separate local profile",
+            record.required_method
+        )));
+    }
+    if listener {
+        crate::totp::guard_listener_metadata(&ctx.paths, service).map_err(|_| {
+            EngineError::LocalPolicyUnsupported(format!(
+                "service `{service}` has protected TOTP metadata; local signaling refuses to substitute or weaken policy and requires a separate local profile"
+            ))
+        })?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn run_job(
     ctx: &EngineContext,
     job: JobContext,
@@ -2625,7 +2665,7 @@ pub(crate) async fn run_job(
     let status = StatusReporter::new(events.clone(), spec.mode()?);
     let result = match spec {
         LocalJobSpec::Listen(request) => {
-            check_existing_policy(ctx, &request.name).map_err(|error| {
+            validate_service_admission(ctx, &request.name, true).map_err(|error| {
                 status.set_error(&error);
                 error.to_ipc_error()
             })?;
@@ -2640,6 +2680,10 @@ pub(crate) async fn run_job(
             })
         }
         LocalJobSpec::Connect(request) => {
+            validate_service_admission(ctx, &request.name, false).map_err(|error| {
+                status.set_error(&error);
+                error.to_ipc_error()
+            })?;
             let (base, resolved) = resolve_local_connect(&request, ctx.local_test_harness)?;
             let result = run_connector_job(base, resolved, cancel, status.clone(), events).await;
             if let Err(error) = &result {
@@ -2650,24 +2694,6 @@ pub(crate) async fn run_job(
     };
     let _ = job;
     result
-}
-
-fn check_existing_policy(ctx: &EngineContext, service: &str) -> Result<(), EngineError> {
-    let policies = ctx
-        .store
-        .load_service_policies()
-        .map_err(EngineError::Storage)?;
-    if let Some(record) = policies
-        .policies
-        .iter()
-        .find(|record| record.service == service)
-    {
-        return Err(EngineError::LocalPolicyUnsupported(format!(
-            "service `{service}` has an existing Matrix policy `{}`; local signaling does not substitute or weaken it and requires a separate local profile",
-            record.required_method
-        )));
-    }
-    Ok(())
 }
 
 #[cfg(test)]

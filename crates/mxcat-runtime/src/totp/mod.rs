@@ -381,6 +381,8 @@ pub(crate) fn validate_wall_time(unix_secs: u64) -> Result<(), TotpRuntimeError>
     }
 }
 
+mod guard;
+
 #[cfg(feature = "totp-v1")]
 mod manager;
 
@@ -392,3 +394,5 @@ mod disabled;
 
 #[cfg(not(feature = "totp-v1"))]
 pub use disabled::TotpService;
+
+pub(crate) use guard::guard_listener_metadata;

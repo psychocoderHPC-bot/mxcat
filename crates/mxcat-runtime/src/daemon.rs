@@ -1045,10 +1045,6 @@ impl JobRegistry {
         self.jobs.get(job_id).map(|entry| entry.owner_connection_id)
     }
 
-    fn has_active_name(&self, name: &str) -> bool {
-        self.jobs.values().any(|entry| entry.name == name)
-    }
-
     fn totp_challenge(&mut self, job_id: &str, service: &str, nonce: &str, remaining_ms: u64) {
         let outcome = {
             let Some(entry) = self.jobs.get_mut(job_id) else {
@@ -1609,29 +1605,8 @@ impl DaemonHandler {
             LocalJobSpec::Connect(_) => JobRole::Connect,
         };
         let name = spec.name().to_owned();
-        let policies = match self.state.store.load_service_policies() {
-            Ok(policies) => policies,
-            Err(StoreError::UnsupportedPolicy) => {
-                return Err(IpcError::from_core(
-                    &mxcat_core::CoreError::auth_unsupported(
-                        "stored service policy uses an unsupported TOTP or unknown method",
-                    ),
-                ));
-            }
-            Err(error) => return Err(IpcError::from_store(&error)),
-        };
-        if let Some(record) = policies
-            .policies
-            .iter()
-            .find(|record| record.service == name)
-        {
-            return Err(IpcError::from_core(
-                &mxcat_core::CoreError::local_policy_unsupported(format!(
-                    "service `{name}` has an existing Matrix policy `{}`; local signaling does not substitute or weaken policy and requires a separate local profile",
-                    record.required_method
-                )),
-            ));
-        }
+        crate::local_signaling::validate_local_job_admission(&engine_ctx, &spec)
+            .map_err(|error| error.to_ipc_error())?;
         let initial_status = LocalJobStatus::new(mode);
         let (job_id, cancel) = {
             let mut registry = self.state.registry();
@@ -2036,46 +2011,34 @@ impl IpcConnectionHandler for DaemonHandler {
                     factor,
                     reauth,
                 } => {
-                    if self.state.registry().has_active_name(&service) {
-                        Err(IpcError::invalid_request(
-                            "stop the service before changing its TOTP binding",
-                        ))
-                    } else {
-                        self.state
-                            .engine
-                            .handle_command(
-                                &engine_ctx,
-                                EngineCommand::TotpBind {
-                                    service,
-                                    factor,
-                                    reauth,
-                                },
-                            )
-                            .await
-                    }
+                    self.state
+                        .engine
+                        .handle_command(
+                            &engine_ctx,
+                            EngineCommand::TotpBind {
+                                service,
+                                factor,
+                                reauth,
+                            },
+                        )
+                        .await
                 }
                 IpcRequest::TotpUnbind {
                     service,
                     reauth,
                     confirmed,
                 } => {
-                    if self.state.registry().has_active_name(&service) {
-                        Err(IpcError::invalid_request(
-                            "stop the service before changing its TOTP binding",
-                        ))
-                    } else {
-                        self.state
-                            .engine
-                            .handle_command(
-                                &engine_ctx,
-                                EngineCommand::TotpUnbind {
-                                    service,
-                                    reauth,
-                                    confirmed,
-                                },
-                            )
-                            .await
-                    }
+                    self.state
+                        .engine
+                        .handle_command(
+                            &engine_ctx,
+                            EngineCommand::TotpUnbind {
+                                service,
+                                reauth,
+                                confirmed,
+                            },
+                        )
+                        .await
                 }
                 IpcRequest::TotpRespond { job, nonce, code } => {
                     if self.state.registry().owner_of(&job) != Some(ctx.connection_id) {

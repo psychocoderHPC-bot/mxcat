@@ -2676,6 +2676,10 @@ async fn totp_rotate_begin(
                 "recovery requires explicit confirmation and no current code".into(),
             ));
         }
+    } else if confirm_recovery {
+        return Err(EngineError::InvalidRequest(
+            "confirm_recovery is only valid for explicit recovery".into(),
+        ));
     } else if current_code.is_none() {
         return Err(EngineError::InvalidRequest(
             "normal rotation requires the current authenticator code".into(),
@@ -2791,9 +2795,15 @@ async fn totp_remove(
 }
 
 async fn ensure_service_stopped(
+    inner: &Arc<EngineInner>,
     actor_tx: &mpsc::Sender<ActorMsg>,
     service: &mxcat_core::ServiceName,
 ) -> Result<(), EngineError> {
+    if inner.local_job_active(service.as_str()) {
+        return Err(EngineError::InvalidRequest(
+            "service is active; stop it before changing its TOTP binding".into(),
+        ));
+    }
     let (reply_tx, reply_rx) = oneshot::channel();
     actor_tx
         .send(ActorMsg::ServiceActive {
@@ -2825,7 +2835,7 @@ async fn totp_bind(
     let service_name = mxcat_core::ServiceName::new(service_name).map_err(EngineError::Core)?;
     let service = inner.ensure_totp(&ctx.paths);
     let _lifecycle = inner.lifecycle_lock.lock().await;
-    ensure_service_stopped(actor_tx, &service_name).await?;
+    ensure_service_stopped(inner, actor_tx, &service_name).await?;
     service
         .reauthenticate_admin(reauth)
         .map_err(EngineError::Totp)?;
@@ -2891,7 +2901,7 @@ async fn totp_unbind(
     let service_name = mxcat_core::ServiceName::new(service_name).map_err(EngineError::Core)?;
     let service = inner.ensure_totp(&ctx.paths);
     let _lifecycle = inner.lifecycle_lock.lock().await;
-    ensure_service_stopped(actor_tx, &service_name).await?;
+    ensure_service_stopped(inner, actor_tx, &service_name).await?;
     service
         .reauthenticate_admin(reauth)
         .map_err(EngineError::Totp)?;
@@ -2968,6 +2978,7 @@ async fn lock_command(
     actor_tx: &mpsc::Sender<ActorMsg>,
     ctx: &EngineContext,
 ) -> Result<IpcResult, EngineError> {
+    let _lifecycle = inner.lifecycle_lock.lock().await;
     let (reply_tx, reply_rx) = oneshot::channel();
     actor_tx
         .send(ActorMsg::Logout { reply: reply_tx })
