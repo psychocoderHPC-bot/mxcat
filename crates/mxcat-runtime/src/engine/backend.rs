@@ -1953,6 +1953,38 @@ mod production {
         handle: Arc<Mutex<SdkVerification>>,
     }
 
+    #[cfg(test)]
+    #[derive(Clone)]
+    struct InstallRefreshGate {
+        entered: Arc<tokio::sync::Semaphore>,
+        release: Arc<tokio::sync::Semaphore>,
+    }
+
+    #[cfg(test)]
+    impl InstallRefreshGate {
+        fn new() -> Self {
+            Self {
+                entered: Arc::new(tokio::sync::Semaphore::new(0)),
+                release: Arc::new(tokio::sync::Semaphore::new(0)),
+            }
+        }
+
+        async fn wait_entered(&self, timeout: Duration) -> bool {
+            tokio::time::timeout(timeout, self.entered.acquire())
+                .await
+                .is_ok_and(|permit| permit.is_ok())
+        }
+
+        fn release(&self) {
+            self.release.add_permits(1);
+        }
+
+        async fn block(&self) {
+            self.entered.add_permits(1);
+            let _permit = self.release.acquire().await;
+        }
+    }
+
     pub struct ProductionInner {
         live: StdMutex<Option<Arc<LiveShared>>>,
         approvals: Arc<StdMutex<ApprovalState>>,
@@ -1969,12 +2001,16 @@ mod production {
         sync_task: Mutex<Option<SyncLoopHandle>>,
         privacy_poisoned: AtomicBool,
         install_lock: Mutex<()>,
+        lifecycle_epoch: AtomicU64,
+        shutdown_token: CancellationToken,
         next_session_generation: AtomicU64,
         verifications: StdMutex<BTreeMap<String, ActiveProductionVerification>>,
         #[cfg(test)]
         fail_next_install: AtomicBool,
         #[cfg(test)]
         install_failure_cleanups: AtomicU64,
+        #[cfg(test)]
+        install_refresh_gates: StdMutex<Vec<InstallRefreshGate>>,
     }
 
     /// Removes a verification flow from the production map even when the
@@ -2005,13 +2041,27 @@ mod production {
                 sync_task: Mutex::new(None),
                 privacy_poisoned: AtomicBool::new(false),
                 install_lock: Mutex::new(()),
+                lifecycle_epoch: AtomicU64::new(0),
+                shutdown_token: CancellationToken::new(),
                 next_session_generation: AtomicU64::new(0),
                 verifications: StdMutex::new(BTreeMap::new()),
                 #[cfg(test)]
                 fail_next_install: AtomicBool::new(false),
                 #[cfg(test)]
                 install_failure_cleanups: AtomicU64::new(0),
+                #[cfg(test)]
+                install_refresh_gates: StdMutex::new(Vec::new()),
             }
+        }
+
+        #[cfg(test)]
+        fn block_next_install_refresh(&self) -> InstallRefreshGate {
+            let gate = InstallRefreshGate::new();
+            self.install_refresh_gates
+                .lock()
+                .expect("install refresh gate mutex poisoned")
+                .push(gate.clone());
+            gate
         }
 
         pub fn set_auth_refresh_callback(&self, callback: super::AuthRefreshCallback) {
@@ -2145,7 +2195,98 @@ mod production {
             own_device: MatrixDeviceId,
             expected_previous: Option<Option<super::SessionGeneration>>,
         ) -> Result<super::InstalledSession, EngineError> {
+            if self.shutdown_token.is_cancelled() {
+                return Err(EngineError::BackendUnavailable(
+                    "matrix backend is shutting down".into(),
+                ));
+            }
+            let (generation, live, lifecycle_epoch) = {
+                let _guard = self.install_lock.lock().await;
+                if self.shutdown_token.is_cancelled() {
+                    return Err(EngineError::BackendUnavailable(
+                        "matrix backend is shutting down".into(),
+                    ));
+                }
+                if let Some(expected) = expected_previous {
+                    let current = self
+                        .live
+                        .lock()
+                        .expect("live mutex poisoned")
+                        .as_ref()
+                        .map(|live| live.generation);
+                    // Compare Option values directly so a logout that removed the
+                    // previous session (current == None) conflicts with an
+                    // expected installed generation instead of being accepted.
+                    if previous_generation_conflicts(expected, current) {
+                        return Err(EngineError::Busy(
+                            "Matrix session changed during restore; retry".into(),
+                        ));
+                    }
+                }
+                if sdk.is_store_poisoned() {
+                    return Err(EngineError::BackendUnavailable(
+                        "privacy policy violation poisoned the SDK store; discard the profile state and log in with a fresh store"
+                            .into(),
+                    ));
+                }
+                #[cfg(test)]
+                if self.fail_next_install.swap(false, Ordering::SeqCst) {
+                    return Err(EngineError::Backend("injected install_live failure".into()));
+                }
+                let generation = self
+                    .next_session_generation
+                    .fetch_add(1, Ordering::SeqCst)
+                    .wrapping_add(1)
+                    .max(1);
+                let live = Arc::new(LiveShared::new(
+                    sdk,
+                    own_user.clone(),
+                    own_device.clone(),
+                    generation,
+                ));
+                let lifecycle_epoch = self.lifecycle_epoch.load(Ordering::SeqCst);
+                (generation, live, lifecycle_epoch)
+            };
+            // Refresh the new directory before stopping or replacing an
+            // existing live session so an install failure leaves the prior
+            // session and its sync loop intact. The network fetch runs outside
+            // install_lock so shutdown/logout never wait on homeserver I/O,
+            // and shutdown cancellation aborts the fetch.
+            #[cfg(test)]
+            let refresh_gate = self
+                .install_refresh_gates
+                .lock()
+                .expect("install refresh gate mutex poisoned")
+                .pop();
+            let refresh = async {
+                #[cfg(test)]
+                if let Some(gate) = refresh_gate.as_ref() {
+                    gate.block().await;
+                }
+                live.refresh_directory().await
+            };
+            let (_, _missing) = tokio::select! {
+                biased;
+                () = self.shutdown_token.cancelled() => {
+                    return Err(EngineError::BackendUnavailable(
+                        "matrix backend is shutting down".into(),
+                    ));
+                }
+                result = refresh => result
+                    .map_err(|error| EngineError::Backend(error.to_string()))?,
+            };
+            let own_key = live.own_key.lock().expect("own key mutex poisoned").clone();
+            let identity = OwnIdentity {
+                user_id: own_user.as_str().to_owned(),
+                device_id: own_device.as_str().to_owned(),
+                device_key: own_key.as_ref().map(|key| key.as_str().to_owned()),
+            };
             let _guard = self.install_lock.lock().await;
+            if self.shutdown_token.is_cancelled() {
+                return Err(EngineError::BackendUnavailable(
+                    "matrix backend is shutting down".into(),
+                ));
+            }
             if let Some(expected) = expected_previous {
                 let current = self
                     .live
@@ -2153,49 +2294,17 @@ mod production {
                     .expect("live mutex poisoned")
                     .as_ref()
                     .map(|live| live.generation);
-                // Compare Option values directly so a logout that removed the
-                // previous session (current == None) conflicts with an
-                // expected installed generation instead of being accepted.
                 if previous_generation_conflicts(expected, current) {
                     return Err(EngineError::Busy(
                         "Matrix session changed during restore; retry".into(),
                     ));
                 }
             }
-            if sdk.is_store_poisoned() {
-                return Err(EngineError::BackendUnavailable(
-                    "privacy policy violation poisoned the SDK store; discard the profile state and log in with a fresh store"
-                        .into(),
+            if self.lifecycle_epoch.load(Ordering::SeqCst) != lifecycle_epoch {
+                return Err(EngineError::Busy(
+                    "Matrix session changed during install; retry".into(),
                 ));
             }
-            #[cfg(test)]
-            if self.fail_next_install.swap(false, Ordering::SeqCst) {
-                return Err(EngineError::Backend("injected install_live failure".into()));
-            }
-            let generation = self
-                .next_session_generation
-                .fetch_add(1, Ordering::SeqCst)
-                .wrapping_add(1)
-                .max(1);
-            let live = Arc::new(LiveShared::new(
-                sdk,
-                own_user.clone(),
-                own_device.clone(),
-                generation,
-            ));
-            // Refresh the new directory before stopping or replacing an
-            // existing live session so an install failure leaves the prior
-            // session and its sync loop intact.
-            let (_, _missing) = live
-                .refresh_directory()
-                .await
-                .map_err(|error| EngineError::Backend(error.to_string()))?;
-            let own_key = live.own_key.lock().expect("own key mutex poisoned").clone();
-            let identity = OwnIdentity {
-                user_id: own_user.as_str().to_owned(),
-                device_id: own_device.as_str().to_owned(),
-                device_key: own_key.as_ref().map(|key| key.as_str().to_owned()),
-            };
             let previous_generation = self
                 .live
                 .lock()
@@ -2212,6 +2321,11 @@ mod production {
                 // sync_approvals cannot target the old session and leave the
                 // new directory with an older approval snapshot.
                 let _approval_guard = self.approval_directory.lock().await;
+                if self.shutdown_token.is_cancelled() {
+                    return Err(EngineError::BackendUnavailable(
+                        "matrix backend is shutting down".into(),
+                    ));
+                }
                 let approvals = self
                     .approvals
                     .lock()
@@ -2220,6 +2334,7 @@ mod production {
                 live.apply_approvals(&approvals);
                 self.privacy_poisoned.store(false, Ordering::SeqCst);
                 *self.live.lock().expect("live mutex poisoned") = Some(live.clone());
+                self.lifecycle_epoch.fetch_add(1, Ordering::SeqCst);
                 *self.inbound_rx.lock().await = Some(rx);
             }
             if let Some(previous_generation) = previous_generation {
@@ -2629,7 +2744,9 @@ mod production {
                             // release it rather than leaking an orphan session.
                             #[cfg(test)]
                             self.install_failure_cleanups.fetch_add(1, Ordering::SeqCst);
-                            let _ = pending.sdk.logout().await;
+                            if !self.shutdown_token.is_cancelled() {
+                                let _ = pending.sdk.logout().await;
+                            }
                             return Err(error);
                         }
                     };
@@ -2829,7 +2946,11 @@ mod production {
                                     if slot.as_ref().is_some_and(|current| {
                                         current.generation == live.generation
                                     }) {
-                                        slot.take()
+                                        let removed = slot.take();
+                                        if removed.is_some() {
+                                            self.lifecycle_epoch.fetch_add(1, Ordering::SeqCst);
+                                        }
+                                        removed
                                     } else {
                                         None
                                     }
@@ -2907,6 +3028,7 @@ mod production {
             Box::pin(async move {
                 let live = {
                     let _guard = self.install_lock.lock().await;
+                    self.lifecycle_epoch.fetch_add(1, Ordering::SeqCst);
                     self.stop_sync().await;
                     let live = self.live.lock().expect("live mutex poisoned").take();
                     self.cancel_verifications(None).await;
@@ -2946,6 +3068,9 @@ mod production {
                     }
                     self.stop_sync().await;
                     let live = self.live.lock().expect("live mutex poisoned").take();
+                    if live.is_some() {
+                        self.lifecycle_epoch.fetch_add(1, Ordering::SeqCst);
+                    }
                     self.cancel_verifications(Some(expected.generation)).await;
                     live
                 };
@@ -3734,8 +3859,9 @@ mod production {
                         live.generation == session.generation
                             && live.own_user.as_str() == session.identity.user_id
                             && live.own_device.as_str() == session.identity.device_id
-                    }) {
-                        live.take();
+                    }) && live.take().is_some()
+                    {
+                        self.lifecycle_epoch.fetch_add(1, Ordering::SeqCst);
                     }
                 }
                 self.cancel_verifications(Some(session.generation)).await;
@@ -3745,9 +3871,11 @@ mod production {
 
         pub fn shutdown<'a>(&'a self) -> BackendFuture<'a, ()> {
             Box::pin(async move {
+                self.shutdown_token.cancel();
                 let _guard = self.install_lock.lock().await;
                 self.stop_sync().await;
                 self.cancel_pending_login().await;
+                self.lifecycle_epoch.fetch_add(1, Ordering::SeqCst);
                 self.live.lock().expect("live mutex poisoned").take();
                 self.cancel_verifications(None).await;
                 Ok(())
@@ -5073,6 +5201,52 @@ mod production {
                     .is_some_and(|record| record.approval.is_approved()),
                 "concurrent trust refresh must not re-approve a revoked device"
             );
+            drop(inner);
+            drop(live);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[tokio::test]
+        async fn install_refresh_outside_install_lock_shutdown_is_bounded_and_cleans_up() {
+            let (inner, live, base) = offline_production_live("SELF", 1).await;
+            let gate = inner.block_next_install_refresh();
+            let sdk = live.sdk.clone();
+            let task_inner = inner.clone();
+            let install = tokio::spawn(async move {
+                task_inner
+                    .install_live(
+                        sdk,
+                        UserId::parse("@alice:example.org").unwrap(),
+                        MatrixDeviceId::parse("NEXT").unwrap(),
+                    )
+                    .await
+            });
+            assert!(
+                gate.wait_entered(Duration::from_secs(3)).await,
+                "install must pause in the directory refresh"
+            );
+            let lock = tokio::time::timeout(Duration::from_millis(200), inner.install_lock.lock())
+                .await
+                .expect("install_lock must not be held across the directory refresh await");
+            drop(lock);
+            tokio::time::timeout(Duration::from_secs(1), inner.shutdown())
+                .await
+                .expect("shutdown must be bounded while refresh is pending")
+                .expect("shutdown result");
+            let error = install
+                .await
+                .expect("install task join")
+                .expect_err("shutdown must abort the in-flight install");
+            assert!(matches!(error, EngineError::BackendUnavailable(_)));
+            assert!(
+                inner.live_snapshot().is_none(),
+                "shutdown must clear the live session"
+            );
+            assert!(
+                inner.sync_task.lock().await.is_none(),
+                "shutdown must clear the sync task handle"
+            );
+            gate.release();
             drop(inner);
             drop(live);
             let _ = std::fs::remove_dir_all(&base);

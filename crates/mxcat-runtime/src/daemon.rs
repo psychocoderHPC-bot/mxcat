@@ -472,6 +472,22 @@ pub trait EngineHandler: Send + Sync + 'static {
         Box::pin(async {})
     }
 
+    /// Stop engine internals before the shared shutdown `deadline`.
+    ///
+    /// Returns `true` when shutdown completed before the deadline and `false`
+    /// when the deadline forced cancellation/abort. Implementations must still
+    /// release locks and abort spawned tasks before returning.
+    fn shutdown_with_deadline<'a>(
+        &'a self,
+        deadline: tokio::time::Instant,
+    ) -> EngineFuture<'a, bool> {
+        Box::pin(async move {
+            tokio::time::timeout_at(deadline, self.shutdown())
+                .await
+                .is_ok()
+        })
+    }
+
     /// Cancel one job already removed from the daemon registry and wait until
     /// the engine actor has torn down its listener/attempt/session state.
     fn stop_job<'a>(&'a self, _job_id: &'a str) -> EngineFuture<'a, ()> {
@@ -2440,13 +2456,20 @@ impl Daemon {
             }
         }
 
+        let shutdown_deadline = tokio::time::Instant::now() + self.config.shutdown_timeout;
         shutdown.cancel();
         let stopped_jobs = {
             let mut registry = state.registry();
             registry.cancel_all("shutdown").len()
         };
-        self.engine.shutdown().await;
-        let wait_report = shutdown.shutdown(self.config.shutdown_timeout).await;
+        let engine_completed = tokio::time::timeout_at(
+            shutdown_deadline,
+            self.engine.shutdown_with_deadline(shutdown_deadline),
+        )
+        .await
+        .unwrap_or(false);
+        let remaining = shutdown_deadline.saturating_duration_since(tokio::time::Instant::now());
+        let wait_report = shutdown.shutdown(remaining).await;
         #[cfg(unix)]
         use std::os::unix::fs::FileTypeExt;
         let socket_removed = match std::fs::symlink_metadata(&paths.socket_path) {
@@ -2473,7 +2496,7 @@ impl Daemon {
         Ok(DaemonExitReport {
             reason,
             remaining_tasks: wait_report.remaining_tasks,
-            shutdown_timed_out: wait_report.timed_out,
+            shutdown_timed_out: !engine_completed || wait_report.timed_out,
             socket_removed,
             stopped_jobs,
             accept_error: accept_error.is_some(),

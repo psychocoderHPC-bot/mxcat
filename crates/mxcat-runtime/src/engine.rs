@@ -1572,6 +1572,89 @@ impl Drop for RuntimeEngine {
     }
 }
 
+async fn shutdown_engine(inner: &Arc<EngineInner>, deadline: tokio::time::Instant) -> bool {
+    let mut completed = true;
+
+    if tokio::time::timeout_at(deadline, inner.backend.shutdown())
+        .await
+        .is_err()
+    {
+        completed = false;
+    }
+
+    if tokio::time::Instant::now() < deadline {
+        let tx = inner.actor_tx.lock().expect("actor tx mutex").clone();
+        if let Some(tx) = tx {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            let shutdown_actor = async {
+                if tx
+                    .send(actor::ActorMsg::Shutdown { reply: reply_tx })
+                    .await
+                    .is_ok()
+                {
+                    let _ = reply_rx.await;
+                }
+            };
+            if tokio::time::timeout_at(deadline, shutdown_actor)
+                .await
+                .is_err()
+            {
+                completed = false;
+            }
+        }
+    } else {
+        completed = false;
+    }
+
+    inner.shutdown_token.cancel();
+
+    let actor_task = inner.actor_task.lock().expect("actor task mutex").take();
+    if let Some(mut handle) = actor_task {
+        if tokio::time::Instant::now() < deadline {
+            if tokio::time::timeout_at(deadline, &mut handle)
+                .await
+                .is_err()
+            {
+                completed = false;
+                handle.abort();
+            }
+        } else {
+            completed = false;
+            handle.abort();
+        }
+    }
+
+    let refresh_task = inner
+        .auth_refresh_task
+        .lock()
+        .expect("auth refresh task mutex poisoned")
+        .take();
+    if let Some(mut handle) = refresh_task {
+        let finished = tokio::time::Instant::now() < deadline
+            && tokio::time::timeout_at(deadline, &mut handle).await.is_ok();
+        if !finished {
+            completed = false;
+            handle.abort();
+        }
+    }
+
+    let purge_task = inner
+        .totp_purge_task
+        .lock()
+        .expect("totp purge task mutex poisoned")
+        .take();
+    if let Some(mut handle) = purge_task {
+        let finished = tokio::time::Instant::now() < deadline
+            && tokio::time::timeout_at(deadline, &mut handle).await.is_ok();
+        if !finished {
+            completed = false;
+            handle.abort();
+        }
+    }
+
+    completed
+}
+
 impl EngineHandler for RuntimeEngine {
     fn attach_store(&self, store: Arc<dyn crate::store::StateStore>) {
         self.inner.install_store(store);
@@ -1919,57 +2002,16 @@ impl EngineHandler for RuntimeEngine {
 
     fn shutdown<'a>(&'a self) -> EngineFuture<'a, ()> {
         Box::pin(async move {
-            let _ = self.inner.backend.shutdown().await;
-            let tx = self.inner.actor_tx.lock().expect("actor tx mutex").clone();
-            if let Some(tx) = tx {
-                let (reply_tx, reply_rx) = oneshot::channel();
-                if tx
-                    .send(actor::ActorMsg::Shutdown { reply: reply_tx })
-                    .await
-                    .is_ok()
-                {
-                    let _ = reply_rx.await;
-                }
-            }
-            self.inner.shutdown_token.cancel();
-            let handle = self
-                .inner
-                .actor_task
-                .lock()
-                .expect("actor task mutex")
-                .take();
-            if let Some(handle) = handle {
-                let _ = handle.await;
-            }
-            let refresh_task = self
-                .inner
-                .auth_refresh_task
-                .lock()
-                .expect("auth refresh task mutex poisoned")
-                .take();
-            if let Some(mut handle) = refresh_task
-                && tokio::time::timeout(Duration::from_secs(1), &mut handle)
-                    .await
-                    .is_err()
-            {
-                handle.abort();
-                let _ = handle.await;
-            }
-            let purge_task = self
-                .inner
-                .totp_purge_task
-                .lock()
-                .expect("totp purge task mutex poisoned")
-                .take();
-            if let Some(mut handle) = purge_task
-                && tokio::time::timeout(Duration::from_secs(1), &mut handle)
-                    .await
-                    .is_err()
-            {
-                handle.abort();
-                let _ = handle.await;
-            }
+            let deadline = tokio::time::Instant::now() + crate::shutdown::DEFAULT_SHUTDOWN_TIMEOUT;
+            let _ = shutdown_engine(&self.inner, deadline).await;
         })
+    }
+
+    fn shutdown_with_deadline<'a>(
+        &'a self,
+        deadline: tokio::time::Instant,
+    ) -> EngineFuture<'a, bool> {
+        Box::pin(async move { shutdown_engine(&self.inner, deadline).await })
     }
 
     fn login_started_delivered<'a>(&'a self, login_id: &'a str) -> EngineFuture<'a, ()> {

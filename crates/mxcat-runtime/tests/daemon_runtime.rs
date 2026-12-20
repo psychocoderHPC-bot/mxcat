@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use common::*;
 use mxcat_runtime::{
-    DaemonConfig, DaemonError, DaemonExitReason, IpcClient, IpcRequest, IpcResult, JobInfo,
+    DaemonConfig, DaemonError, DaemonExitReason, EngineCommand, EngineContext, EngineFuture,
+    EngineHandler, IpcClient, IpcError, IpcRequest, IpcResult, JobContext, JobEventSender, JobInfo,
     JobRegistry, JobSpec, ProfileStateStore, StateStore, StopResolution, connect_or_start,
     resolve_stop_selector, try_connect,
 };
@@ -600,6 +601,74 @@ async fn stop_selector_ambiguity_hook_and_exact_semantics() {
     assert_eq!(second.code, "NOT_FOUND");
     cancel.cancel();
     assert_eq!(handle.await.unwrap().unwrap().remaining_tasks, 0);
+}
+
+struct PendingShutdownEngine {
+    entered: Arc<tokio::sync::Semaphore>,
+}
+
+impl EngineHandler for PendingShutdownEngine {
+    fn handle_command<'a>(
+        &'a self,
+        _ctx: &'a EngineContext,
+        _command: EngineCommand,
+    ) -> EngineFuture<'a, Result<IpcResult, IpcError>> {
+        Box::pin(async { Err(IpcError::invalid_request("unused")) })
+    }
+
+    fn start_job<'a>(
+        &'a self,
+        _ctx: &'a EngineContext,
+        _job: JobContext,
+        _spec: JobSpec,
+        _cancel: CancellationToken,
+        _events: JobEventSender,
+    ) -> EngineFuture<'a, Result<(), IpcError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn shutdown<'a>(&'a self) -> EngineFuture<'a, ()> {
+        Box::pin(async move {
+            self.entered.add_permits(1);
+            std::future::pending::<()>().await;
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_engine_shutdown_is_bounded_and_cleans_up() {
+    let env = TestEnv::new();
+    let paths = env.paths("default");
+    let entered = Arc::new(tokio::sync::Semaphore::new(0));
+    let engine: Arc<dyn EngineHandler> = Arc::new(PendingShutdownEngine {
+        entered: entered.clone(),
+    });
+    let mut config = DaemonConfig::new(paths.clone()).unwrap();
+    config.shutdown_timeout = Duration::from_millis(150);
+    let cancel = CancellationToken::new();
+    let handle = spawn_daemon(config, engine, env.store(&paths), cancel.clone()).await;
+    let client = ready_client(&paths).await;
+    drop(client);
+    tokio::task::yield_now().await;
+    let started = tokio::time::Instant::now();
+    cancel.cancel();
+    let report = tokio::time::timeout(Duration::from_secs(1), handle)
+        .await
+        .expect("daemon shutdown must be bounded by shutdown_timeout")
+        .expect("daemon join")
+        .expect("daemon result");
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(
+        report.shutdown_timed_out,
+        "pending engine shutdown must be reported as timed out"
+    );
+    assert!(report.socket_removed);
+    assert!(!paths.socket_path.exists());
+    assert_eq!(report.remaining_tasks, 0);
+    assert!(
+        entered.try_acquire().is_ok(),
+        "engine shutdown must have been polled"
+    );
 }
 
 #[tokio::test]
