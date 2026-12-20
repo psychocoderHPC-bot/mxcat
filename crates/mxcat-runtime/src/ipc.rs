@@ -4305,29 +4305,49 @@ fn validate_event_protocol(frame: &EventFrame) -> Result<(), IpcError> {
 mod tests {
     use super::*;
 
+    struct SignalingForeignPeer {
+        rejected: Arc<tokio::sync::Notify>,
+    }
+
+    impl PeerUidSource for SignalingForeignPeer {
+        fn peer_uid(&self, _stream: &UnixStream) -> Result<u32, String> {
+            self.rejected.notify_one();
+            Ok(2000)
+        }
+    }
+
     #[tokio::test]
-    async fn accept_verified_cancellable_stops_under_rejected_peer_backlog() {
+    async fn accept_verified_cancellable_cancels_after_rejected_peer() {
         let path = std::env::temp_dir().join(format!("mxcat-ipc-cancel-{}", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let listener = UnixListener::bind(&path).expect("bind listener");
+        let rejected = Arc::new(tokio::sync::Notify::new());
         let server = IpcServer {
             listener,
             socket_path: path.clone(),
             expected_uid: 1000,
-            peer_uid_source: Arc::new(FixedPeerUid(2000)),
+            peer_uid_source: Arc::new(SignalingForeignPeer {
+                rejected: rejected.clone(),
+            }),
         };
-        let mut clients = Vec::new();
-        for _ in 0..32 {
-            clients.push(UnixStream::connect(&path).await.expect("connect"));
-        }
+        let client = UnixStream::connect(&path).await.expect("connect");
         let cancel = CancellationToken::new();
-        cancel.cancel();
-        let result = server
-            .accept_verified_cancellable(&cancel)
+        let accept_cancel = cancel.clone();
+        let accept =
+            tokio::spawn(async move { server.accept_verified_cancellable(&accept_cancel).await });
+        tokio::time::timeout(std::time::Duration::from_secs(1), rejected.notified())
             .await
+            .expect("rejected peer must be observed");
+        let started = tokio::time::Instant::now();
+        cancel.cancel();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), accept)
+            .await
+            .expect("cancelled accept must return promptly")
+            .expect("accept task join")
             .expect("cancelled accept");
         assert!(result.is_none());
-        drop(clients);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        drop(client);
         let _ = std::fs::remove_file(&path);
     }
 
