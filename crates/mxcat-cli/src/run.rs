@@ -15,7 +15,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use mxcat_runtime::{
     ConnectRequest, Daemon, DaemonConfig, EngineHandler, FEATURE_AUTHZ_TOTP_V1,
     FEATURE_LOCAL_SIGNALING_V1, IcePolicyWire, IpFamilyWire, IpcClient, IpcEvent, IpcRequest,
@@ -65,11 +65,8 @@ where
                 let _ = error.print();
                 return error.exit_code();
             }
-            let json = raw_args.iter().any(|arg| arg.to_str() == Some("--json"));
-            let no_color = raw_args
-                .iter()
-                .any(|arg| arg.to_str() == Some("--no-color"))
-                || crate::config::early_no_color(false);
+            let (json, no_color_flag) = error_output_flags(&raw_args);
+            let no_color = no_color_flag || crate::config::early_no_color(false);
             let output = Output::detect(json, no_color);
             let event = ErrorEvent::new("INVALID_ARGUMENT", error.to_string().trim_end());
             return write_stderr_error(&output, &event);
@@ -171,6 +168,81 @@ where
             action => run_client_action(action, settings, signaling, output).await,
         }
     })
+}
+
+/// Determine whether clap error output should be JSON/colorless by scanning
+/// arguments with the same option-value and `--` rules clap uses.
+fn error_output_flags(raw_args: &[OsString]) -> (bool, bool) {
+    let mut long_value_options = std::collections::BTreeSet::new();
+    let mut short_value_options = std::collections::BTreeSet::new();
+    collect_value_options(
+        &Cli::command(),
+        &mut long_value_options,
+        &mut short_value_options,
+    );
+
+    let mut json = false;
+    let mut no_color = false;
+    let mut index = 1usize;
+    while index < raw_args.len() {
+        let Some(arg) = raw_args[index].to_str() else {
+            index += 1;
+            continue;
+        };
+        if arg == "--" {
+            break;
+        }
+        let mut takes_next = false;
+        if let Some(long) = arg.strip_prefix("--") {
+            let (name, has_value) = match long.split_once('=') {
+                Some((name, _)) => (name, true),
+                None => (long, false),
+            };
+            if !has_value {
+                match name {
+                    "json" => json = true,
+                    "no-color" => no_color = true,
+                    _ => {}
+                }
+                if long_value_options.contains(name) {
+                    takes_next = true;
+                }
+            }
+        } else if let Some(shorts) = arg.strip_prefix('-')
+            && !shorts.is_empty()
+        {
+            for (position, ch) in shorts.char_indices() {
+                if short_value_options.contains(&ch) {
+                    if position + ch.len_utf8() == shorts.len() {
+                        takes_next = true;
+                    }
+                    break;
+                }
+            }
+        }
+        index += if takes_next { 2 } else { 1 };
+    }
+    (json, no_color)
+}
+
+fn collect_value_options(
+    command: &clap::Command,
+    long: &mut std::collections::BTreeSet<String>,
+    short: &mut std::collections::BTreeSet<char>,
+) {
+    for arg in command.get_arguments() {
+        if arg.get_action().takes_values() && !arg.is_require_equals_set() {
+            if let Some(name) = arg.get_long() {
+                long.insert(name.to_owned());
+            }
+            if let Some(name) = arg.get_short() {
+                short.insert(name);
+            }
+        }
+    }
+    for subcommand in command.get_subcommands() {
+        collect_value_options(subcommand, long, short);
+    }
 }
 
 fn map_log_level(level: CliLogLevel) -> RuntimeLogLevel {
@@ -1199,7 +1271,7 @@ async fn run_totp_management(
                 if status == 0
                     && let Some(warning) = warning
                 {
-                    let event = ResultEvent::new("warning", warning);
+                    let event = ResultEvent::new("warning", render::escape_control(&warning));
                     let text = output.result_text(&event);
                     if let Err(error) = emit_stdout(output, &text) {
                         return error.into_status(output);
@@ -2650,5 +2722,54 @@ mod tests {
             assert_eq!(event.exit_status, 9);
             assert!(event.message.contains(text), "message: {}", event.message);
         }
+    }
+
+    #[test]
+    fn clap_error_output_flags_respect_double_dash_and_option_values() {
+        let args = |items: &[&str]| -> Vec<OsString> { items.iter().map(OsString::from).collect() };
+        assert_eq!(
+            error_output_flags(&args(&["mxcat", "--", "--json", "--no-color"])),
+            (false, false)
+        );
+        assert_eq!(
+            error_output_flags(&args(&["mxcat", "--json", "--", "foo"])),
+            (true, false)
+        );
+        assert_eq!(
+            error_output_flags(&args(&["mxcat", "--config", "--json", "status"])),
+            (false, false)
+        );
+        assert_eq!(
+            error_output_flags(&args(&["mxcat", "-c", "--no-color", "status"])),
+            (false, false)
+        );
+        assert_eq!(
+            error_output_flags(&args(&["mxcat", "--log-file=--json", "--json", "status"])),
+            (true, false)
+        );
+        assert_eq!(
+            error_output_flags(&args(&["mxcat", "-vc", "--no-color", "status"])),
+            (false, false)
+        );
+        assert_eq!(
+            error_output_flags(&args(&["mxcat", "connect", "foo", "-p", "--json"])),
+            (false, false)
+        );
+        assert_eq!(
+            error_output_flags(&args(&[
+                "mxcat",
+                "connect",
+                "foo",
+                "-p",
+                "8080",
+                "--json",
+                "--no-color"
+            ])),
+            (true, true)
+        );
+        assert_eq!(
+            error_output_flags(&args(&["mxcat", "-vq", "--json", "status"])),
+            (true, false)
+        );
     }
 }

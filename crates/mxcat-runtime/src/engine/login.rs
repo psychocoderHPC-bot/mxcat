@@ -374,6 +374,9 @@ pub fn map_device_code_error(error: DeviceCodeError) -> EngineError {
         DeviceCodeError::Terminal => {
             EngineError::LoginDenied("device-code login already reached a terminal state".into())
         }
+        DeviceCodeError::InvalidPrompt => EngineError::InvalidRequest(
+            "device-code login prompt contains invalid control characters".into(),
+        ),
     }
 }
 

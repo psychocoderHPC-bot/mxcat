@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use mxcat_rtc::{
     AdapterConfig, CandidateInit, CandidateKind, CandidateOutcome, ChannelError, CreditConfig,
@@ -1075,6 +1075,7 @@ async fn slow_consumer_is_bounded_and_receives_every_frame_once_in_order() {
         receive_queue_frames: 4,
         receive_queue_bytes: 4 * 1024,
         max_frame_bytes: 1024,
+        sctp_receive_buffer_bytes: 8 * 1024,
         credit: CreditConfig {
             initial_receive_credit: 1024,
             max_receive_credit: 4 * 1024,
@@ -1084,25 +1085,41 @@ async fn slow_consumer_is_bounded_and_receives_every_frame_once_in_order() {
     let (connector, listener) = connect_pair(limits.clone()).await;
     let (stream, accepted) = open_stream_pair(&connector, &listener, 4).await;
 
-    const COUNT: u32 = 64;
+    // The WebRTC driver buffers several 256-message queues before SCTP receive
+    // backpressure engages (the SCTP receive buffer is an independent byte
+    // bound). Send far more frames than that pipeline can absorb so the sender
+    // cannot finish while the receiver is paused, then drain them all.
+    const COUNT: u32 = 2048;
     const FRAME_BYTES: usize = 1024;
+    let attempted = Arc::new(AtomicU32::new(0));
+    let completed = Arc::new(AtomicU32::new(0));
     let sender_stream = stream.clone();
+    let sender_attempted = Arc::clone(&attempted);
+    let sender_completed = Arc::clone(&completed);
     let sender = tokio::spawn(async move {
         for index in 0..COUNT {
+            sender_attempted.store(index + 1, Ordering::Release);
             let mut payload = [0u8; FRAME_BYTES];
             payload[..4].copy_from_slice(&index.to_be_bytes());
             sender_stream.send(&payload).await.expect("send frame");
+            sender_completed.store(index + 1, Ordering::Release);
         }
     });
 
     // Pause the receiver and wait until the small receive queue is full, the
-    // outbound application queue is fully reserved, and the sender is stalled.
-    let fill_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    // outbound application queue is fully reserved, and the sender is inside a
+    // send that the exhausted bounded queues cannot accept.
+    let fill_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let stalled_queued;
+    let stalled_reserved;
+    let stalled_send;
     loop {
         assert!(
             tokio::time::Instant::now() < fill_deadline,
-            "sender never reached the configured memory bounds: sender_finished={} out_reserved={} in_queued={}",
+            "sender never reached the configured memory bounds: sender_finished={} attempted={} completed={} out_reserved={} in_queued={}",
             sender.is_finished(),
+            attempted.load(Ordering::Acquire),
+            completed.load(Ordering::Acquire),
             stream.outbound_reserved_bytes(),
             accepted.inbound_queued_bytes()
         );
@@ -1111,58 +1128,71 @@ async fn slow_consumer_is_bounded_and_receives_every_frame_once_in_order() {
             "sender completed before the bounded queues filled"
         );
         let queued = accepted.inbound_queued_bytes();
+        let reserved = stream.outbound_reserved_bytes();
         assert!(
             queued <= limits.receive_queue_bytes,
             "inbound queue exceeded configured byte bound: {queued} > {}",
             limits.receive_queue_bytes
         );
+        assert!(
+            reserved <= limits.per_stream_queue_bytes,
+            "outbound queue exceeded configured byte bound: {reserved} > {}",
+            limits.per_stream_queue_bytes
+        );
+        let waiting_in_send = attempted.load(Ordering::Acquire) > completed.load(Ordering::Acquire);
         if queued == limits.receive_queue_bytes
-            && stream.outbound_reserved_bytes() == limits.per_stream_queue_bytes
+            && reserved == limits.per_stream_queue_bytes
+            && waiting_in_send
         {
+            stalled_queued = queued;
+            stalled_reserved = reserved;
+            stalled_send = waiting_in_send;
             break;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
     }
-    assert_eq!(accepted.inbound_queued_bytes(), limits.receive_queue_bytes);
-    assert_eq!(
-        stream.outbound_reserved_bytes(),
-        limits.per_stream_queue_bytes
-    );
+    assert_eq!(stalled_queued, limits.receive_queue_bytes);
+    assert_eq!(stalled_reserved, limits.per_stream_queue_bytes);
     assert!(
         !sender.is_finished(),
         "sender must still be stalled on the bounded outbound queue"
+    );
+    assert!(
+        stalled_send,
+        "sender must be awaiting send capacity, not merely unfinished"
     );
 
     // Drain everything; the blocked sender resumes when space is released and
     // every frame arrives exactly once in order while the queue stays bounded.
     let mut received = Vec::with_capacity(COUNT as usize);
-    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while received.len() < COUNT as usize {
-        assert!(
-            tokio::time::Instant::now() < drain_deadline,
-            "timed out after {} frames; sender_finished={} out_reserved={} in_queued={}",
-            received.len(),
-            sender.is_finished(),
-            stream.outbound_reserved_bytes(),
-            accepted.inbound_queued_bytes()
-        );
-        match tokio::time::timeout(Duration::from_millis(50), accepted.recv()).await {
-            Ok(Ok(Some(frame))) => {
-                assert_eq!(frame.len(), FRAME_BYTES);
-                let index = u32::from_be_bytes(frame[..4].try_into().unwrap());
-                assert_eq!(index, received.len() as u32, "frame order");
-                received.push(index);
-                assert!(
-                    accepted.inbound_queued_bytes() <= limits.receive_queue_bytes,
-                    "inbound queue exceeded bound while draining"
-                );
-            }
-            Ok(Ok(None)) => panic!("channel closed early"),
+        let frame = match tokio::time::timeout_at(drain_deadline, accepted.recv()).await {
+            Ok(Ok(Some(frame))) => frame,
+            Ok(Ok(None)) => panic!("channel closed early after {} frames", received.len()),
             Ok(Err(err)) => panic!("recv error: {err}"),
-            Err(_) => {}
-        }
+            Err(_) => panic!(
+                "timed out after {} frames; sender_finished={} out_reserved={} in_queued={}",
+                received.len(),
+                sender.is_finished(),
+                stream.outbound_reserved_bytes(),
+                accepted.inbound_queued_bytes()
+            ),
+        };
+        assert_eq!(frame.len(), FRAME_BYTES);
+        let index = u32::from_be_bytes(frame[..4].try_into().unwrap());
+        assert_eq!(index, received.len() as u32, "frame order");
+        received.push(index);
+        assert!(
+            accepted.inbound_queued_bytes() <= limits.receive_queue_bytes,
+            "inbound queue exceeded bound while draining"
+        );
+        assert!(
+            stream.outbound_reserved_bytes() <= limits.per_stream_queue_bytes,
+            "outbound queue exceeded bound while draining"
+        );
     }
-    tokio::time::timeout(Duration::from_secs(15), sender)
+    tokio::time::timeout(Duration::from_secs(30), sender)
         .await
         .expect("sender completion timeout")
         .expect("sender join");
@@ -1172,7 +1202,17 @@ async fn slow_consumer_is_bounded_and_receives_every_frame_once_in_order() {
         "every frame delivered exactly once in order"
     );
     assert_eq!(accepted.inbound_queued_bytes(), 0);
-    assert_eq!(stream.outbound_reserved_bytes(), 0);
+    // The sender task returns once the frame is queued; the single writer
+    // releases its permit after the backend send completes.
+    let release_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while stream.outbound_reserved_bytes() != 0 {
+        assert!(
+            tokio::time::Instant::now() < release_deadline,
+            "outbound reservations were not released after drain: {} bytes",
+            stream.outbound_reserved_bytes()
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
 
     connector.close().await.expect("close connector");
     listener.close().await.expect("close listener");
