@@ -153,13 +153,22 @@ fn terminal_qr_renderer_matches_leak_scanner_fixture() {
     let qr = seed
         .enrollment_terminal_qr("mxcat", "WORK-opencode")
         .expect("QR");
-    let fixture = include_str!("../../../tests/2fa/qr-terminal-renderer-fixture.txt");
+    let fixture_json: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tests/2fa/qr-terminal-renderer-fixture.json"
+    ))
+    .expect("fixture JSON");
+    let lines: Vec<&str> = fixture_json["lines"]
+        .as_array()
+        .expect("fixture lines array")
+        .iter()
+        .map(|line| line.as_str().expect("fixture line string"))
+        .collect();
+    let fixture = lines.join("\n");
     assert_eq!(
         qr.as_str(),
         fixture,
         "leak-scanner fixture must match actual Dense1x2 renderer output"
     );
-    let lines: Vec<&str> = fixture.lines().collect();
     assert!(lines.len() >= 8, "fixture has multiple QR rows");
     assert!(
         lines

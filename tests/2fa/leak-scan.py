@@ -25,7 +25,17 @@ from common import REPO, VECTORS, load_json, otpauth_uri, seed_base32, write_jso
 MAX_SCAN_BYTES = 16 * 1024 * 1024
 QR_BLOCK_CHARS = {"█", "▀", "▄"}
 QR_LINE_CHARS = QR_BLOCK_CHARS | {" "}
-QR_FIXTURE = Path(__file__).resolve().parent / "qr-terminal-renderer-fixture.txt"
+QR_FIXTURE = Path(__file__).resolve().parent / "qr-terminal-renderer-fixture.json"
+
+
+def load_qr_fixture() -> str:
+    if not QR_FIXTURE.is_file():
+        return ""
+    data = load_json(QR_FIXTURE)
+    lines = data.get("lines") if isinstance(data, dict) else None
+    if not isinstance(lines, list) or not all(isinstance(line, str) for line in lines):
+        return ""
+    return "\n".join(lines)
 
 
 def has_qr_terminal_render(data: bytes) -> bool:
@@ -254,9 +264,7 @@ def self_test(markers: dict[str, Any], vectors: dict[str, Any], root: Path) -> t
         (leaky / "history" / "shell.txt").write_text(
             "secret=" + seed_base32(vectors) + "\n", encoding="utf-8"
         )
-        qr_fixture_text = (
-            QR_FIXTURE.read_text(encoding="utf-8") if QR_FIXTURE.is_file() else ""
-        )
+        qr_fixture_text = load_qr_fixture()
         (leaky / "logs" / "qr.txt").write_text(qr_fixture_text, encoding="utf-8")
         (leaky / "logs" / "key.txt").write_text("-----BEGIN PRIVATE KEY-----\n", encoding="utf-8")
         (leaky / "status" / "qr.png").write_bytes(b"not-a-real-image")
