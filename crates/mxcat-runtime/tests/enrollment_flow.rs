@@ -234,6 +234,21 @@ async fn wait_until_terminal_audit(store: &Arc<dyn StateStore>, request_id: &str
     }
 }
 
+async fn wait_for_enrollment_events(engine: &RuntimeEngine, at_least: u64) {
+    wait_until(Duration::from_secs(3), || async {
+        engine.enrollment_events_processed() >= at_least
+    })
+    .await;
+}
+
+async fn wait_for_enrollment_decisions_to_settle(engine: &RuntimeEngine) {
+    let scheduled = engine.enrollment_decision_fetches();
+    wait_until(Duration::from_secs(3), || async {
+        engine.enrollment_decisions_processed() >= scheduled
+    })
+    .await;
+}
+
 async fn request_new_access(trio: &mut Trio) -> ApprovalRequestInfo {
     let requested = trio
         .new
@@ -543,6 +558,7 @@ async fn deny_approve_race_and_replay_are_single_use() {
         }
     );
     // Replay with the same id and with a fresh logical id: no second effect.
+    let inbound_before = trio.work.engine.enrollment_events_processed();
     trio.hub
         .deliver_enrollment_message("ADMIN", "WORK", decision_message.clone())
         .unwrap();
@@ -551,7 +567,8 @@ async fn deny_approve_race_and_replay_are_single_use() {
     trio.hub
         .deliver_enrollment_message("ADMIN", "WORK", replay_new_id)
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    wait_for_enrollment_events(trio.work.engine.as_ref(), inbound_before + 2).await;
+    wait_for_enrollment_decisions_to_settle(trio.work.engine.as_ref()).await;
     let after = trio.work.store.load_audit_log().unwrap();
     assert_eq!(
         after
@@ -624,9 +641,11 @@ async fn enrollment_request_replay_is_rejected_after_restart() {
     drop(work.engine);
     let mut restarted = spawn_device(&env, &hub, "work", "WORK", WORK_KEY).await;
 
+    let inbound_before = restarted.engine.enrollment_events_processed();
     hub.deliver_enrollment_message("NEW", "WORK", request_message)
         .expect("replay delivered to restarted listener");
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    wait_for_enrollment_events(restarted.engine.as_ref(), inbound_before + 1).await;
+    wait_for_enrollment_decisions_to_settle(restarted.engine.as_ref()).await;
 
     let audit_after = restarted.store.load_audit_log().unwrap();
     assert_eq!(
@@ -1117,6 +1136,7 @@ async fn approver_removal_cancels_pending_and_revokes_derived_grants() {
     // ADMIN still holds its stale prompt; its decision must not grant WORK.
     let stale = wait_for_approval(&mut trio.admin.client, "NEW", Some(&second.request)).await;
     assert_eq!(stale.request, second.request);
+    let inbound_before = trio.work.engine.enrollment_events_processed();
     let _ = trio
         .admin
         .client
@@ -1124,7 +1144,8 @@ async fn approver_removal_cancels_pending_and_revokes_derived_grants() {
             request: stale.request.clone(),
         })
         .await;
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    wait_for_enrollment_events(trio.work.engine.as_ref(), inbound_before + 1).await;
+    wait_for_enrollment_decisions_to_settle(trio.work.engine.as_ref()).await;
     assert!(
         !trio
             .work
@@ -1245,6 +1266,7 @@ async fn trust_change_cancels_pending_and_revokes_derived_grants() {
 
     // ADMIN still holds its stale prompt; its decision must not grant WORK.
     let stale = wait_for_approval(&mut trio.admin.client, "NEW", Some(&second.request)).await;
+    let inbound_before = trio.work.engine.enrollment_events_processed();
     let _ = trio
         .admin
         .client
@@ -1252,7 +1274,8 @@ async fn trust_change_cancels_pending_and_revokes_derived_grants() {
             request: stale.request.clone(),
         })
         .await;
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    wait_for_enrollment_events(trio.work.engine.as_ref(), inbound_before + 1).await;
+    wait_for_enrollment_decisions_to_settle(trio.work.engine.as_ref()).await;
     assert!(
         !trio
             .work
@@ -1296,6 +1319,8 @@ async fn room_protocol_spoof_label_and_unauthorized_decision_do_not_grant() {
         .2
         .clone();
     let now = now_ms();
+    let enrollment_before = trio.work.engine.enrollment_events_processed();
+    let protocol_before = trio.work.engine.protocol_events_processed();
 
     // SPOOF has display label ADMIN but is not the named approver device.
     let forged = EnrollmentMessage {
@@ -1420,7 +1445,12 @@ async fn room_protocol_spoof_label_and_unauthorized_decision_do_not_grant() {
         .deliver_enrollment_message("ADMIN", "WORK", forged_approver_add)
         .unwrap();
 
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    wait_for_enrollment_events(trio.work.engine.as_ref(), enrollment_before + 5).await;
+    wait_until(Duration::from_secs(3), || async {
+        trio.work.engine.protocol_events_processed() > protocol_before
+    })
+    .await;
+    wait_for_enrollment_decisions_to_settle(trio.work.engine.as_ref()).await;
     let approvals = trio.work.store.load_approvals().unwrap();
     assert!(
         !approvals

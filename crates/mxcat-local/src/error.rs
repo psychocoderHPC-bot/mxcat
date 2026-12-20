@@ -189,13 +189,20 @@ pub enum LocalError {
 /// Convenience result alias.
 pub type LocalResult<T> = Result<T, LocalError>;
 
+fn is_connection_closed_kind(kind: ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::BrokenPipe
+    )
+}
+
 impl From<std::io::Error> for LocalError {
     fn from(value: std::io::Error) -> Self {
-        match value.kind() {
-            ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::BrokenPipe => {
-                Self::ConnectionClosed
-            }
-            kind => Self::Frame(FrameError::Io(kind)),
+        let kind = value.kind();
+        if is_connection_closed_kind(kind) {
+            Self::ConnectionClosed
+        } else {
+            Self::Frame(FrameError::Io(kind))
         }
     }
 }
@@ -204,7 +211,55 @@ impl From<FrameError> for LocalError {
     fn from(value: FrameError) -> Self {
         match value {
             FrameError::UnexpectedEof => Self::ConnectionClosed,
+            FrameError::Io(kind) if is_connection_closed_kind(kind) => Self::ConnectionClosed,
             other => Self::Frame(other),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connection_close_io_kinds_map_to_connection_closed() {
+        for kind in [
+            ErrorKind::UnexpectedEof,
+            ErrorKind::ConnectionReset,
+            ErrorKind::BrokenPipe,
+        ] {
+            assert_eq!(
+                LocalError::from(std::io::Error::from(kind)),
+                LocalError::ConnectionClosed
+            );
+            assert_eq!(
+                LocalError::from(FrameError::Io(kind)),
+                LocalError::ConnectionClosed
+            );
+        }
+        assert_eq!(
+            LocalError::from(FrameError::UnexpectedEof),
+            LocalError::ConnectionClosed
+        );
+    }
+
+    #[test]
+    fn frame_corruption_stays_a_frame_error() {
+        assert_eq!(
+            LocalError::from(std::io::Error::from(ErrorKind::InvalidData)),
+            LocalError::Frame(FrameError::Io(ErrorKind::InvalidData))
+        );
+        assert_eq!(
+            LocalError::from(FrameError::InvalidUtf8),
+            LocalError::Frame(FrameError::InvalidUtf8)
+        );
+        assert_eq!(
+            LocalError::from(FrameError::ZeroLength),
+            LocalError::Frame(FrameError::ZeroLength)
+        );
+        assert_eq!(
+            LocalError::from(FrameError::TooLarge { len: 9, max: 8 }),
+            LocalError::Frame(FrameError::TooLarge { len: 9, max: 8 })
+        );
     }
 }

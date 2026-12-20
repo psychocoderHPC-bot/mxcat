@@ -8,7 +8,7 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsStream;
 
 use crate::envelope::Envelope;
-use crate::error::{FrameError, LocalError, LocalResult};
+use crate::error::{LocalError, LocalResult};
 use crate::frame::{
     LENGTH_PREFIX_BYTES, decode_envelope, encode_envelope, validate_length_prefix, write_frame,
 };
@@ -84,7 +84,7 @@ impl SignalChannel {
                 .stream
                 .read(&mut chunk)
                 .await
-                .map_err(|err| LocalError::Frame(FrameError::Io(err.kind())))?;
+                .map_err(LocalError::from)?;
             if read == 0 {
                 return Err(LocalError::ConnectionClosed);
             }

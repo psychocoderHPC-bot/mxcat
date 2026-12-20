@@ -622,6 +622,95 @@ async fn spawn_method_scripted_server(
     (address, handle)
 }
 
+#[derive(Clone, Copy)]
+enum ScriptedConnectOutcome {
+    PeerReset,
+    MalformedFrame,
+}
+
+async fn spawn_connect_scripted_server(
+    lab: &lab::Lab,
+    outcome: ScriptedConnectOutcome,
+) -> (SocketAddr, JoinHandle<()>) {
+    let identity = mxcat_local::Identity::load(&lab.listener_dir).expect("listener identity");
+    let acceptor = mxcat_local::tls::build_server_tls(&identity).expect("server tls");
+    let names = vec![lab.connector_san.clone()];
+    let raw = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind scripted");
+    let address = raw.local_addr().expect("scripted addr");
+    let handle = tokio::spawn(async move {
+        let (tcp, _) = raw.accept().await.expect("accept connector");
+        if matches!(outcome, ScriptedConnectOutcome::PeerReset) {
+            let linger = nix::libc::linger {
+                l_onoff: 1,
+                l_linger: 0,
+            };
+            nix::sys::socket::setsockopt(&tcp, nix::sys::socket::sockopt::Linger, &linger)
+                .expect("set SO_LINGER abortive close");
+        }
+        let (mut stream, _) = mxcat_local::tls::accept_tls(&acceptor, tcp, &names)
+            .await
+            .expect("accept tls");
+        let payload = mxcat_local::read_frame(&mut stream)
+            .await
+            .expect("discover frame");
+        let discover = mxcat_local::decode_envelope(&payload).expect("discover envelope");
+        assert_eq!(discover.kind, mxcat_local::EnvelopeKind::Discover);
+        let service = discover.service.clone();
+        match outcome {
+            ScriptedConnectOutcome::MalformedFrame => {
+                // Valid length prefix with invalid UTF-8: real frame corruption.
+                mxcat_local::write_frame(&mut stream, &[0xff, 0xfe])
+                    .await
+                    .expect("malformed frame");
+                let _ = stream.shutdown().await;
+            }
+            ScriptedConnectOutcome::PeerReset => {
+                let mut offer =
+                    mxcat_local::Envelope::new(mxcat_local::EnvelopeKind::Offer, service.clone())
+                        .expect("offer envelope");
+                offer.request_id = Some(mxcat_protocol::RequestId::from(discover.id.clone()));
+                offer.instance = Some(mxcat_local::fresh_instance_id().expect("offer instance"));
+                offer.port = Some(mxcat_protocol::Port::new(18080).expect("offer port"));
+                offer.mode = Some(mxcat_protocol::ServiceMode::Exclusive);
+                offer.availability = Some(mxcat_protocol::Availability::Available);
+                let offer_bytes = mxcat_local::encode_envelope(&offer).expect("offer bytes");
+                mxcat_local::write_frame(&mut stream, &offer_bytes)
+                    .await
+                    .expect("offer frame");
+                let payload = mxcat_local::read_frame(&mut stream)
+                    .await
+                    .expect("reserve frame");
+                let reserve = mxcat_local::decode_envelope(&payload).expect("reserve envelope");
+                assert_eq!(reserve.kind, mxcat_local::EnvelopeKind::Reserve);
+                let mut grant =
+                    mxcat_local::Envelope::new(mxcat_local::EnvelopeKind::Grant, service)
+                        .expect("grant envelope");
+                grant.request_id = Some(mxcat_protocol::RequestId::from(reserve.id.clone()));
+                grant.instance = reserve.instance.clone();
+                grant.attempt = reserve.attempt.clone();
+                grant.session = Some(mxcat_local::fresh_session_id().expect("grant session"));
+                grant.auth_method = Some(mxcat_local::LocalAuthMethod::CertificateV1);
+                grant.handshake_limit_ms = Some(mxcat_protocol::DurationMs::from_millis(30_000));
+                grant.heartbeat_ms = Some(mxcat_protocol::DurationMs::from_millis(20_000));
+                grant.lease_timeout_ms = Some(mxcat_protocol::DurationMs::from_millis(120_000));
+                let grant_bytes = mxcat_local::encode_envelope(&grant).expect("grant bytes");
+                mxcat_local::write_frame(&mut stream, &grant_bytes)
+                    .await
+                    .expect("grant frame");
+                // Wait until the connector has left the grant handshake and is
+                // using the established session, then reset the TCP stream.
+                let _ = mxcat_local::read_frame(&mut stream)
+                    .await
+                    .expect("post-grant signaling frame");
+                drop(stream);
+            }
+        }
+    });
+    (address, handle)
+}
+
 #[cfg(feature = "webrtc-backend")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn runtime_grant_frame_uses_local_mtls_v1_and_rejects_foreign_methods() {
@@ -725,6 +814,77 @@ async fn runtime_grant_frame_uses_local_mtls_v1_and_rejects_foreign_methods() {
     client_daemon.shutdown().await;
     target_cancel.cancel();
     let _ = target_task.await;
+}
+
+#[cfg(feature = "webrtc-backend")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_connect_peer_reset_is_negotiation_and_malformed_frame_is_protocol() {
+    let lab = lab::Lab::new();
+    let env = common::TestEnv::new();
+    let mut daemon = DaemonHandle::start(&env, "local-reset-vs-malformed").await;
+
+    // A peer reset after grant closes the established signaling stream with
+    // ConnectionReset/UnexpectedEof; that is a closed peer, not frame
+    // corruption, and must map to NEGOTIATION_FAILED.
+    let (reset_addr, reset_server) =
+        spawn_connect_scripted_server(&lab, ScriptedConnectOutcome::PeerReset).await;
+    let reset_connect = local_connect(
+        &lab.connector_dir,
+        direct_signal(
+            false,
+            None,
+            Some(reset_addr.to_string()),
+            Some("lo"),
+            &lab.connector_dir,
+            true,
+        ),
+        Some(format!("127.0.0.1:{}", free_port())),
+    );
+    let _reset_job = accepted_job(
+        daemon
+            .call(IpcRequest::LocalConnect { job: reset_connect })
+            .await,
+    );
+    let error = wait_ended_error(&mut daemon.client, Duration::from_secs(5)).await;
+    assert_eq!(error.code, "NEGOTIATION_FAILED", "peer reset: {error:?}");
+    assert!(
+        error.message.contains("connection closed"),
+        "peer reset message: {}",
+        error.message
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(2), reset_server)
+        .await
+        .expect("reset scripted server done");
+
+    // A malformed frame is real frame corruption and must stay PROTOCOL_ERROR.
+    let (malformed_addr, malformed_server) =
+        spawn_connect_scripted_server(&lab, ScriptedConnectOutcome::MalformedFrame).await;
+    let malformed_connect = local_connect(
+        &lab.connector_dir,
+        direct_signal(
+            false,
+            None,
+            Some(malformed_addr.to_string()),
+            Some("lo"),
+            &lab.connector_dir,
+            true,
+        ),
+        Some(format!("127.0.0.1:{}", free_port())),
+    );
+    let _malformed_job = accepted_job(
+        daemon
+            .call(IpcRequest::LocalConnect {
+                job: malformed_connect,
+            })
+            .await,
+    );
+    let error = wait_ended_error(&mut daemon.client, Duration::from_secs(5)).await;
+    assert_eq!(error.code, "PROTOCOL_ERROR", "malformed frame: {error:?}");
+    let _ = tokio::time::timeout(Duration::from_secs(2), malformed_server)
+        .await
+        .expect("malformed scripted server done");
+
+    daemon.shutdown().await;
 }
 
 #[cfg(feature = "webrtc-backend")]
