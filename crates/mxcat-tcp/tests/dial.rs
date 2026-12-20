@@ -646,6 +646,41 @@ async fn local_budget_expiry_maps_timeout_without_connecting() {
 }
 
 #[tokio::test]
+async fn stale_pinned_plan_generation_rejected_before_connecting() {
+    let target = TcpListener::bind("127.0.0.1:0").await.expect("target");
+    let addr = target.local_addr().expect("target address");
+    let generation1 = generation(1);
+    let generation2 = generation(2);
+    let stale_plan = literal_plan(addr, generation1, Duration::from_secs(5));
+
+    let mut authorizer = authorizer_for("device-a");
+    let session_id = sid(9);
+    let session = grant(
+        &mut authorizer,
+        session_id.clone(),
+        generation2,
+        trusted_peer("device-a"),
+    );
+    let permit = session
+        .permit_stream(&session_id, generation2)
+        .expect("permit");
+    let bind = loopback_bind();
+    let context = DialContext::new(
+        &session,
+        &permit,
+        &bind,
+        &stale_plan,
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        generation2,
+    );
+    let error = dial_pinned_target(&context)
+        .await
+        .expect_err("stale plan generation must fail");
+    assert_eq!(error.code(), OpenErrCode::Protocol);
+    assert_no_connection(&target).await;
+}
+
+#[tokio::test]
 async fn cancelled_dial_returns_without_connecting() {
     let target = TcpListener::bind("127.0.0.1:0").await.expect("target");
     let addr = target.local_addr().expect("target address");

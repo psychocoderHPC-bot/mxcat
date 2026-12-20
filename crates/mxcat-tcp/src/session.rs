@@ -106,6 +106,12 @@ impl SessionConfig {
                 self.stream.initial_receive_window
             )));
         }
+        if self.stream.stream_queue_limit < self.stream.initial_receive_window as usize {
+            return Err(SessionError::InvalidConfig(format!(
+                "stream queue limit {} is smaller than the initial receive window {}",
+                self.stream.stream_queue_limit, self.stream.initial_receive_window
+            )));
+        }
         if self.stream.max_streams_per_session == 0 {
             return Err(SessionError::InvalidConfig(
                 "maximum open streams must be positive".to_owned(),
