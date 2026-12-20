@@ -27,7 +27,8 @@ use crate::daemon::{
 };
 use crate::ipc::{IpcError, IpcResult};
 use crate::store::{
-    ProfilePaths, RestoredState, SecretText, StateStore, StoreError, StoredCredentials,
+    AccountBinding, ProfilePaths, RestoredState, SecretText, StateStore, StoreError,
+    StoredCredentials,
 };
 
 pub mod actor;
@@ -812,7 +813,7 @@ pub(crate) async fn persist_refreshed_restore_on_failure(
     Ok(())
 }
 
-fn homeserver_urls_equal(left: &str, right: &str) -> bool {
+pub(crate) fn homeserver_urls_equal(left: &str, right: &str) -> bool {
     match (
         mxcat_matrix::identity::normalize_homeserver_base_url(left),
         mxcat_matrix::identity::normalize_homeserver_base_url(right),
@@ -1538,6 +1539,14 @@ impl EngineHandler for RuntimeEngine {
                 .lock()
                 .expect("store slot mutex poisoned")
                 .clone();
+            let missing_binding_user = if state.account_binding.is_none() {
+                state
+                    .credentials
+                    .as_ref()
+                    .map(|credentials| credentials.user_id.clone())
+            } else {
+                None
+            };
             let (approvals, approvals_changed, credentials, snapshot) = {
                 let _credential = self.inner.credential_lock.lock().await;
                 let _operation = self
@@ -1549,6 +1558,13 @@ impl EngineHandler for RuntimeEngine {
                 let approvals_before = state.approvals.clone();
                 let mut auth = self.inner.auth.lock().expect("auth mutex poisoned");
                 auth.restore(state).map_err(|err| err.to_ipc_error())?;
+                if let Some(user_id) = missing_binding_user
+                    && let Some(store) = store.as_deref()
+                {
+                    store
+                        .save_account_binding(&AccountBinding::new(user_id))
+                        .map_err(|err| EngineError::Storage(err).to_ipc_error())?;
+                }
                 self.inner.revoke_refresh_owner();
                 let credentials = auth.credentials.clone();
                 let store_credentials = if credentials.is_some() {

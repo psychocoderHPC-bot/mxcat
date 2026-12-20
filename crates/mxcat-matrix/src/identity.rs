@@ -997,6 +997,31 @@ pub struct CredentialManager<S: SecureStore> {
     refresh_lock: Mutex<()>,
 }
 
+fn validate_credentials(credentials: &Credentials) -> Result<(), CredentialError> {
+    if credentials.access_token.is_empty() {
+        return Err(CredentialError::MalformedCredentials);
+    }
+    if credentials
+        .oauth_session_json
+        .as_ref()
+        .is_some_and(|session| session.is_empty() || session.len() > 1_048_576)
+    {
+        return Err(CredentialError::MalformedCredentials);
+    }
+    normalize_homeserver_base_url(&credentials.homeserver).map_err(CredentialError::Identity)?;
+    Ok(())
+}
+
+fn homeservers_equal(left: &str, right: &str) -> bool {
+    match (
+        normalize_homeserver_base_url(left),
+        normalize_homeserver_base_url(right),
+    ) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
+}
+
 impl<S: SecureStore> CredentialManager<S> {
     /// Creates a manager over a secure store.
     #[must_use]
@@ -1013,14 +1038,12 @@ impl<S: SecureStore> CredentialManager<S> {
         }
     }
 
-    /// Loads stored credentials. Corrupt entries fail closed.
-    pub fn load(&self) -> Result<Option<Credentials>, CredentialError> {
-        let mut state = self.state.lock().expect("credential state lock");
+    fn ensure_loaded_locked(&self, state: &mut CredentialState) -> Result<(), CredentialError> {
         if state.loaded {
-            return Ok(state.credentials.clone());
+            return Ok(());
         }
         if state.revoked {
-            return Ok(None);
+            return Ok(());
         }
         let raw = self.store.load(CREDENTIALS_KEY)?;
         if raw.as_deref() == Some(CREDENTIAL_REVOCATION_TOMBSTONE) {
@@ -1028,7 +1051,7 @@ impl<S: SecureStore> CredentialManager<S> {
             state.loaded = true;
             state.revoked = true;
             state.generation = state.generation.wrapping_add(1);
-            return Ok(None);
+            return Ok(());
         }
         let credentials = match raw {
             Some(bytes) => Some(
@@ -1037,12 +1060,21 @@ impl<S: SecureStore> CredentialManager<S> {
             ),
             None => None,
         };
-        state.credentials = credentials.clone();
+        state.credentials = credentials;
         state.loaded = true;
-        Ok(credentials)
+        Ok(())
     }
 
-    /// Confirms returned account/device through `whoami` before persisting.
+    /// Loads stored credentials. Corrupt entries fail closed.
+    pub fn load(&self) -> Result<Option<Credentials>, CredentialError> {
+        let mut state = self.state.lock().expect("credential state lock");
+        self.ensure_loaded_locked(&mut state)?;
+        Ok(state.credentials.clone())
+    }
+
+    /// Confirms returned account/device/homeserver through `whoami` before
+    /// persisting. The state lock serializes confirmation, refresh completion,
+    /// logout and terminal revocation with the backing store writes.
     pub fn confirm_and_persist(
         &self,
         expected_user: &UserId,
@@ -1055,14 +1087,23 @@ impl<S: SecureStore> CredentialManager<S> {
             && !whoami.is_guest
             && credentials.user_id == *expected_user
             && credentials.device_id == *expected_device;
+        validate_credentials(&credentials)?;
+        let mut state = self.state.lock().expect("credential state lock");
         if !matches {
-            self.cancel_after_mismatch()?;
+            self.revoke_credentials_locked(&mut state)?;
+            return Err(IdentityError::AccountMismatch.into());
+        }
+        self.ensure_loaded_locked(&mut state)?;
+        if !state.revoked
+            && let Some(existing) = &state.credentials
+            && !homeservers_equal(&existing.homeserver, &credentials.homeserver)
+        {
+            self.revoke_credentials_locked(&mut state)?;
             return Err(IdentityError::AccountMismatch.into());
         }
         let bytes =
             serde_json::to_vec(&credentials).map_err(|_| CredentialError::MalformedCredentials)?;
         self.store.save(CREDENTIALS_KEY, &bytes)?;
-        let mut state = self.state.lock().expect("credential state lock");
         state.credentials = Some(credentials);
         state.generation = state.generation.wrapping_add(1);
         state.loaded = true;
@@ -1070,27 +1111,23 @@ impl<S: SecureStore> CredentialManager<S> {
         Ok(())
     }
 
-    fn cancel_after_mismatch(&self) -> Result<(), CredentialError> {
-        self.revoke_credentials()
-    }
-
     /// Fails closed in memory, persists a revocation tombstone, and removes
     /// the credentials entry. Delete or save failures are propagated so a
     /// caller cannot treat an unpersisted revocation as success; when only
     /// deletion fails, the persisted tombstone still hides old credentials
-    /// from a fresh manager.
-    fn revoke_credentials(&self) -> Result<(), CredentialError> {
+    /// from a fresh manager. The caller holds the state mutation lock.
+    fn revoke_credentials_locked(
+        &self,
+        state: &mut CredentialState,
+    ) -> Result<(), CredentialError> {
         let save_result = self
             .store
             .save(CREDENTIALS_KEY, CREDENTIAL_REVOCATION_TOMBSTONE);
         let delete_result = self.store.delete(CREDENTIALS_KEY);
-        {
-            let mut state = self.state.lock().expect("credential state lock");
-            state.credentials = None;
-            state.loaded = true;
-            state.revoked = true;
-            state.generation = state.generation.wrapping_add(1);
-        }
+        state.credentials = None;
+        state.loaded = true;
+        state.revoked = true;
+        state.generation = state.generation.wrapping_add(1);
         match (save_result, delete_result) {
             (Ok(()), Ok(())) => Ok(()),
             (Ok(()), Err(error)) => Err(error.into()),
@@ -1099,10 +1136,15 @@ impl<S: SecureStore> CredentialManager<S> {
         }
     }
 
+    fn revoke_credentials(&self) -> Result<(), CredentialError> {
+        let mut state = self.state.lock().expect("credential state lock");
+        self.revoke_credentials_locked(&mut state)
+    }
+
     /// Returns the current credentials and their generation.
     pub fn current(&self) -> Result<(Credentials, u64), CredentialError> {
-        let _ = self.load()?;
-        let state = self.state.lock().expect("credential state lock");
+        let mut state = self.state.lock().expect("credential state lock");
+        self.ensure_loaded_locked(&mut state)?;
         if state.revoked {
             return Err(CredentialError::LoginRequired);
         }
@@ -1116,8 +1158,9 @@ impl<S: SecureStore> CredentialManager<S> {
     /// Refreshes only if no other owner already advanced `expected_generation`.
     ///
     /// The refresh lock serializes callers; only the first owner calls the
-    /// refresher. Terminal revocation clears stored credentials and requires a
-    /// fresh login.
+    /// refresher. State mutation and backing-store persistence are serialized
+    /// under the state lock, which is rechecked after the refresher returns so
+    /// a concurrent logout, revocation or newer login cannot be overwritten.
     pub fn refresh_single_owner<F>(
         &self,
         expected_generation: u64,
@@ -1134,23 +1177,47 @@ impl<S: SecureStore> CredentialManager<S> {
         }
         match refresher(&held.0) {
             Ok(new_credentials) => {
-                if new_credentials.user_id != held.0.user_id
-                    || new_credentials.device_id != held.0.device_id
-                {
-                    self.record_terminal_revocation()?;
+                let mut state = self.state.lock().expect("credential state lock");
+                self.ensure_loaded_locked(&mut state)?;
+                if state.revoked || state.credentials.is_none() {
+                    return Err(CredentialError::LoginRequired);
+                }
+                if state.generation != held.1 {
+                    return state
+                        .credentials
+                        .clone()
+                        .ok_or(CredentialError::LoginRequired);
+                }
+                let matches = new_credentials.user_id == held.0.user_id
+                    && new_credentials.device_id == held.0.device_id
+                    && homeservers_equal(&new_credentials.homeserver, &held.0.homeserver)
+                    && validate_credentials(&new_credentials).is_ok();
+                if !matches {
+                    self.revoke_credentials_locked(&mut state)?;
                     return Err(IdentityError::AccountMismatch.into());
                 }
                 let bytes = serde_json::to_vec(&new_credentials)
                     .map_err(|_| CredentialError::MalformedCredentials)?;
                 self.store.save(CREDENTIALS_KEY, &bytes)?;
-                let mut state = self.state.lock().expect("credential state lock");
                 state.credentials = Some(new_credentials.clone());
                 state.generation = state.generation.wrapping_add(1);
                 state.loaded = true;
+                state.revoked = false;
                 Ok(new_credentials)
             }
             Err(RefreshError::Terminal(reason)) => {
-                self.record_terminal_revocation()?;
+                let mut state = self.state.lock().expect("credential state lock");
+                self.ensure_loaded_locked(&mut state)?;
+                if state.revoked || state.credentials.is_none() {
+                    return Err(CredentialError::LoginRequired);
+                }
+                if state.generation != held.1 {
+                    return state
+                        .credentials
+                        .clone()
+                        .ok_or(CredentialError::LoginRequired);
+                }
+                self.revoke_credentials_locked(&mut state)?;
                 Err(CredentialError::RefreshFailed(format!(
                     "terminal revocation: {reason}"
                 )))
@@ -1166,7 +1233,7 @@ impl<S: SecureStore> CredentialManager<S> {
 
     /// Explicit logout clears credentials and requires login again.
     pub fn logout(&self) -> Result<(), CredentialError> {
-        self.record_terminal_revocation()
+        self.revoke_credentials()
     }
 }
 
@@ -1826,8 +1893,9 @@ mod tests {
         assert!(!truncated.as_str().contains("profile"));
     }
 
+    #[derive(Clone)]
     struct MemStore {
-        inner: Mutex<BTreeMap<String, Vec<u8>>>,
+        inner: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     }
 
     impl SecureStore for MemStore {
@@ -1849,7 +1917,7 @@ mod tests {
 
     fn mem_store() -> MemStore {
         MemStore {
-            inner: Mutex::new(BTreeMap::new()),
+            inner: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -2189,6 +2257,179 @@ mod tests {
         assert!(matches!(
             reopened.current(),
             Err(CredentialError::LoginRequired)
+        ));
+    }
+
+    fn sample_credentials(homeserver: &str, token: &str) -> Credentials {
+        Credentials {
+            user_id: UserId::parse("@alice:example.org").unwrap(),
+            device_id: DeviceId::parse("DEVICE1").unwrap(),
+            homeserver: homeserver.to_owned(),
+            access_token: token.to_owned(),
+            refresh_token: Some("secret-refresh".to_owned()),
+            oauth_session_json: Some("{\"session\":\"seeded\"}".to_owned()),
+            saved_at_ms: 1,
+        }
+    }
+
+    fn sample_whoami() -> WhoAmI {
+        WhoAmI {
+            user_id: UserId::parse("@alice:example.org").unwrap(),
+            device_id: Some(DeviceId::parse("DEVICE1").unwrap()),
+            is_guest: false,
+        }
+    }
+
+    #[test]
+    fn logout_during_inflight_refresh_cannot_be_overwritten() {
+        let store = mem_store();
+        let manager = CredentialManager::new(store.clone());
+        let user = UserId::parse("@alice:example.org").unwrap();
+        let device = DeviceId::parse("DEVICE1").unwrap();
+        let creds = sample_credentials("https://matrix.example.org", "old-token");
+        manager
+            .confirm_and_persist(&user, &device, &sample_whoami(), creds.clone())
+            .unwrap();
+        let (_, generation) = manager.current().unwrap();
+        let result = manager.refresh_single_owner(generation, |_old| {
+            manager.logout().expect("logout inside refresher");
+            let mut new = sample_credentials("https://matrix.example.org", "new-token");
+            new.saved_at_ms = 2;
+            Ok(new)
+        });
+        assert!(matches!(result, Err(CredentialError::LoginRequired)));
+        assert!(matches!(manager.load(), Ok(None)));
+        assert!(matches!(
+            manager.current(),
+            Err(CredentialError::LoginRequired)
+        ));
+        let reopened = CredentialManager::new(store);
+        assert!(reopened.load().unwrap().is_none());
+        assert!(matches!(
+            reopened.current(),
+            Err(CredentialError::LoginRequired)
+        ));
+    }
+
+    #[test]
+    fn logout_delete_failure_blocks_new_manager_restore() {
+        let backing = Arc::new(Mutex::new(BTreeMap::new()));
+        let manager = CredentialManager::new(DeleteFailingStore {
+            inner: Arc::clone(&backing),
+        });
+        let user = UserId::parse("@alice:example.org").unwrap();
+        let device = DeviceId::parse("DEVICE1").unwrap();
+        manager
+            .confirm_and_persist(
+                &user,
+                &device,
+                &sample_whoami(),
+                sample_credentials("https://matrix.example.org", "old-token"),
+            )
+            .unwrap();
+        let error = manager
+            .logout()
+            .expect_err("delete failure must be propagated");
+        assert!(matches!(
+            error,
+            CredentialError::Store(StoreError::Unavailable(_))
+        ));
+        assert!(matches!(
+            manager.current(),
+            Err(CredentialError::LoginRequired)
+        ));
+        let reopened = CredentialManager::new(DeleteFailingStore {
+            inner: Arc::clone(&backing),
+        });
+        assert!(reopened.load().unwrap().is_none());
+        assert!(matches!(
+            reopened.current(),
+            Err(CredentialError::LoginRequired)
+        ));
+    }
+
+    #[test]
+    fn refresh_rejects_changed_homeserver() {
+        let store = mem_store();
+        let manager = CredentialManager::new(store.clone());
+        let user = UserId::parse("@alice:example.org").unwrap();
+        let device = DeviceId::parse("DEVICE1").unwrap();
+        manager
+            .confirm_and_persist(
+                &user,
+                &device,
+                &sample_whoami(),
+                sample_credentials("https://matrix.example.org", "old-token"),
+            )
+            .unwrap();
+        let (_, generation) = manager.current().unwrap();
+        let changed = sample_credentials("https://other.example.org", "new-token");
+        let result = manager.refresh_single_owner(generation, |_old| Ok(changed));
+        assert!(matches!(
+            result,
+            Err(CredentialError::Identity(IdentityError::AccountMismatch))
+        ));
+        assert!(matches!(
+            manager.current(),
+            Err(CredentialError::LoginRequired)
+        ));
+        let reopened = CredentialManager::new(store);
+        assert!(
+            reopened.load().unwrap().is_none(),
+            "revoked credentials must not restore"
+        );
+        assert!(matches!(
+            reopened.current(),
+            Err(CredentialError::LoginRequired)
+        ));
+    }
+
+    #[test]
+    fn refresh_accepts_equivalent_normalized_homeserver_and_confirm_binds_homeserver() {
+        let store = mem_store();
+        let manager = CredentialManager::new(store.clone());
+        let user = UserId::parse("@alice:example.org").unwrap();
+        let device = DeviceId::parse("DEVICE1").unwrap();
+        manager
+            .confirm_and_persist(
+                &user,
+                &device,
+                &sample_whoami(),
+                sample_credentials("https://matrix.example.org/", "old-token"),
+            )
+            .unwrap();
+        let (_, generation) = manager.current().unwrap();
+        let refreshed = sample_credentials("https://MATRIX.example.org:443", "new-token");
+        let result = manager
+            .refresh_single_owner(generation, |_old| Ok(refreshed.clone()))
+            .unwrap();
+        assert_eq!(result.access_token, "new-token");
+        // Confirmation must reject a different bound homeserver and revoke.
+        let mismatch = manager.confirm_and_persist(
+            &user,
+            &device,
+            &sample_whoami(),
+            sample_credentials("https://other.example.org", "third-token"),
+        );
+        assert!(matches!(
+            mismatch,
+            Err(CredentialError::Identity(IdentityError::AccountMismatch))
+        ));
+        assert!(matches!(
+            manager.current(),
+            Err(CredentialError::LoginRequired)
+        ));
+        let invalid = manager.confirm_and_persist(
+            &user,
+            &device,
+            &sample_whoami(),
+            sample_credentials("http://cleartext.example.org", "fourth-token"),
+        );
+        assert!(matches!(
+            invalid,
+            Err(CredentialError::Identity(
+                IdentityError::InvalidHomeserverUrl
+            ))
         ));
     }
 

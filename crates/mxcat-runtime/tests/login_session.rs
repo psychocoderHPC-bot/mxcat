@@ -12,14 +12,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use engine_common::{
-    ControlledStore, EngineEnv, key_fingerprint, ready_client, spawn_engine_daemon,
+    ControlledStore, EngineEnv, approvals_for, key_fingerprint, ready_client, spawn_engine_daemon,
 };
 use mxcat_protocol::{EnrollmentMessage, Message};
 use mxcat_runtime::engine::backend::BackendFuture;
 use mxcat_runtime::{
-    ApprovalState, AuthRefreshStatus, CREDENTIALS_SCHEMA_VERSION, ConnectRequest, DaemonConfig,
-    DirectoryDevice, EngineCommand, EngineContext, EngineError, EngineHandler, IcePolicyWire,
-    InstalledSession, IpFamilyWire, IpcClient, IpcRequest, IpcResult, ListenRequest,
+    AccountBinding, ApprovalState, AuthRefreshStatus, CREDENTIALS_SCHEMA_VERSION, ConnectRequest,
+    DaemonConfig, DirectoryDevice, EngineCommand, EngineContext, EngineError, EngineHandler,
+    IcePolicyWire, InstalledSession, IpFamilyWire, IpcClient, IpcRequest, IpcResult, ListenRequest,
     ListenerModeWire, LoginConfirmation, LoginPollOutcome, LoginStart, LoginStartRequest,
     MatrixBackend, OwnIdentity, ProfilePaths, ProfileStateStore, RefreshOutcome, RestoreFailure,
     RestoreFuture, RestoreOutcome, RestoreSessionRequest, RuntimeEngine, SecretText, SharedBackend,
@@ -5197,4 +5197,288 @@ async fn concurrent_login_start_returns_busy_and_keeps_single_paired_flow() {
         .await
         .expect("cancel replacement");
     stop_fixture(fixture).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn login_account_binding_survives_logout_and_rejects_account_switch() {
+    let mut fixture = start_fixture("account-binding-logout").await;
+    let passphrase = SecretText::new("STORE-PASSPHRASE-SECRET-E");
+    let alice = "@alice:example.org";
+    let bob = "@bob:example.org";
+    fixture.backend.set_expected_device("DEV-A");
+    fixture.backend.push_outcome(success_outcome(
+        alice,
+        "DEV-A",
+        "https://matrix.example.org",
+        "TOKEN-A",
+    ));
+    let started = fixture
+        .client
+        .call(IpcRequest::Login {
+            user: alice.to_owned(),
+            homeserver: None,
+            passphrase: Some(passphrase.clone()),
+            strict_isolation: false,
+            device_name: None,
+        })
+        .await
+        .expect("alice login start");
+    let login_id = match started {
+        IpcResult::LoginStarted {
+            login_id: Some(login_id),
+            ..
+        } => login_id,
+        other => panic!("expected LoginStarted, got {other:?}"),
+    };
+    fixture.clock.advance(1_000);
+    assert!(matches!(
+        fixture
+            .client
+            .call(IpcRequest::LoginPoll { login_id })
+            .await
+            .expect("alice login poll"),
+        IpcResult::LoginCompleted { .. }
+    ));
+    assert_eq!(
+        fixture
+            .store
+            .load_account_binding()
+            .unwrap()
+            .expect("binding persisted on login")
+            .user_id,
+        alice
+    );
+    assert!(fixture.store.load_credentials().unwrap().is_some());
+
+    let logout = fixture.client.call(IpcRequest::Logout).await.unwrap();
+    assert!(matches!(logout, IpcResult::LoggedOut { .. }));
+    assert!(fixture.store.load_credentials().unwrap().is_none());
+    assert_eq!(
+        fixture
+            .store
+            .load_account_binding()
+            .unwrap()
+            .expect("binding retained across logout")
+            .user_id,
+        alice
+    );
+
+    let start_count = fixture.backend.state.lock().unwrap().start_requests.len();
+    let mismatch = fixture
+        .client
+        .call(IpcRequest::Login {
+            user: bob.to_owned(),
+            homeserver: None,
+            passphrase: None,
+            strict_isolation: false,
+            device_name: None,
+        })
+        .await
+        .expect_err("different account after logout must be rejected");
+    assert_eq!(mismatch.code, "ACCOUNT_MISMATCH");
+    assert_eq!(mismatch.exit_code(), 2);
+    assert_eq!(
+        fixture.backend.state.lock().unwrap().start_requests.len(),
+        start_count,
+        "rejected account must never start a backend login"
+    );
+    assert!(fixture.store.load_credentials().unwrap().is_none());
+    assert_eq!(
+        fixture
+            .store
+            .load_account_binding()
+            .unwrap()
+            .unwrap()
+            .user_id,
+        alice
+    );
+
+    let relogin = fixture
+        .client
+        .call(IpcRequest::Login {
+            user: alice.to_owned(),
+            homeserver: None,
+            passphrase: Some(passphrase),
+            strict_isolation: false,
+            device_name: None,
+        })
+        .await
+        .expect("same account re-login must stay allowed");
+    assert!(matches!(relogin, IpcResult::LoginStarted { .. }));
+    stop_fixture(fixture).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn locked_startup_unlock_backfills_account_binding_and_blocks_switch() {
+    let env = EngineEnv::new("account-binding-locked-backfill");
+    let paths = env.paths("default");
+    let alice = "@alice:example.org";
+    let bob = "@bob:example.org";
+    {
+        let provider = Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1));
+        let seed = ProfileStateStore::open(&paths, provider).expect("seed store");
+        seed.unlock("STORE-PASSPHRASE-SECRET-E")
+            .expect("unlock seed store");
+        seed.save_credentials(&StoredCredentials {
+            schema_version: CREDENTIALS_SCHEMA_VERSION,
+            user_id: alice.to_owned(),
+            device_id: "DEV1".to_owned(),
+            homeserver: "https://matrix.example.org".to_owned(),
+            access_token: SecretText::new("SEED-ACCESS-TOKEN"),
+            refresh_token: None,
+            oauth_session_json: None,
+            access_token_expires_at_ms: None,
+            saved_at_ms: 1,
+        })
+        .expect("seed credentials");
+        seed.save_approvals(&approvals_for(&[("PEER1", "fp-peer1")]))
+            .expect("seed approvals");
+    }
+    let provider = Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1));
+    let store: Arc<dyn StateStore> =
+        Arc::new(ProfileStateStore::open(&paths, provider).expect("reopen locked store"));
+    assert!(store.is_locked());
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let backend = Arc::new(MockLoginBackend::new());
+    let engine = Arc::new(RuntimeEngine::with_backends_and_clock(
+        backend.clone(),
+        Arc::new(UnavailableRtcBackend),
+        clock,
+    ));
+    let cancel = CancellationToken::new();
+    let handle = spawn_engine_daemon(
+        DaemonConfig::new(paths.clone()).unwrap(),
+        engine,
+        store.clone(),
+        cancel.clone(),
+    )
+    .await;
+    let mut client = ready_client(&paths).await;
+    let passphrase = SecretText::new("STORE-PASSPHRASE-SECRET-E");
+
+    let mismatch = client
+        .call(IpcRequest::Login {
+            user: bob.to_owned(),
+            homeserver: None,
+            passphrase: Some(passphrase.clone()),
+            strict_isolation: false,
+            device_name: None,
+        })
+        .await
+        .expect_err("locked legacy profile rejects a different account");
+    assert_eq!(mismatch.code, "ACCOUNT_MISMATCH");
+    assert_eq!(mismatch.exit_code(), 2);
+    assert!(backend.state.lock().unwrap().start_requests.is_empty());
+
+    let unlocked = client
+        .call(IpcRequest::Unlock {
+            passphrase: passphrase.clone(),
+        })
+        .await
+        .expect("unlock alice");
+    assert!(matches!(
+        unlocked,
+        IpcResult::Unlocked { ref user, .. } if user.as_deref() == Some(alice)
+    ));
+    assert_eq!(
+        store
+            .load_account_binding()
+            .unwrap()
+            .expect("unlock backfills binding")
+            .user_id,
+        alice
+    );
+    let logout = client.call(IpcRequest::Logout).await.unwrap();
+    assert!(matches!(logout, IpcResult::LoggedOut { .. }));
+    assert!(store.load_credentials().unwrap().is_none());
+    assert_eq!(
+        store.load_account_binding().unwrap().unwrap().user_id,
+        alice
+    );
+    let mismatch = client
+        .call(IpcRequest::Login {
+            user: bob.to_owned(),
+            homeserver: None,
+            passphrase: None,
+            strict_isolation: false,
+            device_name: None,
+        })
+        .await
+        .expect_err("logout keeps the account binding");
+    assert_eq!(mismatch.code, "ACCOUNT_MISMATCH");
+    assert_eq!(mismatch.exit_code(), 2);
+    assert!(backend.state.lock().unwrap().start_requests.is_empty());
+    assert_eq!(store.load_approvals().unwrap().approved_devices.len(), 1);
+    cancel.cancel();
+    let report = handle.await.unwrap().unwrap();
+    assert_eq!(report.remaining_tasks, 0);
+    let _ = env;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn locked_startup_reads_persisted_binding_before_unlock() {
+    let env = EngineEnv::new("account-binding-locked-early");
+    let paths = env.paths("default");
+    let alice = "@alice:example.org";
+    let bob = "@bob:example.org";
+    {
+        let provider = Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1));
+        let seed = ProfileStateStore::open(&paths, provider).expect("seed store");
+        seed.unlock("STORE-PASSPHRASE-SECRET-E")
+            .expect("unlock seed store");
+        seed.save_credentials(&StoredCredentials {
+            schema_version: CREDENTIALS_SCHEMA_VERSION,
+            user_id: alice.to_owned(),
+            device_id: "DEV1".to_owned(),
+            homeserver: "https://matrix.example.org".to_owned(),
+            access_token: SecretText::new("SEED-ACCESS-TOKEN"),
+            refresh_token: None,
+            oauth_session_json: None,
+            access_token_expires_at_ms: None,
+            saved_at_ms: 1,
+        })
+        .expect("seed credentials");
+        seed.save_account_binding(&AccountBinding::new(alice))
+            .expect("seed binding");
+        seed.save_approvals(&approvals_for(&[("PEER1", "fp-peer1")]))
+            .expect("seed approvals");
+    }
+    let provider = Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1));
+    let store: Arc<dyn StateStore> =
+        Arc::new(ProfileStateStore::open(&paths, provider).expect("reopen locked store"));
+    assert!(store.is_locked());
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let backend = Arc::new(MockLoginBackend::new());
+    let engine = Arc::new(RuntimeEngine::with_backends_and_clock(
+        backend.clone(),
+        Arc::new(UnavailableRtcBackend),
+        clock,
+    ));
+    let cancel = CancellationToken::new();
+    let handle = spawn_engine_daemon(
+        DaemonConfig::new(paths.clone()).unwrap(),
+        engine,
+        store.clone(),
+        cancel.clone(),
+    )
+    .await;
+    let mut client = ready_client(&paths).await;
+    let mismatch = client
+        .call(IpcRequest::Login {
+            user: bob.to_owned(),
+            homeserver: None,
+            passphrase: None,
+            strict_isolation: false,
+            device_name: None,
+        })
+        .await
+        .expect_err("persisted binding must be enforced while locked");
+    assert_eq!(mismatch.code, "ACCOUNT_MISMATCH");
+    assert_eq!(mismatch.exit_code(), 2);
+    assert!(backend.state.lock().unwrap().start_requests.is_empty());
+    assert_eq!(store.load_approvals().unwrap().approved_devices.len(), 1);
+    cancel.cancel();
+    let report = handle.await.unwrap().unwrap();
+    assert_eq!(report.remaining_tasks, 0);
+    let _ = env;
 }

@@ -636,6 +636,17 @@ impl StateStore for ControlledStore {
         self.inner.save_device_trust(trust)
     }
 
+    fn load_account_binding(&self) -> Result<Option<mxcat_runtime::AccountBinding>, StoreError> {
+        self.inner.load_account_binding()
+    }
+
+    fn save_account_binding(
+        &self,
+        binding: &mxcat_runtime::AccountBinding,
+    ) -> Result<(), StoreError> {
+        self.inner.save_account_binding(binding)
+    }
+
     fn load_restored(&self) -> Result<RestoredState, StoreError> {
         self.inner.load_restored()
     }

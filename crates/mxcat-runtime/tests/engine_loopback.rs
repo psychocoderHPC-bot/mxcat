@@ -4440,3 +4440,338 @@ async fn reserve_send_failure_cleans_attempt_and_allows_same_name_retry() {
     drop(target_listener);
     setup.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sas_mismatch_tears_down_active_session_and_removes_approval() {
+    let setup = PairSetup::new(true).await;
+    let mut listener_client = setup.listener_client().await;
+    let mut connector_client = setup.connector_client().await;
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let target_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = target_listener.accept().await else {
+                break;
+            };
+            let mut buffer = [0u8; 1024];
+            while let Ok(count) = stream.read(&mut buffer).await {
+                if count == 0 {
+                    break;
+                }
+                let _ = stream.write_all(&buffer[..count]).await;
+            }
+        }
+    });
+    let (connect_job, local_addr) = establish_session(
+        &mut listener_client,
+        &mut connector_client,
+        target_addr.port(),
+        100,
+        500,
+    )
+    .await;
+    let mut app = tokio::net::TcpStream::connect(local_addr).await.unwrap();
+    app.write_all(b"held-open").await.unwrap();
+    let mut hello = [0u8; 9];
+    app.read_exact(&mut hello).await.unwrap();
+    assert_eq!(&hello, b"held-open");
+
+    setup.hub.script_verification_polls(
+        "CONNECTOR1",
+        vec![mxcat_runtime::VerificationStatus::Prompt(
+            sample_sas_prompt(),
+        )],
+    );
+    listener_client
+        .call(IpcRequest::Verify {
+            device: "CONNECTOR1".into(),
+        })
+        .await
+        .expect("verification start");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match listener_client
+            .call(IpcRequest::VerifyPoll {
+                device: "CONNECTOR1".into(),
+                include_symbols: false,
+            })
+            .await
+        {
+            Ok(IpcResult::VerifyPromptReady { .. }) => break,
+            Ok(IpcResult::VerifyWaiting { .. }) => {}
+            Ok(other) => panic!("unexpected verification poll: {other:?}"),
+            Err(error) => panic!("verification poll failed: {error:?}"),
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for SAS prompt"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mismatch = listener_client
+        .call(IpcRequest::VerifyRespond {
+            device: "CONNECTOR1".into(),
+            confirm: false,
+        })
+        .await
+        .expect_err("SAS mismatch must fail");
+    assert_eq!(mismatch.code, "VERIFICATION_MISMATCH");
+    assert_eq!(mismatch.exit_code(), 10);
+
+    let mut trailing = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), app.read_to_end(&mut trailing))
+        .await
+        .expect("SAS mismatch must close the active local socket")
+        .unwrap();
+    assert!(trailing.is_empty());
+    let error =
+        wait_for_job_ended(&mut connector_client, &connect_job, Duration::from_secs(3)).await;
+    assert!(
+        error.is_some(),
+        "SAS mismatch must end the active connector job"
+    );
+
+    let store = setup.env.store(&setup.listener_paths);
+    let approvals = store.load_approvals().unwrap();
+    assert!(
+        approvals
+            .approved_devices
+            .iter()
+            .all(|device| device.device_id != "CONNECTOR1")
+    );
+    let trust = store.load_device_trust().unwrap();
+    let record = trust.get("CONNECTOR1").expect("persisted trust reset");
+    assert!(record.verification_reset);
+    assert!(!record.verified);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let synced = setup
+            .hub
+            .approvals_synced_to("LISTENER1")
+            .is_some_and(|approvals| {
+                approvals
+                    .approved_devices
+                    .iter()
+                    .all(|device| device.device_id != "CONNECTOR1")
+            });
+        if synced {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "SAS failure approval removal must sync to the backend"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let devices = listener_client.call(IpcRequest::Devices).await.unwrap();
+    match devices {
+        IpcResult::Devices { devices } => {
+            let peer = devices
+                .iter()
+                .find(|device| device.device_id == "CONNECTOR1")
+                .expect("peer listed");
+            assert!(!peer.approved, "failed SAS must not preserve approval");
+        }
+        other => panic!("expected devices, got {other:?}"),
+    }
+    target_task.abort();
+    setup.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revoke_approver_removes_derived_grants_and_active_sessions_without_sync() {
+    let env = EngineEnv::new("loopback-revoke-approver");
+    let hub = LoopbackHub::new();
+    let listener_key = "curve-key-LISTENER1";
+    let connector_key = "curve-key-CONNECTOR1";
+    let admin_key = "curve-key-ADMIN1";
+    hub.add_device(
+        "@alice:example.org",
+        "LISTENER1",
+        listener_key,
+        Some("work"),
+        true,
+    );
+    hub.add_device(
+        "@alice:example.org",
+        "CONNECTOR1",
+        connector_key,
+        Some("home"),
+        true,
+    );
+    hub.add_device(
+        "@alice:example.org",
+        "ADMIN1",
+        admin_key,
+        Some("admin"),
+        true,
+    );
+    let listener_fp = key_fingerprint(listener_key);
+    let connector_fp = key_fingerprint(connector_key);
+    let admin_fp = key_fingerprint(admin_key);
+    let listener_paths = env.paths("listener");
+    let connector_paths = env.paths("connector");
+    {
+        let store = env.store(&listener_paths);
+        store
+            .save_credentials(&credentials_for("@alice:example.org", "LISTENER1"))
+            .unwrap();
+        store
+            .save_approvals(&mxcat_runtime::ApprovalState {
+                schema_version: 1,
+                approved_devices: vec![
+                    mxcat_runtime::ApprovedDevice {
+                        device_id: "ADMIN1".into(),
+                        key_fingerprint: admin_fp.clone(),
+                        delegated_by: None,
+                        approved_at_ms: 10,
+                    },
+                    mxcat_runtime::ApprovedDevice {
+                        device_id: "CONNECTOR1".into(),
+                        key_fingerprint: connector_fp.clone(),
+                        delegated_by: Some("ADMIN1".into()),
+                        approved_at_ms: 11,
+                    },
+                ],
+                approvers: vec![mxcat_runtime::ApproverRecord {
+                    device_id: "ADMIN1".into(),
+                    key_fingerprint: admin_fp.clone(),
+                    granted_at_ms: 10,
+                }],
+            })
+            .unwrap();
+    }
+    {
+        let store = env.store(&connector_paths);
+        store
+            .save_credentials(&credentials_for("@alice:example.org", "CONNECTOR1"))
+            .unwrap();
+        store
+            .save_approvals(&approvals_for(&[("LISTENER1", &listener_fp)]))
+            .unwrap();
+    }
+    let listener_engine = Arc::new(RuntimeEngine::with_backends(
+        LoopbackBackend::new(
+            hub.clone(),
+            loopback_identity("@alice:example.org", "LISTENER1", listener_key),
+        ),
+        LoopbackRtcBackend::new(hub.clone(), "LISTENER1"),
+    ));
+    let connector_engine = Arc::new(RuntimeEngine::with_backends(
+        LoopbackBackend::new(
+            hub.clone(),
+            loopback_identity("@alice:example.org", "CONNECTOR1", connector_key),
+        ),
+        LoopbackRtcBackend::new(hub.clone(), "CONNECTOR1"),
+    ));
+    let listener_cancel = CancellationToken::new();
+    let connector_cancel = CancellationToken::new();
+    let listener_handle = spawn_engine_daemon(
+        DaemonConfig::new(listener_paths.clone()).unwrap(),
+        listener_engine,
+        env.store(&listener_paths),
+        listener_cancel.clone(),
+    )
+    .await;
+    let connector_handle = spawn_engine_daemon(
+        DaemonConfig::new(connector_paths.clone()).unwrap(),
+        connector_engine,
+        env.store(&connector_paths),
+        connector_cancel.clone(),
+    )
+    .await;
+    let mut listener_client = ready_client(&listener_paths).await;
+    let mut connector_client = ready_client(&connector_paths).await;
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let target_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = target_listener.accept().await else {
+                break;
+            };
+            let mut buffer = [0u8; 1024];
+            while let Ok(count) = stream.read(&mut buffer).await {
+                if count == 0 {
+                    break;
+                }
+                let _ = stream.write_all(&buffer[..count]).await;
+            }
+        }
+    });
+    let (connect_job, local_addr) = establish_session(
+        &mut listener_client,
+        &mut connector_client,
+        target_addr.port(),
+        100,
+        500,
+    )
+    .await;
+    let mut app = tokio::net::TcpStream::connect(local_addr).await.unwrap();
+    app.write_all(b"held-open").await.unwrap();
+    let mut hello = [0u8; 9];
+    app.read_exact(&mut hello).await.unwrap();
+    assert_eq!(&hello, b"held-open");
+
+    let revoked = listener_client
+        .call(IpcRequest::Revoke {
+            device: "ADMIN1".into(),
+        })
+        .await
+        .expect("revoke approver");
+    assert!(matches!(revoked, IpcResult::Revoked { .. }));
+    let store = env.store(&listener_paths);
+    let approvals = store.load_approvals().unwrap();
+    assert!(
+        approvals
+            .approvers
+            .iter()
+            .all(|approver| approver.device_id != "ADMIN1"),
+        "revoking an approver must remove approver authority"
+    );
+    assert!(
+        approvals
+            .approved_devices
+            .iter()
+            .all(|device| device.device_id != "ADMIN1"
+                && device.delegated_by.as_deref() != Some("ADMIN1")),
+        "revoking an approver must remove derived grants immediately"
+    );
+    let mut trailing = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), app.read_to_end(&mut trailing))
+        .await
+        .expect("derived revocation must close the active local socket")
+        .unwrap();
+    assert!(trailing.is_empty());
+    let error =
+        wait_for_job_ended(&mut connector_client, &connect_job, Duration::from_secs(3)).await;
+    assert!(
+        error.is_some(),
+        "derived revocation must end the active connector job"
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let synced =
+            hub.approvals_synced_to("LISTENER1")
+                .is_some_and(|approvals| {
+                    approvals.approved_devices.iter().all(|device| {
+                        device.device_id != "CONNECTOR1" && device.device_id != "ADMIN1"
+                    }) && approvals.approvers.is_empty()
+                });
+        if synced {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "revoking an approver must sync sanitized approvals"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    target_task.abort();
+    listener_cancel.cancel();
+    connector_cancel.cancel();
+    let listener_report = listener_handle.await.unwrap().unwrap();
+    let connector_report = connector_handle.await.unwrap().unwrap();
+    assert_eq!(listener_report.remaining_tasks, 0);
+    assert_eq!(connector_report.remaining_tasks, 0);
+    let _ = env;
+}
