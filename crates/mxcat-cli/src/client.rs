@@ -14,6 +14,7 @@ use std::os::fd::AsFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mxcat_core::ExitStatus;
@@ -166,13 +167,42 @@ fn attached_option(option: &str, value: &std::ffi::OsStr) -> OsString {
 
 /// Wait on a spawned daemon child in a detached thread so it is reaped if it
 /// exits while the foreground CLI is still alive. The returned handle is
-/// primarily useful for tests; production callers discard it.
+/// primarily useful for tests; production callers discard it. On thread
+/// creation failure the child is handed back so the caller can terminate and
+/// reap it.
 fn spawn_child_reaper(
-    mut child: Child,
-) -> io::Result<std::thread::JoinHandle<io::Result<std::process::ExitStatus>>> {
-    std::thread::Builder::new()
+    child: Child,
+) -> Result<std::thread::JoinHandle<io::Result<std::process::ExitStatus>>, (io::Error, Child)> {
+    let slot = Arc::new(Mutex::new(Some(child)));
+    let thread_slot = Arc::clone(&slot);
+    let spawned = std::thread::Builder::new()
         .name("mxcat-daemon-reaper".to_owned())
-        .spawn(move || child.wait())
+        .spawn(move || {
+            let mut guard = thread_slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut child = guard
+                .take()
+                .expect("daemon child slot must be populated before reaper starts");
+            child.wait()
+        });
+    match spawned {
+        Ok(handle) => Ok(handle),
+        Err(error) => {
+            let child = slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+                .expect("reaper spawn failure must leave child in slot");
+            Err((error, child))
+        }
+    }
+}
+
+/// Kill and wait for a child that cannot be handed to a reaper thread.
+fn terminate_and_reap_child(mut child: Child) -> io::Result<std::process::ExitStatus> {
+    let _ = child.kill();
+    child.wait()
 }
 
 fn spawn_daemon_process(options: &DaemonSpawnOptions) -> Result<(), DaemonError> {
@@ -193,8 +223,15 @@ fn spawn_daemon_process(options: &DaemonSpawnOptions) -> Result<(), DaemonError>
             error.kind()
         ))
     })?;
-    let _ = spawn_child_reaper(child);
-    Ok(())
+    match spawn_child_reaper(child) {
+        Ok(_) => Ok(()),
+        Err((error, child)) => {
+            let _ = terminate_and_reap_child(child);
+            Err(DaemonError::Io(format!(
+                "failed to start daemon reaper thread: {error}"
+            )))
+        }
+    }
 }
 
 /// Connect to the profile daemon or auto-start it from the current executable.
@@ -728,6 +765,12 @@ mod tests {
         expected_log.push(&log_file);
         assert!(args.contains(&expected_config), "args: {args:?}");
         assert!(args.contains(&expected_log), "args: {args:?}");
+
+        let argv = std::iter::once(OsString::from("mxcat")).chain(args);
+        let invocation =
+            crate::cli::parse_invocation_from(argv).expect("non-UTF-8 argv must parse");
+        assert_eq!(invocation.config, Some(PathBuf::from(config)));
+        assert_eq!(invocation.log.log_file, Some(PathBuf::from(log_file)));
     }
 
     #[test]
@@ -742,5 +785,18 @@ mod tests {
             .expect("join reaper thread")
             .expect("wait child");
         assert_eq!(status.code(), Some(7));
+    }
+
+    #[test]
+    fn failed_reaper_cleanup_kills_and_reaps_child() {
+        let child = Command::new("sh")
+            .args(["-c", "sleep 30"])
+            .spawn()
+            .expect("spawn long-lived child");
+        let status = terminate_and_reap_child(child).expect("kill and wait child");
+        assert!(
+            !status.success(),
+            "child should have been killed: {status:?}"
+        );
     }
 }
