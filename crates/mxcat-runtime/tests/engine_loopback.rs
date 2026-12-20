@@ -4400,3 +4400,43 @@ async fn lan_warning_must_be_acknowledged_before_connector_binds_and_accepts() {
     drop(target_listener);
     setup.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reserve_send_failure_cleans_attempt_and_allows_same_name_retry() {
+    let setup = PairSetup::new(true).await;
+    let mut listener_client = setup.listener_client().await;
+    let mut connector_client = setup.connector_client().await;
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    start_listen(&mut listener_client, target_addr.port(), 100, 500).await;
+    let _ = wait_for_job_state(&mut listener_client, "listening").await;
+
+    setup.hub.fail_protocol_once("CONNECTOR1", "reserve");
+    let error = connect_ended(&mut connector_client, 1_000, Duration::from_secs(4)).await;
+    assert_eq!(error.code, "NETWORK_FAILURE");
+    assert!(
+        status_jobs(&mut connector_client).await.is_empty(),
+        "failed reserve must remove the connector job"
+    );
+
+    // The failed attempt must not poison the core service-name binding.
+    let outcome =
+        connect_job_with_bind_retry(&mut connector_client, Duration::from_secs(30), |bind| {
+            connect_request("foo", bind, 1_000, 300)
+        })
+        .await;
+    match outcome {
+        ConnectAttemptOutcome::Ready { job, peer, .. } => {
+            assert!(!job.is_empty());
+            assert_eq!(peer.as_deref(), Some("LISTENER1"));
+        }
+        ConnectAttemptOutcome::Ended { job, status, error } => panic!(
+            "retry with the same service name failed: job {job} status {status} error {error:?}"
+        ),
+    }
+
+    stop_named_job(&mut connector_client).await;
+    stop_named_job(&mut listener_client).await;
+    drop(target_listener);
+    setup.shutdown().await;
+}

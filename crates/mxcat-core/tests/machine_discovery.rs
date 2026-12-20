@@ -1877,3 +1877,196 @@ fn list_discovery_and_query_hooks_do_not_create_sessions() {
     }
     assert_eq!(bounded.len(), MAX_DISCOVERY_OFFERS);
 }
+
+#[test]
+fn fresh_machines_seed_distinct_generations_and_reject_old_instance_events() {
+    let mut first = SessionMachine::with_seeds([0x11; 16], gen_id(0x1001));
+    let mut second = SessionMachine::with_seeds([0x22; 16], gen_id(0x2002));
+    let first_generation = listen_service(&mut first, listen("foo"));
+    let second_generation = listen_service(&mut second, listen("foo"));
+    assert_eq!(first_generation, gen_id(0x1001));
+    assert_eq!(second_generation, gen_id(0x2002));
+    assert_ne!(first_generation, second_generation);
+
+    let owner = peer("OWNER-A");
+    let offer = second.step(
+        Tick::ZERO,
+        Input::Event(Event::Offer {
+            service: name("foo"),
+            request_id: request(1),
+            generation: first_generation,
+            peer: owner.clone(),
+        }),
+    );
+    assert!(
+        offer
+            .iter()
+            .all(|effect| !matches!(effect, Effect::SendOffer { .. }))
+    );
+    assert!(matches!(
+        offer.as_slice(),
+        [Effect::Error {
+            code: ErrorCode::InvalidSpec,
+            ..
+        }]
+    ));
+
+    let reserve = second.step(
+        Tick::ZERO,
+        Input::Event(Event::Reserve {
+            service: name("foo"),
+            request_id: request(2),
+            generation: first_generation,
+            peer: owner,
+        }),
+    );
+    assert!(
+        reserve
+            .iter()
+            .all(|effect| !matches!(effect, Effect::SendGrant { .. }))
+    );
+    assert!(matches!(
+        reserve.as_slice(),
+        [Effect::Error {
+            code: ErrorCode::InvalidSpec,
+            ..
+        }]
+    ));
+    assert_eq!(
+        second
+            .service(&name("foo"))
+            .expect("second service")
+            .generation(),
+        second_generation
+    );
+}
+
+#[test]
+fn reservation_reply_deadline_fails_no_response_and_frees_service_name() {
+    let mut machine = SessionMachine::new();
+    let clock = ManualClock::new(MonotonicMs::ZERO);
+    let (discover_request, attempt_id) = start_connect(
+        &mut machine,
+        Tick::ZERO,
+        connect_with("foo", None, ms(3_000), ms(150_000)),
+    );
+    let owner = peer("OWNER-A");
+    machine.step(
+        tick_at(&clock, 1_000),
+        Input::Event(Event::DiscoveryOffer {
+            offer: simple_offer("foo", discover_request, gen_id(1), owner, true),
+        }),
+    );
+    let effects = machine.step(tick_at(&clock, 3_000), Input::Timer(TimerTick::Tick));
+    let (reserve_request, _, _, _, _, _) = reserve_call(&effects);
+    let attempt = machine.attempt(&attempt_id).expect("attempt");
+    assert!(matches!(
+        attempt.phase(),
+        ConnectPhase::Reserving {
+            request_id,
+            deadline,
+            ..
+        } if *request_id == reserve_request && *deadline == Tick::from_millis(6_000)
+    ));
+    assert!(!machine.has_overdue_timers(Tick::from_millis(5_999)));
+    let early = machine.step(tick_at(&clock, 5_999), Input::Timer(TimerTick::Tick));
+    assert!(
+        early
+            .iter()
+            .all(|effect| !matches!(effect, Effect::ConnectFailed { .. }))
+    );
+    assert!(machine.has_overdue_timers(Tick::from_millis(6_000)));
+    let effects = machine.step(tick_at(&clock, 6_000), Input::Timer(TimerTick::Tick));
+    let (code, devices, request_id) = connect_failed(&effects);
+    assert_eq!(code, ErrorCode::NoResponse);
+    assert_eq!(devices, vec![device("OWNER-A")]);
+    assert_eq!(request_id, reserve_request);
+    assert!(machine.attempts().is_empty());
+
+    start_connect(
+        &mut machine,
+        Tick::from_millis(6_001),
+        connect_with("foo", None, ms(3_000), ms(150_000)),
+    );
+    assert_eq!(machine.attempts().len(), 1);
+}
+
+#[test]
+fn stale_instance_rediscovery_respects_wait_zero_and_wait_deadline() {
+    let mut no_wait = SessionMachine::new();
+    let clock = ManualClock::new(MonotonicMs::ZERO);
+    let (discover_request, _) = start_connect(
+        &mut no_wait,
+        Tick::ZERO,
+        connect_with("foo", None, ms(3_000), ms(0)),
+    );
+    let owner = peer("OWNER-A");
+    no_wait.step(
+        tick_at(&clock, 1_000),
+        Input::Event(Event::DiscoveryOffer {
+            offer: simple_offer("foo", discover_request, gen_id(1), owner.clone(), true),
+        }),
+    );
+    let effects = no_wait.step(tick_at(&clock, 3_000), Input::Timer(TimerTick::Tick));
+    let (reserve_request, _, _, _, _, _) = reserve_call(&effects);
+    let effects = no_wait.step(
+        tick_at(&clock, 3_100),
+        Input::Event(Event::ReserveRefused {
+            service: name("foo"),
+            request_id: reserve_request,
+            generation: gen_id(2),
+            peer: owner.clone(),
+            reason: ReserveRefusal::StaleInstance,
+            retry_after: None,
+        }),
+    );
+    assert!(
+        effects
+            .iter()
+            .all(|effect| !matches!(effect, Effect::SendDiscover { .. }))
+    );
+    let (code, devices, _) = connect_failed(&effects);
+    assert_eq!(code, ErrorCode::NegotiationFailed);
+    assert_eq!(devices, vec![device("OWNER-A")]);
+    assert!(no_wait.attempts().is_empty());
+
+    let mut bounded = SessionMachine::new();
+    let clock = ManualClock::new(MonotonicMs::ZERO);
+    let (discover_request, attempt_id) = start_connect(
+        &mut bounded,
+        Tick::ZERO,
+        connect_with("foo", None, ms(3_000), ms(4_000)),
+    );
+    bounded.step(
+        tick_at(&clock, 1_000),
+        Input::Event(Event::DiscoveryOffer {
+            offer: simple_offer("foo", discover_request, gen_id(1), owner.clone(), true),
+        }),
+    );
+    let effects = bounded.step(tick_at(&clock, 3_000), Input::Timer(TimerTick::Tick));
+    let (reserve_request, _, _, _, _, _) = reserve_call(&effects);
+    let effects = bounded.step(
+        tick_at(&clock, 3_100),
+        Input::Event(Event::ReserveRefused {
+            service: name("foo"),
+            request_id: reserve_request,
+            generation: gen_id(2),
+            peer: owner,
+            reason: ReserveRefusal::StaleInstance,
+            retry_after: None,
+        }),
+    );
+    let (rediscover_request, pinned) = send_discover(&effects);
+    assert_eq!(pinned, Some(device("OWNER-A")));
+    assert!(matches!(
+        bounded.attempt(&attempt_id).expect("attempt").phase(),
+        ConnectPhase::Discovering {
+            request_id,
+            deadline,
+            ..
+        } if *request_id == rediscover_request && *deadline == Tick::from_millis(4_000)
+    ));
+    let effects = bounded.step(tick_at(&clock, 4_000), Input::Timer(TimerTick::Tick));
+    assert_eq!(connect_failed(&effects).0, ErrorCode::NoResponse);
+    assert!(bounded.attempts().is_empty());
+}
