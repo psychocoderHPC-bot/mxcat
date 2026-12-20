@@ -11,11 +11,13 @@ use crate::envelope::Envelope;
 use crate::error::{LocalError, LocalResult};
 use crate::frame::{decode_envelope, encode_envelope, read_frame, write_frame};
 use crate::identity::VerifiedPeer;
+use crate::tls::export_channel_binding;
 
 /// One mutually authenticated TLS signaling stream.
 pub struct SignalChannel {
     stream: TlsStream<TcpStream>,
     peer: VerifiedPeer,
+    channel_binding: [u8; 32],
 }
 
 impl std::fmt::Debug for SignalChannel {
@@ -27,14 +29,24 @@ impl std::fmt::Debug for SignalChannel {
 }
 
 impl SignalChannel {
-    /// Wrap an authenticated TLS stream.
-    pub fn new(stream: TlsStream<TcpStream>, peer: VerifiedPeer) -> Self {
-        Self { stream, peer }
+    /// Wrap an authenticated TLS stream and derive its TLS exporter channel binding.
+    pub fn new(stream: TlsStream<TcpStream>, peer: VerifiedPeer) -> LocalResult<Self> {
+        let channel_binding = export_channel_binding(&stream)?;
+        Ok(Self {
+            stream,
+            peer,
+            channel_binding,
+        })
     }
 
     /// Verified peer certificate principal.
     pub fn peer(&self) -> &VerifiedPeer {
         &self.peer
+    }
+
+    /// Per-connection TLS exporter channel binding bytes.
+    pub fn channel_binding(&self) -> &[u8; 32] {
+        &self.channel_binding
     }
 
     /// Send one validated envelope as a bounded JSON frame.

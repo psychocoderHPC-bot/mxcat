@@ -214,6 +214,21 @@ fn envelope_kind_role_and_binding_validation() {
     let grant = base_grant(svc.clone());
     grant.validate().unwrap();
     grant.validate_for_role(EnvelopeRole::Listener).unwrap();
+    let grant_json = serde_json::to_string(&grant).unwrap();
+    assert!(grant_json.contains("\"auth_method\":\"local-mtls-v1\""));
+    assert!(!grant_json.contains("certificate-v1"));
+    for foreign in ["certificate-v1", "device-v1", "totp-v1", "local-mtls-v2"] {
+        let mutated = grant_json.replace("local-mtls-v1", foreign);
+        assert!(
+            decode_envelope(mutated.as_bytes()).is_err(),
+            "grant must reject {foreign}"
+        );
+        assert!(
+            serde_json::from_str::<mxcat_local::LocalAuthMethod>(&format!("\"{foreign}\""))
+                .is_err(),
+            "auth method parse must reject {foreign}"
+        );
+    }
 
     let mut close = Envelope::new(EnvelopeKind::Close, svc.clone()).unwrap();
     close.session = Some(fresh_session_id().unwrap());

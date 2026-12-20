@@ -651,7 +651,9 @@ async fn handle_connection(
     if shared.is_revoked(peer.fingerprint) {
         return;
     }
-    let mut channel = SignalChannel::new(stream, peer.clone());
+    let Ok(mut channel) = SignalChannel::new(stream, peer.clone()) else {
+        return;
+    };
     let mut shutdown_rx = shared.shutdown_tx.subscribe();
     if *shutdown_rx.borrow() {
         close_pre_grant(&mut channel).await;
@@ -1033,6 +1035,11 @@ impl Session {
     /// Verified peer public-key fingerprint.
     pub fn peer_fingerprint(&self) -> Fingerprint {
         self.peer.fingerprint
+    }
+
+    /// Per-connection TLS exporter channel binding bytes.
+    pub fn channel_binding(&self) -> &[u8; 32] {
+        self.channel.channel_binding()
     }
 
     /// Exact service name.
@@ -1481,7 +1488,8 @@ impl DirectClient {
     ) -> LocalResult<(SignalChannel, VerifiedPeer)> {
         let (stream, verified) =
             connect_tls(&self.connector, &self.server_name, &self.expected_name, tcp).await?;
-        Ok((SignalChannel::new(stream, verified.clone()), verified))
+        let channel = SignalChannel::new(stream, verified.clone())?;
+        Ok((channel, verified))
     }
 
     async fn connect_channel_once(

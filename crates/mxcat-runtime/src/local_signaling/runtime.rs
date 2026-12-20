@@ -32,7 +32,6 @@ use mxcat_tcp::{
     ListenerTargetPin, OsInterfaceLookup, OsTargetResolver, PinnedTarget, SessionConfig,
     SessionExpiry, StreamConfig, TargetPinConfig, bind_tcp_listener, prepare_bind,
 };
-use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -51,8 +50,6 @@ use crate::engine::rtc::{
     SharedRtcBackend, StreamByteStats, WebrtcBackend,
 };
 use crate::ipc::{DiscoveryOffer as IpcDiscoveryOffer, IpcError, IpcResult, ObservedCandidateInfo};
-
-const LOCAL_CHANNEL_DOMAIN: &[u8] = b"mxcat-local-channel-binding-v1\0";
 
 #[derive(Clone)]
 struct StatusReporter {
@@ -282,25 +279,6 @@ fn local_authorizer(policy: &LocalListenerPolicy) -> Result<LocalAuthorizer, Eng
     LocalAuthorizer::new(policy.clone()).map_err(EngineError::Core)
 }
 
-fn channel_binding(
-    fingerprint: &mxcat_local::Fingerprint,
-    service: &str,
-    session_id: &mxcat_protocol::SessionId,
-    instance: &mxcat_protocol::InstanceId,
-    role: LocalRole,
-) -> core::ChannelBinding {
-    let mut hasher = Sha256::new();
-    hasher.update(LOCAL_CHANNEL_DOMAIN);
-    hasher.update(mxcat_core::SIGNALING_ALPN.as_bytes());
-    hasher.update(fingerprint.to_hex().as_bytes());
-    hasher.update(service.as_bytes());
-    hasher.update(session_id.as_str().as_bytes());
-    hasher.update(instance.as_str().as_bytes());
-    hasher.update(role.as_str().as_bytes());
-    let digest: [u8; 32] = hasher.finalize().into();
-    core::ChannelBinding::from_bytes(digest)
-}
-
 fn verified_certificate(
     session: &Session,
     expected: &ExpectedPeerNames,
@@ -309,13 +287,7 @@ fn verified_certificate(
     let peer = session.peer();
     let fingerprint =
         core::CertificateFingerprint::new(&peer.fingerprint.to_hex()).map_err(EngineError::Core)?;
-    let binding = channel_binding(
-        &peer.fingerprint,
-        session.service().as_str(),
-        session.session_id(),
-        session.instance_id(),
-        local_role,
-    );
+    let binding = core::ChannelBinding::from_bytes(*session.channel_binding());
     let proof = LocalChannelProof::new(mxcat_core::SIGNALING_ALPN, fingerprint.clone(), binding)
         .map_err(EngineError::Core)?;
     let evidence = LocalCertificateEvidence::new(
@@ -857,7 +829,12 @@ async fn run_discover_only_listener(
                         });
                         return;
                     };
-                    let mut channel = mxcat_local::SignalChannel::new(tls, peer);
+                    let Ok(mut channel) = mxcat_local::SignalChannel::new(tls, peer) else {
+                        task_status.update(|state| {
+                            state.denied = state.denied.saturating_add(1);
+                        });
+                        return;
+                    };
                     let mut seen = std::collections::HashSet::new();
                     let mut idle_deadline = tokio::time::Instant::now() + idle_timeout;
                     loop {

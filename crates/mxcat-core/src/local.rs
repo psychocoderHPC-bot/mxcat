@@ -49,7 +49,7 @@ pub const MAX_LOCAL_CERTIFICATE_DNS_NAMES: usize = 16;
 pub const LOCAL_SHA256_HEX_LEN: usize = 64;
 
 /// Local peer role determining the required TLS certificate usage.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum LocalRole {
     /// Listener side; presents `serverAuth`, verifies connector `clientAuth`.
     Listener,
@@ -483,7 +483,7 @@ impl fmt::Debug for ChannelBinding {
 
 /// Proof that one authenticated TLS stream used the expected ALPN and bound a
 /// certificate public-key fingerprint to its channel binding.
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct LocalChannelProof {
     alpn: String,
     certificate_fingerprint: CertificateFingerprint,
@@ -721,7 +721,10 @@ impl VerifiedCertificate {
 
 impl PartialEq for VerifiedCertificate {
     fn eq(&self, other: &Self) -> bool {
-        self.peer_name == other.peer_name && self.fingerprint == other.fingerprint
+        self.peer_name == other.peer_name
+            && self.fingerprint == other.fingerprint
+            && self.peer_role == other.peer_role
+            && self.proof == other.proof
     }
 }
 
@@ -731,6 +734,8 @@ impl std::hash::Hash for VerifiedCertificate {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.peer_name.hash(state);
         self.fingerprint.hash(state);
+        self.peer_role.hash(state);
+        self.proof.hash(state);
     }
 }
 
@@ -742,7 +747,18 @@ impl PartialOrd for VerifiedCertificate {
 
 impl Ord for VerifiedCertificate {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        (&self.peer_name, &self.fingerprint).cmp(&(&other.peer_name, &other.fingerprint))
+        (
+            &self.peer_name,
+            &self.fingerprint,
+            self.peer_role,
+            &self.proof,
+        )
+            .cmp(&(
+                &other.peer_name,
+                &other.fingerprint,
+                other.peer_role,
+                &other.proof,
+            ))
     }
 }
 
@@ -1122,6 +1138,7 @@ struct IssuedLocalSession {
 pub struct LocalAuthorizer {
     policy: LocalListenerPolicy,
     issued: BTreeMap<SessionId, IssuedLocalSession>,
+    revoked_peers: BTreeSet<LocalPeerName>,
 }
 
 impl LocalAuthorizer {
@@ -1131,6 +1148,7 @@ impl LocalAuthorizer {
         Ok(Self {
             policy,
             issued: BTreeMap::new(),
+            revoked_peers: BTreeSet::new(),
         })
     }
 
@@ -1158,8 +1176,13 @@ impl LocalAuthorizer {
         count
     }
 
-    /// Invalidate capabilities granted to one verified peer name.
+    /// Revoke one verified peer name and invalidate its live capabilities.
+    ///
+    /// A revoked name remains denied by [`Self::authorize_local`] even for
+    /// fresh session identifiers and therefore cannot be re-approved by a new
+    /// authenticated context using the same certificate name.
     pub fn revoke_peer(&mut self, peer_name: &LocalPeerName) -> usize {
+        self.revoked_peers.insert(peer_name.clone());
         let mut invalidated = 0;
         self.issued.retain(|_, issued| {
             if issued.principal.peer_name() == peer_name {
@@ -1193,7 +1216,9 @@ impl LocalAuthorizer {
             return Admission::Denied(DenialCode::DtlsNotBound);
         }
         let principal = context.principal();
-        if !self.policy.is_peer_approved(principal.peer_name()) {
+        if self.revoked_peers.contains(principal.peer_name())
+            || !self.policy.is_peer_approved(principal.peer_name())
+        {
             return Admission::Denied(DenialCode::UnapprovedPeer);
         }
         let session_id = context.session_id().clone();
@@ -1327,6 +1352,11 @@ impl LocalDiscoveryOffer {
         self.service.validate()?;
         self.request_id.validate()?;
         self.principal.validate()?;
+        if self.principal.peer_role() != LocalRole::Listener {
+            return Err(CoreError::auth_denied(
+                "local discovery offer principal is not a listener",
+            ));
+        }
         self.mode.validate()?;
         Port::new(self.port.get())?;
         Ok(())
