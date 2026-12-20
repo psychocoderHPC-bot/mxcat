@@ -81,7 +81,7 @@ pub struct Cli {
 /// Raw command-line subcommand model.
 #[derive(Debug, Clone, Subcommand)]
 pub enum ActionCommand {
-    /// Sign in to Matrix using device authorization or SSO.
+    /// Sign in to Matrix using OAuth device authorization or browser PKCE.
     Login(LoginArgs),
     /// List this account's Matrix devices and mxcat approvals.
     Devices,

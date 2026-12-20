@@ -1595,6 +1595,17 @@ fn non_utf8_paths_and_double_dash_terminator() {
     assert_eq!(config, PathBuf::from(non_utf8_config));
     assert_eq!(log_file, PathBuf::from(non_utf8_log));
 
+    // Leading-dash option values must use the attached long form; -- only
+    // terminates option parsing for positionals.
+    let attached = parse(&[
+        "--config=-leading.toml",
+        "--log-file=-leading.log",
+        "status",
+    ]);
+    assert_eq!(attached.config, Some(PathBuf::from("-leading.toml")));
+    assert_eq!(attached.log.log_file, Some(PathBuf::from("-leading.log")));
+    assert_clap_or_validation_error(&["--config", "--", "-leading.toml", "status"]);
+
     // -- terminates option parsing for the service name.
     assert_eq!(
         parse(&["listen", "-m", "-p", "4096", "--", "foo"]),

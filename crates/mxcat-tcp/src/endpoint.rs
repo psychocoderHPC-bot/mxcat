@@ -121,8 +121,14 @@ impl TcpError {
     }
 
     /// Process exit status for local reporting.
+    ///
+    /// `BIND_ADDRESS_REQUIRED` keeps its specific code but maps to the local
+    /// socket category documented for CLI and IPC consumers.
     pub const fn exit_status(&self) -> ExitStatus {
-        self.core_code().exit_status()
+        match self {
+            Self::BindAddressRequired(_) => ExitStatus::LocalSocket,
+            _ => self.core_code().exit_status(),
+        }
     }
 
     /// Convert into a core error while retaining the specific code in detail.

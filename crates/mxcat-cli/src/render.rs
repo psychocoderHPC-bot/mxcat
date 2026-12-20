@@ -117,12 +117,14 @@ pub fn approval_pending_message(
 /// and recovery action, without logging or printing secret material.
 #[must_use]
 pub fn error_event_from_ipc(error: &IpcError) -> ErrorEvent {
-    let mut event = ErrorEvent::new(&error.code, &error.message);
+    let mut event = ErrorEvent::new(&error.code, escape_control(&error.message));
     event.exit_status = error.exit_code();
-    event.recovery = error
-        .recovery
-        .clone()
-        .unwrap_or_else(|| recovery_for_error_code(&error.code).to_owned());
+    event.recovery = escape_control(
+        &error
+            .recovery
+            .clone()
+            .unwrap_or_else(|| recovery_for_error_code(&error.code).to_owned()),
+    );
     event
 }
 
@@ -153,8 +155,13 @@ pub fn render_ipc_result_with_signaling(
         } => CommandOutcome::result(
             "ping",
             format!(
-                "daemon version {server_version}, IPC protocol {protocol}, features {}",
-                supported_features.join(", ")
+                "daemon version {}, IPC protocol {protocol}, features {}",
+                escape_control(&server_version),
+                supported_features
+                    .iter()
+                    .map(|feature| escape_control(feature))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ),
         ),
         IpcResult::LoginStarted {
@@ -175,14 +182,19 @@ pub fn render_ipc_result_with_signaling(
             } else {
                 "browser_pkce"
             });
+            let user = escape_control(&user);
+            let state = escape_control(&state);
+            let method = escape_control(method);
             let mut message = if let (Some(verification_uri), Some(user_code)) =
                 (verification_uri.as_deref(), user_code.as_deref())
             {
                 let mut message = format!(
-                    "login started for {user} (method {method}, state {state}); open {verification_uri} and enter user code {user_code}"
+                    "login started for {user} (method {method}, state {state}); open {} and enter user code {}",
+                    escape_control(verification_uri),
+                    escape_control(user_code)
                 );
                 if let Some(complete) = verification_uri_complete.as_deref() {
-                    message.push_str(&format!("; complete URL {complete}"));
+                    message.push_str(&format!("; complete URL {}", escape_control(complete)));
                 }
                 if let Some(interval_ms) = interval_ms {
                     message.push_str(&format!("; poll interval {interval_ms} ms"));
@@ -193,7 +205,8 @@ pub fn render_ipc_result_with_signaling(
                 message
             } else if let Some(verification_uri) = verification_uri.as_deref() {
                 let mut message = format!(
-                    "login started for {user} (method {method}, state {state}); open {verification_uri} in a browser to complete login"
+                    "login started for {user} (method {method}, state {state}); open {} in a browser to complete login",
+                    escape_control(verification_uri)
                 );
                 if let Some(interval_ms) = interval_ms {
                     message.push_str(&format!("; poll interval {interval_ms} ms"));
@@ -208,7 +221,7 @@ pub fn render_ipc_result_with_signaling(
                 )
             };
             if let Some(homeserver) = homeserver {
-                message.push_str(&format!("; homeserver {homeserver}"));
+                message.push_str(&format!("; homeserver {}", escape_control(&homeserver)));
             }
             CommandOutcome::result("login", message)
         }
@@ -222,7 +235,9 @@ pub fn render_ipc_result_with_signaling(
         } => CommandOutcome::result(
             "login_pending",
             format!(
-                "login pending for {user} (state {state}); next_poll_at_ms {next_poll_at_ms} interval_ms {interval_ms} expires_at_ms {expires_at_ms}"
+                "login pending for {} (state {}); next_poll_at_ms {next_poll_at_ms} interval_ms {interval_ms} expires_at_ms {expires_at_ms}",
+                escape_control(&user),
+                escape_control(&state)
             ),
         ),
         IpcResult::LoginCompleted {
@@ -233,11 +248,18 @@ pub fn render_ipc_result_with_signaling(
             state,
         } => CommandOutcome::result(
             "login_completed",
-            format!("logged in {user} with device {device} at {homeserver} (state {state})"),
+            format!(
+                "logged in {} with device {} at {} (state {})",
+                escape_control(&user),
+                escape_control(&device),
+                escape_control(&homeserver),
+                escape_control(&state)
+            ),
         ),
-        IpcResult::LoginCancelled { login_id } => {
-            CommandOutcome::result("login_cancelled", format!("cancelled login {login_id}"))
-        }
+        IpcResult::LoginCancelled { login_id } => CommandOutcome::result(
+            "login_cancelled",
+            format!("cancelled login {}", escape_control(&login_id)),
+        ),
         IpcResult::Unlocked {
             user,
             device: _,
@@ -271,34 +293,46 @@ pub fn render_ipc_result_with_signaling(
             };
             CommandOutcome::result("devices", message)
         }
-        IpcResult::Trusted { device } => {
-            CommandOutcome::result("trust", format!("trusted device {device}"))
-        }
-        IpcResult::Revoked { device } => {
-            CommandOutcome::result("revoke", format!("revoked device {device}"))
-        }
+        IpcResult::Trusted { device } => CommandOutcome::result(
+            "trust",
+            format!("trusted device {}", escape_control(&device)),
+        ),
+        IpcResult::Revoked { device } => CommandOutcome::result(
+            "revoke",
+            format!("revoked device {}", escape_control(&device)),
+        ),
         IpcResult::VerifyWaiting { device, state } => CommandOutcome::result(
             "verify_waiting",
-            format!("device {device} verification state {state}"),
+            format!(
+                "device {} verification state {}",
+                escape_control(&device),
+                escape_control(&state)
+            ),
         ),
         IpcResult::VerifyPrompt { device, .. } => CommandOutcome::result(
             "verify_prompt",
             format!(
-                "SAS symbols are ready for device {device}; compare them on the controlling terminal and confirm"
+                "SAS symbols are ready for device {}; compare them on the controlling terminal and confirm",
+                escape_control(&device)
             ),
         ),
         IpcResult::VerifyPromptReady { device } => CommandOutcome::result(
             "verify_prompt",
             format!(
-                "SAS symbols are ready for device {device}; interactive confirmation on the controlling terminal is required"
+                "SAS symbols are ready for device {}; interactive confirmation on the controlling terminal is required",
+                escape_control(&device)
             ),
         ),
-        IpcResult::VerifyCompleted { device } => {
-            CommandOutcome::result("verify", format!("verified device {device}"))
-        }
+        IpcResult::VerifyCompleted { device } => CommandOutcome::result(
+            "verify",
+            format!("verified device {}", escape_control(&device)),
+        ),
         IpcResult::VerifyCancelled { device } => CommandOutcome::result(
             "verify_cancelled",
-            format!("cancelled verification for device {device}"),
+            format!(
+                "cancelled verification for device {}",
+                escape_control(&device)
+            ),
         ),
         IpcResult::Discovered { services } => {
             let message = if services.is_empty() {
@@ -310,20 +344,28 @@ pub fn render_ipc_result_with_signaling(
                         let principal = match (&offer.principal_kind, &offer.principal_fingerprint)
                         {
                             (Some(kind), Some(fingerprint)) => format!(
-                                " principal_kind={kind} principal_fingerprint={fingerprint}"
+                                " principal_kind={} principal_fingerprint={}",
+                                escape_control(kind),
+                                escape_control(fingerprint)
                             ),
-                            (Some(kind), None) => format!(" principal_kind={kind}"),
+                            (Some(kind), None) => {
+                                format!(" principal_kind={}", escape_control(kind))
+                            }
                             (None, Some(fingerprint)) => {
-                                format!(" principal_fingerprint={fingerprint}")
+                                format!(" principal_fingerprint={}", escape_control(fingerprint))
                             }
                             (None, None) => String::new(),
                         };
                         let mut line = format!(
                             "{} availability={} device={} port={} mode={}{principal}",
-                            offer.service, offer.availability, offer.device, offer.port, offer.mode,
+                            escape_control(&offer.service),
+                            escape_control(&offer.availability),
+                            escape_control(&offer.device),
+                            offer.port,
+                            escape_control(&offer.mode),
                         );
                         if let Some(backend) = local_backend {
-                            line.push_str(&format!(" backend={backend}"));
+                            line.push_str(&format!(" backend={}", escape_control(backend)));
                             if offer.principal_kind.is_none() {
                                 line.push_str(" principal_kind=local");
                             }
@@ -344,10 +386,18 @@ pub fn render_ipc_result_with_signaling(
             }
         }
         IpcResult::JobAccepted { job, name, role } => {
-            let mut message = format!("accepted job {job} name {name} role {role}");
+            let mut message = format!(
+                "accepted job {} name {} role {}",
+                escape_control(&job),
+                escape_control(&name),
+                escape_control(&role)
+            );
             let event = match local_backend {
                 Some(backend) => {
-                    message.push_str(&format!(" backend={backend} principal_kind=local"));
+                    message.push_str(&format!(
+                        " backend={} principal_kind=local",
+                        escape_control(backend)
+                    ));
                     ResultEvent::new("job", message).with_local(backend, "local")
                 }
                 None => ResultEvent::new("job", message),
@@ -392,7 +442,9 @@ pub fn render_ipc_result_with_signaling(
                 trailing_error: None,
             }
         }
-        IpcResult::Stopped { job } => CommandOutcome::result("stop", format!("stopped job {job}")),
+        IpcResult::Stopped { job } => {
+            CommandOutcome::result("stop", format!("stopped job {}", escape_control(&job)))
+        }
         IpcResult::DaemonInfo {
             pid,
             profile,
@@ -403,8 +455,13 @@ pub fn render_ipc_result_with_signaling(
         } => CommandOutcome::result(
             "daemon",
             format!(
-                "pid {pid} profile {profile} protocol {protocol} active_jobs {active_jobs} idle_exit_ms {idle_exit_ms} features {}",
-                supported_features.join(", ")
+                "pid {pid} profile {} protocol {protocol} active_jobs {active_jobs} idle_exit_ms {idle_exit_ms} features {}",
+                escape_control(&profile),
+                supported_features
+                    .iter()
+                    .map(|feature| escape_control(feature))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ),
         ),
         IpcResult::LoggedOut {
@@ -424,10 +481,10 @@ pub fn render_ipc_result_with_signaling(
             isolation_mode,
             token_mode,
         } => {
-            let failed: Vec<&str> = checks
+            let failed: Vec<String> = checks
                 .iter()
                 .filter(|check| !check.ok)
-                .map(|check| check.name.as_str())
+                .map(|check| escape_control(&check.name))
                 .collect();
             let mut lines: Vec<String> = checks
                 .iter()
@@ -435,31 +492,31 @@ pub fn render_ipc_result_with_signaling(
                     format!(
                         "{} {}: {}",
                         if check.ok { "ok" } else { "FAIL" },
-                        check.name,
-                        check.detail
+                        escape_control(&check.name),
+                        escape_control(&check.detail)
                     )
                 })
                 .collect();
             if effective_account.is_some() && !checks.iter().any(|c| c.name == "account") {
                 lines.push(format!(
                     "ok account: {}",
-                    effective_account.as_deref().unwrap_or("-")
+                    escape_control(effective_account.as_deref().unwrap_or("-"))
                 ));
             }
             if let Some(mode) = privacy_mode
                 && !checks.iter().any(|c| c.name == "privacy_mode")
             {
-                lines.push(format!("ok privacy_mode: {mode}"));
+                lines.push(format!("ok privacy_mode: {}", escape_control(&mode)));
             }
             if let Some(mode) = isolation_mode
                 && !checks.iter().any(|c| c.name == "isolation_mode")
             {
-                lines.push(format!("ok isolation_mode: {mode}"));
+                lines.push(format!("ok isolation_mode: {}", escape_control(&mode)));
             }
             if let Some(mode) = token_mode
                 && !checks.iter().any(|c| c.name == "token_mode")
             {
-                lines.push(format!("ok token_mode: {mode}"));
+                lines.push(format!("ok token_mode: {}", escape_control(&mode)));
             }
             let message = if lines.is_empty() {
                 "no checks ran".to_owned()
@@ -492,19 +549,29 @@ pub fn render_ipc_result_with_signaling(
             let message = if approvers.is_empty() {
                 "no approvers configured".to_owned()
             } else {
-                approvers.join("\n")
+                approvers
+                    .iter()
+                    .map(|approver| escape_control(approver))
+                    .collect::<Vec<_>>()
+                    .join("\n")
             };
             CommandOutcome::result("approver-list", message)
         }
-        IpcResult::ApproverAdded { device } => {
-            CommandOutcome::result("approver-add", format!("added approver {device}"))
-        }
-        IpcResult::ApproverRemoved { device } => {
-            CommandOutcome::result("approver-remove", format!("removed approver {device}"))
-        }
+        IpcResult::ApproverAdded { device } => CommandOutcome::result(
+            "approver-add",
+            format!("added approver {}", escape_control(&device)),
+        ),
+        IpcResult::ApproverRemoved { device } => CommandOutcome::result(
+            "approver-remove",
+            format!("removed approver {}", escape_control(&device)),
+        ),
         IpcResult::AccessRequested { request, device } => CommandOutcome::result(
             "request-access",
-            format!("requested access from {device} with request id {request}"),
+            format!(
+                "requested access from {} with request id {}",
+                escape_control(&device),
+                escape_control(&request)
+            ),
         ),
         IpcResult::Approvals { requests } => {
             let message = if requests.is_empty() {
@@ -531,21 +598,26 @@ pub fn render_ipc_result_with_signaling(
             };
             CommandOutcome::result("approvals", message)
         }
-        IpcResult::Approved { request } => {
-            CommandOutcome::result("approve", format!("approved request {request}"))
-        }
-        IpcResult::Denied { request } => {
-            CommandOutcome::result("deny", format!("denied request {request}"))
-        }
-        IpcResult::Attached { job } => {
-            CommandOutcome::result("attach", format!("attached to job {job}"))
-        }
-        IpcResult::Detached { job } => {
-            CommandOutcome::result("detach", format!("detached from job {job}"))
-        }
-        IpcResult::LanWarningAcked { job } => {
-            CommandOutcome::result("warning", format!("acknowledged LAN warning for job {job}"))
-        }
+        IpcResult::Approved { request } => CommandOutcome::result(
+            "approve",
+            format!("approved request {}", escape_control(&request)),
+        ),
+        IpcResult::Denied { request } => CommandOutcome::result(
+            "deny",
+            format!("denied request {}", escape_control(&request)),
+        ),
+        IpcResult::Attached { job } => CommandOutcome::result(
+            "attach",
+            format!("attached to job {}", escape_control(&job)),
+        ),
+        IpcResult::Detached { job } => CommandOutcome::result(
+            "detach",
+            format!("detached from job {}", escape_control(&job)),
+        ),
+        IpcResult::LanWarningAcked { job } => CommandOutcome::result(
+            "warning",
+            format!("acknowledged LAN warning for job {}", escape_control(&job)),
+        ),
         IpcResult::TotpEnrollmentStarted {
             enrollment_id,
             name,
@@ -554,18 +626,25 @@ pub fn render_ipc_result_with_signaling(
         } => CommandOutcome::result(
             "2fa",
             format!(
-                "started TOTP enrollment for {name} (enrollment {enrollment_id}, expires_in_ms {expires_in_ms})"
+                "started TOTP enrollment for {} (enrollment {}, expires_in_ms {expires_in_ms})",
+                escape_control(&name),
+                escape_control(&enrollment_id)
             ),
         ),
         IpcResult::TotpEnrollmentQr { enrollment_id, .. } => CommandOutcome::result(
             "2fa",
             format!(
-                "TOTP enrollment QR for {enrollment_id} is delivered only through the trusted terminal; no QR material is included in output"
+                "TOTP enrollment QR for {} is delivered only through the trusted terminal; no QR material is included in output",
+                escape_control(&enrollment_id)
             ),
         ),
-        IpcResult::TotpEnrollmentCancelled { enrollment_id } => {
-            CommandOutcome::result("2fa", format!("cancelled TOTP enrollment {enrollment_id}"))
-        }
+        IpcResult::TotpEnrollmentCancelled { enrollment_id } => CommandOutcome::result(
+            "2fa",
+            format!(
+                "cancelled TOTP enrollment {}",
+                escape_control(&enrollment_id)
+            ),
+        ),
         IpcResult::TotpProfile {
             name,
             generation,
@@ -575,12 +654,18 @@ pub fn render_ipc_result_with_signaling(
             let bound = if bound_services.is_empty() {
                 "none".to_owned()
             } else {
-                bound_services.join(",")
+                bound_services
+                    .iter()
+                    .map(|service| escape_control(service))
+                    .collect::<Vec<_>>()
+                    .join(",")
             };
             CommandOutcome::result(
                 "2fa",
                 format!(
-                    "TOTP profile {name} generation {generation} state {state} bound_services {bound}"
+                    "TOTP profile {} generation {generation} state {} bound_services {bound}",
+                    escape_control(&name),
+                    escape_control(&state)
                 ),
             )
         }
@@ -592,7 +677,9 @@ pub fn render_ipc_result_with_signaling(
             ..
         } => {
             let mut lines = vec![format!(
-                "TOTP vault {vault_state} backend {backend}; {} profiles; {} bindings",
+                "TOTP vault {} backend {}; {} profiles; {} bindings",
+                escape_control(&vault_state),
+                escape_control(&backend),
                 profiles.len(),
                 bindings.len()
             )];
@@ -600,15 +687,23 @@ pub fn render_ipc_result_with_signaling(
                 let bound = if profile.bound_services.is_empty() {
                     "none".to_owned()
                 } else {
-                    profile.bound_services.join(",")
+                    profile
+                        .bound_services
+                        .iter()
+                        .map(|service| escape_control(service))
+                        .collect::<Vec<_>>()
+                        .join(",")
                 };
                 lines.push(format!(
                     "profile {} generation {} state {} bound_services {}",
-                    profile.name, profile.generation, profile.state, bound
+                    escape_control(&profile.name),
+                    profile.generation,
+                    escape_control(&profile.state),
+                    bound
                 ));
             }
             for binding in bindings {
-                let factor = binding.factor.as_deref().unwrap_or("-");
+                let factor = escape_control(binding.factor.as_deref().unwrap_or("-"));
                 let factor_generation = binding
                     .factor_generation
                     .map_or_else(|| "-".to_owned(), |value| value.to_string());
@@ -617,14 +712,19 @@ pub fn render_ipc_result_with_signaling(
                     .map_or_else(|| "-".to_owned(), |value| value.to_string());
                 lines.push(format!(
                     "binding {} factor {} state {} factor_generation {} policy_generation {}",
-                    binding.service, factor, binding.state, factor_generation, policy_generation
+                    escape_control(&binding.service),
+                    factor,
+                    escape_control(&binding.state),
+                    factor_generation,
+                    policy_generation
                 ));
             }
             CommandOutcome::result("2fa", lines.join("\n"))
         }
-        IpcResult::TotpVerified { name } => {
-            CommandOutcome::result("2fa", format!("verified TOTP profile {name}"))
-        }
+        IpcResult::TotpVerified { name } => CommandOutcome::result(
+            "2fa",
+            format!("verified TOTP profile {}", escape_control(&name)),
+        ),
         IpcResult::TotpRotated {
             name,
             generation,
@@ -633,18 +733,24 @@ pub fn render_ipc_result_with_signaling(
             let invalidated = if invalidated_services.is_empty() {
                 "none".to_owned()
             } else {
-                invalidated_services.join(",")
+                invalidated_services
+                    .iter()
+                    .map(|service| escape_control(service))
+                    .collect::<Vec<_>>()
+                    .join(",")
             };
             CommandOutcome::result(
                 "2fa",
                 format!(
-                    "rotated TOTP profile {name} to generation {generation}; invalidated_services {invalidated}"
+                    "rotated TOTP profile {} to generation {generation}; invalidated_services {invalidated}",
+                    escape_control(&name)
                 ),
             )
         }
-        IpcResult::TotpRemoved { name } => {
-            CommandOutcome::result("2fa", format!("removed TOTP profile {name}"))
-        }
+        IpcResult::TotpRemoved { name } => CommandOutcome::result(
+            "2fa",
+            format!("removed TOTP profile {}", escape_control(&name)),
+        ),
         IpcResult::TotpBound {
             service,
             factor,
@@ -653,15 +759,19 @@ pub fn render_ipc_result_with_signaling(
         } => CommandOutcome::result(
             "2fa",
             format!(
-                "bound service {service} to TOTP factor {factor} (factor_generation {factor_generation}, policy_generation {policy_generation})"
+                "bound service {} to TOTP factor {} (factor_generation {factor_generation}, policy_generation {policy_generation})",
+                escape_control(&service),
+                escape_control(&factor)
             ),
         ),
-        IpcResult::TotpUnbound { service } => {
-            CommandOutcome::result("2fa", format!("unbound service {service}"))
-        }
-        IpcResult::TotpResponded { job } => {
-            CommandOutcome::result("2fa", format!("accepted TOTP response for job {job}"))
-        }
+        IpcResult::TotpUnbound { service } => CommandOutcome::result(
+            "2fa",
+            format!("unbound service {}", escape_control(&service)),
+        ),
+        IpcResult::TotpResponded { job } => CommandOutcome::result(
+            "2fa",
+            format!("accepted TOTP response for job {}", escape_control(&job)),
+        ),
         IpcResult::Locked => CommandOutcome::result(
             "lock",
             "profile locked; jobs cancelled and in-memory keys released",
