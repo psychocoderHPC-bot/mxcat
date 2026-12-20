@@ -253,18 +253,7 @@ fn local_connect(
 }
 
 fn free_port() -> u16 {
-    static RESERVED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u16>>> =
-        std::sync::OnceLock::new();
-    let reserved = RESERVED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
-    loop {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
-        let port = listener.local_addr().expect("addr").port();
-        drop(listener);
-        let mut guard = reserved.lock().expect("reserved port mutex");
-        if guard.insert(port) {
-            return port;
-        }
-    }
+    engine_common::allocate_loopback_port()
 }
 
 static MDNS_TEST_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

@@ -1183,6 +1183,7 @@ pub struct PendingAttempt {
     selected_device: Option<DeviceId>,
     started_at: Tick,
     wait_deadline: Tick,
+    attempt_deadline: Tick,
     phase: ConnectPhase,
     busy_retries: u32,
     rediscoveries: u8,
@@ -1224,6 +1225,11 @@ impl PendingAttempt {
         self.wait_deadline
     }
 
+    /// Absolute deadline for this attempt's discovery and reservation reply.
+    pub const fn attempt_deadline(&self) -> Tick {
+        self.attempt_deadline
+    }
+
     /// Current discover, reserve or busy-wait phase.
     pub const fn phase(&self) -> &ConnectPhase {
         &self.phase
@@ -1260,6 +1266,7 @@ pub struct SessionMachine {
     services: BTreeMap<ServiceName, RegisteredService>,
     listener_generations: BTreeMap<ServiceName, Generation>,
     initial_listener_generation: Generation,
+    session_id_prefix: [u8; 7],
     sessions: BTreeMap<SessionId, ActiveSession>,
     admissions: BTreeMap<SessionId, SessionAdmission>,
     closed_admissions: BTreeMap<SessionId, CloseReason>,
@@ -1280,6 +1287,7 @@ impl Default for SessionMachine {
             listener_generations: BTreeMap::new(),
             initial_listener_generation: Generation::new(1)
                 .expect("default listener generation is nonzero"),
+            session_id_prefix: session_id_prefix([0_u8; 16], None),
             sessions: BTreeMap::new(),
             admissions: BTreeMap::new(),
             closed_admissions: BTreeMap::new(),
@@ -1301,25 +1309,32 @@ impl SessionMachine {
         Self::default()
     }
 
-    /// Create an empty machine whose locally generated request IDs start from
-    /// an independent 128-bit namespace. The listener deduplicates live
-    /// reservations by request ID, so concurrent connector processes must not
-    /// start from the same deterministic sequence.
+    /// Create an empty machine whose locally generated request and session IDs
+    /// start from an independent 128-bit namespace. The listener deduplicates
+    /// live reservations by request ID, so concurrent connector processes must
+    /// not start from the same deterministic sequence, and separately seeded
+    /// listener processes must not reuse the same first session identifier.
     pub fn with_request_namespace(namespace: [u8; 16]) -> Self {
         Self {
             next_request_id_value: u128::from_be_bytes(namespace),
+            session_id_prefix: session_id_prefix(namespace, None),
             ..Self::default()
         }
     }
 
-    /// Create an empty machine with independent request and listener-instance
-    /// namespaces. Every fresh listener generation starts from
-    /// `initial_listener_generation`, so two processes handling the same
-    /// service name do not reuse a stale instance identifier after restart.
+    /// Create an empty machine with independent request, session and
+    /// listener-instance namespaces. Every fresh listener generation starts
+    /// from `initial_listener_generation`, so two processes handling the same
+    /// service name do not reuse a stale instance identifier after restart or
+    /// collide on their first generated session identifier.
     pub fn with_seeds(namespace: [u8; 16], initial_listener_generation: Generation) -> Self {
         Self {
             next_request_id_value: u128::from_be_bytes(namespace),
             initial_listener_generation,
+            session_id_prefix: session_id_prefix(
+                namespace,
+                Some(initial_listener_generation.get()),
+            ),
             ..Self::default()
         }
     }
@@ -1656,7 +1671,15 @@ impl SessionMachine {
         };
         let selected_device = spec.peer.clone();
         let wait_deadline = now.saturating_add(spec.wait);
-        let discovery_deadline = now.saturating_add(spec.discovery_timeout);
+        let attempt_deadline = if spec.wait.is_zero() {
+            now.saturating_add(spec.discovery_timeout)
+                .saturating_add(spec.discovery_timeout)
+        } else {
+            wait_deadline
+        };
+        let discovery_deadline = now
+            .saturating_add(spec.discovery_timeout)
+            .min(attempt_deadline);
         self.attempts.insert(
             attempt_id.clone(),
             PendingAttempt {
@@ -1667,6 +1690,7 @@ impl SessionMachine {
                 selected_device: selected_device.clone(),
                 started_at: now,
                 wait_deadline,
+                attempt_deadline,
                 phase: ConnectPhase::Discovering {
                     request_id: request_id.clone(),
                     deadline: discovery_deadline,
@@ -1877,6 +1901,22 @@ impl SessionMachine {
                 if record.generation != completion.generation {
                     return Vec::new();
                 }
+                let Some(admission) = self.admissions.get(&completion.session_id) else {
+                    return Vec::new();
+                };
+                if admission.service != service
+                    || admission.generation != completion.generation
+                    || admission.peer.device_id() != &peer
+                    || !matches!(
+                        admission.state,
+                        AdmissionState::Reserved
+                            | AdmissionState::Negotiating
+                            | AdmissionState::Authorizing
+                            | AdmissionState::Active
+                    )
+                {
+                    return Vec::new();
+                }
                 if self.sessions.contains_key(&completion.session_id) {
                     return Vec::new();
                 }
@@ -2021,10 +2061,14 @@ impl SessionMachine {
                                     .saturating_sub(lease.next_ping_at().as_millis());
                                 // After a timer stall that skipped more than one
                                 // heartbeat while already suspect and with no
-                                // outstanding probe, do not emit a lone catch-up PING.
+                                // outstanding probe, do not emit a lone catch-up PING
+                                // unless deferring would leave no probe before lease expiry.
+                                let deferred_ping_at =
+                                    monotonic_now.saturating_add(lease.config().heartbeat());
                                 let catch_up_suppressed = poll.state == LeaseState::Suspect
                                     && lease.outstanding_ping_count() == 0
-                                    && lateness >= lease.config().heartbeat().as_millis();
+                                    && lateness >= lease.config().heartbeat().as_millis()
+                                    && deferred_ping_at < lease.release_deadline();
                                 if catch_up_suppressed {
                                     lease.defer_next_ping(monotonic_now);
                                     LeaseTickAction::None
@@ -2125,7 +2169,9 @@ impl SessionMachine {
                 generation,
                 session_id,
                 peer,
-            } => self.handle_reserve_granted(service, request_id, generation, session_id, &peer),
+            } => {
+                self.handle_reserve_granted(now, service, request_id, generation, session_id, &peer)
+            }
             Event::Reserve {
                 service,
                 request_id,
@@ -2318,8 +2364,10 @@ impl SessionMachine {
                         ConnectPhase::Reserving {
                             request_id: current,
                             offer,
+                            deadline,
                             ..
                         } if *current == request_id
+                            && now < *deadline
                             && (reason == ReserveRefusal::StaleInstance
                                 || offer.generation() == generation)
                     )
@@ -2403,7 +2451,7 @@ impl SessionMachine {
             };
             let deadline = now
                 .saturating_add(snapshot.spec.discovery_timeout)
-                .min(snapshot.wait_deadline);
+                .min(snapshot.attempt_deadline);
             if let Some(attempt) = self.attempts.get_mut(&attempt_id) {
                 attempt.request_id = fresh_request.clone();
                 attempt.selected_device = Some(peer.device_id().clone());
@@ -2448,6 +2496,7 @@ impl SessionMachine {
 
     fn handle_reserve_granted(
         &mut self,
+        now: Tick,
         service: ServiceName,
         request_id: RequestId,
         generation: Generation,
@@ -2468,8 +2517,9 @@ impl SessionMachine {
                         ConnectPhase::Reserving {
                             request_id: current,
                             offer,
-                            ..
+                            deadline,
                         } if *current == request_id
+                                && now < *deadline
                                 && offer.generation() == generation
                                 && offer.device_id() == peer.device_id()
                     )
@@ -3259,6 +3309,7 @@ impl SessionMachine {
         challenge_id: Option<ChallengeId>,
         decision: AuthorizerDecision,
     ) -> Vec<Effect> {
+        let mut capability_guard = GrantedCapabilityGuard::new(&decision);
         let Some(admission) = self.admissions.get(&session_id) else {
             return Vec::new();
         };
@@ -3388,6 +3439,7 @@ impl SessionMachine {
                 if let Some(admission) = self.admissions.get_mut(&session_id) {
                     admission.state = AdmissionState::Active;
                     admission.authorization = Some(capability);
+                    capability_guard.disarm();
                     admission.challenge = None;
                     admission.handshake_deadline = None;
                     admission.authorizing_deadline = None;
@@ -3538,8 +3590,24 @@ impl SessionMachine {
                                     continue;
                                 }
                             };
-                            let reserve_deadline =
-                                reservation_deadline(now, &snapshot.spec, snapshot.wait_deadline);
+                            let reserve_deadline = reservation_deadline(
+                                now,
+                                &snapshot.spec,
+                                snapshot.attempt_deadline,
+                            );
+                            if now >= reserve_deadline {
+                                self.attempts.remove(&attempt_id);
+                                effects.push(Effect::ConnectFailed {
+                                    attempt_id,
+                                    request_id: request_id.clone(),
+                                    job_id: snapshot.job_id.clone(),
+                                    service: snapshot.spec.name.clone(),
+                                    code: ErrorCode::NoResponse,
+                                    detail: "reservation reply deadline elapsed".to_owned(),
+                                    device_ids: vec![offer.device_id().clone()],
+                                });
+                                continue;
+                            }
                             if let Some(attempt) = self.attempts.get_mut(&attempt_id) {
                                 attempt.request_id = reserve_request.clone();
                                 attempt.selected_device = Some(offer.device_id().clone());
@@ -3588,7 +3656,7 @@ impl SessionMachine {
                                 };
                                 let deadline = now
                                     .saturating_add(snapshot.spec.discovery_timeout)
-                                    .min(snapshot.wait_deadline);
+                                    .min(snapshot.attempt_deadline);
                                 if let Some(attempt) = self.attempts.get_mut(&attempt_id) {
                                     attempt.request_id = fresh_request.clone();
                                     attempt.phase = ConnectPhase::Discovering {
@@ -3643,7 +3711,7 @@ impl SessionMachine {
                             }
                         };
                         let reserve_deadline =
-                            reservation_deadline(now, &snapshot.spec, snapshot.wait_deadline);
+                            reservation_deadline(now, &snapshot.spec, snapshot.attempt_deadline);
                         if let Some(attempt) = self.attempts.get_mut(&attempt_id) {
                             attempt.request_id = fresh_request.clone();
                             attempt.phase = ConnectPhase::Reserving {
@@ -3778,14 +3846,6 @@ impl SessionMachine {
                 occupied = occupied.saturating_add(1);
             }
         }
-        for (session_id, session) in &self.sessions {
-            if session.service == *service
-                && session.generation == generation
-                && !self.admissions.contains_key(session_id)
-            {
-                occupied = occupied.saturating_add(1);
-            }
-        }
         occupied
     }
 
@@ -3813,7 +3873,7 @@ impl SessionMachine {
             .checked_add(1)
             .ok_or_else(|| CoreError::invalid_spec("session identifier sequence overflow"))?;
         self.next_session_seq = next;
-        Ok(encoded_session_id(next))
+        Ok(encoded_session_id(self.session_id_prefix, next))
     }
 
     fn unknown_stop(&self, target: &StopTarget) -> Vec<Effect> {
@@ -3857,6 +3917,34 @@ impl SessionMachine {
             .ok_or_else(|| CoreError::invalid_spec("request identifier sequence overflow"))?;
         self.next_request_id_value = next;
         Ok(RequestId::from_bytes(next.to_be_bytes()))
+    }
+}
+
+/// Invalidates a granted capability unless the reducer actually stored it.
+struct GrantedCapabilityGuard {
+    capability: Option<AuthorizedSession>,
+}
+
+impl GrantedCapabilityGuard {
+    fn new(decision: &AuthorizerDecision) -> Self {
+        Self {
+            capability: match decision {
+                AuthorizerDecision::Granted(capability) => Some(capability.clone()),
+                _ => None,
+            },
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.capability = None;
+    }
+}
+
+impl Drop for GrantedCapabilityGuard {
+    fn drop(&mut self) {
+        if let Some(capability) = self.capability.take() {
+            capability.invalidate();
+        }
     }
 }
 
@@ -3921,9 +4009,37 @@ fn close_reason_from_lease(reason: LeaseCloseReason) -> CloseReason {
     }
 }
 
-fn encoded_session_id(sequence: u64) -> SessionId {
+fn session_id_prefix(namespace: [u8; 16], initial_listener_generation: Option<u64>) -> [u8; 7] {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in namespace {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    for byte in b"mxcat-session-id-v1" {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    if let Some(generation) = initial_listener_generation {
+        for byte in generation.to_be_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    hash ^= hash >> 33;
+    hash = hash.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    hash ^= hash >> 33;
+    hash = hash.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    hash ^= hash >> 33;
+    let bytes = hash.to_be_bytes();
+    [
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6],
+    ]
+}
+
+fn encoded_session_id(prefix: [u8; 7], sequence: u64) -> SessionId {
     let mut bytes = [0_u8; 16];
     bytes[0] = 0x53;
+    bytes[1..8].copy_from_slice(&prefix);
     bytes[8..].copy_from_slice(&sequence.to_be_bytes());
     SessionId::from_bytes(bytes)
 }
@@ -3934,13 +4050,9 @@ fn encoded_attempt_id(sequence: u64) -> AttemptId {
     AttemptId::from_bytes(bytes)
 }
 
-fn reservation_deadline(now: Tick, spec: &ConnectSpec, wait_deadline: Tick) -> Tick {
-    let discovered_bound = now.saturating_add(spec.discovery_timeout);
-    if spec.wait.is_zero() {
-        discovered_bound
-    } else {
-        discovered_bound.min(wait_deadline)
-    }
+fn reservation_deadline(now: Tick, spec: &ConnectSpec, attempt_deadline: Tick) -> Tick {
+    now.saturating_add(spec.discovery_timeout)
+        .min(attempt_deadline)
 }
 
 fn connect_failed_effect(

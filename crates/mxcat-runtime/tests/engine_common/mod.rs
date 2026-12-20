@@ -2589,23 +2589,58 @@ pub async fn ready_client(paths: &ProfilePaths) -> mxcat_runtime::IpcClient {
         .expect("daemon ready")
 }
 
-/// Return a currently free loopback port. The probe socket is closed before
-/// returning, so callers must tolerate a bind race (for example with
-/// [`connect_job_with_bind_retry`]) instead of treating the port as reserved.
+/// Return a currently free loopback port reserved for this test process.
+///
+/// Ports are drawn from a fixed loopback range outside the kernel's ephemeral
+/// port range whenever the platform exposes one. This keeps parallel
+/// `TcpListener::bind("127.0.0.1:0")` fixtures and product ephemeral listeners
+/// from claiming a returned port during the often long window before the
+/// engine binds it (for example after TOTP approval). The process-wide set
+/// prevents two helpers in the same test binary from returning the same port.
+/// Callers that can observe a bind failure should still retry (for example
+/// with [`connect_job_with_bind_retry`]).
 pub async fn free_loopback_port() -> u16 {
+    allocate_loopback_port()
+}
+
+/// Synchronous variant of [`free_loopback_port`] for non-async test helpers.
+pub fn allocate_loopback_port() -> u16 {
     static RESERVED: std::sync::OnceLock<Mutex<HashSet<u16>>> = std::sync::OnceLock::new();
     let reserved = RESERVED.get_or_init(|| Mutex::new(HashSet::new()));
+    let ephemeral = kernel_ephemeral_port_range();
+    const POOL_START: u32 = 20_000;
+    const POOL_SPAN: u32 = 8_000;
+    let offset = std::process::id() % 4_000;
+    let mut guard = reserved.lock().expect("reserved port mutex");
+    for step in 0..POOL_SPAN {
+        let port = (POOL_START + (offset + step) % POOL_SPAN) as u16;
+        if guard.contains(&port) {
+            continue;
+        }
+        if ephemeral.is_some_and(|(low, high)| (low..=high).contains(&port)) {
+            continue;
+        }
+        if std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).is_ok() {
+            guard.insert(port);
+            return port;
+        }
+    }
     loop {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind free port");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind free port");
         let port = listener.local_addr().expect("addr").port();
         drop(listener);
-        let mut guard = reserved.lock().expect("reserved port mutex");
         if guard.insert(port) {
             return port;
         }
     }
+}
+
+fn kernel_ephemeral_port_range() -> Option<(u16, u16)> {
+    let raw = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").ok()?;
+    let mut values = raw.split_whitespace();
+    let low = values.next()?.parse().ok()?;
+    let high = values.next()?.parse().ok()?;
+    (low <= high).then_some((low, high))
 }
 
 /// Outcome of one connector job started on a candidate loopback bind port.

@@ -419,6 +419,46 @@ async fn no_local_listener(port: u16) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn loopback_test_port_allocator_avoids_ephemeral_port_race() {
+    let ephemeral = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .ok()
+        .and_then(|raw| {
+            let mut fields = raw.split_whitespace();
+            let low: u16 = fields.next()?.parse().ok()?;
+            let high: u16 = fields.next()?.parse().ok()?;
+            Some((low, high))
+        });
+    // Hold ephemeral listeners so the kernel keeps allocating from that range
+    // while the allocator hands out ports that must survive the same window.
+    let mut held_ephemeral = Vec::new();
+    for _ in 0..64 {
+        held_ephemeral.push(TcpListener::bind("127.0.0.1:0").await.unwrap());
+    }
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..128 {
+        let port = free_loopback_port().await;
+        assert!(
+            seen.insert(port),
+            "allocator returned duplicate loopback port {port}"
+        );
+        if let Some((low, high)) = ephemeral {
+            assert!(
+                !(low..=high).contains(&port),
+                "allocator returned ephemeral port {port} inside {low}..={high}"
+            );
+        }
+        tokio::task::yield_now().await;
+        let listener = TcpListener::bind(("127.0.0.1", port))
+            .await
+            .unwrap_or_else(|error| {
+                panic!("allocated loopback port {port} was claimed before use: {error}")
+            });
+        drop(listener);
+    }
+    drop(held_ephemeral);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn totp_timeout_late_approval_denied_without_tcp() {
     let mut pair = Pair::new("timeout").await;
     let target = TcpListener::bind("127.0.0.1:0").await.unwrap();

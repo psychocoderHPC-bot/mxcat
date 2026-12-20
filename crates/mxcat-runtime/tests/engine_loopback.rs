@@ -4972,3 +4972,217 @@ async fn revoke_approver_removes_derived_grants_and_active_sessions_without_sync
     assert_eq!(connector_report.remaining_tasks, 0);
     let _ = env;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_connects_to_two_listeners_keep_distinct_sessions() {
+    let env = EngineEnv::new("loopback-two-listeners");
+    let hub = LoopbackHub::new();
+    let listener1_key = "curve-key-LISTENER1";
+    let listener2_key = "curve-key-LISTENER2";
+    let connector_key = "curve-key-CONNECTOR1";
+    for (device, key, label) in [
+        ("LISTENER1", listener1_key, "work-one"),
+        ("LISTENER2", listener2_key, "work-two"),
+        ("CONNECTOR1", connector_key, "home"),
+    ] {
+        hub.add_device("@alice:example.org", device, key, Some(label), true);
+    }
+    let listener1_fp = key_fingerprint(listener1_key);
+    let listener2_fp = key_fingerprint(listener2_key);
+    let connector_fp = key_fingerprint(connector_key);
+    let listener1_paths = env.paths("listener-one");
+    let listener2_paths = env.paths("listener-two");
+    let connector_paths = env.paths("connector");
+    {
+        let store = env.store(&listener1_paths);
+        store
+            .save_credentials(&credentials_for("@alice:example.org", "LISTENER1"))
+            .unwrap();
+        store
+            .save_approvals(&approvals_for(&[("CONNECTOR1", &connector_fp)]))
+            .unwrap();
+    }
+    {
+        let store = env.store(&listener2_paths);
+        store
+            .save_credentials(&credentials_for("@alice:example.org", "LISTENER2"))
+            .unwrap();
+        store
+            .save_approvals(&approvals_for(&[("CONNECTOR1", &connector_fp)]))
+            .unwrap();
+    }
+    {
+        let store = env.store(&connector_paths);
+        store
+            .save_credentials(&credentials_for("@alice:example.org", "CONNECTOR1"))
+            .unwrap();
+        store
+            .save_approvals(&approvals_for(&[
+                ("LISTENER1", &listener1_fp),
+                ("LISTENER2", &listener2_fp),
+            ]))
+            .unwrap();
+    }
+    let listener1_engine = Arc::new(RuntimeEngine::with_backends(
+        LoopbackBackend::new(
+            hub.clone(),
+            loopback_identity("@alice:example.org", "LISTENER1", listener1_key),
+        ),
+        LoopbackRtcBackend::new(hub.clone(), "LISTENER1"),
+    ));
+    let listener2_engine = Arc::new(RuntimeEngine::with_backends(
+        LoopbackBackend::new(
+            hub.clone(),
+            loopback_identity("@alice:example.org", "LISTENER2", listener2_key),
+        ),
+        LoopbackRtcBackend::new(hub.clone(), "LISTENER2"),
+    ));
+    let connector_engine = Arc::new(RuntimeEngine::with_backends(
+        LoopbackBackend::new(
+            hub.clone(),
+            loopback_identity("@alice:example.org", "CONNECTOR1", connector_key),
+        ),
+        LoopbackRtcBackend::new(hub.clone(), "CONNECTOR1"),
+    ));
+    let listener1_cancel = CancellationToken::new();
+    let listener2_cancel = CancellationToken::new();
+    let connector_cancel = CancellationToken::new();
+    let listener1_handle = spawn_engine_daemon(
+        DaemonConfig::new(listener1_paths.clone()).unwrap(),
+        listener1_engine,
+        env.store(&listener1_paths),
+        listener1_cancel.clone(),
+    )
+    .await;
+    let listener2_handle = spawn_engine_daemon(
+        DaemonConfig::new(listener2_paths.clone()).unwrap(),
+        listener2_engine,
+        env.store(&listener2_paths),
+        listener2_cancel.clone(),
+    )
+    .await;
+    let connector_handle = spawn_engine_daemon(
+        DaemonConfig::new(connector_paths.clone()).unwrap(),
+        connector_engine,
+        env.store(&connector_paths),
+        connector_cancel.clone(),
+    )
+    .await;
+
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let target_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = target_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buffer = [0u8; 1024];
+                loop {
+                    match stream.read(&mut buffer).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(count) => {
+                            if stream.write_all(&buffer[..count]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let mut listener1_client = ready_client(&listener1_paths).await;
+    let mut listener2_client = ready_client(&listener2_paths).await;
+    let mut connector_client = ready_client(&connector_paths).await;
+    for (client, service) in [
+        (&mut listener1_client, "alpha"),
+        (&mut listener2_client, "beta"),
+    ] {
+        let request = listen_request(
+            service,
+            &format!("127.0.0.1:{}", target_addr.port()),
+            100,
+            500,
+            30_000,
+        );
+        match client
+            .call(IpcRequest::Listen { job: request })
+            .await
+            .unwrap()
+        {
+            IpcResult::JobAccepted { job, .. } => {
+                let _ = wait_for_job_state(client, "listening").await;
+                assert!(!job.is_empty());
+            }
+            other => panic!("expected JobAccepted, got {other:?}"),
+        }
+    }
+
+    for (service, device) in [("alpha", "LISTENER1"), ("beta", "LISTENER2")] {
+        let bind_port = free_loopback_port().await;
+        let mut request = connect_request(service, &format!("127.0.0.1:{bind_port}"), 1_000, 300);
+        request.device = Some(device.to_owned());
+        match connector_client
+            .call(IpcRequest::Connect { job: request })
+            .await
+            .unwrap()
+        {
+            IpcResult::JobAccepted { job, .. } => assert!(!job.is_empty()),
+            other => panic!("expected JobAccepted, got {other:?}"),
+        }
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let (alpha_port, beta_port) = loop {
+        let jobs = status_jobs(&mut connector_client).await;
+        let alpha = jobs
+            .iter()
+            .find(|job| job.name == "alpha" && job.state == "active");
+        let beta = jobs
+            .iter()
+            .find(|job| job.name == "beta" && job.state == "active");
+        if let (Some(alpha), Some(beta)) = (alpha, beta)
+            && alpha.peer.as_deref() == Some("LISTENER1")
+            && beta.peer.as_deref() == Some("LISTENER2")
+            && let (Some(alpha_port), Some(beta_port)) = (alpha.local_port, beta.local_port)
+        {
+            break (alpha_port, beta_port);
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "both concurrent listener sessions did not become active: {jobs:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let alpha_addr = std::net::SocketAddr::from(([127, 0, 0, 1], alpha_port));
+    let beta_addr = std::net::SocketAddr::from(([127, 0, 0, 1], beta_port));
+    let alpha_payload = b"alpha-session-payload".to_vec();
+    let beta_payload = b"beta-session-payload".to_vec();
+    assert_eq!(
+        tcp_roundtrip(alpha_addr, alpha_payload.clone()).await,
+        alpha_payload
+    );
+    assert_eq!(
+        tcp_roundtrip(beta_addr, beta_payload.clone()).await,
+        beta_payload
+    );
+    let jobs = status_jobs(&mut connector_client).await;
+    assert!(
+        jobs.iter()
+            .any(|job| job.name == "alpha" && job.state == "active")
+    );
+    assert!(
+        jobs.iter()
+            .any(|job| job.name == "beta" && job.state == "active")
+    );
+
+    target_task.abort();
+    listener1_cancel.cancel();
+    listener2_cancel.cancel();
+    connector_cancel.cancel();
+    let _ = listener1_handle.await.unwrap().unwrap();
+    let _ = listener2_handle.await.unwrap().unwrap();
+    let _ = connector_handle.await.unwrap().unwrap();
+}

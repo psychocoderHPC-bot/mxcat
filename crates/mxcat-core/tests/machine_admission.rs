@@ -1810,7 +1810,12 @@ fn revoke_stop_terminal_and_lease_deadline_teardown_and_capacity_once() {
         peer_b.clone(),
     );
     let before_deadline = machine.step(tick(120_999), Input::Timer(TimerTick::Tick));
-    assert!(before_deadline.is_empty());
+    assert_eq!(count_release(&before_deadline), 0);
+    assert!(
+        before_deadline
+            .iter()
+            .all(|effect| matches!(effect, Effect::SendPing { .. }))
+    );
     assert_eq!(
         machine.admission_state(&leased),
         Some(AdmissionState::Active)
@@ -2050,4 +2055,58 @@ impl SessionAuthorizer for FakePendingAuthorizer {
         }
         self.inner.cancel(session_id);
     }
+}
+
+#[test]
+fn rejected_grant_due_to_control_plane_gate_invalidates_capability() {
+    let mut machine = SessionMachine::new();
+    let service = name("svc");
+    let generation = listen_service(&mut machine, listen("svc"));
+    let peer_a = peer("HOME");
+    let mut authorizer = authorizer_for(std::slice::from_ref(&peer_a));
+    let (session_id, _) = reserve_session(
+        &mut machine,
+        tick(100),
+        &service,
+        generation,
+        request(1),
+        peer_a.clone(),
+    );
+    let begin = start_authorization(&mut machine, tick(100), &session_id, generation, peer_a);
+    let context = context_from_begin(&begin);
+    let decision = AuthorizerDecision::from_admission(authorizer.begin(context));
+    let capability = match &decision {
+        AuthorizerDecision::Granted(capability) => capability.clone(),
+        _ => panic!("expected immediate grant"),
+    };
+    assert_eq!(authorizer.live_session_count(), 1);
+
+    let failed = machine.step(tick(100), Input::Event(Event::SyncFailed));
+    assert!(failed.is_empty());
+    assert!(!machine.admissions_allowed());
+
+    let effects = decide(
+        &mut machine,
+        tick(100),
+        &session_id,
+        generation,
+        None,
+        decision,
+    );
+    assert_eq!(count_release(&effects), 1);
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Error {
+            code: ErrorCode::TrustRequired,
+            ..
+        }
+    )));
+    assert!(!capability.is_live());
+    assert!(capability.permit_stream(&session_id, generation).is_err());
+    assert_eq!(authorizer.live_session_count(), 0);
+    assert_eq!(
+        machine.admission_state(&session_id),
+        Some(AdmissionState::Closed)
+    );
+    assert_eq!(machine.available_slots(&service), Some(1));
 }

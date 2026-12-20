@@ -2070,3 +2070,214 @@ fn stale_instance_rediscovery_respects_wait_zero_and_wait_deadline() {
     assert_eq!(connect_failed(&effects).0, ErrorCode::NoResponse);
     assert!(bounded.attempts().is_empty());
 }
+
+#[test]
+fn seeded_machines_generate_distinct_session_ids() {
+    let mut first = SessionMachine::with_seeds([0x11; 16], gen_id(1));
+    let mut second = SessionMachine::with_seeds([0x22; 16], gen_id(1));
+    let first_generation = listen_service(&mut first, listen("foo"));
+    let second_generation = listen_service(&mut second, listen("foo"));
+    assert_eq!(first_generation, second_generation);
+    let owner = peer("OWNER-A");
+
+    let first_grant = first.step(
+        Tick::ZERO,
+        Input::Event(Event::Reserve {
+            service: name("foo"),
+            request_id: request(1),
+            generation: first_generation,
+            peer: owner.clone(),
+        }),
+    );
+    let first_session = first_grant
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::SendGrant { session_id, .. } => Some(session_id.clone()),
+            _ => None,
+        })
+        .expect("first SendGrant");
+    let second_grant = second.step(
+        Tick::ZERO,
+        Input::Event(Event::Reserve {
+            service: name("foo"),
+            request_id: request(2),
+            generation: second_generation,
+            peer: owner,
+        }),
+    );
+    let second_session = second_grant
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::SendGrant { session_id, .. } => Some(session_id.clone()),
+            _ => None,
+        })
+        .expect("second SendGrant");
+    assert_ne!(first_session, second_session);
+    assert!(first_session.as_str().starts_with("53"));
+    assert!(second_session.as_str().starts_with("53"));
+}
+
+#[test]
+fn wait_budget_caps_discovery_and_wait_zero_has_one_attempt_deadline() {
+    let owner = peer("OWNER-A");
+    let mut bounded = SessionMachine::new();
+    let clock = ManualClock::new(MonotonicMs::ZERO);
+    let (discover_request, attempt_id) = start_connect(
+        &mut bounded,
+        Tick::ZERO,
+        connect_with("foo", None, ms(3_000), ms(2_000)),
+    );
+    assert!(matches!(
+        bounded.attempt(&attempt_id).expect("attempt").phase(),
+        ConnectPhase::Discovering { deadline, .. } if *deadline == Tick::from_millis(2_000)
+    ));
+    assert_eq!(
+        bounded
+            .attempt(&attempt_id)
+            .expect("attempt")
+            .attempt_deadline(),
+        Tick::from_millis(2_000)
+    );
+    bounded.step(
+        tick_at(&clock, 500),
+        Input::Event(Event::DiscoveryOffer {
+            offer: simple_offer("foo", discover_request, gen_id(1), owner.clone(), true),
+        }),
+    );
+    let effects = bounded.step(tick_at(&clock, 2_000), Input::Timer(TimerTick::Tick));
+    assert!(
+        effects
+            .iter()
+            .all(|effect| !matches!(effect, Effect::SendReserve { .. }))
+    );
+    assert_eq!(connect_failed(&effects).0, ErrorCode::NoResponse);
+    assert!(bounded.attempts().is_empty());
+
+    // wait > discovery timeout still leaves only the remaining wait budget for
+    // the reservation reply.
+    let mut capped = SessionMachine::new();
+    let clock = ManualClock::new(MonotonicMs::ZERO);
+    let (discover_request, attempt_id) = start_connect(
+        &mut capped,
+        Tick::ZERO,
+        connect_with("foo", None, ms(3_000), ms(4_000)),
+    );
+    capped.step(
+        tick_at(&clock, 1_000),
+        Input::Event(Event::DiscoveryOffer {
+            offer: simple_offer("foo", discover_request, gen_id(1), owner.clone(), true),
+        }),
+    );
+    let effects = capped.step(tick_at(&clock, 3_000), Input::Timer(TimerTick::Tick));
+    let (reserve_request, _, _, _, _, _) = reserve_call(&effects);
+    assert!(matches!(
+        capped.attempt(&attempt_id).expect("attempt").phase(),
+        ConnectPhase::Reserving {
+            request_id,
+            deadline,
+            ..
+        } if *request_id == reserve_request && *deadline == Tick::from_millis(4_000)
+    ));
+
+    // --wait 0 allows one attempt with a single absolute attempt deadline; a
+    // late discovery tick cannot start a fresh full reply window.
+    let mut no_wait = SessionMachine::new();
+    let clock = ManualClock::new(MonotonicMs::ZERO);
+    let (discover_request, attempt_id) = start_connect(
+        &mut no_wait,
+        Tick::ZERO,
+        connect_with("foo", None, ms(3_000), ms(0)),
+    );
+    no_wait.step(
+        tick_at(&clock, 1_000),
+        Input::Event(Event::DiscoveryOffer {
+            offer: simple_offer("foo", discover_request, gen_id(1), owner, true),
+        }),
+    );
+    let effects = no_wait.step(tick_at(&clock, 5_000), Input::Timer(TimerTick::Tick));
+    let (reserve_request, _, _, _, _, _) = reserve_call(&effects);
+    assert!(matches!(
+        no_wait.attempt(&attempt_id).expect("attempt").phase(),
+        ConnectPhase::Reserving {
+            request_id,
+            deadline,
+            ..
+        } if *request_id == reserve_request && *deadline == Tick::from_millis(6_000)
+    ));
+    let expired = no_wait.step(tick_at(&clock, 6_000), Input::Timer(TimerTick::Tick));
+    let (code, devices, request_id) = connect_failed(&expired);
+    assert_eq!(code, ErrorCode::NoResponse);
+    assert_eq!(devices, vec![device("OWNER-A")]);
+    assert_eq!(request_id, reserve_request);
+    assert!(no_wait.attempts().is_empty());
+}
+
+#[test]
+fn post_deadline_reservation_grant_and_refusal_are_rejected() {
+    let owner = peer("OWNER-A");
+    let service = name("foo");
+    let generation = gen_id(1);
+
+    let mut grant_machine = SessionMachine::new();
+    let clock = ManualClock::new(MonotonicMs::ZERO);
+    let (discover_request, _) = start_connect(
+        &mut grant_machine,
+        Tick::ZERO,
+        connect_with("foo", None, ms(3_000), ms(150_000)),
+    );
+    grant_machine.step(
+        tick_at(&clock, 1_000),
+        Input::Event(Event::DiscoveryOffer {
+            offer: simple_offer("foo", discover_request, gen_id(1), owner.clone(), true),
+        }),
+    );
+    let effects = grant_machine.step(tick_at(&clock, 3_000), Input::Timer(TimerTick::Tick));
+    let (reserve_request, _, _, _, _, _) = reserve_call(&effects);
+    let late_grant = grant_machine.step(
+        tick_at(&clock, 6_000),
+        Input::Event(Event::ReserveGranted {
+            service: service.clone(),
+            request_id: reserve_request,
+            generation,
+            session_id: SessionId::from_bytes([0xAA; 16]),
+            peer: owner.clone(),
+        }),
+    );
+    assert!(late_grant.is_empty());
+    assert_eq!(grant_machine.attempts().len(), 1);
+    let expired = grant_machine.step(tick_at(&clock, 6_000), Input::Timer(TimerTick::Tick));
+    assert_eq!(connect_failed(&expired).0, ErrorCode::NoResponse);
+    assert!(grant_machine.attempts().is_empty());
+
+    let mut refusal_machine = SessionMachine::new();
+    let clock = ManualClock::new(MonotonicMs::ZERO);
+    let (discover_request, _) = start_connect(
+        &mut refusal_machine,
+        Tick::ZERO,
+        connect_with("foo", None, ms(3_000), ms(150_000)),
+    );
+    refusal_machine.step(
+        tick_at(&clock, 1_000),
+        Input::Event(Event::DiscoveryOffer {
+            offer: simple_offer("foo", discover_request, gen_id(1), owner.clone(), true),
+        }),
+    );
+    let effects = refusal_machine.step(tick_at(&clock, 3_000), Input::Timer(TimerTick::Tick));
+    let (reserve_request, _, _, _, _, _) = reserve_call(&effects);
+    let late_refusal = refusal_machine.step(
+        tick_at(&clock, 6_000),
+        Input::Event(Event::ReserveRefused {
+            service,
+            request_id: reserve_request,
+            generation,
+            peer: owner,
+            reason: ReserveRefusal::Busy,
+            retry_after: None,
+        }),
+    );
+    assert!(late_refusal.is_empty());
+    assert_eq!(refusal_machine.attempts().len(), 1);
+    let expired = refusal_machine.step(tick_at(&clock, 6_000), Input::Timer(TimerTick::Tick));
+    assert_eq!(connect_failed(&expired).0, ErrorCode::NoResponse);
+    assert!(refusal_machine.attempts().is_empty());
+}
