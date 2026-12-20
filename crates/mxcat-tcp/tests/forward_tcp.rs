@@ -13,7 +13,9 @@ use std::net::Ipv4Addr;
 use std::time::Duration;
 
 use mxcat_protocol::codec::{CloseCode, Frame, FrameOpcode};
-use mxcat_tcp::{ForwardError, StreamConfig, StreamStateError, forward_tcp_stream};
+use mxcat_tcp::{
+    ForwardError, INITIAL_RECEIVE_WINDOW, StreamConfig, StreamStateError, forward_tcp_stream,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
@@ -830,4 +832,90 @@ async fn malformed_and_credit_violating_frames_are_rejected_without_panic() {
         Err(ForwardError::State(StreamStateError::UnexpectedFinAck))
     ));
     assert_eq!(reset, Some(Frame::Reset(CloseCode::Protocol)));
+}
+
+async fn wait_sender_capacity(sender: &mpsc::Sender<Frame>, expected: usize, what: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if sender.capacity() == expected {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{what}: sender capacity {} never reached {expected}",
+            sender.capacity()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn high_water_read_pause_bounds_inbound_queue_and_resumes_below_low_water() {
+    let config = StreamConfig::default();
+    let chunk = 16 * 1024usize;
+    assert_eq!(config.initial_receive_window, INITIAL_RECEIVE_WINDOW);
+    // Small duplex buffer stalls the TCP writer while the peer sends four
+    // 16 KiB frames (the full 64 KiB initial receive credit).
+    let (fwd, client_io) = spawn_single_with_duplex(config, 1024, 8).await;
+    let (mut client_read, mut client_write) = tokio::io::split(client_io);
+    for _ in 0..4 {
+        fwd.peer_tx
+            .send(Frame::Data(vec![0xAB; chunk]))
+            .await
+            .expect("send inbound DATA");
+    }
+
+    // Three frames reach the 48 KiB high-water mark; the fourth stays queued
+    // in the transport channel because reads pause there.
+    wait_sender_capacity(&fwd.peer_tx, 7, "three frames accepted then paused").await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        fwd.peer_tx.capacity(),
+        7,
+        "fourth frame must not be read while reads are paused at high water"
+    );
+
+    // Drain exactly one frame. Queue occupancy reaches the 32 KiB low-water
+    // mark, which is still paused (resume strictly below half).
+    let mut buf = vec![0u8; chunk];
+    client_read
+        .read_exact(&mut buf)
+        .await
+        .expect("drain first frame");
+    assert!(buf.iter().all(|byte| *byte == 0xAB));
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        fwd.peer_tx.capacity(),
+        7,
+        "reads must remain paused at exactly low water"
+    );
+
+    // Completing the second frame drops occupancy below low water and resumes
+    // transport reads, consuming the fourth frame.
+    let mut drain = vec![0u8; chunk - 1024];
+    client_read
+        .read_exact(&mut drain)
+        .await
+        .expect("drain second frame");
+    assert!(drain.iter().all(|byte| *byte == 0xAB));
+    wait_sender_capacity(&fwd.peer_tx, 8, "fourth frame read after resume").await;
+
+    // Remaining bytes of all four frames arrive byte-exact without a stall.
+    let mut remaining = vec![0u8; 4 * chunk - chunk - (chunk - 1024)];
+    client_read
+        .read_exact(&mut remaining)
+        .await
+        .expect("drain remaining frames");
+    assert!(remaining.iter().all(|byte| *byte == 0xAB));
+
+    client_write
+        .shutdown()
+        .await
+        .expect("shutdown client write");
+    fwd.cancel.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(2), fwd.handle)
+        .await
+        .expect("cancelled forwarder timed out")
+        .expect("forwarder task panicked");
+    assert!(matches!(result, Err(ForwardError::Cancelled)));
 }

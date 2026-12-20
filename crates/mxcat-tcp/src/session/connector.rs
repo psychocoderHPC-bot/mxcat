@@ -18,8 +18,9 @@ use super::{
     SessionStreamState, StopController, StreamSlot, authorized_now, expiry_expired, recv_handshake,
     send_control_best_effort, send_handshake, validate_live_session,
 };
+use crate::budget::DaemonQueueBudget;
 use crate::endpoint::TcpError;
-use crate::forward::{ForwardError, forward_tcp_stream_with_send_window_and_expiry};
+use crate::forward::{ForwardError, forward_tcp_stream_with_send_window_and_expiry_and_budget};
 use crate::policy::{
     BoundAddressStatus, BoundTcpListener, EffectiveBind, InterfaceLookup, OsInterfaceLookup,
     SourceDecision,
@@ -35,6 +36,8 @@ pub struct ConnectorOptions {
     pub interface_lookup: Arc<dyn InterfaceLookup>,
     /// Suspend-aware authorization expiry guard for accept and forward paths.
     pub expiry: Option<Arc<dyn SessionExpiry>>,
+    /// Shared daemon-wide queue budget; if omitted a private budget is used.
+    pub daemon_budget: Option<Arc<DaemonQueueBudget>>,
 }
 
 impl ConnectorOptions {
@@ -44,6 +47,7 @@ impl ConnectorOptions {
             session,
             interface_lookup: Arc::new(OsInterfaceLookup),
             expiry: None,
+            daemon_budget: None,
         }
     }
 
@@ -56,6 +60,12 @@ impl ConnectorOptions {
     /// Attach a suspend-aware authorization deadline guard.
     pub fn with_expiry_guard(mut self, expiry: Arc<dyn SessionExpiry>) -> Self {
         self.expiry = Some(expiry);
+        self
+    }
+
+    /// Share one daemon-wide application queue budget across sessions.
+    pub fn with_daemon_budget(mut self, daemon_budget: Arc<DaemonQueueBudget>) -> Self {
+        self.daemon_budget = Some(daemon_budget);
         self
     }
 }
@@ -151,7 +161,13 @@ impl ConnectorSession {
         let local_addr = listener.listener.local_addr()?;
         let limits = NegotiatedLimits::new(options.session.stream.max_data_payload)
             .map_err(|error| SessionError::InvalidConfig(error.to_string()))?;
-        let state = SessionStreamState::new(&options.session.stream)?;
+        let state = match &options.daemon_budget {
+            Some(daemon_budget) => SessionStreamState::new_with_daemon(
+                &options.session.stream,
+                Arc::clone(daemon_budget),
+            )?,
+            None => SessionStreamState::new(&options.session.stream)?,
+        };
         let cancel = CancellationToken::new();
         let stop = StopController::new(cancel.clone());
         let runtime = Arc::new(ConnectorRuntime {
@@ -463,7 +479,7 @@ async fn run_connector_stream(
             }
             let (tcp_read, tcp_write) = socket.into_split();
             let (outbound, inbound) = channel.into_io();
-            match forward_tcp_stream_with_send_window_and_expiry(
+            match forward_tcp_stream_with_send_window_and_expiry_and_budget(
                 tcp_read,
                 tcp_write,
                 inbound,
@@ -472,6 +488,7 @@ async fn run_connector_stream(
                 receive_credit,
                 rt.cancel.clone(),
                 rt.expiry.clone(),
+                rt.state.session_budget(),
             )
             .await
             {

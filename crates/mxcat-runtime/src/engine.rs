@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mxcat_core::{CoreError, ExitStatus};
-use mxcat_tcp::TcpError;
+use mxcat_tcp::{DaemonQueueBudget, StreamConfig, TcpError};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -673,6 +673,8 @@ pub struct EngineInner {
     sync_controls_processed: Arc<AtomicU64>,
     protocol_events_processed: Arc<AtomicU64>,
     heartbeat_pongs_processed: Arc<AtomicU64>,
+    /// Daemon-wide application queue budget shared by every TCP session.
+    pub(crate) daemon_queue_budget: Arc<DaemonQueueBudget>,
 }
 
 /// Credential/trust generation captured before an await that may attach a
@@ -1111,6 +1113,7 @@ impl EngineInner {
             self.totp.clone(),
             self.totp_clock_monitor.clone(),
             self.totp_policy_lock.clone(),
+            self.daemon_queue_budget.clone(),
         );
         let handle = tokio::spawn(async move {
             actor.run(rx).await;
@@ -1351,6 +1354,8 @@ impl RuntimeEngine {
                 sync_controls_processed: Arc::new(AtomicU64::new(0)),
                 protocol_events_processed: Arc::new(AtomicU64::new(0)),
                 heartbeat_pongs_processed: Arc::new(AtomicU64::new(0)),
+                daemon_queue_budget: DaemonQueueBudget::new(&StreamConfig::default())
+                    .expect("default daemon queue budget configuration is valid"),
             }),
         }
     }
@@ -1975,8 +1980,15 @@ impl EngineHandler for RuntimeEngine {
                     .map_err(|error| error.to_ipc_error())?;
                 self.inner.register_local_job(&service)
             };
-            let result =
-                crate::local_signaling::run_local_job(ctx, job, spec, cancel, events).await;
+            let result = crate::local_signaling::run_local_job(
+                ctx,
+                job,
+                spec,
+                cancel,
+                events,
+                self.inner.daemon_queue_budget.clone(),
+            )
+            .await;
             drop(registration);
             result
         })

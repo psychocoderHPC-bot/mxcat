@@ -1029,8 +1029,9 @@ pub(crate) async fn run_local_job(
     spec: LocalJobSpec,
     cancel: tokio_util::sync::CancellationToken,
     events: crate::daemon::JobEventSender,
+    daemon_budget: std::sync::Arc<mxcat_tcp::DaemonQueueBudget>,
 ) -> Result<(), crate::ipc::IpcError> {
-    runtime::run_job(ctx, job, spec, cancel, events).await
+    runtime::run_job(ctx, job, spec, cancel, events, daemon_budget).await
 }
 
 #[cfg(not(feature = "local-signaling"))]
@@ -1040,6 +1041,7 @@ pub(crate) async fn run_local_job(
     _spec: LocalJobSpec,
     _cancel: tokio_util::sync::CancellationToken,
     _events: crate::daemon::JobEventSender,
+    _daemon_budget: std::sync::Arc<mxcat_tcp::DaemonQueueBudget>,
 ) -> Result<(), crate::ipc::IpcError> {
     Err(unsupported_ipc_error())
 }
