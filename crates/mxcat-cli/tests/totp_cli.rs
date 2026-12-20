@@ -134,6 +134,15 @@ fn error_mappings_cover_totp_codes() {
         recovery_for_error_code("AUTH_UNSUPPORTED").contains("totp-v1"),
         "AUTH_UNSUPPORTED recovery must mention the feature"
     );
+    let denied_recovery = recovery_for_error_code("AUTH_DENIED");
+    assert!(
+        denied_recovery.contains("passphrase-vault"),
+        "AUTH_DENIED recovery must state passphrase-vault recovery: {denied_recovery}"
+    );
+    assert!(
+        !denied_recovery.contains("OS or vault"),
+        "AUTH_DENIED recovery must not claim OS-keyring recovery: {denied_recovery}"
+    );
 }
 
 #[cfg(not(feature = "totp-v1"))]
@@ -827,11 +836,15 @@ mod feature_on {
     }
 
     struct ListState {
+        ping_calls: usize,
         list_required: Vec<String>,
         list_calls: usize,
         listen_totp: Vec<(String, Option<String>)>,
         connect_totp: Vec<(String, bool)>,
+        plain_listen: Vec<String>,
+        plain_connect: Vec<String>,
         lock_calls: usize,
+        unlock_calls: usize,
     }
 
     fn spawn_list_server(
@@ -851,11 +864,15 @@ mod feature_on {
         std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))
             .expect("socket mode");
         let state = Arc::new(Mutex::new(ListState {
+            ping_calls: 0,
             list_required: Vec::new(),
             list_calls: 0,
             listen_totp: Vec::new(),
             connect_totp: Vec::new(),
+            plain_listen: Vec::new(),
+            plain_connect: Vec::new(),
             lock_calls: 0,
+            unlock_calls: 0,
         }));
         let task_state = state.clone();
         let task = rt.spawn(async move {
@@ -878,13 +895,16 @@ mod feature_on {
                             break;
                         };
                         let response = match frame.request {
-                            IpcRequest::Ping => IpcResponse::Ok {
-                                result: IpcResult::Pong {
-                                    server_version: "0.1.0".into(),
-                                    protocol: 1,
-                                    supported_features: features.clone(),
-                                },
-                            },
+                            IpcRequest::Ping => {
+                                state.lock().unwrap().ping_calls += 1;
+                                IpcResponse::Ok {
+                                    result: IpcResult::Pong {
+                                        server_version: "0.1.0".into(),
+                                        protocol: 1,
+                                        supported_features: features.clone(),
+                                    },
+                                }
+                            }
                             IpcRequest::TotpList => {
                                 let mut guard = state.lock().unwrap();
                                 guard.list_calls += 1;
@@ -897,6 +917,28 @@ mod feature_on {
                                 state.lock().unwrap().lock_calls += 1;
                                 IpcResponse::Ok {
                                     result: IpcResult::Locked,
+                                }
+                            }
+                            IpcRequest::Unlock { .. } => {
+                                state.lock().unwrap().unlock_calls += 1;
+                                IpcResponse::Ok {
+                                    result: IpcResult::Unlocked {
+                                        user: None,
+                                        device: None,
+                                        homeserver: None,
+                                    },
+                                }
+                            }
+                            IpcRequest::Listen { job } => {
+                                state.lock().unwrap().plain_listen.push(job.name);
+                                IpcResponse::Error {
+                                    error: IpcError::invalid_request("captured listen"),
+                                }
+                            }
+                            IpcRequest::Connect { job } => {
+                                state.lock().unwrap().plain_connect.push(job.name);
+                                IpcResponse::Error {
+                                    error: IpcError::invalid_request("captured connect"),
                                 }
                             }
                             IpcRequest::ListenTotp { job, factor } => {
@@ -991,7 +1033,7 @@ mod feature_on {
         assert!(stdout.contains("2fa:"));
         assert!(stdout.contains("opencode"));
 
-        // Lock maps directly without a TOTP capability ping.
+        // Lock requires the TOTP capability ping before sending Lock.
         let lock = env.run(&["--json", "lock"]);
         assert_eq!(lock.status.code(), Some(0), "{:?}", output_text(&lock));
         let (stdout, stderr) = output_text(&lock);
@@ -999,7 +1041,11 @@ mod feature_on {
         let events = json_lines(&stdout);
         assert_eq!(events[0]["action"].as_str(), Some("lock"));
         assert!(events[0]["message"].as_str().unwrap().contains("locked"));
-        assert_eq!(state.lock().unwrap().lock_calls, 1);
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.ping_calls, 3, "list x2 plus lock capability ping");
+            assert_eq!(guard.lock_calls, 1);
+        }
 
         // listen/connect TOTP mapping preserves bare service-name resolution,
         // explicit =factor values and --2fa-stdin.
@@ -1076,6 +1122,107 @@ mod feature_on {
             Some(&("foo".to_owned(), false))
         );
 
+        server.abort();
+    }
+
+    #[test]
+    fn lock_unlock_and_plain_jobs_capability_boundary() {
+        let env = TestEnv::new();
+        let rt = build_rt();
+        let list_result = IpcResult::TotpList {
+            vault_state: "unsupported".into(),
+            backend: "unavailable".into(),
+            installation_id: None,
+            profiles: Vec::new(),
+            bindings: Vec::new(),
+            clock_jump_warning: None,
+        };
+        let (state, server) = spawn_list_server(&rt, &env, false, list_result);
+        let lock = env.run(&["--json", "lock"]);
+        let _ = assert_error_json(&lock, "AUTH_UNSUPPORTED", 10);
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.ping_calls, 1);
+            assert_eq!(
+                guard.lock_calls, 0,
+                "lock must not be sent without capability"
+            );
+        }
+        let (code, output) = run_on_pty(&env, &["--json", "unlock"], b"");
+        assert_eq!(code, Some(10), "unlock output: {output}");
+        assert!(output.contains("AUTH_UNSUPPORTED"), "{output}");
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.ping_calls, 2);
+            assert_eq!(
+                guard.unlock_calls, 0,
+                "unlock must not be sent without capability"
+            );
+        }
+        // Plain Matrix jobs skip the CLI capability probe (documented
+        // exclusion); the daemon owns sticky-policy fail-closed enforcement.
+        let plain_listen = env.run(&[
+            "--json",
+            "listen",
+            "foo",
+            "-p",
+            "4096",
+            "--no-stun",
+            "--turn",
+            "off",
+        ]);
+        assert_eq!(plain_listen.status.code(), Some(2));
+        assert!(output_text(&plain_listen).1.contains("INVALID_REQUEST"));
+        let plain_connect = env.run(&[
+            "--json",
+            "connect",
+            "foo",
+            "-p",
+            "8080",
+            "--no-stun",
+            "--turn",
+            "off",
+        ]);
+        assert_eq!(plain_connect.status.code(), Some(2));
+        assert!(output_text(&plain_connect).1.contains("INVALID_REQUEST"));
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(
+                guard.ping_calls, 2,
+                "plain jobs must not ping TOTP capability"
+            );
+            assert_eq!(guard.plain_listen, vec!["foo".to_owned()]);
+            assert_eq!(guard.plain_connect, vec!["foo".to_owned()]);
+            assert!(guard.listen_totp.is_empty());
+            assert!(guard.connect_totp.is_empty());
+        }
+        server.abort();
+
+        // With the capability present, lock and unlock each preflight then map.
+        let env = TestEnv::new();
+        let (state, server) = spawn_list_server(
+            &rt,
+            &env,
+            true,
+            IpcResult::TotpList {
+                vault_state: "unlocked".into(),
+                backend: "passphrase".into(),
+                installation_id: None,
+                profiles: Vec::new(),
+                bindings: Vec::new(),
+                clock_jump_warning: None,
+            },
+        );
+        let lock = env.run(&["--json", "lock"]);
+        assert_eq!(lock.status.code(), Some(0), "{:?}", output_text(&lock));
+        let (code, output) = run_on_pty(&env, &["--json", "unlock"], b"SYNTHETIC-PASS\n");
+        assert_eq!(code, Some(0), "unlock output: {output}");
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.ping_calls, 2);
+            assert_eq!(guard.lock_calls, 1);
+            assert_eq!(guard.unlock_calls, 1);
+        }
         server.abort();
     }
 
@@ -2005,6 +2152,11 @@ mod feature_on {
         );
         assert_eq!(code, Some(10), "keyring recovery output: {output}");
         assert!(output.contains("AUTH_UNSUPPORTED"), "{output}");
+        assert!(
+            output.contains("passphrase-backed") || output.contains("user-presence"),
+            "keyring recovery must name the passphrase-vault requirement: {output}"
+        );
+        assert!(!output.contains("OS or vault reauthentication"), "{output}");
         {
             let guard = state.lock().unwrap();
             assert_eq!(guard.list_calls, 3);

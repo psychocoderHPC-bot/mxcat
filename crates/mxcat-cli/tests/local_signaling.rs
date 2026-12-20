@@ -1062,6 +1062,51 @@ mod local_on {
         job_role: Arc<Mutex<String>>,
     }
 
+    fn spawn_rejecting_ping_server(
+        rt: &tokio::runtime::Runtime,
+        env: &TestEnv,
+        profile: &str,
+        error: IpcError,
+    ) -> (Arc<Mutex<usize>>, JoinHandle<()>) {
+        let paths = env.paths(profile);
+        paths.prepare_runtime().expect("prepare runtime");
+        let socket_path = paths.socket_path.clone();
+        let _ = fs::remove_file(&socket_path);
+        let listener = rt
+            .block_on(async { tokio::net::UnixListener::bind(&socket_path) })
+            .expect("bind rejecting fake socket");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))
+                .expect("socket mode");
+        }
+        let accepted = Arc::new(Mutex::new(0usize));
+        let task_accepted = accepted.clone();
+        let task = rt.spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                *task_accepted.lock().unwrap() += 1;
+                let error = error.clone();
+                tokio::spawn(async move {
+                    if let Ok(body) = read_frame_bytes(&mut stream).await
+                        && let Ok(frame) = mxcat_runtime::decode_client_request_frame(&body)
+                    {
+                        let response = ResponseFrame {
+                            protocol: 1,
+                            id: frame.id,
+                            response: IpcResponse::Error { error },
+                        };
+                        if let Ok(bytes) = encode_frame(&response) {
+                            let _ = stream.write_all(&bytes).await;
+                            let _ = stream.flush().await;
+                        }
+                    }
+                    drop(stream);
+                });
+            }
+        });
+        (accepted, task)
+    }
+
     fn spawn_fake_server(
         rt: &tokio::runtime::Runtime,
         env: &TestEnv,
@@ -1702,6 +1747,54 @@ mod local_on {
             vec![mxcat_runtime::FEATURE_LOCAL_SIGNALING_V1.to_owned()]
         );
         server.abort();
+    }
+
+    #[test]
+    fn local_capability_ping_rejection_does_not_reconnect() {
+        let rt = build_rt();
+        for (profile, error, expected_code) in [
+            (
+                "lab-version",
+                IpcError::version_mismatch(),
+                "IPC_VERSION_MISMATCH",
+            ),
+            (
+                "lab-feature",
+                IpcError::unsupported_feature(mxcat_runtime::FEATURE_LOCAL_SIGNALING_V1),
+                "UNSUPPORTED_FEATURE",
+            ),
+        ] {
+            let env = TestEnv::new();
+            let (accepted, server) = spawn_rejecting_ping_server(&rt, &env, profile, error);
+            let out = env.run(&[
+                "--profile",
+                profile,
+                "--json",
+                "discover",
+                "foo",
+                "--signaling",
+                "direct",
+                "--peer",
+                "127.0.0.1:19000",
+                "--identity-dir",
+                "/tmp/mxcat-connector",
+            ]);
+            let (stdout, stderr) = output_text(&out);
+            assert_eq!(
+                out.status.code(),
+                Some(10),
+                "stdout {stdout} stderr {stderr}"
+            );
+            assert!(stdout.is_empty(), "stdout {stdout}");
+            let value: Value = serde_json::from_str(stderr.trim()).expect("error JSON");
+            assert_eq!(value["code"], expected_code, "stderr {stderr}");
+            assert_eq!(
+                *accepted.lock().unwrap(),
+                1,
+                "rejection response must not trigger reconnect"
+            );
+            server.abort();
+        }
     }
 
     #[test]

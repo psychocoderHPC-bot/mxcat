@@ -314,7 +314,7 @@ async fn ping_local_capability(
 
 fn action_needs_totp(action: &Action) -> bool {
     match action {
-        Action::Twofa(_) => true,
+        Action::Twofa(_) | Action::Lock | Action::Unlock => true,
         Action::Listen(job) => job.totp.is_some(),
         Action::Connect(job) => job.totp.is_some() || job.totp_stdin,
         _ => false,
