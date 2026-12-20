@@ -14,10 +14,9 @@ repository.workspace = true
 default = ["matrix-sdk", "webrtc-backend"]
 matrix-sdk = ["mxcat-matrix/sdk"]
 webrtc-backend = ["mxcat-rtc/webrtc-backend"]
-local-signaling = ["dep:mxcat-local", "mxcat-local/mdns"]
+local-signaling = ["dep:mxcat-local"]
 totp-v1 = [
     "dep:mxcat-totp",
-    "mxcat-totp/keyring",
     "dep:secrecy",
     "dep:getrandom",
 ]
@@ -44,6 +43,12 @@ tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 zeroize.workspace = true
+
+# Linux-only dependency features stay target-scoped: Android and other
+# targets keep local-signaling and totp-v1 without requesting mDNS or keyring.
+[target.'cfg(target_os = "linux")'.dependencies]
+mxcat-local = { path = "../mxcat-local", optional = true, features = ["mdns"] }
+mxcat-totp = { path = "../mxcat-totp", optional = true, features = ["keyring"] }
 
 [dev-dependencies]
 rcgen = { version = "=0.14.12", default-features = false, features = ["crypto", "pem", "ring"] }

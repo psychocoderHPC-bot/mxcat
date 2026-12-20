@@ -162,8 +162,10 @@ def main() -> int:
             not default_off_passes(result)
             and result["local_signaling_default_on"] is True
             and result["local_signaling_runtime_default_on"] is True
-            and "mxcat-runtime" in result["local_signaling_default_on_crates"],
-            "runtime default local-signaling is detected",
+            and "mxcat-runtime" in result["local_signaling_default_on_crates"]
+            and "mxcat-local/mdns"
+            in result["default_feature_closures"]["mxcat-runtime"],
+            "runtime default local-signaling is detected including target-scoped mdns",
         )
 
         def runtime_totp(root: Path) -> None:
@@ -180,8 +182,11 @@ def main() -> int:
             "runtime_default_totp_v1_fails",
             not default_off_passes(result)
             and result["totp_v1_default_on"] is True
-            and "mxcat-runtime" in result["totp_v1_default_on_crates"],
-            "runtime default totp-v1 is detected",
+            and "mxcat-runtime" in result["totp_v1_default_on_crates"]
+            and result["mxcat_totp_keyring_default_on"] is True
+            and "mxcat-totp/keyring"
+            in result["default_feature_closures"]["mxcat-runtime"],
+            "runtime default totp-v1 is detected including target-scoped keyring",
         )
 
         def totp_keyring(root: Path) -> None:

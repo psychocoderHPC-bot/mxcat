@@ -17,7 +17,7 @@ mxcat keeps Matrix as the default signaling backend. The local signaling feature
 
 ## Feature gating and builds
 
-`mxcat-local` is a workspace crate whose default feature set is empty. Its optional `mdns` feature is Linux-only and enables `mdns-sd = 0.23.1`; the crate carries rustls, tokio-rustls, rustls-pki-types, x509-parser, sha2, and nix for identity and direct transport support. No Go component is required.
+`mxcat-local` is a workspace crate whose default feature set is empty. Its optional `mdns` feature is Linux-only and enables `mdns-sd = 0.23.1`; `mxcat-runtime` activates it only through its Linux target-specific dependency entry, so Android and other targets build direct local signaling without the mDNS feature. The crate carries rustls, tokio-rustls, rustls-pki-types, x509-parser, sha2, and nix for identity and direct transport support. No Go component is required.
 
 The Linux test build uses a `local-signaling` Cargo feature on `mxcat-cli` that enables `mxcat-runtime/local-signaling`. The feature is off by default:
 

@@ -50,18 +50,58 @@ def closure(features: dict[str, list[str]], start: list[str]) -> set[str]:
     return seen
 
 
-def _dependency_packages(data: dict[str, Any]) -> dict[str, str]:
-    packages: dict[str, str] = {}
+def _dependency_tables(data: dict[str, Any]) -> list[dict[str, Any]]:
+    tables: list[dict[str, Any]] = []
     for table_name in ("dependencies", "build-dependencies"):
         table = data.get(table_name, {})
-        if not isinstance(table, dict):
-            continue
+        if isinstance(table, dict):
+            tables.append(table)
+    targets = data.get("target", {})
+    if isinstance(targets, dict):
+        for target_cfg in targets.values():
+            if not isinstance(target_cfg, dict):
+                continue
+            for table_name in ("dependencies", "build-dependencies"):
+                table = target_cfg.get(table_name, {})
+                if isinstance(table, dict):
+                    tables.append(table)
+    return tables
+
+
+def _dependency_packages(data: dict[str, Any]) -> dict[str, str]:
+    packages: dict[str, str] = {}
+    for table in _dependency_tables(data):
         for key, spec in table.items():
             if isinstance(spec, dict) and isinstance(spec.get("package"), str):
                 packages[key] = spec["package"]
             else:
                 packages[key] = key
     return packages
+
+
+def _target_dependency_features(data: dict[str, Any]) -> dict[str, list[str]]:
+    """Dependency features added by target-specific dependency tables."""
+    added: dict[str, list[str]] = {}
+    targets = data.get("target", {})
+    if not isinstance(targets, dict):
+        return added
+    for target_cfg in targets.values():
+        if not isinstance(target_cfg, dict):
+            continue
+        for table_name in ("dependencies", "build-dependencies"):
+            table = target_cfg.get(table_name, {})
+            if not isinstance(table, dict):
+                continue
+            for key, spec in table.items():
+                if not isinstance(spec, dict):
+                    continue
+                feature_list = spec.get("features", [])
+                if not isinstance(feature_list, list):
+                    continue
+                added.setdefault(key, []).extend(
+                    str(feature) for feature in feature_list if isinstance(feature, str)
+                )
+    return {key: sorted(set(values)) for key, values in added.items()}
 
 
 def _workspace_manifests(root: Path) -> dict[str, tuple[Path, dict[str, Any]]]:
@@ -94,19 +134,38 @@ def resolve_closure(
     feature_map: dict[str, dict[str, list[str]]],
     deps_map: dict[str, dict[str, str]],
     start: list[str],
+    target_dep_features: dict[str, dict[str, list[str]]] | None = None,
 ) -> set[tuple[str, str]]:
-    """Resolve crate/feature entries across workspace manifests."""
+    """Resolve crate/feature entries across workspace manifests.
+
+    Optional dependencies activated by a feature also contribute any
+    target-specific dependency features (for example Linux-only mdns/keyring
+    entries) so default-off checks cannot be weakened by moving a Linux feature
+    into a target-scoped dependency table.
+    """
+    target_dep_features = target_dep_features or {}
     seen: set[tuple[str, str]] = set()
     stack: list[tuple[str, str]] = []
 
+    def push_target_dep_features(current_crate: str, dep_key: str) -> None:
+        target = deps_map.get(current_crate, {}).get(dep_key, dep_key)
+        for feature in target_dep_features.get(current_crate, {}).get(dep_key, []):
+            stack.append((target, feature))
+
     def push_entry(current_crate: str, entry: str) -> None:
-        if entry.startswith("dep:") or (":" in entry and "/" not in entry):
+        if entry.startswith("dep:"):
+            push_target_dep_features(current_crate, entry[4:])
+            return
+        if ":" in entry and "/" not in entry:
             return
         if "/" in entry:
             dep_key, dep_feature = entry.split("/", 1)
+            weak = dep_key.endswith("?")
             dep_key = dep_key.removesuffix("?")
             target = deps_map.get(current_crate, {}).get(dep_key, dep_key)
             stack.append((target, dep_feature))
+            if not weak:
+                push_target_dep_features(current_crate, dep_key)
         else:
             stack.append((current_crate, entry))
 
@@ -126,22 +185,29 @@ def detect(root: Path = REPO) -> dict[str, Any]:
     manifests = _workspace_manifests(root)
     features: dict[str, dict[str, list[str]]] = {}
     deps_map: dict[str, dict[str, str]] = {}
+    target_dep_features: dict[str, dict[str, list[str]]] = {}
     for name, (_, data) in manifests.items():
         feature_table = data.get("features", {})
         features[name] = {
             key: list(value) for key, value in feature_table.items()
         }
         deps_map[name] = _dependency_packages(data)
+        target_dep_features[name] = _target_dependency_features(data)
     for crate in TRACKED_CRATES:
         if crate not in features:
             features[crate] = feature_data(crate, root)
             deps_map[crate] = {}
+            target_dep_features[crate] = {}
 
     resolutions: dict[str, set[tuple[str, str]]] = {}
     default_closures: dict[str, list[str]] = {}
     for crate, data in features.items():
         resolved = resolve_closure(
-            crate, features, deps_map, data.get("default", [])
+            crate,
+            features,
+            deps_map,
+            data.get("default", []),
+            target_dep_features,
         )
         resolutions[crate] = resolved
         default_closures[crate] = sorted(
