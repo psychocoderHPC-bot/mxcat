@@ -2053,8 +2053,20 @@ async fn direct_startup_timeout_and_bind_conflict_map_to_typed_errors() {
     let mut daemon = DaemonHandle::start(&env, "local-timeout-bind").await;
 
     // An endpoint that is not listening yields transient connection-refused
-    // failures until the configured short startup deadline expires.
-    let placeholder_addr = format!("127.0.0.1:{}", free_port());
+    // failures until the configured short startup deadline expires. Keep the
+    // socket bound without listening so parallel tests cannot claim the port
+    // and answer with a typed auth error instead of refusing the connection.
+    let placeholder_socket = tokio::net::TcpSocket::new_v4().expect("placeholder socket");
+    placeholder_socket
+        .bind("127.0.0.1:0".parse().expect("placeholder bind addr"))
+        .expect("bind placeholder");
+    let placeholder_addr = format!(
+        "127.0.0.1:{}",
+        placeholder_socket
+            .local_addr()
+            .expect("placeholder addr")
+            .port()
+    );
     let mut signaling = direct_signal(
         false,
         None,
@@ -2079,6 +2091,7 @@ async fn direct_startup_timeout_and_bind_conflict_map_to_typed_errors() {
     let error = wait_ended_error(&mut daemon.client, Duration::from_secs(3)).await;
     assert_eq!(error.code, "NO_RESPONSE");
     assert!(started.elapsed() < Duration::from_secs(2));
+    drop(placeholder_socket);
 
     // A bind conflict maps to LOCAL_SOCKET_FAILURE instead of retrying forever
     // or leaking a job.

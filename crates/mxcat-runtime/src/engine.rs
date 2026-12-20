@@ -1340,6 +1340,15 @@ impl Drop for RuntimeEngine {
         {
             handle.abort();
         }
+        if let Some(handle) = self
+            .inner
+            .totp_purge_task
+            .lock()
+            .expect("totp purge task mutex poisoned")
+            .take()
+        {
+            handle.abort();
+        }
     }
 }
 
@@ -1619,6 +1628,20 @@ impl EngineHandler for RuntimeEngine {
                 .expect("auth refresh task mutex poisoned")
                 .take();
             if let Some(mut handle) = refresh_task
+                && tokio::time::timeout(Duration::from_secs(1), &mut handle)
+                    .await
+                    .is_err()
+            {
+                handle.abort();
+                let _ = handle.await;
+            }
+            let purge_task = self
+                .inner
+                .totp_purge_task
+                .lock()
+                .expect("totp purge task mutex poisoned")
+                .take();
+            if let Some(mut handle) = purge_task
                 && tokio::time::timeout(Duration::from_secs(1), &mut handle)
                     .await
                     .is_err()
