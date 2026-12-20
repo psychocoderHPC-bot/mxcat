@@ -47,6 +47,10 @@ pub const IPC_HEADER_BYTES: usize = 4;
 pub const MAX_SEEN_REQUEST_IDS: usize = 1024;
 /// Maximum buffered events on a client while waiting for a response.
 pub const MAX_PENDING_CLIENT_EVENTS: usize = 1024;
+/// Maximum accepted discovery collection window in milliseconds.
+pub const MAX_DISCOVERY_TIMEOUT_MS: u64 = 300_000;
+/// Maximum concurrent pending discovery requests in the engine actor.
+pub const MAX_PENDING_DISCOVERIES: usize = 16;
 /// Bounded outbound connection event queue.
 pub const CONNECTION_EVENT_BUFFER: usize = 64;
 /// Mandatory capability for protected listener/connect jobs.
@@ -1018,13 +1022,12 @@ impl IpcRequest {
                     ServiceName::new(name)
                         .map_err(|_| IpcError::invalid_request("invalid service name"))?;
                 }
-                if discovery_timeout_ms
-                    .as_ref()
-                    .is_some_and(|value| *value == 0)
+                if let Some(value) = discovery_timeout_ms
+                    && (*value == 0 || *value > MAX_DISCOVERY_TIMEOUT_MS)
                 {
-                    return Err(IpcError::invalid_request(
-                        "discovery timeout must be positive",
-                    ));
+                    return Err(IpcError::invalid_request(format!(
+                        "discovery timeout must be between 1 and {MAX_DISCOVERY_TIMEOUT_MS} ms"
+                    )));
                 }
             }
             Self::Listen { job } => job.validate()?,

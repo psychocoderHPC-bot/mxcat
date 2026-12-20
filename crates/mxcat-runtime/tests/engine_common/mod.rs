@@ -847,6 +847,7 @@ struct HubState {
     frozen_control: BTreeSet<String>,
     tamper_hello_method: Option<String>,
     fail_protocol_once: BTreeSet<(String, String)>,
+    drop_protocol_once: BTreeSet<(String, String)>,
     forge_ready_devices: BTreeSet<String>,
     drop_ready_control_devices: BTreeSet<String>,
     rtc_pending: BTreeMap<String, PendingRtc>,
@@ -856,6 +857,7 @@ struct HubState {
     turn_provider_results: BTreeMap<String, String>,
     turn_policies: BTreeMap<String, Vec<String>>,
     enrollment_sent: Vec<(String, String, EnrollmentMessage)>,
+    protocol_sent: Vec<(String, String, Message)>,
     synced_approvals: Vec<(String, ApprovalState)>,
     inbound_approval_overrides: BTreeMap<String, bool>,
     path_kind_errors: BTreeMap<String, String>,
@@ -891,6 +893,7 @@ impl LoopbackHub {
                 frozen_control: BTreeSet::new(),
                 tamper_hello_method: None,
                 fail_protocol_once: BTreeSet::new(),
+                drop_protocol_once: BTreeSet::new(),
                 forge_ready_devices: BTreeSet::new(),
                 drop_ready_control_devices: BTreeSet::new(),
                 rtc_pending: BTreeMap::new(),
@@ -900,6 +903,7 @@ impl LoopbackHub {
                 turn_provider_results: BTreeMap::new(),
                 turn_policies: BTreeMap::new(),
                 enrollment_sent: Vec::new(),
+                protocol_sent: Vec::new(),
                 synced_approvals: Vec::new(),
                 inbound_approval_overrides: BTreeMap::new(),
                 path_kind_errors: BTreeMap::new(),
@@ -983,6 +987,38 @@ impl LoopbackHub {
 
     pub fn sent_enrollments(&self) -> Vec<(String, String, EnrollmentMessage)> {
         self.inner.lock().unwrap().enrollment_sent.clone()
+    }
+
+    pub fn sent_protocol(&self) -> Vec<(String, String, Message)> {
+        self.inner.lock().unwrap().protocol_sent.clone()
+    }
+
+    /// Inject one protocol event straight into a device inbox with explicit
+    /// authenticated sender verification/approval flags.
+    pub fn inject_protocol(
+        &self,
+        sender_device: &str,
+        recipient: &str,
+        verified: bool,
+        approved: bool,
+        message: Message,
+    ) {
+        let guard = self.inner.lock().unwrap();
+        let Some(sender) = guard.devices.get(sender_device) else {
+            return;
+        };
+        let fingerprint = key_fingerprint(&sender.key);
+        let event = InboundEvent::Protocol(InboundProtocol {
+            sender_device: sender_device.to_owned(),
+            sender_key: sender.key.clone(),
+            sender_key_fingerprint: fingerprint,
+            verified,
+            approved,
+            message,
+        });
+        if let Some(inbox) = guard.inboxes.get(recipient) {
+            let _ = inbox.send(event);
+        }
     }
 
     pub fn approvals_synced_to(&self, device_id: &str) -> Option<ApprovalState> {
@@ -1332,6 +1368,23 @@ impl LoopbackHub {
             .remove(&(device_id.to_owned(), kind.to_owned()))
     }
 
+    /// Silently drop the next outgoing protocol message of `kind` from `device_id`.
+    pub fn drop_protocol_once(&self, device_id: &str, kind: &str) {
+        self.inner
+            .lock()
+            .unwrap()
+            .drop_protocol_once
+            .insert((device_id.to_owned(), kind.to_owned()));
+    }
+
+    fn take_protocol_drop(&self, device_id: &str, kind: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .drop_protocol_once
+            .remove(&(device_id.to_owned(), kind.to_owned()))
+    }
+
     pub fn set_forge_ready_before_totp(&self, device_id: &str, enabled: bool) {
         let mut guard = self.inner.lock().unwrap();
         if enabled {
@@ -1458,6 +1511,14 @@ impl LoopbackHub {
         let mut guard = self.inner.lock().unwrap();
         if guard.frozen_control.contains(sender_device) {
             return Ok(());
+        }
+        let record = (
+            sender_device.to_owned(),
+            recipient.to_owned(),
+            message.clone(),
+        );
+        if guard.protocol_sent.len() < 2048 {
+            guard.protocol_sent.push(record);
         }
         if guard.defer_rtc_offer_until_ice_done.contains(sender_device)
             && message.kind == mxcat_protocol::MessageKind::RtcOffer
@@ -1686,6 +1747,12 @@ impl MatrixBackend for LoopbackBackend {
                 return Err(EngineError::Backend(
                     "injected protocol send failure".into(),
                 ));
+            }
+            if self
+                .hub
+                .take_protocol_drop(&self.identity.device_id, message.kind.as_str())
+            {
+                return Ok(());
             }
             self.hub
                 .deliver_protocol(&self.identity.device_id, recipient, message)

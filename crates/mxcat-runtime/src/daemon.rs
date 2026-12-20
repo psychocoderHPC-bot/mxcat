@@ -472,6 +472,12 @@ pub trait EngineHandler: Send + Sync + 'static {
         Box::pin(async {})
     }
 
+    /// Cancel one job already removed from the daemon registry and wait until
+    /// the engine actor has torn down its listener/attempt/session state.
+    fn stop_job<'a>(&'a self, _job_id: &'a str) -> EngineFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
     /// Notify the engine that one client connection closed so connection-owned
     /// interactive work (such as SAS verification) can be cancelled.
     fn connection_closed<'a>(&'a self, _connection_id: u64) -> EngineFuture<'a, ()> {
@@ -1790,11 +1796,16 @@ impl IpcConnectionHandler for DaemonHandler {
                     .registry()
                     .status(job.as_deref(), ctx.connection_id)
                     .map(|jobs| IpcResult::Status { jobs }),
-                IpcRequest::Stop { selector } => self
-                    .state
-                    .registry()
-                    .stop_by_selector(&selector)
-                    .map(|job| IpcResult::Stopped { job }),
+                IpcRequest::Stop { selector } => {
+                    let job = self.state.registry().stop_by_selector(&selector);
+                    match job {
+                        Ok(job) => {
+                            self.state.engine.stop_job(&job).await;
+                            Ok(IpcResult::Stopped { job })
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
                 IpcRequest::Daemon => {
                     let active_jobs = self.state.registry().len();
                     Ok(IpcResult::DaemonInfo {

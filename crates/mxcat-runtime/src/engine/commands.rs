@@ -81,7 +81,7 @@ pub async fn handle_command(
         EngineCommand::Discover {
             name,
             discovery_timeout_ms,
-        } => discover(actor_tx, name, discovery_timeout_ms).await,
+        } => discover(actor_tx, ctx, name, discovery_timeout_ms).await,
         EngineCommand::Logout => logout(inner, actor_tx, ctx).await,
         EngineCommand::Doctor {
             network,
@@ -1845,21 +1845,24 @@ async fn revoke(
 
 async fn discover(
     actor_tx: &mpsc::Sender<ActorMsg>,
+    ctx: &EngineContext,
     name: Option<String>,
     discovery_timeout_ms: Option<u64>,
 ) -> Result<IpcResult, EngineError> {
     if let Some(name) = &name {
         mxcat_core::ServiceName::new(name).map_err(EngineError::Core)?;
     }
-    if discovery_timeout_ms == Some(0) {
-        return Err(EngineError::InvalidRequest(
-            "discovery timeout must be positive".into(),
-        ));
-    }
     let timeout_ms = discovery_timeout_ms.unwrap_or(3_000);
+    if timeout_ms == 0 || timeout_ms > crate::ipc::MAX_DISCOVERY_TIMEOUT_MS {
+        return Err(EngineError::InvalidRequest(format!(
+            "discovery timeout must be between 1 and {} ms",
+            crate::ipc::MAX_DISCOVERY_TIMEOUT_MS
+        )));
+    }
     let (reply_tx, reply_rx) = oneshot::channel();
     actor_tx
         .send(ActorMsg::Discover {
+            connection_id: ctx.connection_id,
             service: name,
             timeout_ms,
             reply: reply_tx,
