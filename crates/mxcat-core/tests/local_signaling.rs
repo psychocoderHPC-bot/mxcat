@@ -612,7 +612,8 @@ fn local_and_matrix_authorizers_cannot_cross_grant() {
 
     let device = DeviceId::new("MATRIXDEVICE").expect("device id");
     let matrix_peer = VerifiedPeer::trusted(device.clone(), "sha256:0123").expect("peer");
-    let matrix_policy = ListenerPolicy::device_v1_with_peers([device.clone()]);
+    let matrix_policy =
+        ListenerPolicy::device_v1_with_peers([(device.clone(), matrix_peer.key_fingerprint())]);
     let matrix_context = VerifiedSessionContext::new(
         SessionId::from_bytes([0x0a; 16]),
         Generation::new(1).expect("generation"),

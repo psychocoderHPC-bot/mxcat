@@ -121,10 +121,10 @@ pub fn authorized_session(
     let generation = Generation::new(generation_value).expect("nonzero generation");
     let session_id = SessionId::from_bytes([seed; 16]);
     let device = DeviceId::new("device-a").expect("valid device id");
-    let mut policy = ListenerPolicy::device_v1();
-    policy.approve_peer(device.clone());
-    let mut authorizer = DeviceV1Authorizer::new(policy).expect("valid listener policy");
     let peer = VerifiedPeer::trusted(device, "sha256:0123456789abcdef").expect("trusted test peer");
+    let mut policy = ListenerPolicy::device_v1();
+    policy.approve_peer(peer.device_id().clone(), peer.key_fingerprint());
+    let mut authorizer = DeviceV1Authorizer::new(policy).expect("valid listener policy");
     let context = VerifiedSessionContext::new(
         session_id.clone(),
         generation,

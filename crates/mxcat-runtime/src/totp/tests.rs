@@ -916,9 +916,9 @@ fn authorizer_attempts_retry_duplicates_replay_and_deadline() {
         .resolve_listener(&service_name, Some("work"), None, 0)
         .expect("bind");
     let peer = verified_peer("PEER1");
-    let peer_id = peer.device_id().clone();
+    let peer_binding = (peer.device_id().clone(), peer.key_fingerprint().to_owned());
     let mut authorizer = service
-        .authorizer_for(&service_name, None, vec![peer_id.clone()], 0)
+        .authorizer_for(&service_name, None, vec![peer_binding], 0)
         .expect("authorizer");
     let session = SessionId::from_bytes([1u8; 16]);
     let generation = Generation::new(1).unwrap();
@@ -2402,9 +2402,9 @@ fn fifth_and_tenth_rate_thresholds_deny_without_new_challenge() {
         .to_owned()
     };
     let peer = verified_peer("PEER1");
-    let peer_id = peer.device_id().clone();
+    let peer_binding = (peer.device_id().clone(), peer.key_fingerprint().to_owned());
     let mut authorizer = service
-        .authorizer_for(&service_name, None, vec![peer_id], 0)
+        .authorizer_for(&service_name, None, vec![peer_binding], 0)
         .expect("authorizer");
     let generation = Generation::new(1).expect("generation");
     // First session: attempts 1-3 exhaust the per-session budget.
@@ -2515,7 +2515,10 @@ fn fifth_and_tenth_rate_thresholds_deny_without_new_challenge() {
     let peers: Vec<VerifiedPeer> = (1..=10)
         .map(|index| verified_peer(&format!("PEER-{index}")))
         .collect();
-    let peer_ids: Vec<DeviceId> = peers.iter().map(|item| item.device_id().clone()).collect();
+    let peer_ids: Vec<(DeviceId, String)> = peers
+        .iter()
+        .map(|item| (item.device_id().clone(), item.key_fingerprint().to_owned()))
+        .collect();
     let mut authorizer2 = service2
         .authorizer_for(&service_name2, None, peer_ids, 0)
         .expect("authorizer");

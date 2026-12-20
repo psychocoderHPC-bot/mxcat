@@ -27,6 +27,10 @@ use crate::model::{
 pub const SIGNALING_ALPN: &str = "mxcat-signal/1";
 /// Default local connect/discover startup deadline (15 s).
 pub const DEFAULT_LOCAL_STARTUP_TIMEOUT: DurationMs = DurationMs::from_millis(15_000);
+/// Minimum local connect/discover startup deadline (100 ms).
+pub const MIN_LOCAL_STARTUP_TIMEOUT: DurationMs = DurationMs::from_millis(100);
+/// Maximum local connect/discover startup deadline (3600 s).
+pub const MAX_LOCAL_STARTUP_TIMEOUT: DurationMs = DurationMs::from_millis(3_600_000);
 /// TLS handshake deadline applied within the local startup budget (5 s).
 pub const LOCAL_TLS_HANDSHAKE_TIMEOUT: DurationMs = DurationMs::from_millis(5_000);
 /// Minimum local connection retry backoff (100 ms).
@@ -461,6 +465,19 @@ impl fmt::Display for MdnsSignalPort {
     }
 }
 
+fn validate_startup_timeout(timeout: DurationMs) -> CoreResult<()> {
+    if timeout.as_millis() < MIN_LOCAL_STARTUP_TIMEOUT.as_millis()
+        || timeout.as_millis() > MAX_LOCAL_STARTUP_TIMEOUT.as_millis()
+    {
+        return Err(CoreError::invalid_spec(format!(
+            "startup timeout must be between {}ms and {}ms",
+            MIN_LOCAL_STARTUP_TIMEOUT.as_millis(),
+            MAX_LOCAL_STARTUP_TIMEOUT.as_millis()
+        )));
+    }
+    Ok(())
+}
+
 /// Validated direct signaling policy for one job role.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectSpec {
@@ -584,10 +601,7 @@ impl DirectSpec {
                     ));
                 }
                 match self.startup_timeout {
-                    Some(timeout) if timeout.is_zero() => {
-                        return Err(CoreError::invalid_spec("startup timeout must be positive"));
-                    }
-                    Some(_) => {}
+                    Some(timeout) => validate_startup_timeout(timeout)?,
                     None => {
                         return Err(CoreError::invalid_spec(
                             "startup timeout is required for local connect or discover",
@@ -773,10 +787,7 @@ impl MdnsSpec {
                     ));
                 }
                 match self.startup_timeout {
-                    Some(timeout) if timeout.is_zero() => {
-                        return Err(CoreError::invalid_spec("startup timeout must be positive"));
-                    }
-                    Some(_) => {}
+                    Some(timeout) => validate_startup_timeout(timeout)?,
                     None => {
                         return Err(CoreError::invalid_spec(
                             "startup timeout is required for local connect or discover",

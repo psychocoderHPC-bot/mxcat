@@ -291,7 +291,7 @@ impl TotpService {
         &self,
         _service: &ServiceName,
         _existing: Option<TotpAuthorizer>,
-        _approved_peers: impl IntoIterator<Item = mxcat_core::DeviceId>,
+        _approved_peers: impl IntoIterator<Item = (mxcat_core::DeviceId, String)>,
         _now_mono_ms: u64,
     ) -> Result<TotpAuthorizer, TotpRuntimeError> {
         Err(TotpRuntimeError::Unsupported)

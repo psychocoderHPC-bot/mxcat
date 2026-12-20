@@ -36,7 +36,7 @@ async fn command_dispatch_identity_devices_trust_approver_doctor_logout() {
         Some("new"),
         false,
     );
-    let peer_fp = key_fingerprint(peer_key);
+    let peer_fp = short_key_fingerprint(peer_key);
     let paths = env.paths("admin");
     {
         let store = env.store(&paths);
@@ -821,7 +821,7 @@ async fn restore_removes_reset_approver_derived_grant_on_disk_memory_and_backend
             .unwrap();
         store
             .save_approvals(&ApprovalState {
-                schema_version: 1,
+                schema_version: mxcat_runtime::APPROVALS_SCHEMA_VERSION,
                 approved_devices: vec![
                     ApprovedDevice {
                         device_id: "DERIVED1".into(),

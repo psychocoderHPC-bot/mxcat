@@ -2549,7 +2549,7 @@ impl TotpService {
         &self,
         service: &ServiceName,
         existing: Option<TotpAuthorizer>,
-        approved_peers: impl IntoIterator<Item = DeviceId>,
+        approved_peers: impl IntoIterator<Item = (DeviceId, String)>,
         now_mono_ms: u64,
     ) -> Result<TotpAuthorizer, TotpRuntimeError> {
         let binding = self.transact(now_mono_ms, |_inner, data, _gen, _key| {
@@ -2565,18 +2565,19 @@ impl TotpService {
             }
             Ok((core_binding(data, &record)?, false))
         })?;
-        let peers: Vec<DeviceId> = approved_peers.into_iter().collect();
+        let peers: Vec<(DeviceId, String)> = approved_peers.into_iter().collect();
         let policy = TotpListenerPolicy::new(binding)
             .map_err(|_| TotpRuntimeError::Incompatible)?
-            .with_approved_peers(peers.clone());
+            .with_approved_peers(peers);
         if let Some(mut authorizer) = existing
             && authorizer.policy_binding() == policy.binding()
         {
-            // Keep local approval synchronized with current trust state.
-            for peer in &peers {
-                authorizer.approve_peer(peer.clone());
+            if authorizer.policy() == &policy {
+                return Ok(authorizer);
             }
-            return Ok(authorizer);
+            // Approval bindings changed: fail closed by dropping every pending
+            // attempt and invalidating issued capabilities before rebuilding.
+            authorizer.invalidate_all();
         }
         TotpAuthorizer::new(policy).map_err(|_| TotpRuntimeError::Incompatible)
     }

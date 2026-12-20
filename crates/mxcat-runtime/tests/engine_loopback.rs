@@ -3167,7 +3167,6 @@ async fn key_changed_device_revokes_approval_and_persists_across_restart() {
     }
 
     hub.set_device_key("CONNECTOR1", rotated_key, true);
-    let rotated_fp = key_fingerprint(rotated_key);
     match client.call(IpcRequest::Devices).await.unwrap() {
         IpcResult::Devices { devices } => {
             let peer = devices
@@ -3178,7 +3177,10 @@ async fn key_changed_device_revokes_approval_and_persists_across_restart() {
                 !peer.approved,
                 "key change must revoke local approval even when matrix reports verified"
             );
-            assert_eq!(peer.fingerprint.as_deref(), Some(rotated_fp.as_str()));
+            assert_eq!(
+                peer.fingerprint.as_deref(),
+                Some(short_key_fingerprint(rotated_key).as_str())
+            );
         }
         other => panic!("expected devices, got {other:?}"),
     }
@@ -3847,7 +3849,6 @@ async fn trust_changed_first_cannot_be_undone_by_stale_trust_command() {
     hub.add_device(user, "LISTENER1", listener_key, Some("work"), true);
     hub.add_device(user, "CONNECTOR1", connector_key, Some("home"), true);
     let missing_fp = key_fingerprint("curve-key-MISSING1");
-    let rotated_fp = key_fingerprint(rotated_key);
     let paths = env.paths("listener");
     let inner_store = env.store(&paths);
     inner_store
@@ -3942,7 +3943,10 @@ async fn trust_changed_first_cannot_be_undone_by_stale_trust_command() {
                 !peer.verified,
                 "stale trust command must not re-mark an unverified/key-changed device verified"
             );
-            assert_eq!(peer.fingerprint.as_deref(), Some(rotated_fp.as_str()));
+            assert_eq!(
+                peer.fingerprint.as_deref(),
+                Some(short_key_fingerprint(rotated_key).as_str())
+            );
         }
         other => panic!("expected Devices, got {other:?}"),
     }
@@ -3974,7 +3978,6 @@ async fn refresh_devices_rejects_stale_epoch_during_list_devices_await() {
     hub.add_device(user, "LISTENER1", listener_key, Some("work"), true);
     hub.add_device(user, "CONNECTOR1", connector_key, Some("home"), true);
     let connector_fp = key_fingerprint(connector_key);
-    let rotated_fp = key_fingerprint(rotated_key);
     let paths = env.paths("listener");
     let inner_store = env.store(&paths);
     inner_store
@@ -4051,7 +4054,10 @@ async fn refresh_devices_rejects_stale_epoch_during_list_devices_await() {
                 .expect("peer listed after fresh refresh");
             assert!(!peer.approved);
             assert!(!peer.verified);
-            assert_eq!(peer.fingerprint.as_deref(), Some(rotated_fp.as_str()));
+            assert_eq!(
+                peer.fingerprint.as_deref(),
+                Some(short_key_fingerprint(rotated_key).as_str())
+            );
         }
         other => panic!("expected Devices, got {other:?}"),
     }
@@ -5128,7 +5134,7 @@ async fn approver_sas_denial_revokes_derived_grant_and_active_session() {
                 .unwrap();
             store
                 .save_approvals(&mxcat_runtime::ApprovalState {
-                    schema_version: 1,
+                    schema_version: mxcat_runtime::APPROVALS_SCHEMA_VERSION,
                     approved_devices: vec![
                         mxcat_runtime::ApprovedDevice {
                             device_id: "ADMIN1".into(),
@@ -5323,7 +5329,7 @@ async fn revoke_approver_removes_derived_grants_and_active_sessions_without_sync
             .unwrap();
         store
             .save_approvals(&mxcat_runtime::ApprovalState {
-                schema_version: 1,
+                schema_version: mxcat_runtime::APPROVALS_SCHEMA_VERSION,
                 approved_devices: vec![
                     mxcat_runtime::ApprovedDevice {
                         device_id: "ADMIN1".into(),

@@ -3412,3 +3412,57 @@ async fn active_session_split_frame_receive_is_cancellation_safe() {
     let _ = session.close().await;
     listener.shutdown().await;
 }
+
+#[test]
+fn local_signaling_wire_enforces_startup_timeout_range() {
+    for timeout in [99u64, 3_600_001, u64::MAX] {
+        let direct = LocalSignalingSpecWire::Direct {
+            signal_bind: None,
+            peer: Some("127.0.0.1:19000".into()),
+            ice_interface: Some("lo".into()),
+            identity_dir: "/tmp/mxcat-local-timeout-identity".into(),
+            startup_timeout_ms: Some(timeout),
+            local_subnets: Vec::new(),
+            remote_subnets: Vec::new(),
+        };
+        let error = mxcat_runtime::validate_local_discover("foo", &direct)
+            .expect_err("out-of-range direct startup timeout");
+        assert_eq!(error.code, "INVALID_SPEC", "{timeout}");
+        let mdns = LocalSignalingSpecWire::Mdns {
+            signal_interface: "lo".into(),
+            signal_port: None,
+            ice_interface: None,
+            identity_dir: "/tmp/mxcat-local-timeout-identity".into(),
+            startup_timeout_ms: Some(timeout),
+            lab_subnet: None,
+            local_subnets: Vec::new(),
+            remote_subnets: Vec::new(),
+        };
+        let error = mxcat_runtime::validate_local_discover("foo", &mdns)
+            .expect_err("out-of-range mdns startup timeout");
+        assert_eq!(error.code, "INVALID_SPEC", "{timeout}");
+    }
+    for timeout in [100u64, 3_600_000] {
+        let direct = LocalSignalingSpecWire::Direct {
+            signal_bind: None,
+            peer: Some("127.0.0.1:19000".into()),
+            ice_interface: Some("lo".into()),
+            identity_dir: "/tmp/mxcat-local-timeout-identity".into(),
+            startup_timeout_ms: Some(timeout),
+            local_subnets: Vec::new(),
+            remote_subnets: Vec::new(),
+        };
+        mxcat_runtime::validate_local_discover("foo", &direct).expect("inclusive direct bound");
+        let mdns = LocalSignalingSpecWire::Mdns {
+            signal_interface: "lo".into(),
+            signal_port: None,
+            ice_interface: None,
+            identity_dir: "/tmp/mxcat-local-timeout-identity".into(),
+            startup_timeout_ms: Some(timeout),
+            lab_subnet: None,
+            local_subnets: Vec::new(),
+            remote_subnets: Vec::new(),
+        };
+        mxcat_runtime::validate_local_discover("foo", &mdns).expect("inclusive mdns bound");
+    }
+}

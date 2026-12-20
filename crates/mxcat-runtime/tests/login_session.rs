@@ -3217,7 +3217,7 @@ async fn trust_rejects_concurrent_local_session_delete() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn approver_add_rejects_concurrent_terminal_refresh_clear() {
     let approvals = ApprovalState {
-        schema_version: 1,
+        schema_version: mxcat_runtime::APPROVALS_SCHEMA_VERSION,
         approved_devices: vec![mxcat_runtime::store::ApprovedDevice {
             device_id: "PEER1".into(),
             key_fingerprint: key_fingerprint("curve-key-PEER1"),
@@ -5547,8 +5547,11 @@ async fn locked_startup_unlock_backfills_account_binding_and_blocks_switch() {
             saved_at_ms: 1,
         })
         .expect("seed credentials");
-        seed.save_approvals(&approvals_for(&[("PEER1", "fp-peer1")]))
-            .expect("seed approvals");
+        seed.save_approvals(&approvals_for(&[(
+            "PEER1",
+            &key_fingerprint("curve-key-PEER1"),
+        )]))
+        .expect("seed approvals");
     }
     let provider = Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1));
     let store: Arc<dyn StateStore> =
@@ -5664,8 +5667,11 @@ async fn locked_startup_reads_persisted_binding_before_unlock() {
         .expect("seed credentials");
         seed.save_account_binding(&AccountBinding::new(alice))
             .expect("seed binding");
-        seed.save_approvals(&approvals_for(&[("PEER1", "fp-peer1")]))
-            .expect("seed approvals");
+        seed.save_approvals(&approvals_for(&[(
+            "PEER1",
+            &key_fingerprint("curve-key-PEER1"),
+        )]))
+        .expect("seed approvals");
     }
     let provider = Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1));
     let store: Arc<dyn StateStore> =

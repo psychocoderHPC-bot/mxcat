@@ -259,7 +259,10 @@ async fn explicit_sas_verification_clears_reset_and_persists() {
                 .iter()
                 .find(|device| device.device_id == "ELEMENT1")
                 .expect("rotated device listed");
-            assert_eq!(peer.fingerprint.as_deref(), Some(rotated_fp.as_str()));
+            assert_eq!(
+                peer.fingerprint.as_deref(),
+                Some(short_key_fingerprint(rotated_key).as_str())
+            );
         }
         other => panic!("unexpected devices result: {other:?}"),
     }
@@ -875,7 +878,6 @@ async fn key_rotation_between_prompt_and_done_cannot_verify_new_key() {
     let _ = wait_for_prompt(&mut runtime.client, "ELEMENT1").await;
 
     let rotated_key = "curve-key-ELEMENT1-rotated-during-sas";
-    let rotated_fp = key_fingerprint(rotated_key);
     runtime.hub.set_device_key("ELEMENT1", rotated_key, false);
     let response = runtime
         .client
@@ -920,7 +922,10 @@ async fn key_rotation_between_prompt_and_done_cannot_verify_new_key() {
                 .expect("peer listed");
             assert!(!peer.verified);
             assert!(!peer.approved);
-            assert_eq!(peer.fingerprint.as_deref(), Some(rotated_fp.as_str()));
+            assert_eq!(
+                peer.fingerprint.as_deref(),
+                Some(short_key_fingerprint(rotated_key).as_str())
+            );
         }
         other => panic!("unexpected devices result: {other:?}"),
     }
@@ -932,7 +937,7 @@ fn seed_approver_with_derived_grant(store: &dyn mxcat_runtime::StateStore) {
     let element2 = key_fingerprint("curve-key-ELEMENT2");
     store
         .save_approvals(&ApprovalState {
-            schema_version: 1,
+            schema_version: mxcat_runtime::APPROVALS_SCHEMA_VERSION,
             approved_devices: vec![
                 ApprovedDevice {
                     device_id: "ELEMENT1".into(),

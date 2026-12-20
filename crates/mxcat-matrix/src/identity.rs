@@ -259,13 +259,44 @@ impl DeviceKey {
         &self.0
     }
 
-    /// Short human-comparable fingerprint (48 bits displayed as three groups).
+    /// Full SHA-256 fingerprint (64 lowercase hex characters) used for
+    /// authorization, approval and persistence bindings. Never use the short
+    /// display fingerprint for an authorization decision.
+    #[must_use]
+    pub fn full_fingerprint(&self) -> String {
+        hex::encode(Sha256::digest(self.0.as_bytes()))
+    }
+
+    /// Short human-comparable display fingerprint (48 bits displayed as three
+    /// groups). This value is for display only and must never be compared as an
+    /// authorization or approval binding.
     #[must_use]
     pub fn short_fingerprint(&self) -> String {
         let digest = Sha256::digest(self.0.as_bytes());
-        let hex = hex::encode(&digest[..6]);
-        format!("{}-{}-{}", &hex[0..4], &hex[4..8], &hex[8..12])
+        short_display_fingerprint(&hex::encode(&digest[..6])).expect("12 hex chars")
     }
+}
+
+/// Format the first 12 hex characters of a full SHA-256 fingerprint as the
+/// short human-comparable display string. Returns `None` unless `full` is a
+/// 64-character lowercase hexadecimal SHA-256 fingerprint.
+#[must_use]
+pub fn short_display_fingerprint_from_sha256(full: &str) -> Option<String> {
+    if full.len() != 64
+        || !full
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return None;
+    }
+    short_display_fingerprint(&full[..12])
+}
+
+fn short_display_fingerprint(hex: &str) -> Option<String> {
+    if hex.len() != 12 {
+        return None;
+    }
+    Some(format!("{}-{}-{}", &hex[0..4], &hex[4..8], &hex[8..12]))
 }
 
 impl fmt::Debug for DeviceKey {

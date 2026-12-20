@@ -263,7 +263,7 @@ impl EngineHandler for MockEngine {
                         .retain(|existing| existing.device_id != device);
                     approvals.approved_devices.push(ApprovedDevice {
                         device_id: device.clone(),
-                        key_fingerprint: "fp-test".into(),
+                        key_fingerprint: "33".repeat(32),
                         delegated_by: None,
                         approved_at_ms: 1,
                     });
@@ -334,7 +334,7 @@ impl EngineHandler for MockEngine {
                         .retain(|existing| existing.device_id != device);
                     approvals.approvers.push(ApproverRecord {
                         device_id: device.clone(),
-                        key_fingerprint: "fp-admin".into(),
+                        key_fingerprint: "44".repeat(32),
                         granted_at_ms: 1,
                     });
                     ctx.store
@@ -521,16 +521,16 @@ pub fn sample_credentials(token: &str) -> StoredCredentials {
 
 pub fn sample_approvals() -> ApprovalState {
     ApprovalState {
-        schema_version: 1,
+        schema_version: mxcat_runtime::APPROVALS_SCHEMA_VERSION,
         approved_devices: vec![ApprovedDevice {
             device_id: "PEER1".into(),
-            key_fingerprint: "fp-peer1".into(),
+            key_fingerprint: "11".repeat(32),
             delegated_by: None,
             approved_at_ms: 10,
         }],
         approvers: vec![ApproverRecord {
             device_id: "ADMIN1".into(),
-            key_fingerprint: "fp-admin1".into(),
+            key_fingerprint: "22".repeat(32),
             granted_at_ms: 11,
         }],
     }

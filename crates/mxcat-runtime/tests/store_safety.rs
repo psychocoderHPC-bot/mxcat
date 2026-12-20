@@ -328,6 +328,27 @@ fn corrupt_unknown_and_missing_schema_fields_fail_closed() {
         Err(StoreError::UnsupportedSchema(99))
     );
 
+    let legacy_v1 = serde_json::json!({
+        "schema_version": 1,
+        "approved_devices": [{
+            "device_id": "PEER",
+            "key_fingerprint": "aaaa-bbbb-cccc",
+            "delegated_by": null,
+            "approved_at_ms": 1
+        }],
+        "approvers": [{
+            "device_id": "ADMIN",
+            "key_fingerprint": "dddd-eeee-ffff",
+            "granted_at_ms": 1
+        }]
+    });
+    atomic_write_private(&approvals_path, &serde_json::to_vec(&legacy_v1).unwrap()).unwrap();
+    assert_eq!(
+        store.load_approvals().unwrap(),
+        mxcat_runtime::ApprovalState::empty(),
+        "legacy short-fingerprint approvals must be discarded fail-closed"
+    );
+
     let missing_field = serde_json::json!({
         "schema_version": 1,
         "approvers": []
@@ -1069,4 +1090,44 @@ fn enrollment_replay_state_is_bounded_validated_atomic_and_rejects_symlinks() {
         fs::read(&outside).unwrap(),
         serde_json::to_vec(&valid).unwrap()
     );
+}
+
+#[test]
+fn forged_short_fingerprint_approvals_and_distinct_keys_are_rejected() {
+    use mxcat_matrix::identity::DeviceKey;
+    use mxcat_runtime::{APPROVALS_SCHEMA_VERSION, ApprovalState, ApprovedDevice};
+
+    let key_a = DeviceKey::parse("fixture-key-a").expect("key a");
+    let key_b = DeviceKey::parse("fixture-key-b").expect("key b");
+    assert_ne!(key_a.as_str(), key_b.as_str());
+    let forged = ApprovalState {
+        schema_version: APPROVALS_SCHEMA_VERSION,
+        approved_devices: vec![ApprovedDevice {
+            device_id: "PEER".into(),
+            key_fingerprint: key_a.short_fingerprint(),
+            delegated_by: None,
+            approved_at_ms: 1,
+        }],
+        approvers: Vec::new(),
+    };
+    assert_eq!(
+        forged.validate(),
+        Err(StoreError::InvalidMetadata("approved device"))
+    );
+    let valid = ApprovalState {
+        schema_version: APPROVALS_SCHEMA_VERSION,
+        approved_devices: vec![ApprovedDevice {
+            device_id: "PEER".into(),
+            key_fingerprint: key_a.full_fingerprint(),
+            delegated_by: None,
+            approved_at_ms: 1,
+        }],
+        approvers: Vec::new(),
+    };
+    valid.validate().unwrap();
+    assert_ne!(key_a.full_fingerprint(), key_b.full_fingerprint());
+    assert!(!valid.approved_devices.iter().any(|device| {
+        device.key_fingerprint == key_b.full_fingerprint()
+            || device.key_fingerprint == key_b.short_fingerprint()
+    }));
 }
