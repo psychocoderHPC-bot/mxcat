@@ -259,6 +259,11 @@ async fn idle_exit_after_60s_fake_clock() {
     let pong = client.call(IpcRequest::Ping).await.expect("ping");
     assert!(matches!(pong, IpcResult::Pong { .. }));
     drop(client);
+    // Let the server observe EOF and release the active connection guard
+    // before advancing the idle timer.
+    for _ in 0..64 {
+        tokio::task::yield_now().await;
+    }
 
     tokio::time::advance(Duration::from_secs(60)).await;
     for _ in 0..200 {
@@ -274,6 +279,48 @@ async fn idle_exit_after_60s_fake_clock() {
     assert_eq!(report.reason, DaemonExitReason::IdleTimeout);
     assert_eq!(report.remaining_tasks, 0);
     assert!(!report.shutdown_timed_out);
+    assert!(report.socket_removed);
+    assert!(!paths.socket_path.exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn short_idle_timeout_keeps_daemon_alive_while_connection_active() {
+    let env = TestEnv::new();
+    let paths = env.paths("default");
+    let engine = Arc::new(MockEngine::new());
+    let config = DaemonConfig::new(paths.clone())
+        .unwrap()
+        .with_idle_timeout(Duration::from_millis(400));
+    let cancel = CancellationToken::new();
+    let handle = spawn_daemon(config, engine.clone(), env.store(&paths), cancel.clone()).await;
+    let mut client = ready_client(&paths).await;
+    // Synchronize near the idle deadline, then hold the verified connection
+    // well beyond several idle periods.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(matches!(
+        client.call(IpcRequest::Ping).await.expect("ping"),
+        IpcResult::Pong { .. }
+    ));
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(
+        !handle.is_finished(),
+        "daemon idle-exited while a verified connection was active"
+    );
+    assert!(matches!(
+        client
+            .call(IpcRequest::Status { job: None })
+            .await
+            .expect("status on active connection"),
+        IpcResult::Status { .. }
+    ));
+    drop(client);
+    let report = tokio::time::timeout(Duration::from_secs(3), handle)
+        .await
+        .expect("daemon did not idle-exit after disconnect")
+        .expect("daemon join")
+        .expect("daemon result");
+    assert_eq!(report.reason, DaemonExitReason::IdleTimeout);
+    assert_eq!(report.remaining_tasks, 0);
     assert!(report.socket_removed);
     assert!(!paths.socket_path.exists());
 }

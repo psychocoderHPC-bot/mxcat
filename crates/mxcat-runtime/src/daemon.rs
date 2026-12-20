@@ -475,6 +475,13 @@ pub trait EngineHandler: Send + Sync + 'static {
         Box::pin(async {})
     }
 
+    /// Notify the engine that a login-start response was delivered to the
+    /// requesting connection. The pending flow then outlives that connection
+    /// and is only cancelled by an explicit LoginCancel or terminal state.
+    fn login_started_delivered<'a>(&'a self, _login_id: &'a str) -> EngineFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
     /// Whether this engine build implements local signaling.
     fn local_signaling_available(&self) -> bool {
         false
@@ -1452,8 +1459,20 @@ struct DaemonState {
     registry: Arc<Mutex<JobRegistry>>,
     activity: Arc<IdleTimer>,
     connection_counter: AtomicU64,
+    active_connections: AtomicU64,
     shutdown: Shutdown,
     bound_account: Option<String>,
+}
+
+struct ActiveConnectionGuard {
+    state: Arc<DaemonState>,
+}
+
+impl Drop for ActiveConnectionGuard {
+    fn drop(&mut self) {
+        self.state.active_connections.fetch_sub(1, Ordering::SeqCst);
+        self.state.activity.touch();
+    }
 }
 
 impl DaemonState {
@@ -2172,6 +2191,25 @@ impl IpcConnectionHandler for DaemonHandler {
         })
     }
 
+    fn response_delivered<'a>(
+        &'a self,
+        _ctx: &'a ConnectionContext,
+        response: &'a IpcResponse,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            if let IpcResponse::Ok {
+                result:
+                    IpcResult::LoginStarted {
+                        login_id: Some(login_id),
+                        ..
+                    },
+            } = response
+            {
+                self.state.engine.login_started_delivered(login_id).await;
+            }
+        })
+    }
+
     fn on_disconnect<'a>(
         &'a self,
         ctx: &'a ConnectionContext,
@@ -2265,6 +2303,7 @@ impl Daemon {
             registry: Arc::new(Mutex::new(JobRegistry::new())),
             activity: Arc::new(IdleTimer::new(self.config.idle_timeout)),
             connection_counter: AtomicU64::new(1),
+            active_connections: AtomicU64::new(0),
             shutdown: shutdown.clone(),
             bound_account,
         });
@@ -2289,19 +2328,34 @@ impl Daemon {
             let reason = exit_reason.clone();
             shutdown.spawn(async move {
                 let is_idle = {
-                    let registry = idle_state.registry.clone();
-                    move || registry.lock().unwrap().is_empty()
+                    let idle_state = idle_state.clone();
+                    move || {
+                        idle_state.registry.lock().unwrap().is_empty()
+                            && idle_state.active_connections.load(Ordering::SeqCst) == 0
+                    }
                 };
                 let cancelled = token.cancelled();
                 tokio::pin!(cancelled);
-                tokio::select! {
-                    _ = &mut cancelled => {}
-                    fired = idle_state.activity.wait_until_idle(is_idle, &token) => {
-                        if fired {
-                            reason.store(1, Ordering::SeqCst);
-                            token.cancel();
+                let fired = tokio::select! {
+                    _ = &mut cancelled => false,
+                    fired = async {
+                        loop {
+                            let wait_idle = is_idle.clone();
+                            if !idle_state.activity.wait_until_idle(wait_idle, &token).await {
+                                return false;
+                            }
+                            // Let a connection already queued on the listener be
+                            // accepted before committing idle shutdown.
+                            tokio::task::yield_now().await;
+                            if is_idle() {
+                                return true;
+                            }
                         }
-                    }
+                    } => fired,
+                };
+                if fired {
+                    reason.store(1, Ordering::SeqCst);
+                    token.cancel();
                 }
             });
         }
@@ -2313,7 +2367,7 @@ impl Daemon {
         let mut accept_error: Option<io::Error> = None;
         loop {
             tokio::select! {
-                _ = token.cancelled() => break,
+                biased;
                 accepted = server.accept_verified() => match accepted {
                     Ok(stream) => {
                         let connection_id = state.connection_counter.fetch_add(1, Ordering::Relaxed);
@@ -2326,10 +2380,16 @@ impl Daemon {
                             events: EventSink::new_with_critical(event_tx, critical_tx),
                             disconnect: CancellationToken::new(),
                         };
+                        state.active_connections.fetch_add(1, Ordering::SeqCst);
+                        state.activity.touch();
+                        let active = ActiveConnectionGuard {
+                            state: state.clone(),
+                        };
                         let handler = handler.clone();
                         let config = connection_config.clone();
                         let connection_token = token.clone();
                         shutdown.spawn(async move {
+                            let _active = active;
                             serve_connection_with_priority(
                                 stream,
                                 ctx,
@@ -2346,7 +2406,8 @@ impl Daemon {
                         accept_error = Some(error);
                         break;
                     }
-                }
+                },
+                _ = token.cancelled() => { break; }
             }
         }
 

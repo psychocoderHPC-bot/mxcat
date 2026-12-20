@@ -291,6 +291,10 @@ impl MockLoginBackend {
         self.state.lock().unwrap().discard_calls
     }
 
+    fn cancel_calls(&self) -> usize {
+        self.state.lock().unwrap().cancel_calls
+    }
+
     fn refresh_calls(&self) -> usize {
         self.state.lock().unwrap().refresh_calls
     }
@@ -1379,6 +1383,110 @@ async fn device_code_login_persists_encrypted_session_and_unlock_restores() {
     cancel.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
     let _ = env;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acknowledged_login_flow_survives_owner_connection_disconnect() {
+    let mut fixture = start_fixture("login-disconnect").await;
+    let user = "@alice:example.org";
+    let passphrase = Some(SecretText::new("STORE-PASSPHRASE-SECRET-E"));
+    let mut owner = IpcClient::connect(&fixture.paths.socket_path)
+        .await
+        .expect("connect owning client");
+    let started = owner
+        .call(IpcRequest::Login {
+            user: user.to_owned(),
+            homeserver: None,
+            passphrase,
+            strict_isolation: false,
+            device_name: None,
+        })
+        .await
+        .expect("start login");
+    let login_id = match started {
+        IpcResult::LoginStarted {
+            login_id: Some(id), ..
+        } => id,
+        other => panic!("expected LoginStarted, got {other:?}"),
+    };
+    let cancels_before = fixture.backend.cancel_calls();
+    drop(owner);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        fixture.backend.cancel_calls(),
+        cancels_before,
+        "acknowledged flow must not be cancelled by start-connection disconnect"
+    );
+    fixture.clock.advance(1_000);
+    match fixture
+        .client
+        .call(IpcRequest::LoginPoll {
+            login_id: login_id.clone(),
+        })
+        .await
+        .expect("acknowledged flow remains pollable")
+    {
+        IpcResult::LoginPending { .. } => {}
+        other => panic!("expected LoginPending, got {other:?}"),
+    }
+    let cancelled = fixture
+        .client
+        .call(IpcRequest::LoginCancel {
+            login_id: login_id.clone(),
+        })
+        .await
+        .expect("explicit cancel");
+    assert!(matches!(cancelled, IpcResult::LoginCancelled { .. }));
+    stop_fixture(fixture).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disconnect_during_login_start_leaves_no_pending_flow() {
+    let mut fixture = start_fixture("login-start-disconnect").await;
+    let user = "@alice:example.org";
+    let passphrase = Some(SecretText::new("STORE-PASSPHRASE-SECRET-E"));
+    let block = fixture.backend.block_next_start_login();
+    let mut owner = IpcClient::connect(&fixture.paths.socket_path)
+        .await
+        .expect("connect owning client");
+    let call_task = tokio::spawn(async move {
+        let _ = owner
+            .call(IpcRequest::Login {
+                user: user.to_owned(),
+                homeserver: None,
+                passphrase,
+                strict_isolation: false,
+                device_name: None,
+            })
+            .await;
+    });
+    assert!(
+        block.wait_entered(Duration::from_secs(3)).await,
+        "start_login was not entered"
+    );
+    call_task.abort();
+    let _ = call_task.await;
+    block.release();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        match fixture
+            .client
+            .call(IpcRequest::LoginPoll {
+                login_id: "any".into(),
+            })
+            .await
+        {
+            Err(error) if error.code == "NOT_FOUND" => break,
+            Ok(_) => {}
+            Err(error) => panic!("unexpected poll error: {error}"),
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for disconnected login start cleanup"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    stop_fixture(fixture).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -76,6 +76,9 @@ pub struct PendingLogin {
     /// Whether a previously bound/live session existed when this login flow
     /// started and must be left intact if only this new attempt fails.
     pub preserve_existing_session: bool,
+    /// Daemon connection that started this pending flow, if any. The flow is
+    /// cancelled on disconnect so an unacknowledged start cannot linger.
+    pub owner_connection_id: Option<u64>,
     kind: PendingLoginKind,
 }
 
@@ -115,6 +118,7 @@ impl PendingLogin {
             expected_device,
             state,
             preserve_existing_session: false,
+            owner_connection_id: None,
             kind: PendingLoginKind::DeviceCode(flow),
         })
     }
@@ -147,6 +151,7 @@ impl PendingLogin {
             expected_device,
             state,
             preserve_existing_session: false,
+            owner_connection_id: None,
             kind: PendingLoginKind::BrowserPkce {
                 verification_uri,
                 interval_ms: interval,

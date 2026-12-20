@@ -51,6 +51,9 @@ enum LoginMode {
     Expiry,
     PendingForever,
     HoldLoginStart,
+    HoldLoginPoll,
+    PollError,
+    IgnoreCancel,
     Unsupported,
 }
 
@@ -58,12 +61,14 @@ enum LoginMode {
 struct ServerState {
     polls: usize,
     cancels: usize,
+    disconnects: usize,
     login_passphrase_seen: bool,
     strict_isolation_seen: bool,
     device_name: Option<String>,
     expires_at_ms: u64,
     login_seen: bool,
     release_login: bool,
+    poll_seen: bool,
 }
 
 fn spawn_fake_login_server(
@@ -120,6 +125,20 @@ fn spawn_fake_login_server(
                                     if state.lock().unwrap().release_login {
                                         break;
                                     }
+                                    let mut probe = [0u8; 1];
+                                    match stream.try_read(&mut probe) {
+                                        Ok(0) => {
+                                            state.lock().unwrap().disconnects += 1;
+                                            return;
+                                        }
+                                        Ok(_) => {}
+                                        Err(error)
+                                            if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                                        Err(_) => {
+                                            state.lock().unwrap().disconnects += 1;
+                                            return;
+                                        }
+                                    }
                                     tokio::time::sleep(Duration::from_millis(5)).await;
                                 }
                             }
@@ -148,15 +167,22 @@ fn spawn_fake_login_server(
                             } else {
                                 let expires = match mode {
                                     LoginMode::Expiry => now.saturating_add(60),
-                                    LoginMode::PendingForever | LoginMode::HoldLoginStart => {
-                                        now.saturating_add(600_000)
-                                    }
+                                    LoginMode::PendingForever
+                                    | LoginMode::HoldLoginStart
+                                    | LoginMode::HoldLoginPoll
+                                    | LoginMode::PollError
+                                    | LoginMode::IgnoreCancel => now.saturating_add(600_000),
                                     LoginMode::BrowserPkceSuccess => now.saturating_add(600_000),
                                     _ => now.saturating_add(60_000),
                                 };
                                 let interval = match mode {
-                                    LoginMode::Success | LoginMode::BrowserPkceSuccess => 10,
-                                    LoginMode::PendingForever | LoginMode::HoldLoginStart => 60_000,
+                                    LoginMode::Success
+                                    | LoginMode::BrowserPkceSuccess
+                                    | LoginMode::HoldLoginPoll
+                                    | LoginMode::PollError => 10,
+                                    LoginMode::PendingForever
+                                    | LoginMode::HoldLoginStart
+                                    | LoginMode::IgnoreCancel => 60_000,
                                     LoginMode::Expiry => 60_000,
                                     LoginMode::Denied => 1_000,
                                     LoginMode::Unsupported => 1_000,
@@ -204,10 +230,31 @@ fn spawn_fake_login_server(
                             }
                         }
                         IpcRequest::LoginPoll { login_id } => {
-                            let mut guard = state.lock().unwrap();
-                            guard.polls += 1;
-                            let poll = guard.polls;
-                            drop(guard);
+                            let poll = {
+                                let mut guard = state.lock().unwrap();
+                                guard.polls += 1;
+                                guard.polls
+                            };
+                            if matches!(mode, LoginMode::HoldLoginPoll) {
+                                state.lock().unwrap().poll_seen = true;
+                                loop {
+                                    let mut probe = [0u8; 1];
+                                    match stream.try_read(&mut probe) {
+                                        Ok(0) => {
+                                            state.lock().unwrap().disconnects += 1;
+                                            return;
+                                        }
+                                        Ok(_) => {}
+                                        Err(error)
+                                            if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                                        Err(_) => {
+                                            state.lock().unwrap().disconnects += 1;
+                                            return;
+                                        }
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(5)).await;
+                                }
+                            }
                             match mode {
                                 LoginMode::Success | LoginMode::BrowserPkceSuccess
                                     if poll >= 2 =>
@@ -246,6 +293,14 @@ fn spawn_fake_login_server(
                                         false,
                                     ),
                                 },
+                                LoginMode::PollError => IpcResponse::Error {
+                                    error: mxcat_runtime::IpcError::new(
+                                        "MATRIX_BACKEND_UNAVAILABLE",
+                                        "backend poll failed",
+                                        mxcat_core::ExitStatus::NegotiationOrNetwork,
+                                        false,
+                                    ),
+                                },
                                 LoginMode::Expiry => {
                                     let fixed = state.lock().unwrap().expires_at_ms;
                                     IpcResponse::Ok {
@@ -259,7 +314,10 @@ fn spawn_fake_login_server(
                                         },
                                     }
                                 }
-                                LoginMode::PendingForever | LoginMode::HoldLoginStart => {
+                                LoginMode::PendingForever
+                                | LoginMode::HoldLoginStart
+                                | LoginMode::IgnoreCancel
+                                | LoginMode::HoldLoginPoll => {
                                     IpcResponse::Ok {
                                         result: IpcResult::LoginPending {
                                             login_id,
@@ -283,6 +341,25 @@ fn spawn_fake_login_server(
                         }
                         IpcRequest::LoginCancel { login_id } => {
                             state.lock().unwrap().cancels += 1;
+                            if matches!(mode, LoginMode::IgnoreCancel) {
+                                loop {
+                                    let mut probe = [0u8; 1];
+                                    match stream.try_read(&mut probe) {
+                                        Ok(0) => {
+                                            state.lock().unwrap().disconnects += 1;
+                                            return;
+                                        }
+                                        Ok(_) => {}
+                                        Err(error)
+                                            if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                                        Err(_) => {
+                                            state.lock().unwrap().disconnects += 1;
+                                            return;
+                                        }
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(5)).await;
+                                }
+                            }
                             IpcResponse::Ok {
                                 result: IpcResult::LoginCancelled { login_id },
                             }
@@ -421,11 +498,13 @@ fn login_cli_denial_and_expiry_exit_cleanly_without_secrets() {
     assert_eq!(errors[0]["exit_status"].as_i64(), Some(10));
     assert_no_login_secret(&stdout);
     assert_no_login_secret(&stderr);
+    assert!(_state.lock().unwrap().cancels >= 1);
     server.abort();
     let _ = std::fs::remove_file(&socket);
 
     let env = TestEnv::new();
-    let (socket, _state, server) = spawn_fake_login_server(&rt, &env, "default", LoginMode::Expiry);
+    let (socket, expiry_state, server) =
+        spawn_fake_login_server(&rt, &env, "default", LoginMode::Expiry);
     let expired = env.run(&["--json", "login", "--user", "@you:example.org"]);
     assert_eq!(expired.status.code(), Some(3));
     let (stdout, stderr) = output_text(&expired);
@@ -439,6 +518,7 @@ fn login_cli_denial_and_expiry_exit_cleanly_without_secrets() {
     assert_eq!(errors[0]["exit_status"].as_i64(), Some(3));
     assert_no_login_secret(&stdout);
     assert_no_login_secret(&stderr);
+    assert!(expiry_state.lock().unwrap().cancels >= 1);
     server.abort();
     let _ = std::fs::remove_file(&socket);
 }
@@ -477,6 +557,9 @@ fn login_cli_ctrl_c_during_login_start_is_not_lost() {
     let (socket, state, server) =
         spawn_fake_login_server(&rt, &env, "default", LoginMode::HoldLoginStart);
     let session = ChildSession::spawn(&env, &["--json", "login", "--user", "@you:example.org"]);
+    let warning_line = session.wait_line(Duration::from_secs(5));
+    let warning: serde_json::Value = serde_json::from_str(&warning_line).expect("json");
+    assert_eq!(warning["action"].as_str(), Some("warning"));
     assert!(
         wait_until(Duration::from_secs(5), || {
             state.lock().unwrap().login_seen
@@ -484,22 +567,181 @@ fn login_cli_ctrl_c_during_login_start_is_not_lost() {
         "fake server did not receive the login request"
     );
     send_signal(session.child.id(), "INT");
-    state.lock().unwrap().release_login = true;
+    // Do not release the held LoginStart: the client must cancel the in-flight
+    // request, close the connection (daemon disconnect cleanup cancels the
+    // connection-bound flow) and exit without waiting for the server.
     let (status, stdout_rest, stderr) = session.finish(Duration::from_secs(5));
     assert_eq!(status.code(), Some(130));
-    let events = json_lines(&stdout_rest);
-    assert!(
-        events
-            .iter()
-            .any(|event| event["action"].as_str() == Some("login")),
-        "stdout: {stdout_rest}"
-    );
+    assert!(stdout_rest.trim().is_empty(), "extra stdout: {stdout_rest}");
     let errors = json_lines(&stderr);
     assert_eq!(errors.len(), 1, "stderr: {stderr}");
     assert_eq!(errors[0]["code"].as_str(), Some("INTERRUPTED"));
     assert_eq!(errors[0]["exit_status"].as_i64(), Some(130));
     assert_no_login_secret(&stderr);
-    assert!(state.lock().unwrap().cancels >= 1);
+    assert!(
+        wait_until(Duration::from_secs(2), || state.lock().unwrap().disconnects
+            >= 1),
+        "held LoginStart connection was not closed on signal"
+    );
+    server.abort();
+    let _ = std::fs::remove_file(socket);
+}
+
+#[test]
+fn login_cli_ctrl_c_during_held_poll_sends_bounded_cancel_without_release() {
+    let env = TestEnv::new();
+    let rt = build_rt();
+    let (socket, state, server) =
+        spawn_fake_login_server(&rt, &env, "default", LoginMode::HoldLoginPoll);
+    let session = ChildSession::spawn(&env, &["--json", "login", "--user", "@you:example.org"]);
+    let warning_line = session.wait_line(Duration::from_secs(5));
+    let warning: serde_json::Value = serde_json::from_str(&warning_line).expect("json");
+    assert_eq!(warning["action"].as_str(), Some("warning"));
+    let line = session.wait_line(Duration::from_secs(5));
+    let event: serde_json::Value = serde_json::from_str(&line).expect("json");
+    assert_eq!(event["action"].as_str(), Some("login"));
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            state.lock().unwrap().poll_seen
+        }),
+        "fake server did not receive the held LoginPoll"
+    );
+    send_signal(session.child.id(), "INT");
+    let (status, stdout_rest, stderr) = session.finish(Duration::from_secs(5));
+    assert_eq!(status.code(), Some(130));
+    assert!(stdout_rest.trim().is_empty(), "extra stdout: {stdout_rest}");
+    let errors = json_lines(&stderr);
+    assert_eq!(errors.len(), 1, "stderr: {stderr}");
+    assert_eq!(errors[0]["code"].as_str(), Some("INTERRUPTED"));
+    assert_eq!(errors[0]["exit_status"].as_i64(), Some(130));
+    assert_no_login_secret(&stderr);
+    assert!(
+        state.lock().unwrap().cancels >= 1,
+        "held LoginPoll must be cancelled over a bounded connection"
+    );
+    assert!(
+        wait_until(Duration::from_secs(2), || state.lock().unwrap().disconnects
+            >= 1),
+        "held LoginPoll connection was not closed on signal"
+    );
+    server.abort();
+    let _ = std::fs::remove_file(socket);
+}
+
+#[test]
+fn login_cli_output_failure_after_start_cancels_pending_flow() {
+    use std::io::{BufRead, BufReader, Read};
+    use std::process::Stdio;
+
+    let env = TestEnv::new();
+    let rt = build_rt();
+    let (socket, state, server) =
+        spawn_fake_login_server(&rt, &env, "default", LoginMode::HoldLoginStart);
+    let mut command = std::process::Command::new(mxcat_bin());
+    env.configure_command(&mut command);
+    let mut child = command
+        .args(["--json", "login", "--user", "@you:example.org"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mxcat");
+    let stdout = child.stdout.take().expect("stdout pipe");
+    let mut reader = BufReader::new(stdout);
+    let mut warning_line = String::new();
+    reader
+        .read_line(&mut warning_line)
+        .expect("read warning line");
+    let warning: serde_json::Value =
+        serde_json::from_str(warning_line.trim()).expect("warning json");
+    assert_eq!(warning["action"].as_str(), Some("warning"));
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            state.lock().unwrap().login_seen
+        }),
+        "fake server did not receive Login"
+    );
+    // Close the read end of stdout before LoginStarted is written, producing a
+    // broken-pipe output failure with login_id armed.
+    drop(reader);
+    state.lock().unwrap().release_login = true;
+    let status = wait_child(&mut child, Duration::from_secs(5)).expect("child did not exit");
+    let mut stderr_text = String::new();
+    child
+        .stderr
+        .take()
+        .expect("stderr pipe")
+        .read_to_string(&mut stderr_text)
+        .expect("read stderr");
+    assert_eq!(status.code(), Some(0));
+    assert_no_login_secret(&stderr_text);
+    assert!(
+        wait_until(Duration::from_secs(2), || state.lock().unwrap().cancels
+            >= 1),
+        "output failure after LoginStarted must cancel the pending flow"
+    );
+    server.abort();
+    let _ = std::fs::remove_file(socket);
+}
+
+#[test]
+fn login_cli_poll_error_cancels_pending_flow() {
+    let env = TestEnv::new();
+    let rt = build_rt();
+    let (socket, state, server) =
+        spawn_fake_login_server(&rt, &env, "default", LoginMode::PollError);
+    let output = env.run(&["--json", "login", "--user", "@you:example.org"]);
+    assert_eq!(output.status.code(), Some(7));
+    let (stdout, stderr) = output_text(&output);
+    assert!(!stdout.is_empty());
+    let errors = json_lines(&stderr);
+    assert_eq!(errors.len(), 1, "stderr: {stderr}");
+    assert_eq!(
+        errors[0]["code"].as_str(),
+        Some("MATRIX_BACKEND_UNAVAILABLE")
+    );
+    assert_no_login_secret(&stdout);
+    assert_no_login_secret(&stderr);
+    assert!(
+        state.lock().unwrap().cancels >= 1,
+        "poll error after login started must cancel the pending flow"
+    );
+    server.abort();
+    let _ = std::fs::remove_file(socket);
+}
+
+#[test]
+fn login_cli_unacknowledged_cancel_does_not_claim_cancelled() {
+    let env = TestEnv::new();
+    let rt = build_rt();
+    let (socket, state, server) =
+        spawn_fake_login_server(&rt, &env, "default", LoginMode::IgnoreCancel);
+    let session = ChildSession::spawn(&env, &["--json", "login", "--user", "@you:example.org"]);
+    let warning_line = session.wait_line(Duration::from_secs(5));
+    let warning: serde_json::Value = serde_json::from_str(&warning_line).expect("json");
+    assert_eq!(warning["action"].as_str(), Some("warning"));
+    let line = session.wait_line(Duration::from_secs(5));
+    let event: serde_json::Value = serde_json::from_str(&line).expect("json");
+    assert_eq!(event["action"].as_str(), Some("login"));
+    send_signal(session.child.id(), "INT");
+    assert!(
+        wait_until(Duration::from_secs(3), || state.lock().unwrap().cancels
+            >= 1),
+        "client did not send bounded LoginCancel"
+    );
+    let (status, stdout_rest, stderr) = session.finish(Duration::from_secs(5));
+    assert_eq!(status.code(), Some(130));
+    assert!(stdout_rest.trim().is_empty(), "extra stdout: {stdout_rest}");
+    let errors = json_lines(&stderr);
+    assert_eq!(errors.len(), 1, "stderr: {stderr}");
+    assert_eq!(errors[0]["code"].as_str(), Some("INTERRUPTED"));
+    assert_eq!(errors[0]["exit_status"].as_i64(), Some(130));
+    let message = errors[0]["message"].as_str().unwrap();
+    assert!(
+        message.contains("not acknowledged") && !message.contains("no session was stored"),
+        "message: {message}"
+    );
+    assert_no_login_secret(&stderr);
     server.abort();
     let _ = std::fs::remove_file(socket);
 }

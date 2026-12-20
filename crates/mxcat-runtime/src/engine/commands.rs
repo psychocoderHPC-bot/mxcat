@@ -502,6 +502,7 @@ async fn login(
                 now,
             )?;
             pending.preserve_existing_session = preserve_existing_session;
+            pending.owner_connection_id = Some(ctx.connection_id);
             let interval_ms = pending.interval_ms();
             let expires_at_ms = pending.expires_at_ms();
             let verification_uri = pending.verification_uri().unwrap_or_default().to_owned();
@@ -536,6 +537,7 @@ async fn login(
                 now,
             )?;
             pending.preserve_existing_session = preserve_existing_session;
+            pending.owner_connection_id = Some(ctx.connection_id);
             let interval_ms = pending.interval_ms();
             let expires_at_ms = pending.expires_at_ms();
             *inner.login.lock().await = Some(pending);
@@ -831,6 +833,26 @@ async fn login_poll(
                 },
             })
         }
+    }
+}
+
+/// Cancel a pending login flow owned by a daemon connection on disconnect.
+/// Mirrors explicit cancel without surfacing errors to the disconnected peer.
+pub(crate) async fn cancel_login_for_connection(inner: &Arc<EngineInner>, connection_id: u64) {
+    let pending = {
+        let mut guard = inner.login.lock().await;
+        if guard
+            .as_ref()
+            .is_some_and(|pending| pending.owner_connection_id == Some(connection_id))
+        {
+            guard.take()
+        } else {
+            None
+        }
+    };
+    if let Some(mut pending) = pending {
+        let _ = pending.cancel();
+        let _ = inner.backend.cancel_login().await;
     }
 }
 

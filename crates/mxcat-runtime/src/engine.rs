@@ -1767,8 +1767,20 @@ impl EngineHandler for RuntimeEngine {
         })
     }
 
+    fn login_started_delivered<'a>(&'a self, login_id: &'a str) -> EngineFuture<'a, ()> {
+        Box::pin(async move {
+            let mut guard = self.inner.login.lock().await;
+            if let Some(pending) = guard.as_mut()
+                && pending.id == login_id
+            {
+                pending.owner_connection_id = None;
+            }
+        })
+    }
+
     fn connection_closed<'a>(&'a self, connection_id: u64) -> EngineFuture<'a, ()> {
         Box::pin(async move {
+            commands::cancel_login_for_connection(&self.inner, connection_id).await;
             if let Some(service) = self.inner.totp_service() {
                 service.purge_connection(connection_id);
             }
