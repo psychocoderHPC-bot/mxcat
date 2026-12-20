@@ -6107,6 +6107,9 @@ async fn refresh_turn_session(
             if turn.relay_only {
                 let _ = peer.close().await;
                 TurnRefreshOutcome::FailedClosed(format!("relay-only {reason}"))
+            } else if matches!(error, EngineError::NoIcePath(_)) {
+                let _ = peer.close().await;
+                TurnRefreshOutcome::FailedClosed(reason)
             } else {
                 tracing::warn!(
                     %error,
@@ -6136,6 +6139,10 @@ async fn handle_turn_refresh_failure(
         return TurnRefreshOutcome::FailedClosed(format!("relay-only {detail}"));
     }
     if let Err(error) = rtc_result {
+        if matches!(error, EngineError::NoIcePath(_)) {
+            let _ = peer.close().await;
+            return TurnRefreshOutcome::FailedClosed(format!("{reason} ({error})"));
+        }
         tracing::warn!(%error, "Matrix TURN refresh fallback warning");
     }
     tracing::warn!("{reason}; continuing with configured local candidates");

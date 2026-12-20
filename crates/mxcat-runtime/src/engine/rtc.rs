@@ -536,6 +536,7 @@ mod webrtc_impl {
         match error {
             RtcError::NoIcePath(message) => EngineError::NoIcePath(message),
             RtcError::RelayRequired(message) => EngineError::NoIcePath(message),
+            RtcError::TurnRefreshUnsupported(message) => EngineError::NoIcePath(message),
             RtcError::RelayPropertyLost => {
                 EngineError::NoIcePath("relay-only selected path is not relayed".into())
             }
@@ -562,6 +563,21 @@ mod webrtc_impl {
                     | PolicyError::LocalInterfaceNotInSubnets(_)
                     | PolicyError::LocalFamilyUnsupported { .. } => {
                         EngineError::LocalPolicyUnsupported(error.to_string())
+                    }
+                    PolicyError::RelayOnlyRequiresMatrixTurn
+                    | PolicyError::RelayOnlyRejectsExplicitStun
+                    | PolicyError::UnsupportedTurnScheme(_)
+                    | PolicyError::TurnCredentialsNotAllowed(_)
+                    | PolicyError::InvalidTurnUri(_, _)
+                    | PolicyError::UnsupportedTurnTransport { .. }
+                    | PolicyError::TurnTlsDowngrade(_)
+                    | PolicyError::TurnTlsUnsupported(_)
+                    | PolicyError::TurnCredentialsMissing(_)
+                    | PolicyError::TurnCredentialsInvalid(_)
+                    | PolicyError::TurnInvalidTtl
+                    | PolicyError::TurnFamilyUnsupported { .. }
+                    | PolicyError::TurnProviderUnavailable(_) => {
+                        EngineError::NoIcePath(error.to_string())
                     }
                     other => EngineError::Negotiation(other.to_string()),
                 }
@@ -775,6 +791,10 @@ mod webrtc_impl {
             for error in [
                 RtcError::NoIcePath("no candidate pair".into()),
                 RtcError::RelayRequired("relay-only requires TURN".into()),
+                RtcError::TurnRefreshUnsupported(
+                    "refreshed server list is empty but the pinned WebRTC stack cannot clear active ICE servers"
+                        .into(),
+                ),
                 RtcError::RelayPropertyLost,
             ] {
                 assert!(
@@ -782,9 +802,33 @@ mod webrtc_impl {
                     "relay-only failure must map to NoIcePath"
                 );
             }
+            for error in [
+                mxcat_rtc::PolicyError::RelayOnlyRequiresMatrixTurn,
+                mxcat_rtc::PolicyError::RelayOnlyRejectsExplicitStun,
+                mxcat_rtc::PolicyError::TurnTlsUnsupported(
+                    "turns:relay.example.org:5349?transport=tcp".into(),
+                ),
+                mxcat_rtc::PolicyError::TurnProviderUnavailable("unavailable".into()),
+                mxcat_rtc::PolicyError::TurnCredentialsInvalid("invalid".into()),
+                mxcat_rtc::PolicyError::TurnCredentialsNotAllowed(
+                    "turn:<redacted>@relay.example.org:3478".into(),
+                ),
+            ] {
+                assert!(
+                    matches!(
+                        map_rtc_error(RtcError::Policy(error.clone())),
+                        EngineError::NoIcePath(_)
+                    ),
+                    "initial relay-only policy/TURN failure must map to NoIcePath: {error}"
+                );
+            }
             assert!(matches!(
                 map_rtc_error(RtcError::Closed),
                 EngineError::Negotiation(_)
+            ));
+            assert!(matches!(
+                map_rtc_error(RtcError::Policy(mxcat_rtc::PolicyError::TurnInvalidTtl)),
+                EngineError::NoIcePath(_)
             ));
         }
     }

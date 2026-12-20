@@ -412,6 +412,9 @@ pub enum RtcError {
     /// Relay is required but unavailable.
     #[error("relay-only requires an effective TURN relay: {0}")]
     RelayRequired(String),
+    /// Refreshed TURN configuration cannot be applied safely to the active stack.
+    #[error("TURN configuration refresh cannot be applied to the active WebRTC stack: {0}")]
+    TurnRefreshUnsupported(String),
     /// STUN/TURN gathering was requested without the required pre-use disclosure confirmation.
     #[error("STUN/TURN network disclosure confirmation is required before gathering candidates")]
     NetworkDisclosureRequired,
@@ -1026,6 +1029,40 @@ mod backend {
             }
         }
 
+        /// Validate that a newly opened listener stream channel may be admitted.
+        ///
+        /// Rejects terminal shutdown, recorded local-policy failure, missing
+        /// admission/fingerprint verification, and revalidates the selected
+        /// local path before accepting another stream.
+        async fn validate_incoming_stream_admission(self: &Arc<Self>) -> Result<(), RtcError> {
+            if self.closed.load(Ordering::Acquire) {
+                return Err(self.local_policy_or(RtcError::Closed));
+            }
+            if let Some(violation) = self.local_policy_error() {
+                return Err(RtcError::LocalPolicy(violation));
+            }
+            if !self.streams_admitted.load(Ordering::Acquire) {
+                return Err(RtcError::StreamsNotAdmitted);
+            }
+            match self.fingerprint_state() {
+                FingerprintState::Verified => {}
+                FingerprintState::Failed(message) => {
+                    return Err(RtcError::FingerprintVerificationFailed(message));
+                }
+                FingerprintState::Pending => return Err(RtcError::FingerprintNotVerified),
+            }
+            if self.local_policy().is_some() {
+                self.enforce_local_path().await?;
+            }
+            if self.closed.load(Ordering::Acquire) {
+                return Err(self.local_policy_or(RtcError::Closed));
+            }
+            if let Some(violation) = self.local_policy_error() {
+                return Err(RtcError::LocalPolicy(violation));
+            }
+            Ok(())
+        }
+
         fn start_local_monitor(self: &Arc<Self>) {
             if self.local_policy().is_none()
                 || self.local_monitor_started.swap(true, Ordering::AcqRel)
@@ -1429,7 +1466,7 @@ mod backend {
             }
             match kind {
                 ChannelKind::Control => {
-                    if self.closed.load(Ordering::Acquire) {
+                    if self.closed.load(Ordering::Acquire) || self.local_policy_error().is_some() {
                         let _ = dc.close().await;
                         return;
                     }
@@ -1438,15 +1475,8 @@ mod backend {
                     }
                 }
                 ChannelKind::Stream { id } => {
-                    let local_path_unvalidated = self.local_policy().is_some()
-                        && !self.local_path_validated.load(Ordering::Acquire);
-                    if !self.streams_admitted.load(Ordering::Acquire)
-                        || local_path_unvalidated
-                        || !matches!(self.fingerprint_state(), FingerprintState::Verified)
-                    {
-                        tracing::warn!(
-                            "rejecting stream channel opened before admission/verification"
-                        );
+                    if let Err(err) = self.validate_incoming_stream_admission().await {
+                        tracing::warn!(%err, "rejecting stream channel: admission state invalid");
                         let _ = dc.close().await;
                         return;
                     }
@@ -1480,11 +1510,35 @@ mod backend {
                             return;
                         }
                     };
-                    self.stream_channels
-                        .lock()
-                        .expect("stream channel mutex poisoned")
-                        .push(channel.downgrade());
-                    if self.incoming_stream_tx.try_send(channel.clone()).is_err() {
+                    // Serialize the final closed/policy check and queue insert with
+                    // shutdown's stream_channels drain so a channel cannot register
+                    // after shutdown has already closed the session list.
+                    let (rejected, queue_full) = {
+                        let mut channels = self
+                            .stream_channels
+                            .lock()
+                            .expect("stream channel mutex poisoned");
+                        if self.closed.load(Ordering::Acquire)
+                            || self.local_policy_error().is_some()
+                        {
+                            (true, false)
+                        } else {
+                            channels.push(channel.downgrade());
+                            let queue_full =
+                                self.incoming_stream_tx.try_send(channel.clone()).is_err();
+                            (false, queue_full)
+                        }
+                    };
+                    if rejected {
+                        self.used_stream_ids
+                            .lock()
+                            .expect("stream id mutex poisoned")
+                            .remove(&id);
+                        tracing::warn!("rejecting stream channel after admission state changed");
+                        let _ = channel.close().await;
+                        return;
+                    }
+                    if queue_full {
                         tracing::warn!("incoming stream channel queue full or closed; closing");
                         let _ = channel.close().await;
                     }
@@ -1686,6 +1740,10 @@ mod backend {
                 credential: server.credential.clone(),
             })
             .collect()
+    }
+
+    fn ice_servers_equal(left: &[RTCIceServer], right: &[RTCIceServer]) -> bool {
+        left == right
     }
 
     fn rtc_configuration(
@@ -2544,11 +2602,57 @@ mod backend {
                     .await;
                 return Err(RtcError::RelayRequired(message));
             }
+            for warning in &resolved.warnings {
+                tracing::warn!("{warning}");
+            }
             let pc = self.inner.pc()?;
+            let current = pc.get_configuration().await;
+            let expected_servers = webrtc_ice_servers(&resolved);
+            let expected_policy = if self.inner.policy.relay_only() {
+                RTCIceTransportPolicy::Relay
+            } else {
+                RTCIceTransportPolicy::All
+            };
+            // rtc 0.21.4 ignores an empty ice_servers list in set_configuration,
+            // so the pinned stack cannot clear previously configured servers.
+            if expected_servers.is_empty() && !current.ice_servers().is_empty() {
+                let message = "refreshed server list is empty but the pinned WebRTC stack cannot clear active ICE servers"
+                    .to_owned();
+                tracing::error!("{message}; failing closed");
+                let _ = self
+                    .inner
+                    .shutdown_with_state(RtcConnectionState::Failed)
+                    .await;
+                return Err(RtcError::TurnRefreshUnsupported(message));
+            }
             let configuration = rtc_configuration(&self.inner.policy, &resolved);
             pc.set_configuration(configuration)
                 .await
                 .map_err(|err| RtcError::Webrtc(err.to_string()))?;
+            let applied = pc.get_configuration().await;
+            if applied.ice_transport_policy() != expected_policy
+                || !ice_servers_equal(applied.ice_servers(), &expected_servers)
+            {
+                let message =
+                    "pinned WebRTC stack did not apply the refreshed ICE configuration".to_owned();
+                tracing::error!("{message}; failing closed");
+                let _ = self
+                    .inner
+                    .shutdown_with_state(RtcConnectionState::Failed)
+                    .await;
+                return Err(RtcError::TurnRefreshUnsupported(message));
+            }
+            // set_configuration only queues the driver update; rtc applies the
+            // pending ICE configuration on the next gathering event. Trigger a
+            // restart gathering on an active session so the driver/gatherers
+            // consume the refreshed servers immediately. A same-URL credential
+            // rotation is applied for future allocations while an existing
+            // RFC 8656 allocation is intentionally retained by the stack.
+            if pc.local_description().await.is_some() {
+                pc.restart_ice()
+                    .await
+                    .map_err(|err| RtcError::Webrtc(err.to_string()))?;
+            }
             Ok(())
         }
 
@@ -2564,6 +2668,104 @@ mod backend {
             self.inner
                 .shutdown_with_state(RtcConnectionState::Closed)
                 .await
+        }
+    }
+
+    #[cfg(test)]
+    mod admission_tests {
+        use super::*;
+        use crate::network::IpSubnet;
+
+        async fn local_loopback_session(generation: u64) -> RtcSession {
+            let subnet = IpSubnet::parse("127.0.0.1/32").unwrap();
+            let local = LocalRtcPolicy::loopback_for_tests(
+                "127.0.0.1".parse().unwrap(),
+                Some("lo".to_owned()),
+                [subnet],
+                [subnet],
+            )
+            .unwrap();
+            let policy = NetworkPolicy::local(local).unwrap();
+            RtcSession::new_listener(AdapterConfig::loopback_for_tests(
+                Generation::new(generation),
+                policy,
+            ))
+            .await
+            .expect("local loopback listener")
+        }
+
+        fn fake_verified_admission(session: &RtcSession) {
+            session
+                .inner
+                .streams_admitted
+                .store(true, Ordering::Release);
+            session
+                .inner
+                .local_path_validated
+                .store(true, Ordering::Release);
+            session
+                .inner
+                .fingerprint_tx
+                .send_replace(FingerprintState::Verified);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn incoming_stream_admission_revalidates_selected_pair_before_accepting() {
+            let session = local_loopback_session(501).await;
+            fake_verified_admission(&session);
+            let error = session
+                .inner
+                .validate_incoming_stream_admission()
+                .await
+                .expect_err("missing selected pair must reject stream admission");
+            assert!(
+                matches!(
+                    error,
+                    RtcError::LocalPolicy(LocalPolicyViolation::MissingSelectedPair)
+                ),
+                "{error}"
+            );
+            assert_eq!(session.connection_state(), RtcConnectionState::Failed);
+            assert!(session.inner.local_policy_error().is_some());
+            assert!(session.inner.closed.load(Ordering::Acquire));
+            let _ = session.close().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn incoming_stream_admission_rejects_shutdown_and_policy_error() {
+            let closed = local_loopback_session(502).await;
+            fake_verified_admission(&closed);
+            closed
+                .inner
+                .shutdown_with_state(RtcConnectionState::Closed)
+                .await
+                .expect("shutdown");
+            let error = closed
+                .inner
+                .validate_incoming_stream_admission()
+                .await
+                .expect_err("shutdown must reject stream admission");
+            assert!(matches!(error, RtcError::Closed), "{error}");
+
+            let violated = local_loopback_session(503).await;
+            fake_verified_admission(&violated);
+            violated
+                .inner
+                .record_local_violation(LocalPolicyViolation::PeerReflexiveLocalPath);
+            let error = violated
+                .inner
+                .validate_incoming_stream_admission()
+                .await
+                .expect_err("policy error must reject stream admission");
+            assert!(
+                matches!(
+                    error,
+                    RtcError::LocalPolicy(LocalPolicyViolation::PeerReflexiveLocalPath)
+                ),
+                "{error}"
+            );
+            assert_eq!(violated.connection_state(), RtcConnectionState::Failed);
+            let _ = violated.close().await;
         }
     }
 }

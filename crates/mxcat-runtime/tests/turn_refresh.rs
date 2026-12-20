@@ -645,3 +645,100 @@ async fn relay_only_expired_turn_lease_at_allocation_maps_to_no_ice_path() {
     drop(target_listener);
     pair.shutdown().await;
 }
+
+#[test]
+fn matrix_and_rtc_turn_parsers_accept_mixed_case_scheme_and_transport() {
+    let wire = mxcat_matrix::turn::TurnServerWire {
+        username: "turn-user".to_owned(),
+        password: "turn-secret".to_owned(),
+        uris: vec![
+            "TURN:relay.example.org:3478?TRANSPORT=UDP".to_owned(),
+            "Turn:relay.example.org:3478?Transport=Tcp".to_owned(),
+        ],
+        ttl: 600,
+    };
+    let matrix = mxcat_matrix::turn::TurnCredentials::from_wire(wire).unwrap();
+    assert_eq!(matrix.uris().len(), 2);
+    let rtc_credentials = mxcat_rtc::TurnCredentials::new(
+        matrix.uris().iter().map(|uri| uri.as_str().to_owned()),
+        matrix.username(),
+        matrix.password(),
+        Duration::from_millis(matrix.ttl_ms()),
+    );
+    let policy = mxcat_rtc::NetworkPolicy::new(
+        mxcat_rtc::StunOption::Disabled,
+        mxcat_rtc::TurnMode::Matrix,
+        false,
+        mxcat_rtc::IpFamily::Any,
+    )
+    .unwrap();
+    let validated = policy
+        .validate_turn_credentials(&rtc_credentials)
+        .expect("RTC policy must accept the same mixed-case URI grammar as Matrix");
+    assert_eq!(
+        validated.uris(),
+        vec![
+            "TURN:relay.example.org:3478?TRANSPORT=UDP",
+            "Turn:relay.example.org:3478?Transport=Tcp"
+        ]
+    );
+    assert!(!validated.has_tls());
+
+    // Matrix may receive a TLS URI from a homeserver, but the pinned RTC
+    // backend rejects it explicitly instead of accepting and skipping it.
+    let matrix_tls =
+        mxcat_matrix::turn::TurnUri::parse("turns:relay.example.org:5349?transport=tcp")
+            .expect("Matrix parser accepts TLS URI syntax");
+    assert!(matrix_tls.tls_required());
+    let tls_credentials = mxcat_rtc::TurnCredentials::new(
+        ["turns:relay.example.org:5349?transport=tcp"],
+        "turn-user",
+        "turn-secret",
+        Duration::from_secs(300),
+    );
+    assert!(matches!(
+        policy.validate_turn_credentials(&tls_credentials),
+        Err(mxcat_rtc::PolicyError::TurnTlsUnsupported(_))
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn initial_relay_only_turn_policy_failures_map_to_no_ice_path_across_crates() {
+    use mxcat_runtime::RtcBackend as _;
+    for uri in [
+        "turns:relay.example.org:5349?transport=tcp",
+        "https://relay.example.org:3478",
+    ] {
+        let policy = mxcat_rtc::NetworkPolicy::new(
+            mxcat_rtc::StunOption::Disabled,
+            mxcat_rtc::TurnMode::Matrix,
+            true,
+            mxcat_rtc::IpFamily::Any,
+        )
+        .unwrap();
+        let request = mxcat_runtime::RtcSessionRequest {
+            role: mxcat_runtime::RtcRole::Listener,
+            session_id: "turn-policy-map".to_owned(),
+            generation: mxcat_core::Generation::new(1).unwrap(),
+            network_policy: policy,
+            network_consent: true,
+            limits: mxcat_rtc::SessionLimits::default(),
+            turn_credentials: Some(mxcat_rtc::TurnCredentials::new(
+                [uri],
+                "turn-user",
+                "turn-secret",
+                Duration::from_secs(300),
+            )),
+            turn_provider: None,
+        };
+        let error = mxcat_runtime::WebrtcBackend::new()
+            .create_session(request)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{uri} must fail initial relay-only allocation"));
+        assert!(
+            matches!(error, mxcat_runtime::EngineError::NoIcePath(_)),
+            "{uri} must map to NO_ICE_PATH, got {error:?}"
+        );
+    }
+}
