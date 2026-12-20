@@ -3,6 +3,8 @@
 
 #![cfg(not(feature = "totp-v1"))]
 
+mod engine_common;
+
 use std::fs;
 use std::sync::Arc;
 use std::time::Duration;
@@ -206,4 +208,137 @@ async fn feature_off_daemon_does_not_advertise_or_execute_totp() {
 
     cancel.cancel();
     let _ = handle.await;
+}
+
+fn write_off_binding_metadata(paths: &ProfilePaths, service: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let anchor_root = paths.config_path.parent().expect("config root");
+    let dir = anchor_root.join("totp-anchors");
+    fs::create_dir_all(&dir).expect("anchor dir");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("anchor mode");
+    let marker_path = dir.join(format!("{}.bindings", paths.profile));
+    fs::write(
+        &marker_path,
+        serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1,
+            "services": [service]
+        }))
+        .expect("marker json"),
+    )
+    .expect("marker write");
+    fs::set_permissions(&marker_path, fs::Permissions::from_mode(0o600)).expect("marker mode");
+    let anchor_path = dir.join(format!("{}.anchor", paths.profile));
+    fs::write(
+        &anchor_path,
+        serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1,
+            "installation_id": "0123456789abcdef0123456789abcdef",
+            "data_generation": 1,
+            "wrapped_generation": 0,
+            "proof": {}
+        }))
+        .expect("anchor json"),
+    )
+    .expect("anchor write");
+    fs::set_permissions(&anchor_path, fs::Permissions::from_mode(0o600)).expect("anchor mode");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn feature_off_matrix_listener_rejects_bound_marker_without_downgrade_write() {
+    use engine_common::*;
+    use mxcat_runtime::{MatrixBackend, RtcBackend, SecretKeyProvider};
+    use tokio_util::sync::CancellationToken;
+
+    for (tag, write_empty_policy) in [("missing", false), ("empty", true)] {
+        let env = TestEnv::new(&format!("off-marker-{tag}"));
+        let paths = env.paths.clone();
+        if write_empty_policy {
+            use std::os::unix::fs::PermissionsExt;
+            let policies_path = paths.profile_state_dir.join("policies.json");
+            fs::write(
+                &policies_path,
+                serde_json::to_vec(&serde_json::json!({
+                    "schema_version": 1,
+                    "policies": []
+                }))
+                .expect("policies json"),
+            )
+            .expect("empty policy write");
+            fs::set_permissions(&policies_path, fs::Permissions::from_mode(0o600))
+                .expect("policy mode");
+        }
+        write_off_binding_metadata(&paths, "foo");
+        let policies_path = paths.profile_state_dir.join("policies.json");
+        let policy_before = fs::read(&policies_path).ok();
+
+        let provider = Arc::new(UnlockablePassphraseKeyProvider::with_iterations(500));
+        provider
+            .unlock("off-passphrase-not-a-secret")
+            .expect("provider");
+        let store = ProfileStateStore::open(&paths, provider).expect("store");
+        store
+            .save_credentials(&credentials_for("@alice:example.org", "LISTENER1"))
+            .expect("credentials");
+        store
+            .save_approvals(&approvals_for(&[]))
+            .expect("approvals");
+        let store = ControlledStore::new(Arc::new(store));
+
+        let hub = LoopbackHub::new();
+        hub.add_device(
+            "@alice:example.org",
+            "LISTENER1",
+            "curve-key-LISTENER1",
+            Some("work"),
+            true,
+        );
+        let backend: Arc<dyn MatrixBackend> = LoopbackBackend::new(
+            hub.clone(),
+            loopback_identity("@alice:example.org", "LISTENER1", "curve-key-LISTENER1"),
+        );
+        let rtc: Arc<dyn RtcBackend> = LoopbackRtcBackend::new(hub, "LISTENER1");
+        let engine = Arc::new(RuntimeEngine::with_backends(backend, rtc));
+        let cancel = CancellationToken::new();
+        let handle = spawn_engine_daemon(
+            DaemonConfig::new(paths.clone()).expect("config"),
+            engine,
+            store,
+            cancel.clone(),
+        )
+        .await;
+        let mut client = ready_client(&paths).await;
+        let target = std::net::TcpListener::bind("127.0.0.1:0").expect("target");
+        let target_port = target.local_addr().expect("target addr").port();
+        let request = listen_request("foo", &format!("127.0.0.1:{target_port}"), 100, 500, 2_000);
+        let job = match client
+            .call(IpcRequest::Listen { job: request })
+            .await
+            .expect("listener request accepted")
+        {
+            IpcResult::JobAccepted { job, .. } => job,
+            other => panic!("unexpected listen result: {other:?}"),
+        };
+        let error = wait_for_job_ended(&mut client, &job, Duration::from_secs(5))
+            .await
+            .expect("feature-off bound marker listener must fail");
+        assert!(
+            matches!(error.code.as_str(), "STORAGE_FAILURE" | "AUTH_UNSUPPORTED"),
+            "unexpected error: {error:?}"
+        );
+        match policy_before {
+            Some(before) => {
+                assert_eq!(
+                    fs::read(&policies_path).expect("policies kept"),
+                    before,
+                    "failed feature-off listener must not write device-v1"
+                );
+            }
+            None => assert!(
+                !policies_path.exists(),
+                "failed feature-off listener must not create a device-v1 policy"
+            ),
+        }
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
+    }
 }

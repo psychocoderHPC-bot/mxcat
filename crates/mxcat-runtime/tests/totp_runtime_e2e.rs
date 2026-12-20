@@ -720,6 +720,69 @@ async fn totp_lock_closes_active_session_and_locks_vault() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_lock_and_listener_start_are_serialized() {
+    let pair = Pair::new("lock-start-race").await;
+    let paths = pair.env.paths("listener");
+    let mut lock_client = ready_client(&paths).await;
+    let mut start_client = ready_client(&paths).await;
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = target.local_addr().unwrap().port();
+
+    pair.listener_store.arm_block_next_store_lock();
+    let lock_task = tokio::spawn(async move { lock_client.call(IpcRequest::Lock).await });
+    let store = pair.listener_store.clone();
+    let blocked = tokio::task::spawn_blocking(move || {
+        store.wait_for_blocked_store_lock(Duration::from_secs(5))
+    })
+    .await
+    .expect("wait task");
+    assert!(blocked, "lock did not reach store lock");
+
+    let request = ListenRequest {
+        name: "race".into(),
+        target: format!("127.0.0.1:{target_port}"),
+        mode: ListenerModeWire::Multi,
+        max_clients: Some(4),
+        heartbeat_ms: 100,
+        timeout_ms: 500,
+        handshake_timeout_ms: 2_000,
+        ice: Pair::ice(),
+    };
+    let job = match start_client
+        .call(IpcRequest::Listen { job: request })
+        .await
+        .expect("listener request accepted before store lock")
+    {
+        IpcResult::JobAccepted { job, .. } => job,
+        other => panic!("unexpected listen result: {other:?}"),
+    };
+
+    pair.listener_store.release_blocked_store_lock();
+    let locked = lock_task.await.expect("lock task").expect("lock succeeds");
+    assert!(matches!(locked, IpcResult::Locked));
+    let ended = wait_for_job_ended(&mut start_client, &job, Duration::from_secs(5))
+        .await
+        .expect("start after lock must fail");
+    assert_eq!(ended.code, "STORE_LOCKED");
+    let status = start_client
+        .call(IpcRequest::Status { job: None })
+        .await
+        .expect("status");
+    let IpcResult::Status { jobs } = status else {
+        panic!("unexpected status result");
+    };
+    assert!(
+        jobs.iter().all(|job| job.state != "listening"),
+        "lock left a started listener behind: {jobs:?}"
+    );
+    assert!(
+        pair.listener_store.is_locked(),
+        "lock must leave the profile store locked"
+    );
+    pair.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bind_and_unbind_policy_save_failure_roll_back_atomically() {
     let mut pair = Pair::new("policy-rollback").await;
     // Failed bind policy save rolls back the vault binding and marker.

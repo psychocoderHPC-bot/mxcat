@@ -38,6 +38,8 @@ const MAX_STATE_BYTES: u64 = 1024 * 1024;
 const MAX_PENDING_ENROLLMENTS: usize = 8;
 const ANCHOR_DIR: &str = "totp-anchors";
 const MARKER_SCHEMA_VERSION: u32 = 1;
+const BACKEND_MARKER_SCHEMA_VERSION: u32 = 1;
+const BACKEND_KEYRING: &str = "keyring";
 const LOCK_FILE: &str = "totp.lock";
 const ROTATION_RECOVERY_WARNING: &str = "Loss-of-authenticator recovery bypasses current-code verification after local reauthentication. Revoke the old authenticator entry and scan the new QR only in a trusted terminal.";
 const MAX_RATE_ENTRIES: usize = 1024;
@@ -458,6 +460,10 @@ fn marker_path(anchor_path: &Path) -> PathBuf {
     anchor_path.with_extension("bindings")
 }
 
+fn backend_marker_path(anchor_path: &Path) -> PathBuf {
+    anchor_path.with_extension("backend")
+}
+
 /// Nonsecret marker listing services that may have a TOTP binding.
 ///
 /// It is written fail-closed before a binding commit and synchronized from the
@@ -468,6 +474,15 @@ fn marker_path(anchor_path: &Path) -> PathBuf {
 struct BindingMarker {
     schema_version: u32,
     services: Vec<String>,
+}
+
+/// Nonsecret marker recording that the TOTP vault backend was initialized by
+/// the OS keyring even before any encrypted data envelope or anchor exists.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BackendMarker {
+    schema_version: u32,
+    backend: String,
 }
 
 fn map_vault(error: VaultError) -> TotpRuntimeError {
@@ -639,6 +654,31 @@ fn load_binding_marker(anchor_path: &Path) -> Result<Option<BindingMarker>, Totp
         }
     }
     Ok(Some(marker))
+}
+
+fn load_backend_marker(anchor_path: &Path) -> Result<Option<BackendMarker>, TotpRuntimeError> {
+    let Some(bytes) = read_private_file(&backend_marker_path(anchor_path))? else {
+        return Ok(None);
+    };
+    let marker: BackendMarker =
+        serde_json::from_slice(&bytes).map_err(|_| TotpRuntimeError::Storage)?;
+    if marker.schema_version != BACKEND_MARKER_SCHEMA_VERSION || marker.backend != BACKEND_KEYRING {
+        return Err(TotpRuntimeError::Incompatible);
+    }
+    Ok(Some(marker))
+}
+
+fn write_keyring_backend_marker(anchor_path: &Path) -> Result<(), TotpRuntimeError> {
+    if let Some(parent) = anchor_path.parent() {
+        ensure_private_dir(parent).map_err(|_| TotpRuntimeError::Storage)?;
+    }
+    let marker = BackendMarker {
+        schema_version: BACKEND_MARKER_SCHEMA_VERSION,
+        backend: BACKEND_KEYRING.to_owned(),
+    };
+    let bytes = serde_json::to_vec(&marker).map_err(|_| TotpRuntimeError::Storage)?;
+    atomic_write_private(&backend_marker_path(anchor_path), &bytes)
+        .map_err(|_| TotpRuntimeError::Storage)
 }
 
 fn write_binding_marker(
@@ -907,7 +947,13 @@ impl TotpService {
         let wrapped = vault.load_wrapped_key().map_err(map_vault)?;
         let stored = vault.load_data(KeyNamespace::Totp).map_err(map_vault)?;
         let anchor = load_anchor_metadata(&anchor_path)?;
-        let initialized = wrapped.is_some() || stored.is_some() || anchor.is_some();
+        let backend_marker = load_backend_marker(&anchor_path)?;
+        let initialized =
+            wrapped.is_some() || stored.is_some() || anchor.is_some() || backend_marker.is_some();
+        if backend_marker.is_some() && wrapped.is_some() {
+            return Err(TotpRuntimeError::Incompatible);
+        }
+        let mut persist_keyring_marker = false;
         let key = match (backend.selected(), wrapped.as_ref()) {
             (VaultBackend::SecretService, Some(_)) => {
                 return Err(TotpRuntimeError::Incompatible);
@@ -930,7 +976,7 @@ impl TotpService {
                 UnlockedKey::Passphrase(created)
             }
             (VaultBackend::SecretService, None) => {
-                if initialized {
+                let key = if initialized {
                     if anchor
                         .as_ref()
                         .is_some_and(|anchor| anchor.wrapped_generation != 0)
@@ -945,10 +991,15 @@ impl TotpService {
                     })?)
                 } else {
                     UnlockedKey::Keyring(backend.open_or_create().map_err(map_vault)?)
-                }
+                };
+                persist_keyring_marker = backend_marker.is_none();
+                key
             }
         };
         let _ = load_data_locked(&root, &key, &vault, &anchor_path)?;
+        if persist_keyring_marker {
+            write_keyring_backend_marker(&anchor_path)?;
+        }
         inner.key = Some(key);
         Ok(())
     }
@@ -990,10 +1041,16 @@ impl TotpService {
         let wrapped = vault.load_wrapped_key().map_err(map_vault)?;
         let stored = vault.load_data(KeyNamespace::Totp).map_err(map_vault)?;
         let anchor = load_anchor_metadata(&anchor_path)?;
-        let initialized = wrapped.is_some() || stored.is_some() || anchor.is_some();
+        let backend_marker = load_backend_marker(&anchor_path)?;
+        let initialized =
+            wrapped.is_some() || stored.is_some() || anchor.is_some() || backend_marker.is_some();
         if !initialized {
             return Err(TotpRuntimeError::AdminAuthRequired);
         }
+        if backend_marker.is_some() && wrapped.is_some() {
+            return Err(TotpRuntimeError::Incompatible);
+        }
+        let mut persist_keyring_marker = false;
         let key = match (backend.selected(), wrapped.as_ref()) {
             (VaultBackend::SecretService, Some(_)) => {
                 return Err(TotpRuntimeError::Incompatible);
@@ -1026,15 +1083,20 @@ impl TotpService {
                 {
                     return Err(TotpRuntimeError::Incompatible);
                 }
-                UnlockedKey::Keyring(
+                let key = UnlockedKey::Keyring(
                     backend
                         .open_existing()
                         .map_err(|_| TotpRuntimeError::AdminAuthRequired)?,
-                )
+                );
+                persist_keyring_marker = backend_marker.is_none();
+                key
             }
         };
         load_data_locked(&root, &key, &vault, &anchor_path)
             .map_err(|_| TotpRuntimeError::AdminAuthRequired)?;
+        if persist_keyring_marker {
+            write_keyring_backend_marker(&anchor_path)?;
+        }
         inner.key = Some(key);
         Ok(())
     }
@@ -1549,6 +1611,9 @@ impl TotpService {
                 return Err(TotpRuntimeError::InvalidRequest);
             }
         } else {
+            if confirm_recovery {
+                return Err(TotpRuntimeError::InvalidRequest);
+            }
             let Some(code) = current_code else {
                 return Err(TotpRuntimeError::InvalidRequest);
             };

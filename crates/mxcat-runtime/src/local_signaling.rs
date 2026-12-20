@@ -1005,6 +1005,24 @@ pub(crate) async fn handle_local_discover(
 }
 
 #[cfg(feature = "local-signaling")]
+pub(crate) fn validate_local_job_admission(
+    ctx: &crate::daemon::EngineContext,
+    spec: &LocalJobSpec,
+) -> Result<(), crate::engine::EngineError> {
+    runtime::validate_job_admission(ctx, spec)
+}
+
+#[cfg(not(feature = "local-signaling"))]
+pub(crate) fn validate_local_job_admission(
+    _ctx: &crate::daemon::EngineContext,
+    _spec: &LocalJobSpec,
+) -> Result<(), crate::engine::EngineError> {
+    Err(crate::engine::EngineError::LocalSignalingUnsupported(
+        "local signaling is not enabled in this mxcat build".into(),
+    ))
+}
+
+#[cfg(feature = "local-signaling")]
 pub(crate) async fn run_local_job(
     ctx: &crate::daemon::EngineContext,
     job: crate::daemon::JobContext,

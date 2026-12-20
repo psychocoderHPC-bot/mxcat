@@ -549,6 +549,19 @@ async fn totp_ipc_capability_enrollment_binding_rotation_and_secrets() {
         .await
         .expect_err("recovery without confirmation must fail");
     assert_eq!(unconfirmed_recovery.code, "INVALID_REQUEST");
+    let stray_confirmation = client
+        .call(IpcRequest::TotpRotateBegin {
+            name: "work".into(),
+            issuer: None,
+            account: None,
+            current_code: Some(SecretText::new("000000")),
+            recovery: false,
+            confirm_recovery: true,
+            reauth: Some(SecretText::new(PASSPHRASE)),
+        })
+        .await
+        .expect_err("normal rotation must reject recovery confirmation");
+    assert_eq!(stray_confirmation.code, "INVALID_REQUEST");
 
     // Explicit local recovery rotates generation and invalidates the old seed.
     let rotate = match client

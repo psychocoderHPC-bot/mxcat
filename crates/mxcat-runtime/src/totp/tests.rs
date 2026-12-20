@@ -1323,6 +1323,98 @@ fn keyring_passphrase_fallback_refuses_and_never_mutates() {
 }
 
 #[test]
+fn empty_keyring_vault_refuses_passphrase_fallback_and_writes_nothing() {
+    let env = TestEnv::new("keyring-empty-fallback");
+    let backend = FakeKeyringBackend::new(true);
+    let keyring_service = TotpService::new_with_backend(env.paths.clone(), backend.clone());
+    keyring_service
+        .unlock("unused-passphrase")
+        .expect("keyring unlock creates empty vault");
+    assert!(
+        !env.paths
+            .profile_state_dir
+            .join("totp/vault-key.vault")
+            .exists()
+    );
+    let config_root = env
+        .paths
+        .config_path
+        .parent()
+        .expect("config root")
+        .to_path_buf();
+    assert!(
+        config_root.join("totp-anchors/default.backend").is_file(),
+        "keyring backend marker must persist after empty vault initialization"
+    );
+    let state_snapshot = snapshot_tree(&env.paths.profile_state_dir);
+    let config_snapshot = snapshot_tree(&config_root);
+    let keyring_entries = backend.state.lock().unwrap().entries.len();
+
+    backend.set_available(false);
+    let fallback = TotpService::new_with_backend(env.paths.clone(), backend.clone());
+    assert_eq!(
+        fallback.unlock(TEST_PASSPHRASE).unwrap_err(),
+        TotpRuntimeError::Incompatible
+    );
+    assert_eq!(snapshot_tree(&env.paths.profile_state_dir), state_snapshot);
+    assert_eq!(snapshot_tree(&config_root), config_snapshot);
+    assert!(
+        !env.paths
+            .profile_state_dir
+            .join("totp/vault-key.vault")
+            .exists()
+    );
+    assert_eq!(backend.state.lock().unwrap().entries.len(), keyring_entries);
+}
+
+#[test]
+fn recovery_confirmation_flag_is_rejected_for_normal_rotation() {
+    let env = TestEnv::new("confirm-recovery");
+    let service = env.service();
+    let now = 1_700_000_010u64;
+    let seed = confirm_new_profile(&service, "work", now, 9);
+    let good = SecretText::new(TEST_PASSPHRASE);
+    let current = SecretText::new(code_for(seed, now + 30));
+    assert_eq!(
+        service
+            .rotate_begin(
+                "work",
+                None,
+                None,
+                Some(&current),
+                false,
+                true,
+                Some(&good),
+                9,
+                now + 30,
+                60,
+                0,
+            )
+            .unwrap_err(),
+        TotpRuntimeError::InvalidRequest
+    );
+    assert_eq!(service.pending_count(), 0);
+    assert_eq!(
+        service
+            .rotate_begin(
+                "work",
+                None,
+                None,
+                Some(&current),
+                true,
+                true,
+                Some(&good),
+                9,
+                now + 30,
+                60,
+                0,
+            )
+            .unwrap_err(),
+        TotpRuntimeError::InvalidRequest
+    );
+}
+
+#[test]
 fn passphrase_vault_refuses_keyring_takeover_and_uninitialized_creates_once() {
     let env = TestEnv::new("passphrase-keyring");
     let now = 1_700_000_010u64;

@@ -1142,6 +1142,11 @@ impl IpcRequest {
                         ));
                     }
                 } else {
+                    if *confirm_recovery {
+                        return Err(IpcError::invalid_request(
+                            "confirm_recovery is only valid for explicit recovery",
+                        ));
+                    }
                     let Some(current_code) = current_code else {
                         return Err(IpcError::invalid_request(
                             "normal rotation requires the current authenticator code",
@@ -4035,6 +4040,38 @@ mod tests {
         let mut trailing = body.to_vec();
         trailing.push(0);
         assert!(PrivateFrame::decode_body(&trailing).is_err());
+    }
+
+    #[test]
+    fn recovery_confirmation_flag_is_invalid_for_normal_rotation() {
+        let request = IpcRequest::TotpRotateBegin {
+            name: "work".into(),
+            issuer: None,
+            account: None,
+            current_code: Some(SecretText::new("012345")),
+            recovery: false,
+            confirm_recovery: true,
+            reauth: Some(SecretText::new("SECRET-PASSPHRASE")),
+        };
+        let error = request
+            .validate()
+            .expect_err("invalid recovery combination");
+        assert_eq!(error.code, "INVALID_REQUEST");
+        assert_eq!(
+            IpcRequest::TotpRotateBegin {
+                name: "work".into(),
+                issuer: None,
+                account: None,
+                current_code: None,
+                recovery: true,
+                confirm_recovery: false,
+                reauth: None,
+            }
+            .validate()
+            .expect_err("unconfirmed recovery")
+            .code,
+            "INVALID_REQUEST"
+        );
     }
 
     fn secret_requests() -> Vec<IpcRequest> {

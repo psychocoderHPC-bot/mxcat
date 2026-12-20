@@ -1870,7 +1870,12 @@ impl Actor {
             if requested_factor.is_some() || existing_method.as_deref() == Some(TOTP_AUTH_METHOD) {
                 return Err(EngineError::Totp(TotpRuntimeError::Unsupported));
             }
+            let metadata = totp::guard_listener_metadata(&ctx.paths, &request.name)
+                .map_err(EngineError::Totp)?;
             if existing_method.as_deref() != Some(core::AuthorizationMethod::DEVICE_V1_ID) {
+                if metadata.initialized {
+                    return Err(EngineError::Totp(TotpRuntimeError::Incompatible));
+                }
                 let record = AuthState::device_v1_policy(&request.name);
                 ctx.store
                     .save_service_policy(&record)
