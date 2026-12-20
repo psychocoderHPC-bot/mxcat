@@ -2481,6 +2481,86 @@ mod tests {
     }
 
     #[test]
+    fn observer_status_hides_address_bearing_fields_only() {
+        let mut registry = JobRegistry::new();
+        let mut status = LocalJobStatus::new(mxcat_core::SignalingMode::Direct);
+        status.signaling_endpoint = Some("127.0.0.1:19000".into());
+        status.signaling_port = Some(19000);
+        status.signal_interface = Some("eth0".into());
+        status.ice_interface = Some("eth1".into());
+        status.selected_pair_local_type = Some("host".into());
+        status.selected_pair_remote_type = Some("host".into());
+        status.selected_pair_local_interface = Some("eth1".into());
+        status.selected_pair_local_address = Some("10.0.0.1:5000".into());
+        status.selected_pair_remote_address = Some("10.0.0.2:6000".into());
+        status.effective_tcp_bind = Some("127.0.0.1:8080".into());
+        status.sessions = 2;
+        status.accepted = 3;
+        status.denied = 1;
+        status.open_requests = 4;
+        status.target_dials = 5;
+        status.last_error_code = Some("NO_RESPONSE".into());
+        let spec = LocalJobSpec::Listen(minimal_local_listen("foo"));
+        let (job_id, _cancel) = registry
+            .insert_local_job(&spec, JobNamespace::Direct, 7, BTreeMap::new(), status)
+            .expect("insert local job");
+        registry.update_observed_candidate(
+            &job_id,
+            ObservedCandidateInfo {
+                candidate_type: "host".into(),
+                address: Some("10.0.0.1".into()),
+                port: Some(5000),
+                protocol: Some("udp".into()),
+            },
+        );
+        let owner = registry.status(None, 7).expect("owner status").remove(0);
+        let observer = registry.status(None, 8).expect("observer status").remove(0);
+
+        assert_eq!(owner.signaling_endpoint.as_deref(), Some("127.0.0.1:19000"));
+        assert_eq!(
+            owner.selected_pair_local_address.as_deref(),
+            Some("10.0.0.1:5000")
+        );
+        assert_eq!(
+            owner.selected_pair_remote_address.as_deref(),
+            Some("10.0.0.2:6000")
+        );
+        assert_eq!(owner.effective_tcp_bind.as_deref(), Some("127.0.0.1:8080"));
+        assert_eq!(
+            owner.observed_candidates[0].address.as_deref(),
+            Some("10.0.0.1")
+        );
+
+        assert_eq!(observer.signaling_endpoint, None);
+        assert_eq!(observer.selected_pair_local_address, None);
+        assert_eq!(observer.selected_pair_remote_address, None);
+        assert_eq!(observer.effective_tcp_bind, None);
+        assert_eq!(observer.observed_candidates.len(), 1);
+        assert_eq!(observer.observed_candidates[0].candidate_type, "host");
+        assert_eq!(observer.observed_candidates[0].address, None);
+        assert_eq!(observer.observed_candidates[0].port, None);
+        assert_eq!(observer.observed_candidates[0].protocol, None);
+
+        assert_eq!(observer.backend.as_deref(), Some("direct"));
+        assert_eq!(observer.principal_kind.as_deref(), Some("local"));
+        assert_eq!(observer.signaling_port, Some(19000));
+        assert_eq!(observer.signal_interface.as_deref(), Some("eth0"));
+        assert_eq!(observer.ice_interfaces, vec!["eth1".to_owned()]);
+        assert_eq!(observer.selected_pair_local_type.as_deref(), Some("host"));
+        assert_eq!(observer.selected_pair_remote_type.as_deref(), Some("host"));
+        assert_eq!(
+            observer.selected_pair_local_interface.as_deref(),
+            Some("eth1")
+        );
+        assert_eq!(observer.sessions, Some(2));
+        assert_eq!(observer.accepted, Some(3));
+        assert_eq!(observer.denied, Some(1));
+        assert_eq!(observer.open_requests, Some(4));
+        assert_eq!(observer.target_dials, Some(5));
+        assert_eq!(observer.last_error_code.as_deref(), Some("NO_RESPONSE"));
+    }
+
+    #[test]
     fn lan_warning_is_owner_only_and_requires_owner_ack() {
         let mut registry = JobRegistry::new();
         let (owner_tx, mut owner_rx) = mpsc::channel(4);

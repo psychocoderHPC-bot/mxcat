@@ -42,7 +42,7 @@ pub const MAX_LOCAL_IDENTITY_PATH_BYTES: usize = 4096;
 /// Maximum local peer DNS name length in bytes.
 pub const MAX_LOCAL_PEER_NAME_BYTES: usize = 253;
 /// Maximum expected peer names accepted from one peer-name file.
-pub const MAX_LOCAL_PEER_NAMES: usize = 16;
+pub const MAX_LOCAL_PEER_NAMES: usize = 32;
 /// Maximum DNS SAN names accepted on one certificate evidence record.
 pub const MAX_LOCAL_CERTIFICATE_DNS_NAMES: usize = 16;
 /// Length of a SHA-256 fingerprint or channel binding in lowercase hex.

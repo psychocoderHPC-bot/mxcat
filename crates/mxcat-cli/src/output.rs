@@ -283,7 +283,7 @@ pub fn recovery_for_error_code(code: &str) -> &'static str {
             "Rebuild mxcat with the `totp-v1` Cargo feature for TOTP commands and flags, or use Matrix signaling; local signaling only supports `local-mtls-v1` and never weakens required TOTP."
         }
         "AUTH_DENIED" => {
-            "Check the local confirmation, administrative reauthentication, TOTP code/replay/rate limits and local owner authorization; recovery requires OS or vault reauthentication."
+            "Check the local confirmation, administrative reauthentication, TOTP code/replay/rate limits and local owner authorization; loss-of-authenticator recovery requires passphrase-vault reauthentication (the OS-keyring backend is not accepted)."
         }
         "AUTH_INPUT_REQUIRED" => {
             "Run with a controlling terminal, or for `mxcat connect` use `--2fa-stdin` with a protected pipe; never pass codes in arguments, environment variables, logs or shell history."
