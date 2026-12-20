@@ -18,7 +18,7 @@ A software bill of materials is not required, so packaging does not generate one
 
 ## Prerequisites
 
-Use a clean Linux checkout of the release commit with the toolchain and native build prerequisites from [CONTRIBUTING.md](../CONTRIBUTING.md) and [dependencies](dependencies.md). The packaging script additionally requires `git`, `python3`, `sha256sum`, `tar`, `cargo`, and `rustc`. Registry sources used to collect dependency license files must be present; run `cargo fetch --locked` first when the local Cargo cache is cold.
+Use a clean Linux checkout of the release commit with the toolchain and native build prerequisites from [CONTRIBUTING.md](../CONTRIBUTING.md) and [dependencies](dependencies.md). The packaging script additionally requires `git`, `python3` (standard library only; Python 3.8 or newer), `sha256sum`, `tar`, `cargo`, and `rustc`. Registry sources used to collect dependency license files must be present; run `cargo fetch --locked` first when the local Cargo cache is cold.
 
 ## Build the release binary
 
@@ -60,12 +60,13 @@ scripts/package-release.sh --version 0.1.0 --source-ref HEAD --allow-untagged --
 Other options:
 
 - `--target TRIPLE` selects the Linux target (default `x86_64-unknown-linux-gnu`).
+- `--runner COMMAND` runs the target binary through an emulator or compatibility runner for the `--version` and `--help` checks, for example `--runner "qemu-aarch64-static -L /usr/aarch64-linux-gnu"`. Commands are split on whitespace without shell evaluation.
 - `--allow-dirty` permits a dirty worktree for local preparation; archives still use the committed source ref, while build, man page, and notices use the worktree. Do not use this option for a release.
 - `--dry-run` validates arguments, source ref, version, and binary choice and prints the plan without building or writing files.
 - `--force` writes into a non-empty output directory.
 - `--help` lists all options and artifacts.
 
-The script refuses a dirty tree, a missing tag, a commit that differs from the checked-out `HEAD`, a version mismatch between the requested version, the tag, and `Cargo.toml`, a binary whose `--version` does not match, a binary with the wrong Linux ELF architecture, and a supplied binary whose SHA-256 does not match `--binary-sha256`. It does not create tags, push branches, or publish a GitHub release.
+When `--target` differs from the `rustc` host target, the script checks the ELF architecture and skips executing the binary for `--version` and `--help` unless `--runner` is supplied; it never tries to execute a foreign-architecture binary on the host. The script refuses a dirty tree, a missing tag, a commit that differs from the checked-out `HEAD`, a version mismatch between the requested version, the tag, and `Cargo.toml`, a binary whose `--version` does not match when it is executed (on the host target or through `--runner`), a binary with the wrong Linux ELF architecture, and a supplied binary whose SHA-256 does not match `--binary-sha256`. It does not create tags, push branches, or publish a GitHub release.
 
 ## Artifacts
 
@@ -73,12 +74,14 @@ The output directory contains:
 
 | File | Contents |
 |---|---|
-| `mxcat-<version>.tar.gz` | Source archive from tracked files at the release commit with top-level `mxcat-<version>/`, plus generated `THIRD-PARTY-NOTICES.md` and `LICENSES/third-party/`. Includes `LICENSE`, `LICENSES/MPL-2.0.txt`, `REUSE.toml`, `README.md`, `CONTRIBUTING.md`, `docs/release.md`, `Cargo.toml`, and `Cargo.lock`. |
-| `mxcat-<version>-linux-<arch>.tar.gz` | Binary package with `bin/mxcat`, `share/man/man1/mxcat.1`, and `share/doc/mxcat/` containing `README.md`, `docs/release.md`, `LICENSE`, `LICENSES/`, and `THIRD-PARTY-NOTICES.md`. |
-| `mxcat-<version>-licenses.tar.gz` | Standalone notice and license bundle with `THIRD-PARTY-NOTICES.md`, `LICENSE`, `LICENSES/MPL-2.0.txt`, and `LICENSES/third-party/`. |
+| `mxcat-<version>.tar.gz` | Target-neutral source archive from tracked files at the release commit with top-level `mxcat-<version>/`. Includes tracked `LICENSE`, `LICENSES/MPL-2.0.txt`, `REUSE.toml`, `README.md`, `CONTRIBUTING.md`, `docs/release.md`, `Cargo.toml`, and `Cargo.lock`. Target-specific dependency notices and license files are in the per-target files below. |
+| `mxcat-<version>-<target>.tar.gz` | Target-specific binary package with `bin/mxcat`, `share/man/man1/mxcat.1`, and `share/doc/mxcat/` containing `README.md`, `docs/release.md`, `LICENSE`, `LICENSES/`, and `THIRD-PARTY-NOTICES.md`. |
+| `mxcat-<version>-licenses-<target>.tar.gz` | Standalone target-specific notice and license bundle with `THIRD-PARTY-NOTICES.md`, `LICENSE`, `LICENSES/MPL-2.0.txt`, and `LICENSES/third-party/`. |
 | `mxcat.1` | Man page generated through `mxcat_cli::output::man_page()` by the `mxcat-cli` example `crates/mxcat-cli/examples/mxcat-man.rs`. |
-| `THIRD-PARTY-NOTICES.md` | Generated third-party crate inventory, license file list, canonical texts, SQLite public-domain notice, and upstream NOTICE material. |
-| `SHA256SUMS` | SHA-256 checksums for the five files above in `sha256sum -c` format. |
+| `THIRD-PARTY-NOTICES-<target>.md` | Generated target-specific third-party crate inventory, license file list, canonical texts, SQLite public-domain notice, and upstream NOTICE material. |
+| `SHA256SUMS-<target>` | SHA-256 checksums for the five files above for that target in `sha256sum -c` format. |
+
+Target-specific artifacts include the full target triple in their names, so packaging different Linux targets does not overwrite the binary archive, license bundle, notices, or checksum list. Use a separate output directory per target, or `--force` with a shared directory; the target-specific checksum file covers the shared target-neutral source archive and man page plus that target's files.
 
 Archives are deterministic: members are sorted, ownership is `0:0`, names are empty, tar mtimes use the release commit timestamp, file modes normalize to `0644`/`0755`, and gzip headers use mtime zero and no file name. The script rejects archive paths under `.git`, `target`, `tmp`, or `dist` and rejects likely secret filenames. A source archive from the current tree includes the local-signaling documentation, disposable fixture/harness scripts, sanitized JSON plan, and example identities under `tests/local-signaling/`, `scripts/local-signaling-matrix.sh`, and `examples/local-signaling/`; it also includes the TOTP documentation, synthetic `tests/2fa/` fixtures, matrix/harness scripts, `scripts/2fa-matrix.sh`, `scripts/2fa-leak-scan.sh`, and `examples/2fa/`. The TOTP fixtures contain only public synthetic RFC 6238 vectors, clearly marked test-only passphrases, and URI templates, with no generated passphrases, seeds, codes, URIs, QR images, certificates, or private keys. Fixture material is created only at runtime in temporary directories and none of it is packaged.
 
@@ -90,26 +93,26 @@ Verify checksums, inspect archive members, and render the man page:
 
 ```bash
 cd dist
-sha256sum -c SHA256SUMS
+sha256sum -c SHA256SUMS-x86_64-unknown-linux-gnu
 tar -tzf mxcat-0.1.0.tar.gz | head
-tar -tzf mxcat-0.1.0-linux-x86_64.tar.gz | head
+tar -tzf mxcat-0.1.0-x86_64-unknown-linux-gnu.tar.gz | head
 MANPAGER=cat man -l mxcat.1
 ```
 
 Install the binary and man page from the extracted binary package:
 
 ```bash
-tar -xzf mxcat-0.1.0-linux-x86_64.tar.gz
-sudo install -Dm755 -t /usr/local/bin mxcat-0.1.0-linux-x86_64/bin/mxcat
-sudo install -Dm644 -t /usr/local/share/man/man1 mxcat-0.1.0-linux-x86_64/share/man/man1/mxcat.1
+tar -xzf mxcat-0.1.0-x86_64-unknown-linux-gnu.tar.gz
+sudo install -Dm755 -t /usr/local/bin mxcat-0.1.0-x86_64-unknown-linux-gnu/bin/mxcat
+sudo install -Dm644 -t /usr/local/share/man/man1 mxcat-0.1.0-x86_64-unknown-linux-gnu/share/man/man1/mxcat.1
 man mxcat
 ```
 
 ## Notices and license basis
 
-The notice bundle is generated from `cargo tree -p mxcat-cli --locked --target <triple> -e normal,build`, which resolves the actual normal and build dependency graph for the Linux release binary from `Cargo.lock`; dev-only and unselected optional or platform packages are excluded from that binary inventory. For each external package the script records the SPDX expression, source, repository, authors, and copies every license, copying, notice, copyright, or unlicense file found in the crates.io package directory into `LICENSES/third-party/<name>-<version>/`.
+The notice bundle is generated from `cargo tree -p mxcat-cli --locked --target <triple> -e normal,build`, which resolves the actual normal and build dependency graph for the Linux release binary from `Cargo.lock`; dev-only and unselected optional or platform packages are excluded from that binary inventory. For each external package the script records the SPDX expression, source, repository, authors, and recursively collects every license, copying, notice, copyright, or unlicense file in the crates.io package tree into `LICENSES/third-party/<name>-<version>/`, preserving relative paths. Nested files such as `ring` `third_party/fiat/LICENSE`, `src/polyfill/once_cell/LICENSE-APACHE`, and `src/polyfill/once_cell/LICENSE-MIT` are included; symbolic links are rejected rather than followed.
 
-Some crates.io packages omit a license file even though `Cargo.toml` declares a license expression. The script records that fact in each package entry and includes canonical license texts under `LICENSES/third-party/texts/` for license identifiers needed by those packages: MPL-2.0 from this repository, and MIT or Apache-2.0 reproduced verbatim from a dependency license file with its source package recorded in `THIRD-PARTY-NOTICES.md`. The script fails if a needed license identifier has no available text rather than composing or guessing license text.
+Some crates.io packages omit a license file even though `Cargo.toml` declares a license expression. The script records that fact in each package entry and includes canonical license texts under `LICENSES/third-party/texts/` for license identifiers needed by those packages: MPL-2.0 from this repository, and MIT or Apache-2.0 reproduced verbatim from a dependency license file with its source package recorded in the generated notice file. The script fails if a needed license identifier has no available text rather than composing or guessing license text.
 
 The bundle also includes:
 
@@ -117,12 +120,12 @@ The bundle also includes:
 - all upstream NOTICE files found in dependency packages, including `cfg_aliases` `NOTICES.md`;
 - the MPL-2.0 canonical text and project source-availability statement.
 
-Recheck `cargo deny check licenses`, `cargo deny check`, `reuse lint`, and dependency advisory status for every lockfile change or release. If a dependency update adds a new license identifier without available text or changes the NOTICE set, review the generated `THIRD-PARTY-NOTICES.md` and the package entries before release.
+Recheck `cargo deny check licenses`, `cargo deny check`, `reuse lint`, and dependency advisory status for every lockfile change or release. If a dependency update adds a new license identifier without available text or changes the NOTICE set, review the generated `THIRD-PARTY-NOTICES-<target>.md` and the package entries before release.
 
 ## Tag and publication procedure
 
 1. The existing annotated unsigned `v0.1.0` tag points to an earlier commit before local signaling and TOTP; its workspace has eight members and 513 locked packages. The tag is unsigned because no configured GPG/SSH signing key was available. Leave the tag and existing staged artifacts untouched unless the controller decides on a new version or re-tag; do not move or reuse it.
-2. Pack and verify the chosen release tree from a clean checkout of the intended tag or commit using `scripts/package-release.sh`; verify `sha256sum -c SHA256SUMS`, archive membership and exclusions, man-page rendering, notices and license contents, tag identity, and source-availability links.
+2. Pack and verify the chosen release tree from a clean checkout of the intended tag or commit using `scripts/package-release.sh`; verify `sha256sum -c SHA256SUMS-<target>` for each target, archive membership and exclusions, man-page rendering, notices and license contents, tag identity, and source-availability links.
 3. Publication requires controller approval, a decision on version and tag for the current tree (the existing `v0.1.0` tag is left untouched by default), and a working release asset-upload route. The packaging script itself never tags, pushes, or publishes.
 4. **Current blocker:** release asset upload is blocked at the upload endpoint, and no GitHub Release (draft or published), matching source archive, binary package, checksum set, or notice bundle has been published. The existing v0.1.0 tag predates local signaling and TOTP and remains untouched. Do not claim a published release or published artifact until publication is completed and verified.
 
