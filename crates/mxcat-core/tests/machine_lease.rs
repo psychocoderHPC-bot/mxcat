@@ -1147,3 +1147,144 @@ fn suspect_suppressed_catch_up_ping_reschedules_and_allows_recovery() {
     );
     assert_eq!(count_release(&recovered), 0);
 }
+
+#[test]
+fn trust_refresh_deadline_closes_sessions_across_sync_flaps() {
+    let mut machine = SessionMachine::new();
+    let clock = ManualClock::new(MonotonicMs::ZERO);
+    let service = name("svc");
+    let generation = listen_service(&mut machine, listen("svc"));
+    let peer_a = peer("HOME");
+    let mut authorizer = authorizer_for(std::slice::from_ref(&peer_a));
+    let (session_id, _) = authorize_session(
+        &mut machine,
+        &mut authorizer,
+        Tick::ZERO,
+        &service,
+        generation,
+        request(1),
+        peer_a,
+    );
+
+    let failed = machine.step(tick_at(&clock, 0), Input::Event(Event::SyncFailed));
+    assert!(failed.is_empty());
+    assert_eq!(
+        machine.control_plane_grace_deadline(),
+        Some(Tick::from_millis(120_000))
+    );
+    let restored = machine.step(tick_at(&clock, 60_000), Input::Event(Event::SyncRestored));
+    assert!(restored.is_empty());
+    assert_eq!(
+        machine.control_plane_state(),
+        ControlPlaneState::TrustRefreshRequired
+    );
+    assert_eq!(
+        machine.control_plane_grace_deadline(),
+        Some(Tick::from_millis(120_000))
+    );
+    assert_eq!(
+        machine.admission_state(&session_id),
+        Some(AdmissionState::Active)
+    );
+
+    // Re-failing after restoration must not move the deadline past 120 s.
+    let failed_again = machine.step(tick_at(&clock, 61_000), Input::Event(Event::SyncFailed));
+    assert!(failed_again.is_empty());
+    assert_eq!(
+        machine.control_plane_state(),
+        ControlPlaneState::SyncGrace {
+            deadline: MonotonicMs::from_millis(120_000)
+        }
+    );
+    assert_eq!(
+        machine.control_plane_grace_deadline(),
+        Some(Tick::from_millis(120_000))
+    );
+    let restored_again = machine.step(tick_at(&clock, 70_000), Input::Event(Event::SyncRestored));
+    assert!(restored_again.is_empty());
+    assert_eq!(
+        machine.control_plane_state(),
+        ControlPlaneState::TrustRefreshRequired
+    );
+    assert_eq!(
+        machine.control_plane_grace_deadline(),
+        Some(Tick::from_millis(120_000))
+    );
+
+    let before = machine.step(tick_at(&clock, 119_999), Input::Timer(TimerTick::Tick));
+    assert_eq!(count_release(&before), 0);
+    assert_eq!(
+        machine.admission_state(&session_id),
+        Some(AdmissionState::Active)
+    );
+
+    // Sync is healthy now, but trust refresh never completed: the original
+    // absolute deadline still closes the existing session.
+    let expired = machine.step(tick_at(&clock, 120_000), Input::Timer(TimerTick::Tick));
+    assert_eq!(count_release(&expired), 1);
+    assert!(expired.iter().any(|effect| matches!(
+        effect,
+        Effect::CloseSession {
+            session_id: sid,
+            reason: CloseReason::ControlGraceExpired,
+            ..
+        } if *sid == session_id
+    )));
+    assert_eq!(
+        machine.admission_state(&session_id),
+        Some(AdmissionState::Closed)
+    );
+    assert_eq!(
+        machine.closed_reason(&session_id),
+        Some(CloseReason::ControlGraceExpired)
+    );
+    assert_eq!(machine.available_slots(&service), Some(1));
+    assert_eq!(machine.control_plane_grace_deadline(), None);
+    assert!(!machine.admissions_allowed());
+    assert_eq!(
+        machine.control_plane_state(),
+        ControlPlaneState::TrustRefreshRequired
+    );
+}
+
+#[test]
+fn catch_up_ping_is_sent_when_deferral_would_cross_release_deadline() {
+    let mut machine = SessionMachine::new();
+    let clock = ManualClock::new(MonotonicMs::ZERO);
+    let service = name("svc");
+    let generation = listen_service(&mut machine, listen("svc"));
+    let peer_a = peer("HOME");
+    let mut authorizer = authorizer_for(std::slice::from_ref(&peer_a));
+    let (session_id, _) = authorize_session(
+        &mut machine,
+        &mut authorizer,
+        Tick::ZERO,
+        &service,
+        generation,
+        request(1),
+        peer_a,
+    );
+
+    // A suspend skips every timer until only one heartbeat remains before the
+    // 120 s release deadline. Deferring the catch-up probe would leave no PING
+    // before expiry, so the reducer must probe immediately.
+    let tick = machine.step(tick_at(&clock, 110_000), Input::Timer(TimerTick::Tick));
+    assert_eq!(ping_count(&tick), 1);
+    let nonce = ping_nonce(&tick, &session_id);
+    let admission = machine.admission(&session_id).expect("admission");
+    assert_eq!(admission.lease_state(), Some(LeaseState::Suspect));
+    assert_eq!(admission.lease_outstanding_ping_count(), 1);
+
+    let recovered = machine.step(
+        tick_at(&clock, 110_100),
+        pong_event(&session_id, generation, nonce),
+    );
+    assert!(recovered.is_empty());
+    assert_eq!(count_release(&recovered), 0);
+    let admission = machine.admission(&session_id).expect("admission");
+    assert_eq!(admission.lease_state(), Some(LeaseState::Active));
+    assert_eq!(
+        admission.lease_release_deadline(),
+        Some(Tick::from_millis(230_100))
+    );
+}

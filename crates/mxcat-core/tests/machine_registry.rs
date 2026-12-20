@@ -6,9 +6,11 @@
 #![forbid(unsafe_code)]
 
 use mxcat_core::{
-    BindSpec, CancelReason, CloseReason, Command, Completion, CompletionPayload, ConnectSpec,
-    DeviceId, Effect, ErrorCode, Generation, Input, JobId, ListenSpec, ServiceName, SessionId,
-    SessionMachine, StopTarget, TargetEndpoint, Tick, TimerTick,
+    AdmissionState, AuthorizationMethod, AuthorizerDecision, BindSpec, CancelReason, CloseReason,
+    Command, Completion, CompletionPayload, ConnectSpec, DeviceId, DeviceV1Authorizer, Effect,
+    ErrorCode, Event, Generation, Input, JobId, ListenSpec, ListenerPolicy, Mode, RequestId,
+    ServiceName, SessionAuthorizer, SessionId, SessionMachine, StopTarget, TargetEndpoint, Tick,
+    TimerTick, VerifiedPeer, VerifiedSessionContext,
 };
 
 fn name(value: &str) -> ServiceName {
@@ -17,6 +19,14 @@ fn name(value: &str) -> ServiceName {
 
 fn device(value: &str) -> DeviceId {
     DeviceId::new(value).expect("valid device id")
+}
+
+fn peer(value: &str) -> VerifiedPeer {
+    VerifiedPeer::trusted(device(value), format!("fp-{value}")).expect("trusted peer")
+}
+
+fn request(seed: u8) -> RequestId {
+    RequestId::from_bytes([seed; 16])
 }
 
 fn session(seed: u8) -> SessionId {
@@ -37,6 +47,12 @@ fn listen(service: &str) -> ListenSpec {
         TargetEndpoint::parse("127.0.0.1:8080").expect("valid target"),
     )
     .expect("valid listen spec")
+}
+
+fn listen_multi(service: &str, max_clients: u16) -> ListenSpec {
+    listen(service)
+        .with_mode(Mode::multi_with_limit(max_clients).expect("valid multi mode"))
+        .expect("valid mode")
 }
 
 fn connect(service: &str, peer: Option<DeviceId>) -> ConnectSpec {
@@ -71,6 +87,128 @@ fn activity(session_id: SessionId, generation: Generation) -> Input {
     ))
 }
 
+fn listen_service(machine: &mut SessionMachine, spec: ListenSpec) -> Generation {
+    let service = spec.name.clone();
+    let effects = machine.step(tick(0), command(Command::Listen(spec)));
+    match effects.as_slice() {
+        [Effect::StartListener { generation, .. }] => {
+            assert_eq!(
+                machine.service(&service).expect("service").generation(),
+                *generation
+            );
+            *generation
+        }
+        other => panic!("unexpected listen effects: {other:?}"),
+    }
+}
+
+fn authorizer_for(peers: &[VerifiedPeer]) -> DeviceV1Authorizer {
+    let mut policy = ListenerPolicy::device_v1();
+    for peer in peers {
+        policy.approve_peer(peer.device_id().clone());
+    }
+    DeviceV1Authorizer::new(policy).expect("valid policy")
+}
+
+fn authorize_session(
+    machine: &mut SessionMachine,
+    authorizer: &mut DeviceV1Authorizer,
+    now: Tick,
+    service: &ServiceName,
+    generation: Generation,
+    request_id: RequestId,
+    peer: VerifiedPeer,
+) -> SessionId {
+    let grant = machine.step(
+        now,
+        Input::Event(Event::Reserve {
+            service: service.clone(),
+            request_id,
+            generation,
+            peer: peer.clone(),
+        }),
+    );
+    let session_id = grant
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::SendGrant { session_id, .. } => Some(session_id.clone()),
+            _ => None,
+        })
+        .expect("SendGrant effect");
+    assert!(
+        machine
+            .step(
+                now,
+                Input::Event(Event::NegotiationStarted {
+                    session_id: session_id.clone(),
+                    generation,
+                }),
+            )
+            .is_empty()
+    );
+    let begin = machine.step(
+        now,
+        Input::Event(Event::ControlConfirmed {
+            session_id: session_id.clone(),
+            generation,
+            peer,
+            method: AuthorizationMethod::DeviceV1,
+            dtls_bound: true,
+        }),
+    );
+    let context = begin
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::BeginAuthorization {
+                session_id,
+                generation,
+                peer,
+                method,
+                dtls_bound,
+                decision_timeout,
+                ..
+            } => Some(
+                VerifiedSessionContext::new(
+                    session_id.clone(),
+                    *generation,
+                    peer.clone(),
+                    *dtls_bound,
+                    method.clone(),
+                )
+                .expect("valid context")
+                .with_decision_timeout(*decision_timeout)
+                .expect("positive timeout"),
+            ),
+            _ => None,
+        })
+        .expect("BeginAuthorization effect");
+    let decision = AuthorizerDecision::from_admission(authorizer.begin(context));
+    let ready = machine.step(
+        now,
+        Input::Completion(Completion::new(
+            session_id.clone(),
+            generation,
+            CompletionPayload::AuthorizationDecided {
+                challenge_id: None,
+                decision,
+            },
+        )),
+    );
+    assert!(
+        ready
+            .iter()
+            .any(|effect| matches!(effect, Effect::SendReady { .. }))
+    );
+    session_id
+}
+
+fn count_release(effects: &[Effect]) -> usize {
+    effects
+        .iter()
+        .filter(|effect| matches!(effect, Effect::ReleaseSlot { .. }))
+        .count()
+}
+
 #[test]
 fn parallel_services_are_independent() {
     let mut machine = SessionMachine::new();
@@ -91,25 +229,26 @@ fn parallel_services_are_independent() {
 
     let alpha_generation = machine.service(&alpha).expect("alpha").generation();
     let beta_generation = machine.service(&beta).expect("beta").generation();
-    let alpha_session = session(1);
-    let beta_session = session(2);
-    machine.step(
+    let peer_a = peer("PEER-A");
+    let peer_b = peer("PEER-B");
+    let mut authorizer = authorizer_for(&[peer_a.clone(), peer_b.clone()]);
+    let alpha_session = authorize_session(
+        &mut machine,
+        &mut authorizer,
         tick(3),
-        establish(
-            alpha_session.clone(),
-            alpha_generation,
-            alpha.clone(),
-            device("PEER-A"),
-        ),
+        &alpha,
+        alpha_generation,
+        request(1),
+        peer_a,
     );
-    machine.step(
+    let beta_session = authorize_session(
+        &mut machine,
+        &mut authorizer,
         tick(4),
-        establish(
-            beta_session.clone(),
-            beta_generation,
-            beta.clone(),
-            device("PEER-B"),
-        ),
+        &beta,
+        beta_generation,
+        request(2),
+        peer_b,
     );
 
     let effects = machine.step(
@@ -123,6 +262,7 @@ fn parallel_services_are_independent() {
     );
     assert_eq!(machine.sessions().len(), 1);
     assert!(machine.sessions().contains_key(&beta_session));
+    assert!(!machine.sessions().contains_key(&alpha_session));
     assert!(effects.iter().any(|effect| matches!(
         effect,
         Effect::StopListener { service, .. } if *service == alpha
@@ -233,13 +373,17 @@ fn generations_strictly_increase_on_restart() {
 fn stale_completion_is_dropped_without_state_change() {
     let mut machine = SessionMachine::new();
     let service = name("service");
-    machine.step(tick(1), command(Command::Listen(listen("service"))));
-    let current = machine.service(&service).expect("service").generation();
-    let session_id = session(7);
-    let peer = device("PEER-A");
-    machine.step(
+    let current = listen_service(&mut machine, listen("service"));
+    let peer_a = peer("PEER-A");
+    let mut authorizer = authorizer_for(std::slice::from_ref(&peer_a));
+    let session_id = authorize_session(
+        &mut machine,
+        &mut authorizer,
         tick(10),
-        establish(session_id.clone(), current, service.clone(), peer.clone()),
+        &service,
+        current,
+        request(1),
+        peer_a.clone(),
     );
     let opened = machine
         .session(&session_id)
@@ -275,7 +419,12 @@ fn stale_completion_is_dropped_without_state_change() {
     let fresh_session = session(9);
     let effects = machine.step(
         tick(40),
-        establish(fresh_session.clone(), future, service.clone(), peer),
+        establish(
+            fresh_session.clone(),
+            future,
+            service.clone(),
+            peer_a.device_id().clone(),
+        ),
     );
     assert!(effects.is_empty());
     assert!(machine.session(&fresh_session).is_none());
@@ -297,39 +446,37 @@ fn stop_removes_service_and_emits_cleanup_once() {
     let mut machine = SessionMachine::new();
     let alpha = name("alpha");
     let beta = name("beta");
-    machine.step(tick(1), command(Command::Listen(listen("alpha"))));
-    machine.step(tick(2), command(Command::Listen(listen("beta"))));
-    let alpha_generation = machine.service(&alpha).expect("alpha").generation();
-    let beta_generation = machine.service(&beta).expect("beta").generation();
-    let alpha_one = session(1);
-    let alpha_two = session(2);
-    let beta_one = session(3);
-    machine.step(
+    let alpha_generation = listen_service(&mut machine, listen_multi("alpha", 2));
+    let beta_generation = listen_service(&mut machine, listen("beta"));
+    let peer_a = peer("PEER-A");
+    let peer_b = peer("PEER-B");
+    let mut authorizer = authorizer_for(&[peer_a.clone(), peer_b.clone()]);
+    let alpha_one = authorize_session(
+        &mut machine,
+        &mut authorizer,
         tick(3),
-        establish(
-            alpha_one.clone(),
-            alpha_generation,
-            alpha.clone(),
-            device("PEER-A"),
-        ),
+        &alpha,
+        alpha_generation,
+        request(1),
+        peer_a.clone(),
     );
-    machine.step(
+    let alpha_two = authorize_session(
+        &mut machine,
+        &mut authorizer,
         tick(4),
-        establish(
-            alpha_two.clone(),
-            alpha_generation,
-            alpha.clone(),
-            device("PEER-B"),
-        ),
+        &alpha,
+        alpha_generation,
+        request(2),
+        peer_b,
     );
-    machine.step(
+    let beta_one = authorize_session(
+        &mut machine,
+        &mut authorizer,
         tick(5),
-        establish(
-            beta_one.clone(),
-            beta_generation,
-            beta.clone(),
-            device("PEER-A"),
-        ),
+        &beta,
+        beta_generation,
+        request(3),
+        peer_a,
     );
 
     let effects = machine.step(
@@ -412,38 +559,59 @@ fn revoke_emits_teardown_for_matching_peer_only() {
     let mut machine = SessionMachine::new();
     let alpha = name("alpha");
     let beta = name("beta");
-    machine.step(tick(1), command(Command::Listen(listen("alpha"))));
-    machine.step(tick(2), command(Command::Listen(listen("beta"))));
-    let alpha_generation = machine.service(&alpha).expect("alpha").generation();
-    let beta_generation = machine.service(&beta).expect("beta").generation();
-    let peer_a = device("PEER-A");
-    let peer_b = device("PEER-B");
-    let alpha_a = session(1);
-    let alpha_b = session(2);
-    let beta_a = session(3);
-    let beta_b = session(4);
-    for (session_id, generation, service, peer, at) in [
-        (&alpha_a, alpha_generation, &alpha, &peer_a, 3),
-        (&alpha_b, alpha_generation, &alpha, &peer_b, 4),
-        (&beta_a, beta_generation, &beta, &peer_a, 5),
-        (&beta_b, beta_generation, &beta, &peer_b, 6),
-    ] {
-        machine.step(
-            tick(at),
-            establish(
-                session_id.clone(),
-                generation,
-                service.clone(),
-                peer.clone(),
-            ),
-        );
-    }
+    let alpha_generation = listen_service(&mut machine, listen_multi("alpha", 2));
+    let beta_generation = listen_service(&mut machine, listen_multi("beta", 2));
+    let peer_a = peer("PEER-A");
+    let peer_b = peer("PEER-B");
+    let mut authorizer = authorizer_for(&[peer_a.clone(), peer_b.clone()]);
+    let alpha_a = authorize_session(
+        &mut machine,
+        &mut authorizer,
+        tick(3),
+        &alpha,
+        alpha_generation,
+        request(1),
+        peer_a.clone(),
+    );
+    let alpha_b = authorize_session(
+        &mut machine,
+        &mut authorizer,
+        tick(4),
+        &alpha,
+        alpha_generation,
+        request(2),
+        peer_b.clone(),
+    );
+    let beta_a = authorize_session(
+        &mut machine,
+        &mut authorizer,
+        tick(5),
+        &beta,
+        beta_generation,
+        request(3),
+        peer_a.clone(),
+    );
+    let beta_b = authorize_session(
+        &mut machine,
+        &mut authorizer,
+        tick(6),
+        &beta,
+        beta_generation,
+        request(4),
+        peer_b.clone(),
+    );
     machine.step(
         tick(7),
-        command(Command::Connect(connect("attempt-a", Some(peer_a.clone())))),
+        command(Command::Connect(connect(
+            "attempt-a",
+            Some(peer_a.device_id().clone()),
+        ))),
     );
 
-    let effects = machine.step(tick(10), command(Command::Revoke(peer_a.clone())));
+    let effects = machine.step(
+        tick(10),
+        command(Command::Revoke(peer_a.device_id().clone())),
+    );
     let teardowns: Vec<(SessionId, DeviceId)> = effects
         .iter()
         .filter_map(|effect| match effect {
@@ -454,7 +622,11 @@ fn revoke_emits_teardown_for_matching_peer_only() {
         })
         .collect();
     assert_eq!(teardowns.len(), 2);
-    assert!(teardowns.iter().all(|(_, peer)| *peer == peer_a));
+    assert!(
+        teardowns
+            .iter()
+            .all(|(_, peer)| *peer == *peer_a.device_id())
+    );
     assert!(
         teardowns
             .iter()
@@ -467,19 +639,15 @@ fn revoke_emits_teardown_for_matching_peer_only() {
     );
     assert!(effects.iter().all(|effect| !matches!(
         effect,
-        Effect::TeardownPeer { peer, .. } if *peer == peer_b
+        Effect::TeardownPeer { peer, .. } if *peer == *peer_b.device_id()
     )));
-    assert!(matches!(
-        effects.as_slice(),
-        [
-            Effect::TeardownPeer { .. },
-            Effect::TeardownPeer { .. },
-            Effect::CancelConnect {
-                reason: CancelReason::PeerRevoked,
-                ..
-            }
-        ]
-    ));
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::CancelConnect {
+            reason: CancelReason::PeerRevoked,
+            ..
+        }
+    )));
 
     assert!(machine.session(&alpha_a).is_none());
     assert!(machine.session(&beta_a).is_none());
@@ -488,6 +656,109 @@ fn revoke_emits_teardown_for_matching_peer_only() {
     assert_eq!(machine.sessions().len(), 2);
     assert!(machine.attempts().is_empty());
     assert_eq!(machine.services().len(), 2);
+}
+
+#[test]
+fn stale_session_established_after_close_is_dropped() {
+    let mut machine = SessionMachine::new();
+    let service = name("svc");
+    let current = listen_service(&mut machine, listen("svc"));
+    let peer_a = peer("PEER-A");
+    let mut authorizer = authorizer_for(std::slice::from_ref(&peer_a));
+    let active = authorize_session(
+        &mut machine,
+        &mut authorizer,
+        tick(10),
+        &service,
+        current,
+        request(1),
+        peer_a.clone(),
+    );
+    let closed = machine.step(
+        tick(20),
+        Input::Event(Event::ExplicitClose {
+            session_id: active.clone(),
+            generation: current,
+        }),
+    );
+    assert_eq!(count_release(&closed), 1);
+    assert_eq!(machine.available_slots(&service), Some(1));
+
+    let stale = machine.step(
+        tick(21),
+        establish(
+            active.clone(),
+            current,
+            service.clone(),
+            peer_a.device_id().clone(),
+        ),
+    );
+    assert!(stale.is_empty());
+    assert!(machine.session(&active).is_none());
+    assert!(machine.sessions().is_empty());
+    assert_eq!(
+        machine.admission_state(&active),
+        Some(AdmissionState::Closed)
+    );
+    assert_eq!(machine.available_slots(&service), Some(1));
+
+    let grant = machine.step(
+        tick(30),
+        Input::Event(Event::Reserve {
+            service: service.clone(),
+            request_id: request(2),
+            generation: current,
+            peer: peer_a.clone(),
+        }),
+    );
+    let reserved = grant
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::SendGrant { session_id, .. } => Some(session_id.clone()),
+            _ => None,
+        })
+        .expect("reserved grant");
+    let cancelled = machine.step(
+        tick(31),
+        Input::Event(Event::Cancel {
+            session_id: reserved.clone(),
+            generation: current,
+        }),
+    );
+    assert_eq!(count_release(&cancelled), 1);
+    let stale_after_cancel = machine.step(
+        tick(32),
+        establish(
+            reserved.clone(),
+            current,
+            service.clone(),
+            peer_a.device_id().clone(),
+        ),
+    );
+    assert!(stale_after_cancel.is_empty());
+    assert!(machine.session(&reserved).is_none());
+    assert!(machine.sessions().is_empty());
+    assert_eq!(
+        machine.admission_state(&reserved),
+        Some(AdmissionState::Closed)
+    );
+    assert_eq!(machine.available_slots(&service), Some(1));
+
+    let fresh = machine.step(
+        tick(40),
+        Input::Event(Event::Reserve {
+            service,
+            request_id: request(3),
+            generation: current,
+            peer: peer_a,
+        }),
+    );
+    assert!(matches!(
+        fresh.as_slice(),
+        [Effect::SendGrant { session_id, .. }]
+            if *session_id != active && *session_id != reserved
+    ));
+    assert_eq!(machine.available_slots(&name("svc")), Some(0));
 }
 
 #[test]

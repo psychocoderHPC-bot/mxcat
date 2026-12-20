@@ -1561,3 +1561,95 @@ impl FakeState {
         }
     }
 }
+
+#[test]
+fn machine_totp_gate_failure_after_grant_invalidates_authorizer_capability() {
+    let mut machine = SessionMachine::new();
+    let service = service();
+    let effects = machine.step(
+        Tick::from_millis(0),
+        Input::Command(Command::Listen(listen_totp())),
+    );
+    let generation = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::StartListener { generation, .. } => Some(*generation),
+            _ => None,
+        })
+        .expect("listener");
+    let (sid, _) = reserve_totp(&mut machine, 1_000, &service, generation);
+    machine.step(
+        Tick::from_millis(1_100),
+        Input::Event(Event::NegotiationStarted {
+            session_id: sid.clone(),
+            generation,
+        }),
+    );
+    let begin = machine.step(
+        Tick::from_millis(1_200),
+        Input::Event(Event::ControlConfirmed {
+            session_id: sid.clone(),
+            generation,
+            peer: peer(),
+            method: AuthorizationMethod::TotpV1,
+            dtls_bound: true,
+        }),
+    );
+    assert!(
+        begin
+            .iter()
+            .any(|effect| matches!(effect, Effect::BeginAuthorization { .. }))
+    );
+    let handle = mxcat_core::ChallengeHandle::new(
+        challenge(60),
+        sid.clone(),
+        generation,
+        DurationMs::from_millis(60_000),
+    )
+    .expect("challenge handle");
+    machine.step(
+        Tick::from_millis(1_300),
+        Input::Completion(Completion::new(
+            sid.clone(),
+            generation,
+            CompletionPayload::AuthorizationDecided {
+                challenge_id: None,
+                decision: AuthorizerDecision::Pending(handle),
+            },
+        )),
+    );
+    let mut fake = FakeState::new();
+    let capability = fake.mint(sid.clone(), generation);
+    assert_eq!(fake.authorizer.live_session_count(), 1);
+
+    let failed = machine.step(Tick::from_millis(1_400), Input::Event(Event::SyncFailed));
+    assert!(failed.is_empty());
+    let rejected = machine.step(
+        Tick::from_millis(1_400),
+        Input::Completion(Completion::new(
+            sid.clone(),
+            generation,
+            CompletionPayload::AuthorizationDecided {
+                challenge_id: Some(challenge(60)),
+                decision: AuthorizerDecision::Granted(capability.clone()),
+            },
+        )),
+    );
+    assert!(rejected.iter().any(|effect| matches!(
+        effect,
+        Effect::Error {
+            code: ErrorCode::TrustRequired,
+            ..
+        }
+    )));
+    assert!(
+        rejected
+            .iter()
+            .any(|effect| matches!(effect, Effect::ReleaseSlot { .. }))
+    );
+    assert!(!capability.is_live());
+    assert!(capability.permit_stream(&sid, generation).is_err());
+    assert_eq!(fake.authorizer.live_session_count(), 0);
+    assert_eq!(machine.admission_state(&sid), Some(AdmissionState::Closed));
+    assert_eq!(machine.available_slots(&service), Some(2));
+}

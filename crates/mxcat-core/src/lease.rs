@@ -654,6 +654,7 @@ pub struct ControlPlaneGate {
     grace: DurationMs,
     sync_healthy: bool,
     grace_acknowledged: bool,
+    trust_deadline: Option<MonotonicMs>,
 }
 
 impl Default for ControlPlaneGate {
@@ -670,6 +671,7 @@ impl ControlPlaneGate {
             grace: CONTROL_PLANE_GRACE,
             sync_healthy: true,
             grace_acknowledged: false,
+            trust_deadline: None,
         }
     }
 
@@ -685,6 +687,7 @@ impl ControlPlaneGate {
             grace,
             sync_healthy: true,
             grace_acknowledged: false,
+            trust_deadline: None,
         })
     }
 
@@ -698,21 +701,31 @@ impl ControlPlaneGate {
         matches!(self.state, ControlPlaneState::Healthy) && self.sync_healthy
     }
 
-    /// Active grace deadline, when in `SyncGrace`.
+    /// Active bounded control-plane deadline.
+    ///
+    /// The deadline remains active in `TrustRefreshRequired` after sync
+    /// restoration until trust refresh completes or the deadline expires.
     pub const fn grace_deadline(&self) -> Option<MonotonicMs> {
         match self.state {
             ControlPlaneState::SyncGrace { deadline } => Some(deadline),
+            ControlPlaneState::TrustRefreshRequired => self.trust_deadline,
             _ => None,
         }
     }
 
     /// Evaluate grace deadlines at `now`.
     pub fn refresh(&mut self, now: MonotonicMs) -> ControlPlaneState {
-        if let ControlPlaneState::SyncGrace { deadline } = self.state
-            && now >= deadline
-        {
+        let expired = match self.state {
+            ControlPlaneState::SyncGrace { deadline } => now >= deadline,
+            ControlPlaneState::TrustRefreshRequired => {
+                self.trust_deadline.is_some_and(|deadline| now >= deadline)
+            }
+            _ => false,
+        };
+        if expired {
             self.state = ControlPlaneState::GraceExpired;
             self.grace_acknowledged = false;
+            self.trust_deadline = None;
         }
         self.state
     }
@@ -720,23 +733,28 @@ impl ControlPlaneGate {
     /// Record a Matrix sync failure and stop new admissions.
     ///
     /// A subsequent failure while already in grace does not extend the
-    /// original bounded deadline.
+    /// original bounded deadline. Re-failing while trust refresh is required
+    /// keeps the original absolute deadline instead of starting a fresh grace
+    /// period.
     pub fn on_sync_failure(&mut self, now: MonotonicMs) -> ControlPlaneState {
         self.refresh(now);
         self.sync_healthy = false;
         match self.state {
             ControlPlaneState::Healthy => {
-                self.state = ControlPlaneState::SyncGrace {
-                    deadline: now.saturating_add(self.grace),
-                };
+                let deadline = now.saturating_add(self.grace);
+                self.trust_deadline = Some(deadline);
+                self.state = ControlPlaneState::SyncGrace { deadline };
             }
             ControlPlaneState::SyncGrace { .. } => {}
-            ControlPlaneState::GraceExpired => {}
+            ControlPlaneState::GraceExpired => {
+                self.trust_deadline = None;
+            }
             ControlPlaneState::TrustRefreshRequired => {
-                self.state = ControlPlaneState::SyncGrace {
-                    deadline: now.saturating_add(self.grace),
-                };
-                self.grace_acknowledged = false;
+                if let Some(deadline) = self.trust_deadline {
+                    self.state = ControlPlaneState::SyncGrace { deadline };
+                } else {
+                    self.state = ControlPlaneState::GraceExpired;
+                }
             }
         }
         self.state
@@ -746,16 +764,21 @@ impl ControlPlaneGate {
     ///
     /// Admissions remain closed until [`Self::complete_trust_refresh`]
     /// succeeds. After an expired grace period, existing sessions must be
-    /// acknowledged as closed before trust refresh can begin.
+    /// acknowledged as closed before trust refresh can begin. The original
+    /// bounded deadline stays active while trust refresh is pending.
     pub fn on_sync_restored(&mut self, now: MonotonicMs) -> ControlPlaneState {
         self.refresh(now);
         self.sync_healthy = true;
         match self.state {
-            ControlPlaneState::Healthy => {}
-            ControlPlaneState::SyncGrace { .. } => {
+            ControlPlaneState::Healthy => {
+                self.trust_deadline = None;
+            }
+            ControlPlaneState::SyncGrace { deadline } => {
+                self.trust_deadline = Some(deadline);
                 self.state = ControlPlaneState::TrustRefreshRequired;
             }
             ControlPlaneState::GraceExpired => {
+                self.trust_deadline = None;
                 if self.grace_acknowledged {
                     self.state = ControlPlaneState::TrustRefreshRequired;
                 }
@@ -773,6 +796,7 @@ impl ControlPlaneGate {
             ));
         }
         self.grace_acknowledged = true;
+        self.trust_deadline = None;
         if self.sync_healthy {
             self.state = ControlPlaneState::TrustRefreshRequired;
         }
@@ -790,6 +814,7 @@ impl ControlPlaneGate {
             ControlPlaneState::TrustRefreshRequired if self.sync_healthy => {
                 self.state = ControlPlaneState::Healthy;
                 self.grace_acknowledged = false;
+                self.trust_deadline = None;
                 Ok(self.state)
             }
             ControlPlaneState::TrustRefreshRequired

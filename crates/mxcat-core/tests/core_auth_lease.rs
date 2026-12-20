@@ -1615,3 +1615,80 @@ fn control_plane_sync_grace_stops_admissions_and_requires_trust_refresh() {
     );
     assert!(fast_gate.admissions_allowed());
 }
+
+#[test]
+fn control_plane_trust_refresh_deadline_survives_sync_flaps() {
+    let t0 = at(1_000_000);
+    let mut gate = ControlPlaneGate::new();
+    assert_eq!(
+        gate.on_sync_failure(t0),
+        ControlPlaneState::SyncGrace {
+            deadline: at(1_120_000)
+        }
+    );
+    assert_eq!(
+        gate.on_sync_restored(at(1_060_000)),
+        ControlPlaneState::TrustRefreshRequired
+    );
+    assert_eq!(gate.grace_deadline(), Some(at(1_120_000)));
+    assert!(!gate.admissions_allowed());
+
+    // A renewed failure during pending trust refresh keeps the original
+    // absolute deadline instead of starting a fresh grace window.
+    assert_eq!(
+        gate.on_sync_failure(at(1_061_000)),
+        ControlPlaneState::SyncGrace {
+            deadline: at(1_120_000)
+        }
+    );
+    assert_eq!(gate.grace_deadline(), Some(at(1_120_000)));
+    assert_eq!(
+        gate.on_sync_restored(at(1_070_000)),
+        ControlPlaneState::TrustRefreshRequired
+    );
+    assert_eq!(gate.grace_deadline(), Some(at(1_120_000)));
+    assert_eq!(
+        gate.refresh(at(1_119_999)),
+        ControlPlaneState::TrustRefreshRequired
+    );
+
+    // The deadline expires even though sync is healthy again; trust refresh
+    // must still complete before reopening admissions.
+    assert_eq!(gate.refresh(at(1_120_000)), ControlPlaneState::GraceExpired);
+    assert_eq!(gate.grace_deadline(), None);
+    assert!(!gate.admissions_allowed());
+    assert_eq!(
+        gate.on_sync_failure(at(1_121_000)),
+        ControlPlaneState::GraceExpired
+    );
+    assert_eq!(gate.grace_deadline(), None);
+    assert_eq!(
+        gate.acknowledge_grace_expired(at(1_121_001)).unwrap(),
+        ControlPlaneState::GraceExpired
+    );
+    assert_eq!(
+        gate.on_sync_restored(at(1_121_001)),
+        ControlPlaneState::TrustRefreshRequired
+    );
+    assert!(gate.complete_trust_refresh(at(1_121_002)).is_ok());
+    assert_eq!(gate.state(), ControlPlaneState::Healthy);
+
+    // Completing trust refresh before the deadline clears the pending timer.
+    let mut early = ControlPlaneGate::new();
+    assert_eq!(
+        early.on_sync_failure(t0),
+        ControlPlaneState::SyncGrace {
+            deadline: at(1_120_000)
+        }
+    );
+    assert_eq!(
+        early.on_sync_restored(at(1_060_000)),
+        ControlPlaneState::TrustRefreshRequired
+    );
+    assert_eq!(
+        early.complete_trust_refresh(at(1_061_000)).unwrap(),
+        ControlPlaneState::Healthy
+    );
+    assert_eq!(early.grace_deadline(), None);
+    assert!(early.admissions_allowed());
+}
