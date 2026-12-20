@@ -23,16 +23,41 @@ For strict isolation, use a dedicated Matrix account with no personal chat rooms
 
 Using an ordinary Matrix account is supported, with an important limitation: standard Matrix login grants broad Client-Server access, and no portable login reliably restricts a token to to-device events only. A modified client or stolen bearer token could request room data if the server allows it. A sync filter reduces what mxcat processes, and a contrary response poisons the session until a fresh profile store is used, but it is not a server-enforced permission boundary and the guard runs after the sync response. The broad-scope warning is printed before `mxcat login` authorization and before `mxcat trust`, including non-interactive/redirected runs, and `mxcat doctor` reports the effective account, privacy, isolation, and token mode. Requesting `--strict-isolation` or setting `[privacy] strict_isolation = true` refuses the general broad-scope token with `STRICT_ISOLATION_REFUSED` and explains the dedicated-account option; the daemon loads the selected profile setting as authoritative login policy, so a legacy or raw Login IPC frame omitting the field cannot bypass it. No server-enforced isolation is claimed. See [Authentication](authentication.md) for the detailed privacy limits.
 
-## Build from source
+## Install with Cargo
+
+Install from a checkout. No crates.io package or prebuilt release binary exists yet.
+
+```bash
+git clone https://github.com/psychocoderHPC-bot/mxcat.git
+cd mxcat
+cargo install --path crates/mxcat-cli --locked
+mxcat --help
+```
+
+Cargo installs the `mxcat` binary to `$CARGO_HOME/bin/mxcat` (default `~/.cargo/bin/mxcat`), to `$CARGO_INSTALL_ROOT/bin/mxcat` when `CARGO_INSTALL_ROOT` is set, or to `DIR/bin/mxcat` with `--root DIR`. Ensure that directory is on your `PATH`. Remove the installed binary with `cargo uninstall mxcat-cli`.
+
+The default `mxcat-cli` feature set is empty and keeps the production Matrix SDK and WebRTC backends enabled through `mxcat-runtime`. Install optional features explicitly:
+
+```bash
+cargo install --path crates/mxcat-cli --locked --features totp-v1
+cargo install --path crates/mxcat-cli --locked --features local-signaling
+cargo install --path crates/mxcat-cli --locked --features "totp-v1 local-signaling"
+# or: cargo install --path crates/mxcat-cli --locked --all-features
+```
+
+Default builds use only `device-v1` and reject TOTP requests and flags; local signaling modes require `local-signaling`. See [Optional TOTP](2fa.md) and [Local signaling](local-signaling.md).
+
+### Build from source (contributors and packagers)
+
+To build a release binary in the checkout without installing it:
 
 ```bash
 git clone https://github.com/psychocoderHPC-bot/mxcat.git
 cd mxcat
 cargo build --release --locked -p mxcat-cli --bin mxcat
-./target/release/mxcat --help
 ```
 
-The binary is `./target/release/mxcat`. Copy it to a directory on your `PATH`, or invoke it by path. The existing annotated unsigned `v0.1.0` tag and staged artifacts predate local signaling and TOTP; no new tag has been created for the current tree, release asset upload is blocked, and no published release binary, archive, or package exists yet. See [Release packaging](release.md).
+The build writes `target/release/mxcat`; invoke that path directly or copy it to a directory on your `PATH`. `cargo install` above does not require this step. The existing annotated unsigned `v0.1.0` tag and staged artifacts predate local signaling and TOTP; no new tag has been created for the current tree, release asset upload is blocked, and no published release binary, archive, or package exists yet. See [Release packaging](release.md).
 
 ## Add a new device and verify it
 
@@ -49,7 +74,7 @@ If the account is fresh or all old devices were deleted, no verified session may
 ### Sign in and select a login method
 
 ```bash
-./target/release/mxcat login --user YOUR_MATRIX_ID
+mxcat login --user YOUR_MATRIX_ID
 ```
 
 Replace `YOUR_MATRIX_ID` with your full Matrix account identifier. To choose the name shown in Element and other device lists, add `--device-name "mxcat on work-laptop"` (or set `[login] device_name` or `MXCAT_DEVICE_NAME`). When omitted, the new device is named `mxcat on <hostname>` from the sanitized system hostname (for example `mxcat on my-laptop`), falling back to `mxcat` if no safe hostname is available. The default never adds an OS username, Matrix ID, or IP address. An explicit value is used exactly after validation (1-100 characters, no leading/trailing whitespace or control characters), with precedence CLI > environment > config > default. This names only the device created by this login; rename existing devices in Element or the homeserver device manager.
@@ -83,7 +108,7 @@ After Element accepts and you confirm with `y`, mxcat can return `TRUST_REQUIRED
 Then inspect the local device ID, label, verification, approval, and short fingerprint:
 
 ```bash
-./target/release/mxcat devices
+mxcat devices
 ```
 
 Run this on both machines. If the profile store was locked after a daemon restart, the command prompts for the passphrase on `/dev/tty`, unlocks the profile, and restores the stored Matrix session before listing devices. Copy the device ID from Machine B to use on Machine A, and the device ID from Machine A to use on Machine B. Display names such as `mxcat on work-laptop` are labels only and never select a peer. Profiles isolate local state and jobs; three profiles such as `listener`, `admin`, and `requester` on one account are three Matrix devices, not three accounts. Verify every device separately: each profile's own device stays `verified=false` until its own cross-signing verification completes; after listener and admin are verified, the listener profile sees them as `verified=true`, while the requester remains unverified until its own SAS verification completes. An idle daemon exits after 60 seconds without jobs; credentials and approvals persist, while live sessions and jobs do not.
@@ -91,8 +116,8 @@ Run this on both machines. If the profile store was locked after a daemon restar
 Optional diagnostics before network use:
 
 ```bash
-./target/release/mxcat doctor
-./target/release/mxcat doctor --network
+mxcat doctor
+mxcat doctor --network
 ```
 
 `doctor` checks the profile, private state directory, credentials (a locked store is reported as a failed check), approvals, authorization policy, and explicit config permissions, and reports the effective account plus privacy mode (`filtered_sync_only`, `server_enforced_isolation=false`), isolation mode (`standard`, or `strict_isolation_refused` when the daemon loaded `[privacy] strict_isolation = true`; strict requests are refused), and token mode (`broad_oauth_client_scope`). `--network` attempts an authenticated Matrix homeserver probe through a live session; it does not probe STUN or TURN, and fails if no live Matrix session is available. Run it only when you intend to contact the configured homeserver. Any failed check exits with status 9.
@@ -103,10 +128,10 @@ Device verification, mxcat peer approval, and service authorization are separate
 
 ```bash
 # Machine A: approve Machine B's verified device ID
-./target/release/mxcat trust --device HOME_ID
+mxcat trust --device HOME_ID
 
 # Machine B: approve Machine A's verified device ID
-./target/release/mxcat trust --device WORK_ID
+mxcat trust --device WORK_ID
 ```
 
 Compare the displayed short fingerprint locally before confirming the device ID. `mxcat trust` requires a known Matrix-verified device key and pins that key's full SHA-256 fingerprint while displaying only the short comparison value; it rejects an unverified device or changed key and never overrides failed verification. Legacy approval files containing only short fingerprints are discarded fail-closed and require fresh trust. A first installation needs a local trust decision on the work machine before leaving it unattended. Remote grants are not accepted by default.
@@ -126,22 +151,22 @@ Prerequisites and routing:
 ```bash
 # On the listener: designate a Matrix-verified, locally trusted admin device
 # as approver and inspect configured approvers.
-./target/release/mxcat trust --device ADMIN_ID
-./target/release/mxcat approver add --device ADMIN_ID
-./target/release/mxcat approver list
+mxcat trust --device ADMIN_ID
+mxcat approver add --device ADMIN_ID
+mxcat approver list
 
 # On the new machine, after Matrix login and verification: trust the listener
 # locally, then request delegated access from it.
-./target/release/mxcat devices
-./target/release/mxcat trust --device LISTENER_ID
-./target/release/mxcat request-access --device LISTENER_ID
+mxcat devices
+mxcat trust --device LISTENER_ID
+mxcat request-access --device LISTENER_ID
 
 # On the configured ADMIN device, or on the listener when no approver is
 # configured: list and decide pending requests.
-./target/release/mxcat approvals
-./target/release/mxcat approve --request REQUEST_ID
+mxcat approvals
+mxcat approve --request REQUEST_ID
 # Or decline.
-./target/release/mxcat deny --request REQUEST_ID
+mxcat deny --request REQUEST_ID
 ```
 
 `mxcat approvals` displays each pending prompt with the effective Matrix account, device label, device ID, short fingerprint, approval expiry, and confirmation phrase so requester and approver can compare the account/device bindings as well as the phrase.
@@ -149,7 +174,7 @@ Prerequisites and routing:
 The enrollment model binds a random 128-bit challenge to the listener boot generation, requesting device key, and named approver; compares a short confirmation phrase; expires requests after 120 seconds; caps pending requests at 16; permits 5 requests per 60 seconds per requester; requires explicit acceptance; rechecks current verification and key state on approval; and consumes each request once. Approvers never inherit authority transitively. Removing an approver invalidates its outstanding requests, revokes derived access by default, and appends an audit record:
 
 ```bash
-./target/release/mxcat approver remove --device ADMIN_ID
+mxcat approver remove --device ADMIN_ID
 ```
 
 Local approval remains possible. No approval action is triggered by an ordinary Matrix chat message or room activity. Live delegated delivery has been exercised through a Matrix homeserver, while live deny, multi-device race, and SDK recipient-failure behavior remain untested. See [Authentication](authentication.md#delegated-approver-workflow).
@@ -161,7 +186,7 @@ The examples use a service on Machine A at `127.0.0.1:4096` and a local client s
 ### Service side: Machine A
 
 ```bash
-./target/release/mxcat listen foo -p 4096
+mxcat listen foo -p 4096
 ```
 
 `-p 4096` expands to `--target 127.0.0.1:4096`. The listener waits for Matrix requests and connects outward to the target only when an authorized client stream opens. It never binds port 4096 itself. The target is fixed for one listener generation; changing the target requires restarting the listener and fresh admission. A foreground `listen` command stays attached while running; Ctrl+C detaches it without stopping the daemon-owned listener. If direct UDP is blocked, add `--turn matrix` here and on the connector so both peers use the homeserver-provided TURN relay.
@@ -177,7 +202,7 @@ The fixture serves a temporary directory containing `mxcat-ok` on loopback. It i
 ### Client side: Machine B
 
 ```bash
-./target/release/mxcat connect foo -p 8080
+mxcat connect foo -p 8080
 ```
 
 `-p 8080` expands to `--bind 127.0.0.1:8080`. The connector owns this local TCP listening socket. Without `-p` or `--bind`, the local port defaults to the authenticated offer's target port, which in this example would be `4096`. `connect` binds locally only after the listener sends `READY` and the client verifies the session against the current policy; a bind failure closes the session immediately. The foreground command emits the ready event only after the bind succeeds. If the CLI connection ends, the daemon cancels that connector job.
@@ -188,7 +213,7 @@ From another terminal on Machine B:
 
 ```bash
 curl --fail --silent --show-error http://127.0.0.1:8080/
-./target/release/mxcat status
+mxcat status
 ```
 
 With the synthetic fixture, the response body is `mxcat-ok` followed by a newline. `status` reports the job ID, role, name, local/service ports, peer ID, direct or relayed path, state, age, stream counts, and byte totals. Browser and HTTP clients may create several TCP sockets for assets, streaming updates, and terminal traffic; all belong to one authorized mxcat session.
@@ -201,14 +226,14 @@ Run separate service names for separate jobs; each has its own owner and timeout
 
 ```bash
 # Machine A, separate terminals or jobs
-./target/release/mxcat listen opencode -p 4096
-./target/release/mxcat listen jupyter -p 8888
-./target/release/mxcat listen dashboard -p 3000 --multi
+mxcat listen opencode -p 4096
+mxcat listen jupyter -p 8888
+mxcat listen dashboard -p 3000 --multi
 
 # Machine B, separate terminals
-./target/release/mxcat connect opencode
-./target/release/mxcat connect jupyter -p 9000
-./target/release/mxcat connect dashboard -p 3001
+mxcat connect opencode
+mxcat connect jupyter -p 9000
+mxcat connect dashboard -p 3001
 ```
 
 With an omitted local port, `connect` uses the offered target port. Closing `jupyter` must not affect `opencode`. In multi mode, the default capacity is four client sessions and `--max-clients N` sets a value from 1 to 16; capacity counts mxcat client sessions, not individual browser sockets. Exclusive mode rejects `--max-clients`. Bounded queues, 32 open streams per session, 64 KiB initial credit, TCP half-close, and per-stream/session/daemon queue limits apply.
@@ -216,7 +241,7 @@ With an omitted local port, `connect` uses the offered target port. Closing `jup
 If Machine B loses power while the session is active, start a fresh client on another trusted machine:
 
 ```bash
-./target/release/mxcat connect opencode --wait 150s
+mxcat connect opencode --wait 150s
 ```
 
 The listener stays up. The new client waits for release (default busy budget 150 seconds), then performs a fresh handshake. An old browser session, HTTP request, or TCP stream never migrates; reopen the UI on the new machine. A recovered old client cannot evict the replacement. Waiting clients retry every five seconds with small bounded jitter; a waiting owner restart requires rediscovery of the same trusted device and a new instance, never a silent switch to another owner. Concurrent waiters race for the next slot with no fairness guarantee, and forced takeover is not supported.

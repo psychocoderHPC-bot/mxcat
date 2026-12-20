@@ -201,8 +201,8 @@ if readme_path.is_file():
     first_50 = "\n".join(readme.splitlines()[:50])
     first_50_requirements = {
         "clone command": "git clone",
-        "release build command": "cargo build --release --locked -p mxcat-cli --bin mxcat",
-        "release binary invocation": "./target/release/mxcat",
+        "cargo install command": "cargo install --path crates/mxcat-cli --locked",
+        "installed binary invocation": "mxcat --profile terok login --user",
         "login command": "--profile terok login --user",
         "verify command": "--profile terok verify --device ELEMENT_DEVICE_ID",
         "devices command": "--profile terok devices",
@@ -215,7 +215,11 @@ if readme_path.is_file():
     for label, snippet in first_50_requirements.items():
         if snippet not in first_50:
             fail(f"README.md: first 50 lines missing {label}: {snippet!r}")
+    if "./target/release/mxcat" in first_50:
+        fail("README.md: first 50 lines must use the installed mxcat binary, not ./target/release/mxcat")
     readme_requirements = {
+        "cargo install command": "cargo install --path crates/mxcat-cli --locked",
+        "optional feature install": "--features local-signaling",
         "login command": "login --user",
         "verify command": "verify --device ELEMENT_DEVICE_ID",
         "devices command": "devices",
