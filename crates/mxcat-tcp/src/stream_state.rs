@@ -34,15 +34,29 @@ pub const LOW_WATER_DENOMINATOR: usize = 2;
 pub const CONTROL_RESERVE_BYTES: usize = 256 * 1024;
 
 /// High-water threshold for a capacity in bytes (three quarters).
+///
+/// Positive capacities clamp the floor-rounded mark to at least one byte so
+/// tiny windows still pause at a reachable, nonzero threshold.
 pub fn high_water(capacity: usize) -> usize {
+    if capacity == 0 {
+        return 0;
+    }
     let scaled = capacity as u128 * HIGH_WATER_NUMERATOR as u128;
-    (scaled / HIGH_WATER_DENOMINATOR as u128) as usize
+    ((scaled / HIGH_WATER_DENOMINATOR as u128) as usize).max(1)
 }
 
 /// Low-water threshold for a capacity in bytes (one half).
+///
+/// Positive capacities clamp the floor-rounded mark to at least one byte and
+/// never above the high-water mark.
 pub fn low_water(capacity: usize) -> usize {
+    if capacity == 0 {
+        return 0;
+    }
     let scaled = capacity as u128 * LOW_WATER_NUMERATOR as u128;
-    (scaled / LOW_WATER_DENOMINATOR as u128) as usize
+    ((scaled / LOW_WATER_DENOMINATOR as u128) as usize)
+        .max(1)
+        .min(high_water(capacity))
 }
 
 /// Configurable stream-stage limits. Defaults match the design constants.
@@ -623,10 +637,14 @@ impl FlowWindow {
     }
 
     fn refresh_pause(&mut self) {
-        if self.queued_bytes > 0 && self.queued_bytes >= self.high_water {
-            self.reads_paused = true;
-        } else if self.queued_bytes < self.low_water || self.queued_bytes == 0 {
+        if self.queued_bytes == 0 {
             self.reads_paused = false;
+        } else if self.reads_paused {
+            if self.queued_bytes < self.low_water {
+                self.reads_paused = false;
+            }
+        } else if self.queued_bytes >= self.high_water {
+            self.reads_paused = true;
         }
     }
 

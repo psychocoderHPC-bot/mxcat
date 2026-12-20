@@ -919,3 +919,209 @@ async fn high_water_read_pause_bounds_inbound_queue_and_resumes_below_low_water(
         .expect("forwarder task panicked");
     assert!(matches!(result, Err(ForwardError::Cancelled)));
 }
+
+async fn finish_fin_handshake(fwd: &mut SingleForwarder) {
+    fwd.peer_tx
+        .send(Frame::FinAck)
+        .await
+        .expect("ack local FIN");
+    fwd.peer_tx.send(Frame::Fin).await.expect("send remote FIN");
+    assert_eq!(recv_frame(&mut fwd.peer_rx).await, Frame::FinAck);
+}
+
+#[tokio::test]
+async fn fin_is_emitted_on_local_eof_when_send_window_is_exhausted() {
+    let config = StreamConfig {
+        initial_receive_window: 4,
+        ..StreamConfig::default()
+    };
+    let (mut fwd, mut client) = spawn_single_with_tcp(config, 8).await;
+    let request = vec![0x5Au8; 4];
+    client.write_all(&request).await.expect("write request");
+    client.shutdown().await.expect("shutdown client write half");
+
+    let mut received = Vec::new();
+    let mut saw_fin = false;
+    while !saw_fin {
+        match recv_frame(&mut fwd.peer_rx).await {
+            Frame::Data(data) => {
+                assert!(!data.is_empty());
+                received.extend_from_slice(&data);
+            }
+            Frame::Fin => saw_fin = true,
+            other => panic!("unexpected frame before FIN: {other:?}"),
+        }
+    }
+    assert_eq!(received, request, "FIN must not require extra credit");
+
+    finish_fin_handshake(&mut fwd).await;
+    let result = tokio::time::timeout(Duration::from_secs(2), fwd.handle)
+        .await
+        .expect("forwarder timed out")
+        .expect("forwarder task panicked");
+    assert!(result.is_ok(), "forwarder failed: {result:?}");
+    let mut trailing = Vec::new();
+    client
+        .read_to_end(&mut trailing)
+        .await
+        .expect("client reads EOF");
+    assert!(trailing.is_empty());
+}
+
+#[tokio::test]
+async fn peeked_byte_waits_for_credit_without_losing_eof_or_order() {
+    let config = StreamConfig {
+        initial_receive_window: 4,
+        ..StreamConfig::default()
+    };
+    let (mut fwd, mut client) = spawn_single_with_tcp(config, 8).await;
+    let request: Vec<u8> = (0u8..5).collect();
+    client.write_all(&request).await.expect("write request");
+    client.shutdown().await.expect("shutdown client write half");
+
+    let mut received = Vec::new();
+    while received.len() < 4 {
+        match recv_frame(&mut fwd.peer_rx).await {
+            Frame::Data(data) => {
+                assert!(received.len() + data.len() <= 4);
+                received.extend_from_slice(&data);
+            }
+            other => panic!("unexpected frame before window exhaustion: {other:?}"),
+        }
+    }
+    expect_no_frame(&mut fwd.peer_rx, Duration::from_millis(150)).await;
+
+    fwd.peer_tx
+        .send(Frame::WindowUpdate { increment: 1 })
+        .await
+        .expect("send window update");
+    let mut saw_fin = false;
+    while !saw_fin {
+        match recv_frame(&mut fwd.peer_rx).await {
+            Frame::Data(data) => {
+                assert!(received.len() + data.len() <= request.len());
+                received.extend_from_slice(&data);
+            }
+            Frame::Fin => saw_fin = true,
+            other => panic!("unexpected frame after window update: {other:?}"),
+        }
+    }
+    assert_eq!(received, request, "peeked byte must be delivered in order");
+
+    finish_fin_handshake(&mut fwd).await;
+    let result = tokio::time::timeout(Duration::from_secs(2), fwd.handle)
+        .await
+        .expect("forwarder timed out")
+        .expect("forwarder task panicked");
+    assert!(result.is_ok(), "forwarder failed: {result:?}");
+}
+
+async fn wait_queued_frames(rx: &mpsc::Receiver<Frame>, expected: usize, what: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if rx.len() == expected {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{what}: queued frames {} never reached {expected}",
+            rx.len()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn queued_data_does_not_block_window_update_or_peer_reset() {
+    let channel_capacity = 4usize;
+    let config = StreamConfig {
+        initial_receive_window: 16,
+        max_data_payload: 1,
+        ..StreamConfig::default()
+    };
+    let (mut fwd, client_io) = spawn_single_with_duplex(config, 1024, channel_capacity).await;
+    let (mut client_read, mut client_write) = tokio::io::split(client_io);
+    client_write
+        .write_all(&[0x11u8; 16])
+        .await
+        .expect("write local data");
+    wait_queued_frames(&fwd.peer_rx, channel_capacity - 1, "data queue").await;
+
+    fwd.peer_tx
+        .send(Frame::Data(vec![0x22]))
+        .await
+        .expect("send inbound DATA");
+    let mut byte = [0u8; 1];
+    tokio::time::timeout(Duration::from_secs(2), client_read.read_exact(&mut byte))
+        .await
+        .expect("duplex read timed out")
+        .expect("read inbound byte");
+    assert_eq!(byte, [0x22]);
+
+    for _ in 0..channel_capacity - 1 {
+        match recv_frame(&mut fwd.peer_rx).await {
+            Frame::Data(data) => assert_eq!(data.len(), 1),
+            other => panic!("unexpected frame while draining queued DATA: {other:?}"),
+        }
+    }
+    assert_eq!(
+        recv_frame(&mut fwd.peer_rx).await,
+        Frame::WindowUpdate { increment: 1 },
+        "WINDOW_UPDATE must bypass the full DATA queue"
+    );
+
+    fwd.peer_tx
+        .send(Frame::Reset(CloseCode::Limit))
+        .await
+        .expect("send peer RESET");
+    let result = tokio::time::timeout(Duration::from_secs(2), fwd.handle)
+        .await
+        .expect("forwarder timed out reading peer RESET")
+        .expect("forwarder task panicked");
+    assert!(matches!(result, Err(ForwardError::Reset(CloseCode::Limit))));
+}
+
+#[tokio::test]
+async fn reset_is_not_dropped_when_data_queue_is_full() {
+    let channel_capacity = 4usize;
+    let config = StreamConfig {
+        initial_receive_window: 16,
+        max_data_payload: 1,
+        ..StreamConfig::default()
+    };
+    let (mut fwd, client_io) = spawn_single_with_duplex(config, 1024, channel_capacity).await;
+    let (_client_read, mut client_write) = tokio::io::split(client_io);
+    client_write
+        .write_all(&[0x33u8; 16])
+        .await
+        .expect("write local data");
+    wait_queued_frames(&fwd.peer_rx, channel_capacity - 1, "data queue").await;
+
+    fwd.peer_tx
+        .send(Frame::WindowUpdate { increment: 0 })
+        .await
+        .expect("send malformed frame");
+    let result = tokio::time::timeout(Duration::from_secs(2), fwd.handle)
+        .await
+        .expect("forwarder timed out on malformed frame")
+        .expect("forwarder task panicked");
+    assert!(matches!(result, Err(ForwardError::Protocol(_))));
+
+    for _ in 0..channel_capacity - 1 {
+        match recv_frame(&mut fwd.peer_rx).await {
+            Frame::Data(data) => assert_eq!(data.len(), 1),
+            other => panic!("unexpected frame while draining queued DATA: {other:?}"),
+        }
+    }
+    assert_eq!(
+        recv_frame(&mut fwd.peer_rx).await,
+        Frame::Reset(CloseCode::Protocol),
+        "RESET must use the reserved control slot instead of being dropped"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), fwd.peer_rx.recv())
+            .await
+            .expect("transport did not close")
+            .is_none()
+    );
+}
