@@ -104,6 +104,7 @@ pub fn decode_envelope(payload: &[u8]) -> Result<Envelope, LocalError> {
     }
     let text =
         std::str::from_utf8(payload).map_err(|_| LocalError::Frame(FrameError::InvalidUtf8))?;
+    mxcat_protocol::reject_duplicate_json_keys(payload).map_err(LocalError::Protocol)?;
     let envelope: Envelope = serde_json::from_str(text).map_err(|_| {
         LocalError::Protocol(mxcat_protocol::ProtocolError::MalformedJson(
             "invalid signaling envelope".to_string(),

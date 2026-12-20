@@ -5,9 +5,10 @@ mod common;
 
 use common::*;
 use mxcat_protocol::{
-    MAX_CONTROL_PAYLOAD_BYTES, MAX_INLINE_SDP_BYTES, MAX_SDP_BYTES, MAX_SDP_FRAGMENT_BYTES,
-    ProtocolError, SdpFragment, SdpReassembler, SdpText, SessionId, Sha256Digest, TimestampMs,
-    decode_sdp_fragments, encode_sdp_fragments, fragment_sdp, reassemble_sdp,
+    FingerprintHash, MAX_CONTROL_PAYLOAD_BYTES, MAX_INLINE_SDP_BYTES, MAX_SDP_BYTES,
+    MAX_SDP_FRAGMENT_BYTES, ProtocolError, SdpFragment, SdpReassembler, SdpText, SessionId,
+    Sha256Digest, TimestampMs, TransferId, decode_sdp_fragments, encode_sdp_fragments,
+    fragment_sdp, reassemble_sdp,
 };
 
 fn fragment_json(part_count: u8, part_index: u8, data: &str) -> String {
@@ -109,6 +110,16 @@ fn t19_sdp_fragment_raw_validation_and_limits() {
     let raw_empty: SdpFragment =
         serde_json::from_str(&fragment_json(1, 0, "")).expect("serde shape");
     assert!(raw_empty.validate().is_err());
+    let duplicate = fragment_json(1, 0, "A").replacen(
+        "\"part_count\":1",
+        "\"part_count\":1,\"part_count\":1",
+        1,
+    );
+    assert_ne!(duplicate, fragment_json(1, 0, "A"));
+    assert!(matches!(
+        SdpFragment::from_json_bytes(duplicate.as_bytes()),
+        Err(ProtocolError::MalformedJson(_))
+    ));
 
     let too_big_data = "A".repeat(MAX_SDP_FRAGMENT_BYTES + 1);
     let raw_too_big = fragment_json(2, 0, &too_big_data);
@@ -382,6 +393,95 @@ fn t19_sdp_reassembler_once_per_session_and_deadline() {
     assert_eq!(
         bad.accept_fragment(now, &p1),
         Err(ProtocolError::SdpDigestMismatch)
+    );
+}
+
+#[test]
+fn r03b_fingerprint_hash_normalizes_lowercase_and_serializes_uppercase() {
+    let lower = vec!["ab"; 32].join(":");
+    let upper = vec!["AB"; 32].join(":");
+    let hash = FingerprintHash::new(&lower).expect("hash");
+    assert_eq!(hash.as_str(), upper);
+    assert_eq!(hash.to_string(), upper);
+    assert_eq!(hash.byte_len(), 32);
+    let json = serde_json::to_string(&hash).expect("json");
+    assert_eq!(json, format!("\"{upper}\""));
+    let decoded: FingerprintHash = serde_json::from_str(&json).expect("decode");
+    assert_eq!(decoded, hash);
+
+    let mut mixed_pairs = vec!["ab"; 32];
+    mixed_pairs[1] = "Cd";
+    let mixed = mixed_pairs.join(":");
+    let hash = FingerprintHash::new(&mixed).expect("mixed hash");
+    let mut expected_pairs = vec!["AB"; 32];
+    expected_pairs[1] = "CD";
+    assert_eq!(hash.as_str(), expected_pairs.join(":"));
+    assert_eq!(
+        serde_json::to_string(&hash).expect("json"),
+        format!("\"{}\"", hash.as_str())
+    );
+}
+
+#[test]
+fn r03b_sdp_reassembler_deadline_clear_and_restart_after_expiry() {
+    let session = session_id();
+    let deadline = TimestampMs::from_millis(SENT_MS + 30_000);
+    let sdp = SdpText::new(format!("v=0\r\nD{}", "D".repeat(MAX_SDP_FRAGMENT_BYTES))).expect("sdp");
+    let fragments = fragment_sdp(transfer_id(), &sdp).expect("split");
+    assert_eq!(fragments.len(), 2);
+    let now = TimestampMs::from_millis(SENT_MS);
+    let after = TimestampMs::from_millis(deadline.as_millis() + 1);
+
+    let mut expired = SdpReassembler::new(session.clone(), deadline);
+    assert_eq!(
+        expired.accept_fragment(now, &fragments[0]).expect("first"),
+        None
+    );
+    assert_eq!(
+        expired.accept_fragment(after, &fragments[1]),
+        Err(ProtocolError::SdpDeadlineExceeded)
+    );
+    assert_eq!(
+        expired.accept_fragment(after, &fragments[0]),
+        Err(ProtocolError::SdpDeadlineExceeded)
+    );
+    assert_eq!(
+        expired.finish(after),
+        Err(ProtocolError::SdpDeadlineExceeded)
+    );
+    assert_eq!(expired.deadline_ms(), deadline);
+
+    // Expiry cleared the partial state: a different transfer at an earlier
+    // injected-clock instant starts cleanly instead of conflicting with the
+    // old transfer id.
+    let fresh_sdp = SdpText::new("v=0\r\n").expect("fresh sdp");
+    let fresh_fragments = fragment_sdp(
+        TransferId::new("22222222222222222222222222222222").expect("id"),
+        &fresh_sdp,
+    )
+    .expect("fresh split");
+    assert_eq!(
+        expired
+            .accept_fragment(now, &fresh_fragments[0])
+            .expect("restart"),
+        Some(fresh_sdp.clone())
+    );
+    assert!(expired.is_complete());
+
+    // A fresh reassembler with a later deadline can restart after expiry.
+    let later_deadline = TimestampMs::from_millis(deadline.as_millis() + 60_000);
+    let mut restarted = SdpReassembler::new(session, later_deadline);
+    assert_eq!(
+        restarted
+            .accept_fragment(after, &fragments[0])
+            .expect("first"),
+        None
+    );
+    assert_eq!(
+        restarted
+            .accept_fragment(after, &fragments[1])
+            .expect("completes"),
+        Some(sdp)
     );
 }
 

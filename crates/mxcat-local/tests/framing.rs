@@ -157,6 +157,47 @@ fn decode_rejects_invalid_utf8_malformed_json_oversized_logical_and_unknown_fiel
     let decoded = decode_envelope(&bytes).unwrap();
     assert_eq!(decoded.kind, EnvelopeKind::Discover);
     assert_eq!(decoded.service.as_str(), "bar");
+
+    // Duplicate keys are rejected by both envelope decoders.
+    let text = String::from_utf8(encode_envelope(&envelope).unwrap()).unwrap();
+    let dup = text.replacen("\"v\":1", "\"v\":1,\"v\":1", 1);
+    assert_ne!(dup, text);
+    assert!(matches!(
+        Envelope::from_json_bytes(dup.as_bytes()),
+        Err(mxcat_protocol::ProtocolError::MalformedJson(_))
+    ));
+    assert!(decode_envelope(dup.as_bytes()).is_err());
+    let conflicting = text.replacen("\"v\":1", "\"v\":1,\"v\":2", 1);
+    assert!(decode_envelope(conflicting.as_bytes()).is_err());
+}
+
+#[test]
+fn r03b_offer_and_grant_forbid_retry_after_ms() {
+    let svc = service("foo");
+    let mut offer = Envelope::new(EnvelopeKind::Offer, svc.clone()).unwrap();
+    offer.request_id = Some(fresh_request_id().unwrap());
+    offer.instance = Some(fresh_instance_id().unwrap());
+    offer.port = Some(Port::new(18080).unwrap());
+    offer.mode = Some(ServiceMode::Exclusive);
+    offer.availability = Some(Availability::Available);
+    offer.validate().unwrap();
+
+    let grant = base_grant(svc);
+    grant.validate().unwrap();
+
+    for mut envelope in [offer, grant] {
+        envelope.retry_after_ms = Some(DurationMs::from_millis(1_000));
+        assert_eq!(
+            envelope.validate(),
+            Err(mxcat_protocol::ProtocolError::ForbiddenField(
+                "retry_after_ms"
+            )),
+            "{:?}",
+            envelope.kind
+        );
+        let bytes = serde_json::to_vec(&envelope).unwrap();
+        assert!(decode_envelope(&bytes).is_err());
+    }
 }
 
 #[test]
@@ -344,7 +385,25 @@ fn candidate_limits_and_ice_tracker_are_enforced() {
     done.ice_generation = Some(generation);
     tracker.accept(&done).unwrap();
     assert!(tracker.is_done());
-    assert!(tracker.accept(&done).is_err());
+    assert_eq!(
+        tracker.accept(&done),
+        Err(mxcat_protocol::ProtocolError::IceAlreadyDone)
+    );
+    let mut wrong_done_generation = done.clone();
+    wrong_done_generation.ice_generation = Some(IceGeneration::new(2));
+    assert_eq!(
+        tracker.accept(&wrong_done_generation),
+        Err(mxcat_protocol::ProtocolError::IceGenerationMismatch)
+    );
+    let mut wrong_generation_ice = Envelope::new(EnvelopeKind::Ice, svc.clone()).unwrap();
+    wrong_generation_ice.session = Some(session.clone());
+    wrong_generation_ice.attempt = Some(attempt.clone());
+    wrong_generation_ice.ice_generation = Some(IceGeneration::new(2));
+    wrong_generation_ice.candidates = Some(vec![candidate()]);
+    assert_eq!(
+        tracker.accept(&wrong_generation_ice),
+        Err(mxcat_protocol::ProtocolError::IceGenerationMismatch)
+    );
 
     // Generation mismatch and post-done updates are rejected.
     let mut mismatch_tracker = IceTracker::new(session.clone(), attempt.clone());

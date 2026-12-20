@@ -30,12 +30,12 @@ All service messages except list discovery include:
 | `v` | integer | Protocol major version, `1` for this contract |
 | `kind` | string | Message kind from the table below |
 | `id` | string | Independent random 128-bit message ID as lowercase hex |
-| `to` | string | Intended Matrix device ID (opaque safe token, at most 255 bytes) |
-| `service` | string | Case-sensitive service name matching `^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$` |
+| `to` | string | Intended Matrix device ID (opaque safe ASCII token, 1..=255 bytes) |
+| `service` | string | Case-sensitive ASCII service name matching `^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$` |
 | `sent_ms` | integer | Wall-clock send time in milliseconds since the Unix epoch |
 | `ttl_ms` | integer | Freshness lifetime in milliseconds, 1..=30000 for discovery and negotiation |
 
-List discovery omits only `service`. The listener generation is carried in `instance`; a reply carries `request_id`; one connect attempt carries `attempt`; `session` appears after admission. Each logical message gets a new ID. Preserve the logical event ID across retries; let the Matrix SDK own transport transaction IDs and HTTP retries. Never assume a second SDK call reuses a previous HTTP transaction ID; use a new ID for new intent. Include the peer key in all correlation and deduplication keys. Unknown fields are rejected by serde and explicit per-kind presence validation.
+List discovery omits only `service`. The listener generation is carried in `instance`; a reply carries `request_id`; one connect attempt carries `attempt`; `session` appears after admission. Each logical message gets a new ID. Preserve the logical event ID across retries; let the Matrix SDK own transport transaction IDs and HTTP retries. Never assume a second SDK call reuses a previous HTTP transaction ID; use a new ID for new intent. Include the peer key in all correlation and deduplication keys. Unknown fields are rejected by serde and explicit per-kind presence validation. Duplicate JSON object keys, including in nested values, are rejected before typed decoding.
 
 ## Service messages
 

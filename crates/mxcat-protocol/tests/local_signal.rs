@@ -219,6 +219,64 @@ fn local_grant_accepts_only_local_method_and_matrix_rejects_it() {
     assert!(LocalMessage::from_json_str(&replaced).is_err());
     let matrix_json = json.replacen('{', r#"{"to":"MATRIXDEVICE","#, 1);
     assert!(mxcat_protocol::Message::from_json_str(&matrix_json).is_err());
+
+    // Duplicate keys are rejected by every LocalMessage decoder path.
+    let dup = json.replacen("\"v\":1", "\"v\":1,\"v\":1", 1);
+    assert_ne!(dup, json);
+    assert!(matches!(
+        LocalMessage::from_json_str(&dup),
+        Err(ProtocolError::MalformedJson(_))
+    ));
+    assert!(matches!(
+        LocalMessage::from_json_bytes(dup.as_bytes()),
+        Err(ProtocolError::MalformedJson(_))
+    ));
+    let frame = encode_signal_frame(dup.as_bytes()).expect("frame");
+    assert!(LocalMessage::from_signal_frame(&frame).is_err());
+}
+
+#[test]
+fn local_offer_and_grant_forbid_retry_after_ms() {
+    let mut offer = local_message(MessageKind::Offer);
+    offer.request_id =
+        Some(mxcat_protocol::RequestId::new("11111111111111111111111111111111").expect("request"));
+    offer.instance = Some(
+        mxcat_protocol::InstanceId::new("22222222222222222222222222222222").expect("instance"),
+    );
+    offer.name = Some(ServiceName::new("foo").expect("name"));
+    offer.port = Some(Port::new(18080).expect("port"));
+    offer.mode = Some(ServiceMode::Exclusive);
+    offer.availability = Some(Availability::Available);
+    offer.validate().expect("offer");
+
+    let mut grant = local_message(MessageKind::Grant);
+    grant.request_id =
+        Some(mxcat_protocol::RequestId::new("11111111111111111111111111111111").expect("request"));
+    grant.instance = Some(
+        mxcat_protocol::InstanceId::new("22222222222222222222222222222222").expect("instance"),
+    );
+    grant.session =
+        Some(mxcat_protocol::SessionId::new("33333333333333333333333333333333").expect("session"));
+    grant.authorization_method = Some(LocalAuthorizationMethod::LocalMtlsV1);
+    grant.handshake_limit_ms = Some(DurationMs::from_millis(30_000));
+    grant.heartbeat_ms = Some(DurationMs::from_millis(20_000));
+    grant.lease_timeout_ms = Some(DurationMs::from_millis(120_000));
+    grant.validate().expect("grant");
+
+    for mut msg in [offer, grant] {
+        msg.retry_after_ms = Some(DurationMs::from_millis(1_000));
+        assert_eq!(
+            msg.validate(),
+            Err(ProtocolError::ForbiddenField("retry_after_ms")),
+            "{}",
+            msg.kind.as_str()
+        );
+        let json = serde_json::to_string(&msg).expect("json");
+        assert_eq!(
+            LocalMessage::from_json_str(&json).unwrap_err(),
+            ProtocolError::ForbiddenField("retry_after_ms")
+        );
+    }
 }
 
 #[test]

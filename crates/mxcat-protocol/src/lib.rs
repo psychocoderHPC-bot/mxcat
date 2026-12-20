@@ -17,6 +17,7 @@ pub mod limits;
 pub mod local;
 pub mod messages;
 pub mod sdp;
+mod strict_json;
 
 pub use auth::{AuthMessage, AuthMessageKind, TotpCode};
 pub use codec::{
@@ -41,6 +42,7 @@ pub use sdp::{
     DtlsFingerprint, FingerprintAlgorithm, FingerprintHash, SdpFragment, SdpReassembler, SdpText,
     Sha256Digest, decode_sdp_fragments, encode_sdp_fragments, fragment_sdp, reassemble_sdp,
 };
+pub use strict_json::reject_duplicate_json_keys;
 
 /// Wire protocol version implemented by this workspace.
 pub const PROTOCOL_VERSION: u16 = 1;

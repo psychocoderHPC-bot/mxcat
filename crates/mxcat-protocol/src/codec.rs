@@ -57,7 +57,7 @@ impl NegotiatedLimits {
 
     /// Maximum encoded DATA frame size including the one-byte opcode.
     pub const fn max_data_frame_bytes(&self) -> usize {
-        self.max_data_payload + 1
+        self.max_data_payload.saturating_add(1)
     }
 }
 

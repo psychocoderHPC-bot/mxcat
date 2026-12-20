@@ -246,6 +246,7 @@ impl SdpFragment {
     /// Decode and validate a fragment from bounded control JSON.
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, ProtocolError> {
         validate_control_payload_len(bytes.len())?;
+        crate::strict_json::reject_duplicate_json_keys(bytes)?;
         let fragment: Self = serde_json::from_slice(bytes)
             .map_err(|err| ProtocolError::MalformedJson(err.to_string()))?;
         fragment.validate()?;

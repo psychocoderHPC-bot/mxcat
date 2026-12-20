@@ -28,6 +28,7 @@ use crate::messages::{
     validate_not_reserved_totp_identifier,
 };
 use crate::sdp::{DtlsFingerprint, SdpFragment, SdpText};
+use crate::strict_json::reject_duplicate_json_keys;
 use crate::{PROTOCOL_VERSION, ProtocolError};
 
 /// ALPN protocol identifier for the authenticated direct signaling stream.
@@ -680,6 +681,7 @@ impl LocalMessage {
     /// Parse bounded JSON bytes, then run explicit validation.
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, ProtocolError> {
         validate_control_payload_len(bytes.len())?;
+        reject_duplicate_json_keys(bytes)?;
         let message: Self = serde_json::from_slice(bytes)
             .map_err(|err| ProtocolError::MalformedJson(err.to_string()))?;
         message.validate()?;
@@ -688,11 +690,7 @@ impl LocalMessage {
 
     /// Parse bounded JSON text, then run explicit validation.
     pub fn from_json_str(text: &str) -> Result<Self, ProtocolError> {
-        validate_control_payload_len(text.len())?;
-        let message: Self = serde_json::from_str(text)
-            .map_err(|err| ProtocolError::MalformedJson(err.to_string()))?;
-        message.validate()?;
-        Ok(message)
+        Self::from_json_bytes(text.as_bytes())
     }
 
     /// Validate and serialize to bounded control JSON bytes.
