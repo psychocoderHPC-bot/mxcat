@@ -26,6 +26,8 @@ From the release commit:
 
 ```bash
 cargo build --release --locked -p mxcat-cli --bin mxcat
+# Built source artifact path (not an installed binary); for user invocation use
+# `mxcat` after `cargo install` or packaged installation below.
 ./target/release/mxcat --version
 ```
 
@@ -52,6 +54,7 @@ To package an already-built binary and verify its SHA-256:
 # Replace v0.2.0 with the new release tag, which must already exist.
 RELEASE_TAG=v0.2.0
 cargo build --release --locked -p mxcat-cli --bin mxcat
+# Packaging input from the source build above (not installed usage).
 BIN="$PWD/target/release/mxcat"
 SHA="$(sha256sum "$BIN" | cut -d' ' -f1)"
 scripts/package-release.sh --version "$RELEASE_TAG" --binary "$BIN" --binary-sha256 "$SHA" --output-dir dist
@@ -118,6 +121,17 @@ sudo install -Dm755 -t /usr/local/bin "mxcat-$VERSION-x86_64-unknown-linux-gnu/b
 sudo install -Dm644 -t /usr/local/share/man/man1 "mxcat-$VERSION-x86_64-unknown-linux-gnu/share/man/man1/mxcat.1"
 man mxcat
 ```
+
+### Cargo install from a source checkout
+
+For a source checkout without a packaged archive, install the binary directly with Cargo (no crates.io publication is involved):
+
+```bash
+cargo install --path crates/mxcat-cli --locked
+mxcat --version
+```
+
+By default this installs `~/.cargo/bin/mxcat`; use `--root DIR` or set `CARGO_INSTALL_ROOT` to choose another prefix. The default features enable the production Matrix SDK and WebRTC backends. Add `--features totp-v1`, `--features local-signaling`, or both only when you intentionally want those optional surfaces, matching the feature-selection notes above. `cargo install` installs only the binary; it does not install the man page, license, or third-party notice bundle, so use the packaged archive for distribution or install those files separately.
 
 ## Notices and license basis
 

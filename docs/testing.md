@@ -74,6 +74,7 @@ python3 tests/local-signaling/harness-selftest.py
 python3 tests/local-signaling/a1_tcp_preflight.py
 # Use the default-features release binary, not the feature-on debug binary above.
 cargo build --release --locked -p mxcat-cli --bin mxcat
+# Built source artifact path for the test script argument (not installed usage).
 tests/local-signaling/feature-off-rejection.py --bin ./target/release/mxcat
 bash scripts/bench-loopback.sh --help
 bash scripts/bench-loopback.sh --dry-run --out /tmp/mxcat-bench-dry
