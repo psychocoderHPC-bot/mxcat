@@ -73,6 +73,9 @@ pub struct PendingLogin {
     pub expected_device: Option<String>,
     /// Initial safe flow state label.
     pub state: String,
+    /// Whether a previously bound/live session existed when this login flow
+    /// started and must be left intact if only this new attempt fails.
+    pub preserve_existing_session: bool,
     kind: PendingLoginKind,
 }
 
@@ -111,6 +114,7 @@ impl PendingLogin {
             homeserver,
             expected_device,
             state,
+            preserve_existing_session: false,
             kind: PendingLoginKind::DeviceCode(flow),
         })
     }
@@ -142,6 +146,7 @@ impl PendingLogin {
             homeserver,
             expected_device,
             state,
+            preserve_existing_session: false,
             kind: PendingLoginKind::BrowserPkce {
                 verification_uri,
                 interval_ms: interval,

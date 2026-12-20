@@ -23,8 +23,8 @@ use mxcat_runtime::{
     DaemonConfig, DaemonError, DaemonExitReport, DirectoryDevice, EngineContext, EngineError,
     InboundEvent, InstalledSession, IpcClient, IpcRequest, IpcResult, LoginConfirmation,
     LoginPollOutcome, LoginStart, LoginStartRequest, MatrixBackend, OwnIdentity, ProfilePaths,
-    ProfileStateStore, RefreshOutcome, RestoreSessionRequest, RuntimeEngine, SecretText,
-    StateStore, StoredCredentials, UnavailableRtcBackend,
+    ProfileStateStore, RefreshOutcome, RestoreOutcome, RestoreSessionRequest, RuntimeEngine,
+    SecretText, StateStore, StoredCredentials, UnavailableRtcBackend,
 };
 use tokio::sync::{Barrier, Notify, Semaphore, watch};
 use tokio_util::sync::CancellationToken;
@@ -201,18 +201,21 @@ impl MatrixBackend for RefreshBackend {
     fn restore_session<'a>(
         &'a self,
         _request: RestoreSessionRequest,
-    ) -> BackendFuture<'a, Option<InstalledSession>> {
+    ) -> BackendFuture<'a, RestoreOutcome> {
         Box::pin(async move {
             let mut state = self.state.lock().unwrap();
             let Some(identity) = state.identity.clone() else {
-                return Ok(None);
+                return Ok(RestoreOutcome::empty());
             };
             state.next_generation += 1;
             state.generation = state.next_generation;
-            Ok(Some(InstalledSession {
-                identity,
-                generation: state.generation,
-            }))
+            Ok(RestoreOutcome {
+                session: Some(InstalledSession {
+                    identity,
+                    generation: state.generation,
+                }),
+                refreshed_credentials: None,
+            })
         })
     }
 

@@ -202,6 +202,27 @@ impl std::fmt::Debug for RestoreSessionRequest {
     }
 }
 
+/// Outcome of restoring a backend session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreOutcome {
+    /// Restored backend session when one was attached.
+    pub session: Option<InstalledSession>,
+    /// Credentials rotated by restore-time OAuth refresh, to persist and
+    /// install atomically under the runtime credential lock.
+    pub refreshed_credentials: Option<StoredCredentials>,
+}
+
+impl RestoreOutcome {
+    /// No session attached and no credentials refreshed.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            session: None,
+            refreshed_credentials: None,
+        }
+    }
+}
+
 /// Outcome of a token refresh attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)]
@@ -542,16 +563,19 @@ pub trait MatrixBackend: Send + Sync {
     fn restore_session<'a>(
         &'a self,
         request: RestoreSessionRequest,
-    ) -> BackendFuture<'a, Option<InstalledSession>> {
+    ) -> BackendFuture<'a, RestoreOutcome> {
         Box::pin(async move {
-            Ok(Some(InstalledSession {
-                identity: OwnIdentity {
-                    user_id: request.credentials.user_id,
-                    device_id: request.credentials.device_id,
-                    device_key: None,
-                },
-                generation: 0,
-            }))
+            Ok(RestoreOutcome {
+                session: Some(InstalledSession {
+                    identity: OwnIdentity {
+                        user_id: request.credentials.user_id,
+                        device_id: request.credentials.device_id,
+                        device_key: None,
+                    },
+                    generation: 0,
+                }),
+                refreshed_credentials: None,
+            })
         })
     }
 
@@ -804,7 +828,7 @@ impl MatrixBackend for ProductionMatrixBackend {
     fn restore_session<'a>(
         &'a self,
         request: RestoreSessionRequest,
-    ) -> BackendFuture<'a, Option<InstalledSession>> {
+    ) -> BackendFuture<'a, RestoreOutcome> {
         #[cfg(feature = "matrix-sdk")]
         {
             self.inner.restore_session(request)
@@ -1172,8 +1196,8 @@ mod production {
     use super::{
         BackendFuture, DirectoryDevice, InboundEnrollment, InboundEvent, InboundProtocol,
         LoginConfirmation, LoginPollOutcome, LoginStart, LoginStartRequest, OwnIdentity,
-        RefreshOutcome, RestoreSessionRequest, SasEmojiPrompt, SasPrompt, TurnCredentialsLease,
-        VerificationCancelKind, VerificationSnapshot, VerificationStatus,
+        RefreshOutcome, RestoreOutcome, RestoreSessionRequest, SasEmojiPrompt, SasPrompt,
+        TurnCredentialsLease, VerificationCancelKind, VerificationSnapshot, VerificationStatus,
     };
     use crate::engine::EngineError;
     use crate::engine::state::sanitize_approval_provenance;
@@ -1516,6 +1540,10 @@ mod production {
         homeserver: String,
     }
 
+    struct ActiveLogin {
+        cancel: CancellationToken,
+    }
+
     struct ActiveProductionVerification {
         device: String,
         handle: Arc<Mutex<SdkVerification>>,
@@ -1526,12 +1554,21 @@ mod production {
         approvals: Arc<StdMutex<ApprovalState>>,
         login_store: Mutex<Option<LoginStoreConfig>>,
         pending_login: Mutex<Option<ProductionPendingLogin>>,
+        /// Serializes backend login start and poll transitions without taking
+        /// the pending-flow mutex across awaits, while still letting
+        /// `cancel_login` cancel an in-flight poll through the active token.
+        login_op_lock: Mutex<()>,
+        active_login_cancel: Mutex<Option<ActiveLogin>>,
         inbound_rx: Mutex<Option<mpsc::Receiver<SyncLoopEvent>>>,
         sync_task: Mutex<Option<SyncLoopHandle>>,
         privacy_poisoned: AtomicBool,
         install_lock: Mutex<()>,
         next_session_generation: AtomicU64,
         verifications: StdMutex<BTreeMap<String, ActiveProductionVerification>>,
+        #[cfg(test)]
+        fail_next_install: AtomicBool,
+        #[cfg(test)]
+        install_failure_cleanups: AtomicU64,
     }
 
     impl ProductionInner {
@@ -1541,12 +1578,18 @@ mod production {
                 approvals: Arc::new(StdMutex::new(ApprovalState::empty())),
                 login_store: Mutex::new(None),
                 pending_login: Mutex::new(None),
+                login_op_lock: Mutex::new(()),
+                active_login_cancel: Mutex::new(None),
                 inbound_rx: Mutex::new(None),
                 sync_task: Mutex::new(None),
                 privacy_poisoned: AtomicBool::new(false),
                 install_lock: Mutex::new(()),
                 next_session_generation: AtomicU64::new(0),
                 verifications: StdMutex::new(BTreeMap::new()),
+                #[cfg(test)]
+                fail_next_install: AtomicBool::new(false),
+                #[cfg(test)]
+                install_failure_cleanups: AtomicU64::new(0),
             }
         }
 
@@ -1596,6 +1639,12 @@ mod production {
 
         async fn cancel_pending_login(&self) {
             let pending = self.pending_login.lock().await.take();
+            // A poll that already took the pending flow out of the slot still
+            // owns its cancel token here, so cancellation during rename or
+            // install reaches it too.
+            if let Some(active) = self.active_login_cancel.lock().await.take() {
+                active.cancel.cancel();
+            }
             if let Some(pending) = pending {
                 pending.cancel.cancel();
                 let mut task = pending.task;
@@ -1658,8 +1707,10 @@ mod production {
                         .into(),
                 ));
             }
-            self.stop_sync().await;
-            self.privacy_poisoned.store(false, Ordering::SeqCst);
+            #[cfg(test)]
+            if self.fail_next_install.swap(false, Ordering::SeqCst) {
+                return Err(EngineError::Backend("injected install_live failure".into()));
+            }
             let generation = self
                 .next_session_generation
                 .fetch_add(1, Ordering::SeqCst)
@@ -1671,6 +1722,9 @@ mod production {
                 own_device.clone(),
                 generation,
             ));
+            // Refresh the new directory before stopping or replacing an
+            // existing live session so an install failure leaves the prior
+            // session and its sync loop intact.
             let (_, _missing) = live
                 .refresh_directory()
                 .await
@@ -1689,6 +1743,8 @@ mod production {
                 device_id: own_device.as_str().to_owned(),
                 device_key: own_key.as_ref().map(|key| key.as_str().to_owned()),
             };
+            self.stop_sync().await;
+            self.privacy_poisoned.store(false, Ordering::SeqCst);
             *self.live.lock().expect("live mutex poisoned") = Some(live.clone());
             let (tx, rx) = mpsc::channel(64);
             *self.inbound_rx.lock().await = Some(rx);
@@ -1763,6 +1819,7 @@ mod production {
             request: LoginStartRequest,
         ) -> BackendFuture<'a, LoginStart> {
             Box::pin(async move {
+                let _login_op = self.login_op_lock.lock().await;
                 let user_id = UserId::parse(&request.user)
                     .map_err(|err| EngineError::InvalidRequest(err.to_string()))?;
                 let (_, server) = user_id
@@ -1856,20 +1913,27 @@ mod production {
                         // the RFC 8628 polling loop and slow_down handling. This outer
                         // interval is only the daemon/IPC poll cadence.
                         let interval_ms = 5_000;
-                        if let Some(old) = self.pending_login.lock().await.take() {
-                            old.cancel.cancel();
-                            old.task.abort();
+                        let active_cancel = cancel.clone();
+                        {
+                            let mut guard = self.pending_login.lock().await;
+                            if let Some(old) = guard.take() {
+                                old.cancel.cancel();
+                                old.task.abort();
+                            }
+                            *guard = Some(ProductionPendingLogin {
+                                sdk,
+                                expected_user: user_id,
+                                expected_device,
+                                device_name: device_name.clone(),
+                                receiver: rx,
+                                task,
+                                cancel,
+                                expires_at_ms: request.now_ms.saturating_add(expires_in_ms),
+                                homeserver: homeserver.clone(),
+                            });
                         }
-                        *self.pending_login.lock().await = Some(ProductionPendingLogin {
-                            sdk,
-                            expected_user: user_id,
-                            expected_device,
-                            device_name: device_name.clone(),
-                            receiver: rx,
-                            task,
-                            cancel,
-                            expires_at_ms: request.now_ms.saturating_add(expires_in_ms),
-                            homeserver: homeserver.clone(),
+                        *self.active_login_cancel.lock().await = Some(ActiveLogin {
+                            cancel: active_cancel,
                         });
                         Ok(LoginStart {
                             state: "device_code_pending".to_owned(),
@@ -1928,20 +1992,29 @@ mod production {
                             let _ = tx.send(result);
                         });
                         let sdk = Arc::new(sdk);
-                        if let Some(old) = self.pending_login.lock().await.take() {
-                            old.cancel.cancel();
-                            old.task.abort();
+                        let active_cancel = cancel.clone();
+                        {
+                            let mut guard = self.pending_login.lock().await;
+                            if let Some(old) = guard.take() {
+                                old.cancel.cancel();
+                                old.task.abort();
+                            }
+                            *guard = Some(ProductionPendingLogin {
+                                sdk,
+                                expected_user: user_id,
+                                expected_device: None,
+                                device_name,
+                                receiver: rx,
+                                task,
+                                cancel,
+                                expires_at_ms: request
+                                    .now_ms
+                                    .saturating_add(BROWSER_PKCE_EXPIRY_MS),
+                                homeserver: homeserver.clone(),
+                            });
                         }
-                        *self.pending_login.lock().await = Some(ProductionPendingLogin {
-                            sdk,
-                            expected_user: user_id,
-                            expected_device: None,
-                            device_name,
-                            receiver: rx,
-                            task,
-                            cancel,
-                            expires_at_ms: request.now_ms.saturating_add(BROWSER_PKCE_EXPIRY_MS),
-                            homeserver: homeserver.clone(),
+                        *self.active_login_cancel.lock().await = Some(ActiveLogin {
+                            cancel: active_cancel,
                         });
                         Ok(LoginStart {
                             state: "browser_pkce_pending".to_owned(),
@@ -1965,107 +2038,16 @@ mod production {
 
         pub fn poll_login<'a>(&'a self, now_ms: u64) -> BackendFuture<'a, LoginPollOutcome> {
             Box::pin(async move {
-                let mut guard = self.pending_login.lock().await;
-                let Some(pending) = guard.as_mut() else {
-                    return Ok(LoginPollOutcome::Failed("no pending login".into()));
-                };
-                if now_ms >= pending.expires_at_ms {
-                    if let Some(old) = guard.take() {
-                        old.cancel.cancel();
-                        old.task.abort();
-                    }
-                    return Ok(LoginPollOutcome::ExpiredToken);
+                let _login_op = self.login_op_lock.lock().await;
+                let outcome = self.poll_login_locked(now_ms).await;
+                if !matches!(
+                    outcome,
+                    Ok(LoginPollOutcome::Pending | LoginPollOutcome::SlowDown)
+                ) && self.pending_login.lock().await.is_none()
+                {
+                    self.active_login_cancel.lock().await.take();
                 }
-                match pending.receiver.try_recv() {
-                    Ok(Ok(info)) => {
-                        let pending = guard.take().expect("pending login present");
-                        drop(guard);
-                        let _ = pending.task.await;
-                        let own_user = info.whoami.user_id.clone();
-                        let Some(own_device) = info.whoami.device_id.clone() else {
-                            let _ = pending.sdk.logout().await;
-                            return Ok(LoginPollOutcome::AccountMismatch);
-                        };
-                        let matches = own_user == pending.expected_user
-                            && !info.whoami.is_guest
-                            && pending
-                                .expected_device
-                                .as_ref()
-                                .is_none_or(|expected| *expected == own_device);
-                        if !matches {
-                            let _ = pending.sdk.logout().await;
-                            return Ok(LoginPollOutcome::AccountMismatch);
-                        }
-                        if let Some(device_name) = &pending.device_name {
-                            match pending
-                                .sdk
-                                .set_own_device_display_name(&own_device, device_name)
-                                .await
-                            {
-                                Ok(()) => {
-                                    tracing::debug!(
-                                        device = %own_device,
-                                        "set Matrix device display name"
-                                    );
-                                }
-                                Err(error) => {
-                                    // A cosmetic device label must not discard a
-                                    // confirmed login; surface a redacted warning
-                                    // and keep the server-assigned name.
-                                    tracing::warn!(
-                                        device = %own_device,
-                                        error = %error,
-                                        "could not set Matrix device display name; login continues with the server-assigned name"
-                                    );
-                                }
-                            }
-                        }
-                        let credentials =
-                            stored_from_sdk_session(&info, now_ms, &pending.homeserver)?;
-                        let confirmation = LoginConfirmation {
-                            user_id: own_user.as_str().to_owned(),
-                            device_id: own_device.as_str().to_owned(),
-                            is_guest: info.whoami.is_guest,
-                        };
-                        let session = self
-                            .install_live(pending.sdk.clone(), own_user, own_device)
-                            .await?;
-                        Ok(LoginPollOutcome::Success {
-                            confirmation,
-                            credentials,
-                            session,
-                        })
-                    }
-                    Ok(Err(err)) => {
-                        if let Some(pending) = guard.take() {
-                            pending.cancel.cancel();
-                            pending.task.abort();
-                        }
-                        Ok(match err {
-                            SdkError::LoginDenied => LoginPollOutcome::AccessDenied,
-                            SdkError::LoginExpired => LoginPollOutcome::ExpiredToken,
-                            SdkError::AccountMismatch => LoginPollOutcome::AccountMismatch,
-                            SdkError::PrivacyRoomContentInStore => LoginPollOutcome::Failed(
-                                "stored session contains room content; login cancelled".into(),
-                            ),
-                            SdkError::PrivacyPoisonedStore => LoginPollOutcome::Failed(
-                                "privacy policy violation poisoned the SDK store; discard the profile state and use a fresh store"
-                                    .into(),
-                            ),
-                            other => LoginPollOutcome::Failed(other.to_string()),
-                        })
-                    }
-                    Err(oneshot::error::TryRecvError::Empty) => Ok(LoginPollOutcome::Pending),
-                    Err(oneshot::error::TryRecvError::Closed) => {
-                        if let Some(pending) = guard.take() {
-                            pending.cancel.cancel();
-                            pending.task.abort();
-                        }
-                        Ok(LoginPollOutcome::Failed(
-                            "login task ended without a result".into(),
-                        ))
-                    }
-                }
+                outcome
             })
         }
 
@@ -2076,10 +2058,154 @@ mod production {
             })
         }
 
+        async fn poll_login_locked(&self, now_ms: u64) -> Result<LoginPollOutcome, EngineError> {
+            let mut guard = self.pending_login.lock().await;
+            let Some(pending) = guard.as_mut() else {
+                return Ok(LoginPollOutcome::Failed("no pending login".into()));
+            };
+            if pending.cancel.is_cancelled() {
+                if let Some(old) = guard.take() {
+                    old.cancel.cancel();
+                    old.task.abort();
+                }
+                return Ok(LoginPollOutcome::Failed("login was cancelled".into()));
+            }
+            if now_ms >= pending.expires_at_ms {
+                if let Some(old) = guard.take() {
+                    old.cancel.cancel();
+                    old.task.abort();
+                }
+                return Ok(LoginPollOutcome::ExpiredToken);
+            }
+            match pending.receiver.try_recv() {
+                Ok(Ok(info)) => {
+                    let pending = guard.take().expect("pending login present");
+                    drop(guard);
+                    let cancel = pending.cancel.clone();
+                    let _ = pending.task.await;
+                    if cancel.is_cancelled() {
+                        let _ = pending.sdk.logout().await;
+                        return Ok(LoginPollOutcome::Failed("login was cancelled".into()));
+                    }
+                    let own_user = info.whoami.user_id.clone();
+                    let Some(own_device) = info.whoami.device_id.clone() else {
+                        let _ = pending.sdk.logout().await;
+                        return Ok(LoginPollOutcome::AccountMismatch);
+                    };
+                    let matches = own_user == pending.expected_user
+                        && !info.whoami.is_guest
+                        && pending
+                            .expected_device
+                            .as_ref()
+                            .is_none_or(|expected| *expected == own_device);
+                    if !matches {
+                        let _ = pending.sdk.logout().await;
+                        return Ok(LoginPollOutcome::AccountMismatch);
+                    }
+                    if let Some(device_name) = &pending.device_name {
+                        match pending
+                            .sdk
+                            .set_own_device_display_name(&own_device, device_name)
+                            .await
+                        {
+                            Ok(()) => {
+                                tracing::debug!(
+                                    device = %own_device,
+                                    "set Matrix device display name"
+                                );
+                            }
+                            Err(error) => {
+                                // A cosmetic device label must not discard a
+                                // confirmed login; surface a redacted warning
+                                // and keep the server-assigned name.
+                                tracing::warn!(
+                                    device = %own_device,
+                                    error = %error,
+                                    "could not set Matrix device display name; login continues with the server-assigned name"
+                                );
+                            }
+                        }
+                    }
+                    if cancel.is_cancelled() {
+                        let _ = pending.sdk.logout().await;
+                        return Ok(LoginPollOutcome::Failed("login was cancelled".into()));
+                    }
+                    let credentials = stored_from_sdk_session(&info, now_ms, &pending.homeserver)?;
+                    let confirmation = LoginConfirmation {
+                        user_id: own_user.as_str().to_owned(),
+                        device_id: own_device.as_str().to_owned(),
+                        is_guest: info.whoami.is_guest,
+                    };
+                    let session = match self
+                        .install_live(pending.sdk.clone(), own_user, own_device)
+                        .await
+                    {
+                        Ok(session) => session,
+                        Err(error) => {
+                            // The SDK authenticated on the server but failed
+                            // before becoming the live session: revoke and
+                            // release it rather than leaking an orphan session.
+                            #[cfg(test)]
+                            self.install_failure_cleanups.fetch_add(1, Ordering::SeqCst);
+                            let _ = pending.sdk.logout().await;
+                            return Err(error);
+                        }
+                    };
+                    if cancel.is_cancelled() {
+                        let _ = self.logout_session(&session).await;
+                        return Ok(LoginPollOutcome::Failed("login was cancelled".into()));
+                    }
+                    Ok(LoginPollOutcome::Success {
+                        confirmation,
+                        credentials,
+                        session,
+                    })
+                }
+                Ok(Err(err)) => {
+                    if let Some(pending) = guard.take() {
+                        pending.cancel.cancel();
+                        pending.task.abort();
+                    }
+                    Ok(match err {
+                        SdkError::LoginDenied => LoginPollOutcome::AccessDenied,
+                        SdkError::LoginExpired => LoginPollOutcome::ExpiredToken,
+                        SdkError::AccountMismatch => LoginPollOutcome::AccountMismatch,
+                        SdkError::PrivacyRoomContentInStore => LoginPollOutcome::Failed(
+                            "stored session contains room content; login cancelled".into(),
+                        ),
+                        SdkError::PrivacyPoisonedStore => LoginPollOutcome::Failed(
+                            "privacy policy violation poisoned the SDK store; discard the profile state and use a fresh store"
+                                .into(),
+                        ),
+                        other => LoginPollOutcome::Failed(other.to_string()),
+                    })
+                }
+                Err(oneshot::error::TryRecvError::Empty) => {
+                    if pending.cancel.is_cancelled() {
+                        if let Some(old) = guard.take() {
+                            old.cancel.cancel();
+                            old.task.abort();
+                        }
+                        return Ok(LoginPollOutcome::Failed("login was cancelled".into()));
+                    }
+                    Ok(LoginPollOutcome::Pending)
+                }
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    if let Some(pending) = guard.take() {
+                        pending.cancel.cancel();
+                        pending.task.abort();
+                    }
+                    Ok(LoginPollOutcome::Failed(
+                        "login task ended without a result".into(),
+                    ))
+                }
+            }
+        }
+
         pub fn restore_session<'a>(
             &'a self,
             request: RestoreSessionRequest,
-        ) -> BackendFuture<'a, Option<super::InstalledSession>> {
+        ) -> BackendFuture<'a, RestoreOutcome> {
             Box::pin(async move {
                 let previous_generation = self
                     .live
@@ -2088,10 +2214,10 @@ mod production {
                     .as_ref()
                     .map(|live| live.generation);
                 let Some(state_dir) = request.state_dir.clone() else {
-                    return Ok(None);
+                    return Ok(RestoreOutcome::empty());
                 };
                 let Some(passphrase) = request.passphrase.clone() else {
-                    return Ok(None);
+                    return Ok(RestoreOutcome::empty());
                 };
                 let stored = request.credentials;
                 let matrix_credentials = sdk_credentials_from_stored(&stored)?;
@@ -2117,7 +2243,8 @@ mod production {
                             .into(),
                     ));
                 }
-                sdk.restore_oauth_session(&matrix_credentials)
+                let refreshed = sdk
+                    .restore_oauth_session(&matrix_credentials, request.now_ms)
                     .await
                     .map_err(|err| match err {
                         SdkError::AccountMismatch
@@ -2132,6 +2259,26 @@ mod production {
                         ),
                         other => EngineError::Backend(other.to_string()),
                     })?;
+                let refreshed_credentials = match refreshed {
+                    Some(refreshed) => {
+                        let refreshed_stored =
+                            stored_from_matrix_credentials(refreshed, request.now_ms)?;
+                        if refreshed_stored.user_id != stored.user_id
+                            || refreshed_stored.device_id != stored.device_id
+                            || refreshed_stored.homeserver.trim_end_matches('/')
+                                != stored.homeserver.trim_end_matches('/')
+                            || !refreshed_stored.has_oauth_session()
+                        {
+                            let _ = sdk.logout().await;
+                            return Err(EngineError::LoginRequired(
+                                "restored session refresh changed account or device; run mxcat login"
+                                    .into(),
+                            ));
+                        }
+                        Some(refreshed_stored)
+                    }
+                    None => None,
+                };
                 let expected_user = UserId::parse(&stored.user_id)
                     .map_err(|err| EngineError::InvalidRequest(err.to_string()))?;
                 let expected_device = MatrixDeviceId::parse(&stored.device_id)
@@ -2147,7 +2294,10 @@ mod production {
                         previous_generation,
                     )
                     .await?;
-                Ok(Some(session))
+                Ok(RestoreOutcome {
+                    session: Some(session),
+                    refreshed_credentials,
+                })
             })
         }
 
@@ -3250,6 +3400,72 @@ mod production {
         use super::*;
         use crate::store::{ApprovedDevice, ApproverRecord, CREDENTIALS_SCHEMA_VERSION};
         use mxcat_matrix::sdk::{SdkConfig, mark_store_poisoned, store_is_poisoned};
+
+        #[tokio::test]
+        async fn poll_login_install_failure_cleans_up_sdk_and_pending_flow() {
+            let base = std::env::temp_dir().join(format!(
+                "mxcat-runtime-install-failure-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let state_dir = base.join("profile");
+            let server = mxcat_matrix::identity::ServerName::parse("example.org").unwrap();
+            let config = SdkConfig::new(server, &state_dir, "passphrase")
+                .unwrap()
+                .with_homeserver_override("https://matrix.example.org")
+                .unwrap();
+            let sdk = SdkMatrix::connect(&config)
+                .await
+                .expect("offline sdk connect");
+            let user_id = UserId::parse("@alice:example.org").unwrap();
+            let device_id = MatrixDeviceId::parse("DEV").unwrap();
+            let info = SdkSessionInfo {
+                whoami: mxcat_matrix::identity::WhoAmI {
+                    user_id: user_id.clone(),
+                    device_id: Some(device_id.clone()),
+                    is_guest: false,
+                },
+                credentials: MatrixCredentials {
+                    user_id: user_id.clone(),
+                    device_id: device_id.clone(),
+                    homeserver: "https://matrix.example.org".to_owned(),
+                    access_token: "token".to_owned(),
+                    refresh_token: None,
+                    oauth_session_json: Some("{}".to_owned()),
+                    saved_at_ms: 0,
+                },
+            };
+            let (tx, rx) = oneshot::channel();
+            let _ = tx.send(Ok(info));
+            let task = tokio::spawn(async {});
+            let inner = ProductionInner::new();
+            inner.fail_next_install.store(true, Ordering::SeqCst);
+            *inner.pending_login.lock().await = Some(ProductionPendingLogin {
+                sdk: Arc::new(sdk),
+                expected_user: user_id,
+                expected_device: Some(device_id),
+                device_name: None,
+                receiver: rx,
+                task,
+                cancel: CancellationToken::new(),
+                expires_at_ms: 10_000,
+                homeserver: "https://matrix.example.org".to_owned(),
+            });
+            let error = inner
+                .poll_login(1)
+                .await
+                .expect_err("injected install failure must surface");
+            assert!(matches!(error, EngineError::Backend(_)));
+            assert_eq!(inner.install_failure_cleanups.load(Ordering::SeqCst), 1);
+            assert!(inner.pending_login.lock().await.is_none());
+            assert!(inner.active_login_cancel.lock().await.is_none());
+            assert!(inner.live_snapshot().is_none());
+            drop(inner);
+            let _ = std::fs::remove_dir_all(&base);
+        }
 
         #[test]
         fn sync_errors_are_classified_typed_without_payloads() {

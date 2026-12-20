@@ -791,7 +791,15 @@ impl SdkMatrix {
 
     /// Restores an OAuth session from credentials and refuses to continue if
     /// the store already contains room content.
-    pub async fn restore_oauth_session(&self, credentials: &Credentials) -> Result<(), SdkError> {
+    ///
+    /// Returns `Ok(Some(refreshed))` when restore-time access-token rejection
+    /// required an OAuth refresh, so the caller can persist and install the
+    /// rotated credentials under its credential lock.
+    pub async fn restore_oauth_session(
+        &self,
+        credentials: &Credentials,
+        now_ms: u64,
+    ) -> Result<Option<Credentials>, SdkError> {
         if self.is_store_poisoned() {
             return Err(SdkError::PrivacyPoisonedStore);
         }
@@ -816,6 +824,7 @@ impl SdkMatrix {
             let _ = self.client.logout().await;
             return Err(SdkError::PrivacyRoomContentInStore);
         }
+        let mut refreshed = false;
         let whoami = match self.whoami().await {
             Ok(whoami) => whoami,
             Err(SdkError::AuthenticationRequired) => {
@@ -825,7 +834,10 @@ impl SdkMatrix {
                 // terminal login failure; transient refresh errors stay
                 // transient so stored credentials are not deleted.
                 match self.client.oauth().refresh_access_token().await {
-                    Ok(()) => self.whoami().await?,
+                    Ok(()) => {
+                        refreshed = true;
+                        self.whoami().await?
+                    }
                     Err(error) => {
                         return Err(match classify_refresh_error(&error) {
                             RefreshClass::Terminal(_) => SdkError::RefreshTerminal,
@@ -843,7 +855,19 @@ impl SdkMatrix {
             let _ = self.client.logout().await;
             return Err(SdkError::AccountMismatch);
         }
-        Ok(())
+        if refreshed {
+            let updated = self.session_credentials(now_ms)?;
+            if updated.user_id != credentials.user_id
+                || updated.device_id != credentials.device_id
+                || updated.homeserver != credentials.homeserver
+            {
+                let _ = self.client.logout().await;
+                return Err(SdkError::AccountMismatch);
+            }
+            Ok(Some(updated))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Refreshes the OAuth access token under the SDK's single refresh lock.
@@ -1508,6 +1532,8 @@ pub enum RefreshClass {
 
 fn classify_refresh_error(error: &matrix_sdk::RefreshTokenError) -> RefreshClass {
     use matrix_sdk::RefreshTokenError;
+    use matrix_sdk::authentication::oauth::OAuthError;
+    use matrix_sdk::authentication::oauth::error::{BasicErrorResponseType, RequestTokenError};
     match error {
         RefreshTokenError::RefreshTokenRequired => {
             RefreshClass::Terminal("missing refresh token".into())
@@ -1522,17 +1548,14 @@ fn classify_refresh_error(error: &matrix_sdk::RefreshTokenError) -> RefreshClass
                 RefreshClass::Transient("matrix auth refresh failed".into())
             }
         }
-        RefreshTokenError::OAuth(_) => {
-            let text = error.to_string();
-            if text.contains("invalid_grant")
-                || text.contains("InvalidGrant")
-                || text.contains("cancelled")
+        RefreshTokenError::OAuth(oauth_error) => match &**oauth_error {
+            OAuthError::RefreshToken(RequestTokenError::ServerResponse(response))
+                if *response.error() == BasicErrorResponseType::InvalidGrant =>
             {
                 RefreshClass::Terminal("oauth grant revoked".into())
-            } else {
-                RefreshClass::Transient("oauth refresh failed".into())
             }
-        }
+            _ => RefreshClass::Transient("oauth refresh failed".into()),
+        },
     }
 }
 
@@ -1825,6 +1848,51 @@ mod tests {
         assert_eq!(device_trust(true, true), (true, true));
         // Never report verified without the owner signature.
         assert_eq!(device_trust(true, false), (false, false));
+    }
+
+    #[test]
+    fn refresh_error_classification_uses_typed_invalid_grant_only() {
+        use matrix_sdk::RefreshTokenError;
+        use matrix_sdk::authentication::oauth::OAuthError;
+        use matrix_sdk::authentication::oauth::error::{
+            BasicErrorResponseType, RequestTokenError, StandardErrorResponse,
+        };
+
+        let marker = "transient upstream text mentioning invalid_grant and cancelled";
+        let transient_response = RefreshTokenError::OAuth(Arc::new(OAuthError::RefreshToken(
+            RequestTokenError::ServerResponse(StandardErrorResponse::new(
+                BasicErrorResponseType::InvalidRequest,
+                Some(marker.to_owned()),
+                None,
+            )),
+        )));
+        assert!(
+            matches!(
+                classify_refresh_error(&transient_response),
+                RefreshClass::Transient(_)
+            ),
+            "free-text markers in a transient server description must not be terminal"
+        );
+
+        let other = RefreshTokenError::OAuth(Arc::new(OAuthError::RefreshToken(
+            RequestTokenError::Other(marker.to_owned()),
+        )));
+        assert!(matches!(
+            classify_refresh_error(&other),
+            RefreshClass::Transient(_)
+        ));
+
+        let terminal = RefreshTokenError::OAuth(Arc::new(OAuthError::RefreshToken(
+            RequestTokenError::ServerResponse(StandardErrorResponse::new(
+                BasicErrorResponseType::InvalidGrant,
+                Some("temporary-looking description".to_owned()),
+                None,
+            )),
+        )));
+        assert!(matches!(
+            classify_refresh_error(&terminal),
+            RefreshClass::Terminal(_)
+        ));
     }
 
     #[test]
@@ -2143,7 +2211,7 @@ mod tests {
             .expect("live clean");
         mark_store_poisoned(&base.join("live")).expect("poison live marker");
         let error = live_sdk
-            .restore_oauth_session(&credentials)
+            .restore_oauth_session(&credentials, 1)
             .await
             .expect_err("poisoned live store must refuse restore");
         assert!(matches!(error, SdkError::PrivacyPoisonedStore));
@@ -2162,7 +2230,7 @@ mod tests {
             .await
             .expect("fresh store connects");
         assert!(!fresh.is_store_poisoned());
-        assert!(fresh.restore_oauth_session(&credentials).await.is_err());
+        assert!(fresh.restore_oauth_session(&credentials, 1).await.is_err());
         drop(fresh);
         drop(sdk);
         drop(live_sdk);
