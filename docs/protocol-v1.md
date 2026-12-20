@@ -19,7 +19,7 @@ Protocol v1 uses the fixed application-owned reverse-DNS event namespace `de.hzd
 
 ## Local direct signaling wire (feature-gated CLI/runtime)
 
-Matrix-free direct signaling uses one mutually authenticated TLS stream per connector attempt with ALPN `mxcat-signal/1` and four-byte big-endian length-prefixed UTF-8 JSON frames. The frame ceiling is 32 KiB and is checked before body allocation; the logical envelope ceiling remains 16 KiB. The canonical local wire envelope is shared byte-for-byte by `mxcat-protocol::LocalMessage` and `mxcat-local::Envelope` (a transparent wrapper): each message carries `v`, `kind`, `id`, and an exact `service`, and omits Matrix recipient fields (`to`), `sent_ms`/`ttl_ms` freshness fields, list discovery, and the Matrix offer `name` field. Per-kind presence is explicit: `offer` requires `request_id`, `instance`, `port`, `mode`, and `availability`; `reserve` and `grant` require `attempt`; `grant` also requires `session`, `auth_method: "local-mtls-v1"`, `handshake_limit_ms`, `heartbeat_ms`, and `lease_timeout_ms` with the lease timeout at least three heartbeat intervals; `rtc_offer`/`rtc_answer` carry inline or fragmented SDP with DTLS fingerprints; `ice`/`ice_done`, `cancel`, and `close` are session-bound. Unknown fields including a Matrix `to` field are rejected. Local grants use the `local-mtls-v1` authorization method, which is distinct from Matrix `device-v1`; required TOTP policy is rejected locally (`AUTH_UNSUPPORTED`/`LOCAL_POLICY_UNSUPPORTED`) rather than weakened, and no Matrix identity is created. SDP fragmentation (including escape-aware inline selection) and candidate limits match the protocol v1 limits, the pending local signaling handshake cap is 16, and incremental decoders handle partial reads while rejecting zero-length, oversized, truncated, malformed, and wrong-role frames. `mxcat-protocol` and `mxcat-local` implement and test this wire contract with cross-crate identical-JSON round-trip coverage for all 12 kinds; the `mxcat-cli` `--signaling` options and runtime wiring are compiled behind the default-off `local-signaling` Cargo feature (feature-off builds reject local commands before daemon state). See [Local signaling](local-signaling.md) for identity, ALPN, exposure, and lab details.
+Matrix-free direct signaling uses one mutually authenticated TLS stream per connector attempt with ALPN `mxcat-signal/1` and four-byte big-endian length-prefixed UTF-8 JSON frames. The frame ceiling is 32 KiB and is checked before body allocation; the logical envelope ceiling remains 16 KiB. The canonical local wire envelope is shared byte-for-byte by `mxcat-protocol::LocalMessage` and `mxcat-local::Envelope` (a transparent wrapper): each message carries `v`, `kind`, `id`, and an exact `service`, and omits Matrix recipient fields (`to`), `sent_ms`/`ttl_ms` freshness fields, list discovery, and the Matrix offer `name` field. Per-kind presence is explicit: `offer` requires `request_id`, `instance`, `port`, `mode`, and `availability`; `reserve` and `grant` require `attempt`; `grant` also requires `session`, `auth_method: "local-mtls-v1"`, `handshake_limit_ms`, `heartbeat_ms`, and `lease_timeout_ms` with the lease timeout at least three heartbeat intervals; `rtc_offer`/`rtc_answer` carry inline or fragmented SDP with DTLS fingerprints and bind `session` and `attempt`; `ice`/`ice_done` bind `session` and `attempt`, `cancel` binds `attempt`, and `close` binds `session`. Unknown fields including a Matrix `to` field are rejected. Local grants use the `local-mtls-v1` authorization method, which is distinct from Matrix `device-v1`; required TOTP policy is rejected locally (`AUTH_UNSUPPORTED`/`LOCAL_POLICY_UNSUPPORTED`) rather than weakened, and no Matrix identity is created. SDP fragmentation (including escape-aware inline selection) and candidate limits match the protocol v1 limits, the pending local signaling handshake cap is 16, and incremental decoders handle partial reads while rejecting zero-length, oversized, truncated, malformed, and wrong-role frames. `mxcat-protocol` and `mxcat-local` implement and test this wire contract with cross-crate identical-JSON round-trip coverage for all 12 kinds; the `mxcat-cli` `--signaling` options and runtime wiring are compiled behind the default-off `local-signaling` Cargo feature (feature-off builds reject local commands before daemon state). See [Local signaling](local-signaling.md) for identity, ALPN, exposure, and lab details.
 
 ## Common event fields
 
@@ -35,22 +35,22 @@ All service messages except list discovery include:
 | `sent_ms` | integer | Wall-clock send time in milliseconds since the Unix epoch |
 | `ttl_ms` | integer | Freshness lifetime in milliseconds, 1..=30000 for discovery and negotiation |
 
-List discovery omits only `service`. The listener generation is carried in `instance`; a reply carries `request_id`; one connect attempt carries `attempt`; `session` appears after admission. Each logical message gets a new ID. Preserve the logical event ID across retries; let the Matrix SDK own transport transaction IDs and HTTP retries. Never assume a second SDK call reuses a previous HTTP transaction ID; use a new ID for new intent. Include the peer key in all correlation and deduplication keys. Unknown fields are rejected by serde and explicit per-kind presence validation. Duplicate JSON object keys, including in nested values, are rejected before typed decoding.
+List discovery omits only `service`. Fields appear only on the kinds that require them: the listener generation is carried in `instance` on `offer`, `reserve`, `busy`/`reject`, and `grant`; a reply carries `request_id`; `offer`, `reserve`, and `grant` forbid `attempt`, while `rtc_*`, `ice*`, and `cancel` bind `attempt` without `instance`; `session` appears after admission. Each logical message gets a new ID. Preserve the logical event ID across retries; let the Matrix SDK own transport transaction IDs and HTTP retries. Never assume a second SDK call reuses a previous HTTP transaction ID; use a new ID for new intent. Include the peer key in all correlation and deduplication keys. Unknown fields are rejected by serde and explicit per-kind presence validation. Duplicate JSON object keys, including in nested values, are rejected before typed decoding.
 
 ## Service messages
 
 | Message | Recipient and required behavior |
 |---|---|
 | `discover` | Trusted mxcat peers or a selected peer. Omit service only for a list request. Reply only for active matches |
-| `offer` | Requester only. Include request ID, listener instance, service name, configured service port, mode, and availability. This is a service response, separate from SDP |
-| `reserve` | One selected owner. Echo the listener instance and offer reference. Never supply a destination address or port |
+| `offer` | Requester only. Include request ID, listener instance, matching `service` and `name`, configured service port, mode, and availability. This is a service response, separate from SDP |
+| `reserve` | One selected owner. Echo the listener instance and offer reference. Never supply a destination address, port, or `attempt` |
 | `busy`, `reject` | Return a stable reason (`busy`, `no-such-service`, `denied`, `unsupported`, `stale-instance`, `capacity`, `protocol`, `cancelled`, `unavailable`) and optional retry delay. No sensitive network details |
-| `grant` | Selected requester. Generate a session ID and reserve capacity for the handshake deadline, default 30 seconds. Include required authorization method (`device-v1` default or contract-layer `totp-v1`), handshake limit, heartbeat and lease settings. Never carry seeds, codes, or challenge material |
-| `rtc_offer`, `rtc_answer` | Bound pair only. Carry local SDP or SDP fragments with DTLS fingerprints and the granted session ID |
+| `grant` | Selected requester. Generate a session ID and reserve capacity for the handshake deadline, default 30 seconds. Include required `authorization_method` (`device-v1` default or contract-layer `totp-v1`), `handshake_limit_ms`, `heartbeat_ms`, and `lease_timeout_ms`. Never carry `attempt`, seeds, codes, or challenge material |
+| `rtc_offer`, `rtc_answer` | Bound pair only. Carry local SDP or SDP fragments with DTLS fingerprints and bind `session` and `attempt` |
 | `ice`, `ice_done` | Same pair and ICE generation. Batch small candidate updates, bound early arrivals, and discard after close |
 | `cancel`, `close` | Best-effort notification for the matching attempt or session. Always rely on local cleanup as well |
 
-Replies add `request_id` referencing the message being answered. Negotiation messages are bound to the selected peer, listener generation `instance`, and `session` after grant. `cancel` and `close` must be safe to lose; they never replace local cleanup or lease timers.
+Replies add `request_id` referencing the message being answered. `offer`, `reserve`, `busy`/`reject`, and `grant` carry the selected listener generation `instance`; `offer`, `reserve`, and `grant` reject `attempt`. After grant, `rtc_offer`, `rtc_answer`, `ice`, and `ice_done` bind `session` and `attempt`, `cancel` binds `attempt`, and `close` binds `session`; none of these carry `instance`. `cancel` and `close` must be safe to lose; they never replace local cleanup or lease timers.
 
 ## Event examples
 
@@ -77,6 +77,7 @@ The following examples are illustrative; field names follow the implemented prot
   "service": "foo",
   "request_id": "536fae05a3b54712804ad74c829898ce",
   "instance": "9b6a4e8f7c3d4a2e8f1b0c9d8e7f6a50",
+  "name": "foo",
   "port": 4096,
   "mode": "exclusive",
   "availability": "available",
@@ -118,7 +119,7 @@ The following examples are illustrative; field names follow the implemented prot
 }
 ```
 
-`rtc_offer` and `rtc_answer` carry the local SDP (inline up to 12 KiB or `sdp_fragment`) and DTLS fingerprints bound to `session` and `attempt`; `ice` batches candidate updates for the same pair and `ice_generation`. Service messages never carry a target host or port, bind address, interface name, or source prefix.
+`rtc_offer` and `rtc_answer` carry the local SDP (inline up to 12 KiB or `sdp_fragment`) and DTLS fingerprints bound to `session` and `attempt`; `ice` batches candidate updates for the same pair and `ice_generation`. Service messages never carry a target host, bind address, interface name, or source prefix; the `offer` port is the configured service port only.
 
 ## Enrollment event family
 
@@ -203,7 +204,7 @@ Closed -> [*]
 The v1 authorization boundary details:
 
 1. Resolve the service policy at listener startup from trusted local state keyed by profile and service. Persist a versioned policy record when a future feature imposes stronger requirements. Reject unknown schema versions, inaccessible stores, unrecognized mandatory requirements, and missing required keys. Check daemon and CLI versions/capability features so a new CLI never sends a protected job to an older daemon that could ignore security fields.
-2. Advertise the required method in the authenticated Matrix `grant`. The connector sends `HELLO` on the established encrypted control channel with supported method IDs, bound to protocol version, instance, session, and authenticated peer. Preserve the same required method. A missing, conflicting, or unknown method ends the attempt; never pick a weaker method on retry.
+2. Advertise the required method in the authenticated Matrix `grant`. The connector sends `HELLO` on the established encrypted control channel with the singular `method` field set to that required method, plus protocol version `v`, `session`, listener `instance`, `max_streams`, and `initial_receive_credit`. Peer-key and DTLS binding come from the authenticated transport context rather than a HELLO field. Preserve the same required method; a missing, conflicting, or unknown method ends the attempt, and a weaker method is never selected on retry.
 3. In Authorizing, permit HELLO, matching authorization control messages, cancellation, and close only. The contract layer defines `AUTH_CHALLENGE`, `AUTH_RESPONSE`, and `AUTH_DENIED` on the control channel with strict unknown-field validation, a 1 KiB frame cap, session/challenge identifiers, `totp-v1`, remaining milliseconds, and a six-digit response echo. Unknown required messages fail closed. Ordinary device-only approval completes immediately after rechecking trust.
 4. Send `READY` only after approval. Recheck the live generation and authorization at each stream open. Reject early stream channels and close on attempted bypass. Start heartbeat accounting after authorization. On failure invalidate capabilities, cancel tasks, and release capacity exactly once. Active session loss requires fresh admission. One authorized session can carry multiple TCP connections.
 5. Keep the reducer deterministic. Inject policy decisions as events tagged with session, generation, and challenge ID; drop stale completions. The core/protocol contract layer implements TOTP policy/generation metadata, a 128-bit challenge bound to peer key, service instance, session, policy generation, and connection, a 60 s absolute monotonic deadline separate from the 30 s handshake, three attempts per session, consumed-challenge rejection, and post-consumption recheck hooks with a crypto-free verifier interface. The `mxcat-totp` crate implements RFC 6238/QR/vault/keyring policy crypto and synthetic fixtures live under `tests/2fa/`. Runtime storage, actor, IPC, and CLI enrollment/`--2fa` input are compiled only with the non-default `totp-v1` feature; default builds fail closed, Android lifecycle remains pending, and a security option is never accepted as a no-op. See [Optional TOTP](2fa.md).
@@ -299,19 +300,21 @@ Synthetic traces use deterministic fake clocks and seeded loss/reordering in cor
 
 ```text
 t=0.000s  C -> W  discover service=foo (new id, ttl 30s)
-t=0.410s  W -> C  offer request_id=discover, instance=I1, port=4096,
-                  mode=exclusive, availability=available
-t=0.620s  C -> W  reserve request_id=offer, instance=I1, attempt=A1
-t=0.800s  W -> C  grant session=S1, auth_method=device-v1,
-                  handshake_ms=30000, heartbeat_ms=20000, timeout_ms=120000
-t=0.900s  C -> W  rtc_offer session=S1, local SDP + DTLS fingerprint
-t=1.000s  W -> C  rtc_answer session=S1, local SDP + DTLS fingerprint
-t=1.050s  C <-> W ice batches and ice_done (same generation)
+t=0.410s  W -> C  offer request_id=discover, instance=I1, service=foo, name=foo,
+                  port=4096, mode=exclusive, availability=available
+t=0.620s  C -> W  reserve request_id=offer, instance=I1
+t=0.800s  W -> C  grant request_id=reserve, instance=I1, session=S1,
+                  authorization_method=device-v1, handshake_limit_ms=30000,
+                  heartbeat_ms=20000, lease_timeout_ms=120000
+t=0.900s  C -> W  rtc_offer session=S1, attempt=A1, local SDP + DTLS fingerprint
+t=1.000s  W -> C  rtc_answer session=S1, attempt=A1, local SDP + DTLS fingerprint
+t=1.050s  C <-> W ice batches and ice_done (session=S1, attempt=A1, same generation)
 t=1.300s  C <-> W DTLS completes, fingerprint verified
-t=1.320s  C -> W  HELLO on mxcat.v1.control (version, instance I1, session S1,
-                  peer key, supported methods=[device-v1])
+t=1.320s  C -> W  HELLO on mxcat.v1.control (v=1, session=S1, instance=I1,
+                  method=device-v1, max_streams, initial_receive_credit)
 t=1.330s  W       state: Authorizing -> policy device-v1 satisfied -> Active
-t=1.340s  W -> C  READY on control (S1, I1, limits)
+t=1.340s  W -> C  READY on control (v=1, session=S1, instance=I1,
+                  max_streams, initial_receive_credit)
 t=1.350s  C       bind local 127.0.0.1:8080 succeeds, ready event emitted
 t=1.360s  C -> W  open stream ID 1, DataChannel mxcat.v1.tcp.1, OPEN credit 64 KiB
 t=1.380s  W       authorization rechecked, local source admitted,
