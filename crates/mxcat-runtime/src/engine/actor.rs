@@ -50,7 +50,10 @@ use super::verify::{VerificationDecision, run_verification_driver};
 use super::{EngineError, TotpClockMonitor, ipc_error_from_core_code, proto};
 use crate::clock::{MonotonicInstant, SuspendAwareClock, sleep_until_monotonic};
 use crate::daemon::{EngineContext, JobContext, JobEventSender, JobRole, JobSpec};
-use crate::ipc::{DiscoveryOffer as IpcDiscoveryOffer, IpcError, IpcResult, ObservedCandidateInfo};
+use crate::ipc::{
+    DiscoveryOffer as IpcDiscoveryOffer, IpcError, IpcResult, MAX_DISCOVERY_TIMEOUT_MS,
+    MAX_PENDING_DISCOVERIES, ObservedCandidateInfo,
+};
 use crate::store::{ApprovalState, AuditDecision, AuditLog, SecretText, StateStore};
 use crate::totp::{
     self, FactorVerification, ListenerTotpResolution, TOTP_AUTH_METHOD, TotpRuntimeError,
@@ -83,6 +86,12 @@ pub enum ActorMsg {
     JobCancelled {
         daemon_job_id: String,
     },
+    /// Stop a job and acknowledge only after the actor has torn down its
+    /// listener/attempt/session state.
+    StopJobWait {
+        daemon_job_id: String,
+        reply: oneshot::Sender<()>,
+    },
     CoreCommand {
         command: CoreCommand,
         reply: oneshot::Sender<Result<(), EngineError>>,
@@ -91,6 +100,7 @@ pub enum ActorMsg {
         reply: oneshot::Sender<()>,
     },
     Discover {
+        connection_id: u64,
         service: Option<String>,
         timeout_ms: u64,
         reply: oneshot::Sender<Result<IpcResult, EngineError>>,
@@ -436,6 +446,7 @@ struct SessionEntry {
 }
 
 struct PendingDiscovery {
+    connection_id: u64,
     offers: BTreeMap<(String, String), IpcDiscoveryOffer>,
     reply: oneshot::Sender<Result<IpcResult, EngineError>>,
     deadline: Tick,
@@ -567,6 +578,7 @@ pub struct Actor {
     reserve_info: BTreeMap<String, (core::Port, CoreMode)>,
     grant_params: BTreeMap<CoreSessionId, GrantParams>,
     pending_discoveries: BTreeMap<String, PendingDiscovery>,
+    job_stop_waiters: BTreeMap<String, Vec<oneshot::Sender<()>>>,
     verifications: BTreeMap<u64, ActiveVerification>,
     verification_generations: BTreeMap<u64, u64>,
     next_verification_generation: u64,
@@ -696,6 +708,7 @@ impl Actor {
             reserve_info: BTreeMap::new(),
             grant_params: BTreeMap::new(),
             pending_discoveries: BTreeMap::new(),
+            job_stop_waiters: BTreeMap::new(),
             verifications: BTreeMap::new(),
             verification_generations: BTreeMap::new(),
             next_verification_generation: 0,
@@ -772,6 +785,20 @@ impl Actor {
                 let _ = start_ack.send(());
             }
             ActorMsg::JobCancelled { daemon_job_id } => self.handle_job_cancelled(&daemon_job_id),
+            ActorMsg::StopJobWait {
+                daemon_job_id,
+                reply,
+            } => {
+                self.handle_job_cancelled(&daemon_job_id);
+                if self.jobs.contains_key(&daemon_job_id) {
+                    self.job_stop_waiters
+                        .entry(daemon_job_id)
+                        .or_default()
+                        .push(reply);
+                } else {
+                    let _ = reply.send(());
+                }
+            }
             ActorMsg::CoreCommand { command, reply } => {
                 let result = self.handle_core_command(command);
                 let _ = reply.send(result);
@@ -781,10 +808,11 @@ impl Actor {
                 let _ = reply.send(());
             }
             ActorMsg::Discover {
+                connection_id,
                 service,
                 timeout_ms,
                 reply,
-            } => self.handle_discover(service, timeout_ms, reply),
+            } => self.handle_discover(connection_id, service, timeout_ms, reply),
             ActorMsg::Inbound(event) => match event {
                 InboundEvent::Protocol(event) => {
                     self.handle_inbound_protocol(event);
@@ -926,6 +954,19 @@ impl Actor {
                 let _ = reply.send(result);
             }
             ActorMsg::ConnectionClosed { connection_id } => {
+                let pending_discoveries: Vec<String> = self
+                    .pending_discoveries
+                    .iter()
+                    .filter(|(_, pending)| pending.connection_id == connection_id)
+                    .map(|(request_id, _)| request_id.clone())
+                    .collect();
+                for request_id in pending_discoveries {
+                    if let Some(pending) = self.pending_discoveries.remove(&request_id) {
+                        let _ = pending.reply.send(Err(EngineError::Daemon(
+                            "client connection closed while discovery was pending".into(),
+                        )));
+                    }
+                }
                 if let Some(entry) = self.verifications.remove(&connection_id) {
                     self.retire_verification(entry);
                 }
@@ -1286,6 +1327,29 @@ impl Actor {
         }
     }
 
+    fn teardown_session(
+        &mut self,
+        session_id: &CoreSessionId,
+        send_close: bool,
+    ) -> Option<SessionEntry> {
+        self.clear_connector_prompts_for_session(session_id);
+        self.totp_pending.remove(session_id);
+        self.totp_connector_responded.remove(session_id);
+        let entry = self.sessions.remove(session_id)?;
+        if send_close && let Some(tx) = &entry.cmd_tx {
+            let _ = tx.try_send(SessionCmd::Close);
+        }
+        if entry.totp_protected
+            && let Some(authorizer) = self.totp_authorizers.get_mut(&entry.service)
+        {
+            authorizer.cancel(session_id);
+        }
+        if entry.role == SessionRoleKind::Listener {
+            self.update_listener_stats_after_remove(&entry.daemon_job_id);
+        }
+        Some(entry)
+    }
+
     fn fail_connector_session(
         &mut self,
         session_id: CoreSessionId,
@@ -1312,16 +1376,7 @@ impl Actor {
             }
         };
         self.apply_input(Input::Event(event), None);
-        if let Some(entry) = self.sessions.remove(&session_id) {
-            if let Some(tx) = entry.cmd_tx {
-                let _ = tx.try_send(SessionCmd::Close);
-            }
-            if entry.totp_protected
-                && let Some(authorizer) = self.totp_authorizers.get_mut(&entry.service)
-            {
-                authorizer.cancel(&session_id);
-            }
-        }
+        let _ = self.teardown_session(&session_id, true);
         if let Some(job_id) = daemon_job_id {
             self.finish_job(&job_id, Err(error.to_ipc_error()));
         }
@@ -2088,6 +2143,11 @@ impl Actor {
         self.attempt_failures.clear();
         self.reserve_info.clear();
         self.grant_params.clear();
+        for (_, waiters) in std::mem::take(&mut self.job_stop_waiters) {
+            for waiter in waiters {
+                let _ = waiter.send(());
+            }
+        }
     }
 
     fn totp_service(&self) -> Option<Arc<totp::TotpService>> {
@@ -2417,6 +2477,7 @@ impl Actor {
     }
 
     fn revoke_peer_sessions(&mut self, device: &core::DeviceId) {
+        self.purge_pending_discovery_device(device);
         let affected: Vec<(CoreSessionId, SessionRoleKind, String)> = self
             .sessions
             .iter()
@@ -2636,6 +2697,7 @@ impl Actor {
             } => {
                 if let Some(attempt) = self.attempts.get_mut(&attempt_id) {
                     attempt.request_id = request_id.clone();
+                    attempt.selected_device = Some(peer.clone());
                 }
                 self.reserve_info
                     .insert(request_id.as_str().to_owned(), (port, mode));
@@ -3003,36 +3065,48 @@ impl Actor {
         let handshake_timeout = Duration::from_millis(handshake_limit.as_millis());
         let peer_fingerprint = self.peer_fingerprint(&peer);
         let totp_protected = listener.spec.authorization_method().is_totp_v1();
-        self.sessions.insert(
-            session_id.clone(),
-            SessionEntry {
-                generation,
-                service,
-                peer: peer.clone(),
-                peer_fingerprint,
-                daemon_job_id,
-                role: SessionRoleKind::Listener,
-                totp_protected,
-                attempt_id: None,
-                cmd_tx: None,
-                bind: Some(bind),
-                pin: Some(pin),
-                handshake_timeout,
-                connect_bind: None,
-                allowed_sources: Vec::new(),
-                offered_port: None,
-                path: None,
-                tcp_started: false,
-                stats: (0, 0, 0),
-                reassembler: None,
-                ice_batch: None,
-                pending_remote_candidates: Vec::new(),
-                turn_refresh_at_ms: None,
-                turn_expires_at_ms: None,
-                turn_refresh_pending: false,
-                lease_expiry: None,
-            },
-        );
+        // A duplicate RESERVE for an existing admission re-emits its GRANT.
+        // Keep the live SessionEntry (including an attached driver cmd_tx and
+        // negotiation state) instead of overwriting it with a fresh entry.
+        if self.sessions.contains_key(&session_id) {
+            tracing::debug!(
+                session_id = %session_id,
+                generation = generation.get(),
+                service = %service,
+                "duplicate reserve for live session; resending grant without replacing state"
+            );
+        } else {
+            self.sessions.insert(
+                session_id.clone(),
+                SessionEntry {
+                    generation,
+                    service,
+                    peer: peer.clone(),
+                    peer_fingerprint,
+                    daemon_job_id,
+                    role: SessionRoleKind::Listener,
+                    totp_protected,
+                    attempt_id: None,
+                    cmd_tx: None,
+                    bind: Some(bind),
+                    pin: Some(pin),
+                    handshake_timeout,
+                    connect_bind: None,
+                    allowed_sources: Vec::new(),
+                    offered_port: None,
+                    path: None,
+                    tcp_started: false,
+                    stats: (0, 0, 0),
+                    reassembler: None,
+                    ice_batch: None,
+                    pending_remote_candidates: Vec::new(),
+                    turn_refresh_at_ms: None,
+                    turn_expires_at_ms: None,
+                    turn_refresh_pending: false,
+                    lease_expiry: None,
+                },
+            );
+        }
         self.spawn_send_protocol(
             peer.as_str(),
             message,
@@ -3472,7 +3546,7 @@ impl Actor {
         max_streams: usize,
         initial_receive_credit: u32,
     ) {
-        let _ = (service, peer, generation);
+        let _ = (service, peer);
         let auth = match self
             .machine
             .admission(&session_id)
@@ -3493,30 +3567,44 @@ impl Actor {
             self.monotonic_origin_ms
                 .saturating_add(release_deadline.as_millis()),
         ));
-        let Some(entry) = self.sessions.get_mut(&session_id) else {
+        let ready = match self.sessions.get_mut(&session_id) {
+            Some(entry) => {
+                let cmd_tx = entry.cmd_tx.clone();
+                let bind = entry.bind.clone();
+                let pin = entry.pin.clone();
+                entry.lease_expiry = Some(Arc::clone(&expiry));
+                match (cmd_tx, bind, pin) {
+                    (Some(cmd_tx), Some(bind), Some(pin)) => Some((cmd_tx, bind, pin)),
+                    _ => None,
+                }
+            }
+            None => None,
+        };
+        let Some((cmd_tx, bind, pin)) = ready else {
+            self.report_session_failure(
+                session_id,
+                generation,
+                "listener session driver or bind state is unavailable".into(),
+            );
             return;
         };
-        let Some(cmd_tx) = &entry.cmd_tx else {
-            return;
-        };
-        let Some(bind) = entry.bind.clone() else {
-            return;
-        };
-        let Some(pin) = entry.pin.clone() else {
-            return;
-        };
-        entry.lease_expiry = Some(Arc::clone(&expiry));
-        let _ = cmd_tx.try_send(SessionCmd::ListenerReady {
-            max_streams: max_streams as u32,
-            initial_receive_credit,
-            auth,
-            bind,
-            pin,
-            peer_ip: "127.0.0.1".parse().expect("loopback ip"),
-            config: session_config(),
-            expiry: Some(expiry),
-            daemon_budget: Arc::clone(&self.daemon_queue_budget),
-        });
+        let _ = self.deliver_session_cmd(
+            session_id,
+            generation,
+            cmd_tx,
+            SessionCmd::ListenerReady {
+                max_streams: max_streams as u32,
+                initial_receive_credit,
+                auth,
+                bind,
+                pin,
+                peer_ip: "127.0.0.1".parse().expect("loopback ip"),
+                config: session_config(),
+                expiry: Some(expiry),
+                daemon_budget: Arc::clone(&self.daemon_queue_budget),
+            },
+            "listener session driver is unavailable",
+        );
     }
 
     fn peer_fingerprint(&self, peer: &core::DeviceId) -> String {
@@ -3563,6 +3651,71 @@ impl Actor {
         });
     }
 
+    fn report_session_failure(
+        &self,
+        session_id: CoreSessionId,
+        generation: CoreGeneration,
+        detail: String,
+    ) {
+        let actor_tx = self.tx.clone();
+        tokio::spawn(async move {
+            let _ = actor_tx
+                .send(ActorMsg::Session(SessionMsg::NegotiationFailed {
+                    session_id,
+                    generation,
+                    detail,
+                }))
+                .await;
+        });
+    }
+
+    /// Deliver a critical session setup/control command without silently
+    /// dropping it when the bounded driver channel is full. A closed driver
+    /// channel reports a session failure back to the actor.
+    fn deliver_session_cmd(
+        &self,
+        session_id: CoreSessionId,
+        generation: CoreGeneration,
+        tx: mpsc::Sender<SessionCmd>,
+        command: SessionCmd,
+        detail: &'static str,
+    ) -> bool {
+        match tx.try_send(command) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(command)) => {
+                let actor_tx = self.tx.clone();
+                let detail = detail.to_owned();
+                tokio::spawn(async move {
+                    let sent = tokio::time::timeout(Duration::from_secs(5), tx.send(command))
+                        .await
+                        .is_ok_and(|result| result.is_ok());
+                    if !sent {
+                        let _ = actor_tx
+                            .send(ActorMsg::Session(SessionMsg::NegotiationFailed {
+                                session_id,
+                                generation,
+                                detail,
+                            }))
+                            .await;
+                    }
+                });
+                true
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.report_session_failure(session_id, generation, detail.to_owned());
+                false
+            }
+        }
+    }
+
+    fn purge_pending_discovery_device(&mut self, device: &core::DeviceId) {
+        for pending in self.pending_discoveries.values_mut() {
+            pending
+                .offers
+                .retain(|(_, offer_device), _| offer_device != device.as_str());
+        }
+    }
+
     fn send_cancel_notice(
         &self,
         device: &core::DeviceId,
@@ -3597,10 +3750,31 @@ impl Actor {
         for nonce in stale {
             self.remove_connector_prompt(&nonce);
         }
+        // Every job exit tears down any sessions/listener driver still bound
+        // to the job, so policy/authorization failures cannot leak a live
+        // session, driver task, TOTP response flag or ServiceActive identity.
+        let session_ids: Vec<CoreSessionId> = self
+            .sessions
+            .iter()
+            .filter(|(_, entry)| entry.daemon_job_id == daemon_job_id)
+            .map(|(session_id, _)| session_id.clone())
+            .collect();
+        for session_id in session_ids {
+            let _ = self.teardown_session(&session_id, true);
+        }
+        self.totp_connector_responded
+            .retain(|session_id| self.sessions.contains_key(session_id));
         if let Some(mut job) = self.jobs.remove(daemon_job_id) {
-            self.job_by_name.remove(&job.name);
+            if self.job_by_name.get(&job.name).map(String::as_str) == Some(daemon_job_id) {
+                self.job_by_name.remove(&job.name);
+            }
             if let Some(reply) = job.completion.take() {
                 let _ = reply.send(result);
+            }
+        }
+        if let Some(waiters) = self.job_stop_waiters.remove(daemon_job_id) {
+            for waiter in waiters {
+                let _ = waiter.send(());
             }
         }
     }
@@ -3692,7 +3866,14 @@ impl Actor {
             .collect();
         for request_id in expired {
             if let Some(pending) = self.pending_discoveries.remove(&request_id) {
-                let services = pending.offers.into_values().collect();
+                let services = {
+                    let auth = self.auth.lock().expect("auth mutex poisoned");
+                    pending
+                        .offers
+                        .into_values()
+                        .filter(|offer| auth.is_approved(&offer.device))
+                        .collect()
+                };
                 let _ = pending.reply.send(Ok(IpcResult::Discovered { services }));
             }
         }
@@ -3728,10 +3909,23 @@ impl Actor {
 
     fn handle_discover(
         &mut self,
+        connection_id: u64,
         service: Option<String>,
         timeout_ms: u64,
         reply: oneshot::Sender<Result<IpcResult, EngineError>>,
     ) {
+        if timeout_ms == 0 || timeout_ms > MAX_DISCOVERY_TIMEOUT_MS {
+            let _ = reply.send(Err(EngineError::InvalidRequest(format!(
+                "discovery timeout must be between 1 and {MAX_DISCOVERY_TIMEOUT_MS} ms"
+            ))));
+            return;
+        }
+        if self.pending_discoveries.len() >= MAX_PENDING_DISCOVERIES {
+            let _ = reply.send(Err(EngineError::Busy(
+                "too many pending discovery requests; retry".into(),
+            )));
+            return;
+        }
         if self.store_handle().is_some_and(|store| store.is_locked()) {
             let _ = reply.send(Err(EngineError::StoreLocked(
                 "profile store is locked; passphrase required".into(),
@@ -3787,6 +3981,7 @@ impl Actor {
         self.pending_discoveries.insert(
             request_id.as_str().to_owned(),
             PendingDiscovery {
+                connection_id,
                 offers: BTreeMap::new(),
                 reply,
                 deadline,
@@ -4324,15 +4519,17 @@ impl Actor {
                         .await;
                     return;
                 };
-                if cmd_tx
-                    .try_send(SessionCmd::ConnectorReady {
+                let sent = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    cmd_tx.send(SessionCmd::ConnectorReady {
                         auth: auth_capability,
                         listener,
                         config: session_config(),
                         daemon_budget: Arc::clone(&daemon_queue_budget),
-                    })
-                    .is_err()
-                {
+                    }),
+                )
+                .await;
+                if !sent.is_ok_and(|result| result.is_ok()) {
                     let _ = actor_tx
                         .send(ActorMsg::ConnectorPrepareFailed {
                             session_id,
@@ -4370,15 +4567,30 @@ impl Actor {
                 return;
             }
         };
-        if let Some(entry) = self.sessions.get(&session_id)
-            && let Some(tx) = &entry.cmd_tx
-        {
-            let _ = tx.try_send(SessionCmd::ConnectorReady {
-                auth: auth_capability,
-                listener,
-                config: session_config(),
-                daemon_budget: Arc::clone(&self.daemon_queue_budget),
-            });
+        let ready = self
+            .sessions
+            .get(&session_id)
+            .and_then(|entry| entry.cmd_tx.clone());
+        match ready {
+            Some(tx) => {
+                let _ = self.deliver_session_cmd(
+                    session_id,
+                    generation,
+                    tx,
+                    SessionCmd::ConnectorReady {
+                        auth: auth_capability,
+                        listener,
+                        config: session_config(),
+                        daemon_budget: Arc::clone(&self.daemon_queue_budget),
+                    },
+                    "connector session driver is unavailable",
+                );
+            }
+            None => self.report_session_failure(
+                session_id,
+                generation,
+                "connector session driver is unavailable".into(),
+            ),
         }
     }
 
@@ -4571,6 +4783,10 @@ impl Actor {
 
     fn inbound_offer(&mut self, message: &Message, peer: &core::VerifiedPeer) {
         let peer_device = peer.device_id().as_str();
+        if !peer.is_verified() || !peer.is_approved() {
+            log_inbound_protocol_drop(message, peer_device, "unverified_or_unapproved_peer");
+            return;
+        }
         let Some(service_proto) = &message.service else {
             log_inbound_protocol_drop(message, peer_device, "missing_service");
             return;
@@ -4781,6 +4997,10 @@ impl Actor {
 
     fn inbound_grant(&mut self, message: &Message, peer: &core::VerifiedPeer) {
         let peer_device = peer.device_id().as_str();
+        if !peer.is_verified() || !peer.is_approved() {
+            log_inbound_protocol_drop(message, peer_device, "unverified_or_unapproved_peer");
+            return;
+        }
         let Some(service_proto) = &message.service else {
             log_inbound_protocol_drop(message, peer_device, "missing_service");
             return;
@@ -4866,6 +5086,22 @@ impl Actor {
             log_inbound_protocol_drop(message, peer_device, "totp_input_not_required");
             return;
         }
+        let attempt_matches = self.attempts.values().any(|attempt| {
+            attempt.request_id == request_id
+                && attempt.service == service
+                && attempt.selected_device.as_ref() == Some(peer.device_id())
+        });
+        if !attempt_matches {
+            log_inbound_protocol_drop(message, peer_device, "unknown_or_mismatched_attempt");
+            return;
+        }
+        if self.sessions.contains_key(&session_id)
+            || self.machine.admission(&session_id).is_some()
+            || self.grant_params.contains_key(&session_id)
+        {
+            log_inbound_protocol_drop(message, peer_device, "duplicate_session_id");
+            return;
+        }
         self.grant_params.insert(
             session_id.clone(),
             GrantParams {
@@ -4880,12 +5116,16 @@ impl Actor {
                 service,
                 request_id,
                 generation,
-                session_id,
+                session_id: session_id.clone(),
                 peer: peer.clone(),
             }),
             None,
         );
-        log_inbound_protocol_outcome(message, peer_device, "dispatched_grant");
+        if self.grant_params.remove(&session_id).is_some() {
+            log_inbound_protocol_drop(message, peer_device, "grant_rejected_cleaned");
+        } else {
+            log_inbound_protocol_outcome(message, peer_device, "dispatched_grant");
+        }
     }
 
     fn extract_inbound_sdp(
@@ -5075,6 +5315,7 @@ impl Actor {
             log_inbound_protocol_drop(message, peer_device, "session_role_or_peer_mismatch");
             return;
         }
+        let generation = entry.generation;
         let Some(sdp) = self.extract_inbound_sdp(message, &session_id) else {
             log_inbound_protocol_drop(
                 message,
@@ -5083,26 +5324,28 @@ impl Actor {
             );
             return;
         };
-        match self
+        let cmd_tx = self
             .sessions
             .get(&session_id)
-            .and_then(|entry| entry.cmd_tx.as_ref())
-        {
-            Some(tx) => match tx.try_send(SessionCmd::RemoteAnswer {
-                sdp,
-                expected_fingerprint,
-            }) {
-                Ok(()) => {
+            .and_then(|entry| entry.cmd_tx.clone());
+        match cmd_tx {
+            Some(tx) => {
+                let delivered = self.deliver_session_cmd(
+                    session_id.clone(),
+                    generation,
+                    tx,
+                    SessionCmd::RemoteAnswer {
+                        sdp,
+                        expected_fingerprint,
+                    },
+                    "session driver closed while delivering remote RTC answer",
+                );
+                if delivered {
                     log_inbound_protocol_outcome(message, peer_device, "forwarded_remote_answer");
+                } else {
+                    log_inbound_protocol_drop(message, peer_device, "driver_channel_closed");
                 }
-                Err(_) => {
-                    log_inbound_protocol_drop(
-                        message,
-                        peer_device,
-                        "driver_channel_full_or_closed",
-                    );
-                }
-            },
+            }
             None => {
                 log_inbound_protocol_drop(message, peer_device, "no_active_session_driver");
             }
@@ -5304,11 +5547,14 @@ impl Actor {
                     return;
                 }
                 let operation = self.approval_gate.lock_raw().await;
-                if let Err(error) = self.approval_gate.ensure_available() {
-                    drop(operation);
-                    self.stop_admissions_for_approval_failure(&error);
-                    return;
-                }
+                let mut gate_error = None;
+                let gate_available = match self.approval_gate.ensure_available() {
+                    Ok(()) => true,
+                    Err(error) => {
+                        gate_error = Some(error);
+                        false
+                    }
+                };
                 let now = proto::now_ms();
                 let (approvals, audit, trust_update, outcome) = {
                     let mut auth = self.auth.lock().expect("auth mutex poisoned");
@@ -5331,42 +5577,55 @@ impl Actor {
                     revoked = outcome.revoked_devices.len(),
                     "applied Matrix trust change"
                 );
-                let store = self.store_handle();
                 let mut failure = None;
-                if let Err(error) =
-                    approval::persist_approvals(&self.approval_gate, store.as_deref(), &approvals)
-                {
-                    failure = Some(error);
-                }
-                if failure.is_none()
-                    && outcome.audit_changed
-                    && let Err(error) =
-                        approval::persist_audit(&self.approval_gate, store.as_deref(), &audit)
-                {
-                    failure = Some(error);
-                }
-                if failure.is_none()
-                    && let Some(trust) = &trust_update
-                    && let Err(error) =
-                        approval::persist_device_trust(&self.approval_gate, store.as_deref(), trust)
-                {
-                    failure = Some(error);
-                }
-                if failure.is_none()
-                    && let Err(error) = approval::sync_approvals(
+                if gate_available {
+                    let store = self.store_handle();
+                    if let Err(error) = approval::persist_approvals(
                         &self.approval_gate,
-                        &self.backend,
                         store.as_deref(),
                         &approvals,
-                    )
-                    .await
-                {
-                    failure = Some(error);
+                    ) {
+                        failure = Some(error);
+                    }
+                    if failure.is_none()
+                        && outcome.audit_changed
+                        && let Err(error) =
+                            approval::persist_audit(&self.approval_gate, store.as_deref(), &audit)
+                    {
+                        failure = Some(error);
+                    }
+                    if failure.is_none()
+                        && let Some(trust) = &trust_update
+                        && let Err(error) = approval::persist_device_trust(
+                            &self.approval_gate,
+                            store.as_deref(),
+                            trust,
+                        )
+                    {
+                        failure = Some(error);
+                    }
+                    if failure.is_none()
+                        && let Err(error) = approval::sync_approvals(
+                            &self.approval_gate,
+                            &self.backend,
+                            store.as_deref(),
+                            &approvals,
+                        )
+                        .await
+                    {
+                        failure = Some(error);
+                    }
                 }
                 drop(operation);
+                if let Some(error) = gate_error {
+                    self.stop_admissions_for_approval_failure(&error);
+                }
                 if let Some(error) = failure {
                     self.stop_admissions_for_approval_failure(&error);
                 }
+                // Revocation is fail-closed even when admissions were already
+                // stopped because the approval gate was poisoned: apply the
+                // in-memory trust reset and tear down matching peer state.
                 for device in outcome.revoked_devices {
                     if let Ok(core_device) = core::DeviceId::new(&device) {
                         self.apply_input(

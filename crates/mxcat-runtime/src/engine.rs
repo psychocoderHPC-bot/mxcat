@@ -1961,6 +1961,26 @@ impl EngineHandler for RuntimeEngine {
         })
     }
 
+    fn stop_job<'a>(&'a self, job_id: &'a str) -> EngineFuture<'a, ()> {
+        Box::pin(async move {
+            let tx = self.inner.actor_tx.lock().expect("actor tx mutex").clone();
+            let Some(tx) = tx else {
+                return;
+            };
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if tx
+                .send(actor::ActorMsg::StopJobWait {
+                    daemon_job_id: job_id.to_owned(),
+                    reply: reply_tx,
+                })
+                .await
+                .is_ok()
+            {
+                let _ = reply_rx.await;
+            }
+        })
+    }
+
     fn local_signaling_available(&self) -> bool {
         cfg!(feature = "local-signaling")
     }

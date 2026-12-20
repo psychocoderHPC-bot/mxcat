@@ -5686,3 +5686,634 @@ async fn concurrent_connects_to_two_listeners_keep_distinct_sessions() {
     let _ = listener2_handle.await.unwrap().unwrap();
     let _ = connector_handle.await.unwrap().unwrap();
 }
+
+fn sent_protocol_matching(
+    hub: &LoopbackHub,
+    sender: &str,
+    recipient: &str,
+    kind: mxcat_protocol::MessageKind,
+) -> Vec<mxcat_protocol::Message> {
+    hub.sent_protocol()
+        .into_iter()
+        .filter(|(from, to, message)| from == sender && to == recipient && message.kind == kind)
+        .map(|(_, _, message)| message)
+        .collect()
+}
+
+async fn wait_for_sent_protocol(
+    hub: &LoopbackHub,
+    sender: &str,
+    recipient: &str,
+    kind: mxcat_protocol::MessageKind,
+) -> mxcat_protocol::Message {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(message) = sent_protocol_matching(hub, sender, recipient, kind)
+            .into_iter()
+            .next()
+        {
+            return message;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {kind:?} from {sender} to {recipient}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn duplicate_reserve_before_rtc_offer_reuses_admission_and_grant_session() {
+    let setup = PairSetup::new(true).await;
+    let mut listener_client = setup.listener_client().await;
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = target_listener.local_addr().unwrap().port();
+    start_listen(&mut listener_client, target_port, 100, 500).await;
+    let _ = wait_for_job_state(&mut listener_client, "listening").await;
+
+    let service = mxcat_core::ServiceName::new("foo").unwrap();
+    let hex = mxcat_runtime::engine::proto::random_hex_16().unwrap();
+    let request_id = mxcat_core::RequestId::new(&hex).unwrap();
+    let discover = mxcat_runtime::engine::proto::message_discover(
+        "LISTENER1",
+        Some(&service),
+        &request_id,
+        mxcat_runtime::engine::proto::now_ms(),
+    )
+    .unwrap();
+    setup
+        .hub
+        .inject_protocol("CONNECTOR1", "LISTENER1", true, true, discover);
+    let offer = wait_for_sent_protocol(
+        &setup.hub,
+        "LISTENER1",
+        "CONNECTOR1",
+        mxcat_protocol::MessageKind::Offer,
+    )
+    .await;
+    let generation = mxcat_runtime::engine::proto::instance_generation(
+        offer.instance.as_ref().expect("offer instance"),
+    )
+    .unwrap();
+    let reserve = mxcat_runtime::engine::proto::message_reserve(
+        "LISTENER1",
+        &service,
+        &request_id,
+        generation,
+        mxcat_runtime::engine::proto::now_ms(),
+    )
+    .unwrap();
+    setup
+        .hub
+        .inject_protocol("CONNECTOR1", "LISTENER1", true, true, reserve.clone());
+    setup
+        .hub
+        .inject_protocol("CONNECTOR1", "LISTENER1", true, true, reserve);
+
+    wait_until(Duration::from_secs(3), || async {
+        sent_protocol_matching(
+            &setup.hub,
+            "LISTENER1",
+            "CONNECTOR1",
+            mxcat_protocol::MessageKind::Grant,
+        )
+        .len()
+            >= 2
+    })
+    .await;
+    let grants = sent_protocol_matching(
+        &setup.hub,
+        "LISTENER1",
+        "CONNECTOR1",
+        mxcat_protocol::MessageKind::Grant,
+    );
+    assert_eq!(grants.len(), 2);
+    assert_eq!(grants[0].session, grants[1].session);
+    assert!(grants[0].session.is_some());
+
+    stop_named_job(&mut listener_client).await;
+    drop(target_listener);
+    setup.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn duplicate_reserve_after_rtc_offer_preserves_live_session_driver() {
+    let setup = PairSetup::new(true).await;
+    let mut listener_client = setup.listener_client().await;
+    let mut connector_client = setup.connector_client().await;
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let target_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = target_listener.accept().await else {
+                break;
+            };
+            let mut buffer = [0u8; 256];
+            while let Ok(count) = stream.read(&mut buffer).await {
+                if count == 0 {
+                    break;
+                }
+                if stream.write_all(&buffer[..count]).await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    start_listen(&mut listener_client, target_addr.port(), 100, 500).await;
+    let _ = wait_for_job_state(&mut listener_client, "listening").await;
+    let bind_port = free_loopback_port().await;
+    let request = connect_request("foo", &format!("127.0.0.1:{bind_port}"), 5_000, 2_000);
+    let connect_job = match connector_client
+        .call(IpcRequest::Connect { job: request })
+        .await
+        .unwrap()
+    {
+        IpcResult::JobAccepted { job, .. } => job,
+        other => panic!("expected JobAccepted, got {other:?}"),
+    };
+    let reserve = wait_for_sent_protocol(
+        &setup.hub,
+        "CONNECTOR1",
+        "LISTENER1",
+        mxcat_protocol::MessageKind::Reserve,
+    )
+    .await;
+    // The offer event is already queued on the listener actor before this
+    // record is observable, so the duplicate RESERVE runs after RTC offer
+    // processing attached the listener session driver.
+    let _offer = wait_for_sent_protocol(
+        &setup.hub,
+        "CONNECTOR1",
+        "LISTENER1",
+        mxcat_protocol::MessageKind::RtcOffer,
+    )
+    .await;
+    setup
+        .hub
+        .inject_protocol("CONNECTOR1", "LISTENER1", true, true, reserve);
+    let outcome =
+        wait_for_connect_attempt(&mut connector_client, &connect_job, Duration::from_secs(30))
+            .await;
+    let local = match outcome {
+        ConnectAttemptOutcome::Ready {
+            local, peer, path, ..
+        } => {
+            assert_eq!(peer.as_deref(), Some("LISTENER1"));
+            assert_eq!(path.as_deref(), Some("direct"));
+            local.expect("local bind")
+        }
+        ConnectAttemptOutcome::Ended { job, status, error } => {
+            panic!("connect job {job} ended with {status}: {error:?}")
+        }
+    };
+    let addr: std::net::SocketAddr = local.parse().expect("local addr");
+    assert_eq!(
+        tcp_roundtrip(addr, b"after-dup".to_vec()).await,
+        b"after-dup"
+    );
+    stop_named_job(&mut connector_client).await;
+    stop_named_job(&mut listener_client).await;
+    target_task.abort();
+    setup.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unverified_and_unapproved_grants_do_not_hijack_pending_attempt() {
+    let setup = PairSetup::new(true).await;
+    let mut listener_client = setup.listener_client().await;
+    let mut connector_client = setup.connector_client().await;
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    start_listen(&mut listener_client, target_addr.port(), 100, 500).await;
+    let _ = wait_for_job_state(&mut listener_client, "listening").await;
+    setup.hub.drop_protocol_once("LISTENER1", "grant");
+    let bind_port = free_loopback_port().await;
+    let request = connect_request("foo", &format!("127.0.0.1:{bind_port}"), 5_000, 2_000);
+    let connect_job = match connector_client
+        .call(IpcRequest::Connect { job: request })
+        .await
+        .unwrap()
+    {
+        IpcResult::JobAccepted { job, .. } => job,
+        other => panic!("expected JobAccepted, got {other:?}"),
+    };
+    // Wait for the connector attempt to reserve, then keep the listener's
+    // grant dropped while injecting invalid GRANT messages into the connector.
+    let reserve = wait_for_sent_protocol(
+        &setup.hub,
+        "CONNECTOR1",
+        "LISTENER1",
+        mxcat_protocol::MessageKind::Reserve,
+    )
+    .await;
+    let service = mxcat_core::ServiceName::new("foo").unwrap();
+    let request_id = mxcat_runtime::engine::proto::core_request_id(
+        reserve.request_id.as_ref().expect("reserve request_id"),
+    )
+    .unwrap();
+    let generation = mxcat_runtime::engine::proto::instance_generation(
+        reserve.instance.as_ref().expect("reserve instance"),
+    )
+    .unwrap();
+    let make_grant = |session_byte: u8, grant_generation: mxcat_core::Generation| {
+        let session_id = mxcat_core::SessionId::from_bytes([session_byte; 16]);
+        mxcat_runtime::engine::proto::message_grant(
+            "CONNECTOR1",
+            &service,
+            &request_id,
+            grant_generation,
+            &session_id,
+            &mxcat_core::AuthorizationMethod::DeviceV1,
+            mxcat_core::DurationMs::from_millis(30_000),
+            mxcat_core::DurationMs::from_millis(20_000),
+            mxcat_core::DurationMs::from_millis(120_000),
+            mxcat_runtime::engine::proto::now_ms(),
+        )
+        .unwrap()
+    };
+    let unverified = make_grant(0x11, generation);
+    let unapproved = make_grant(0x22, generation);
+    let wrong_generation = make_grant(
+        0x33,
+        mxcat_core::Generation::new(generation.get().saturating_add(1)).unwrap(),
+    );
+    setup
+        .hub
+        .inject_protocol("LISTENER1", "CONNECTOR1", false, true, unverified);
+    setup
+        .hub
+        .inject_protocol("LISTENER1", "CONNECTOR1", true, false, unapproved);
+    setup
+        .hub
+        .inject_protocol("LISTENER1", "CONNECTOR1", true, true, wrong_generation);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let jobs = status_jobs(&mut connector_client).await;
+    assert!(
+        jobs.iter()
+            .any(|job| job.job == connect_job && job.state != "active"),
+        "invalid grants must not establish the connector session: {jobs:?}"
+    );
+
+    // The existing admission re-emits its grant; the real handshake succeeds.
+    setup
+        .hub
+        .inject_protocol("CONNECTOR1", "LISTENER1", true, true, reserve);
+    let outcome =
+        wait_for_connect_attempt(&mut connector_client, &connect_job, Duration::from_secs(30))
+            .await;
+    match outcome {
+        ConnectAttemptOutcome::Ready { peer, .. } => {
+            assert_eq!(peer.as_deref(), Some("LISTENER1"))
+        }
+        ConnectAttemptOutcome::Ended { job, status, error } => {
+            panic!("connect job {job} ended with {status}: {error:?}")
+        }
+    }
+    stop_named_job(&mut connector_client).await;
+    stop_named_job(&mut listener_client).await;
+    drop(target_listener);
+    setup.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unverified_and_unapproved_offers_are_filtered_from_discovery() {
+    let setup = PairSetup::new(true).await;
+    let mut listener_client = setup.listener_client().await;
+    let mut connector_client = setup.connector_client().await;
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    start_listen(&mut listener_client, target_addr.port(), 100, 500).await;
+    let _ = wait_for_job_state(&mut listener_client, "listening").await;
+
+    setup.hub.set_verified("LISTENER1", false);
+    let unverified = connector_client
+        .call(IpcRequest::Discover {
+            name: Some("foo".into()),
+            discovery_timeout_ms: Some(300),
+        })
+        .await
+        .unwrap();
+    match unverified {
+        IpcResult::Discovered { services } => {
+            assert!(
+                services.is_empty(),
+                "unverified listener offer must be filtered: {services:?}"
+            );
+        }
+        other => panic!("expected Discovered, got {other:?}"),
+    }
+    setup.hub.set_verified("LISTENER1", true);
+    setup.hub.set_inbound_approval("LISTENER1", false);
+    let unapproved = connector_client
+        .call(IpcRequest::Discover {
+            name: Some("foo".into()),
+            discovery_timeout_ms: Some(300),
+        })
+        .await
+        .unwrap();
+    match unapproved {
+        IpcResult::Discovered { services } => {
+            assert!(
+                services.is_empty(),
+                "unapproved listener offer must be filtered: {services:?}"
+            );
+        }
+        other => panic!("expected Discovered, got {other:?}"),
+    }
+    stop_named_job(&mut listener_client).await;
+    drop(target_listener);
+    setup.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn discovery_revocation_purges_pending_offers() {
+    let setup = PairSetup::new(true).await;
+    let mut listener_client = setup.listener_client().await;
+    let mut connector_client = setup.connector_client().await;
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    start_listen(&mut listener_client, target_addr.port(), 100, 500).await;
+    let _ = wait_for_job_state(&mut listener_client, "listening").await;
+
+    let call = connector_client.call(IpcRequest::Discover {
+        name: Some("foo".into()),
+        discovery_timeout_ms: Some(1_200),
+    });
+    let revoke = async {
+        let _offer = wait_for_sent_protocol(
+            &setup.hub,
+            "LISTENER1",
+            "CONNECTOR1",
+            mxcat_protocol::MessageKind::Offer,
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        setup.hub.deliver_sync_control(
+            "CONNECTOR1",
+            mxcat_runtime::SyncControl::TrustChanged {
+                revoked_devices: vec!["LISTENER1".into()],
+                changed_devices: Vec::new(),
+            },
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    };
+    let (result, ()) = tokio::join!(call, revoke);
+    match result.expect("discover call") {
+        IpcResult::Discovered { services } => {
+            assert!(
+                services.is_empty(),
+                "revoked peer's pending offer must be purged: {services:?}"
+            );
+        }
+        other => panic!("expected Discovered, got {other:?}"),
+    }
+    stop_named_job(&mut listener_client).await;
+    drop(target_listener);
+    setup.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn discover_rejects_huge_timeout_and_caps_pending_with_disconnect_cleanup() {
+    let setup = PairSetup::new(true).await;
+    let mut connector_client = setup.connector_client().await;
+    for timeout in [u64::MAX, mxcat_runtime::ipc::MAX_DISCOVERY_TIMEOUT_MS + 1] {
+        let error = connector_client
+            .call(IpcRequest::Discover {
+                name: Some("foo".into()),
+                discovery_timeout_ms: Some(timeout),
+            })
+            .await
+            .expect_err("huge discovery timeout must be rejected");
+        assert_eq!(error.code, "INVALID_REQUEST");
+    }
+
+    let mut pending = Vec::new();
+    for _ in 0..mxcat_runtime::ipc::MAX_PENDING_DISCOVERIES {
+        let paths = setup.connector_paths.clone();
+        pending.push(tokio::spawn(async move {
+            let mut client = ready_client(&paths).await;
+            client
+                .call(IpcRequest::Discover {
+                    name: Some("foo".into()),
+                    discovery_timeout_ms: Some(5_000),
+                })
+                .await
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut overflow_client = setup.connector_client().await;
+    let overflow = overflow_client
+        .call(IpcRequest::Discover {
+            name: Some("foo".into()),
+            discovery_timeout_ms: Some(100),
+        })
+        .await
+        .expect_err("pending discovery cap must reject overflow");
+    assert_eq!(overflow.code, "BUSY");
+
+    // Abort one queued caller: its connection close must release its pending
+    // discovery slot instead of leaving it until the long deadline.
+    pending[0].abort();
+    let _ = pending.remove(0).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let accepted = loop {
+        match overflow_client
+            .call(IpcRequest::Discover {
+                name: Some("foo".into()),
+                discovery_timeout_ms: Some(50),
+            })
+            .await
+        {
+            Ok(result) => break result,
+            Err(error) if error.code == "BUSY" && tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(error) => panic!("discovery after disconnect cleanup failed: {error:?}"),
+        }
+    };
+    assert!(matches!(accepted, IpcResult::Discovered { .. }));
+    for handle in pending {
+        handle.abort();
+    }
+    drop(overflow_client);
+    drop(connector_client);
+    setup.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_waits_for_actor_teardown_allowing_immediate_same_name_reuse() {
+    let setup = PairSetup::new(true).await;
+    let mut listener_client = setup.listener_client().await;
+    let mut connector_client = setup.connector_client().await;
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let first_listener = start_listen(&mut listener_client, target_addr.port(), 100, 500).await;
+    let _ = wait_for_job_state(&mut listener_client, "listening").await;
+    stop_named_job(&mut listener_client).await;
+
+    let second_listener = start_listen(&mut listener_client, target_addr.port(), 100, 500).await;
+    assert_ne!(first_listener, second_listener);
+    let _ = wait_for_job_state(&mut listener_client, "listening").await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let jobs = status_jobs(&mut listener_client).await;
+    assert!(
+        jobs.iter()
+            .any(|job| job.job == second_listener && job.state == "listening"),
+        "stale cancellation must not affect the reused listener job: {jobs:?}"
+    );
+
+    let (first_connect, _, _, _) = connect_ready(&mut connector_client, 1_000).await;
+    stop_named_job(&mut connector_client).await;
+    let (second_connect, local, peer, path) = connect_ready(&mut connector_client, 1_000).await;
+    assert_ne!(first_connect, second_connect);
+    assert_eq!(peer.as_deref(), Some("LISTENER1"));
+    assert_eq!(path.as_deref(), Some("direct"));
+    assert!(local.is_some());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let jobs = status_jobs(&mut connector_client).await;
+    assert!(
+        jobs.iter()
+            .any(|job| job.job == second_connect && job.state == "active"),
+        "stale cancellation must not affect the reused connector job: {jobs:?}"
+    );
+    stop_named_job(&mut connector_client).await;
+    stop_named_job(&mut listener_client).await;
+    drop(target_listener);
+    setup.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn poisoned_approval_gate_still_revokes_active_session_on_trust_change() {
+    let env = EngineEnv::new("poison-revoke");
+    let hub = LoopbackHub::new();
+    let user = "@alice:example.org";
+    let listener_key = "curve-key-LISTENER1";
+    let connector_key = "curve-key-CONNECTOR1";
+    hub.add_device(user, "LISTENER1", listener_key, Some("work"), true);
+    hub.add_device(user, "CONNECTOR1", connector_key, Some("home"), true);
+    let connector_fp = key_fingerprint(connector_key);
+    let listener_fp = key_fingerprint(listener_key);
+    let listener_paths = env.paths("listener");
+    let connector_paths = env.paths("connector");
+    let listener_inner = env.store(&listener_paths);
+    listener_inner
+        .save_credentials(&credentials_for(user, "LISTENER1"))
+        .unwrap();
+    listener_inner
+        .save_approvals(&approvals_for(&[("CONNECTOR1", &connector_fp)]))
+        .unwrap();
+    let connector_store = env.store(&connector_paths);
+    connector_store
+        .save_credentials(&credentials_for(user, "CONNECTOR1"))
+        .unwrap();
+    connector_store
+        .save_approvals(&approvals_for(&[("LISTENER1", &listener_fp)]))
+        .unwrap();
+    let controlled = ControlledStore::new(listener_inner.clone());
+    let listener_engine = Arc::new(RuntimeEngine::with_backends(
+        LoopbackBackend::new(
+            hub.clone(),
+            loopback_identity(user, "LISTENER1", listener_key),
+        ),
+        LoopbackRtcBackend::new(hub.clone(), "LISTENER1"),
+    ));
+    let connector_engine = Arc::new(RuntimeEngine::with_backends(
+        LoopbackBackend::new(
+            hub.clone(),
+            loopback_identity(user, "CONNECTOR1", connector_key),
+        ),
+        LoopbackRtcBackend::new(hub.clone(), "CONNECTOR1"),
+    ));
+    let listener_cancel = CancellationToken::new();
+    let connector_cancel = CancellationToken::new();
+    let listener_handle = spawn_engine_daemon(
+        DaemonConfig::new(listener_paths.clone()).unwrap(),
+        listener_engine,
+        controlled.clone(),
+        listener_cancel.clone(),
+    )
+    .await;
+    let connector_handle = spawn_engine_daemon(
+        DaemonConfig::new(connector_paths.clone()).unwrap(),
+        connector_engine,
+        connector_store,
+        connector_cancel.clone(),
+    )
+    .await;
+    let mut listener_client = ready_client(&listener_paths).await;
+    let mut connector_client = ready_client(&connector_paths).await;
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let target_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = target_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buffer = [0u8; 1024];
+                while let Ok(count) = stream.read(&mut buffer).await {
+                    if count == 0 {
+                        break;
+                    }
+                    if stream.write_all(&buffer[..count]).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    let (connect_job, local_addr) = establish_session(
+        &mut listener_client,
+        &mut connector_client,
+        target_addr.port(),
+        100,
+        500,
+    )
+    .await;
+    let mut app = tokio::net::TcpStream::connect(local_addr).await.unwrap();
+    app.write_all(b"held").await.unwrap();
+    let mut echo = [0u8; 4];
+    app.read_exact(&mut echo).await.unwrap();
+    assert_eq!(&echo, b"held");
+
+    controlled.set_fail_approval_save(true);
+    let trust_error = listener_client
+        .call(IpcRequest::Trust {
+            device: "CONNECTOR1".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(trust_error.code, "STORAGE_FAILURE");
+    wait_until(Duration::from_secs(3), || async {
+        listener_inner
+            .approval_poison_reason()
+            .is_ok_and(|reason| reason.is_some())
+    })
+    .await;
+    hub.deliver_sync_control(
+        "LISTENER1",
+        mxcat_runtime::SyncControl::TrustChanged {
+            revoked_devices: vec!["CONNECTOR1".into()],
+            changed_devices: Vec::new(),
+        },
+    );
+    let mut trailing = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), app.read_to_end(&mut trailing))
+        .await
+        .expect("poisoned trust change must still tear down local socket")
+        .unwrap();
+    assert!(trailing.is_empty());
+    let _ = wait_for_job_ended(&mut connector_client, &connect_job, Duration::from_secs(3))
+        .await
+        .expect("poisoned trust change must still end connector job");
+    stop_named_job(&mut listener_client).await;
+    target_task.abort();
+    drop(listener_client);
+    drop(connector_client);
+    listener_cancel.cancel();
+    connector_cancel.cancel();
+    let _ = listener_handle.await.unwrap().unwrap();
+    let _ = connector_handle.await.unwrap().unwrap();
+    let _ = env;
+}
