@@ -50,7 +50,7 @@ pub use enrollment::{DEFAULT_ISSUER, OtpAuthUri};
 pub use error::{PolicyError, RateDenied, TotpError, VaultError};
 pub use keyring::{
     KEYRING_ACCOUNT, KEYRING_SERVICE, KeyringStatus, KeyringVault, VaultBackend, VaultKeyStore,
-    keyring_status, select_backend_with, select_vault_backend,
+    keyring_status, scoped_keyring_identity, select_backend_with, select_vault_backend,
 };
 pub use policy::{
     CHALLENGE_DEADLINE_MS, CHALLENGE_ID_BYTES, CasOutcome, Cooldown,

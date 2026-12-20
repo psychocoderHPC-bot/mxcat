@@ -58,6 +58,18 @@ impl TestEnv {
         service.unlock(TEST_PASSPHRASE).expect("unlock");
         service
     }
+
+    fn profile_paths(&self, profile: &str) -> ProfilePaths {
+        let mut paths = self.paths.clone();
+        paths.profile = profile.to_owned();
+        paths.profile_state_dir = paths.state_root.join(profile);
+        paths.runtime_dir = paths.runtime_root.join(profile);
+        paths.socket_path = paths.runtime_dir.join("daemon.sock");
+        paths.lock_path = paths.runtime_dir.join("daemon.lock");
+        fs::create_dir_all(&paths.profile_state_dir).expect("profile dir");
+        set_mode(&paths.profile_state_dir, 0o700);
+        paths
+    }
 }
 
 impl Drop for TestEnv {
@@ -1192,6 +1204,7 @@ struct FakeKeyringState {
 
 struct FakeKeyringBackend {
     state: std::sync::Mutex<FakeKeyringState>,
+    load_barrier: std::sync::Mutex<Option<Arc<std::sync::Barrier>>>,
 }
 
 impl FakeKeyringBackend {
@@ -1201,8 +1214,16 @@ impl FakeKeyringBackend {
                 available,
                 entries: std::collections::BTreeMap::new(),
             }),
+            load_barrier: std::sync::Mutex::new(None),
         })
     }
+
+    fn new_with_load_barrier(available: bool, parties: usize) -> Arc<Self> {
+        let backend = Self::new(available);
+        *backend.load_barrier.lock().unwrap() = Some(Arc::new(std::sync::Barrier::new(parties)));
+        backend
+    }
+
     fn set_available(&self, available: bool) {
         self.state.lock().unwrap().available = available;
     }
@@ -1218,13 +1239,20 @@ impl mxcat_totp::VaultKeyStore for FakeKeyringBackend {
         service: &str,
         account: &str,
     ) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, mxcat_totp::VaultError> {
-        Ok(self
+        let loaded = self
             .state
             .lock()
             .unwrap()
             .entries
             .get(&(service.to_string(), account.to_string()))
-            .map(|bytes| zeroize::Zeroizing::new(bytes.clone())))
+            .map(|bytes| zeroize::Zeroizing::new(bytes.clone()));
+        if loaded.is_none() {
+            let barrier = self.load_barrier.lock().unwrap().clone();
+            if let Some(barrier) = barrier {
+                barrier.wait();
+            }
+        }
+        Ok(loaded)
     }
 
     fn store_key(
@@ -1260,20 +1288,20 @@ impl super::KeyringBackend for FakeKeyringBackend {
         }
     }
 
-    fn open_or_create(&self) -> Result<mxcat_totp::KeyringVault, mxcat_totp::VaultError> {
-        mxcat_totp::KeyringVault::open_or_create_with(
-            self,
-            mxcat_totp::KEYRING_SERVICE,
-            mxcat_totp::KEYRING_ACCOUNT,
-        )
+    fn open_or_create(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> Result<mxcat_totp::KeyringVault, mxcat_totp::VaultError> {
+        mxcat_totp::KeyringVault::open_or_create_with(self, service, account)
     }
 
-    fn open_existing(&self) -> Result<mxcat_totp::KeyringVault, mxcat_totp::VaultError> {
-        mxcat_totp::KeyringVault::open_existing_with(
-            self,
-            mxcat_totp::KEYRING_SERVICE,
-            mxcat_totp::KEYRING_ACCOUNT,
-        )
+    fn open_existing(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> Result<mxcat_totp::KeyringVault, mxcat_totp::VaultError> {
+        mxcat_totp::KeyringVault::open_existing_with(self, service, account)
     }
 }
 
@@ -1911,7 +1939,7 @@ fn persistence_failed_rotate_confirm_preserves_old_generation() {
     );
     set_mode(&root, 0o700);
     assert_eq!(result.unwrap_err(), TotpRuntimeError::Storage);
-    assert_eq!(service.pending_count(), 1);
+    assert_eq!(service.pending_count(), 0);
     assert_eq!(
         service.verify_and_consume(
             "work",
@@ -2001,7 +2029,7 @@ fn anchor_write_failed_rotate_confirm_rolls_back_and_preserves_old_generation() 
     set_mode(&anchor_dir, 0o700);
     assert_eq!(result.unwrap_err(), TotpRuntimeError::Storage);
     assert_eq!(fs::read(&anchor_path).expect("anchor after"), anchor_bytes);
-    assert_eq!(service.pending_count(), 1);
+    assert_eq!(service.pending_count(), 0);
     assert_eq!(
         service.verify_and_consume(
             "work",
@@ -2795,4 +2823,223 @@ fn rate_state_saturation_fails_closed() {
             .expect("rate len after"),
         super::MAX_RATE_ENTRIES
     );
+}
+
+#[test]
+fn concurrent_two_profile_keyring_unlocks_use_distinct_keys_and_reopen() {
+    let env = TestEnv::new("keyring-two-profiles");
+    let paths_a = env.profile_paths("alpha");
+    let paths_b = env.profile_paths("beta");
+    let now = 1_700_000_010u64;
+    let backend = FakeKeyringBackend::new_with_load_barrier(true, 2);
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let mut handles = Vec::new();
+    for (paths, conn) in [(paths_a.clone(), 1u64), (paths_b.clone(), 2u64)] {
+        let backend = backend.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            let service = TotpService::new_with_backend(paths, backend);
+            barrier.wait();
+            service
+                .unlock("unused-profile-passphrase")
+                .expect("first keyring unlock");
+            confirm_new_profile(&service, "work", now, conn)
+        }));
+    }
+    let seeds: Vec<[u8; 20]> = handles
+        .into_iter()
+        .map(|handle| handle.join().expect("join"))
+        .collect();
+    assert_ne!(seeds[0], seeds[1]);
+    let key_values: Vec<Vec<u8>> = {
+        let state = backend.state.lock().unwrap();
+        assert_eq!(
+            state.entries.len(),
+            2,
+            "each profile must have a distinct keyring entry"
+        );
+        state.entries.values().cloned().collect()
+    };
+    assert_ne!(
+        key_values[0], key_values[1],
+        "profiles must not share a key"
+    );
+    for (paths, seed, conn) in [(paths_a, seeds[0], 1u64), (paths_b, seeds[1], 2u64)] {
+        let reopened = TotpService::new_with_backend(paths, backend.clone());
+        reopened
+            .unlock("unused-profile-passphrase")
+            .unwrap_or_else(|error| panic!("reopen profile {conn}: {error:?}"));
+        reopened
+            .verify_local(
+                "work",
+                &SecretText::new(code_for(seed, now + 30)),
+                now + 30,
+                60,
+                0,
+            )
+            .unwrap_or_else(|error| panic!("decrypt profile {conn}: {error:?}"));
+    }
+}
+
+#[test]
+fn concurrent_rotate_confirm_consumes_pending_seed_exactly_once() {
+    let env = TestEnv::new("rotate-concurrent");
+    let service = Arc::new(env.service());
+    let now = 1_700_000_010u64;
+    let old_seed = confirm_new_profile(&service, "work", now, 4);
+    let service_name = ServiceName::new("opencode").expect("service");
+    service
+        .resolve_listener(&service_name, Some("work"), None, 0)
+        .expect("bind");
+    let good = SecretText::new(TEST_PASSPHRASE);
+    let started = service
+        .rotate_begin(
+            "work",
+            None,
+            None,
+            None,
+            true,
+            true,
+            Some(&good),
+            4,
+            1,
+            now,
+            0,
+        )
+        .expect("rotate begin");
+    let new_seed = pending_seed(&service, &started.enrollment_id);
+    let code = SecretText::new(code_for(new_seed, now + 30));
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let service = Arc::clone(&service);
+        let barrier = Arc::clone(&barrier);
+        let enrollment_id = started.enrollment_id.clone();
+        let nonce = started.nonce.clone();
+        let code = code.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            service.rotate_confirm(&enrollment_id, &nonce, 4, &code, now + 30, 0)
+        }));
+    }
+    let results: Vec<Result<TotpRotateOutcome, TotpRuntimeError>> = handles
+        .into_iter()
+        .map(|handle| handle.join().expect("join"))
+        .collect();
+    assert_eq!(
+        results.iter().filter(|result| result.is_ok()).count(),
+        1,
+        "exactly one concurrent rotate confirm succeeds: {results:?}"
+    );
+    assert_eq!(
+        results
+            .iter()
+            .filter(|result| matches!(result, Err(TotpRuntimeError::EnrollmentFailed)))
+            .count(),
+        1
+    );
+    assert_eq!(service.pending_count(), 0);
+    let listing = service.list(&ServicePolicyState::empty(), 0);
+    assert_eq!(listing.profiles.len(), 1);
+    assert_eq!(listing.profiles[0].generation, 2);
+    assert_eq!(
+        service.verify_and_consume(
+            "work",
+            1,
+            "PEER1",
+            &code_for(old_seed, now + 60),
+            now + 60,
+            now + 60,
+            0,
+        ),
+        FactorVerification::Unavailable
+    );
+    assert!(matches!(
+        service.verify_and_consume(
+            "work",
+            2,
+            "PEER1",
+            &code_for(new_seed, now + 60),
+            now + 60,
+            now + 60,
+            0,
+        ),
+        FactorVerification::Approved { .. }
+    ));
+}
+
+#[test]
+fn concurrent_failed_and_successful_binding_keep_committed_marker() {
+    let env = TestEnv::new("bind-marker-race");
+    let now = 1_700_000_010u64;
+    let setup = env.service();
+    confirm_new_profile(&setup, "work", now, 1);
+    drop(setup);
+    let paths = env.paths.clone();
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let iterations = 16u64;
+    let fail_paths = paths.clone();
+    let fail_barrier = Arc::clone(&barrier);
+    let fail_thread = std::thread::spawn(move || {
+        let service = TotpService::new(fail_paths);
+        service
+            .unlock(TEST_PASSPHRASE)
+            .expect("unlock failing writer");
+        for index in 0..iterations {
+            let name = ServiceName::new(&format!("fail-{index}")).expect("service");
+            fail_barrier.wait();
+            assert_eq!(
+                service
+                    .resolve_listener(&name, Some("missing"), None, 0)
+                    .unwrap_err(),
+                TotpRuntimeError::NotFound
+            );
+        }
+    });
+    let ok_paths = paths.clone();
+    let ok_barrier = Arc::clone(&barrier);
+    let ok_thread = std::thread::spawn(move || {
+        let service = TotpService::new(ok_paths);
+        service
+            .unlock(TEST_PASSPHRASE)
+            .expect("unlock successful writer");
+        for index in 0..iterations {
+            let name = ServiceName::new(&format!("ok-{index}")).expect("service");
+            ok_barrier.wait();
+            match service
+                .resolve_listener(&name, Some("work"), None, 0)
+                .expect("bind")
+            {
+                ListenerTotpResolution::Create(_, _) => {}
+                other => panic!("unexpected resolution: {other:?}"),
+            }
+        }
+    });
+    fail_thread.join().expect("fail thread");
+    ok_thread.join().expect("ok thread");
+    let anchor_path = paths
+        .config_path
+        .parent()
+        .expect("config parent")
+        .join(ANCHOR_DIR)
+        .join(format!("{}.anchor", paths.profile));
+    let marker = load_binding_marker(&anchor_path)
+        .expect("marker")
+        .expect("marker exists");
+    let mut expected: Vec<String> = (0..iterations).map(|index| format!("ok-{index}")).collect();
+    expected.sort();
+    assert_eq!(
+        marker.services, expected,
+        "marker matches committed bindings"
+    );
+    let service = TotpService::new(paths);
+    service.unlock(TEST_PASSPHRASE).expect("unlock reader");
+    let listing = service.list(&ServicePolicyState::empty(), 0);
+    let mut committed: Vec<String> = listing
+        .bindings
+        .iter()
+        .map(|binding| binding.service.clone())
+        .collect();
+    committed.sort();
+    assert_eq!(committed, expected);
 }

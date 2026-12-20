@@ -627,6 +627,11 @@ pub struct EngineInner {
     /// Serializes binding/policy/lifecycle changes (bind, unbind, implicit
     /// listener binding, listener start, Lock cleanup) so an active service
     /// cannot be rebound or unbound while a listener is starting or running.
+    /// Lock order: lifecycle_lock -> credential_lock -> totp_policy_lock ->
+    /// store/TOTP inner locks; session_restore_lock -> credential_lock ->
+    /// approval_gate. Unlock key-store changes take credential_lock (not
+    /// lifecycle_lock) and its restore section takes session_restore_lock ->
+    /// credential_lock; never acquire these locks in reverse.
     pub(crate) lifecycle_lock: tokio::sync::Mutex<()>,
     /// Active local listener/connector job names registered under the
     /// lifecycle lock so bind/unbind active checks include local jobs.

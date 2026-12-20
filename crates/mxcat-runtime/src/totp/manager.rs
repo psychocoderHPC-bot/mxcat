@@ -59,8 +59,16 @@ impl fmt::Debug for TotpService {
 
 trait KeyringBackend: Send + Sync {
     fn selected(&self) -> VaultBackend;
-    fn open_or_create(&self) -> Result<mxcat_totp::KeyringVault, VaultError>;
-    fn open_existing(&self) -> Result<mxcat_totp::KeyringVault, VaultError>;
+    fn open_or_create(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> Result<mxcat_totp::KeyringVault, VaultError>;
+    fn open_existing(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> Result<mxcat_totp::KeyringVault, VaultError>;
 }
 
 struct SystemKeyringBackend;
@@ -70,18 +78,28 @@ impl KeyringBackend for SystemKeyringBackend {
         mxcat_totp::select_vault_backend()
     }
 
-    fn open_or_create(&self) -> Result<mxcat_totp::KeyringVault, VaultError> {
-        mxcat_totp::KeyringVault::open_or_create()
+    fn open_or_create(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> Result<mxcat_totp::KeyringVault, VaultError> {
+        mxcat_totp::KeyringVault::open_or_create_scoped(service, account)
     }
 
-    fn open_existing(&self) -> Result<mxcat_totp::KeyringVault, VaultError> {
-        mxcat_totp::KeyringVault::open_existing()
+    fn open_existing(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> Result<mxcat_totp::KeyringVault, VaultError> {
+        mxcat_totp::KeyringVault::open_existing_scoped(service, account)
     }
 }
 
 struct TotpInner {
     root: PathBuf,
     anchor_path: PathBuf,
+    keyring_service: String,
+    keyring_account: String,
     backend: Arc<dyn KeyringBackend>,
     key: Option<UnlockedKey>,
     pending: std::collections::BTreeMap<String, PendingEntry>,
@@ -135,6 +153,7 @@ struct PendingEntry {
     connection_id: u64,
     kind: PendingKind,
     seed: Zeroizing<[u8; SEED_BYTES]>,
+    staged_generation: Option<u64>,
     started_ms: u64,
     invalid_confirmations: u32,
 }
@@ -890,10 +909,14 @@ impl TotpService {
         let anchor_path = anchor_root
             .join(ANCHOR_DIR)
             .join(format!("{}.anchor", paths.profile));
+        let (keyring_service, keyring_account) =
+            mxcat_totp::scoped_keyring_identity(&paths.profile, &paths.profile_state_dir);
         Self {
             inner: Mutex::new(TotpInner {
                 root: paths.profile_state_dir.join("totp"),
                 anchor_path,
+                keyring_service,
+                keyring_account,
                 backend,
                 key: None,
                 pending: std::collections::BTreeMap::new(),
@@ -941,6 +964,8 @@ impl TotpService {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let root = inner.root.clone();
         let anchor_path = inner.anchor_path.clone();
+        let keyring_service = inner.keyring_service.clone();
+        let keyring_account = inner.keyring_account.clone();
         let backend = Arc::clone(&inner.backend);
         let vault = VaultStore::open(&root).map_err(map_vault)?;
         let _lock = acquire_lock(&root)?;
@@ -983,14 +1008,24 @@ impl TotpService {
                     {
                         return Err(TotpRuntimeError::Incompatible);
                     }
-                    UnlockedKey::Keyring(backend.open_existing().map_err(|err| match err {
-                        VaultError::KeyringUnavailable
-                        | VaultError::KeyringKeyInvalid
-                        | VaultError::AuthenticationFailed => TotpRuntimeError::Incompatible,
-                        other => map_vault(other),
-                    })?)
+                    UnlockedKey::Keyring(
+                        backend
+                            .open_existing(&keyring_service, &keyring_account)
+                            .map_err(|err| match err {
+                                VaultError::KeyringUnavailable
+                                | VaultError::KeyringKeyInvalid
+                                | VaultError::AuthenticationFailed => {
+                                    TotpRuntimeError::Incompatible
+                                }
+                                other => map_vault(other),
+                            })?,
+                    )
                 } else {
-                    UnlockedKey::Keyring(backend.open_or_create().map_err(map_vault)?)
+                    UnlockedKey::Keyring(
+                        backend
+                            .open_or_create(&keyring_service, &keyring_account)
+                            .map_err(map_vault)?,
+                    )
                 };
                 persist_keyring_marker = backend_marker.is_none();
                 key
@@ -1035,6 +1070,8 @@ impl TotpService {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let root = inner.root.clone();
         let anchor_path = inner.anchor_path.clone();
+        let keyring_service = inner.keyring_service.clone();
+        let keyring_account = inner.keyring_account.clone();
         let backend = Arc::clone(&inner.backend);
         let vault = VaultStore::open(&root).map_err(map_vault)?;
         let _lock = acquire_lock(&root)?;
@@ -1085,7 +1122,7 @@ impl TotpService {
                 }
                 let key = UnlockedKey::Keyring(
                     backend
-                        .open_existing()
+                        .open_existing(&keyring_service, &keyring_account)
                         .map_err(|_| TotpRuntimeError::AdminAuthRequired)?,
                 );
                 persist_keyring_marker = backend_marker.is_none();
@@ -1158,40 +1195,78 @@ impl TotpService {
         let outcome = (|| -> Result<R, TotpRuntimeError> {
             let vault = VaultStore::open(&root).map_err(map_vault)?;
             let _lock = acquire_lock(&root)?;
-            let (mut data, current_generation) =
-                load_data_locked(&root, &key, &vault, &anchor_path)?;
-            let domain = rate_clock_domain();
-            let mut normalized = false;
-            match data.rate_domain.as_deref() {
-                Some(stored) if stored != domain => {
-                    if !data.rate.is_empty() {
-                        tracing::warn!(
-                            "TOTP rate clock domain changed; resetting volatile rate windows"
-                        );
+            let previous_marker = read_private_file(&marker_path(&anchor_path))?;
+            let result = (|| -> Result<R, TotpRuntimeError> {
+                let (mut data, current_generation) =
+                    load_data_locked(&root, &key, &vault, &anchor_path)?;
+                let domain = rate_clock_domain();
+                let mut normalized = false;
+                match data.rate_domain.as_deref() {
+                    Some(stored) if stored != domain => {
+                        if !data.rate.is_empty() {
+                            tracing::warn!(
+                                "TOTP rate clock domain changed; resetting volatile rate windows"
+                            );
+                        }
+                        data.rate.clear();
+                        data.rate_domain = Some(domain.clone());
+                        normalized = true;
                     }
-                    data.rate.clear();
-                    data.rate_domain = Some(domain.clone());
+                    None if !data.rate.is_empty() => {
+                        tracing::warn!(
+                            "TOTP rate state used a legacy clock domain; resetting rate windows"
+                        );
+                        data.rate.clear();
+                        data.rate_domain = Some(domain.clone());
+                        normalized = true;
+                    }
+                    _ => {}
+                }
+                let (result, dirty) = f(&mut inner, &mut data, current_generation, &key)?;
+                if dirty && data.rate_domain.is_none() {
+                    data.rate_domain = Some(domain);
                     normalized = true;
                 }
-                None if !data.rate.is_empty() => {
-                    tracing::warn!(
-                        "TOTP rate state used a legacy clock domain; resetting rate windows"
-                    );
-                    data.rate.clear();
-                    data.rate_domain = Some(domain.clone());
-                    normalized = true;
+                if dirty || normalized {
+                    commit_data_locked(&anchor_path, &key, &vault, current_generation, &mut data)?;
                 }
-                _ => {}
+                Ok(result)
+            })();
+            if result.is_err() {
+                // Restore the marker only inside the exclusive profile lock and
+                // only when this failed transaction actually changed it. A
+                // snapshot captured outside the lock could erase another
+                // writer's committed marker entry.
+                let marker_file = marker_path(&anchor_path);
+                match read_private_file(&marker_file) {
+                    Ok(current) if current.as_deref() != previous_marker.as_deref() => {
+                        if let Err(error) =
+                            restore_binding_marker(&anchor_path, previous_marker.as_deref())
+                        {
+                            tracing::error!(
+                                %error,
+                                "failed to restore TOTP binding marker after failed transaction"
+                            );
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::error!(
+                            %error,
+                            "failed to verify TOTP binding marker during transaction rollback"
+                        );
+                        if let Err(restore_error) =
+                            restore_binding_marker(&anchor_path, previous_marker.as_deref())
+                        {
+                            tracing::error!(
+                                %restore_error,
+                                "failed to restore TOTP binding marker after marker read failure"
+                            );
+                        }
+                    }
+                }
             }
-            let (result, dirty) = f(&mut inner, &mut data, current_generation, &key)?;
-            if dirty && data.rate_domain.is_none() {
-                data.rate_domain = Some(domain);
-                normalized = true;
-            }
-            if dirty || normalized {
-                commit_data_locked(&anchor_path, &key, &vault, current_generation, &mut data)?;
-            }
-            Ok(result)
+            result
         })();
         inner.key = Some(key);
         outcome
@@ -1381,14 +1456,20 @@ impl TotpService {
             PendingKind::NewProfile { name, .. } | PendingKind::Rotate { name, .. } => name.clone(),
         };
         // Require an unlocked, readable vault before creating a pending seed.
-        self.read_data(now_mono_ms, |data| {
-            if matches!(&kind, PendingKind::Rotate { .. }) && data.factor(&name).is_none() {
-                return Err(TotpRuntimeError::NotFound);
+        // A rotation is bound to the factor generation observed when staged, so
+        // a stale pending seed can never apply to a newer generation.
+        let staged_generation = self.read_data(now_mono_ms, |data| match &kind {
+            PendingKind::Rotate { .. } => data
+                .factor(&name)
+                .map(|factor| Some(factor.generation))
+                .ok_or(TotpRuntimeError::NotFound),
+            PendingKind::NewProfile { .. } => {
+                if data.factor(&name).is_some() {
+                    Err(TotpRuntimeError::AlreadyExists)
+                } else {
+                    Ok(None)
+                }
             }
-            if matches!(&kind, PendingKind::NewProfile { .. }) && data.factor(&name).is_some() {
-                return Err(TotpRuntimeError::AlreadyExists);
-            }
-            Ok(())
         })??;
         let mut inner = self
             .inner
@@ -1410,6 +1491,7 @@ impl TotpService {
                 connection_id,
                 kind,
                 seed,
+                staged_generation,
                 started_ms: now_mono_ms,
                 invalid_confirmations: 0,
             },
@@ -1688,7 +1770,7 @@ impl TotpService {
         super::validate_hex_id(nonce)?;
         super::validate_code_secret(code)?;
         super::validate_wall_time(now_unix_secs)?;
-        let result = self.transact(now_mono_ms, |inner, data, _generation, _key| {
+        self.transact(now_mono_ms, |inner, data, _generation, _key| {
             let Some(entry) = inner.pending.get(enrollment_id) else {
                 return Err(TotpRuntimeError::EnrollmentFailed);
             };
@@ -1697,6 +1779,20 @@ impl TotpService {
             }
             let name = entry.name().to_owned();
             let seed = Zeroizing::new(*entry.seed);
+            let staged_generation = entry
+                .staged_generation
+                .ok_or(TotpRuntimeError::InvalidRequest)?;
+            let recovery = match &entry.kind {
+                PendingKind::Rotate { recovery, .. } => *recovery,
+                _ => return Err(TotpRuntimeError::InvalidRequest),
+            };
+            let current_generation = match data.factor(&name) {
+                Some(factor) if factor.generation == staged_generation => factor.generation,
+                _ => {
+                    inner.pending.remove(enrollment_id);
+                    return Err(TotpRuntimeError::EnrollmentFailed);
+                }
+            };
             let step = match verify_seed_step(&seed, code.expose(), now_unix_secs) {
                 Ok(step) => step,
                 Err(_) => {
@@ -1712,15 +1808,7 @@ impl TotpService {
                     return Ok((Err(TotpRuntimeError::Denied), false));
                 }
             };
-            let recovery = match &inner.pending[enrollment_id].kind {
-                PendingKind::Rotate { recovery, .. } => *recovery,
-                _ => return Err(TotpRuntimeError::InvalidRequest),
-            };
             tracing::debug!(recovery, "TOTP rotation confirmed");
-            let current_generation = data
-                .factor(&name)
-                .ok_or(TotpRuntimeError::NotFound)?
-                .generation;
             let next_generation = current_generation
                 .checked_add(1)
                 .ok_or(TotpRuntimeError::Incompatible)?;
@@ -1755,6 +1843,9 @@ impl TotpService {
                 }
                 metadata
             };
+            // Consume the single-use pending seed while the transaction lock is
+            // still held, so a concurrent confirm cannot apply it twice.
+            inner.pending.remove(enrollment_id);
             Ok((
                 Ok(TotpRotateOutcome {
                     name,
@@ -1763,15 +1854,7 @@ impl TotpService {
                 }),
                 true,
             ))
-        })?;
-        if result.is_ok() {
-            let mut inner = self
-                .inner
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            inner.pending.remove(enrollment_id);
-        }
-        result
+        })?
     }
 
     /// Local verification test under shared durable replay and rate controls.
@@ -1857,13 +1940,6 @@ impl TotpService {
                 }
             })?;
         result
-    }
-
-    fn anchor_path_clone(&self) -> Option<PathBuf> {
-        self.inner
-            .lock()
-            .ok()
-            .map(|inner| inner.anchor_path.clone())
     }
 
     fn write_pending_binding_marker(
@@ -2027,9 +2103,7 @@ impl TotpService {
             if !self.is_unlocked() {
                 return Err(TotpRuntimeError::Locked);
             }
-            let anchor_path = self.anchor_path_clone().ok_or(TotpRuntimeError::Storage)?;
-            let previous_marker = read_private_file(&marker_path(&anchor_path))?;
-            let result = self.transact(now_mono_ms, |inner, data, _gen, _key| {
+            return self.transact(now_mono_ms, |inner, data, _gen, _key| {
                 if data.binding_for_service(service.as_str()).is_some() {
                     return Err(TotpRuntimeError::Incompatible);
                 }
@@ -2049,14 +2123,7 @@ impl TotpService {
                 Self::write_pending_binding_marker(&inner.anchor_path, service.as_str())?;
                 data.bindings.push(binding_record);
                 Ok((Ok(ListenerTotpResolution::Create(core_binding, 1)), true))
-            });
-            return match result {
-                Ok(inner) => inner,
-                Err(error) => {
-                    let _ = restore_binding_marker(&anchor_path, previous_marker.as_deref());
-                    Err(error)
-                }
-            };
+            })?;
         }
         let (unlocked, root, anchor_path) = {
             let inner = self
@@ -2168,9 +2235,7 @@ impl TotpService {
             .map_err(|_| TotpRuntimeError::InvalidRequest)?;
         let factor = super::validate_factor_name(factor)?;
         self.reauthenticate_admin(reauth)?;
-        let anchor_path = self.anchor_path_clone().ok_or(TotpRuntimeError::Storage)?;
-        let previous_marker = read_private_file(&marker_path(&anchor_path))?;
-        let result = self.transact(now_mono_ms, |inner, data, _gen, _key| {
+        self.transact(now_mono_ms, |inner, data, _gen, _key| {
             let factor_record = data.factor(&factor).ok_or(TotpRuntimeError::NotFound)?;
             let generation = factor_record.generation;
             let policy_generation = match data.binding_for_service(service.as_str()) {
@@ -2193,11 +2258,7 @@ impl TotpService {
                 .retain(|binding| binding.service != service.as_str());
             data.bindings.push(binding_record);
             Ok((Ok((core_binding, policy_generation)), true))
-        });
-        if result.is_err() {
-            let _ = restore_binding_marker(&anchor_path, previous_marker.as_deref());
-        }
-        result?
+        })?
     }
 
     /// Explicit administrative unbind on a stopped service.
