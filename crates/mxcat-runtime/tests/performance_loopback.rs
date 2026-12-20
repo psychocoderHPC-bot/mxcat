@@ -264,7 +264,7 @@ async fn start_listener(client: &mut IpcClient, target_port: u16) {
             no_stun: true,
             turn: mxcat_runtime::TurnModeWire::Off,
             relay_only: false,
-            ip_family: mxcat_runtime::IpFamilyWire::Auto,
+            ip_family: mxcat_runtime::IpFamilyWire::Ipv4,
             network_consent: false,
         },
     };
@@ -309,7 +309,7 @@ async fn start_connect(client: &mut IpcClient, bind_port: u16) {
             no_stun: true,
             turn: mxcat_runtime::TurnModeWire::Off,
             relay_only: false,
-            ip_family: mxcat_runtime::IpFamilyWire::Auto,
+            ip_family: mxcat_runtime::IpFamilyWire::Ipv4,
             network_consent: false,
         },
     };
@@ -407,9 +407,39 @@ fn status_kb(field: &str) -> Option<u64> {
 }
 
 fn fd_count() -> usize {
-    std::fs::read_dir("/proc/self/fd")
-        .map(|entries| entries.count())
-        .unwrap_or(0)
+    let pid = std::process::id();
+    let self_fd_dir = format!("/proc/{pid}/fd");
+    let Ok(entries) = std::fs::read_dir("/proc/self/fd") else {
+        return 0;
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            // `read_dir` itself holds one descriptor open on the scanned
+            // directory; /proc/self/fd lists that descriptor too. Exclude the
+            // directory handle so metrics count only application descriptors.
+            match std::fs::read_link(entry.path()) {
+                Ok(target) => target.to_string_lossy() != self_fd_dir,
+                Err(_) => true,
+            }
+        })
+        .count()
+}
+
+#[test]
+fn fd_count_excludes_scan_directory_descriptor() {
+    let scan = std::fs::read_dir("/proc/self/fd").expect("proc fd directory");
+    let raw_count = scan.count();
+    let counted = fd_count();
+    assert!(
+        raw_count > 0 && counted > 0,
+        "unexpected fd counts raw={raw_count} counted={counted}"
+    );
+    assert_eq!(
+        raw_count,
+        counted + 1,
+        "fd_count must exclude exactly the scanner directory descriptor"
+    );
 }
 
 fn cpu_ticks() -> (u64, u64) {

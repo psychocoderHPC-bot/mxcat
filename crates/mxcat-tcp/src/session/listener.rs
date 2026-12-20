@@ -433,7 +433,7 @@ async fn run_listener_stream(
         return Err(SessionError::SourceDenied);
     }
 
-    let context = DialContext::new(
+    let mut context = DialContext::new(
         &rt.session,
         &rt.permit,
         &rt.bind,
@@ -442,9 +442,19 @@ async fn run_listener_stream(
         rt.generation,
     )
     .with_cancel(&rt.cancel);
+    if let Some(expiry) = rt.expiry.as_deref() {
+        context = context.with_expiry(expiry);
+    }
     rt.counters.inc_target_dials();
     match dial_pinned_target(&context).await {
         Ok(stream) => {
+            if !authorized_now(&rt.session, &rt.permit, rt.generation, rt.expiry.as_deref()) {
+                drop(stream);
+                send_open_err(&channel, CloseCode::Refused, rt.config.open_deadline).await;
+                let _ = channel.close().await;
+                rt.stop.request(SessionStopReason::SessionLost);
+                return Err(SessionError::Unauthorized);
+            }
             let _ = stream.set_nodelay(true);
             let ok_frame = Frame::OpenOk {
                 receive_credit: rt.config.stream.initial_receive_window,
@@ -499,6 +509,12 @@ async fn run_listener_stream(
             if rt.cancel.is_cancelled() {
                 let _ = channel.close().await;
                 return Err(SessionError::Cancelled);
+            }
+            if !authorized_now(&rt.session, &rt.permit, rt.generation, rt.expiry.as_deref()) {
+                send_open_err(&channel, CloseCode::Refused, rt.config.open_deadline).await;
+                let _ = channel.close().await;
+                rt.stop.request(SessionStopReason::SessionLost);
+                return Err(SessionError::Unauthorized);
             }
             let code = close_code_for_dial(&error);
             send_open_err(&channel, code, rt.config.open_deadline).await;

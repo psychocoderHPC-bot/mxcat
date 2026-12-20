@@ -589,6 +589,7 @@ fn e06_interface_selection_and_address_removal() {
 
     let missing = resolve_interface_v4("lan0", &lookup).expect_err("missing interface");
     assert_eq!(missing.code(), TcpErrorCode::BindAddressRequired);
+    assert_eq!(missing.exit_status(), mxcat_core::ExitStatus::LocalSocket);
     assert!(missing.detail().contains("--bind"));
     assert_code(
         prepare_bind(&interface_bind, &allow, None, &lookup),
@@ -717,6 +718,7 @@ fn e07_dns_resolution_pinning_and_generation_restart() {
     );
 
     let plan = pin.connect_plan();
+    assert_eq!(plan.generation(), generation1);
     assert_eq!(plan.budget(), Duration::from_secs(5));
     assert_eq!(plan.attempt(0, Duration::ZERO), Some(pin.addresses()[0]));
     assert_eq!(plan.attempt(1, Duration::ZERO), Some(pin.addresses()[1]));

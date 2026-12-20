@@ -405,6 +405,10 @@ async fn run_connector_stream(
         () = rt.cancel.cancelled() => return Err(SessionError::Cancelled),
         result = tokio::time::timeout(remaining, rt.transport.open_stream(id)) => match result {
             Ok(Ok(channel)) => Ok(channel),
+            Ok(Err(TransportError::Closed)) => {
+                rt.stop.request(SessionStopReason::TransportClosed);
+                Err(SessionError::Transport(TransportError::Closed))
+            }
             Ok(Err(error)) => Err(SessionError::Transport(error)),
             Err(_) => Err(SessionError::HandshakeTimeout { id }),
         },
@@ -476,6 +480,12 @@ async fn run_connector_stream(
                 .await;
                 let _ = channel.close().await;
                 return Err(SessionError::Limit);
+            }
+            if !authorized_now(&rt.session, &rt.permit, rt.generation, rt.expiry.as_deref()) {
+                drop(socket);
+                let _ = channel.close().await;
+                rt.stop.request(SessionStopReason::SessionLost);
+                return Err(SessionError::Unauthorized);
             }
             let (tcp_read, tcp_write) = socket.into_split();
             let (outbound, inbound) = channel.into_io();

@@ -27,6 +27,7 @@ use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
 
 use crate::policy::{EffectiveBind, PinnedConnectPlan, SourceDecision};
+use crate::session::SessionExpiry;
 
 /// Two-byte OPEN_ERR code for a refused connection.
 pub const OPEN_ERR_REFUSED: u16 = 1;
@@ -196,6 +197,7 @@ pub struct DialContext<'a> {
     pub source_ip: IpAddr,
     /// Current listener generation that must still match the capabilities.
     pub live_generation: Generation,
+    expiry: Option<&'a dyn SessionExpiry>,
     cancel: Option<&'a CancellationToken>,
 }
 
@@ -216,8 +218,16 @@ impl<'a> DialContext<'a> {
             plan,
             source_ip,
             live_generation,
+            expiry: None,
             cancel: None,
         }
+    }
+
+    /// Attach a suspend-aware authorization expiry guard checked before each
+    /// connect and after a successful connect.
+    pub fn with_expiry(mut self, expiry: &'a dyn SessionExpiry) -> Self {
+        self.expiry = Some(expiry);
+        self
     }
 
     /// Attach a cancellation token that aborts before or during connect.
@@ -240,6 +250,7 @@ impl fmt::Debug for DialContext<'_> {
             .field("plan", self.plan)
             .field("source_ip", &"<redacted>")
             .field("live_generation", &self.live_generation)
+            .field("expiry_guarded", &self.expiry.is_some())
             .field("cancellable", &self.cancel.is_some())
             .finish()
     }
@@ -276,7 +287,7 @@ where
 {
     check_authorization(context)?;
     check_source(context)?;
-    validate_plan(context.plan)?;
+    validate_plan(context.plan, context.live_generation)?;
     check_cancel(context)?;
 
     let budget = context.plan.budget();
@@ -287,8 +298,9 @@ where
         ));
     }
 
+    let attempt_count = context.plan.addresses().len();
     let mut last_error = None;
-    for attempt_index in 0..context.plan.addresses().len() {
+    for attempt_index in 0..attempt_count {
         check_cancel(context)?;
         check_authorization(context)?;
 
@@ -304,15 +316,21 @@ where
                 "local connect budget expired before dialing {addr}"
             )));
         }
+        // Fair-share the remaining overall budget across the remaining pinned
+        // addresses so a pending first address cannot consume the whole budget
+        // and starve fallback addresses.
+        let remaining_attempts = attempt_count - attempt_index;
+        let attempt_budget = remaining / u32::try_from(remaining_attempts).unwrap_or(u32::MAX);
+        let attempt_budget = attempt_budget.max(Duration::from_nanos(1)).min(remaining);
 
         let connect = connect(addr);
         let outcome = match context.cancel {
             Some(token) => tokio::select! {
                 biased;
                 () = token.cancelled() => return Err(cancelled_error()),
-                outcome = tokio::time::timeout(remaining, connect) => outcome,
+                outcome = tokio::time::timeout(attempt_budget, connect) => outcome,
             },
-            None => tokio::time::timeout(remaining, connect).await,
+            None => tokio::time::timeout(attempt_budget, connect).await,
         };
 
         match outcome {
@@ -328,8 +346,8 @@ where
                 last_error = Some(classify_connect_error(addr, &error));
             }
             Err(_) => {
-                return Err(DialError::timeout(format!(
-                    "connect to pinned target {addr} exceeded the remaining connect budget"
+                last_error = Some(DialError::timeout(format!(
+                    "connect to pinned target {addr} exceeded the per-attempt connect budget"
                 )));
             }
         }
@@ -357,6 +375,11 @@ fn check_cancel(context: &DialContext<'_>) -> Result<(), DialError> {
 }
 
 fn check_authorization(context: &DialContext<'_>) -> Result<(), DialError> {
+    if context.expiry.is_some_and(SessionExpiry::is_expired) {
+        return Err(DialError::protocol(
+            "target dial rejected because session authorization has expired",
+        ));
+    }
     let session = context.session;
     let permit = context.permit;
 
@@ -399,7 +422,12 @@ fn check_source(context: &DialContext<'_>) -> Result<(), DialError> {
     }
 }
 
-fn validate_plan(plan: &PinnedConnectPlan) -> Result<(), DialError> {
+fn validate_plan(plan: &PinnedConnectPlan, live_generation: Generation) -> Result<(), DialError> {
+    if plan.generation() != live_generation {
+        return Err(DialError::protocol(
+            "pinned connect plan belongs to a stale listener generation",
+        ));
+    }
     if plan.addresses().is_empty() {
         return Err(DialError::protocol(
             "pinned connect plan contains no target addresses",
@@ -442,7 +470,8 @@ fn classify_connect_error(addr: SocketAddr, error: &io::Error) -> DialError {
 mod tests {
     use std::io;
     use std::net::{IpAddr, Ipv4Addr};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     use mxcat_core::{
@@ -457,8 +486,31 @@ mod tests {
         EffectiveBind, InterfaceLookup, PinnedConnectPlan, PinnedTarget, TargetPinConfig,
         TargetResolver, prepare_bind,
     };
+    use crate::session::SessionExpiry;
 
     use super::{DialContext, OpenErrCode, dial_pinned_target_with_connector};
+
+    struct ToggleExpiry {
+        expired: AtomicBool,
+    }
+
+    impl ToggleExpiry {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                expired: AtomicBool::new(false),
+            })
+        }
+
+        fn expire(&self) {
+            self.expired.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl SessionExpiry for ToggleExpiry {
+        fn is_expired(&self) -> bool {
+            self.expired.load(Ordering::SeqCst)
+        }
+    }
 
     struct FixedResolver(Vec<IpAddr>);
 
@@ -509,6 +561,14 @@ mod tests {
     }
 
     fn plan_with_answers(answers: &[&str], port: u16) -> PinnedConnectPlan {
+        plan_with_answers_budget(answers, port, Duration::from_secs(5))
+    }
+
+    fn plan_with_answers_budget(
+        answers: &[&str],
+        port: u16,
+        budget: Duration,
+    ) -> PinnedConnectPlan {
         let generation = Generation::new(1).expect("generation");
         let endpoint = parse_target_endpoint(&format!("pinned.test:{port}")).expect("dns endpoint");
         let resolver = FixedResolver(
@@ -518,7 +578,7 @@ mod tests {
                 .collect(),
         );
         let config = TargetPinConfig::new()
-            .with_connect_budget(Duration::from_secs(5))
+            .with_connect_budget(budget)
             .expect("budget");
         PinnedTarget::resolve(&endpoint, &resolver, generation, &config)
             .expect("pinned target")
@@ -561,6 +621,130 @@ mod tests {
             .expect("accept timeout")
             .expect("accept failed");
         drop(stream);
+    }
+
+    #[tokio::test]
+    async fn pending_first_pinned_address_times_out_at_attempt_budget_and_second_succeeds() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("target listener");
+        let port = listener.local_addr().expect("listener address").port();
+        let plan = plan_with_answers_budget(
+            &["127.0.0.2", "127.0.0.1"],
+            port,
+            Duration::from_millis(300),
+        );
+        let (session, permit, bind, generation) = fixture();
+        let context = DialContext::new(
+            &session,
+            &permit,
+            &bind,
+            &plan,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            generation,
+        );
+        let attempts = AtomicUsize::new(0);
+        let started = Instant::now();
+        let stream = dial_pinned_target_with_connector(&context, started, |addr| {
+            let index = attempts.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if index == 0 {
+                    assert_eq!(addr.ip(), IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)));
+                    std::future::pending::<io::Result<TcpStream>>().await
+                } else {
+                    TcpStream::connect(addr).await
+                }
+            }
+        })
+        .await
+        .expect("second pinned address must succeed after first pending attempt deadline");
+        let elapsed = started.elapsed();
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(
+            elapsed >= Duration::from_millis(100),
+            "pending first attempt returned before its per-attempt deadline: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "pending first attempt exceeded its bounded deadline: {elapsed:?}"
+        );
+        let _peer = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("accept timeout")
+            .expect("accept failed");
+        drop(stream);
+    }
+
+    #[tokio::test]
+    async fn expiry_flip_during_pending_attempt_blocks_next_pinned_address() {
+        let plan =
+            plan_with_answers_budget(&["127.0.0.2", "127.0.0.1"], 80, Duration::from_millis(300));
+        let (session, permit, bind, generation) = fixture();
+        let expiry = ToggleExpiry::new();
+        let context = DialContext::new(
+            &session,
+            &permit,
+            &bind,
+            &plan,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            generation,
+        )
+        .with_expiry(expiry.as_ref());
+        let attempts = AtomicUsize::new(0);
+        let expiry_task = {
+            let expiry = Arc::clone(&expiry);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                expiry.expire();
+            })
+        };
+        let error = dial_pinned_target_with_connector(&context, Instant::now(), |addr| {
+            let index = attempts.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if index == 0 {
+                    std::future::pending::<io::Result<TcpStream>>().await
+                } else {
+                    TcpStream::connect(addr).await
+                }
+            }
+        })
+        .await
+        .expect_err("expired session must block the next pinned address");
+        expiry_task.await.expect("expiry task");
+        assert_eq!(error.code(), OpenErrCode::Protocol);
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn expiry_flip_during_successful_connect_rejects_connected_stream() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("target listener");
+        let port = listener.local_addr().expect("listener address").port();
+        let plan = plan_with_answers(&["127.0.0.1"], port);
+        let (session, permit, bind, generation) = fixture();
+        let expiry = ToggleExpiry::new();
+        let context = DialContext::new(
+            &session,
+            &permit,
+            &bind,
+            &plan,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            generation,
+        )
+        .with_expiry(expiry.as_ref());
+        let connector_expiry = Arc::clone(&expiry);
+        let error = dial_pinned_target_with_connector(&context, Instant::now(), move |addr| {
+            let expiry = Arc::clone(&connector_expiry);
+            async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                expiry.expire();
+                TcpStream::connect(addr).await
+            }
+        })
+        .await
+        .expect_err("expired session must reject a connected stream");
+        assert_eq!(error.code(), OpenErrCode::Protocol);
     }
 
     #[tokio::test]

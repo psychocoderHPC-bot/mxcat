@@ -752,6 +752,8 @@ pub enum DeviceCodeError {
     Cancelled,
     #[error("device code expired")]
     Expired,
+    #[error("device-code login prompt contains invalid control characters")]
+    InvalidPrompt,
 }
 
 const DEFAULT_POLL_INTERVAL_MS: u64 = 5_000;
@@ -786,6 +788,14 @@ impl DeviceCodeFlow {
     ) -> Result<Self, DeviceCodeError> {
         if verification_uri.is_empty() || user_code.is_empty() || device_code.is_empty() {
             return Err(DeviceCodeError::Terminal);
+        }
+        if user_code.chars().any(char::is_control)
+            || verification_uri.chars().any(char::is_control)
+            || verification_uri_complete
+                .as_deref()
+                .is_some_and(|uri| uri.chars().any(char::is_control))
+        {
+            return Err(DeviceCodeError::InvalidPrompt);
         }
         let interval = interval_ms.unwrap_or(DEFAULT_POLL_INTERVAL_MS).max(1_000);
         Ok(Self {
@@ -1520,6 +1530,44 @@ impl DeviceDirectory {
         update
     }
 
+    /// Updates a device from a directory fetch while preserving existing local
+    /// verification, approval, pinned key, revocation and owner-cross-signing
+    /// state when the fetched key is unchanged.
+    ///
+    /// Used when a local verification or approval change raced a delayed
+    /// directory fetch. A changed, added or removed key falls back to the
+    /// normal [`Self::update_device`] fail-closed reset behavior.
+    pub fn update_device_preserving_local_trust(
+        &mut self,
+        device_id: DeviceId,
+        label: Option<String>,
+        key: Option<DeviceKey>,
+        verified_by_matrix: bool,
+        cross_signed_by_owner: bool,
+    ) -> DeviceUpdate {
+        let preserve = self
+            .devices
+            .get(&device_id)
+            .is_some_and(|record| record.key == key);
+        if !preserve {
+            return self.update_device(
+                device_id,
+                label,
+                key,
+                verified_by_matrix,
+                cross_signed_by_owner,
+            );
+        }
+        if let Some(record) = self.devices.get_mut(&device_id) {
+            record.label = label;
+        }
+        DeviceUpdate {
+            device_id: Some(device_id),
+            epoch: self.epoch,
+            ..DeviceUpdate::default()
+        }
+    }
+
     /// Records explicit verification result. Failed verification never grants
     /// or preserves approval.
     pub fn mark_verified(
@@ -2154,6 +2202,47 @@ mod tests {
             cancelled.next_action(1_000),
             DeviceCodeAction::Terminal(DeviceCodeStatus::Cancelled)
         );
+    }
+
+    #[test]
+    fn device_code_prompt_rejects_control_characters() {
+        for user_code in ["BAD\u{1b}[31m", "BAD\nCODE", "BAD\rCODE", "BAD\u{9b}CODE"] {
+            let result = DeviceCodeFlow::new(
+                "https://auth.example.org/device".into(),
+                None,
+                user_code.into(),
+                "internal-device-code-secret".into(),
+                30_000,
+                None,
+                0,
+            );
+            assert_eq!(result.err(), Some(DeviceCodeError::InvalidPrompt));
+        }
+        for uri in [
+            "https://auth.example.org/device\u{1b}",
+            "https://auth.example.org/device\n",
+        ] {
+            let result = DeviceCodeFlow::new(
+                uri.into(),
+                None,
+                "ABCD-EFGH".into(),
+                "internal-device-code-secret".into(),
+                30_000,
+                None,
+                0,
+            );
+            assert_eq!(result.err(), Some(DeviceCodeError::InvalidPrompt));
+        }
+        let result = DeviceCodeFlow::new(
+            "https://auth.example.org/device".into(),
+            Some("https://auth.example.org/device\r".into()),
+            "ABCD-EFGH".into(),
+            "internal-device-code-secret".into(),
+            30_000,
+            None,
+            0,
+        );
+        assert_eq!(result.err(), Some(DeviceCodeError::InvalidPrompt));
     }
 
     #[test]

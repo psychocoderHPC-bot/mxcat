@@ -1312,12 +1312,21 @@ impl SdkMatrix {
     }
 
     /// Authenticated `GET /_matrix/client/v3/voip/turnServer` through the SDK.
+    ///
+    /// Authentication rejection is preserved as a typed error so the runtime
+    /// can refresh the live OAuth session once before failing closed.
     pub async fn fetch_turn_server(&self) -> Result<TurnServerWire, TurnError> {
         let response = self
             .client
             .send(get_turn_server_info::v3::Request::new())
             .await
-            .map_err(|_| TurnError::Fetch("turn server request failed".into()))?;
+            .map_err(|http| match map_http_error(http) {
+                SdkError::AuthenticationRequired => TurnError::AuthenticationRequired,
+                SdkError::HttpApi(status) => {
+                    TurnError::Fetch(format!("turn server request failed (status {status})"))
+                }
+                _ => TurnError::Fetch("turn server request failed".into()),
+            })?;
         Ok(TurnServerWire {
             username: response.username,
             password: response.password,
@@ -1724,7 +1733,7 @@ fn classify_refresh_error(error: &matrix_sdk::RefreshTokenError) -> RefreshClass
         RefreshTokenError::MatrixAuth(http) => {
             if http
                 .as_client_api_error()
-                .is_some_and(|api| api.status_code.as_u16() == 401)
+                .is_some_and(|api| matches!(api.status_code.as_u16(), 401 | 403))
             {
                 RefreshClass::Terminal("matrix auth rejected".into())
             } else {
@@ -1732,10 +1741,31 @@ fn classify_refresh_error(error: &matrix_sdk::RefreshTokenError) -> RefreshClass
             }
         }
         RefreshTokenError::OAuth(oauth_error) => match &**oauth_error {
-            OAuthError::RefreshToken(RequestTokenError::ServerResponse(response))
-                if *response.error() == BasicErrorResponseType::InvalidGrant =>
-            {
-                RefreshClass::Terminal("oauth grant revoked".into())
+            OAuthError::NotRegistered => {
+                RefreshClass::Terminal("oauth client not registered".into())
+            }
+            OAuthError::NotAuthenticated => {
+                RefreshClass::Terminal("oauth client not authenticated".into())
+            }
+            OAuthError::RefreshToken(RequestTokenError::ServerResponse(response)) => {
+                match response.error() {
+                    BasicErrorResponseType::InvalidGrant => {
+                        RefreshClass::Terminal("oauth grant revoked".into())
+                    }
+                    BasicErrorResponseType::InvalidClient => {
+                        RefreshClass::Terminal("oauth client rejected".into())
+                    }
+                    BasicErrorResponseType::UnauthorizedClient => {
+                        RefreshClass::Terminal("oauth client unauthorized for grant".into())
+                    }
+                    BasicErrorResponseType::UnsupportedGrantType => {
+                        RefreshClass::Terminal("oauth grant type unsupported".into())
+                    }
+                    BasicErrorResponseType::InvalidScope => {
+                        RefreshClass::Terminal("oauth scope rejected".into())
+                    }
+                    _ => RefreshClass::Transient("oauth refresh failed".into()),
+                }
             }
             _ => RefreshClass::Transient("oauth refresh failed".into()),
         },
@@ -2079,6 +2109,38 @@ mod tests {
             classify_refresh_error(&terminal),
             RefreshClass::Terminal(_)
         ));
+
+        for error_type in [
+            BasicErrorResponseType::InvalidClient,
+            BasicErrorResponseType::UnauthorizedClient,
+            BasicErrorResponseType::UnsupportedGrantType,
+            BasicErrorResponseType::InvalidScope,
+        ] {
+            let nonretryable = RefreshTokenError::OAuth(Arc::new(OAuthError::RefreshToken(
+                RequestTokenError::ServerResponse(StandardErrorResponse::new(
+                    error_type.clone(),
+                    Some("permanent OAuth failure".to_owned()),
+                    None,
+                )),
+            )));
+            assert!(
+                matches!(
+                    classify_refresh_error(&nonretryable),
+                    RefreshClass::Terminal(_)
+                ),
+                "{error_type:?} must be terminal"
+            );
+        }
+        for oauth_error in [OAuthError::NotAuthenticated, OAuthError::NotRegistered] {
+            let nonretryable = RefreshTokenError::OAuth(Arc::new(oauth_error));
+            assert!(
+                matches!(
+                    classify_refresh_error(&nonretryable),
+                    RefreshClass::Terminal(_)
+                ),
+                "non-authenticated/not-registered OAuth error must be terminal"
+            );
+        }
     }
 
     #[test]
@@ -3422,6 +3484,14 @@ mod tests {
 
     impl ScriptedMockServer {
         fn start(whoami: Vec<(u16, String)>) -> Self {
+            Self::start_with_scripts(whoami, Vec::new(), Vec::new())
+        }
+
+        fn start_with_scripts(
+            whoami: Vec<(u16, String)>,
+            sync: Vec<(u16, String)>,
+            turn: Vec<(u16, String)>,
+        ) -> Self {
             let listener =
                 std::net::TcpListener::bind("127.0.0.1:0").expect("bind scripted mock homeserver");
             listener
@@ -3437,6 +3507,12 @@ mod tests {
                     .into_iter()
                     .collect::<std::collections::VecDeque<_>>(),
             ));
+            let thread_sync = Arc::new(Mutex::new(
+                sync.into_iter().collect::<std::collections::VecDeque<_>>(),
+            ));
+            let thread_turn = Arc::new(Mutex::new(
+                turn.into_iter().collect::<std::collections::VecDeque<_>>(),
+            ));
             let handle = std::thread::spawn(move || {
                 while !thread_stop.load(Ordering::SeqCst) {
                     match listener.accept() {
@@ -3445,6 +3521,8 @@ mod tests {
                             addr,
                             &thread_requests,
                             &thread_whoami,
+                            &thread_sync,
+                            &thread_turn,
                         ),
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(2));
@@ -3480,6 +3558,8 @@ mod tests {
         addr: std::net::SocketAddr,
         requests: &Mutex<Vec<MockRequest>>,
         whoami: &Mutex<std::collections::VecDeque<(u16, String)>>,
+        sync: &Mutex<std::collections::VecDeque<(u16, String)>>,
+        turn: &Mutex<std::collections::VecDeque<(u16, String)>>,
     ) {
         use std::io::Read;
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -3544,6 +3624,22 @@ mod tests {
                 r#"{"user_id":"@alice:example.org","device_id":"LOCAL","is_guest":false}"#
                     .to_owned(),
             ))
+        } else if path.ends_with("/sync") {
+            sync.lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or((200, "{}".to_owned()))
+        } else if path.ends_with("/voip/turnServer") {
+            turn.lock().unwrap().pop_front().unwrap_or((
+                401,
+                r#"{"errcode":"M_UNKNOWN_TOKEN","error":"expired"}"#.to_owned(),
+            ))
+        } else if path.ends_with("/keys/upload") {
+            (200, r#"{"one_time_key_counts":{}}"#.to_owned())
+        } else if path.ends_with("/keys/query") {
+            (200, r#"{"device_keys":{},"failures":{}}"#.to_owned())
+        } else if path.ends_with("/keys/claim") {
+            (200, r#"{"one_time_keys":{},"failures":{}}"#.to_owned())
         } else if path.ends_with("/auth_metadata") {
             let metadata = serde_json::json!({
                 "issuer": base,
@@ -3789,6 +3885,93 @@ mod tests {
                 .iter()
                 .any(|request| request.path.ends_with("/oauth/token")
                     && request.body.contains("test-fixture-old-refresh"))
+        );
+    }
+
+    #[tokio::test]
+    async fn sdk_sync_and_turn_auth_rejection_surface_and_succeed_after_refresh() {
+        let sync_ok = sync_response_with_event("batch-auth-retry", false).to_string();
+        let turn_ok = r#"{"username":"turn-user","password":"turn-secret","uris":["turn:relay.example.org:3478?transport=udp"],"ttl":60}"#.to_owned();
+        let unknown = r#"{"errcode":"M_UNKNOWN_TOKEN","error":"expired"}"#.to_owned();
+        let whoami_ok =
+            r#"{"user_id":"@alice:example.org","device_id":"LOCAL","is_guest":false}"#.to_owned();
+        let server = ScriptedMockServer::start_with_scripts(
+            vec![(200, whoami_ok.clone()), (200, whoami_ok)],
+            vec![(401, unknown.clone()), (200, sync_ok)],
+            vec![(401, unknown), (200, turn_ok)],
+        );
+        let (sdk, _temp) = fresh_local_sdk(server.addr).await;
+        let credentials =
+            oauth_credentials("test-fixture-old-access", Some("test-fixture-old-refresh"));
+        sdk.restore_oauth_session(&credentials, 1)
+            .await
+            .expect("restore succeeds");
+        let plan = SyncSettingsPlan::filtered();
+        let sync_error = sdk
+            .sync_once_with_plan(&plan)
+            .await
+            .expect_err("rejected sync token must surface AuthenticationRequired");
+        assert!(matches!(sync_error, SdkError::AuthenticationRequired));
+        let turn_error = sdk
+            .fetch_turn_server()
+            .await
+            .expect_err("rejected TURN token must surface AuthenticationRequired");
+        assert!(matches!(turn_error, TurnError::AuthenticationRequired));
+
+        let refreshed = sdk
+            .refresh_oauth_session_async(2)
+            .await
+            .expect("refresh call")
+            .expect("refresh succeeds");
+        assert_eq!(
+            refreshed.credentials.access_token,
+            "test-fixture-new-access"
+        );
+
+        let summary = sdk
+            .sync_once_with_plan(&plan)
+            .await
+            .expect("sync succeeds after refresh");
+        assert!(summary.next_batch_present);
+        let wire = sdk
+            .fetch_turn_server()
+            .await
+            .expect("TURN fetch succeeds after refresh");
+        assert_eq!(wire.username, "turn-user");
+        let requests = server.requests();
+        let syncs: Vec<_> = requests
+            .iter()
+            .filter(|request| request.path.ends_with("/sync"))
+            .collect();
+        assert_eq!(syncs.len(), 2, "sync should be retried exactly once");
+        assert!(
+            syncs[0]
+                .headers
+                .to_ascii_lowercase()
+                .contains("authorization: bearer test-fixture-old-access")
+        );
+        assert!(
+            syncs[1]
+                .headers
+                .to_ascii_lowercase()
+                .contains("authorization: bearer test-fixture-new-access")
+        );
+        let turns: Vec<_> = requests
+            .iter()
+            .filter(|request| request.path.ends_with("/voip/turnServer"))
+            .collect();
+        assert_eq!(turns.len(), 2, "TURN should be retried exactly once");
+        assert!(
+            turns[0]
+                .headers
+                .to_ascii_lowercase()
+                .contains("authorization: bearer test-fixture-old-access")
+        );
+        assert!(
+            turns[1]
+                .headers
+                .to_ascii_lowercase()
+                .contains("authorization: bearer test-fixture-new-access")
         );
     }
 

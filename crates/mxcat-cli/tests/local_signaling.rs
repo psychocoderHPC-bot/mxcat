@@ -333,6 +333,18 @@ fn local_signaling_rejects_invalid_combinations_before_daemon() {
             "--discovery-timeout",
             "3s",
         ],
+        vec![
+            "connect",
+            "foo",
+            "--signaling",
+            "direct",
+            "--peer",
+            "127.0.0.1:19000",
+            "--identity-dir",
+            "/tmp/id",
+            "--discovery-timeout",
+            "3s",
+        ],
     ] {
         assert_validation_error(&args, INVALID_ARGUMENT, 2);
     }

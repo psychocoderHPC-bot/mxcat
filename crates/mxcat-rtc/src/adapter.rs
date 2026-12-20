@@ -706,13 +706,28 @@ fn validate_data_only_sdp(sdp: &str) -> Result<(), RtcError> {
     Ok(())
 }
 
-fn parse_candidate_line(candidate: &str) -> Option<(&str, &str)> {
+#[derive(Clone, Copy)]
+struct ParsedCandidateLine<'a> {
+    address: &'a str,
+    protocol: &'a str,
+    candidate_type: &'a str,
+}
+
+fn parse_candidate_line(candidate: &str) -> Option<ParsedCandidateLine<'_>> {
     let value = candidate.strip_prefix("candidate:").unwrap_or(candidate);
     let fields: Vec<&str> = value.split_whitespace().collect();
     if fields.len() < 8 || fields[6] != "typ" {
         return None;
     }
-    Some((fields[4], fields[7]))
+    Some(ParsedCandidateLine {
+        address: fields[4],
+        protocol: fields[2],
+        candidate_type: fields[7],
+    })
+}
+
+fn candidate_protocol_is_udp(protocol: &str) -> bool {
+    protocol.eq_ignore_ascii_case("udp")
 }
 
 #[cfg(feature = "webrtc-backend")]
@@ -744,24 +759,26 @@ fn sanitize_sdp(sdp: &str, policy: &NetworkPolicy, local: bool) -> Result<String
             continue;
         }
         if policy.is_local_only() {
-            let Some((address, candidate_type)) = parse_candidate_line(rest) else {
+            let Some(parsed) = parse_candidate_line(rest) else {
                 return Err(RtcError::LocalPolicy(
                     LocalPolicyViolation::MalformedCandidateLine,
                 ));
             };
-            let kind = candidate_kind_from_ice_type(candidate_type);
-            policy.check_remote_candidate(kind, Some(address))?;
+            let kind = candidate_kind_from_ice_type(parsed.candidate_type);
+            policy.check_remote_candidate(kind, Some(parsed.address))?;
+            if !candidate_protocol_is_udp(parsed.protocol) {
+                return Err(RtcError::LocalPolicy(
+                    LocalPolicyViolation::ProtocolNotUdp {
+                        side: "remote",
+                        protocol: Some(parsed.protocol.to_owned()),
+                    },
+                ));
+            }
             out.push_str(line);
             continue;
         }
-        let fields: Vec<&str> = rest.split_whitespace().collect();
-        let parsed = if fields.len() >= 8 && fields[6] == "typ" {
-            Some((fields[4], fields[7]))
-        } else {
-            None
-        };
-        let allowed = match parsed {
-            Some((address, _candidate_type)) => policy.allows_address_family(Some(address)),
+        let allowed = match parse_candidate_line(rest) {
+            Some(parsed) => policy.allows_address_family(Some(parsed.address)),
             None => policy.ip_family() == crate::network::IpFamily::Any,
         };
         if allowed {
@@ -772,7 +789,7 @@ fn sanitize_sdp(sdp: &str, policy: &NetworkPolicy, local: bool) -> Result<String
 }
 
 fn candidate_address(candidate: &str) -> Option<&str> {
-    parse_candidate_line(candidate).map(|(address, _)| address)
+    parse_candidate_line(candidate).map(|parsed| parsed.address)
 }
 
 impl FromStr for SessionRole {
@@ -812,8 +829,8 @@ mod backend {
         AdapterConfig, CandidateInit, CandidateOutcome, DtlsFingerprint, FingerprintState,
         Generation, LocalCandidateEvent, LocalDescriptionSignal, RemoteCandidate,
         RemoteDescription, RtcConnectionState, RtcError, SIGNAL_VERSION, SdpType, SessionRole,
-        SignalingEvent, candidate_address, candidate_kind_from_ice_type, parse_candidate_line,
-        sanitize_sdp, validate_data_only_sdp,
+        SignalingEvent, candidate_address, candidate_kind_from_ice_type, candidate_protocol_is_udp,
+        parse_candidate_line, sanitize_sdp, validate_data_only_sdp,
     };
     use crate::channels::{CONTROL_LABEL, Channel, ChannelKind, parse_channel_label, stream_label};
     use crate::network::{
@@ -873,6 +890,49 @@ mod backend {
         }
     }
 
+    const MAX_TRACKED_STREAM_IDS: usize = 4096;
+
+    struct RemoteDescriptionState {
+        installed: bool,
+        expected_fingerprint: Option<DtlsFingerprint>,
+        early_candidates: Vec<CandidateInit>,
+    }
+
+    struct StreamBookkeeping {
+        used_ids: HashSet<u64>,
+        channels: Vec<crate::channels::ChannelWeak>,
+    }
+
+    impl StreamBookkeeping {
+        fn new() -> Self {
+            Self {
+                used_ids: HashSet::new(),
+                channels: Vec::new(),
+            }
+        }
+
+        fn prune_dead(&mut self) {
+            self.channels.retain(crate::channels::ChannelWeak::is_alive);
+        }
+
+        fn track_id(&mut self, id: u64) -> Result<(), RtcError> {
+            if self.used_ids.contains(&id) {
+                return Err(RtcError::InvalidStreamId(id));
+            }
+            if self.used_ids.len() >= MAX_TRACKED_STREAM_IDS {
+                return Err(RtcError::StreamLimit {
+                    limit: MAX_TRACKED_STREAM_IDS,
+                });
+            }
+            self.used_ids.insert(id);
+            Ok(())
+        }
+
+        fn remove_id(&mut self, id: u64) {
+            self.used_ids.remove(&id);
+        }
+    }
+
     struct RtcSessionInner {
         role: SessionRole,
         generation: Generation,
@@ -887,9 +947,7 @@ mod backend {
         state_tx: watch::Sender<RtcConnectionState>,
         fingerprint_tx: watch::Sender<FingerprintState>,
         verification_started: AtomicBool,
-        expected_fingerprint: Mutex<Option<DtlsFingerprint>>,
         offer_created: AtomicBool,
-        remote_description_installed: AtomicBool,
         streams_admitted: AtomicBool,
         signaling_tx: mpsc::Sender<SignalingEvent>,
         signaling_rx: tokio::sync::Mutex<mpsc::Receiver<SignalingEvent>>,
@@ -897,10 +955,9 @@ mod backend {
         incoming_stream_rx: tokio::sync::Mutex<mpsc::Receiver<Channel>>,
         control: Mutex<Option<Channel>>,
         control_notify: Notify,
-        used_stream_ids: Mutex<HashSet<u64>>,
-        stream_channels: Mutex<Vec<crate::channels::ChannelWeak>>,
+        streams: Mutex<StreamBookkeeping>,
         budget: Arc<Mutex<BudgetState>>,
-        early_candidates: Mutex<Vec<CandidateInit>>,
+        remote: Mutex<RemoteDescriptionState>,
         local_relay_candidates: AtomicUsize,
         local_allowed_candidates: AtomicUsize,
         gathering_complete_sent: AtomicBool,
@@ -982,6 +1039,42 @@ mod backend {
                 Some(violation) => RtcError::LocalPolicy(violation),
                 None => fallback,
             }
+        }
+
+        fn begin_remote_description(
+            &self,
+            expected_fingerprint: &DtlsFingerprint,
+        ) -> Result<(), RtcError> {
+            let mut remote_state = self
+                .remote
+                .lock()
+                .expect("remote description mutex poisoned");
+            if remote_state.installed || remote_state.expected_fingerprint.is_some() {
+                return Err(RtcError::UnsolicitedReoffer);
+            }
+            // Install the expected fingerprint before the stack can observe the
+            // remote description and start DTLS verification.
+            remote_state.expected_fingerprint = Some(expected_fingerprint.clone());
+            Ok(())
+        }
+
+        fn abort_remote_description(&self, expected_fingerprint: &DtlsFingerprint) {
+            let mut remote_state = self
+                .remote
+                .lock()
+                .expect("remote description mutex poisoned");
+            if remote_state.expected_fingerprint.as_ref() == Some(expected_fingerprint) {
+                remote_state.expected_fingerprint = None;
+            }
+        }
+
+        fn finish_remote_description(&self) -> Vec<CandidateInit> {
+            let mut remote_state = self
+                .remote
+                .lock()
+                .expect("remote description mutex poisoned");
+            remote_state.installed = true;
+            std::mem::take(&mut remote_state.early_candidates)
         }
 
         async fn local_selected_violation(
@@ -1116,12 +1209,13 @@ mod backend {
             if let Some(channel) = control {
                 let _ = channel.close().await;
             }
-            let channels = std::mem::take(
-                &mut *self
-                    .stream_channels
+            let channels = {
+                let mut streams = self
+                    .streams
                     .lock()
-                    .expect("stream channel mutex poisoned"),
-            );
+                    .expect("stream bookkeeping mutex poisoned");
+                std::mem::take(&mut streams.channels)
+            };
             for channel in channels {
                 channel.close_if_present().await;
             }
@@ -1133,13 +1227,23 @@ mod backend {
             if let Some(pc) = pc {
                 let _ = pc.close().await;
             }
-            self.early_candidates
+            self.remote
                 .lock()
-                .expect("early candidate mutex poisoned")
+                .expect("remote description mutex poisoned")
+                .early_candidates
                 .clear();
             {
                 let _state_guard = self.state_guard.lock().expect("state mutex poisoned");
-                self.state_tx.send_replace(state);
+                // Concurrent shutdown callers (peer close, peer loss, local
+                // policy failure, explicit close) must preserve the first
+                // terminal state instead of overwriting Failed with Closed or
+                // vice versa.
+                if !matches!(
+                    *self.state_tx.borrow(),
+                    RtcConnectionState::Failed | RtcConnectionState::Closed
+                ) {
+                    self.state_tx.send_replace(state);
+                }
             }
             Ok(())
         }
@@ -1156,9 +1260,10 @@ mod backend {
 
         async fn verify_fingerprint_impl(self: &Arc<Self>) -> Result<(), RtcError> {
             let Some(expected) = self
-                .expected_fingerprint
+                .remote
                 .lock()
-                .expect("fingerprint mutex poisoned")
+                .expect("remote description mutex poisoned")
+                .expected_fingerprint
                 .clone()
             else {
                 let message = "no expected remote DTLS fingerprint installed".to_owned();
@@ -1353,6 +1458,17 @@ mod backend {
                     );
                     return;
                 }
+                let protocol = candidate.protocol.to_string();
+                if !candidate_protocol_is_udp(&protocol) {
+                    self.record_local_violation(LocalPolicyViolation::ProtocolNotUdp {
+                        side: "local",
+                        protocol: Some(protocol),
+                    });
+                    self.fail_closed(
+                        "strict local policy rejected a non-UDP local ICE candidate; failing closed",
+                    );
+                    return;
+                }
             } else if !self
                 .policy
                 .allows_local_candidate(is_relay, Some(&candidate.address))
@@ -1428,21 +1544,31 @@ mod backend {
                 dc,
                 self.limits.control_channel_config(),
             )?;
-            let inserted = {
+            let outcome = {
                 let mut slot = self.control.lock().expect("control mutex poisoned");
-                if slot.is_some() {
-                    false
+                if self.closed.load(Ordering::Acquire) || self.local_policy_error().is_some() {
+                    Err(self.local_policy_or(RtcError::Closed))
+                } else if slot.is_some() {
+                    Ok(false)
                 } else {
                     *slot = Some(channel.clone());
-                    true
+                    Ok(true)
                 }
             };
-            if !inserted {
-                let _ = channel.close().await;
-                return Ok(());
+            match outcome {
+                Ok(true) => {
+                    self.control_notify.notify_waiters();
+                    Ok(())
+                }
+                Ok(false) => {
+                    let _ = channel.close().await;
+                    Ok(())
+                }
+                Err(err) => {
+                    let _ = channel.close().await;
+                    Err(err)
+                }
             }
-            self.control_notify.notify_waiters();
-            Ok(())
         }
 
         async fn handle_incoming_data_channel(self: &Arc<Self>, dc: Arc<dyn DataChannel>) {
@@ -1480,19 +1606,25 @@ mod backend {
                         let _ = dc.close().await;
                         return;
                     }
-                    let inserted = self
-                        .used_stream_ids
-                        .lock()
-                        .expect("stream id mutex poisoned")
-                        .insert(id);
-                    if !inserted {
-                        tracing::warn!("rejecting duplicate stream channel id {id}");
+                    if let Err(err) = {
+                        let mut streams = self
+                            .streams
+                            .lock()
+                            .expect("stream bookkeeping mutex poisoned");
+                        streams.prune_dead();
+                        streams.track_id(id)
+                    } {
+                        tracing::warn!("rejecting stream channel id {id}: {err}");
                         let _ = dc.close().await;
                         return;
                     }
                     let lease = match BudgetLease::reserve(&self.budget, &self.limits) {
                         Ok(lease) => lease,
                         Err(err) => {
+                            self.streams
+                                .lock()
+                                .expect("stream bookkeeping mutex poisoned")
+                                .remove_id(id);
                             tracing::warn!("rejecting stream channel: {err}");
                             let _ = dc.close().await;
                             return;
@@ -1506,34 +1638,36 @@ mod backend {
                     ) {
                         Ok(channel) => channel,
                         Err(err) => {
+                            self.streams
+                                .lock()
+                                .expect("stream bookkeeping mutex poisoned")
+                                .remove_id(id);
                             tracing::warn!("failed to wrap incoming stream channel: {err}");
                             return;
                         }
                     };
                     // Serialize the final closed/policy check and queue insert with
-                    // shutdown's stream_channels drain so a channel cannot register
-                    // after shutdown has already closed the session list.
+                    // shutdown's stream drain so a channel cannot register after
+                    // shutdown has already closed the session list.
                     let (rejected, queue_full) = {
-                        let mut channels = self
-                            .stream_channels
+                        let mut streams = self
+                            .streams
                             .lock()
-                            .expect("stream channel mutex poisoned");
+                            .expect("stream bookkeeping mutex poisoned");
+                        streams.prune_dead();
                         if self.closed.load(Ordering::Acquire)
                             || self.local_policy_error().is_some()
                         {
+                            streams.remove_id(id);
                             (true, false)
                         } else {
-                            channels.push(channel.downgrade());
+                            streams.channels.push(channel.downgrade());
                             let queue_full =
                                 self.incoming_stream_tx.try_send(channel.clone()).is_err();
                             (false, queue_full)
                         }
                     };
                     if rejected {
-                        self.used_stream_ids
-                            .lock()
-                            .expect("stream id mutex poisoned")
-                            .remove(&id);
                         tracing::warn!("rejecting stream channel after admission state changed");
                         let _ = channel.close().await;
                         return;
@@ -1561,6 +1695,9 @@ mod backend {
             {
                 return Ok(());
             }
+            if self.closed.load(Ordering::Acquire) || self.local_policy_error().is_some() {
+                return Err(self.local_policy_or(RtcError::Closed));
+            }
             let dc = pc
                 .create_data_channel(
                     CONTROL_LABEL,
@@ -1576,21 +1713,31 @@ mod backend {
                 dc,
                 self.limits.control_channel_config(),
             )?;
-            let inserted = {
+            let outcome = {
                 let mut slot = self.control.lock().expect("control mutex poisoned");
-                if slot.is_some() {
-                    false
+                if self.closed.load(Ordering::Acquire) || self.local_policy_error().is_some() {
+                    Err(self.local_policy_or(RtcError::Closed))
+                } else if slot.is_some() {
+                    Ok(false)
                 } else {
                     *slot = Some(channel.clone());
-                    true
+                    Ok(true)
                 }
             };
-            if !inserted {
-                let _ = channel.close().await;
-                return Ok(());
+            match outcome {
+                Ok(true) => {
+                    self.control_notify.notify_waiters();
+                    Ok(())
+                }
+                Ok(false) => {
+                    let _ = channel.close().await;
+                    Ok(())
+                }
+                Err(err) => {
+                    let _ = channel.close().await;
+                    Err(err)
+                }
             }
-            self.control_notify.notify_waiters();
-            Ok(())
         }
     }
 
@@ -1879,9 +2026,7 @@ mod backend {
                 state_tx,
                 fingerprint_tx,
                 verification_started: AtomicBool::new(false),
-                expected_fingerprint: Mutex::new(None),
                 offer_created: AtomicBool::new(false),
-                remote_description_installed: AtomicBool::new(false),
                 streams_admitted: AtomicBool::new(false),
                 signaling_tx,
                 signaling_rx: tokio::sync::Mutex::new(signaling_rx),
@@ -1889,13 +2034,16 @@ mod backend {
                 incoming_stream_rx: tokio::sync::Mutex::new(incoming_stream_rx),
                 control: Mutex::new(None),
                 control_notify: Notify::new(),
-                used_stream_ids: Mutex::new(HashSet::new()),
-                stream_channels: Mutex::new(Vec::new()),
+                streams: Mutex::new(StreamBookkeeping::new()),
                 budget: Arc::new(Mutex::new(BudgetState {
                     active_streams: 0,
                     queued_bytes: 0,
                 })),
-                early_candidates: Mutex::new(Vec::new()),
+                remote: Mutex::new(RemoteDescriptionState {
+                    installed: false,
+                    expected_fingerprint: None,
+                    early_candidates: Vec::new(),
+                }),
                 local_relay_candidates: AtomicUsize::new(0),
                 local_allowed_candidates: AtomicUsize::new(0),
                 gathering_complete_sent: AtomicBool::new(false),
@@ -2057,12 +2205,15 @@ mod backend {
                 }
                 (SessionRole::Listener, SdpType::Offer) => {}
             }
-            if self
-                .inner
-                .remote_description_installed
-                .load(Ordering::Acquire)
             {
-                return Err(RtcError::UnsolicitedReoffer);
+                let remote_state = self
+                    .inner
+                    .remote
+                    .lock()
+                    .expect("remote description mutex poisoned");
+                if remote_state.installed || remote_state.expected_fingerprint.is_some() {
+                    return Err(RtcError::UnsolicitedReoffer);
+                }
             }
 
             validate_data_only_sdp(&remote.sdp)?;
@@ -2078,33 +2229,28 @@ mod backend {
                 SdpType::Answer => RTCSessionDescription::answer(sanitized)
                     .map_err(|err| RtcError::InvalidSdp(err.to_string()))?,
             };
-            pc.set_remote_description(description)
-                .await
-                .map_err(|err| RtcError::InvalidSdp(err.to_string()))?;
-            self.inner
-                .remote_description_installed
-                .store(true, Ordering::Release);
-            *self
-                .inner
-                .expected_fingerprint
-                .lock()
-                .expect("fingerprint mutex poisoned") = Some(expected_fingerprint.clone());
-
-            let early = std::mem::take(
-                &mut *self
-                    .inner
-                    .early_candidates
-                    .lock()
-                    .expect("early candidate mutex poisoned"),
-            );
+            // Install the expected fingerprint before the stack can observe the
+            // remote description and start DTLS verification. Otherwise the first
+            // connection callback can race the post-install store and report
+            // "no expected remote DTLS fingerprint installed".
+            self.inner.begin_remote_description(expected_fingerprint)?;
+            if let Err(err) = pc.set_remote_description(description).await {
+                self.inner.abort_remote_description(expected_fingerprint);
+                return Err(RtcError::InvalidSdp(err.to_string()));
+            }
+            // Mark the remote description installed and drain queued early
+            // candidates under the same mutex that add_remote_candidate uses to
+            // queue them, so a candidate cannot slip in after the drain.
+            let early = self.inner.finish_remote_description();
             for candidate in early {
                 let allowed = if self.inner.policy.is_local_only() {
                     match parse_candidate_line(&candidate.candidate) {
-                        Some((address, candidate_type)) => {
-                            self.inner.policy.allows_remote_candidate_kind(
-                                candidate_kind_from_ice_type(candidate_type),
-                                Some(address),
-                            )
+                        Some(parsed) => {
+                            candidate_protocol_is_udp(parsed.protocol)
+                                && self.inner.policy.allows_remote_candidate_kind(
+                                    candidate_kind_from_ice_type(parsed.candidate_type),
+                                    Some(parsed.address),
+                                )
                         }
                         None => false,
                     }
@@ -2176,11 +2322,12 @@ mod backend {
             }
             let allowed = if self.inner.policy.is_local_only() {
                 match parse_candidate_line(&candidate.candidate.candidate) {
-                    Some((address, candidate_type)) => {
-                        self.inner.policy.allows_remote_candidate_kind(
-                            candidate_kind_from_ice_type(candidate_type),
-                            Some(address),
-                        )
+                    Some(parsed) => {
+                        candidate_protocol_is_udp(parsed.protocol)
+                            && self.inner.policy.allows_remote_candidate_kind(
+                                candidate_kind_from_ice_type(parsed.candidate_type),
+                                Some(parsed.address),
+                            )
                     }
                     None => false,
                 }
@@ -2198,29 +2345,29 @@ mod backend {
                 );
                 return Ok(CandidateOutcome::DroppedPolicy);
             }
-            if !self
-                .inner
-                .remote_description_installed
-                .load(Ordering::Acquire)
             {
-                let mut early = self
+                let mut remote_state = self
                     .inner
-                    .early_candidates
+                    .remote
                     .lock()
-                    .expect("early candidate mutex poisoned");
-                let limit = self.inner.limits.max_early_candidates;
-                if early.len() >= limit {
-                    return Err(RtcError::EarlyCandidateLimit { limit });
+                    .expect("remote description mutex poisoned");
+                if !remote_state.installed {
+                    let limit = self.inner.limits.max_early_candidates;
+                    if remote_state.early_candidates.len() >= limit {
+                        return Err(RtcError::EarlyCandidateLimit { limit });
+                    }
+                    remote_state
+                        .early_candidates
+                        .push(candidate.candidate.clone());
+                    tracing::debug!(
+                        role = ?self.inner.role,
+                        generation = self.inner.generation.get(),
+                        early_candidates = remote_state.early_candidates.len(),
+                        outcome = "queued_early",
+                        "remote ICE candidate"
+                    );
+                    return Ok(CandidateOutcome::Queued);
                 }
-                early.push(candidate.candidate.clone());
-                tracing::debug!(
-                    role = ?self.inner.role,
-                    generation = self.inner.generation.get(),
-                    early_candidates = early.len(),
-                    outcome = "queued_early",
-                    "remote ICE candidate"
-                );
-                return Ok(CandidateOutcome::Queued);
             }
             let pc = self.inner.pc()?;
             if let Err(err) = pc
@@ -2260,20 +2407,31 @@ mod backend {
                 let notified = self.inner.control_notify.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                if let Some(channel) = self
-                    .inner
-                    .control
-                    .lock()
-                    .expect("control mutex poisoned")
-                    .clone()
-                {
+                let (channel, terminal) = {
+                    let slot = self.inner.control.lock().expect("control mutex poisoned");
+                    let violation = self.inner.local_policy_error();
+                    let terminal =
+                        if self.inner.closed.load(Ordering::Acquire) || violation.is_some() {
+                            Some(
+                                violation
+                                    .map(RtcError::LocalPolicy)
+                                    .unwrap_or(RtcError::Closed),
+                            )
+                        } else {
+                            None
+                        };
+                    (slot.clone(), terminal)
+                };
+                if let Some(err) = terminal {
+                    return Err(err);
+                }
+                if let Some(channel) = channel {
                     return Ok(channel);
                 }
-                if self.inner.closed.load(Ordering::Acquire) {
-                    return Err(RtcError::Closed);
-                }
                 tokio::select! {
-                    _ = self.inner.cancel.cancelled() => return Err(RtcError::Closed),
+                    _ = self.inner.cancel.cancelled() => {
+                        return Err(self.inner.local_policy_or(RtcError::Closed));
+                    }
                     _ = &mut notified => {}
                 }
             }
@@ -2326,27 +2484,36 @@ mod backend {
                 return Err(RtcError::FingerprintNotVerified);
             }
             {
-                let mut used = self
+                let mut streams = self
                     .inner
-                    .used_stream_ids
+                    .streams
                     .lock()
-                    .expect("stream id mutex poisoned");
-                if !used.insert(id) {
-                    return Err(RtcError::InvalidStreamId(id));
-                }
+                    .expect("stream bookkeeping mutex poisoned");
+                streams.prune_dead();
+                streams.track_id(id)?;
             }
             let lease = match BudgetLease::reserve(&self.inner.budget, &self.inner.limits) {
                 Ok(lease) => lease,
                 Err(err) => {
                     self.inner
-                        .used_stream_ids
+                        .streams
                         .lock()
-                        .expect("stream id mutex poisoned")
-                        .remove(&id);
+                        .expect("stream bookkeeping mutex poisoned")
+                        .remove_id(id);
                     return Err(err);
                 }
             };
-            let pc = self.inner.pc()?;
+            let pc = match self.inner.pc() {
+                Ok(pc) => pc,
+                Err(err) => {
+                    self.inner
+                        .streams
+                        .lock()
+                        .expect("stream bookkeeping mutex poisoned")
+                        .remove_id(id);
+                    return Err(err);
+                }
+            };
             let dc = match pc
                 .create_data_channel(
                     &stream_label(id),
@@ -2359,21 +2526,53 @@ mod backend {
             {
                 Ok(dc) => dc,
                 Err(err) => {
+                    self.inner
+                        .streams
+                        .lock()
+                        .expect("stream bookkeeping mutex poisoned")
+                        .remove_id(id);
                     drop(lease);
                     return Err(RtcError::Webrtc(err.to_string()));
                 }
             };
-            let channel = Channel::from_webrtc_with_lease(
+            let channel = match Channel::from_webrtc_with_lease(
                 ChannelKind::Stream { id },
                 dc,
                 self.inner.limits.stream_channel_config(),
                 Some(Arc::new(lease)),
-            )?;
-            self.inner
-                .stream_channels
-                .lock()
-                .expect("stream channel mutex poisoned")
-                .push(channel.downgrade());
+            ) {
+                Ok(channel) => channel,
+                Err(err) => {
+                    self.inner
+                        .streams
+                        .lock()
+                        .expect("stream bookkeeping mutex poisoned")
+                        .remove_id(id);
+                    return Err(err.into());
+                }
+            };
+            let registered = {
+                let mut streams = self
+                    .inner
+                    .streams
+                    .lock()
+                    .expect("stream bookkeeping mutex poisoned");
+                streams.prune_dead();
+                if self.inner.closed.load(Ordering::Acquire)
+                    || self.inner.local_policy_error().is_some()
+                {
+                    streams.remove_id(id);
+                    false
+                } else {
+                    streams.channels.push(channel.downgrade());
+                    true
+                }
+            };
+            if !registered {
+                let err = self.inner.local_policy_or(RtcError::Closed);
+                let _ = channel.close().await;
+                return Err(err);
+            }
             Ok(channel)
         }
 
@@ -2674,7 +2873,22 @@ mod backend {
     #[cfg(test)]
     mod admission_tests {
         use super::*;
-        use crate::network::IpSubnet;
+        use crate::network::{IpSubnet, StunOption};
+
+        async fn host_only_session(generation: u64, role: SessionRole) -> RtcSession {
+            let policy =
+                NetworkPolicy::new(StunOption::Disabled, TurnMode::Off, false, IpFamily::Any)
+                    .unwrap();
+            let config = AdapterConfig::loopback_for_tests(Generation::new(generation), policy);
+            match role {
+                SessionRole::Connector => RtcSession::new_connector(config)
+                    .await
+                    .expect("host-only connector"),
+                SessionRole::Listener => RtcSession::new_listener(config)
+                    .await
+                    .expect("host-only listener"),
+            }
+        }
 
         async fn local_loopback_session(generation: u64) -> RtcSession {
             let subnet = IpSubnet::parse("127.0.0.1/32").unwrap();
@@ -2729,6 +2943,340 @@ mod backend {
             assert!(session.inner.local_policy_error().is_some());
             assert!(session.inner.closed.load(Ordering::Acquire));
             let _ = session.close().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn shutdown_preserves_terminal_state_and_concurrent_shutdowns_do_not_overwrite() {
+            let failed = local_loopback_session(601).await;
+            failed
+                .inner
+                .record_local_violation(LocalPolicyViolation::PeerReflexiveLocalPath);
+            assert_eq!(failed.connection_state(), RtcConnectionState::Failed);
+            failed
+                .inner
+                .shutdown_with_state(RtcConnectionState::Closed)
+                .await
+                .expect("shutdown");
+            assert_eq!(
+                failed.connection_state(),
+                RtcConnectionState::Failed,
+                "Closed shutdown must preserve an earlier Failed terminal state"
+            );
+            failed.close().await.expect("close");
+            assert_eq!(failed.connection_state(), RtcConnectionState::Failed);
+
+            for round in 0..8 {
+                let session = local_loopback_session(610 + round).await;
+                let barrier = Arc::new(tokio::sync::Barrier::new(2));
+                let peer_lost = {
+                    let session = session.clone();
+                    let barrier = Arc::clone(&barrier);
+                    tokio::spawn(async move {
+                        barrier.wait().await;
+                        session.mark_peer_lost().await
+                    })
+                };
+                let closed = {
+                    let session = session.clone();
+                    let barrier = Arc::clone(&barrier);
+                    tokio::spawn(async move {
+                        barrier.wait().await;
+                        session.close().await
+                    })
+                };
+                peer_lost.await.unwrap().expect("peer lost");
+                closed.await.unwrap().expect("close");
+                let terminal = session.connection_state();
+                match terminal {
+                    RtcConnectionState::Failed => {
+                        session.close().await.expect("late close");
+                        assert_eq!(session.connection_state(), RtcConnectionState::Failed);
+                    }
+                    RtcConnectionState::Closed => {
+                        session.mark_peer_lost().await.expect("late peer loss");
+                        assert_eq!(session.connection_state(), RtcConnectionState::Closed);
+                    }
+                    other => panic!("unexpected terminal state {other:?} in round {round}"),
+                }
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn shutdown_rejects_late_control_and_stream_registration_under_locks() {
+            for round in 0..8 {
+                // Control registration racing shutdown.
+                let session = host_only_session(620 + round, SessionRole::Connector).await;
+                fake_verified_admission(&session);
+                let old_control = {
+                    session
+                        .inner
+                        .control
+                        .lock()
+                        .expect("control mutex poisoned")
+                        .take()
+                };
+                if let Some(old) = old_control {
+                    let _ = old.close().await;
+                }
+                let pc = session.inner.pc().expect("peer connection");
+                let control_dc = pc
+                    .create_data_channel(
+                        CONTROL_LABEL,
+                        Some(RTCDataChannelInit {
+                            ordered: true,
+                            ..Default::default()
+                        }),
+                    )
+                    .await
+                    .expect("control data channel");
+                let barrier = Arc::new(tokio::sync::Barrier::new(2));
+                let register = {
+                    let session = session.clone();
+                    let barrier = Arc::clone(&barrier);
+                    tokio::spawn(async move {
+                        barrier.wait().await;
+                        session.inner.register_control(control_dc).await
+                    })
+                };
+                let close = {
+                    let session = session.clone();
+                    let barrier = Arc::clone(&barrier);
+                    tokio::spawn(async move {
+                        barrier.wait().await;
+                        session.close().await
+                    })
+                };
+                let register_result = register.await.unwrap();
+                close.await.unwrap().expect("close");
+                assert!(
+                    session
+                        .inner
+                        .control
+                        .lock()
+                        .expect("control mutex poisoned")
+                        .is_none(),
+                    "control channel registered after shutdown round {round}"
+                );
+                if let Err(error) = register_result {
+                    assert!(matches!(error, RtcError::Closed), "{error:?}");
+                }
+
+                // Outgoing stream registration racing shutdown.
+                let session = host_only_session(630 + round, SessionRole::Connector).await;
+                fake_verified_admission(&session);
+                let barrier = Arc::new(tokio::sync::Barrier::new(2));
+                let create = {
+                    let session = session.clone();
+                    let barrier = Arc::clone(&barrier);
+                    tokio::spawn(async move {
+                        barrier.wait().await;
+                        session.create_stream_channel(1).await
+                    })
+                };
+                let close = {
+                    let session = session.clone();
+                    let barrier = Arc::clone(&barrier);
+                    tokio::spawn(async move {
+                        barrier.wait().await;
+                        session.close().await
+                    })
+                };
+                let create_result = create.await.unwrap();
+                close.await.unwrap().expect("close");
+                let live = session
+                    .inner
+                    .streams
+                    .lock()
+                    .expect("stream bookkeeping mutex poisoned")
+                    .channels
+                    .iter()
+                    .filter(|weak| weak.is_alive())
+                    .count();
+                assert_eq!(
+                    live, 0,
+                    "live stream registered after shutdown round {round}"
+                );
+                assert_eq!(session.active_stream_count(), 0);
+                match create_result {
+                    Ok(channel) => {
+                        assert!(channel.is_closed());
+                        let _ = channel.close().await;
+                    }
+                    Err(RtcError::Closed | RtcError::Webrtc(_)) => {}
+                    Err(error) => panic!("unexpected stream registration error: {error:?}"),
+                }
+
+                // Incoming listener stream registration racing shutdown.
+                let listener = host_only_session(640 + round, SessionRole::Listener).await;
+                fake_verified_admission(&listener);
+                let pc = listener.inner.pc().expect("listener pc");
+                let stream_dc = pc
+                    .create_data_channel(
+                        &stream_label(1),
+                        Some(RTCDataChannelInit {
+                            ordered: true,
+                            ..Default::default()
+                        }),
+                    )
+                    .await
+                    .expect("stream data channel");
+                let barrier = Arc::new(tokio::sync::Barrier::new(2));
+                let incoming = {
+                    let listener = listener.clone();
+                    let barrier = Arc::clone(&barrier);
+                    tokio::spawn(async move {
+                        barrier.wait().await;
+                        listener.inner.handle_incoming_data_channel(stream_dc).await;
+                    })
+                };
+                let close = {
+                    let listener = listener.clone();
+                    let barrier = Arc::clone(&barrier);
+                    tokio::spawn(async move {
+                        barrier.wait().await;
+                        listener.close().await
+                    })
+                };
+                incoming.await.unwrap();
+                close.await.unwrap().expect("close");
+                let live = listener
+                    .inner
+                    .streams
+                    .lock()
+                    .expect("stream bookkeeping mutex poisoned")
+                    .channels
+                    .iter()
+                    .filter(|weak| weak.is_alive())
+                    .count();
+                assert_eq!(
+                    live, 0,
+                    "incoming stream registered after shutdown round {round}"
+                );
+                assert_eq!(listener.active_stream_count(), 0);
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn remote_description_installs_expected_fingerprint_before_stack_install() {
+            let session = host_only_session(650, SessionRole::Listener).await;
+            let expected = DtlsFingerprint::new(
+                "sha-256",
+                "00:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F",
+            )
+            .unwrap();
+            let candidate = CandidateInit {
+                candidate: "candidate:1 1 udp 2122260223 127.0.0.1 5000 typ host".to_owned(),
+                ..Default::default()
+            };
+            assert!(matches!(
+                session
+                    .add_remote_candidate(&RemoteCandidate {
+                        version: SIGNAL_VERSION,
+                        generation: session.generation(),
+                        candidate: candidate.clone(),
+                    })
+                    .await
+                    .expect("early candidate"),
+                CandidateOutcome::Queued
+            ));
+            session
+                .inner
+                .begin_remote_description(&expected)
+                .expect("begin remote description");
+            {
+                let remote_state = session
+                    .inner
+                    .remote
+                    .lock()
+                    .expect("remote description mutex poisoned");
+                assert_eq!(
+                    remote_state.expected_fingerprint.as_ref(),
+                    Some(&expected),
+                    "expected fingerprint must be installed before stack install"
+                );
+                assert!(!remote_state.installed);
+                assert_eq!(remote_state.early_candidates.len(), 1);
+            }
+            assert!(matches!(
+                session.inner.begin_remote_description(&expected),
+                Err(RtcError::UnsolicitedReoffer)
+            ));
+            // A candidate racing the pending stack install still queues under the
+            // same lock and is drained by finish_remote_description.
+            let second = CandidateInit {
+                candidate: "candidate:2 1 udp 2122260223 127.0.0.1 5001 typ host".to_owned(),
+                ..Default::default()
+            };
+            assert_eq!(
+                session
+                    .add_remote_candidate(&RemoteCandidate {
+                        version: SIGNAL_VERSION,
+                        generation: session.generation(),
+                        candidate: second,
+                    })
+                    .await
+                    .expect("racing candidate"),
+                CandidateOutcome::Queued
+            );
+            let early = session.inner.finish_remote_description();
+            assert_eq!(early.len(), 2);
+            {
+                let remote_state = session
+                    .inner
+                    .remote
+                    .lock()
+                    .expect("remote description mutex poisoned");
+                assert!(remote_state.installed);
+                assert!(remote_state.early_candidates.is_empty());
+            }
+            let _ = session.close().await;
+
+            // Aborting a failed stack install clears the in-progress fingerprint
+            // so a later valid attempt can install it.
+            let session = host_only_session(651, SessionRole::Listener).await;
+            session
+                .inner
+                .begin_remote_description(&expected)
+                .expect("begin");
+            session.inner.abort_remote_description(&expected);
+            assert!(
+                session
+                    .inner
+                    .remote
+                    .lock()
+                    .expect("remote description mutex poisoned")
+                    .expected_fingerprint
+                    .is_none()
+            );
+            session
+                .inner
+                .begin_remote_description(&expected)
+                .expect("retry after failed stack install");
+            let _ = session.close().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn stream_bookkeeping_prunes_dead_channels_and_bounds_ids() {
+            let mut bookkeeping = StreamBookkeeping::new();
+            for id in 1..=MAX_TRACKED_STREAM_IDS as u64 {
+                bookkeeping.track_id(id).expect("track id within bound");
+            }
+            assert!(matches!(
+                bookkeeping.track_id(MAX_TRACKED_STREAM_IDS as u64 + 1),
+                Err(RtcError::StreamLimit { limit }) if limit == MAX_TRACKED_STREAM_IDS
+            ));
+            assert!(matches!(
+                bookkeeping.track_id(1),
+                Err(RtcError::InvalidStreamId(1))
+            ));
+            for _ in 0..16 {
+                bookkeeping
+                    .channels
+                    .push(crate::channels::dead_channel_weak_for_test());
+            }
+            assert_eq!(bookkeeping.channels.len(), 16);
+            bookkeeping.prune_dead();
+            assert!(bookkeeping.channels.is_empty());
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
