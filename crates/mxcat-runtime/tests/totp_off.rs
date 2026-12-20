@@ -8,9 +8,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mxcat_runtime::{
-    Daemon, DaemonConfig, FEATURE_AUTHZ_TOTP_V1, IpcRequest, IpcResult, PathEnv,
-    ProductionMatrixBackend, ProfilePaths, ProfileStateStore, RuntimeEngine, TotpRuntimeError,
-    TotpService, UnlockablePassphraseKeyProvider, WebrtcBackend, wait_for_ready,
+    CREDENTIALS_SCHEMA_VERSION, Daemon, DaemonConfig, FEATURE_AUTHZ_TOTP_V1, IcePolicyWire,
+    IpFamilyWire, IpcEvent, IpcRequest, IpcResult, ListenRequest, ListenerModeWire, PathEnv,
+    ProductionMatrixBackend, ProfilePaths, ProfileStateStore, RuntimeEngine, SecretKeyProvider,
+    SecretText, StateStore, StoredCredentials, TotpRuntimeError, TotpService, TurnModeWire,
+    UnlockablePassphraseKeyProvider, WebrtcBackend, wait_for_ready,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -82,13 +84,24 @@ async fn feature_off_daemon_does_not_advertise_or_execute_totp() {
         Arc::new(ProductionMatrixBackend::new()),
         Arc::new(WebrtcBackend::new()),
     );
-    let store = Arc::new(
-        ProfileStateStore::open(
-            &env.paths,
-            Arc::new(UnlockablePassphraseKeyProvider::with_iterations(500)),
-        )
-        .expect("store"),
-    );
+    let provider = Arc::new(UnlockablePassphraseKeyProvider::with_iterations(500));
+    provider
+        .unlock("test-fixture-passphrase-not-a-secret")
+        .expect("fixture unlock");
+    let store = Arc::new(ProfileStateStore::open(&env.paths, provider).expect("store"));
+    store
+        .save_credentials(&StoredCredentials {
+            schema_version: CREDENTIALS_SCHEMA_VERSION,
+            user_id: "@alice:example.org".into(),
+            device_id: "DEVICE1".into(),
+            homeserver: "https://matrix.example.org".into(),
+            access_token: SecretText::new("test-fixture-access-token"),
+            refresh_token: None,
+            oauth_session_json: None,
+            access_token_expires_at_ms: None,
+            saved_at_ms: 0,
+        })
+        .expect("fixture credentials");
     let config = DaemonConfig::new(env.paths.clone()).expect("config");
     let daemon = Daemon::new(config, Arc::new(engine), store);
     let cancel = CancellationToken::new();
@@ -120,6 +133,77 @@ async fn feature_off_daemon_does_not_advertise_or_execute_totp() {
         .await
         .expect("ready again");
     client.call(IpcRequest::Ping).await.expect("still alive");
+
+    // A stored TOTP policy must reject a plain listen fail-closed without
+    // rewriting it to device-v1.
+    let policies_path = env.paths.profile_state_dir.join("policies.json");
+    fs::write(
+        &policies_path,
+        serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1,
+            "policies": [{
+                "schema_version": 1,
+                "service": "sticky",
+                "required_method": "totp-v1",
+                "require_verified_device": true
+            }]
+        }))
+        .expect("policy JSON"),
+    )
+    .expect("write stored policy");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&policies_path, fs::Permissions::from_mode(0o600))
+            .expect("policy mode");
+    }
+    let accepted = client
+        .call(IpcRequest::Listen {
+            job: ListenRequest {
+                name: "sticky".into(),
+                target: "127.0.0.1:18080".into(),
+                mode: ListenerModeWire::Exclusive,
+                max_clients: None,
+                heartbeat_ms: 20_000,
+                timeout_ms: 120_000,
+                handshake_timeout_ms: 30_000,
+                ice: IcePolicyWire {
+                    stun: Vec::new(),
+                    no_stun: true,
+                    turn: TurnModeWire::Off,
+                    relay_only: false,
+                    ip_family: IpFamilyWire::Auto,
+                    network_consent: false,
+                },
+            },
+        })
+        .await
+        .expect("plain listen accepted for async policy resolution");
+    let job_id = match accepted {
+        IpcResult::JobAccepted { job, .. } => job,
+        other => panic!("unexpected listen response: {other:?}"),
+    };
+    let ended = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match client.next_event().await.expect("daemon event") {
+                IpcEvent::JobEnded { job, error, .. } if job == job_id => {
+                    break error.expect("sticky policy rejection error");
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("sticky listener job must end");
+    assert_eq!(
+        ended.code, "AUTH_UNSUPPORTED",
+        "unexpected error: {ended:?}"
+    );
+    let stored = fs::read_to_string(&policies_path).expect("read stored policy");
+    assert!(
+        stored.contains("totp-v1"),
+        "stored TOTP policy must not be downgraded: {stored}"
+    );
+
     cancel.cancel();
     let _ = handle.await;
 }

@@ -380,6 +380,29 @@ fn peer_names_identifier_dirs_and_peer_name_files_are_strict() {
     let two = ExpectedPeerNames::parse_lines("connector.mxcat.test\nconnector2.mxcat.test\n")
         .expect("two lines");
     assert_eq!(two.len(), 2);
+    for count in [16usize, 17, 32] {
+        let names = (0..count)
+            .map(|index| format!("connector{index}.mxcat.test"))
+            .collect::<Vec<_>>();
+        let parsed = ExpectedPeerNames::parse_lines(&names.join("\n"))
+            .unwrap_or_else(|error| panic!("{count} peer names rejected: {error}"));
+        assert_eq!(parsed.len(), count);
+        let direct = ExpectedPeerNames::new(
+            names
+                .iter()
+                .map(|name| LocalPeerName::new(name).expect("peer name")),
+        )
+        .unwrap_or_else(|error| panic!("{count} direct peer names rejected: {error}"));
+        assert_eq!(direct.len(), count);
+    }
+    let too_many_lines = (0..33)
+        .map(|index| format!("connector{index}.mxcat.test"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(ExpectedPeerNames::parse_lines(&too_many_lines).is_err());
+    let too_many_direct = (0..33)
+        .map(|index| LocalPeerName::new(&format!("connector{index}.mxcat.test")).expect("name"));
+    assert!(ExpectedPeerNames::new(too_many_direct).is_err());
     assert!(IdentityDir::new("").is_err());
     assert!(IdentityDir::new("/tmp/lab\n").is_err());
     assert!(

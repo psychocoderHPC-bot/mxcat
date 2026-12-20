@@ -141,7 +141,7 @@ def repo_check(root: Path, vectors: dict[str, Any]) -> list[dict[str, Any]]:
         lowered = rel.lower()
         suffix = Path(rel).suffix.lower()
         base = Path(rel).name.lower()
-        if rel.startswith("tests/2fa/") or rel.startswith("examples/2fa/"):
+        if rel.startswith("tests/2fa/") or rel.startswith("examples/2fa/") or rel.startswith("docs/"):
             if suffix in {".pem", ".key", ".p12", ".pfx", ".enc", ".png", ".svg", ".ppm", ".pgm"}:
                 findings.append({"path": rel, "category": "committed_secret_or_image_extension"})
             if base in {"passphrase", "passphrase.txt", "vault-key", "wrapped-key", "otpauth-uri.txt"}:
@@ -229,6 +229,30 @@ def self_test(markers: dict[str, Any], vectors: dict[str, Any], root: Path) -> t
                 "status": "PASS" if not missing else "FAIL",
                 "detected_categories": sorted(detected),
                 "missing_categories": missing,
+            }
+        )
+
+        import subprocess
+
+        repo_root = base / "repo"
+        (repo_root / "docs").mkdir(parents=True, mode=0o700)
+        (repo_root / "docs" / "fake.png").write_bytes(b"not-a-real-image")
+        (repo_root / "docs" / "key.pem").write_text("not-a-real-key\n", encoding="utf-8")
+        subprocess.check_call(["git", "init", "-q", str(repo_root)])
+        repo_hits = repo_check(repo_root, vectors)
+        hits = {(item["path"], item["category"]) for item in repo_hits}
+        expected_hits = {
+            ("docs/fake.png", "committed_secret_or_image_extension"),
+            ("docs/key.pem", "committed_secret_or_image_extension"),
+        }
+        missing_hits = sorted(expected_hits - hits)
+        unexpected_hits = sorted(hits - expected_hits)
+        findings.append(
+            {
+                "case": "docs-repo-artifacts",
+                "status": "PASS" if not missing_hits and not unexpected_hits else "FAIL",
+                "missing_findings": missing_hits,
+                "unexpected_findings": unexpected_hits,
             }
         )
     return all(item["status"] == "PASS" for item in findings), findings

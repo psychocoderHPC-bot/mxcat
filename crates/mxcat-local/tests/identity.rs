@@ -227,7 +227,17 @@ fn peer_name_file_supports_lists_and_rejects_bad_lines() {
     assert!(parse_peer_names(b"*.mxcat.test\n").is_err());
     assert!(parse_peer_names(b"ip 127.0.0.1\n").is_err());
     assert!(parse_peer_names(b"a.mxcat.test\na.mxcat.test\n").is_err());
-    let too_many = (0..40)
+    let max_names = (0..32)
+        .map(|i| format!("peer{i}.mxcat.test"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        parse_peer_names(max_names.as_bytes())
+            .expect("32 names")
+            .len(),
+        32
+    );
+    let too_many = (0..33)
         .map(|i| format!("peer{i}.mxcat.test"))
         .collect::<Vec<_>>()
         .join("\n");
