@@ -19,8 +19,9 @@ use mxcat_cli::cli::{
 use mxcat_cli::config::{
     CONFIG_INVALID, CONFIG_NOT_FOUND, ConfigError, ENV_CONFIG, ENV_DEVICE_NAME,
     ENV_DISCOVERY_TIMEOUT, ENV_FORBIDDEN, ENV_HANDSHAKE_TIMEOUT, ENV_HEARTBEAT, ENV_INVALID,
-    ENV_LOG_LEVEL, ENV_NO_COLOR, ENV_PROFILE, ENV_STUN, ENV_TIMEOUT, ENV_TURN, ENV_WAIT,
-    INVALID_SETTINGS, MANDATORY_AUTH_METHOD, ResolvedInvocation, resolve_invocation_with_env,
+    ENV_LOG_LEVEL, ENV_NO_AUTO_START, ENV_NO_COLOR, ENV_PROFILE, ENV_STUN, ENV_TIMEOUT, ENV_TURN,
+    ENV_WAIT, INVALID_SETTINGS, MANDATORY_AUTH_METHOD, ResolvedInvocation,
+    resolve_invocation_with_env,
 };
 use mxcat_cli::output::{
     ErrorEvent, Output, PromptDestination, ReadyEvent, ResultEvent, StatusEvent, StatusJob,
@@ -637,12 +638,14 @@ fn env_overrides_all_allowlisted_variables() {
             (ENV_DISCOVERY_TIMEOUT, "1m"),
             (ENV_LOG_LEVEL, "trace"),
             (ENV_NO_COLOR, "TRUE"),
+            (ENV_NO_AUTO_START, "yes"),
             (ENV_PROFILE, "work"),
             (ENV_DEVICE_NAME, "mxcat@env-host"),
         ],
     );
     let settings = &resolved.settings;
     assert_eq!(settings.profile, "work");
+    assert!(!settings.auto_start_daemon);
     assert_eq!(settings.login.device_name, "mxcat@env-host");
     assert_eq!(settings.heartbeat.as_millis(), 15_000);
     assert_eq!(settings.timeout.as_millis(), 180_000);
@@ -687,6 +690,23 @@ fn env_overrides_all_allowlisted_variables() {
         );
     }
 
+    // Auto-start is controlled independently by MXCAT_NO_AUTO_START.
+    assert!(resolve(&invocation, &[]).settings.auto_start_daemon);
+    for value in ["1", "true", "yes", "on", "TRUE"] {
+        assert!(
+            !resolve(&invocation, &[(ENV_NO_AUTO_START, value)])
+                .settings
+                .auto_start_daemon
+        );
+    }
+    for value in ["0", "false", "no", "off", "False"] {
+        assert!(
+            resolve(&invocation, &[(ENV_NO_AUTO_START, value)])
+                .settings
+                .auto_start_daemon
+        );
+    }
+
     // Unknown non-secret MXCAT_ variables are ignored.
     let unknown = resolve(&invocation, &[("MXCAT_UNRELATED", "ignored")]);
     assert_eq!(unknown.settings, resolve(&invocation, &[]).settings);
@@ -722,6 +742,9 @@ fn malformed_env_values_are_rejected() {
         (ENV_NO_COLOR, "maybe"),
         (ENV_NO_COLOR, "2"),
         (ENV_NO_COLOR, ""),
+        (ENV_NO_AUTO_START, "maybe"),
+        (ENV_NO_AUTO_START, "2"),
+        (ENV_NO_AUTO_START, ""),
         (ENV_DEVICE_NAME, ""),
         (ENV_DEVICE_NAME, " leading"),
         (ENV_DEVICE_NAME, "trailing "),

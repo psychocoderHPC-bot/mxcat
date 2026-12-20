@@ -11,9 +11,9 @@ use common::*;
 use mxcat_core::{CoreError, ErrorCode, ExitStatus};
 use mxcat_runtime::shutdown::MAX_LOG_LINE_BYTES;
 use mxcat_runtime::{
-    DaemonError, LogError, LogLevel, LogOptions, StoreError, build_dispatch,
-    exit_code_for_daemon_error, exit_code_for_ipc, exit_code_for_status, redact_log_line,
-    resolve_log_level,
+    DaemonError, DaemonExitReason, DaemonExitReport, LogError, LogLevel, LogOptions, StoreError,
+    build_dispatch, exit_code_for_daemon_error, exit_code_for_daemon_exit, exit_code_for_ipc,
+    exit_code_for_status, redact_log_line, resolve_log_level,
 };
 use mxcat_tcp::TcpError;
 
@@ -213,6 +213,34 @@ fn exit_status_mapping_helpers_cover_core_tcp_ipc_and_daemon() {
     );
     assert_eq!(exit_code_for_daemon_error(&DaemonError::AlreadyRunning), 9);
     assert_eq!(exit_code_for_daemon_error(&DaemonError::Restore(ipc)), 10);
+
+    let exit_report = |reason, accept_error, shutdown_timed_out| DaemonExitReport {
+        reason,
+        remaining_tasks: 0,
+        shutdown_timed_out,
+        socket_removed: true,
+        stopped_jobs: 0,
+        accept_error,
+    };
+    for reason in [
+        DaemonExitReason::IdleTimeout,
+        DaemonExitReason::ShutdownRequested,
+    ] {
+        assert_eq!(
+            exit_code_for_daemon_exit(&exit_report(reason, false, false)),
+            0
+        );
+    }
+    for (accept_error, shutdown_timed_out) in [(true, false), (false, true), (true, true)] {
+        assert_eq!(
+            exit_code_for_daemon_exit(&exit_report(
+                DaemonExitReason::ShutdownRequested,
+                accept_error,
+                shutdown_timed_out,
+            )),
+            9
+        );
+    }
 }
 
 #[test]

@@ -1577,3 +1577,165 @@ fn mxcat_no_color_suppresses_ansi_for_early_errors_on_pty() {
     assert!(output.contains("CONFIG_INVALID"), "{output:?}");
     assert!(!output.contains('\x1b'), "unexpected ANSI: {output:?}");
 }
+
+#[test]
+fn stop_connect_only_without_daemon_is_idempotent_and_does_not_spawn() {
+    let env = TestEnv::new();
+    let paths = env.paths("default");
+
+    let out = env.run(&["--json", "stop", "--name", "missing", "--connect-only"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        output_text(&out).1
+    );
+    let (stdout, stderr) = output_text(&out);
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+    let events = json_lines(&stdout);
+    assert_eq!(events.len(), 1, "stdout: {stdout}");
+    assert_eq!(events[0]["schema"].as_u64(), Some(1));
+    assert_eq!(events[0]["event"].as_str(), Some("result"));
+    assert_eq!(events[0]["action"].as_str(), Some("stop"));
+    assert!(
+        events[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("no running daemon"),
+        "event: {}",
+        events[0]
+    );
+    assert!(
+        !env.runtime_dir.join("mxcat").exists(),
+        "connect-only stop must not spawn a daemon or create runtime state"
+    );
+    assert!(!paths.socket_path.exists());
+}
+
+#[test]
+fn stop_connect_only_stops_existing_job_and_treats_missing_job_as_success() {
+    let env = TestEnv::new();
+    let rt = build_rt();
+    let daemon = start_mock_daemon(&rt, &env, "default");
+    let paths = daemon.paths.clone();
+
+    let listen = ChildSession::spawn(
+        &env,
+        &[
+            "--json",
+            "listen",
+            "foo",
+            "-p",
+            "4096",
+            "--no-stun",
+            "--turn",
+            "off",
+        ],
+    );
+    let line = listen.wait_line(Duration::from_secs(5));
+    let ready: Value = serde_json::from_str(&line).expect("ready json");
+    assert_eq!(ready["event"].as_str(), Some("ready"));
+
+    let stop = env.run(&["--json", "stop", "--name", "foo", "--connect-only"]);
+    let event = assert_result_json(&stop, "stop");
+    assert!(
+        event["message"].as_str().unwrap().contains("stopped job"),
+        "event: {event}"
+    );
+    let (status, _stdout, stderr) = listen.finish(Duration::from_secs(5));
+    assert_eq!(status.code(), Some(0), "listener stderr: {stderr}");
+    assert!(status_jobs(&rt, &paths).is_empty());
+
+    let again = env.run(&["--json", "stop", "--name", "foo", "--connect-only"]);
+    let event = assert_result_json(&again, "stop");
+    assert!(
+        event["message"]
+            .as_str()
+            .unwrap()
+            .contains("already stopped"),
+        "event: {event}"
+    );
+
+    let missing_job = env.run(&["--json", "stop", "--job", "l99", "--connect-only"]);
+    let event = assert_result_json(&missing_job, "stop");
+    assert!(
+        event["message"]
+            .as_str()
+            .unwrap()
+            .contains("already stopped"),
+        "event: {event}"
+    );
+
+    let report = daemon.finish(&rt);
+    assert!(report.socket_removed);
+    assert!(!paths.socket_path.exists());
+}
+
+#[test]
+fn default_stop_still_auto_starts_daemon_and_reports_missing_job() {
+    let env = TestEnv::new();
+    let rt = build_rt();
+    let paths = env.paths("default");
+
+    let out = env.run(&["--json", "stop", "--name", "missing"]);
+    let event = assert_error_json(&out, "NOT_FOUND", 2);
+    assert!(
+        event["message"].as_str().unwrap().contains("job not found"),
+        "event: {event}"
+    );
+    assert!(
+        wait_for_socket(&paths, Duration::from_secs(2)),
+        "ordinary stop did not auto-start the daemon"
+    );
+    let pid = daemon_pid(&rt, &paths);
+    let mut guard = PidGuard::new(pid);
+    send_signal(pid, "TERM");
+    assert!(wait_until(Duration::from_secs(5), || !paths
+        .socket_path
+        .exists()));
+    assert!(wait_until(Duration::from_secs(3), || !pid_running(pid)));
+    guard.disarm();
+}
+
+#[test]
+fn no_auto_start_env_blocks_spawn_and_keeps_existing_daemon_usable() {
+    let env = TestEnv::new();
+    let rt = build_rt();
+    let paths = env.paths("default");
+
+    for args in [
+        vec!["--json", "status"],
+        vec!["--json", "stop", "--name", "foo"],
+        vec![
+            "--json",
+            "listen",
+            "foo",
+            "-p",
+            "4096",
+            "--no-stun",
+            "--turn",
+            "off",
+        ],
+    ] {
+        let out = env.run_with_env(&args, &[("MXCAT_NO_AUTO_START", "1")]);
+        let event = assert_error_json(&out, "DAEMON_FAILURE", 9);
+        assert!(
+            event["message"]
+                .as_str()
+                .unwrap()
+                .contains("auto-start is disabled"),
+            "args {args:?} event: {event}"
+        );
+        assert!(
+            !env.runtime_dir.join("mxcat").exists(),
+            "args {args:?} created runtime state or spawned a daemon"
+        );
+    }
+
+    let daemon = start_mock_daemon(&rt, &env, "default");
+    let status = env.run_with_env(&["--json", "status"], &[("MXCAT_NO_AUTO_START", "1")]);
+    assert_status_json(&status);
+    let report = daemon.finish(&rt);
+    assert!(report.socket_removed);
+    assert!(!paths.socket_path.exists());
+}

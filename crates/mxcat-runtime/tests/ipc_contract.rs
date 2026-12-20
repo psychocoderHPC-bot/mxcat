@@ -878,3 +878,65 @@ async fn private_version_mismatch_preserves_request_id_and_surfaces_error() {
     cancel.cancel();
     let _ = handle.await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connect_if_running_handles_absent_stale_unsafe_and_live_daemon() {
+    let env = TestEnv::new();
+    let paths = env.paths("default");
+
+    // Missing runtime directories/socket mean no running daemon.
+    let absent = IpcClient::connect_if_running(&paths.socket_path)
+        .await
+        .expect("absent socket");
+    assert!(absent.is_none());
+    assert!(!paths.runtime_dir.exists());
+
+    // A stale socket file with no accepting process is also treated as absent.
+    paths.prepare_runtime().unwrap();
+    let stale = StdUnixListener::bind(&paths.socket_path).unwrap();
+    set_mode(&paths.socket_path, 0o600);
+    drop(stale);
+    assert!(paths.socket_path.exists());
+    assert!(
+        IpcClient::connect_if_running(&paths.socket_path)
+            .await
+            .expect("stale socket")
+            .is_none()
+    );
+    fs::remove_file(&paths.socket_path).unwrap();
+
+    // Unsafe socket permissions stay fail-closed instead of looking absent.
+    let unsafe_listener = StdUnixListener::bind(&paths.socket_path).unwrap();
+    set_mode(&paths.socket_path, 0o666);
+    let error = IpcClient::connect_if_running(&paths.socket_path)
+        .await
+        .expect_err("unsafe socket must fail");
+    assert_eq!(error.code, "IPC_FAILURE");
+    assert!(
+        error.message.contains("permissions"),
+        "unexpected error: {}",
+        error.message
+    );
+    drop(unsafe_listener);
+    fs::remove_file(&paths.socket_path).unwrap();
+
+    // A live daemon returns a connected client that can complete a request.
+    let config = DaemonConfig::new(paths.clone())
+        .unwrap()
+        .with_peer_uid_source(std::sync::Arc::new(FixedPeerUid(
+            mxcat_runtime::current_uid().unwrap(),
+        )));
+    let engine = std::sync::Arc::new(MockEngine::new());
+    let store = env.store(&paths);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let handle = spawn_daemon(config, engine, store, cancel.clone()).await;
+    let _ready = ready_client(&paths).await;
+    let mut client = IpcClient::connect_if_running(&paths.socket_path)
+        .await
+        .expect("live connect")
+        .expect("running daemon");
+    let pong = client.call(IpcRequest::Ping).await.expect("ping");
+    assert!(matches!(pong, IpcResult::Pong { .. }));
+    cancel.cancel();
+    assert_eq!(handle.await.unwrap().unwrap().remaining_tasks, 0);
+}

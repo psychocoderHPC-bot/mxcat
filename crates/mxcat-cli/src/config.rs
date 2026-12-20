@@ -60,6 +60,8 @@ pub const ENV_LOG_LEVEL: &str = "MXCAT_LOG_LEVEL";
 pub const ENV_NO_COLOR: &str = "MXCAT_NO_COLOR";
 /// Environment variable selecting the Matrix device display name.
 pub const ENV_DEVICE_NAME: &str = "MXCAT_DEVICE_NAME";
+/// Environment variable disabling daemon auto-start for client commands.
+pub const ENV_NO_AUTO_START: &str = "MXCAT_NO_AUTO_START";
 
 /// Default configuration path relative to the XDG config directory.
 pub const DEFAULT_CONFIG_RELATIVE_PATH: &str = "mxcat/config.toml";
@@ -187,6 +189,8 @@ pub struct ResolvedSettings {
     pub privacy: ResolvedPrivacyConfig,
     /// Effective Matrix login device display-name setting.
     pub login: ResolvedLoginConfig,
+    /// Whether client commands may auto-start the profile daemon.
+    pub auto_start_daemon: bool,
     /// Effective logging and color configuration.
     pub log: ResolvedLogConfig,
 }
@@ -259,6 +263,7 @@ struct EnvSettings {
     log_level: Option<LogLevel>,
     no_color: Option<bool>,
     device_name: Option<String>,
+    no_auto_start: Option<bool>,
 }
 
 /// Resolve settings for one invocation using the process environment.
@@ -478,6 +483,7 @@ pub fn resolve_invocation_with_env(
         discovery_timeout,
         privacy: ResolvedPrivacyConfig { strict_isolation },
         login: ResolvedLoginConfig { device_name },
+        auto_start_daemon: !env_settings.no_auto_start.unwrap_or(false),
         log: ResolvedLogConfig {
             verbose: invocation.log.verbose,
             quiet: invocation.log.quiet,
@@ -1012,6 +1018,15 @@ fn parse_env_settings(env: &BTreeMap<String, String>) -> Result<EnvSettings, Con
         })?),
         None => None,
     };
+    let no_auto_start = match env.get(ENV_NO_AUTO_START) {
+        Some(raw) => Some(parse_env_bool(raw).ok_or_else(|| {
+            ConfigError::new(
+                ENV_INVALID,
+                format!("{ENV_NO_AUTO_START} must be one of true/false, 1/0, yes/no or on/off"),
+            )
+        })?),
+        None => None,
+    };
     let device_name = match env.get(ENV_DEVICE_NAME) {
         Some(raw) => Some(
             DeviceDisplayName::parse(raw)
@@ -1039,6 +1054,7 @@ fn parse_env_settings(env: &BTreeMap<String, String>) -> Result<EnvSettings, Con
         log_level,
         no_color,
         device_name,
+        no_auto_start,
     })
 }
 
@@ -1141,6 +1157,7 @@ fn is_relevant_env_key(key: &str) -> bool {
             | ENV_LOG_LEVEL
             | ENV_NO_COLOR
             | ENV_DEVICE_NAME
+            | ENV_NO_AUTO_START
             | "XDG_CONFIG_HOME"
             | "HOME"
     )
