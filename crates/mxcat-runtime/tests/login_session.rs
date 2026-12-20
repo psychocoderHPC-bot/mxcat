@@ -6238,3 +6238,280 @@ async fn failed_poll_login_binding_save_leaves_no_credentials_or_session() {
     assert_eq!(report.remaining_tasks, 0);
     let _ = env;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn logout_racing_login_start_cannot_restore_prior_session() {
+    let mut fx = start_seeded_fixture(
+        "logout-race-login-start",
+        ApprovalState::empty(),
+        Vec::new(),
+    )
+    .await;
+    fx.backend.set_sync_success();
+    fx.backend.set_expected_device("DEV1");
+    fx.backend.set_sync_live_device(Some("DEV-OTHER"));
+    let gate = fx.backend.block_next_start_login();
+    let login_paths = fx.paths.clone();
+    let login_task = tokio::spawn(async move {
+        let mut client = ready_client(&login_paths).await;
+        client
+            .call(IpcRequest::Login {
+                user: "@alice:example.org".to_owned(),
+                homeserver: None,
+                passphrase: Some(SecretText::new("passphrase")),
+                strict_isolation: false,
+                device_name: None,
+            })
+            .await
+    });
+    assert!(gate.wait_entered(Duration::from_secs(3)).await);
+    let cancels_before = fx.backend.cancel_calls();
+    let logout_paths = fx.paths.clone();
+    let logout_task = tokio::spawn(async move {
+        let mut client = ready_client(&logout_paths).await;
+        client.call(IpcRequest::Logout).await
+    });
+    let _ = tokio::time::timeout(Duration::from_millis(100), async {
+        loop {
+            if fx.backend.cancel_calls() > cancels_before {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    gate.release();
+    let login_error = login_task
+        .await
+        .expect("login join")
+        .expect_err("mismatched sync login must fail");
+    assert_eq!(login_error.code, "LOGIN_ACCOUNT_MISMATCH");
+    let logout = logout_task
+        .await
+        .expect("logout join")
+        .expect("logout result");
+    assert!(matches!(logout, IpcResult::LoggedOut { .. }));
+    assert!(
+        fx.store.load_credentials().unwrap().is_none(),
+        "logout must not be undone by rejected-login prior-session restore"
+    );
+    assert!(
+        fx.backend.live_session().is_none(),
+        "prior backend session must not survive logout"
+    );
+    let devices = fx
+        .client
+        .call(IpcRequest::Devices)
+        .await
+        .expect_err("session remains logged out");
+    assert_eq!(devices.code, "LOGIN_REQUIRED");
+    fx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lock_racing_login_start_cancels_pending_flow() {
+    let mut fixture = start_fixture("lock-race-login-start").await;
+    let gate = fixture.backend.block_next_start_login();
+    let login_paths = fixture.paths.clone();
+    let login_task = tokio::spawn(async move {
+        let mut client = ready_client(&login_paths).await;
+        client
+            .call(IpcRequest::Login {
+                user: "@alice:example.org".to_owned(),
+                homeserver: None,
+                passphrase: Some(SecretText::new("STORE-PASSPHRASE")),
+                strict_isolation: false,
+                device_name: None,
+            })
+            .await
+    });
+    assert!(gate.wait_entered(Duration::from_secs(3)).await);
+    let cancels_before = fixture.backend.cancel_calls();
+    let lock_paths = fixture.paths.clone();
+    let lock_task = tokio::spawn(async move {
+        let mut client = ready_client(&lock_paths).await;
+        client.call(IpcRequest::Lock).await
+    });
+    let _ = tokio::time::timeout(Duration::from_millis(100), async {
+        loop {
+            if fixture.backend.cancel_calls() > cancels_before {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    gate.release();
+    let started = login_task
+        .await
+        .expect("login join")
+        .expect("login start result");
+    let login_id = match started {
+        IpcResult::LoginStarted {
+            login_id: Some(id), ..
+        } => id,
+        other => panic!("expected LoginStarted, got {other:?}"),
+    };
+    let locked = lock_task.await.expect("lock join").expect("lock result");
+    assert!(matches!(locked, IpcResult::Locked));
+    fixture.clock.advance(1_000);
+    let stale = fixture
+        .client
+        .call(IpcRequest::LoginPoll { login_id })
+        .await
+        .expect_err("lock must cancel login installed by racing start");
+    assert_eq!(stale.code, "NOT_FOUND");
+    assert_eq!(
+        fixture.backend.state.lock().unwrap().poll_calls,
+        0,
+        "cancelled flow must not reach backend poll after lock"
+    );
+    stop_fixture(fixture).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rejected_relogin_prior_restore_persistence_failure_fails_closed() {
+    let env = EngineEnv::new("reject-restore-persist-fail");
+    let paths = env.paths("default");
+    let provider = Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1));
+    let store_impl = ProfileStateStore::open(&paths, provider).expect("open store");
+    store_impl.unlock("passphrase").expect("unlock store");
+    store_impl
+        .save_credentials(&refreshed_credentials("OLD-TOKEN", 10))
+        .expect("seed credentials");
+    let controlled = ControlledStore::new(Arc::new(store_impl));
+    let store: Arc<dyn StateStore> = controlled.clone();
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let backend = Arc::new(MockLoginBackend::new());
+    let engine = Arc::new(RuntimeEngine::with_backends_and_clock(
+        backend.clone(),
+        Arc::new(UnavailableRtcBackend),
+        clock.clone(),
+    ));
+    let cancel = CancellationToken::new();
+    let handle = spawn_engine_daemon(
+        DaemonConfig::new(paths.clone()).expect("daemon config"),
+        engine,
+        store.clone(),
+        cancel.clone(),
+    )
+    .await;
+    let mut client = ready_client(&paths).await;
+    let user = "@alice:example.org";
+    backend.set_expected_device("DEV-EXPECTED");
+    backend.push_outcome(success_outcome(
+        user,
+        "DEV-NEW",
+        "https://matrix.example.org",
+        "REJECTED-RELOGIN-TOKEN",
+    ));
+    backend.push_restore_refreshed(refreshed_credentials("PRIOR-REFRESH-TOKEN", 20));
+    controlled.set_fail_credentials_save(true);
+    let started = client
+        .call(IpcRequest::Login {
+            user: user.to_owned(),
+            homeserver: None,
+            passphrase: Some(SecretText::new("passphrase")),
+            strict_isolation: false,
+            device_name: None,
+        })
+        .await
+        .expect("relogin start");
+    let login_id = match started {
+        IpcResult::LoginStarted {
+            login_id: Some(id), ..
+        } => id,
+        other => panic!("expected LoginStarted, got {other:?}"),
+    };
+    clock.advance(1_000);
+    let error = client
+        .call(IpcRequest::LoginPoll { login_id })
+        .await
+        .expect_err("prior restore persistence failure must fail login");
+    assert_eq!(error.code, "STORAGE_FAILURE");
+    assert!(
+        store.load_credentials().unwrap().is_none(),
+        "failed prior restore must clear stored credentials"
+    );
+    assert!(
+        store.load_account_binding().unwrap().is_some(),
+        "logout-independent account binding must remain"
+    );
+    assert!(
+        backend.live_session().is_none(),
+        "failed prior restore must not leave a live session"
+    );
+    let devices = client
+        .call(IpcRequest::Devices)
+        .await
+        .expect_err("failed prior restore leaves no session");
+    assert_eq!(devices.code, "LOGIN_REQUIRED");
+    drop(client);
+    cancel.cancel();
+    let report = handle.await.expect("daemon join").expect("daemon result");
+    assert_eq!(report.remaining_tasks, 0);
+    let _ = env;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unlock_post_save_binding_failure_clears_refreshed_credentials() {
+    let env = EngineEnv::new("unlock-post-save-binding-fail");
+    let paths = env.paths("default");
+    {
+        let provider = Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1));
+        let seed = ProfileStateStore::open(&paths, provider).expect("open seed store");
+        seed.unlock("STORE-PASSPHRASE-SECRET-E")
+            .expect("unlock seed store");
+        seed.save_credentials(&refreshed_credentials("OLD-TOKEN", 10))
+            .expect("seed credentials");
+    }
+    let provider = Arc::new(UnlockablePassphraseKeyProvider::with_iterations(1));
+    let base: Arc<dyn StateStore> =
+        Arc::new(ProfileStateStore::open(&paths, provider).expect("reopen locked store"));
+    let controlled = ControlledStore::new(base);
+    controlled.set_fail_account_binding_save(true);
+    let store: Arc<dyn StateStore> = controlled.clone();
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let backend = Arc::new(MockLoginBackend::new());
+    backend.push_restore_refreshed(refreshed_credentials("REFRESHED-ON-UNLOCK", 20));
+    let engine = Arc::new(RuntimeEngine::with_backends_and_clock(
+        backend.clone(),
+        Arc::new(UnavailableRtcBackend),
+        clock,
+    ));
+    let cancel = CancellationToken::new();
+    let handle = spawn_engine_daemon(
+        DaemonConfig::new(paths.clone()).expect("daemon config"),
+        engine,
+        store.clone(),
+        cancel.clone(),
+    )
+    .await;
+    let mut client = ready_client(&paths).await;
+    let error = client
+        .call(IpcRequest::Unlock {
+            passphrase: SecretText::new("STORE-PASSPHRASE-SECRET-E"),
+        })
+        .await
+        .expect_err("binding persistence failure must fail unlock");
+    assert_eq!(error.code, "STORAGE_FAILURE");
+    assert!(
+        store.load_credentials().unwrap().is_none(),
+        "post-refresh binding failure must delete the newly saved credentials"
+    );
+    assert!(store.load_account_binding().unwrap().is_none());
+    assert!(
+        backend.live_session().is_none(),
+        "failed unlock must log out the restored backend session"
+    );
+    let devices = client
+        .call(IpcRequest::Devices)
+        .await
+        .expect_err("failed unlock leaves no session");
+    assert_eq!(devices.code, "LOGIN_REQUIRED");
+    drop(client);
+    cancel.cancel();
+    let report = handle.await.expect("daemon join").expect("daemon result");
+    assert_eq!(report.remaining_tasks, 0);
+    let _ = env;
+}
