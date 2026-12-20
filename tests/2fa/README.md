@@ -32,12 +32,13 @@ This directory contains synthetic fixtures, self-checks, a leak scanner, and a s
 | `provenance_selftest.py` | Exercises binary provenance verification, including rejection of an old revision/tree with a matching hash, workspace revision/tree mismatches, and uncommitted workspace changes detected through `git status`/`git diff-index`. |
 | `cleanup_fixtures_selftest.py` | Exercises cleanup refusal for missing/wrong/empty marker content, symlink targets including trailing slashes, filesystem and repository roots, ancestor directories containing the repository, and targets inside a symlinked repository path. |
 | `cli_surface_selftest.py` | Exercises required-CLI propagation for feature-off binaries with identical help, feature-on binaries missing `--2fa`/`--2fa-stdin`, and nonzero matrix exits on F04/F05. |
-| `features_selftest.py` | Mutates temporary copies of workspace manifests to verify cross-crate feature resolution and default-off failure for direct and forwarded `local-signaling`, `totp-v1`, and keyring defaults. |
+| `features_selftest.py` | Mutates temporary copies of workspace manifests to verify cross-crate and target-scoped feature resolution and default-off failure for direct and forwarded `local-signaling`, `totp-v1`, and keyring defaults. |
+| `metadata_gate_selftest.py` | Exercises `metadata_gate.py` resolved feature and dependency checks: complete Android TOTP wiring passes; missing `totp-v1` feature, missing normal `mxcat-runtime`->`mxcat-totp` edge, dev-only edge, forbidden packages, forbidden features, and forbidden dependency edges fail closed. |
 | `leak-scan.py` | Scans logs/status/history/Matrix-fixture directories for seed, code, passphrase, URI, QR, secret-assignment, and private-key markers; QR detection matches rectangular terminal block structure with light-module spaces and density rather than contiguous runs; `--self-test` uses the actual renderer fixture, checks normal-docs negatives, and verifies `--repo-check`. Findings and failure summaries report only count/category metadata and paths, never matched values. |
 | `qr-terminal-renderer-fixture.json` | Actual `mxcat-totp` Dense1x2 terminal QR output rows (escaped JSON strings) for the public synthetic test seed; used only by the leak-scanner and renderer regression fixture check. |
 | `run_matrix.py` | Runs fixture self-checks, probes an optional CLI binary, enforces clean-workspace binary provenance, and emits sanitized per-case PASS/FAIL/SKIP with caller-reported cargo test evidence and explicit runtime/CLI/external/Android limitations. |
-| `features.py` | Parses workspace Cargo manifests, resolves cross-crate feature forwarding, and checks `totp-v1`, `local-signaling`, `device-v1`, and keyring default-off invariants. |
-| `metadata_gate.py` | Checks `cargo metadata` package sets for required/forbidden dependencies, used for Android keyring/Linux dependency gating. |
+| `features.py` | Parses workspace Cargo manifests, resolves cross-crate and target-scoped feature forwarding, and checks `totp-v1`, `local-signaling`, `device-v1`, and keyring default-off invariants. |
+| `metadata_gate.py` | Checks `cargo metadata` package sets and `resolve.nodes[].features`/deps for required/forbidden packages, resolved features, and normal dependency edges, used for Android keyring/Linux dependency gating and TOTP wiring. |
 
 Wrappers: [`scripts/2fa-matrix.sh`](../../scripts/2fa-matrix.sh) and [`scripts/2fa-leak-scan.sh`](../../scripts/2fa-leak-scan.sh).
 
@@ -55,6 +56,7 @@ tests/2fa/provenance_selftest.py
 tests/2fa/cleanup_fixtures_selftest.py
 tests/2fa/cli_surface_selftest.py
 tests/2fa/features_selftest.py
+tests/2fa/metadata_gate_selftest.py
 tests/2fa/leak-scan.py --self-test --repo-check
 scripts/2fa-matrix.sh --list
 scripts/2fa-matrix.sh --dry-run --suite all

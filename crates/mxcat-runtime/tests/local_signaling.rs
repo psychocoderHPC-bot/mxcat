@@ -152,8 +152,11 @@ mod lab {
     }
 }
 
-use std::net::{Ipv4Addr, SocketAddr};
+#[cfg(target_os = "linux")]
+use std::net::Ipv4Addr;
+use std::net::SocketAddr;
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -256,8 +259,10 @@ fn free_port() -> u16 {
     engine_common::allocate_loopback_port()
 }
 
+#[cfg(target_os = "linux")]
 static MDNS_TEST_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+#[cfg(target_os = "linux")]
 fn mdns_available_interface() -> Option<(String, Ipv4Addr)> {
     let mut interfaces: Vec<String> = std::fs::read_dir("/sys/class/net")
         .ok()?
@@ -273,16 +278,19 @@ fn mdns_available_interface() -> Option<(String, Ipv4Addr)> {
     None
 }
 
+#[cfg(target_os = "linux")]
 fn mdns_test_interface() -> (String, Ipv4Addr) {
     mdns_available_interface()
         .expect("no multicast-capable private IPv4 interface is available for mDNS fixture")
 }
 
+#[cfg(target_os = "linux")]
 fn subnet24(ip: Ipv4Addr) -> String {
     let octets = ip.octets();
     format!("{}.{}.{}.0/24", octets[0], octets[1], octets[2])
 }
 
+#[cfg(target_os = "linux")]
 fn mdns_spec(
     interface: &str,
     ice_interface: Option<&str>,
@@ -1108,8 +1116,16 @@ async fn local_mdns_policy_error_and_stored_matrix_policy_rejection() {
         })
         .await
         .expect_err("loopback mDNS interface must fail closed");
-    assert_eq!(error.code, "LOCAL_POLICY_UNSUPPORTED");
-    assert!(error.message.contains("direct") || error.message.contains("interface"));
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(error.code, "LOCAL_POLICY_UNSUPPORTED");
+        assert!(error.message.contains("direct") || error.message.contains("interface"));
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        assert_eq!(error.code, "LOCAL_SIGNALING_UNSUPPORTED");
+        assert!(error.message.contains("Linux"));
+    }
 
     // A stored Matrix service policy must not be weakened or substituted.
     let paths = env.paths("local-policy");
@@ -1187,6 +1203,7 @@ async fn local_mdns_policy_error_and_stored_matrix_policy_rejection() {
     daemon.shutdown().await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mdns_lab_subnet_outside_signal_interface_rejected_before_browse() {
     let Some((interface, interface_ip)) = mdns_available_interface() else {
@@ -2110,6 +2127,7 @@ async fn daemon_without_local_feature_rejects_discover_and_listen_capabilities()
     let _ = tokio::time::timeout(Duration::from_secs(3), daemon).await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a multicast-capable private IPv4 interface and working mDNS sockets"]
 async fn mdns_runtime_advertise_discover_auth_ambiguity_and_cleanup() {
@@ -2299,6 +2317,7 @@ async fn mdns_runtime_advertise_discover_auth_ambiguity_and_cleanup() {
     let _ = target_task.await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a multicast-capable private IPv4 interface and working mDNS sockets"]
 async fn mdns_lab_subnet_filters_candidates_before_probe_and_keeps_counters() {
@@ -2422,7 +2441,7 @@ async fn mdns_lab_subnet_filters_candidates_before_probe_and_keeps_counters() {
     connector_daemon.shutdown().await;
 }
 
-#[cfg(feature = "webrtc-backend")]
+#[cfg(all(target_os = "linux", feature = "webrtc-backend"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a multicast-capable private IPv4 interface and working mDNS sockets"]
 async fn mdns_connector_stop_cancels_inflight_discovery_promptly() {
@@ -2471,6 +2490,7 @@ async fn mdns_connector_stop_cancels_inflight_discovery_promptly() {
     connector_daemon.shutdown().await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a multicast-capable private IPv4 interface and working mDNS sockets"]
 async fn mdns_connector_first_listener_appearing_after_half_startup_succeeds() {

@@ -290,8 +290,8 @@ jobs:
           targets: aarch64-linux-android
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Check Android arm64 all-features compile
-        run: cargo check --workspace --all-features --locked --target aarch64-linux-android
+      - name: Check Android arm64 all-features all-targets compile
+        run: cargo check --workspace --all-features --all-targets --locked --target aarch64-linux-android
 
   linux-arm64:
     name: Linux arm64 cross-build
@@ -363,6 +363,8 @@ jobs:
           echo "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c  $RUNNER_TEMP/cargo-deny.tar.gz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/cargo-deny.tar.gz" -C "$RUNNER_TEMP"
           sudo install -m 0755 "$RUNNER_TEMP/cargo-deny-0.22.3-x86_64-unknown-linux-musl/cargo-deny" /usr/local/bin/cargo-deny
+      - name: Assert deny targets cover every CI cross target
+        run: python3 scripts/check-deny-targets.py
       - name: Check advisories, licenses, bans and sources
         run: cargo deny check
       - name: Check fuzz harness dependency policy
@@ -636,7 +638,13 @@ jobs:
           python3 tests/2fa/metadata_gate.py \
             --metadata "$RUNNER_TEMP/2fa-android-metadata.json" \
             --label android-all-features \
-            --require mxcat-totp totp-rs qrcode argon2 chacha20poly1305 \
+            --require mxcat-totp mxcat-runtime mxcat-cli totp-rs qrcode argon2 chacha20poly1305 \
+            --require-feature mxcat-runtime=totp-v1 \
+            --require-feature mxcat-cli=totp-v1 \
+            --require-dep mxcat-runtime:mxcat-totp \
+            --require-dep mxcat-cli:mxcat-runtime \
+            --forbid-dep mxcat-local:mdns-sd \
+            --forbid-dep mxcat-totp:keyring \
             --forbid keyring zbus secret-service zbus-secret-service-keyring-store mdns-sd \
             --out "$RUNNER_TEMP/2fa-artifacts/android-metadata-gate.json"
           cargo metadata --locked --format-version 1 \
@@ -645,7 +653,14 @@ jobs:
             --metadata "$RUNNER_TEMP/2fa-default-metadata.json" \
             --label host-default \
             --require mxcat-totp \
-            --forbid keyring zbus secret-service zbus-secret-service-keyring-store \
+            --forbid-feature mxcat-runtime=totp-v1 \
+            --forbid-feature mxcat-runtime=local-signaling \
+            --forbid-feature mxcat-cli=totp-v1 \
+            --forbid-feature mxcat-cli=local-signaling \
+            --forbid-feature mxcat-totp=keyring \
+            --forbid-dep mxcat-runtime:mxcat-totp \
+            --forbid-dep mxcat-runtime:mxcat-local \
+            --forbid keyring zbus secret-service zbus-secret-service-keyring-store mdns-sd \
             --out "$RUNNER_TEMP/2fa-artifacts/default-metadata-gate.json"
       - name: Test core protocol, TOTP, runtime and CLI with feature-off defaults
         run: |
@@ -852,6 +867,7 @@ jobs:
           tests/2fa/cleanup_fixtures_selftest.py --out "$RUNNER_TEMP/2fa-artifacts/cleanup-fixture.json"
           tests/2fa/cli_surface_selftest.py --out "$RUNNER_TEMP/2fa-artifacts/cli-surface-fixture.json"
           tests/2fa/features_selftest.py --out "$RUNNER_TEMP/2fa-artifacts/features-fixture.json"
+          tests/2fa/metadata_gate_selftest.py --out "$RUNNER_TEMP/2fa-artifacts/metadata-gate-fixture.json"
           tests/2fa/leak-scan.py --self-test --repo-check \
             --out "$RUNNER_TEMP/2fa-artifacts/leak-scan.json"
           scripts/2fa-matrix.sh --suite leak \
