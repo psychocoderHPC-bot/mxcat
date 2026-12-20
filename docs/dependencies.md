@@ -9,11 +9,11 @@ This file records the reviewed dependency sources, pinned versions, resolved fea
 
 `Cargo.lock` uses format version 4 and contains 569 package entries: 10 workspace packages (nine `mxcat-*` crates plus `mxcat-feasibility`) and 559 external crates.io packages. The workspace members are `mxcat-cli`, `mxcat-core`, `mxcat-local`, `mxcat-matrix`, `mxcat-protocol`, `mxcat-rtc`, `mxcat-runtime`, `mxcat-tcp`, `mxcat-totp`, and `tools/feasibility` (`mxcat-feasibility`). Every external package comes from the crates.io registry. There are no git, path-external, vendored, or local-registry dependencies. The pre-local-signaling/TOTP `v0.1.0` tag lockfile has 513 entries (8 workspace packages and 505 external packages).
 
-Package counts differ by view because `cargo metadata` includes target-specific and optional lock entries, while `cargo tree` shows the selected host graph. The `Cargo.lock` count is authoritative for the repository graph.
+Package counts differ by view. On this Linux host, `cargo metadata --locked --format-version 1` reports 530 packages (10 workspace and 520 external) because the 39 entries contributed by inactive optional features (`keyring` and its platform/`zbus`/`secret-service` stack, and `mdns-sd` and its async/socket stack) are omitted; `cargo metadata --locked --all-features --format-version 1` reports all 569 entries matching `Cargo.lock`. `cargo tree` shows the selected host graph for the default features of the workspace members. The `Cargo.lock` count is authoritative for the repository graph.
 
 ## Reviewed sources and pinned versions
 
-Workspace pins use exact versions for the two protocol backends (`matrix-sdk =0.21.0`, `webrtc =0.21.4`) and semver ranges for the remaining libraries. The following are the principal resolved versions. `Cargo.lock` is authoritative.
+Workspace manifests pin exact (`=`) versions for the protocol backends (`matrix-sdk =0.21.0`, `webrtc =0.21.4`, `rtc =0.21.4`), TLS and local-signaling dependencies (`rustls =0.23.49`, `tokio-rustls =0.26.6`, `rustls-pki-types =1.16.0`, `x509-parser =0.18.1`, `nix =0.31.4`, `mdns-sd =0.23.1`, and dev-dependencies `rcgen =0.14.12` and `rqrr =0.11.0`), and TOTP/secret-handling dependencies (`totp-rs =6.0.0`, `qrcode =0.15.0`, `chacha20poly1305 =0.11.0`, `argon2 =0.6.0`, `hkdf =0.13.0`, `secrecy =0.10.3`, `zeroize =1.9.2`, `data-encoding =2.11.1`, `constant_time_eq =0.4.2`, `keyring =4.2.0`). The remaining direct dependencies use semver ranges: `tokio ^1`, `tokio-util ^0.7`, `bytes ^1`, `serde ^1`, `serde_json ^1`, `toml ^1`, `clap ^4`, `clap_complete ^4.6.12`, `clap_mangen ^0.3.4`, `tracing ^0.1`, `tracing-subscriber ^0.3`, `thiserror ^2`, `futures-util ^0.3`, `getrandom ^0.4`, `sha2 ^0.11`, and `hex ^0.4`. The following are the principal resolved versions. `Cargo.lock` is authoritative.
 
 | Component | Pinned version | License (declared) | Resolved features or role |
 |---|---:|---|---|
@@ -24,27 +24,37 @@ Workspace pins use exact versions for the two protocol backends (`matrix-sdk =0.
 | `matrix-sdk-sqlite` | 0.21.0 | Apache-2.0 | state, event cache, media, and crypto stores |
 | `matrix-sdk-store-encryption` | 0.21.0 | Apache-2.0 | store encryption |
 | `vodozemac` | 0.12.0 | Apache-2.0 | Matrix cryptographic primitives |
-| `ruma` / `ruma-common` / `ruma-events` | 0.18.0 / 0.21.0 / 0.36.0 | MIT OR Apache-2.0 | Matrix types and API bindings |
+| `ruma` / `ruma-common` / `ruma-events` | 0.18.0 / 0.21.0 / 0.36.0 | MIT | Matrix types and API bindings |
 | `webrtc` | 0.21.4 | MIT/Apache-2.0 | `runtime-tokio`, `crypto-ring`; defaults disabled |
 | `rtc`, `rtc-dtls`, `rtc-crypto`, `rtc-ice`, `rtc-stun`, `rtc-turn`, `rtc-sctp`, `rtc-datachannel`, `rtc-sdp` | 0.21.4 | MIT/Apache-2.0 | WebRTC protocol stack; RTC crypto provider `crypto-ring` |
 | `reqwest` | 0.13.5 | MIT OR Apache-2.0 | Matrix HTTP client with rustls; no native-tls |
-| `hyper-rustls` / `tokio-rustls` | 0.27.11 / 0.26.6 | MIT OR Apache-2.0 / MIT OR Apache-2.0 | HTTPS integration for reqwest |
-| `rustls` | 0.23.49 | MIT OR Apache-2.0 | Matrix TLS provider `aws-lc-rs`; WebRTC adds `ring` in the combined graph |
+| `hyper-rustls` / `tokio-rustls` | 0.27.11 / 0.26.6 | Apache-2.0 OR ISC OR MIT / MIT OR Apache-2.0 | HTTPS integration for reqwest |
+| `rustls` | 0.23.49 | Apache-2.0 OR ISC OR MIT | Matrix TLS provider `aws-lc-rs`; WebRTC adds `ring` in the combined graph |
 | `rustls-webpki` | 0.103.17 | ISC | certificate verification |
-| `rustls-native-certs` / `rustls-platform-verifier` | 0.8.5 / 0.7.1 | MIT OR Apache-2.0 | platform trust store discovery |
-| `aws-lc-rs` / `aws-lc-sys` | 1.20.0 / 0.48.0 | ISC AND (Apache-2.0 OR ISC) / compound permissive expression | Matrix rustls crypto provider; native C/C++/assembly library |
+| `rustls-native-certs` / `rustls-platform-verifier` | 0.8.5 / 0.7.1 | Apache-2.0 OR ISC OR MIT / MIT OR Apache-2.0 | platform trust store discovery |
+| `aws-lc-rs` / `aws-lc-sys` | 1.20.0 / 0.48.0 | ISC AND (Apache-2.0 OR ISC) / ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0) | Matrix rustls crypto provider; native C/C++/assembly library |
 | `ring` | 0.17.14 | Apache-2.0 AND ISC | WebRTC `crypto-ring` provider; native C/assembly library |
 | `libsqlite3-sys` / `rusqlite` | 0.40.0 / 0.43.0 | MIT / MIT | SQLite store; bundled SQLite 3.54.1 compiled statically through `cc`, no system SQLite dependency |
 | `cc` | 1.15.0 | MIT OR Apache-2.0 | C/assembly compiler driver for bundled SQLite, `ring`, and AWS-LC |
-| `tokio` / `tokio-util` | 1.54.2 / 0.7.20 | MIT OR Apache-2.0 | async runtime and utilities |
+| `tokio` / `tokio-util` | 1.54.2 / 0.7.20 | MIT / MIT | async runtime and utilities |
 | `serde` / `serde_json` | 1.0.230 / 1.0.157 | MIT OR Apache-2.0 | serialization |
 | `toml` | 1.2.3+spec-1.1.0 | MIT OR Apache-2.0 | configuration parsing |
 | `clap` | 4.6.10 | MIT OR Apache-2.0 | CLI parsing |
 | `tracing` / `tracing-subscriber` | 0.1.45 / 0.3.24 | MIT | diagnostics |
 | `thiserror` | 2.0.21 | MIT OR Apache-2.0 | error types |
 | `bytes` | 1.12.2 | MIT | byte buffers |
+| `rustls-pki-types` / `x509-parser` | 1.16.0 / 0.18.1 | MIT OR Apache-2.0 / MIT OR Apache-2.0 | local-signaling certificate types and parsing |
+| `nix` | 0.31.4 | MIT | process, signal, socket, and filesystem helpers (`time` enabled in runtime for `ClockId::CLOCK_BOOTTIME`) |
+| `mdns-sd` | 0.23.1 | Apache-2.0 OR MIT | optional Linux mDNS discovery (`async`) |
+| `rcgen` / `rqrr` | 0.14.12 / 0.11.0 | MIT OR Apache-2.0 / (MIT OR Apache-2.0) AND ISC | dev-dependencies for temporary identities and local QR decoding |
+| `totp-rs` | 6.0.0 | MIT | TOTP generation and verification; `std`, `otpauth`, `zeroize` |
+| `qrcode` | 0.15.0 | MIT OR Apache-2.0 | otpauth QR rendering (`std`) |
+| `chacha20poly1305` / `argon2` / `hkdf` | 0.11.0 / 0.6.0 / 0.13.0 | Apache-2.0 OR MIT / MIT OR Apache-2.0 / MIT OR Apache-2.0 | TOTP secret wrapping and key derivation |
+| `secrecy` / `zeroize` | 0.10.3 / 1.9.2 | Apache-2.0 OR MIT / Apache-2.0 OR MIT | secret handling and zeroization |
+| `data-encoding` / `constant_time_eq` | 2.11.1 / 0.4.2 | MIT / CC0-1.0 OR MIT-0 OR Apache-2.0 | encoding and constant-time comparison |
+| `keyring` | 4.2.0 | MIT OR Apache-2.0 | optional Linux secret-store backend (`v1`, `zbus`/`secret-service`) |
 
-Additional resolved entries include `clap_complete` 4.6.12, `clap_mangen` 0.3.4, `roff` 1.1.1, `nix` 0.31.4 (with its `time` feature for `ClockId::CLOCK_BOOTTIME`), and local-signaling and TOTP libraries listed below. The workspace manifest declares shared dependencies for the implemented crates; `Cargo.lock` is the source of truth for resolved versions. `tools/feasibility` is an original MPL-2.0 workspace crate (`mxcat-feasibility`) with no default dependencies; its non-default `backends` feature pulls the workspace `matrix-sdk`, `webrtc`, and `tokio` declarations and adds no external packages to the lockfile.
+Additional resolved entries include `clap_complete` 4.6.12, `clap_mangen` 0.3.4, and `roff` 1.1.1. The workspace manifest declares shared dependencies for the implemented crates; `Cargo.lock` is the source of truth for resolved versions. `tools/feasibility` is an original MPL-2.0 workspace crate (`mxcat-feasibility`) with no default dependencies; its non-default `backends` feature pulls the workspace `matrix-sdk`, `webrtc`, and `tokio` declarations and adds no external packages to the lockfile.
 
 ## Feature decisions
 
@@ -58,7 +68,7 @@ Additional resolved entries include `clap_complete` 4.6.12, `clap_mangen` 0.3.4,
 
 ### Matrix SDK
 
-`mxcat-matrix` is the only crate that depends on `matrix-sdk`. Its manifest declares:
+`mxcat-matrix` is the only crate that depends on `matrix-sdk` in normal builds: it references the workspace declaration as an optional dependency behind its non-default `sdk` feature (`matrix-sdk = { workspace = true, optional = true }`, `sdk = ["dep:matrix-sdk"]`). `mxcat-runtime` enables `mxcat-matrix/sdk` through its default `matrix-sdk` feature, and `mxcat-cli` depends on `mxcat-runtime` with default features, so default workspace builds include `matrix-sdk`. `tools/feasibility` also declares `matrix-sdk` as an optional dependency behind its non-default `backends` feature. The root `Cargo.toml` `[workspace.dependencies]` block declares:
 
 ```toml
 matrix-sdk = { version = "=0.21.0", default-features = false, features = [
@@ -72,11 +82,11 @@ matrix-sdk = { version = "=0.21.0", default-features = false, features = [
 
 The resolved `matrix-sdk` node has exactly those five features. Its default feature set includes `automatic-room-key-forwarding`; that feature is absent from every resolved graph checked, including the default, matrix-only, combined Linux, and Android-filtered metadata. No other dependency enables `matrix-sdk` defaults. `qrcode` is not enabled for the SDK; add it only when the adapter implements SDK verification QR support. Rendering an OAuth verification URL as a QR code does not require that feature.
 
-The `sqlite` feature resolves `matrix-sdk-sqlite` with `crypto-store`, `event-cache-store`, `media-store`, and `state-store`. The additional `bundled-sqlite` feature enables `matrix-sdk-sqlite/bundled`, which resolves `rusqlite/bundled`, `rusqlite/modern_sqlite`, `libsqlite3-sys/bundled`, `libsqlite3-sys/bundled_bindings`, and the `cc` build dependency. `libsqlite3-sys` 0.40.0 therefore compiles its bundled SQLite 3.54.1 amalgamation (`sqlite3/sqlite3.c`, 9.58 MB) with `cc` instead of linking a system `libsqlite3`. Its default `min_sqlite_version_3_45_3` feature still resolves `pkg-config` and `vcpkg` build dependencies, but `build.rs` selects the bundled branch before those probes. Builds and CI must leave `LIBSQLITE3_SYS_USE_PKG_CONFIG` unset; setting it forces the system-library path and restores the SQLite 3.45.3 header and library requirement.
+The `sqlite` feature resolves `matrix-sdk-sqlite` with `crypto-store`, `event-cache-store`, `media-store`, and `state-store`. The additional `bundled-sqlite` feature enables `matrix-sdk-sqlite/bundled`, which resolves `rusqlite/bundled`, `rusqlite/modern_sqlite`, `libsqlite3-sys/bundled`, `libsqlite3-sys/bundled_bindings`, and the `cc` build dependency. `libsqlite3-sys` 0.40.0 therefore compiles its bundled SQLite 3.54.1 amalgamation (`sqlite3/sqlite3.c`, 9.58 MB) with `cc` instead of linking a system `libsqlite3`. Its default `min_sqlite_version_3_45_3` feature still resolves `pkg-config` and `vcpkg` build dependencies, but `build.rs` selects the bundled branch before those probes. `libsqlite3-sys` `build.rs` takes the linked system-library branch only when `LIBSQLITE3_SYS_USE_PKG_CONFIG` is set to a value other than `0` (or when the `loadable_extension` feature is enabled); an unset variable or the value `0` keeps the bundled path. Builds and CI leave `LIBSQLITE3_SYS_USE_PKG_CONFIG` unset, and forcing the linked branch restores the SQLite 3.45.3 header and library requirement.
 
 ### WebRTC
 
-`mxcat-rtc` is the only crate that depends on `webrtc` for normal builds. Its manifest declares:
+`mxcat-rtc` is the only crate that depends on `webrtc` for normal builds: it references the workspace declaration as an optional dependency behind its non-default `webrtc-backend` feature (`webrtc = { workspace = true, optional = true }`). `mxcat-runtime` enables `mxcat-rtc/webrtc-backend` through its default `webrtc-backend` feature, and `mxcat-cli` depends on `mxcat-runtime` with default features, so default workspace builds include `webrtc`. `tools/feasibility` also declares `webrtc` as an optional dependency behind its non-default `backends` feature. The root `Cargo.toml` `[workspace.dependencies]` block declares:
 
 ```toml
 webrtc = { version = "=0.21.4", default-features = false, features = [
@@ -85,7 +95,7 @@ webrtc = { version = "=0.21.4", default-features = false, features = [
 ] }
 ```
 
-The resolved `webrtc` node has `runtime-tokio` and `crypto-ring`. The `rtc` crate's dependency on `webrtc` 0.14 is a dev-dependency of `rtc` and is not part of a consumer build. `crypto-aws-lc-rs` is not enabled for WebRTC.
+The resolved `webrtc` node has `runtime-tokio` and `crypto-ring`. `mxcat-rtc` also pins `rtc = { version = "=0.21.4", default-features = false, optional = true }` under the same feature. The `rtc` crate's dependency on `webrtc` 0.14 is a dev-dependency of `rtc` and is not part of a consumer build. `crypto-aws-lc-rs` is not enabled for WebRTC.
 
 ### Resolved crypto and TLS providers
 
@@ -128,18 +138,19 @@ The workspace all-features compile check exited 0 locally with NDK r27c after th
 
 ## Licenses and notices
 
-`cargo deny check` reports `licenses ok` against the allow list in `deny.toml` for the main workspace and the separate `fuzz/` workspace. All external lock entries declare license metadata. No package is copyleft-only and no package requires a license outside the allow list.
+`cargo deny check licenses` reports `licenses ok` against the allow list in `deny.toml` for the main workspace with `all-features = true`; CI also runs the check for the separate `fuzz/` workspace. All 559 external lock entries declare license metadata, and no package requires a license outside the allow list.
 
-The main license families in the resolved graph are:
+The declared license expressions across the 559 external lock entries (`cargo metadata --locked --all-features --format-version 1`) group as follows:
 
-- `MIT OR Apache-2.0` for most crates, including the Tokio, reqwest, rustls/hyper-rustls/tokio-rustls, and clap stacks.
-- `Apache-2.0` for the Matrix SDK family and several supporting crates.
-- `MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `0BSD`, `CC0-1.0`, `BSL-1.0`, `Unicode-3.0`, `Apache-2.0 WITH LLVM-exception`, and `CDLA-Permissive-2.0` where applicable. `curve25519-dalek`, `ed25519-dalek`, `subtle`, and `x25519-dalek` are BSD-3-Clause.
-- `Apache-2.0 AND ISC` for `ring`; `ISC AND (Apache-2.0 OR ISC)` for `aws-lc-rs`; a compound permissive AND expression for `aws-lc-sys`.
+- `MIT OR Apache-2.0` (268 entries), `Apache-2.0 OR MIT` (47), `MIT` (108), `MIT/Apache-2.0` (41 legacy expression used by `webrtc`, the `rtc` crates, and several transitive dependencies), and `Apache-2.0` (23, including the Matrix SDK family and supporting crates such as `matrix-pickle`, `prost`, and `vodozemac`).
+- `Apache-2.0 OR ISC OR MIT` for `rustls`, `hyper-rustls`, and `rustls-native-certs`; `MIT OR Apache-2.0` for `tokio-rustls`, `rustls-platform-verifier`, `rustls-pki-types`, `x509-parser`, `reqwest`, and `clap`; `ISC` for `rustls-webpki` and `untrusted`; `MIT` for `tokio`, `tokio-util`, `nix`, `bytes`, `tracing`, `tracing-subscriber`, `libsqlite3-sys`, `rusqlite`, `totp-rs`, `data-encoding`, and `ruma`/`ruma-common`/`ruma-events`.
+- `Apache-2.0 AND ISC` for `ring`; `ISC AND (Apache-2.0 OR ISC)` for `aws-lc-rs`; `ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0)` for `aws-lc-sys`; `(MIT OR Apache-2.0) AND ISC` for `rqrr`.
+- `BSD-3-Clause` for `curve25519-dalek`, `ed25519-dalek`, `subtle`, and `x25519-dalek`; `BSD-2-Clause OR Apache-2.0 OR MIT` for `zerocopy` and `zerocopy-derive`; `(MIT OR Apache-2.0) AND Unicode-3.0` for `unicode-ident` and `unicode-normalization`.
+- `Unicode-3.0` (18 entries, including the `icu_*` crates, `yoke`, `zerovec`, and related crates); `Zlib` for `const_panic`, `foldhash`, `konst`, `typewit`, and `zlib-rs`; `Zlib OR Apache-2.0 OR MIT` for `bytemuck`, `safe_arch`, `tinyvec`, and `wide`; `BSL-1.0` for `xxhash-rust`; `CDLA-Permissive-2.0` for `webpki-root-certs`.
 - `MPL-2.0` for `as_variant`, `eyeball`, `eyeball-im`, `readlock`, and `readlock-tokio`; `MPL-2.0+` for `imbl` and `imbl-sized-chunks`.
-- Permissive choices in disjunctive expressions: `Unlicense OR MIT` for `aho-corasick`, `byteorder`, and `memchr`; `MIT OR Apache-2.0 OR LGPL-2.1-or-later` for `r-efi`; `BlueOak-1.0.0 OR MIT OR Apache-2.0` for `anymap3`; `MIT/Apache-2.0` legacy expressions for the WebRTC `rtc` crates. None of these resolves to a copyleft-only obligation.
+- Disjunctive expressions with permissive choices: `Unlicense OR MIT` for `aho-corasick`, `byteorder`, and `memchr`; `0BSD OR MIT OR Apache-2.0` for `adler2`; `CC0-1.0 OR MIT-0 OR Apache-2.0` for `constant_time_eq` and `dunce`; `CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception` for `blake3`; `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` for `linux-raw-sys`, `rustix`, and `wasi`; `BlueOak-1.0.0 OR MIT OR Apache-2.0` for `anymap3`; `MIT OR Apache-2.0 OR LGPL-2.1-or-later` for `r-efi`; `MIT OR Apache-2.0 OR BSD-1-Clause` for `fiat-crypto`; `MIT OR Apache-2.0 OR Zlib` for `lru-slab`; `MIT OR Zlib OR Apache-2.0` for `miniz_oxide`; `MIT OR BSD-3-Clause` for `if-addrs`; and the legacy slash forms `Apache-2.0/MIT` for `flume` and `Apache-2.0 / MIT` for `fnv`. None of these resolves to a copyleft-only obligation.
 
-`cargo deny check licenses` can emit `license-not-encountered` warnings for allow-list entries not seen on the configured targets, such as `CDLA-Permissive-2.0`, `NCSA`, `OpenSSL`, and `Unicode-DFS-2016`. These are warnings only. The allow list remains conservative; for example `CDLA-Permissive-2.0` appears on a cross-platform lock entry (`webpki-root-certs` 1.0.12) that is not reached by the configured Linux targets in `deny.toml`.
+`cargo deny check licenses` reports `license-not-encountered` warnings for allow-list entries not seen on the configured Linux targets: `CDLA-Permissive-2.0`, `NCSA`, `OpenSSL`, and `Unicode-DFS-2016`. These are warnings only. The allow list remains conservative; for example `CDLA-Permissive-2.0` appears on the wasm32 dependency `webpki-root-certs` 1.0.12, which is not reached by the configured Linux targets in `deny.toml`.
 
 The `bundled-sqlite` feature compiles the SQLite 3.54.1 amalgamation shipped inside `libsqlite3-sys` 0.40.0. The amalgamation is public-domain SQLite source and adds no new crate license to `cargo deny` output. Retain the SQLite public-domain notice in the binary distribution inventory together with the MIT notice for `libsqlite3-sys`. The `mxcat-feasibility` workspace crate is original MPL-2.0 code.
 
@@ -221,8 +232,9 @@ cargo metadata --locked --format-version 1 --features mxcat-matrix/sdk
 cargo metadata --locked --format-version 1 --features mxcat-rtc/webrtc-backend
 cargo metadata --locked --all-features --filter-platform aarch64-linux-android --format-version 1
 cargo tree --locked -e features -i matrix-sdk
-cargo tree --locked --features mxcat-matrix/sdk -e features -i matrix-sdk
-cargo tree --locked --features mxcat-rtc/webrtc-backend -e features -i webrtc
+cargo tree --locked -e features -i webrtc
+cargo tree --locked -p mxcat-matrix --features sdk -e features -i matrix-sdk
+cargo tree --locked -p mxcat-rtc --features webrtc-backend -e features -i webrtc
 cargo tree --locked --all-features -e features -i matrix-sdk
 cargo tree --locked --all-features -e features -i webrtc
 cargo tree --locked --all-features -e features -i libsqlite3-sys
@@ -255,4 +267,4 @@ rustup target add aarch64-linux-android
 cargo check --workspace --all-features --locked --target aarch64-linux-android
 ```
 
-The default `cargo tree --locked -e features -i matrix-sdk` reports that no such package is selected because the optional `sdk` feature is off, and default `cargo tree --locked -d` reports nothing. The feature-scoped tree commands show the resolved features listed above. Targeted and live test results are summarized in [Verification and tests](testing.md) and [CHANGELOG](../CHANGELOG.md).
+The default workspace graph includes both backends because `mxcat-runtime`'s default features enable `mxcat-matrix/sdk` and `mxcat-rtc/webrtc-backend`, and `mxcat-cli` depends on `mxcat-runtime` with default features. Accordingly, `cargo tree --locked -e features -i matrix-sdk` and `cargo tree --locked -e features -i webrtc` select the pinned packages with the features listed above, and default `cargo tree --locked -d` reports duplicate-version entries (for example the parallel `aead`, `aes`, `base64`, and `thiserror` versions) rather than reporting nothing. Workspace-scoped `--features mxcat-matrix/sdk` and `--features mxcat-rtc/webrtc-backend` options add features on top of the default workspace graph; the isolated `-p mxcat-matrix --features sdk` and `-p mxcat-rtc --features webrtc-backend` commands select only the named package graph. Without the feature, `cargo tree --locked -p mxcat-matrix -e features -i matrix-sdk` and `cargo tree --locked -p mxcat-rtc -e features -i webrtc` report that the package is not selected. Targeted and live test results are summarized in [Verification and tests](testing.md) and [CHANGELOG](../CHANGELOG.md).
