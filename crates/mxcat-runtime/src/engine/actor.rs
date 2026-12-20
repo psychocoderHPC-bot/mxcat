@@ -514,6 +514,7 @@ pub struct Actor {
     job_by_name: BTreeMap<String, String>,
     listeners: BTreeMap<core::ServiceName, ListenerService>,
     attempts: BTreeMap<core::AttemptId, AttemptInfo>,
+    attempt_failures: BTreeMap<core::AttemptId, EngineError>,
     sessions: BTreeMap<CoreSessionId, SessionEntry>,
     reserve_info: BTreeMap<String, (core::Port, CoreMode)>,
     grant_params: BTreeMap<CoreSessionId, GrantParams>,
@@ -636,6 +637,7 @@ impl Actor {
             job_by_name: BTreeMap::new(),
             listeners: BTreeMap::new(),
             attempts: BTreeMap::new(),
+            attempt_failures: BTreeMap::new(),
             sessions: BTreeMap::new(),
             reserve_info: BTreeMap::new(),
             grant_params: BTreeMap::new(),
@@ -1818,6 +1820,7 @@ impl Actor {
         }
         self.listeners.clear();
         self.attempts.clear();
+        self.attempt_failures.clear();
         self.reserve_info.clear();
         self.grant_params.clear();
     }
@@ -2320,11 +2323,15 @@ impl Actor {
                 if let Some(device) = selected_device {
                     self.send_cancel_notice(&device, &service, &attempt_id);
                 }
-                let result = match reason {
-                    CancelReason::PeerRevoked => {
-                        Err(EngineError::AuthDenied("peer approval revoked".into()).to_ipc_error())
-                    }
-                    _ => Ok(()),
+                let result = match self.attempt_failures.remove(&attempt_id) {
+                    Some(error) => Err(error.to_ipc_error()),
+                    None => match reason {
+                        CancelReason::PeerRevoked => {
+                            Err(EngineError::AuthDenied("peer approval revoked".into())
+                                .to_ipc_error())
+                        }
+                        _ => Ok(()),
+                    },
                 };
                 if let Some(job_id) = daemon_job_id {
                     self.finish_job(&job_id, result);
@@ -2353,6 +2360,9 @@ impl Actor {
                 mode,
                 available: _,
             } => {
+                if let Some(attempt) = self.attempts.get_mut(&attempt_id) {
+                    attempt.request_id = request_id.clone();
+                }
                 self.reserve_info
                     .insert(request_id.as_str().to_owned(), (port, mode));
                 let now = proto::now_ms();
@@ -3321,7 +3331,22 @@ impl Actor {
     }
 
     fn fail_attempt(&mut self, attempt_id: core::AttemptId, error: EngineError) {
-        if let Some(attempt) = self.attempts.remove(&attempt_id) {
+        let Some(request_id) = self
+            .attempts
+            .get(&attempt_id)
+            .map(|attempt| attempt.request_id.clone())
+        else {
+            return;
+        };
+        self.attempt_failures.insert(attempt_id.clone(), error);
+        self.apply_input(
+            Input::Command(CoreMachineCommand::CancelRequest(request_id)),
+            None,
+        );
+        if let Some(error) = self.attempt_failures.remove(&attempt_id)
+            && let Some(attempt) = self.attempts.remove(&attempt_id)
+        {
+            self.reserve_info.remove(attempt.request_id.as_str());
             self.finish_job(&attempt.daemon_job_id, Err(error.to_ipc_error()));
         }
     }
@@ -4533,7 +4558,6 @@ impl Actor {
                 .find(|(_, attempt)| attempt.request_id == request_id)
                 .map(|(id, _)| id.clone())
             {
-                self.send_cancel_notice(peer.device_id(), &service, &attempt_id);
                 self.fail_attempt(attempt_id, EngineError::Totp(TotpRuntimeError::Unsupported));
             }
             log_inbound_protocol_drop(message, peer_device, "unsupported_grant_method");
@@ -4552,7 +4576,6 @@ impl Actor {
                 .find(|(_, attempt)| attempt.request_id == request_id)
                 .map(|(id, _)| id.clone())
             {
-                self.send_cancel_notice(peer.device_id(), &service, &attempt_id);
                 self.fail_attempt(
                     attempt_id,
                     EngineError::InvalidRequest(

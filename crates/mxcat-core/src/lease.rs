@@ -518,6 +518,16 @@ impl Lease {
         )))
     }
 
+    /// Advance the next heartbeat deadline without issuing a PING.
+    ///
+    /// Used when an overdue catch-up deadline is suppressed after a timer
+    /// stall so later ticks resume probing on the normal heartbeat interval.
+    pub fn defer_next_ping(&mut self, now: MonotonicMs) {
+        if self.state != LeaseState::Closed {
+            self.next_ping_at = now.saturating_add(self.config.heartbeat());
+        }
+    }
+
     /// Return a PONG echoing a nonce for this live session and generation.
     pub fn pong_for(&self, nonce: PingNonce) -> Option<Pong> {
         if self.state == LeaseState::Closed {

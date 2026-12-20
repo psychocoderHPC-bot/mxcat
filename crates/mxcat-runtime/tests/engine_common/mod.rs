@@ -773,6 +773,7 @@ struct HubState {
     devices: BTreeMap<String, LoopbackDevice>,
     frozen_control: BTreeSet<String>,
     tamper_hello_method: Option<String>,
+    fail_protocol_once: BTreeSet<(String, String)>,
     forge_ready_devices: BTreeSet<String>,
     drop_ready_control_devices: BTreeSet<String>,
     rtc_pending: BTreeMap<String, PendingRtc>,
@@ -816,6 +817,7 @@ impl LoopbackHub {
                 devices: BTreeMap::new(),
                 frozen_control: BTreeSet::new(),
                 tamper_hello_method: None,
+                fail_protocol_once: BTreeSet::new(),
                 forge_ready_devices: BTreeSet::new(),
                 drop_ready_control_devices: BTreeSet::new(),
                 rtc_pending: BTreeMap::new(),
@@ -1240,6 +1242,23 @@ impl LoopbackHub {
         self.inner.lock().unwrap().tamper_hello_method = method.map(str::to_owned);
     }
 
+    /// Fail the next outgoing protocol message of `kind` from `device_id`.
+    pub fn fail_protocol_once(&self, device_id: &str, kind: &str) {
+        self.inner
+            .lock()
+            .unwrap()
+            .fail_protocol_once
+            .insert((device_id.to_owned(), kind.to_owned()));
+    }
+
+    fn take_protocol_failure(&self, device_id: &str, kind: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .fail_protocol_once
+            .remove(&(device_id.to_owned(), kind.to_owned()))
+    }
+
     pub fn set_forge_ready_before_totp(&self, device_id: &str, enabled: bool) {
         let mut guard = self.inner.lock().unwrap();
         if enabled {
@@ -1587,6 +1606,14 @@ impl MatrixBackend for LoopbackBackend {
             message
                 .validate()
                 .map_err(|err| EngineError::Protocol(err.to_string()))?;
+            if self
+                .hub
+                .take_protocol_failure(&self.identity.device_id, message.kind.as_str())
+            {
+                return Err(EngineError::Backend(
+                    "injected protocol send failure".into(),
+                ));
+            }
             self.hub
                 .deliver_protocol(&self.identity.device_id, recipient, message)
         })

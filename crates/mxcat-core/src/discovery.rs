@@ -397,6 +397,8 @@ pub enum ConnectPhase {
         request_id: RequestId,
         /// Selected verified offer.
         offer: DiscoveryOffer,
+        /// Monotonic reply deadline bounded by discovery and wait budgets.
+        deadline: Tick,
     },
     /// Waiting for the bounded busy retry deadline.
     WaitingBusy {

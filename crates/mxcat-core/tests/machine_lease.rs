@@ -1068,3 +1068,82 @@ fn has_overdue_timers_reports_lease_and_attempt_deadlines_after_jump() {
             .any(|effect| matches!(effect, Effect::SendDiscover { .. }))
     );
 }
+
+#[test]
+fn suspect_suppressed_catch_up_ping_reschedules_and_allows_recovery() {
+    let mut machine = SessionMachine::new();
+    let clock = ManualClock::new(MonotonicMs::ZERO);
+    let service = name("svc");
+    let generation = listen_service(&mut machine, listen("svc"));
+    let peer_a = peer("HOME");
+    let mut authorizer = authorizer_for(std::slice::from_ref(&peer_a));
+    let (session_id, _) = authorize_session(
+        &mut machine,
+        &mut authorizer,
+        Tick::ZERO,
+        &service,
+        generation,
+        request(1),
+        peer_a,
+    );
+
+    let first = machine.step(tick_at(&clock, 20_000), Input::Timer(TimerTick::Tick));
+    assert_eq!(ping_count(&first), 1);
+    let second = machine.step(tick_at(&clock, 40_000), Input::Timer(TimerTick::Tick));
+    assert_eq!(ping_count(&second), 1);
+    let second_nonce = ping_nonce(&second, &session_id);
+    let answered = machine.step(
+        tick_at(&clock, 40_500),
+        pong_event(&session_id, generation, second_nonce),
+    );
+    assert!(answered.is_empty());
+    assert_eq!(
+        machine
+            .admission(&session_id)
+            .expect("admission")
+            .lease()
+            .expect("lease")
+            .state(),
+        LeaseState::Active
+    );
+
+    // A long timer stall leaves the lease Suspect with no outstanding probe
+    // and an overdue next_ping_at. The catch-up tick suppresses the burst but
+    // must reschedule so a later tick before lease expiry probes and recovers.
+    let suppressed = machine.step(tick_at(&clock, 140_000), Input::Timer(TimerTick::Tick));
+    assert_eq!(ping_count(&suppressed), 0);
+    let admission = machine.admission(&session_id).expect("admission");
+    assert_eq!(admission.lease_state(), Some(LeaseState::Suspect));
+    assert_eq!(admission.lease_outstanding_ping_count(), 0);
+    assert_eq!(
+        admission.lease_next_ping_at(),
+        Some(Tick::from_millis(160_000))
+    );
+    assert_eq!(
+        admission.lease_release_deadline(),
+        Some(Tick::from_millis(160_500))
+    );
+
+    let resumed = machine.step(tick_at(&clock, 160_000), Input::Timer(TimerTick::Tick));
+    assert_eq!(ping_count(&resumed), 1);
+    let recovered_nonce = ping_nonce(&resumed, &session_id);
+    assert_eq!(
+        machine
+            .admission(&session_id)
+            .expect("admission")
+            .lease_state(),
+        Some(LeaseState::Suspect)
+    );
+    let recovered = machine.step(
+        tick_at(&clock, 160_100),
+        pong_event(&session_id, generation, recovered_nonce),
+    );
+    assert!(recovered.is_empty());
+    let admission = machine.admission(&session_id).expect("admission");
+    assert_eq!(admission.lease_state(), Some(LeaseState::Active));
+    assert_eq!(
+        admission.lease_release_deadline(),
+        Some(Tick::from_millis(280_100))
+    );
+    assert_eq!(count_release(&recovered), 0);
+}

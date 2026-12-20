@@ -983,6 +983,7 @@ impl EngineInner {
         }
         let (tx, rx) = mpsc::channel(256);
         let namespace = proto::random_request_namespace()?;
+        let listener_generation = proto::random_listener_generation()?;
         let actor = actor::Actor::new(
             self.backend.clone(),
             self.rtc.clone(),
@@ -993,7 +994,7 @@ impl EngineInner {
             self.clock.clone(),
             self.monotonic_clock.clone(),
             self.store.clone(),
-            mxcat_core::SessionMachine::with_request_namespace(namespace),
+            mxcat_core::SessionMachine::with_seeds(namespace, listener_generation),
             self.enrollment_decision_fetches.clone(),
             self.enrollment_decision_processed.clone(),
             self.sync_controls_processed.clone(),

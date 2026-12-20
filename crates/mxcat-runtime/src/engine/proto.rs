@@ -61,6 +61,19 @@ pub fn random_request_namespace() -> Result<[u8; 16], EngineError> {
     Ok(bytes)
 }
 
+/// Generate a fresh cryptographic listener-instance generation seed.
+///
+/// The high bit is cleared so subsequent listener restarts remain increments
+/// without overflowing `u64`; zero is rejected.
+pub fn random_listener_generation() -> Result<core::Generation, EngineError> {
+    let mut bytes = [0u8; 8];
+    OsRandom
+        .fill_bytes(&mut bytes)
+        .map_err(|_| EngineError::Daemon("randomness source failed".into()))?;
+    let value = (u64::from_be_bytes(bytes) & 0x7fff_ffff_ffff_ffff).max(1);
+    core::Generation::new(value).map_err(EngineError::Core)
+}
+
 /// Generate a fresh protocol message identifier.
 pub fn new_message_id() -> Result<MessageId, EngineError> {
     let hex = random_hex_16()?;
