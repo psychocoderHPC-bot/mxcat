@@ -69,12 +69,12 @@ fn redact_uri_userinfo_text(text: &str) -> String {
         let mut authority_end = authority_start;
         while authority_end < bytes.len() {
             let byte = bytes[authority_end];
-            if byte.is_ascii_whitespace()
-                || matches!(
-                    byte,
-                    b'/' | b'?' | b'#' | b',' | b';' | b'"' | b'\'' | b'}' | b']' | b')' | b'>'
-                )
-            {
+            // RFC 3986 userinfo may contain sub-delims such as `, ; ' ) }` and
+            // IPv6 literals contain `]`; only actual authority delimiters and
+            // double-quote/whitespace end the authority scan. A diagnostic such
+            // as `turn:user;part,pass@host:3478` must redact through the last
+            // `@` before the real delimiter.
+            if byte.is_ascii_whitespace() || matches!(byte, b'/' | b'?' | b'#' | b'"') {
                 break;
             }
             authority_end += 1;
@@ -1506,7 +1506,7 @@ impl ValidatedTurnCredentials {
     /// Neutral ICE server specification for the WebRTC adapter.
     pub fn ice_server_spec(&self) -> IceServerSpec {
         IceServerSpec {
-            urls: self.uris().into_iter().map(str::to_owned).collect(),
+            urls: self.uris.iter().map(ParsedTurnUri::canonical_uri).collect(),
             username: self.username.clone(),
             credential: self.password.clone(),
         }
@@ -1676,6 +1676,34 @@ impl fmt::Debug for ParsedTurnUri {
 }
 
 impl ParsedTurnUri {
+    /// Canonical lowercase URI passed to the WebRTC stack.
+    ///
+    /// Matrix permits case-insensitive scheme and transport query values, while
+    /// the pinned `rtc-ice` parser compares the `transport` key and value
+    /// case-sensitively. Rebuild the URI from validated components so accepted
+    /// input such as `TURN:host:3478?TRANSPORT=UDP` cannot fail later in the
+    /// stack.
+    fn canonical_uri(&self) -> String {
+        let scheme = match self.scheme {
+            TurnScheme::Turn => "turn",
+            TurnScheme::Turns => "turns",
+        };
+        let host = match &self.host {
+            IceHost::Dns(name) => name.to_ascii_lowercase(),
+            IceHost::V4(address) => address.to_string(),
+            IceHost::V6(address) => format!("[{address}]"),
+        };
+        let port = match self.port {
+            Some(port) => format!(":{port}"),
+            None => String::new(),
+        };
+        let transport = match self.transport {
+            TurnTransport::Udp => "udp",
+            TurnTransport::Tcp => "tcp",
+        };
+        format!("{scheme}:{host}{port}?transport={transport}")
+    }
+
     fn parse(uri: &str) -> Result<Self, PolicyError> {
         let safe_uri = redact_uri_userinfo(uri);
         validate_ascii_uri(uri, |reason| {

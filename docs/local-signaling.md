@@ -140,7 +140,7 @@ Coexistence with Avahi is explicit and read-only. The adapter detects `/run/avah
 
 Local signaling uses host candidates only with STUN disabled and TURN off. `mxcat-rtc` implements a strict local policy separate from the Matrix network policy:
 
-- The adapter binds one concrete selected-interface UDP address, disables WebRTC stack mDNS, restricts stack network types to UDP in the selected family, and filters local candidates to UDP host candidates at the selected interface address.
+- The adapter binds one concrete selected-interface UDP address, disables WebRTC stack mDNS, restricts stack network types to UDP in the selected family, and filters local candidates to UDP host candidates at the selected interface address. The configured interface name is advisory metadata only; binding and path validation use the interface IP and bound UDP socket rather than an OS interface-name lookup.
 - Remote SDP candidate lines and candidate messages accept only host candidates in allowed private CIDRs of the selected family. Server-reflexive, peer-reflexive, relay, wrong-family, mDNS, malformed, and disallowed addresses are rejected.
 - At `Connected`, before remote DTLS fingerprint verification, before READY, and before stream admission, the adapter validates the actual selected pair and interface. A periodic monitor rechecks the pair. Violations tear down the session with `LOCAL_POLICY_VIOLATION`.
 - Policy requests that cannot be enforced preventively, including non-strict requests, wildcard, multiple or mismatched bind overrides, and inconsistent family filters, fail before session creation with `LOCAL_POLICY_UNSUPPORTED`.

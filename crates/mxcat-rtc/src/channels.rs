@@ -470,6 +470,7 @@ mod backend {
 
     use super::{ChannelConfig, ChannelError, ChannelKind};
 
+    #[derive(Clone)]
     enum BackendChannel {
         WebRtc(Arc<dyn DataChannel>),
         #[cfg(test)]
@@ -650,7 +651,7 @@ mod backend {
     struct ChannelInner {
         kind: ChannelKind,
         label: String,
-        dc: BackendChannel,
+        dc: Mutex<Option<BackendChannel>>,
         config: ChannelConfig,
         cancel: CancellationToken,
         closed: AtomicBool,
@@ -692,7 +693,11 @@ mod backend {
             }
         }
 
-        async fn writer_loop(self: Arc<Self>, mut rx: UnboundedReceiver<OutboundFrame>) {
+        async fn writer_loop(
+            self: Arc<Self>,
+            mut rx: UnboundedReceiver<OutboundFrame>,
+            dc: BackendChannel,
+        ) {
             if self.wait_open_internal().await.is_err() {
                 return;
             }
@@ -718,7 +723,7 @@ mod backend {
                 let result = tokio::select! {
                     biased;
                     _ = self.cancel.cancelled() => Err(ChannelError::Closed),
-                    result = self.dc.send(payload) => result.map_err(ChannelError::Backend),
+                    result = dc.send(payload) => result.map_err(ChannelError::Backend),
                 };
                 drop(_byte_permit);
                 drop(_frame_permit);
@@ -733,12 +738,12 @@ mod backend {
             }
         }
 
-        async fn event_pump_loop(self: Arc<Self>) {
+        async fn event_pump_loop(self: Arc<Self>, dc: BackendChannel) {
             loop {
                 let event = tokio::select! {
                     biased;
                     _ = self.cancel.cancelled() => break,
-                    event = self.dc.poll() => event,
+                    event = dc.poll() => event,
                 };
                 let Some(event) = event else {
                     self.mark_remote_closed(None);
@@ -794,6 +799,22 @@ mod backend {
                     }
                     _ => {}
                 }
+            }
+            // Terminal pump exit must drain/close the backend data channel and
+            // release the retained inner clone so an unread failed stream cannot
+            // keep its receiver registered and stall the shared SCTP association.
+            let _ = dc.close().await;
+            self.close_backend().await;
+        }
+
+        async fn close_backend(&self) {
+            let dc = self
+                .dc
+                .lock()
+                .expect("backend channel mutex poisoned")
+                .take();
+            if let Some(dc) = dc {
+                let _ = dc.close().await;
             }
         }
 
@@ -886,9 +907,27 @@ mod backend {
         handle: Weak<ChannelHandle>,
     }
 
+    #[cfg(test)]
+    pub(crate) fn dead_channel_weak_for_test() -> ChannelWeak {
+        let fake = Arc::new(FakeDataChannel::new(Vec::new()));
+        let channel = Channel::from_fake(
+            ChannelKind::Stream { id: 1 },
+            fake,
+            ChannelConfig::default(),
+        )
+        .expect("fake channel");
+        let weak = channel.downgrade();
+        drop(channel);
+        weak
+    }
+
     impl ChannelWeak {
         pub(crate) fn upgrade(&self) -> Option<Channel> {
             self.handle.upgrade().map(|handle| Channel { handle })
+        }
+
+        pub(crate) fn is_alive(&self) -> bool {
+            self.handle.strong_count() > 0
         }
 
         pub(crate) async fn close_if_present(&self) {
@@ -958,10 +997,13 @@ mod backend {
                 config.receive_queue_bytes,
             ));
             let label = kind.label();
+            let inner_dc = dc.clone();
+            let writer_dc = dc.clone();
+            let pump_dc = dc;
             let inner = Arc::new(ChannelInner {
                 kind,
                 label,
-                dc,
+                dc: Mutex::new(Some(inner_dc)),
                 cancel: CancellationToken::new(),
                 closed: AtomicBool::new(false),
                 open: AtomicBool::new(false),
@@ -977,11 +1019,11 @@ mod backend {
             });
             let writer = {
                 let inner = Arc::clone(&inner);
-                tokio::spawn(async move { inner.writer_loop(rx).await })
+                tokio::spawn(async move { inner.writer_loop(rx, writer_dc).await })
             };
             let pump = {
                 let inner = Arc::clone(&inner);
-                tokio::spawn(async move { inner.event_pump_loop().await })
+                tokio::spawn(async move { inner.event_pump_loop(pump_dc).await })
             };
             Ok(Self {
                 handle: Arc::new(ChannelHandle {
@@ -1089,7 +1131,7 @@ mod backend {
                 .lock()
                 .expect("channel lease mutex poisoned")
                 .take();
-            let _ = self.handle.inner.dc.close().await;
+            self.handle.inner.close_backend().await;
             self.handle.tasks.abort_and_await().await;
             Ok(())
         }
@@ -1234,3 +1276,5 @@ mod backend {
 pub use backend::Channel;
 #[cfg(feature = "webrtc-backend")]
 pub(crate) use backend::ChannelWeak;
+#[cfg(all(test, feature = "webrtc-backend"))]
+pub(crate) use backend::dead_channel_weak_for_test;
