@@ -1273,7 +1273,8 @@ pub struct SessionMachine {
     attempts: BTreeMap<AttemptId, PendingAttempt>,
     next_job_seq: u64,
     next_attempt_seq: u64,
-    next_request_id_value: u128,
+    request_id_prefix: [u8; 8],
+    next_request_seq: u64,
     next_session_seq: u64,
     next_nonce_seq: u64,
     control_plane: ControlPlaneGate,
@@ -1294,7 +1295,8 @@ impl Default for SessionMachine {
             attempts: BTreeMap::new(),
             next_job_seq: 0,
             next_attempt_seq: 0,
-            next_request_id_value: 1_u128 << 120,
+            request_id_prefix: request_id_prefix([0_u8; 16]),
+            next_request_seq: 0,
             next_session_seq: 0,
             next_nonce_seq: 0,
             control_plane: ControlPlaneGate::default(),
@@ -1316,7 +1318,7 @@ impl SessionMachine {
     /// listener processes must not reuse the same first session identifier.
     pub fn with_request_namespace(namespace: [u8; 16]) -> Self {
         Self {
-            next_request_id_value: u128::from_be_bytes(namespace),
+            request_id_prefix: request_id_prefix(namespace),
             session_id_prefix: session_id_prefix(namespace, None),
             ..Self::default()
         }
@@ -1329,7 +1331,7 @@ impl SessionMachine {
     /// collide on their first generated session identifier.
     pub fn with_seeds(namespace: [u8; 16], initial_listener_generation: Generation) -> Self {
         Self {
-            next_request_id_value: u128::from_be_bytes(namespace),
+            request_id_prefix: request_id_prefix(namespace),
             initial_listener_generation,
             session_id_prefix: session_id_prefix(
                 namespace,
@@ -2449,7 +2451,16 @@ impl SessionMachine {
             }
             let fresh_request = match self.next_request_id() {
                 Ok(id) => id,
-                Err(error) => return error_effect(&error),
+                Err(error) => {
+                    self.attempts.remove(&attempt_id);
+                    return vec![connect_failed_effect(
+                        &snapshot,
+                        snapshot.request_id.clone(),
+                        error.code(),
+                        error_detail(&error),
+                        vec![peer.device_id().clone()],
+                    )];
+                }
             };
             let deadline = now
                 .saturating_add(snapshot.spec.discovery_timeout)
@@ -3313,13 +3324,13 @@ impl SessionMachine {
         challenge_id: Option<ChallengeId>,
         decision: AuthorizerDecision,
     ) -> Vec<Effect> {
-        let mut capability_guard = GrantedCapabilityGuard::new(&decision);
         let Some(admission) = self.admissions.get(&session_id) else {
             return Vec::new();
         };
         if admission.generation != generation || admission.state != AdmissionState::Authorizing {
             return Vec::new();
         }
+        let mut capability_guard = GrantedCapabilityGuard::new(&decision);
         let service = admission.service.clone();
         let required_method = admission.required_method.clone();
         let pending_challenge = admission.challenge.clone();
@@ -3590,7 +3601,14 @@ impl SessionMachine {
                             let reserve_request = match self.next_request_id() {
                                 Ok(id) => id,
                                 Err(error) => {
-                                    effects.extend(error_effect(&error));
+                                    self.attempts.remove(&attempt_id);
+                                    effects.push(connect_failed_effect(
+                                        &snapshot,
+                                        request_id.clone(),
+                                        error.code(),
+                                        error_detail(&error),
+                                        vec![offer.device_id().clone()],
+                                    ));
                                     continue;
                                 }
                             };
@@ -3654,7 +3672,14 @@ impl SessionMachine {
                                 let fresh_request = match self.next_request_id() {
                                     Ok(id) => id,
                                     Err(error) => {
-                                        effects.extend(error_effect(&error));
+                                        self.attempts.remove(&attempt_id);
+                                        effects.push(connect_failed_effect(
+                                            &snapshot,
+                                            request_id.clone(),
+                                            error.code(),
+                                            error_detail(&error),
+                                            Vec::new(),
+                                        ));
                                         continue;
                                     }
                                 };
@@ -3710,7 +3735,14 @@ impl SessionMachine {
                         let fresh_request = match self.next_request_id() {
                             Ok(id) => id,
                             Err(error) => {
-                                effects.extend(error_effect(&error));
+                                self.attempts.remove(&attempt_id);
+                                effects.push(connect_failed_effect(
+                                    &snapshot,
+                                    snapshot.request_id.clone(),
+                                    error.code(),
+                                    error_detail(&error),
+                                    vec![offer.device_id().clone()],
+                                ));
                                 continue;
                             }
                         };
@@ -3916,11 +3948,14 @@ impl SessionMachine {
 
     fn next_request_id(&mut self) -> Result<RequestId, CoreError> {
         let next = self
-            .next_request_id_value
+            .next_request_seq
             .checked_add(1)
             .ok_or_else(|| CoreError::invalid_spec("request identifier sequence overflow"))?;
-        self.next_request_id_value = next;
-        Ok(RequestId::from_bytes(next.to_be_bytes()))
+        self.next_request_seq = next;
+        let mut bytes = [0_u8; 16];
+        bytes[..8].copy_from_slice(&self.request_id_prefix);
+        bytes[8..].copy_from_slice(&next.to_be_bytes());
+        Ok(RequestId::from_bytes(bytes))
     }
 }
 
@@ -4013,17 +4048,17 @@ fn close_reason_from_lease(reason: LeaseCloseReason) -> CloseReason {
     }
 }
 
-fn session_id_prefix(namespace: [u8; 16], initial_listener_generation: Option<u64>) -> [u8; 7] {
+fn namespace_mix(namespace: [u8; 16], domain: &[u8], generation: Option<u64>) -> [u8; 8] {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in namespace {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    for byte in b"mxcat-session-id-v1" {
+    for byte in domain {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    if let Some(generation) = initial_listener_generation {
+    if let Some(generation) = generation {
         for byte in generation.to_be_bytes() {
             hash ^= u64::from(byte);
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
@@ -4034,7 +4069,19 @@ fn session_id_prefix(namespace: [u8; 16], initial_listener_generation: Option<u6
     hash ^= hash >> 33;
     hash = hash.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
     hash ^= hash >> 33;
-    let bytes = hash.to_be_bytes();
+    hash.to_be_bytes()
+}
+
+fn request_id_prefix(namespace: [u8; 16]) -> [u8; 8] {
+    namespace_mix(namespace, b"mxcat-request-id-v1", None)
+}
+
+fn session_id_prefix(namespace: [u8; 16], initial_listener_generation: Option<u64>) -> [u8; 7] {
+    let bytes = namespace_mix(
+        namespace,
+        b"mxcat-session-id-v1",
+        initial_listener_generation,
+    );
     [
         bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6],
     ]
@@ -4085,12 +4132,15 @@ fn format_device_ids(devices: &[DeviceId]) -> String {
         .join(", ")
 }
 
-fn error_effect(error: &CoreError) -> Vec<Effect> {
-    let detail = match error.detail() {
+fn error_detail(error: &CoreError) -> String {
+    match error.detail() {
         Some(detail) => detail.to_owned(),
         None => error.code_str().to_owned(),
-    };
-    error_effect_detail(error.code(), detail)
+    }
+}
+
+fn error_effect(error: &CoreError) -> Vec<Effect> {
+    error_effect_detail(error.code(), error_detail(error))
 }
 
 fn error_effect_detail(code: ErrorCode, detail: impl Into<String>) -> Vec<Effect> {
@@ -4098,4 +4148,86 @@ fn error_effect_detail(code: ErrorCode, detail: impl Into<String>) -> Vec<Effect
         code,
         detail: detail.into(),
     }]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::BindSpec;
+
+    fn connect_request(machine: &mut SessionMachine, service: &str) -> RequestId {
+        let spec = ConnectSpec::new(
+            ServiceName::new(service).expect("valid service name"),
+            BindSpec::default(),
+        )
+        .expect("valid connect spec")
+        .with_discovery_timeout(DurationMs::from_millis(1_000))
+        .expect("positive timeout")
+        .with_wait(DurationMs::from_millis(10_000))
+        .expect("valid wait");
+        let effects = machine.step(Tick::ZERO, Input::Command(Command::Connect(spec)));
+        match effects.as_slice() {
+            [Effect::StartConnect { request_id, .. }] => request_id.clone(),
+            other => panic!("unexpected connect effects: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn request_id_overflow_fails_single_offer_discovery_once() {
+        let mut machine = SessionMachine::new();
+        let request_id = connect_request(&mut machine, "svc");
+        let service = ServiceName::new("svc").expect("valid service name");
+        let generation = Generation::new(1).expect("nonzero generation");
+        let peer = VerifiedPeer::trusted(
+            DeviceId::new("PEER").expect("valid device"),
+            "fp-peer".to_owned(),
+        )
+        .expect("trusted peer");
+        let offer = DiscoveryOffer::new(
+            service,
+            request_id.clone(),
+            generation,
+            peer,
+            Port::new(8080).expect("valid port"),
+            Mode::Exclusive,
+            true,
+        );
+        let accepted = machine.step(
+            Tick::from_millis(500),
+            Input::Event(Event::DiscoveryOffer { offer }),
+        );
+        assert!(accepted.is_empty());
+        machine.next_request_seq = u64::MAX;
+
+        let effects = machine.step(Tick::from_millis(1_000), Input::Timer(TimerTick::Tick));
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::ConnectFailed {
+                code: ErrorCode::InvalidSpec,
+                ..
+            }]
+        ));
+        assert!(machine.attempts().is_empty());
+        let repeated = machine.step(Tick::from_millis(2_000), Input::Timer(TimerTick::Tick));
+        assert!(repeated.is_empty());
+    }
+
+    #[test]
+    fn request_id_overflow_fails_empty_discovery_retry_once() {
+        let mut machine = SessionMachine::new();
+        let _ = connect_request(&mut machine, "svc");
+        machine.next_request_seq = u64::MAX;
+
+        let effects = machine.step(Tick::from_millis(1_000), Input::Timer(TimerTick::Tick));
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::ConnectFailed {
+                code: ErrorCode::InvalidSpec,
+                ..
+            }]
+        ));
+        assert!(machine.attempts().is_empty());
+        let repeated = machine.step(Tick::from_millis(2_000), Input::Timer(TimerTick::Tick));
+        assert!(repeated.is_empty());
+    }
 }

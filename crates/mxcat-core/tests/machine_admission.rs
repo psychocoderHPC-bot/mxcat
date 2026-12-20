@@ -2110,3 +2110,44 @@ fn rejected_grant_due_to_control_plane_gate_invalidates_capability() {
     );
     assert_eq!(machine.available_slots(&service), Some(1));
 }
+
+#[test]
+fn duplicate_grant_completion_preserves_active_session_capability() {
+    let mut machine = SessionMachine::new();
+    let service = name("svc");
+    let generation = listen_service(&mut machine, listen("svc"));
+    let peer_a = peer("HOME");
+    let mut authorizer = authorizer_for(std::slice::from_ref(&peer_a));
+    let (session_id, ready) = authorize_session(
+        &mut machine,
+        &mut authorizer,
+        tick(100),
+        &service,
+        generation,
+        request(1),
+        peer_a,
+    );
+    assert!(ready_before_streams(&ready));
+    let capability = machine
+        .admission(&session_id)
+        .expect("active admission")
+        .authorized_session()
+        .expect("active capability")
+        .clone();
+    assert!(capability.is_live());
+
+    let duplicate = decide(
+        &mut machine,
+        tick(101),
+        &session_id,
+        generation,
+        None,
+        AuthorizerDecision::Granted(capability.clone()),
+    );
+    assert!(duplicate.is_empty());
+    assert!(capability.is_live());
+    let admission = machine.admission(&session_id).expect("active admission");
+    assert!(admission.is_authorized());
+    assert_eq!(admission.state(), AdmissionState::Active);
+    assert!(admission.authorized_session().is_some());
+}

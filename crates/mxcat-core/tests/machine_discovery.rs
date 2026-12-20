@@ -2281,3 +2281,47 @@ fn post_deadline_reservation_grant_and_refusal_are_rejected() {
     assert_eq!(connect_failed(&expired).0, ErrorCode::NoResponse);
     assert!(refusal_machine.attempts().is_empty());
 }
+
+#[test]
+fn seeded_request_namespaces_are_disjoint_and_do_not_overflow() {
+    let mut first = SessionMachine::with_request_namespace([0_u8; 16]);
+    let mut adjacent_namespace = [0_u8; 16];
+    adjacent_namespace[15] = 1;
+    let mut second = SessionMachine::with_seeds(adjacent_namespace, gen_id(1));
+    let mut maximal = SessionMachine::with_seeds([0xff_u8; 16], gen_id(1));
+
+    let (first_a, _) = start_connect(
+        &mut first,
+        Tick::ZERO,
+        connect_with("first-a", None, ms(3_000), ms(150_000)),
+    );
+    let (first_b, _) = start_connect(
+        &mut first,
+        Tick::ZERO,
+        connect_with("first-b", None, ms(3_000), ms(150_000)),
+    );
+    let (second_a, _) = start_connect(
+        &mut second,
+        Tick::ZERO,
+        connect_with("second-a", None, ms(3_000), ms(150_000)),
+    );
+    let (second_b, _) = start_connect(
+        &mut second,
+        Tick::ZERO,
+        connect_with("second-b", None, ms(3_000), ms(150_000)),
+    );
+    let (maximal_a, _) = start_connect(
+        &mut maximal,
+        Tick::ZERO,
+        connect_with("maximal-a", None, ms(3_000), ms(150_000)),
+    );
+
+    let first_ids = [&first_a, &first_b];
+    let second_ids = [&second_a, &second_b];
+    for left in first_ids {
+        assert_ne!(left, &maximal_a);
+        assert!(second_ids.iter().all(|right| left != *right));
+    }
+    assert_ne!(first_a, first_b);
+    assert_ne!(second_a, second_b);
+}
