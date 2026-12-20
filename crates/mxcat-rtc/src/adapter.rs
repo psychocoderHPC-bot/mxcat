@@ -341,6 +341,9 @@ pub enum RtcError {
     /// Channel/session limit validation failed.
     #[error(transparent)]
     Config(#[from] ConfigError),
+    /// Adapter configuration is invalid.
+    #[error("invalid adapter configuration: {0}")]
+    InvalidConfig(String),
     /// Channel operation failed.
     #[error(transparent)]
     Channel(#[from] crate::channels::ChannelError),
@@ -592,13 +595,15 @@ impl AdapterConfig {
         let mut parsed_bind_addrs = Vec::new();
         if let Some(addrs) = &self.udp_bind_addrs {
             if addrs.is_empty() {
-                return Err(RtcError::Config(ConfigError::ZeroOutboundQueueBytes));
+                return Err(RtcError::InvalidConfig(
+                    "udp_bind_addrs must not be empty".to_owned(),
+                ));
             }
             for addr in addrs {
                 match addr.parse::<std::net::SocketAddr>() {
                     Ok(socket) => parsed_bind_addrs.push(socket),
                     Err(_) => {
-                        return Err(RtcError::InvalidSdp(format!(
+                        return Err(RtcError::InvalidConfig(format!(
                             "invalid UDP bind address {addr:?}"
                         )));
                     }
@@ -1162,15 +1167,22 @@ mod backend {
             {
                 return;
             }
-            let inner = Arc::clone(self);
+            // The monitor holds only a weak reference so dropping the last
+            // RtcSession handle releases the session and its peer connection;
+            // RtcSessionInner::drop cancels the token to stop this task.
+            let weak = Arc::downgrade(self);
+            let cancel = self.cancel.clone();
             tokio::spawn(async move {
                 let mut interval = tokio::time::interval(Duration::from_millis(50));
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     tokio::select! {
-                        _ = inner.cancel.cancelled() => return,
+                        _ = cancel.cancelled() => return,
                         _ = interval.tick() => {}
                     }
+                    let Some(inner) = weak.upgrade() else {
+                        return;
+                    };
                     if inner.closed.load(Ordering::Acquire) {
                         return;
                     }
@@ -1741,6 +1753,12 @@ mod backend {
         }
     }
 
+    impl Drop for RtcSessionInner {
+        fn drop(&mut self) {
+            self.cancel.cancel();
+        }
+    }
+
     struct SessionHandler {
         weak: Weak<RtcSessionInner>,
     }
@@ -2138,30 +2156,42 @@ mod backend {
             if self.inner.closed.load(Ordering::Acquire) {
                 return Err(RtcError::Closed);
             }
-            if self.inner.offer_created.swap(true, Ordering::AcqRel) {
+            if self
+                .inner
+                .offer_created
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
                 return Err(RtcError::UnsolicitedReoffer);
             }
-            let pc = self.inner.pc()?;
-            self.inner.ensure_control_channel(&pc).await?;
-            let offer = pc
-                .create_offer(None)
-                .await
-                .map_err(|err| RtcError::Webrtc(err.to_string()))?;
-            validate_data_only_sdp(&offer.sdp)?;
-            let _ = DtlsFingerprint::parse_sdp(&offer.sdp)?;
-            pc.set_local_description(offer)
-                .await
-                .map_err(|err| RtcError::Webrtc(err.to_string()))?;
-            let local = pc.local_description().await.ok_or(RtcError::Closed)?;
-            let sdp = sanitize_sdp(&local.sdp, &self.inner.policy, true)?;
-            let fingerprint = DtlsFingerprint::parse_sdp(&sdp)?;
-            Ok(LocalDescriptionSignal {
-                version: SIGNAL_VERSION,
-                generation: self.inner.generation,
-                sdp_type: SdpType::Offer,
-                sdp,
-                fingerprint,
-            })
+            let result = async {
+                let pc = self.inner.pc()?;
+                self.inner.ensure_control_channel(&pc).await?;
+                let offer = pc
+                    .create_offer(None)
+                    .await
+                    .map_err(|err| RtcError::Webrtc(err.to_string()))?;
+                validate_data_only_sdp(&offer.sdp)?;
+                let _ = DtlsFingerprint::parse_sdp(&offer.sdp)?;
+                pc.set_local_description(offer)
+                    .await
+                    .map_err(|err| RtcError::Webrtc(err.to_string()))?;
+                let local = pc.local_description().await.ok_or(RtcError::Closed)?;
+                let sdp = sanitize_sdp(&local.sdp, &self.inner.policy, true)?;
+                let fingerprint = DtlsFingerprint::parse_sdp(&sdp)?;
+                Ok::<_, RtcError>(LocalDescriptionSignal {
+                    version: SIGNAL_VERSION,
+                    generation: self.inner.generation,
+                    sdp_type: SdpType::Offer,
+                    sdp,
+                    fingerprint,
+                })
+            }
+            .await;
+            if result.is_err() {
+                self.inner.offer_created.store(false, Ordering::Release);
+            }
+            result
         }
 
         /// Accept a remote offer (listener) or answer (connector).
@@ -2238,6 +2268,42 @@ mod backend {
                 self.inner.abort_remote_description(expected_fingerprint);
                 return Err(RtcError::InvalidSdp(err.to_string()));
             }
+            // Prepare the listener answer and local description before marking
+            // the remote description installed. A failure here rolls back the
+            // fingerprint reservation so setup is not committed irreversibly.
+            let prepared = async {
+                if self.inner.role == SessionRole::Listener {
+                    let answer = pc
+                        .create_answer(None)
+                        .await
+                        .map_err(|err| RtcError::Webrtc(err.to_string()))?;
+                    validate_data_only_sdp(&answer.sdp)?;
+                    let _ = DtlsFingerprint::parse_sdp(&answer.sdp)?;
+                    pc.set_local_description(answer)
+                        .await
+                        .map_err(|err| RtcError::Webrtc(err.to_string()))?;
+                    let local = pc.local_description().await.ok_or(RtcError::Closed)?;
+                    let sdp = sanitize_sdp(&local.sdp, &self.inner.policy, true)?;
+                    let fingerprint = DtlsFingerprint::parse_sdp(&sdp)?;
+                    Ok(Some(LocalDescriptionSignal {
+                        version: SIGNAL_VERSION,
+                        generation: self.inner.generation,
+                        sdp_type: SdpType::Answer,
+                        sdp,
+                        fingerprint,
+                    }))
+                } else {
+                    Ok(None)
+                }
+            }
+            .await;
+            let signal = match prepared {
+                Ok(signal) => signal,
+                Err(err) => {
+                    self.inner.abort_remote_description(expected_fingerprint);
+                    return Err(err);
+                }
+            };
             // Mark the remote description installed and drain queued early
             // candidates under the same mutex that add_remote_candidate uses to
             // queue them, so a candidate cannot slip in after the drain.
@@ -2271,29 +2337,7 @@ mod backend {
                     return Err(RtcError::InvalidRemoteCandidate(err.to_string()));
                 }
             }
-
-            if self.inner.role == SessionRole::Listener {
-                let answer = pc
-                    .create_answer(None)
-                    .await
-                    .map_err(|err| RtcError::Webrtc(err.to_string()))?;
-                validate_data_only_sdp(&answer.sdp)?;
-                let _ = DtlsFingerprint::parse_sdp(&answer.sdp)?;
-                pc.set_local_description(answer)
-                    .await
-                    .map_err(|err| RtcError::Webrtc(err.to_string()))?;
-                let local = pc.local_description().await.ok_or(RtcError::Closed)?;
-                let sdp = sanitize_sdp(&local.sdp, &self.inner.policy, true)?;
-                let fingerprint = DtlsFingerprint::parse_sdp(&sdp)?;
-                return Ok(Some(LocalDescriptionSignal {
-                    version: SIGNAL_VERSION,
-                    generation: self.inner.generation,
-                    sdp_type: SdpType::Answer,
-                    sdp,
-                    fingerprint,
-                }));
-            }
-            Ok(None)
+            Ok(signal)
         }
 
         /// Buffer or apply a remote ICE candidate through the stack.
@@ -2825,9 +2869,15 @@ mod backend {
                 return Err(RtcError::TurnRefreshUnsupported(message));
             }
             let configuration = rtc_configuration(&self.inner.policy, &resolved);
-            pc.set_configuration(configuration)
-                .await
-                .map_err(|err| RtcError::Webrtc(err.to_string()))?;
+            if let Err(err) = pc.set_configuration(configuration).await {
+                let message = format!("failed to apply refreshed ICE configuration: {err}");
+                tracing::error!("{message}; failing closed");
+                let _ = self
+                    .inner
+                    .shutdown_with_state(RtcConnectionState::Failed)
+                    .await;
+                return Err(RtcError::TurnRefreshUnsupported(message));
+            }
             let applied = pc.get_configuration().await;
             if applied.ice_transport_policy() != expected_policy
                 || !ice_servers_equal(applied.ice_servers(), &expected_servers)
@@ -2847,10 +2897,16 @@ mod backend {
             // consume the refreshed servers immediately. A same-URL credential
             // rotation is applied for future allocations while an existing
             // RFC 8656 allocation is intentionally retained by the stack.
-            if pc.local_description().await.is_some() {
-                pc.restart_ice()
-                    .await
-                    .map_err(|err| RtcError::Webrtc(err.to_string()))?;
+            if pc.local_description().await.is_some()
+                && let Err(err) = pc.restart_ice().await
+            {
+                let message = format!("failed to restart ICE gathering after refresh: {err}");
+                tracing::error!("{message}; failing closed");
+                let _ = self
+                    .inner
+                    .shutdown_with_state(RtcConnectionState::Failed)
+                    .await;
+                return Err(RtcError::TurnRefreshUnsupported(message));
             }
             Ok(())
         }
@@ -3314,6 +3370,111 @@ mod backend {
             );
             assert_eq!(violated.connection_state(), RtcConnectionState::Failed);
             let _ = violated.close().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn create_offer_failure_allows_retry_and_only_marks_offer_after_success() {
+            let session = host_only_session(700, SessionRole::Connector).await;
+            let pc = session
+                .inner
+                .pc
+                .lock()
+                .expect("peer connection mutex poisoned")
+                .take();
+            let error = session
+                .create_offer()
+                .await
+                .expect_err("missing peer connection must fail offer creation");
+            assert!(matches!(error, RtcError::Closed), "{error}");
+            assert!(
+                !session.inner.offer_created.load(Ordering::Acquire),
+                "failed offer creation must not consume the one-offer state"
+            );
+            *session
+                .inner
+                .pc
+                .lock()
+                .expect("peer connection mutex poisoned") = pc;
+            let offer = session
+                .create_offer()
+                .await
+                .expect("retry after failed setup must succeed");
+            assert_eq!(offer.sdp_type, SdpType::Offer);
+            assert!(session.inner.offer_created.load(Ordering::Acquire));
+            assert!(matches!(
+                session.create_offer().await,
+                Err(RtcError::UnsolicitedReoffer)
+            ));
+            let _ = session.close().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn turn_refresh_apply_failure_fails_closed() {
+            let provider = Arc::new(crate::network::CallbackTurnProvider::new(|| {
+                Ok(crate::network::TurnCredentials::new(
+                    ["turn:127.0.0.1:3478?transport=udp"],
+                    "turn-user",
+                    "turn-secret",
+                    Duration::from_secs(600),
+                ))
+            }));
+            let config = || {
+                let policy = NetworkPolicy::new(
+                    StunOption::Disabled,
+                    TurnMode::Matrix,
+                    false,
+                    IpFamily::Any,
+                )
+                .unwrap();
+                AdapterConfig::loopback_for_tests(Generation::new(701), policy)
+                    .with_network_consent(true)
+                    .with_turn_provider(provider.clone())
+            };
+            let source = RtcSession::new_listener(config())
+                .await
+                .expect("source matrix listener");
+            let closed_pc = source.inner.pc().expect("source peer connection");
+            closed_pc
+                .close()
+                .await
+                .expect("close source peer connection");
+            let session = RtcSession::new_listener(config())
+                .await
+                .expect("matrix listener");
+            *session
+                .inner
+                .pc
+                .lock()
+                .expect("peer connection mutex poisoned") = Some(closed_pc);
+            let error = session
+                .refresh_turn_credentials()
+                .await
+                .expect_err("closed stack must reject refreshed configuration");
+            assert!(
+                matches!(error, RtcError::TurnRefreshUnsupported(_)),
+                "{error}"
+            );
+            assert_eq!(session.connection_state(), RtcConnectionState::Failed);
+            assert!(session.inner.closed.load(Ordering::Acquire));
+            let _ = session.close().await;
+            let _ = source.close().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn dropping_session_stops_local_monitor_and_releases_inner() {
+            let session = local_loopback_session(710).await;
+            session.inner.start_local_monitor();
+            assert!(session.inner.local_monitor_started.load(Ordering::Acquire));
+            let weak = Arc::downgrade(&session.inner);
+            drop(session);
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while weak.strong_count() != 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("monitor task retained RtcSessionInner after session drop");
+            assert!(weak.upgrade().is_none());
         }
     }
 }
