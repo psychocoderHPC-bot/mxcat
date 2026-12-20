@@ -21,6 +21,7 @@ use crate::cli::Shell;
 use crate::config::{
     CONFIG_INVALID, CONFIG_NOT_FOUND, ENV_FORBIDDEN, ENV_INVALID, INVALID_SETTINGS,
 };
+use crate::render::escape_control;
 
 /// Version of the newline-delimited JSON event schema.
 pub const JSON_SCHEMA_VERSION: u8 = 1;
@@ -353,6 +354,25 @@ fn paint(color: bool, code: &str, text: &str) -> String {
     }
 }
 
+fn escape_human_lines(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if ch == '\n' {
+            escaped.push(ch);
+        } else if ch.is_control() {
+            let code = ch as u32;
+            if code <= 0x7f {
+                escaped.push_str(&format!("\\x{code:02x}"));
+            } else {
+                escaped.push_str(&format!("\\u{{{code:x}}}"));
+            }
+        } else {
+            escaped.push(ch);
+        }
+    }
+    escaped
+}
+
 /// Return whether ANSI color output is enabled for a stream.
 ///
 /// JSON output, `--no-color`, and redirected or non-terminal streams always
@@ -510,39 +530,61 @@ impl LocalJobFields {
     fn describe(&self) -> String {
         let mut parts = Vec::new();
         if let Some(value) = &self.backend {
-            parts.push(format!("backend={value}"));
+            parts.push(format!("backend={}", escape_control(value)));
         }
         if let Some(value) = &self.principal_kind {
-            parts.push(format!("principal_kind={value}"));
+            parts.push(format!("principal_kind={}", escape_control(value)));
         }
         if let Some(value) = &self.signaling_endpoint {
-            parts.push(format!("signaling_endpoint={value}"));
+            parts.push(format!("signaling_endpoint={}", escape_control(value)));
         } else if let Some(port) = self.signaling_port {
             parts.push(format!("signaling_port={port}"));
         }
         if let Some(value) = &self.signal_interface {
-            parts.push(format!("signal_interface={value}"));
+            parts.push(format!("signal_interface={}", escape_control(value)));
         }
         if !self.ice_interfaces.is_empty() {
-            parts.push(format!("ice_interfaces={}", self.ice_interfaces.join(",")));
+            parts.push(format!(
+                "ice_interfaces={}",
+                self.ice_interfaces
+                    .iter()
+                    .map(|value| escape_control(value))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ));
         }
         if let Some(value) = &self.selected_pair_local_type {
-            parts.push(format!("selected_pair_local_type={value}"));
+            parts.push(format!(
+                "selected_pair_local_type={}",
+                escape_control(value)
+            ));
         }
         if let Some(value) = &self.selected_pair_remote_type {
-            parts.push(format!("selected_pair_remote_type={value}"));
+            parts.push(format!(
+                "selected_pair_remote_type={}",
+                escape_control(value)
+            ));
         }
         if let Some(value) = &self.selected_pair_local_interface {
-            parts.push(format!("selected_pair_local_interface={value}"));
+            parts.push(format!(
+                "selected_pair_local_interface={}",
+                escape_control(value)
+            ));
         }
         if let Some(value) = &self.selected_pair_local_address {
-            parts.push(format!("selected_pair_local_address={value}"));
+            parts.push(format!(
+                "selected_pair_local_address={}",
+                escape_control(value)
+            ));
         }
         if let Some(value) = &self.selected_pair_remote_address {
-            parts.push(format!("selected_pair_remote_address={value}"));
+            parts.push(format!(
+                "selected_pair_remote_address={}",
+                escape_control(value)
+            ));
         }
         if let Some(value) = &self.effective_tcp_bind {
-            parts.push(format!("effective_tcp_bind={value}"));
+            parts.push(format!("effective_tcp_bind={}", escape_control(value)));
         }
         if let Some(value) = self.sessions {
             parts.push(format!("sessions={value}"));
@@ -560,7 +602,7 @@ impl LocalJobFields {
             parts.push(format!("target_dials={value}"));
         }
         if let Some(value) = &self.last_error_code {
-            parts.push(format!("last_error_code={value}"));
+            parts.push(format!("last_error_code={}", escape_control(value)));
         }
         parts.join(" ")
     }
@@ -650,7 +692,11 @@ impl ReadyEvent {
         let label = paint(color, "32", "ready");
         let mut out = format!(
             "{label}: job {} name {} local {} peer {} path {}",
-            self.job, self.name, self.local, self.peer, self.path
+            escape_control(&self.job),
+            escape_control(&self.name),
+            escape_control(&self.local),
+            escape_control(&self.peer),
+            escape_control(&self.path)
         );
         if let Some(local) = &self.local_fields {
             let detail = local.describe();
@@ -713,10 +759,16 @@ impl ErrorEvent {
     /// Render a human-readable error message for stderr.
     #[must_use]
     pub fn render_human(&self, color: bool) -> String {
-        let label = paint(color, "31", &format!("error [{}]", self.code));
+        let label = paint(
+            color,
+            "31",
+            &format!("error [{}]", escape_control(&self.code)),
+        );
         format!(
             "{label}: {}\nrecovery: {}\nexit status: {}\n",
-            self.message, self.recovery, self.exit_status
+            escape_human_lines(&self.message),
+            escape_human_lines(&self.recovery),
+            self.exit_status
         )
     }
 }
@@ -770,10 +822,10 @@ fn candidate_json(candidate: &ObservedCandidateInfo) -> String {
 }
 
 fn candidate_label(candidate: &ObservedCandidateInfo) -> String {
-    let mut label = candidate.candidate_type.clone();
+    let mut label = escape_control(&candidate.candidate_type);
     if let Some(address) = &candidate.address {
         label.push(':');
-        label.push_str(address);
+        label.push_str(&escape_control(address));
         if let Some(port) = candidate.port {
             label.push(':');
             label.push_str(&port.to_string());
@@ -784,7 +836,7 @@ fn candidate_label(candidate: &ObservedCandidateInfo) -> String {
     }
     if let Some(protocol) = &candidate.protocol {
         label.push('/');
-        label.push_str(protocol);
+        label.push_str(&escape_control(protocol));
     }
     label
 }
@@ -906,8 +958,8 @@ impl StatusEvent {
             let service_port = job
                 .service_port
                 .map_or_else(|| "-".to_string(), |port| port.to_string());
-            let peer = job.peer.as_deref().unwrap_or("-");
-            let path = job.path.as_deref().unwrap_or("-");
+            let peer = escape_control(job.peer.as_deref().unwrap_or("-"));
+            let path = escape_control(job.path.as_deref().unwrap_or("-"));
             let candidates = if job.observed_candidates.is_empty() {
                 "-".to_owned()
             } else {
@@ -919,14 +971,14 @@ impl StatusEvent {
             };
             let mut row = format!(
                 "{}  {}  {}  {}  {}  {}  {}  {}  {}  {}  {}  {}  {}",
-                job.job,
-                job.role,
-                job.name,
+                escape_control(&job.job),
+                escape_control(&job.role),
+                escape_control(&job.name),
                 local_port,
                 service_port,
                 peer,
                 path,
-                job.state,
+                escape_control(&job.state),
                 job.age_seconds,
                 job.streams,
                 job.bytes_in,
@@ -935,38 +987,49 @@ impl StatusEvent {
             );
             if has_local {
                 let fields = self.local_fields(index);
-                let backend = fields.and_then(|f| f.backend.as_deref()).unwrap_or("-");
-                let principal = fields
-                    .and_then(|f| f.principal_kind.as_deref())
-                    .unwrap_or("-");
-                let signaling = fields
-                    .and_then(|f| {
-                        f.signaling_endpoint
-                            .as_deref()
-                            .map(str::to_owned)
-                            .or_else(|| f.signaling_port.map(|port| port.to_string()))
-                    })
-                    .unwrap_or_else(|| "-".to_owned());
-                let ice = fields
-                    .map(|f| {
-                        if f.ice_interfaces.is_empty() {
-                            "-".to_owned()
-                        } else {
-                            f.ice_interfaces.join(",")
-                        }
-                    })
-                    .unwrap_or_else(|| "-".to_owned());
-                let bind = fields
-                    .and_then(|f| f.effective_tcp_bind.as_deref())
-                    .unwrap_or("-");
+                let backend =
+                    escape_control(fields.and_then(|f| f.backend.as_deref()).unwrap_or("-"));
+                let principal = escape_control(
+                    fields
+                        .and_then(|f| f.principal_kind.as_deref())
+                        .unwrap_or("-"),
+                );
+                let signaling = escape_control(
+                    &fields
+                        .and_then(|f| {
+                            f.signaling_endpoint
+                                .as_deref()
+                                .map(str::to_owned)
+                                .or_else(|| f.signaling_port.map(|port| port.to_string()))
+                        })
+                        .unwrap_or_else(|| "-".to_owned()),
+                );
+                let ice = escape_control(
+                    &fields
+                        .map(|f| {
+                            if f.ice_interfaces.is_empty() {
+                                "-".to_owned()
+                            } else {
+                                f.ice_interfaces.join(",")
+                            }
+                        })
+                        .unwrap_or_else(|| "-".to_owned()),
+                );
+                let bind = escape_control(
+                    fields
+                        .and_then(|f| f.effective_tcp_bind.as_deref())
+                        .unwrap_or("-"),
+                );
                 let sessions = opt_display(fields.and_then(|f| f.sessions));
                 let accepted = opt_display(fields.and_then(|f| f.accepted));
                 let denied = opt_display(fields.and_then(|f| f.denied));
                 let open = opt_display(fields.and_then(|f| f.open_requests));
                 let dials = opt_display(fields.and_then(|f| f.target_dials));
-                let last_error = fields
-                    .and_then(|f| f.last_error_code.as_deref())
-                    .unwrap_or("-");
+                let last_error = escape_control(
+                    fields
+                        .and_then(|f| f.last_error_code.as_deref())
+                        .unwrap_or("-"),
+                );
                 row.push_str(&format!(
                     "  {backend}  {principal}  {signaling}  {ice}  {bind}  {sessions}  {accepted}  {denied}  {open}  {dials}  {last_error}"
                 ));
@@ -1039,8 +1102,8 @@ impl ResultEvent {
     /// Render a human-readable result message.
     #[must_use]
     pub fn render_human(&self, color: bool) -> String {
-        let label = paint(color, "32", &self.action);
-        format!("{label}: {}\n", self.message)
+        let label = paint(color, "32", &escape_control(&self.action));
+        format!("{label}: {}\n", escape_human_lines(&self.message))
     }
 }
 

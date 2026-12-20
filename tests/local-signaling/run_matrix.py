@@ -315,6 +315,91 @@ def cleanup_process_group(pgid: int, grace: float = 1.5) -> None:
     wait_process_group_gone(pgid, 1.0)
 
 
+def pid_running(pid: int) -> bool:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return False
+    rest = stat.rsplit(")", 1)[-1].split()
+    return len(rest) > 1 and rest[0] != "Z"
+
+
+def wait_pids_gone(pids: set[int], timeout: float = 1.5) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if all(not pid_running(pid) for pid in pids):
+            return True
+        time.sleep(0.05)
+    return all(not pid_running(pid) for pid in pids)
+
+
+def terminate_pids(pids: set[int], grace: float = 1.5) -> None:
+    pids = {pid for pid in pids if pid > 1 and pid != os.getpid()}
+    if not pids:
+        return
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+    if wait_pids_gone(pids, grace):
+        return
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    wait_pids_gone(pids, 1.0)
+
+
+def profile_daemon_pids(root: Path, profile: str) -> set[int]:
+    """Find auto-started daemon processes for one isolated profile root."""
+    required_env = {
+        f"HOME={root / 'home'}".encode(),
+        f"XDG_RUNTIME_DIR={root / 'run'}".encode(),
+        f"XDG_STATE_HOME={root / 'state'}".encode(),
+        f"XDG_CONFIG_HOME={root / 'config'}".encode(),
+    }
+    pids: set[int] = set()
+    proc = Path("/proc")
+    try:
+        entries = list(proc.iterdir())
+    except OSError:
+        return pids
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid <= 1 or pid == os.getpid():
+            continue
+        try:
+            environ = set((entry / "environ").read_bytes().split(b"\0"))
+            if not required_env.issubset(environ):
+                continue
+            args = [
+                part.decode("utf-8", errors="ignore")
+                for part in (entry / "cmdline").read_bytes().split(b"\0")
+                if part
+            ]
+        except OSError:
+            continue
+        if "daemon" not in args:
+            continue
+        try:
+            index = args.index("--profile")
+        except ValueError:
+            pass
+        else:
+            if index + 1 < len(args) and args[index + 1] != profile:
+                continue
+        pids.add(pid)
+    return pids
+
+
+def cleanup_new_daemons(root: Path, profile: str, before: set[int]) -> None:
+    terminate_pids(profile_daemon_pids(root, profile) - before)
+
+
 def run_profile(
     binary: Path,
     root: Path,
@@ -323,6 +408,7 @@ def run_profile(
     timeout: float = 15.0,
 ) -> dict[str, Any]:
     cmd = [str(binary), "--profile", profile, *args]
+    existing_daemons = profile_daemon_pids(root, profile)
     try:
         proc = subprocess.Popen(
             cmd,
@@ -362,9 +448,10 @@ def run_profile(
                 stdout, stderr = proc.communicate()
             returncode = -1
     finally:
-        # One-shot CLI commands may auto-start a daemon in this process group;
-        # always terminate the saved group so no daemon outlives the command.
+        # One-shot CLI commands may auto-start a detached daemon plus helpers
+        # in this process group; terminate both so nothing outlives the command.
         cleanup_process_group(pgid)
+        cleanup_new_daemons(root, profile, existing_daemons)
         if proc.poll() is None:
             try:
                 proc.wait(timeout=1.0)
@@ -580,6 +667,7 @@ def stop_listener(binary: Path, root: Path, profile: str, service: str, proc: su
         except subprocess.TimeoutExpired:
             pass
         wait_process_group_gone(pgid, 1.0)
+    terminate_pids(profile_daemon_pids(root, profile))
     for handle in handles:
         try:
             handle.close()

@@ -729,12 +729,12 @@ fn parse_config_table(table: &toml::Table, profile: &str) -> Result<PartialSetti
         }
     }
 
+    if top_defined && default_in_profiles {
+        return Err(config_invalid(
+            "profile `default` is defined both at the top level and under `[profiles.default]`",
+        ));
+    }
     if profile == DEFAULT_PROFILE {
-        if top_defined && default_in_profiles {
-            return Err(config_invalid(
-                "profile `default` is defined both at the top level and under `[profiles.default]`",
-            ));
-        }
         Ok(selected.unwrap_or(top))
     } else {
         Ok(selected.unwrap_or_default())

@@ -560,6 +560,17 @@ fn error_mapping_uses_core_and_tcp_exit_codes() {
     assert_eq!(ipc.exit_code(), 8);
     assert_eq!(mxcat_runtime::exit_code_for_tcp(&tcp_bind), 8);
 
+    let tcp_interface = TcpError::BindAddressRequired("interface has no address".into());
+    assert_eq!(
+        tcp_interface.exit_status(),
+        mxcat_core::ExitStatus::LocalSocket
+    );
+    let ipc = IpcError::from_tcp(&tcp_interface);
+    assert_eq!(ipc.code, "BIND_ADDRESS_REQUIRED");
+    assert_eq!(ipc.exit_status, 8);
+    assert_eq!(ipc.exit_code(), 8);
+    assert_eq!(mxcat_runtime::exit_code_for_tcp(&tcp_interface), 8);
+
     let tcp_invalid = TcpError::InvalidEndpoint("bad".into());
     let ipc = IpcError::from_tcp(&tcp_invalid);
     assert_eq!(ipc.exit_code(), 2);
@@ -939,4 +950,60 @@ async fn connect_if_running_handles_absent_stale_unsafe_and_live_daemon() {
     assert!(matches!(pong, IpcResult::Pong { .. }));
     cancel.cancel();
     assert_eq!(handle.await.unwrap().unwrap().remaining_tasks, 0);
+}
+
+#[test]
+fn totp_request_nonce_fields_match_ipc_schema_and_private_frames() {
+    let enrollment_id = "e".repeat(32);
+    let nonce = "d".repeat(32);
+    let qr = IpcRequest::TotpEnrollmentQr {
+        enrollment_id: enrollment_id.clone(),
+        nonce: nonce.clone(),
+    };
+    let qr_json = serde_json::to_value(&qr).expect("serialize enrollment qr request");
+    assert_eq!(qr_json["op"], "totp_enrollment_qr");
+    assert_eq!(qr_json["enrollment_id"], enrollment_id);
+    assert_eq!(qr_json["nonce"], nonce);
+
+    let cancel = IpcRequest::TotpInitCancel {
+        enrollment_id: enrollment_id.clone(),
+        nonce: nonce.clone(),
+    };
+    let cancel_json = serde_json::to_value(&cancel).expect("serialize enrollment cancel request");
+    assert_eq!(cancel_json["op"], "totp_init_cancel");
+    assert_eq!(cancel_json["enrollment_id"], enrollment_id);
+    assert_eq!(cancel_json["nonce"], nonce);
+
+    let confirm = IpcRequest::TotpInitConfirm {
+        enrollment_id: enrollment_id.clone(),
+        nonce: nonce.clone(),
+        code: mxcat_runtime::SecretText::new("012345"),
+    };
+    let rotate = IpcRequest::TotpRotateConfirm {
+        enrollment_id,
+        nonce: nonce.clone(),
+        code: mxcat_runtime::SecretText::new("012345"),
+    };
+    let respond = IpcRequest::TotpRespond {
+        job: "c1".into(),
+        nonce: nonce.clone(),
+        code: mxcat_runtime::SecretText::new("012345"),
+    };
+    for (label, request) in [
+        ("init-confirm", confirm),
+        ("rotate-confirm", rotate),
+        ("respond", respond),
+    ] {
+        assert!(request.requires_private_transport(), "{label}");
+        let id = request_id(&format!("nonce-{label}"));
+        let frame = PrivateRequestFrame::new(id.clone(), request.clone()).expect("private frame");
+        let body = frame.encode_body().expect("encode private frame");
+        let decoded = PrivateRequestFrame::decode_body(&body).expect("decode private frame");
+        assert_eq!(decoded.request_id(), &id, "{label}");
+        assert_eq!(decoded.request(), &request, "{label}");
+        let json = serde_json::to_value(&request).expect("serialize request metadata");
+        let serialized = json.to_string();
+        assert!(!serialized.contains("012345"), "{label} JSON leaked code");
+        assert_eq!(json["nonce"], nonce, "{label} nonce field");
+    }
 }
