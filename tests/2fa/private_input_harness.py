@@ -5,14 +5,16 @@
 
 Validates exact six-digit input cases (LF, CRLF, EOF, malformed, overlong,
 leading zeros) against the documented parser model. When a binary is supplied,
-the harness only probes whether the 2FA CLI surface exists; authenticated
-challenge/stdin execution is covered by the feature-gated CLI cargo tests.
-Output never contains input codes.
+the harness checks the help surface and probes the compiled `totp-v1` feature
+gate with a non-secret, non-mutating command that fails during configuration
+resolution on feature-on builds; authenticated challenge/stdin execution is
+covered by the feature-gated CLI cargo tests. Output never contains input codes.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import subprocess
 import tempfile
@@ -21,16 +23,59 @@ from typing import Any
 
 from common import VECTORS, load_json, parse_stdin_contract, write_json
 
+MISSING_BINARY_PROBE: dict[str, Any] = {
+    "status": "SKIP",
+    "reason": "supplied binary is missing or not executable",
+    "totp_v1_feature_active": False,
+    "twofa_help_surface_present": False,
+    "twofa_command_present": False,
+    "twofa_stdin_flag_present": False,
+    "twofa_listen_flag_present": False,
+    "twofa_behavior_probe": {
+        "command": "--json --config <missing> 2fa list",
+        "exit_status": None,
+        "error_codes": [],
+        "auth_unsupported": None,
+        "feature_active": False,
+    },
+}
+
+NO_BINARY_PROBE: dict[str, Any] = {
+    "status": "SKIP",
+    "reason": "no mxcat binary supplied",
+    "totp_v1_feature_active": False,
+    "twofa_help_surface_present": False,
+    "twofa_command_present": False,
+    "twofa_stdin_flag_present": False,
+    "twofa_listen_flag_present": False,
+    "twofa_behavior_probe": {
+        "command": "--json --config <missing> 2fa list",
+        "exit_status": None,
+        "error_codes": [],
+        "auth_unsupported": None,
+        "feature_active": False,
+    },
+}
+
+
+def json_error_codes(output: str) -> list[str]:
+    codes: list[str] = []
+    for line in output.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(event, dict) and isinstance(event.get("code"), str):
+            codes.append(event["code"])
+    return codes
+
 
 def probe_binary(binary: Path) -> dict[str, Any]:
     if not binary.is_file() or not os.access(binary, os.X_OK):
-        return {
-            "status": "SKIP",
-            "reason": "supplied binary is missing or not executable",
-            "twofa_command_present": False,
-            "twofa_stdin_flag_present": False,
-            "twofa_listen_flag_present": False,
-        }
+        return dict(MISSING_BINARY_PROBE)
     with tempfile.TemporaryDirectory(prefix="mxcat-2fa-probe-") as tmp:
         root = Path(tmp)
         for sub in ("home", "run", "state", "config", "tmp"):
@@ -69,26 +114,62 @@ def probe_binary(binary: Path) -> dict[str, Any]:
         twofa_code, twofa_out = run(["2fa", "--help"])
         connect_code, connect_out = run(["connect", "--help"])
         listen_code, listen_out = run(["listen", "--help"])
-        twofa_command_present = (
+        twofa_help_present = (
             twofa_code == 0
             and "init" in twofa_out
             and "rotate" in twofa_out
             and "bind" in twofa_out
         )
-        twofa_stdin_flag_present = connect_code == 0 and "--2fa-stdin" in connect_out
-        twofa_listen_flag_present = listen_code == 0 and "--2fa" in listen_out
+        stdin_help_present = connect_code == 0 and "--2fa-stdin" in connect_out
+        listen_help_present = listen_code == 0 and "--2fa" in listen_out
+        help_surface_present = (
+            twofa_help_present and stdin_help_present and listen_help_present
+        )
+
+        # Probe the compiled feature gate without credentials, daemon access,
+        # or state changes: an explicit missing config fails before the daemon
+        # on feature-on builds, while feature-off builds reject the TOTP action
+        # during normalization with AUTH_UNSUPPORTED.
+        missing_config = root / "missing-config.toml"
+        probe_code, probe_out = run(
+            ["--json", "--config", str(missing_config), "2fa", "list"]
+        )
+        probe_codes = json_error_codes(probe_out)
+        probe_auth_unsupported = (
+            "AUTH_UNSUPPORTED" in probe_codes
+            or '"code":"AUTH_UNSUPPORTED"' in probe_out
+        )
+        feature_active = (
+            probe_code != 0
+            and bool(probe_codes)
+            and not probe_auth_unsupported
+        )
+        twofa_command_present = twofa_help_present and feature_active
+        twofa_stdin_flag_present = stdin_help_present and feature_active
+        twofa_listen_flag_present = listen_help_present and feature_active
         present = twofa_command_present and twofa_stdin_flag_present and twofa_listen_flag_present
+        if present:
+            reason = "2FA CLI surface present and totp-v1 feature active; authenticated challenge/stdin execution is covered by CLI tests"
+        elif not feature_active:
+            reason = "2FA CLI surface is not active in this binary; the feature probe was rejected as unsupported"
+        else:
+            reason = "CLI 2fa command and --2fa/--2fa-stdin flags are not present in this binary"
         return {
             "status": "PASS" if present else "SKIP",
-            "reason": (
-                "2FA CLI surface present; authenticated challenge/stdin execution is covered by CLI tests"
-                if present
-                else "CLI 2fa command and --2fa/--2fa-stdin flags are not present in this binary"
-            ),
+            "reason": reason,
             "top_help_ok": top_code == 0 and bool(top_out.strip()),
+            "totp_v1_feature_active": feature_active,
+            "twofa_help_surface_present": help_surface_present,
             "twofa_command_present": twofa_command_present,
             "twofa_stdin_flag_present": twofa_stdin_flag_present,
             "twofa_listen_flag_present": twofa_listen_flag_present,
+            "twofa_behavior_probe": {
+                "command": "--json --config <missing> 2fa list",
+                "exit_status": probe_code,
+                "error_codes": sorted(set(probe_codes)),
+                "auth_unsupported": probe_auth_unsupported,
+                "feature_active": feature_active,
+            },
         }
 
 
@@ -116,13 +197,7 @@ def main() -> int:
             }
         )
 
-    binary_probe: dict[str, Any] = {
-        "status": "SKIP",
-        "reason": "no mxcat binary supplied",
-        "twofa_command_present": False,
-        "twofa_stdin_flag_present": False,
-        "twofa_listen_flag_present": False,
-    }
+    binary_probe: dict[str, Any] = dict(NO_BINARY_PROBE)
     if args.bin:
         binary_probe = probe_binary(Path(args.bin))
 

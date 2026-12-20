@@ -3,9 +3,10 @@
 # SPDX-License-Identifier: MPL-2.0
 """Self-tests for 2FA disposable-fixture cleanup safety guards.
 
-Exercises marker-content validation, symlink targets, and cleanup invoked
-through a symlinked repository path. Uses temporary directories and
-synthetic marker text only.
+Exercises marker-content validation, symlink targets (including trailing
+slashes), filesystem root, repository root, ancestor directories containing
+the repository, and cleanup invoked through a symlinked repository path. Uses
+temporary directories and synthetic marker text only.
 """
 
 from __future__ import annotations
@@ -32,7 +33,7 @@ def check(checks: list[dict[str, Any]], check_id: str, condition: bool, reason: 
     )
 
 
-def run_cleanup(script: Path, target: Path) -> subprocess.CompletedProcess[str]:
+def run_cleanup(script: Path, target: Path | str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["bash", str(script), str(target)],
         stdin=subprocess.DEVNULL,
@@ -78,6 +79,19 @@ def main() -> int:
             "cleanup must refuse an empty marker file",
         )
 
+        missing = tmp / "missing-marker"
+        missing.mkdir(mode=0o700)
+        (missing / "secret-material.txt").write_text("keep\n", encoding="utf-8")
+        result = run_cleanup(SCRIPT, missing)
+        check(
+            checks,
+            "missing_marker_refused",
+            result.returncode != 0
+            and missing.is_dir()
+            and (missing / "secret-material.txt").is_file(),
+            "cleanup must refuse a markerless interrupted fixture directory",
+        )
+
         valid = tmp / "valid-marker"
         valid.mkdir(mode=0o700)
         (valid / ".mxcat-2fa-disposable-fixture").write_text(MARKER_TEXT, encoding="utf-8")
@@ -107,6 +121,49 @@ def main() -> int:
             "cleanup invoked through a symlinked repository must refuse targets inside the physical repository",
         )
 
+        (fake_repo / ".mxcat-2fa-disposable-fixture").write_text(
+            MARKER_TEXT, encoding="utf-8"
+        )
+        (fake_repo / "repo-sentinel").write_text("keep\n", encoding="utf-8")
+        result = run_cleanup(fake_script, fake_repo)
+        check(
+            checks,
+            "exact_repository_root_refused",
+            result.returncode != 0
+            and fake_repo.is_dir()
+            and (fake_repo / "repo-sentinel").is_file(),
+            "cleanup must refuse the exact physical repository root",
+        )
+
+        ancestor = tmp / "contains-repo"
+        ancestor.mkdir(mode=0o700)
+        (ancestor / ".mxcat-2fa-disposable-fixture").write_text(
+            MARKER_TEXT, encoding="utf-8"
+        )
+        (ancestor / "ancestor-sentinel").write_text("keep\n", encoding="utf-8")
+        ancestor_repo = ancestor / "repo"
+        ancestor_script = ancestor_repo / "tests" / "2fa" / "cleanup-fixtures.sh"
+        ancestor_script.parent.mkdir(parents=True, mode=0o700)
+        shutil.copy2(SCRIPT, ancestor_script)
+        result = run_cleanup(ancestor_script, ancestor)
+        check(
+            checks,
+            "ancestor_containing_repository_refused",
+            result.returncode != 0
+            and ancestor.is_dir()
+            and (ancestor / "ancestor-sentinel").is_file()
+            and ancestor_repo.is_dir(),
+            "cleanup must refuse a marked ancestor directory that contains the repository",
+        )
+
+        result = run_cleanup(SCRIPT, "/")
+        check(
+            checks,
+            "filesystem_root_refused",
+            result.returncode != 0 and Path("/").is_dir(),
+            "cleanup must refuse the filesystem root before marker checks",
+        )
+
         target_link = tmp / "target-link"
         valid_link_target = tmp / "link-destination"
         valid_link_target.mkdir(mode=0o700)
@@ -120,6 +177,15 @@ def main() -> int:
             "symlink_target_refused",
             result.returncode != 0 and valid_link_target.is_dir(),
             "cleanup must refuse a symlink target",
+        )
+        result = run_cleanup(SCRIPT, f"{target_link}/")
+        check(
+            checks,
+            "symlink_target_trailing_slash_refused",
+            result.returncode != 0
+            and target_link.is_symlink()
+            and valid_link_target.is_dir(),
+            "cleanup must refuse a symlink target even with a trailing slash",
         )
 
     failed = [item for item in checks if item["status"] != "PASS"]

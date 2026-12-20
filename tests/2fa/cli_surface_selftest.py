@@ -3,9 +3,10 @@
 # SPDX-License-Identifier: MPL-2.0
 """Self-tests for required-CLI surface propagation in the 2FA matrix.
 
-Uses synthetic executable probes and asserts that a binary exposing the
-`2fa` command but missing `--2fa` or `--2fa-stdin` fails the required-CLI
-fixture/runtime layers and the matrix exits nonzero.
+Uses synthetic executable probes and asserts that a feature-off binary whose
+help still lists the `2fa` surface fails the required-CLI probe, that a
+feature-on binary missing `--2fa` or `--2fa-stdin` fails the fixture/runtime
+layers, and that the matrix exits nonzero.
 """
 
 from __future__ import annotations
@@ -36,10 +37,15 @@ def check(checks: list[dict[str, Any]], check_id: str, condition: bool, reason: 
     )
 
 
-def write_fake_binary(path: Path, *, include_listen_flag: bool) -> Path:
+def write_fake_binary(
+    path: Path, *, include_listen_flag: bool, feature_active: bool = True
+) -> Path:
     listen_text = "listen --signaling direct --2fa" if include_listen_flag else "listen --signaling direct"
+    probe_code = "CONFIG_NOT_FOUND" if feature_active else "AUTH_UNSUPPORTED"
+    probe_status = 2 if feature_active else 10
     path.write_text(
         f"""#!/usr/bin/env python3
+import json
 import sys
 
 args = sys.argv[1:]
@@ -55,6 +61,11 @@ if args[:2] == ["connect", "--help"]:
 if args[:2] == ["listen", "--help"]:
     print({listen_text!r})
     sys.exit(0)
+if "--json" in args and "2fa" in args and "list" in args:
+    print(json.dumps({{"schema": 1, "event": "error", "code": {probe_code!r},
+        "message": "synthetic config probe", "recovery": "synthetic",
+        "exit_status": {probe_status}}}))
+    sys.exit({probe_status})
 sys.exit(2)
 """,
         encoding="utf-8",
@@ -139,6 +150,44 @@ def main() -> int:
         tmp = Path(raw)
         partial = write_fake_binary(tmp / "mxcat-partial", include_listen_flag=False)
         full = write_fake_binary(tmp / "mxcat-full", include_listen_flag=True)
+        feature_off = write_fake_binary(
+            tmp / "mxcat-feature-off", include_listen_flag=True, feature_active=False
+        )
+
+        feature_off_code, feature_off_data = run_harness(
+            feature_off, tmp / "harness-feature-off.json"
+        )
+        feature_off_probe = feature_off_data.get("binary_probe", {})
+        check(
+            checks,
+            "feature_off_cli_harness_fails_under_require_cli",
+            feature_off_code != 0
+            and feature_off_data.get("status") == "FAIL"
+            and feature_off_data.get("fixture_status") == "PASS"
+            and feature_off_probe.get("totp_v1_feature_active") is False
+            and feature_off_probe.get("twofa_help_surface_present") is True
+            and feature_off_probe.get("twofa_command_present") is False
+            and feature_off_probe.get("twofa_stdin_flag_present") is False
+            and feature_off_probe.get("twofa_listen_flag_present") is False
+            and feature_off_probe.get("twofa_behavior_probe", {}).get(
+                "auth_unsupported"
+            )
+            is True,
+            "feature-off binary with identical help must fail required-CLI and report no active 2FA surface",
+        )
+        feature_off_matrix_code, feature_off_matrix = run_matrix_case(
+            feature_off, "F05", tmp / "matrix-feature-off-F05.json"
+        )
+        feature_off_cases = {
+            item["case"]: item for item in feature_off_matrix.get("cases", [])
+        }
+        check(
+            checks,
+            "feature_off_cli_matrix_f05_fails",
+            feature_off_matrix_code != 0
+            and feature_off_cases.get("F05", {}).get("status") == "FAIL",
+            "matrix with --require-cli must fail a feature-off binary",
+        )
 
         partial_code, partial_data = run_harness(partial, tmp / "harness-partial.json")
         partial_probe = partial_data.get("binary_probe", {})
@@ -148,6 +197,7 @@ def main() -> int:
             partial_code != 0
             and partial_data.get("status") == "FAIL"
             and partial_data.get("fixture_status") == "PASS"
+            and partial_probe.get("totp_v1_feature_active") is True
             and partial_probe.get("twofa_command_present") is True
             and partial_probe.get("twofa_stdin_flag_present") is True
             and partial_probe.get("twofa_listen_flag_present") is False,
@@ -168,6 +218,15 @@ def main() -> int:
             == "FAIL",
             "precheck_status must not discard harness require-cli failure",
         )
+        check(
+            checks,
+            "nonzero_precheck_exit_fails_even_if_artifact_passed",
+            run_matrix.precheck_status(
+                {"script": {"status": "PASS", "exit_status": 1}}, "script"
+            )
+            == "FAIL",
+            "nonzero precheck exit status must force FAIL",
+        )
 
         for case_id in ("F04", "F05"):
             code, data = run_matrix_case(
@@ -185,14 +244,18 @@ def main() -> int:
             )
 
         full_code, full_data = run_harness(full, tmp / "harness-full.json")
+        full_probe = full_data.get("binary_probe", {})
         check(
             checks,
             "full_cli_harness_passes",
             full_code == 0
             and full_data.get("status") == "PASS"
             and full_data.get("fixture_status") == "PASS"
-            and full_data.get("binary_probe", {}).get("status") == "PASS",
-            "complete CLI surface must pass the required-CLI harness",
+            and full_probe.get("status") == "PASS"
+            and full_probe.get("totp_v1_feature_active") is True
+            and full_probe.get("twofa_behavior_probe", {}).get("error_codes")
+            == ["CONFIG_NOT_FOUND"],
+            "complete CLI surface with active feature must pass the required-CLI harness",
         )
         full_matrix_code, full_matrix = run_matrix_case(
             full, "F04", tmp / "matrix-full-F04.json"

@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: MPL-2.0
 
 /target/
+__pycache__/
+*.py[cod]
 /fuzz/target/
 /fuzz/artifacts/
 /fuzz/coverage/

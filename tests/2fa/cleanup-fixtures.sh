@@ -8,7 +8,7 @@
 
 set -euo pipefail
 
-script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 repo_root="$(cd -- "$script_dir/../.." && pwd -P)"
 
 usage() {
@@ -47,19 +47,34 @@ if [ -z "$target" ]; then
   usage >&2
   exit 2
 fi
-if [ -L "$target" ]; then
+
+trimmed_target="$target"
+while [ "$trimmed_target" != "/" ] && [ "${trimmed_target%/}" != "$trimmed_target" ]; do
+  trimmed_target="${trimmed_target%/}"
+done
+if [ -L "$trimmed_target" ]; then
   echo "cleanup-fixtures: refusing symlink target" >&2
   exit 2
 fi
-if [ ! -d "$target" ]; then
+if [ ! -d "$trimmed_target" ]; then
   echo "cleanup-fixtures: target is not a directory" >&2
   exit 2
 fi
 
-resolved="$(cd -- "$target" && pwd -P)"
-case "$resolved/" in
-  "/"|"$repo_root/"*)
-    echo "cleanup-fixtures: refusing repository or filesystem root target" >&2
+resolved="$(cd -- "$trimmed_target" && pwd -P)"
+if [ "$resolved" = "/" ] || [ "$repo_root" = "/" ]; then
+  echo "cleanup-fixtures: refusing filesystem root or repository root target" >&2
+  exit 2
+fi
+case "$resolved" in
+  "$repo_root"|"$repo_root"/*)
+    echo "cleanup-fixtures: refusing repository or path inside repository target" >&2
+    exit 2
+    ;;
+esac
+case "$repo_root" in
+  "$resolved"/*)
+    echo "cleanup-fixtures: refusing ancestor directory containing the repository" >&2
     exit 2
     ;;
 esac

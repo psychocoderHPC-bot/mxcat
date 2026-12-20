@@ -81,6 +81,60 @@ def resolve_git_tree(revision: str) -> str | None:
         return None
 
 
+def git_workspace_state(root: Path = REPO) -> dict[str, Any]:
+    """Capture `git status` and `git diff-index` cleanliness versus HEAD."""
+    try:
+        status = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(root),
+                "status",
+                "--porcelain=v1",
+                "--untracked-files=normal",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=15.0,
+            check=False,
+        )
+        diff_index = subprocess.run(
+            ["git", "-C", str(root), "diff-index", "--quiet", "HEAD", "--"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15.0,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return {
+            "dirty": None,
+            "status_dirty": None,
+            "diff_index_dirty": None,
+            "status_entry_count": None,
+            "reason": "git status/diff-index check failed to launch",
+        }
+    if status.returncode != 0 or diff_index.returncode not in (0, 1):
+        return {
+            "dirty": None,
+            "status_dirty": None,
+            "diff_index_dirty": None,
+            "status_entry_count": None,
+            "reason": "git status/diff-index check returned an error",
+        }
+    status_dirty = bool(status.stdout.strip())
+    diff_index_dirty = diff_index.returncode == 1
+    entry_count = len([line for line in status.stdout.splitlines() if line.strip()])
+    return {
+        "dirty": status_dirty or diff_index_dirty,
+        "status_dirty": status_dirty,
+        "diff_index_dirty": diff_index_dirty,
+        "status_entry_count": entry_count,
+    }
+
+
 def build_binary_provenance(
     binary: Path | None,
     revision: str | None,
@@ -89,6 +143,14 @@ def build_binary_provenance(
 ) -> tuple[dict[str, Any], list[str]]:
     workspace_revision = git_revision()
     workspace_tree = git_tree()
+    workspace_state = git_workspace_state()
+    workspace_dirty = workspace_state.get("dirty")
+    workspace_fields = {
+        "workspace_dirty": workspace_dirty,
+        "workspace_git_status_dirty": workspace_state.get("status_dirty"),
+        "workspace_diff_index_dirty": workspace_state.get("diff_index_dirty"),
+        "workspace_status_entry_count": workspace_state.get("status_entry_count"),
+    }
     if binary is None:
         return (
             {
@@ -101,9 +163,10 @@ def build_binary_provenance(
                 "sha256_matches": None,
                 "workspace_revision": workspace_revision,
                 "workspace_revision_tree": workspace_tree,
+                **workspace_fields,
                 "revision_matches_workspace": None,
                 "tree_matches_workspace": None,
-                "note": "No --bin was supplied; only the workspace revision/tree is recorded.",
+                "note": "No --bin was supplied; only the workspace revision/tree and cleanliness are recorded.",
             },
             [],
         )
@@ -168,6 +231,15 @@ def build_binary_provenance(
         reasons.append(
             f"binary tree {binary_tree} does not match workspace tree {workspace_tree}"
         )
+    if workspace_dirty is True:
+        reasons.append(
+            "workspace has uncommitted changes (git status/diff-index differs from HEAD)"
+        )
+    elif workspace_dirty is not False:
+        same_reason = workspace_state.get("reason") or "unknown git state"
+        reasons.append(
+            f"workspace cleanliness could not be determined from git status/diff-index: {same_reason}"
+        )
     provenance = {
         "status": "VERIFIED" if not reasons else "MISMATCH",
         "binary_path": str(binary),
@@ -178,11 +250,13 @@ def build_binary_provenance(
         "sha256_matches": sha_matches,
         "workspace_revision": workspace_revision,
         "workspace_revision_tree": workspace_tree,
+        **workspace_fields,
         "revision_matches_workspace": revision_matches_workspace,
         "tree_matches_workspace": tree_matches_workspace,
         "note": (
             "Binary provenance is supplied explicitly by the caller and verified; "
-            "it is never inferred from the workspace HEAD."
+            "it is never inferred from the workspace HEAD. Binaries are rejected "
+            "unless the workspace working tree is clean against HEAD."
         ),
     }
     if reasons:
@@ -222,6 +296,13 @@ def run_precheck(
             data = {"status": "FAIL", "reason": "precheck output was not valid JSON"}
     else:
         data = {"status": "FAIL", "reason": "precheck produced no output JSON"}
+    data = dict(data)
+    if proc.returncode != 0:
+        if data.get("status") != "FAIL":
+            data["status"] = "FAIL"
+            data["reason"] = (
+                f"precheck exited with status {proc.returncode} despite reporting a passing result"
+            )
     return {
         "script": script,
         "status": data.get("status", "FAIL"),
@@ -252,6 +333,8 @@ def collect_prechecks(tmpdir: Path, binary: Path | None, require_cli: bool) -> d
 
 def precheck_status(prechecks: dict[str, dict[str, Any]], key: str) -> str:
     item = prechecks.get(key, {})
+    if item.get("exit_status") not in (None, 0):
+        return "FAIL"
     if key == "private_input_harness":
         overall = item.get("status") or "FAIL"
         if overall != "PASS":
@@ -503,6 +586,8 @@ def main() -> int:
     binary_probe: dict[str, Any] = {
         "status": "SKIP",
         "reason": "no mxcat binary supplied",
+        "totp_v1_feature_active": False,
+        "twofa_help_surface_present": False,
         "twofa_command_present": False,
         "twofa_stdin_flag_present": False,
         "twofa_listen_flag_present": False,
@@ -578,6 +663,8 @@ def main() -> int:
         {
             "status": "SKIP",
             "reason": "no mxcat binary supplied",
+            "totp_v1_feature_active": False,
+            "twofa_help_surface_present": False,
             "twofa_command_present": False,
             "twofa_stdin_flag_present": False,
             "twofa_listen_flag_present": False,
@@ -598,6 +685,9 @@ def main() -> int:
     pass_count = sum(1 for item in evaluated if item["status"] == "PASS")
     fail_count = sum(1 for item in evaluated if item["status"] == "FAIL")
     skip_count = sum(1 for item in evaluated if item["status"] == "SKIP")
+    precheck_failures = [
+        key for key in prechecks if precheck_status(prechecks, key) == "FAIL"
+    ]
     precheck_summary = {
         key: {
             "status": precheck_status(prechecks, key),
@@ -635,11 +725,13 @@ def main() -> int:
             "pass": pass_count,
             "fail": fail_count,
             "skip": skip_count,
+            "precheck_fail": len(precheck_failures),
         },
+        "precheck_failures": sorted(precheck_failures),
         "note": "Sanitized fixture/matrix output only. Implemented runtime/CLI layers require caller-reported cargo test evidence; external, live, headless-limited and Android layers report explicit SKIP; SKIP is not a pass.",
     }
     write_json(Path(args.out) if args.out else None, result)
-    return 1 if fail_count else 0
+    return 1 if fail_count or precheck_failures else 0
 
 
 if __name__ == "__main__":
