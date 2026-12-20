@@ -769,10 +769,42 @@ pub struct PtySession {
 
 impl PtySession {
     pub fn spawn(env: &TestEnv, args: &[&str], extra_env: &[(&str, &str)]) -> Self {
+        Self::spawn_inner(env, args, extra_env, None)
+    }
+
+    pub fn spawn_with_size(
+        env: &TestEnv,
+        args: &[&str],
+        extra_env: &[(&str, &str)],
+        cols: u16,
+        rows: u16,
+    ) -> Self {
+        Self::spawn_inner(
+            env,
+            args,
+            extra_env,
+            Some(nix::pty::Winsize {
+                ws_row: rows,
+                ws_col: cols,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            }),
+        )
+    }
+
+    fn spawn_inner(
+        env: &TestEnv,
+        args: &[&str],
+        extra_env: &[(&str, &str)],
+        winsize: Option<nix::pty::Winsize>,
+    ) -> Self {
         use std::os::unix::process::CommandExt;
         use std::process::Stdio;
 
-        let pty = nix::pty::openpty(None, None).expect("openpty");
+        let pty = match winsize {
+            Some(winsize) => nix::pty::openpty(Some(&winsize), None).expect("openpty sized"),
+            None => nix::pty::openpty(None, None).expect("openpty"),
+        };
         let master = std::fs::File::from(pty.master);
         let slave_file = std::fs::File::from(pty.slave);
         let slave_probe = slave_file.try_clone().expect("clone pty slave probe");
@@ -857,6 +889,55 @@ impl PtySession {
 
     pub fn output_text(&self) -> String {
         String::from_utf8_lossy(&self.output.lock().unwrap()).into_owned()
+    }
+
+    pub fn wait_exit(&mut self, timeout: Duration) -> Option<Option<i32>> {
+        wait_child(&mut self.child, timeout).map(|status| status.code())
+    }
+
+    pub fn read_pending_input(&self, quiet: Duration) -> Vec<u8> {
+        use std::io::Read;
+        use std::os::fd::AsFd;
+
+        let Some(probe) = self.slave_probe.as_ref() else {
+            return Vec::new();
+        };
+        let mut collected = Vec::new();
+        let mut deadline = Instant::now() + quiet;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let slice = remaining.as_millis().clamp(1, 50) as u16;
+            let mut fds = [nix::poll::PollFd::new(
+                probe.as_fd(),
+                nix::poll::PollFlags::POLLIN,
+            )];
+            let ready =
+                nix::poll::poll(&mut fds, nix::poll::PollTimeout::from(slice)).unwrap_or_default();
+            if ready > 0 {
+                let mut buffer = [0u8; 64];
+                let mut reader = probe;
+                match reader.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(count) => {
+                        collected.extend_from_slice(&buffer[..count]);
+                        deadline = Instant::now() + quiet;
+                    }
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::Interrupted
+                            || error.kind() == std::io::ErrorKind::WouldBlock =>
+                    {
+                        continue;
+                    }
+                    Err(_) => break,
+                }
+            } else if !collected.is_empty() {
+                break;
+            }
+        }
+        collected
     }
 
     pub fn finish(mut self, timeout: Duration) -> PtyResult {

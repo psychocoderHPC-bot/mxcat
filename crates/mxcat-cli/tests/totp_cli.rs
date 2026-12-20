@@ -1729,6 +1729,9 @@ mod feature_on {
 
     struct AdminState {
         list_calls: usize,
+        init_calls: usize,
+        init_cancels: Vec<(String, String)>,
+        init_confirms: Vec<String>,
         bind_reauth: Vec<Option<String>>,
         unbind_reauth: Vec<(Option<String>, bool)>,
         rotate_reauth: Vec<Option<String>>,
@@ -1740,6 +1743,15 @@ mod feature_on {
         rt: &tokio::runtime::Runtime,
         env: &TestEnv,
         backend: &'static str,
+    ) -> (Arc<Mutex<AdminState>>, JoinHandle<()>) {
+        spawn_admin_server_with_qr(rt, env, backend, b"SYNTHETIC-QR\n")
+    }
+
+    fn spawn_admin_server_with_qr(
+        rt: &tokio::runtime::Runtime,
+        env: &TestEnv,
+        backend: &'static str,
+        qr_payload: &[u8],
     ) -> (Arc<Mutex<AdminState>>, JoinHandle<()>) {
         let paths = env.paths("default");
         paths.prepare_runtime().expect("runtime paths");
@@ -1753,6 +1765,9 @@ mod feature_on {
             .expect("socket mode");
         let state = Arc::new(Mutex::new(AdminState {
             list_calls: 0,
+            init_calls: 0,
+            init_cancels: Vec::new(),
+            init_confirms: Vec::new(),
             bind_reauth: Vec::new(),
             unbind_reauth: Vec::new(),
             rotate_reauth: Vec::new(),
@@ -1760,6 +1775,7 @@ mod feature_on {
             confirm_codes: Vec::new(),
         }));
         let task_state = state.clone();
+        let qr_payload = qr_payload.to_vec();
         let task = rt.spawn(async move {
             let features = vec![
                 "forwarding.v1".into(),
@@ -1769,6 +1785,7 @@ mod feature_on {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let state = task_state.clone();
                 let features = features.clone();
+                let qr_payload = qr_payload.clone();
                 tokio::spawn(async move {
                     while let Ok(body) = read_frame_bytes(&mut stream).await {
                         let Ok(frame) = mxcat_runtime::decode_client_request_frame(&body) else {
@@ -1794,6 +1811,46 @@ mod feature_on {
                                         profiles: Vec::new(),
                                         bindings: Vec::new(),
                                         clock_jump_warning: None,
+                                    },
+                                }
+                            }
+                            IpcRequest::TotpInit { name, .. } => {
+                                state.lock().unwrap().init_calls += 1;
+                                IpcResponse::Ok {
+                                    result: IpcResult::TotpEnrollmentStarted {
+                                        enrollment_id: "c".repeat(32),
+                                        nonce: "d".repeat(32),
+                                        name,
+                                        expires_in_ms: 300_000,
+                                        warning: None,
+                                    },
+                                }
+                            }
+                            IpcRequest::TotpInitCancel {
+                                enrollment_id,
+                                nonce,
+                            } => {
+                                state
+                                    .lock()
+                                    .unwrap()
+                                    .init_cancels
+                                    .push((enrollment_id.clone(), nonce));
+                                IpcResponse::Ok {
+                                    result: IpcResult::TotpEnrollmentCancelled { enrollment_id },
+                                }
+                            }
+                            IpcRequest::TotpInitConfirm { code, .. } => {
+                                state
+                                    .lock()
+                                    .unwrap()
+                                    .init_confirms
+                                    .push(code.expose().to_owned());
+                                IpcResponse::Ok {
+                                    result: IpcResult::TotpProfile {
+                                        name: "work".into(),
+                                        generation: 1,
+                                        bound_services: Vec::new(),
+                                        state: "active".into(),
                                     },
                                 }
                             }
@@ -1849,7 +1906,7 @@ mod feature_on {
                                 state.lock().unwrap().qr_calls += 1;
                                 let request_id = frame_id.as_str().as_bytes();
                                 let enrollment = enrollment_id.as_bytes();
-                                let payload = b"SYNTHETIC-QR\n";
+                                let payload = qr_payload.clone();
                                 let mut private_body = Vec::new();
                                 private_body.extend_from_slice(b"MXCATPV1");
                                 private_body.push(1);
@@ -1861,7 +1918,7 @@ mod feature_on {
                                 private_body.extend_from_slice(enrollment);
                                 private_body
                                     .extend_from_slice(&(payload.len() as u32).to_be_bytes());
-                                private_body.extend_from_slice(payload);
+                                private_body.extend_from_slice(&payload);
                                 let mut raw = Vec::new();
                                 raw.extend_from_slice(&(private_body.len() as u32).to_be_bytes());
                                 raw.extend_from_slice(&private_body);
@@ -2200,6 +2257,314 @@ mod feature_on {
             assert_eq!(guard.list_calls, 2);
             assert_eq!(guard.bind_reauth, vec![Some("SYNTHETIC-PASS".to_owned())]);
         }
+        server.abort();
+    }
+
+    fn fixture_qr_payload() -> Vec<u8> {
+        let fixture_json: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/2fa/qr-terminal-renderer-fixture.json"
+        ))
+        .expect("QR fixture JSON");
+        fixture_json["lines"]
+            .as_array()
+            .expect("fixture lines")
+            .iter()
+            .map(|line| line.as_str().expect("fixture line"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .into_bytes()
+    }
+
+    #[test]
+    fn init_qr_tty_emits_black_on_white_sgr_reset_and_fixture_matrix() {
+        let env = TestEnv::new();
+        let rt = build_rt();
+        let payload = fixture_qr_payload();
+        let fixture = String::from_utf8(payload.clone()).expect("fixture UTF-8");
+        let (state, server) = spawn_admin_server_with_qr(&rt, &env, "passphrase", &payload);
+        let mut session = common::PtySession::spawn_with_size(
+            &env,
+            &["--json", "2fa", "init", "-n", "work"],
+            &[],
+            80,
+            50,
+        );
+        assert!(
+            session.wait_echo(false, std::time::Duration::from_secs(5)),
+            "code prompt did not disable echo: {}",
+            session.output_text()
+        );
+        session.write_input("123456\n");
+        let result = session.finish(std::time::Duration::from_secs(10));
+        let output = result.output.replace("\r\n", "\n");
+        assert_eq!(result.status, Some(0), "output: {output}");
+        let warning = mxcat_cli::totp::ENROLLMENT_WARNING;
+        let sgr = "\x1b[30;47m";
+        let reset = "\x1b[0m";
+        let sgr_at = output.find(sgr).expect("explicit black-on-white SGR");
+        let reset_at = output.find(reset).expect("SGR reset");
+        assert!(sgr_at < reset_at, "SGR/reset ordering in {output:?}");
+        assert!(
+            output[..sgr_at].contains(warning),
+            "enrollment warning must precede the QR: {output:?}"
+        );
+        assert_eq!(
+            output[sgr_at + sgr.len()..reset_at].trim_end_matches('\n'),
+            fixture,
+            "SGR-wrapped terminal body must contain the QR matrix"
+        );
+        assert!(
+            !output.contains("123456"),
+            "authenticator code must not be echoed: {output:?}"
+        );
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.init_calls, 1);
+        assert_eq!(guard.qr_calls, 1);
+        assert_eq!(guard.init_confirms, vec!["123456".to_owned()]);
+        assert!(guard.init_cancels.is_empty());
+        assert!(guard.confirm_codes.is_empty());
+        drop(guard);
+        server.abort();
+    }
+
+    #[test]
+    fn init_qr_tty_narrow_terminal_fails_closed_and_cancels_pending() {
+        let env = TestEnv::new();
+        let rt = build_rt();
+        let payload = fixture_qr_payload();
+        let (state, server) = spawn_admin_server_with_qr(&rt, &env, "passphrase", &payload);
+        let session = common::PtySession::spawn_with_size(
+            &env,
+            &["--json", "2fa", "init", "-n", "work"],
+            &[],
+            20,
+            50,
+        );
+        let result = session.finish(std::time::Duration::from_secs(10));
+        let output = result.output;
+        assert_eq!(result.status, Some(2), "output: {output}");
+        assert!(output.contains("INVALID_REQUEST"), "output: {output}");
+        assert!(
+            output.contains("width") || output.contains("too small"),
+            "narrow terminal error must explain the width guard: {output}"
+        );
+        assert!(
+            !output.contains('█'),
+            "narrow terminal must not render QR blocks: {output:?}"
+        );
+        assert!(
+            !output.contains(mxcat_cli::totp::ENROLLMENT_WARNING),
+            "width failure must precede the enrollment warning/QR: {output:?}"
+        );
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.qr_calls, 1);
+        assert_eq!(guard.init_cancels, vec![("c".repeat(32), "d".repeat(32))]);
+        assert!(guard.init_confirms.is_empty());
+        drop(guard);
+        server.abort();
+    }
+
+    #[allow(clippy::zombie_processes)]
+    fn run_cli_with_closed_stdout(env: &TestEnv, args: &[&str]) -> (Option<i32>, String) {
+        use std::io::Read;
+        use std::os::fd::AsFd;
+        use std::os::unix::process::CommandExt;
+        use std::process::Stdio;
+
+        let winsize = nix::pty::Winsize {
+            ws_row: 24,
+            ws_col: 80,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let pty = nix::pty::openpty(Some(&winsize), None).expect("openpty");
+        let master = pty.master;
+        let slave = pty.slave;
+        let (read_fd, write_fd) = nix::unistd::pipe().expect("pipe");
+        drop(read_fd);
+        let mut command = Command::new(mxcat_bin());
+        env.configure_command(&mut command);
+        command.env(
+            "PATH",
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into()),
+        );
+        command.args(args);
+        command.stdin(Stdio::from(slave.try_clone().expect("clone slave")));
+        command.stdout(Stdio::from(write_fd));
+        command.stderr(Stdio::from(slave));
+        unsafe {
+            command.pre_exec(|| {
+                if nix::libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if nix::libc::ioctl(0, nix::libc::TIOCSCTTY, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().expect("spawn mxcat on pty");
+        let mut master = std::fs::File::from(master);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut output = Vec::new();
+        let mut status = None;
+        loop {
+            if status.is_none() {
+                status = child.try_wait().expect("try_wait mxcat");
+            }
+            let mut fds = [nix::poll::PollFd::new(
+                master.as_fd(),
+                nix::poll::PollFlags::POLLIN,
+            )];
+            let timeout: u16 = if status.is_some() { 20 } else { 50 };
+            let ready = nix::poll::poll(&mut fds, nix::poll::PollTimeout::from(timeout))
+                .unwrap_or_default();
+            if ready > 0 {
+                let mut buffer = [0u8; 4096];
+                match master.read(&mut buffer) {
+                    Ok(0) => {}
+                    Ok(count) => output.extend_from_slice(&buffer[..count]),
+                    Err(_) if status.is_some() => break,
+                    Err(_) => {}
+                }
+            } else if status.is_some() {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!(
+                    "mxcat with closed stdout timed out: {}",
+                    String::from_utf8_lossy(&output)
+                );
+            }
+        }
+        let code = status.and_then(|value| value.code());
+        (code, String::from_utf8_lossy(&output).into_owned())
+    }
+
+    #[test]
+    fn broken_stdout_during_init_cancels_pending_enrollment_without_qr_prompt() {
+        let env = TestEnv::new();
+        let rt = build_rt();
+        let (state, server) = spawn_admin_server(&rt, &env, "passphrase");
+        let (code, output) =
+            run_cli_with_closed_stdout(&env, &["--json", "2fa", "init", "-n", "work"]);
+        assert_eq!(
+            code,
+            Some(0),
+            "broken stdout is a successful exit: {output}"
+        );
+        assert!(
+            !output.contains(mxcat_cli::totp::ENROLLMENT_WARNING)
+                && !output.contains("Authenticator code")
+                && !output.contains("SYNTHETIC-QR"),
+            "closed stdout must abort before QR or confirmation prompt: {output:?}"
+        );
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.init_calls, 1);
+        assert_eq!(
+            guard.init_cancels,
+            vec![("c".repeat(32), "d".repeat(32))],
+            "broken stdout must cancel the pending enrollment"
+        );
+        assert_eq!(guard.qr_calls, 0);
+        assert!(guard.init_confirms.is_empty());
+        assert!(guard.confirm_codes.is_empty());
+        drop(guard);
+        server.abort();
+    }
+
+    #[test]
+    fn rejected_tty_code_and_passphrase_input_discards_queued_line_tail() {
+        let env = TestEnv::new();
+        let rt = build_rt();
+        let (state, server) = spawn_admin_server(&rt, &env, "passphrase");
+        for input in ["123456id\n", "123456789\n", "abc\n", "12345\n"] {
+            let mut session =
+                common::PtySession::spawn(&env, &["--json", "2fa", "verify", "-n", "work"], &[]);
+            assert!(
+                session.wait_echo(false, std::time::Duration::from_secs(5)),
+                "code prompt did not disable echo: {}",
+                session.output_text()
+            );
+            session.write_input(input);
+            let status = session
+                .wait_exit(std::time::Duration::from_secs(10))
+                .expect("child did not exit")
+                .expect("exit code");
+            assert_eq!(
+                status,
+                2,
+                "input {input:?} output: {}",
+                session.output_text()
+            );
+            let pending = session.read_pending_input(std::time::Duration::from_millis(100));
+            assert!(
+                pending.is_empty(),
+                "rejected input {input:?} left queued tty bytes: {pending:?}"
+            );
+            let result = session.finish(std::time::Duration::from_secs(5));
+            assert!(
+                result.output.contains("INVALID_REQUEST"),
+                "input {input:?} output: {}",
+                result.output
+            );
+            assert!(
+                !result.output.contains("123456"),
+                "input {input:?} echoed the code: {}",
+                result.output
+            );
+        }
+
+        let mut session = common::PtySession::spawn(
+            &env,
+            &[
+                "--json", "2fa", "bind", "--name", "open", "--factor", "work",
+            ],
+            &[],
+        );
+        assert!(
+            session.wait_echo(false, std::time::Duration::from_secs(5)),
+            "passphrase prompt did not disable echo: {}",
+            session.output_text()
+        );
+        let mut overlong = "A".repeat(1025);
+        overlong.push_str("trailing-junk\n");
+        session.write_input(&overlong);
+        let status = session
+            .wait_exit(std::time::Duration::from_secs(10))
+            .expect("child did not exit")
+            .expect("exit code");
+        let pending = session.read_pending_input(std::time::Duration::from_millis(100));
+        assert!(
+            pending.is_empty(),
+            "overlong passphrase left queued tty bytes: {pending:?}"
+        );
+        let result = session.finish(std::time::Duration::from_secs(5));
+        assert_eq!(
+            status, 2,
+            "overlong passphrase must fail closed: {}",
+            result.output
+        );
+        assert!(
+            result.output.contains("INVALID_REQUEST"),
+            "overlong passphrase output: {}",
+            result.output
+        );
+        assert!(
+            !result.output.contains("trailing-junk") && !result.output.contains("AAAA"),
+            "queued passphrase input was echoed or rendered: {}",
+            result.output
+        );
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.list_calls, 1);
+        assert!(
+            guard.bind_reauth.is_empty(),
+            "overlong passphrase must not reach TotpBind: {:?}",
+            guard.bind_reauth
+        );
+        drop(guard);
         server.abort();
     }
 }

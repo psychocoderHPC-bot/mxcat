@@ -633,12 +633,29 @@ fn atomic_store_wrapped_key_and_rollback() {
         .expect("present");
     assert_eq!(loaded.wrapped, rewrapped);
     assert_eq!(loaded.marker.generation, 2);
-    let backup = fs::read(store.backup_path_for_test("vault-key")).expect("backup");
-    assert_eq!(
-        WrappedVaultKey::from_bytes(&backup).expect("backup envelope"),
-        vault.wrapped().clone()
+    assert!(
+        !store.backup_path_for_test("vault-key").exists(),
+        "passphrase rewrap must remove the superseded wrapped-key backup"
     );
-    fs::write(store.current_path_for_test("vault-key"), backup).expect("restore");
+    assert!(matches!(
+        PassphraseVault::unlock(&passphrase(), &loaded.wrapped),
+        Err(VaultError::AuthenticationFailed)
+    ));
+    // Even a backup file planted after the fact is rejected fail-closed.
+    let old_envelope = vault.wrapped().to_bytes().expect("old envelope bytes");
+    let backup_path = store.backup_path_for_test("vault-key");
+    fs::write(&backup_path, &old_envelope).expect("plant old backup");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&backup_path, fs::Permissions::from_mode(0o600))
+            .expect("planted backup mode");
+    }
+    assert!(matches!(
+        store.load_wrapped_key(),
+        Err(VaultError::StoreInconsistent)
+    ));
+    fs::remove_file(store.backup_path_for_test("vault-key")).expect("remove backup");
+    fs::write(store.current_path_for_test("vault-key"), old_envelope).expect("restore old");
     assert!(matches!(
         store.load_wrapped_key(),
         Err(VaultError::RollbackDetected)

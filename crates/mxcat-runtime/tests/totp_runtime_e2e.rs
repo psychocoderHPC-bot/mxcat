@@ -1605,3 +1605,275 @@ async fn concurrent_totp_audit_writes_are_serialized_without_losing_records() {
     }));
     pair.finish().await;
 }
+
+async fn start_active_totp_session(pair: &mut Pair, target_port: u16) -> String {
+    let _listener_job = pair.start_listener(target_port).await;
+    pair.advance(30);
+    let bind_port = free_loopback_port().await;
+    let connect_job = pair.start_connect(bind_port).await.expect("connect");
+    let (_, _, nonce, _) =
+        wait_for_totp_challenge(&mut pair.connector, Duration::from_secs(5)).await;
+    pair.connector
+        .call(IpcRequest::TotpRespond {
+            job: connect_job.clone(),
+            nonce,
+            code: SecretText::new(code_for(pair.seed, BASE_UNIX + 30)),
+        })
+        .await
+        .expect("respond");
+    let _ = wait_for_ready_event(&mut pair.connector, "connect").await;
+    connect_job
+}
+
+async fn begin_totp_rotation_with(
+    client: &mut IpcClient,
+    seed: [u8; 20],
+) -> (String, String, [u8; 20]) {
+    let current_code = code_for(seed, BASE_UNIX + 60);
+    let (enrollment_id, nonce) = match client
+        .call(IpcRequest::TotpRotateBegin {
+            name: "work".into(),
+            issuer: None,
+            account: None,
+            current_code: Some(SecretText::new(current_code)),
+            recovery: false,
+            confirm_recovery: false,
+            reauth: Some(SecretText::new(PASSPHRASE)),
+        })
+        .await
+        .expect("rotate begin")
+    {
+        IpcResult::TotpEnrollmentStarted {
+            enrollment_id,
+            nonce,
+            warning,
+            ..
+        } => {
+            assert!(warning.is_none());
+            (enrollment_id, nonce)
+        }
+        other => panic!("unexpected rotate begin: {other:?}"),
+    };
+    let qr = fetch_private_qr(client, &enrollment_id, &nonce).await;
+    let new_seed = secret_from_uri(&decode_terminal_qr(&qr));
+    (enrollment_id, nonce, new_seed)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn totp_rotation_notifies_policy_change_before_audit_failure() {
+    let mut pair = Pair::new("rotate-notify-audit-fail").await;
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = target.local_addr().unwrap().port();
+    let connect_job = start_active_totp_session(&mut pair, target_port).await;
+    pair.advance(30);
+    let (enrollment_id, nonce, new_seed) =
+        begin_totp_rotation_with(&mut pair.listener, pair.seed).await;
+    pair.listener_store.set_fail_audit_save(true);
+    let error = pair
+        .listener
+        .call(IpcRequest::TotpRotateConfirm {
+            enrollment_id,
+            nonce,
+            code: SecretText::new(code_for(new_seed, BASE_UNIX + 60)),
+        })
+        .await
+        .expect_err("audit save failure must be reported");
+    assert_eq!(error.code, "STORAGE_FAILURE");
+    let ended = wait_for_job_ended(&mut pair.connector, &connect_job, Duration::from_secs(5))
+        .await
+        .expect("policy change notification must close the active session despite audit failure");
+    assert!(
+        matches!(ended.code.as_str(), "AUTH_DENIED" | "NEGOTIATION_FAILED"),
+        "unexpected error: {ended:?}"
+    );
+    match pair
+        .listener
+        .call(IpcRequest::TotpList)
+        .await
+        .expect("list after audit failure")
+    {
+        IpcResult::TotpList {
+            profiles, bindings, ..
+        } => {
+            assert_eq!(profiles.len(), 1);
+            assert_eq!(profiles[0].generation, 2);
+            assert!(
+                bindings
+                    .iter()
+                    .any(|binding| binding.service == "foo"
+                        && binding.factor_generation == Some(2)),
+                "committed rotation must update the binding generation: {bindings:?}"
+            );
+        }
+        other => panic!("unexpected list: {other:?}"),
+    }
+    pair.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn totp_rotation_notifies_while_audit_gate_blocked_and_old_generation_denied() {
+    let mut pair = Pair::new("rotate-notify-gate").await;
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = target.local_addr().unwrap().port();
+    let connect_job = start_active_totp_session(&mut pair, target_port).await;
+    pair.advance(30);
+    let paths = pair.env.paths("listener");
+    let mut blocker = ready_client(&paths).await;
+    let mut rotate_client = ready_client(&paths).await;
+    let (enrollment_id, nonce, new_seed) =
+        begin_totp_rotation_with(&mut rotate_client, pair.seed).await;
+    let actual = code_for(pair.seed, BASE_UNIX + 60);
+    let wrong = if actual == "000000" {
+        "999999"
+    } else {
+        "000000"
+    };
+    pair.listener_store.arm_block_next_audit_save();
+    let verify_task = tokio::spawn(async move {
+        blocker
+            .call(IpcRequest::TotpVerify {
+                name: "work".into(),
+                code: SecretText::new(wrong),
+            })
+            .await
+    });
+    assert!(
+        pair.listener_store
+            .wait_for_blocked_audit_save(Duration::from_secs(5)),
+        "blocking audit did not reach persistence"
+    );
+    let rotate_code = SecretText::new(code_for(new_seed, BASE_UNIX + 60));
+    let rotate_task = tokio::spawn(async move {
+        rotate_client
+            .call(IpcRequest::TotpRotateConfirm {
+                enrollment_id,
+                nonce,
+                code: rotate_code,
+            })
+            .await
+    });
+    let ended = wait_for_job_ended(&mut pair.connector, &connect_job, Duration::from_secs(5))
+        .await
+        .expect("policy notification must not wait for the blocked audit gate");
+    assert!(
+        matches!(ended.code.as_str(), "AUTH_DENIED" | "NEGOTIATION_FAILED"),
+        "unexpected error: {ended:?}"
+    );
+    assert!(
+        !rotate_task.is_finished(),
+        "rotate confirm must still await the audit gate"
+    );
+    pair.listener_store.release_blocked_audit_save();
+    let _ = verify_task.await.expect("verify join");
+    match rotate_task
+        .await
+        .expect("rotate join")
+        .expect("rotate confirm succeeds after gate release")
+    {
+        IpcResult::TotpRotated { generation, .. } => assert_eq!(generation, 2),
+        other => panic!("unexpected rotate result: {other:?}"),
+    }
+    pair.advance(30);
+    let old_denied = pair
+        .listener
+        .call(IpcRequest::TotpVerify {
+            name: "work".into(),
+            code: SecretText::new(code_for(pair.seed, BASE_UNIX + 90)),
+        })
+        .await
+        .expect_err("old generation code must be denied");
+    assert_eq!(old_denied.code, "AUTH_DENIED");
+    assert!(matches!(
+        pair.listener
+            .call(IpcRequest::TotpVerify {
+                name: "work".into(),
+                code: SecretText::new(code_for(new_seed, BASE_UNIX + 90)),
+            })
+            .await
+            .expect("new generation verifies"),
+        IpcResult::TotpVerified { .. }
+    ));
+    pair.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn totp_rotation_notifies_after_client_disconnect_while_audit_queued() {
+    let mut pair = Pair::new("rotate-notify-disconnect").await;
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = target.local_addr().unwrap().port();
+    let connect_job = start_active_totp_session(&mut pair, target_port).await;
+    pair.advance(30);
+    let paths = pair.env.paths("listener");
+    let mut blocker = ready_client(&paths).await;
+    let mut rotate_client = ready_client(&paths).await;
+    let (enrollment_id, nonce, new_seed) =
+        begin_totp_rotation_with(&mut rotate_client, pair.seed).await;
+    let actual = code_for(pair.seed, BASE_UNIX + 60);
+    let wrong = if actual == "000000" {
+        "999999"
+    } else {
+        "000000"
+    };
+    pair.listener_store.arm_block_next_audit_save();
+    let verify_task = tokio::spawn(async move {
+        blocker
+            .call(IpcRequest::TotpVerify {
+                name: "work".into(),
+                code: SecretText::new(wrong),
+            })
+            .await
+    });
+    assert!(
+        pair.listener_store
+            .wait_for_blocked_audit_save(Duration::from_secs(5)),
+        "blocking audit did not reach persistence"
+    );
+    let rotate_code = SecretText::new(code_for(new_seed, BASE_UNIX + 60));
+    let rotate_task = tokio::spawn(async move {
+        rotate_client
+            .call(IpcRequest::TotpRotateConfirm {
+                enrollment_id,
+                nonce,
+                code: rotate_code,
+            })
+            .await
+    });
+    assert!(
+        pair.listener_engine
+            .wait_for_approval_gate_waiter(Duration::from_secs(5))
+            .await,
+        "rotate confirmation did not queue on the approval gate"
+    );
+    rotate_task.abort();
+    let _ = rotate_task.await;
+    let ended = wait_for_job_ended(&mut pair.connector, &connect_job, Duration::from_secs(5))
+        .await
+        .expect("queued notification must fire after client disconnect");
+    assert!(
+        matches!(ended.code.as_str(), "AUTH_DENIED" | "NEGOTIATION_FAILED"),
+        "unexpected error: {ended:?}"
+    );
+    pair.listener_store.release_blocked_audit_save();
+    let _ = verify_task.await.expect("verify join");
+    pair.advance(30);
+    let old_denied = pair
+        .listener
+        .call(IpcRequest::TotpVerify {
+            name: "work".into(),
+            code: SecretText::new(code_for(pair.seed, BASE_UNIX + 90)),
+        })
+        .await
+        .expect_err("old generation code must be denied");
+    assert_eq!(old_denied.code, "AUTH_DENIED");
+    assert!(matches!(
+        pair.listener
+            .call(IpcRequest::TotpVerify {
+                name: "work".into(),
+                code: SecretText::new(code_for(new_seed, BASE_UNIX + 90)),
+            })
+            .await
+            .expect("new generation verifies"),
+        IpcResult::TotpVerified { .. }
+    ));
+    pair.finish().await;
+}

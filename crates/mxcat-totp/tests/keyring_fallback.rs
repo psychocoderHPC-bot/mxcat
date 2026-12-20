@@ -4,7 +4,7 @@
 //! Keyring fallback and injected-store tests; no D-Bus session is required.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Barrier, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use mxcat_totp::{
@@ -255,5 +255,125 @@ fn scoped_keyring_identity_is_stable_and_profile_separated() {
     assert_eq!(
         &reopened.open_data(&envelope).expect("open")[..],
         b"profile-scoped payload"
+    );
+}
+
+struct RendezvousStore {
+    entries: Mutex<BTreeMap<(String, String), Vec<u8>>>,
+    parties: usize,
+    timeout: Duration,
+    missing_loads: (Mutex<usize>, Condvar),
+    stores: (Mutex<usize>, Condvar),
+}
+
+impl RendezvousStore {
+    fn new(parties: usize, timeout: Duration) -> Self {
+        Self {
+            entries: Mutex::new(BTreeMap::new()),
+            parties,
+            timeout,
+            missing_loads: (Mutex::new(0), Condvar::new()),
+            stores: (Mutex::new(0), Condvar::new()),
+        }
+    }
+
+    fn rendezvous(&self, counter: &(Mutex<usize>, Condvar)) {
+        let mut count = counter.0.lock().expect("counter lock");
+        *count += 1;
+        counter.1.notify_all();
+        let deadline = Instant::now() + self.timeout;
+        while *count < self.parties {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (guard, _) = counter
+                .1
+                .wait_timeout(count, remaining)
+                .expect("counter wait");
+            count = guard;
+        }
+    }
+}
+
+impl VaultKeyStore for RendezvousStore {
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    fn load_key(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, VaultError> {
+        let loaded = self
+            .entries
+            .lock()
+            .expect("entries lock")
+            .get(&(service.to_string(), account.to_string()))
+            .map(|bytes| Zeroizing::new(bytes.clone()));
+        if loaded.is_none() {
+            self.rendezvous(&self.missing_loads);
+        }
+        Ok(loaded)
+    }
+
+    fn store_key(&self, service: &str, account: &str, key: &[u8]) -> Result<(), VaultError> {
+        self.rendezvous(&self.stores);
+        self.entries
+            .lock()
+            .expect("entries lock")
+            .insert((service.to_string(), account.to_string()), key.to_vec());
+        Ok(())
+    }
+
+    fn delete_key(&self, service: &str, account: &str) -> Result<(), VaultError> {
+        self.entries
+            .lock()
+            .expect("entries lock")
+            .remove(&(service.to_string(), account.to_string()));
+        Ok(())
+    }
+}
+
+#[test]
+fn concurrent_first_open_serializes_creation_and_reopens_one_key() {
+    let store = Arc::new(RendezvousStore::new(2, Duration::from_millis(150)));
+    let start = Arc::new(Barrier::new(2));
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let store = Arc::clone(&store);
+        let start = Arc::clone(&start);
+        handles.push(std::thread::spawn(move || {
+            start.wait();
+            KeyringVault::open_or_create_with(store.as_ref(), KEYRING_SERVICE, KEYRING_ACCOUNT)
+        }));
+    }
+    let vaults: Vec<KeyringVault> = handles
+        .into_iter()
+        .map(|handle| {
+            handle
+                .join()
+                .expect("join")
+                .expect("concurrent first open must share one key")
+        })
+        .collect();
+    assert_eq!(store.entries.lock().expect("entries").len(), 1);
+    let envelope = vaults[0]
+        .seal_data(KeyNamespace::Totp, 1, b"consistent first-open payload")
+        .expect("seal");
+    for (index, vault) in vaults.iter().enumerate() {
+        assert_eq!(
+            &vault.open_data(&envelope).expect("shared key opens")[..],
+            b"consistent first-open payload",
+            "concurrent opener {index} received a different key"
+        );
+    }
+    let reopened =
+        KeyringVault::open_existing_with(store.as_ref(), KEYRING_SERVICE, KEYRING_ACCOUNT)
+            .expect("reopen created key");
+    assert_eq!(
+        &reopened.open_data(&envelope).expect("reopen opens")[..],
+        b"consistent first-open payload"
     );
 }

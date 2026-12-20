@@ -2791,6 +2791,7 @@ fn rate_state_saturation_fails_closed() {
                 data.rate.push(super::RateRecord {
                     factor: "work".to_owned(),
                     generation: 1,
+                    local_admin: false,
                     peer: Some(format!("PEER-{index}")),
                     state: mxcat_totp::RateState::new(),
                 });
@@ -3042,4 +3043,305 @@ fn concurrent_failed_and_successful_binding_keep_committed_marker() {
         .collect();
     committed.sort();
     assert_eq!(committed, expected);
+}
+
+#[test]
+fn local_admin_rate_key_is_distinct_from_printable_remote_peer_name() {
+    assert!(
+        DeviceId::new("local-admin").is_ok(),
+        "remote DeviceId grammar accepts the legacy local key string"
+    );
+    let env = TestEnv::new("rate-local-admin");
+    let now = 1_700_000_010u64;
+    let service = env.service();
+    let seed = confirm_new_profile(&service, "work", now, 1);
+    let actual = code_for(seed, now + 30);
+    let wrong = if actual == "000000" {
+        "999999"
+    } else {
+        "000000"
+    };
+    for attempt in 0..5 {
+        let outcome =
+            service.verify_and_consume("work", 1, "local-admin", wrong, now + 30, now + 30, 0);
+        if attempt < 4 {
+            assert_eq!(outcome, FactorVerification::Rejected, "attempt {attempt}");
+        } else {
+            assert_eq!(
+                outcome,
+                FactorVerification::RateLimited,
+                "fifth remote failure must rate-limit the peer"
+            );
+        }
+    }
+    assert_eq!(
+        service.verify_and_consume(
+            "work",
+            1,
+            "local-admin",
+            actual.as_str(),
+            now + 30,
+            now + 30,
+            0
+        ),
+        FactorVerification::RateLimited,
+        "remote local-admin peer remains denied during cooldown"
+    );
+    service
+        .verify_local("work", &SecretText::new(actual), now + 30, now + 30, 0)
+        .expect("local admin verification must use a distinct typed rate key");
+}
+
+#[test]
+fn explicit_listener_factor_validates_binding_marker_against_bindings() {
+    let env = TestEnv::new("explicit-marker");
+    let now = 1_700_000_010u64;
+    let service = env.service();
+    let _seed = confirm_new_profile(&service, "work", now, 1);
+    let bound = ServiceName::new("bound").expect("service");
+    let other = ServiceName::new("other").expect("service");
+    assert!(matches!(
+        service
+            .resolve_listener(&bound, Some("work"), None, 0)
+            .expect("initial binding"),
+        ListenerTotpResolution::Create(_, 1)
+    ));
+    let anchor_path = service.inner.lock().expect("inner").anchor_path.clone();
+    let path = marker_path(&anchor_path);
+    let original = fs::read(&path).expect("marker bytes");
+
+    fs::remove_file(&path).expect("remove marker");
+    assert_eq!(
+        service
+            .resolve_listener(&other, Some("work"), None, 0)
+            .unwrap_err(),
+        TotpRuntimeError::Incompatible
+    );
+    assert!(
+        !path.exists(),
+        "failed explicit resolution must not write a pending marker"
+    );
+
+    let mut altered: BindingMarker = serde_json::from_slice(&original).expect("marker json");
+    altered.services.push("other".to_owned());
+    altered.services.sort();
+    write_binding_marker(&anchor_path, &altered).expect("write altered marker");
+    assert_eq!(
+        service
+            .resolve_listener(&other, Some("work"), None, 0)
+            .unwrap_err(),
+        TotpRuntimeError::Incompatible,
+        "a marker naming the target without a matching binding must fail"
+    );
+
+    let missing_existing = BindingMarker {
+        schema_version: 1,
+        services: vec!["other".to_owned()],
+    };
+    write_binding_marker(&anchor_path, &missing_existing).expect("write missing binding marker");
+    assert_eq!(
+        service
+            .resolve_listener(&other, Some("work"), None, 0)
+            .unwrap_err(),
+        TotpRuntimeError::Incompatible,
+        "a marker missing a bound service must fail explicit resolution"
+    );
+
+    let restored = BindingMarker {
+        schema_version: 1,
+        services: vec!["bound".to_owned()],
+    };
+    write_binding_marker(&anchor_path, &restored).expect("restore marker");
+    match service
+        .resolve_listener(&other, Some("work"), None, 0)
+        .expect("valid explicit binding")
+    {
+        ListenerTotpResolution::Create(binding, 1) => {
+            assert_eq!(binding.service().as_str(), "other");
+        }
+        other => panic!("unexpected resolution: {other:?}"),
+    }
+    assert_eq!(
+        load_binding_marker(&anchor_path)
+            .expect("marker")
+            .expect("present")
+            .services,
+        vec!["bound".to_owned(), "other".to_owned()]
+    );
+}
+
+#[test]
+fn locked_resolution_reads_marker_anchor_and_vault_under_one_profile_lock() {
+    use std::sync::{Arc, Barrier};
+    use std::time::Duration;
+
+    let env = TestEnv::new("locked-snapshot");
+    let now = 1_700_000_010u64;
+    let service = Arc::new(env.service());
+    let _seed = confirm_new_profile(&service, "work", now, 1);
+    let bound = ServiceName::new("bound").expect("service");
+    let other = ServiceName::new("other").expect("service");
+    let _ = service
+        .resolve_listener(&bound, Some("work"), None, 0)
+        .expect("bind");
+    service.lock();
+    let (root, anchor_path) = {
+        let inner = service.inner.lock().expect("inner");
+        (inner.root.clone(), inner.anchor_path.clone())
+    };
+    let held_lock = acquire_lock(&root).expect("hold profile lock");
+    let start = Arc::new(Barrier::new(2));
+    let reader_service = Arc::clone(&service);
+    let reader_start = Arc::clone(&start);
+    let reader_other = other.clone();
+    let reader = std::thread::spawn(move || {
+        reader_start.wait();
+        reader_service.resolve_listener(&reader_other, None, Some("device-v1"), 0)
+    });
+    start.wait();
+    std::thread::sleep(Duration::from_millis(200));
+    let changed = BindingMarker {
+        schema_version: 1,
+        services: vec!["bound".to_owned(), "other".to_owned()],
+    };
+    write_binding_marker(&anchor_path, &changed).expect("write marker under lock");
+    drop(held_lock);
+    assert_eq!(
+        reader.join().expect("reader join").unwrap_err(),
+        TotpRuntimeError::Locked,
+        "locked resolution must observe metadata written under the exclusive lock"
+    );
+}
+
+#[test]
+fn list_backend_tracks_persisted_vault_across_keyring_availability_flips() {
+    let now = 1_700_000_010u64;
+    let empty = ServicePolicyState::empty();
+
+    // Passphrase vault created while the keyring is unavailable.
+    let env = TestEnv::new("list-backend-passphrase");
+    let backend = FakeKeyringBackend::new(false);
+    let service = TotpService::new_with_backend(env.paths.clone(), backend.clone());
+    service.unlock(TEST_PASSPHRASE).expect("passphrase unlock");
+    let _seed = confirm_new_profile(&service, "work", now, 1);
+    assert_eq!(service.list(&empty, 0).backend, "passphrase");
+    backend.set_available(true);
+    assert_eq!(service.list(&empty, 0).backend, "passphrase");
+    service.lock();
+    let locked_passphrase = TotpService::new_with_backend(env.paths.clone(), backend.clone());
+    let listing = locked_passphrase.list(&empty, 0);
+    assert_eq!(listing.backend, "passphrase");
+    assert_eq!(listing.vault_state, "locked");
+
+    // Keyring vault created while the keyring is available.
+    let env2 = TestEnv::new("list-backend-keyring");
+    let backend2 = FakeKeyringBackend::new(true);
+    let keyring = TotpService::new_with_backend(env2.paths.clone(), backend2.clone());
+    keyring.unlock("unused-passphrase").expect("keyring unlock");
+    let _seed2 = confirm_new_profile(&keyring, "work", now, 2);
+    assert_eq!(keyring.list(&empty, 0).backend, "keyring");
+    backend2.set_available(false);
+    assert_eq!(keyring.list(&empty, 0).backend, "keyring");
+    keyring.lock();
+    let headless = TotpService::new_with_backend(env2.paths.clone(), backend2.clone());
+    let listing = headless.list(&empty, 0);
+    assert_eq!(listing.backend, "keyring");
+    assert_eq!(listing.vault_state, "locked");
+
+    // The live probe only selects the backend for a completely uninitialized vault.
+    let env3 = TestEnv::new("list-backend-uninitialized");
+    let available =
+        TotpService::new_with_backend(env3.paths.clone(), FakeKeyringBackend::new(true));
+    assert_eq!(available.list(&empty, 0).backend, "keyring");
+    let unavailable =
+        TotpService::new_with_backend(env3.paths.clone(), FakeKeyringBackend::new(false));
+    assert_eq!(unavailable.list(&empty, 0).backend, "passphrase");
+}
+
+#[test]
+fn concurrent_rotate_confirm_and_begin_never_stage_after_generation_advances() {
+    use std::sync::{Arc, Barrier};
+    use std::time::Duration;
+
+    let env = TestEnv::new("rotate-confirm-begin-race");
+    let now = 1_700_000_010u64;
+    let service = Arc::new(env.service());
+    let mut current_seed = confirm_new_profile(&service, "work", now, 4);
+    let mut generation = 1u64;
+    let mut desired_current_time = now + 60;
+    for _iteration in 0..8 {
+        let recovery = service
+            .rotate_begin(
+                "work",
+                None,
+                None,
+                None,
+                true,
+                true,
+                Some(&SecretText::new(TEST_PASSPHRASE)),
+                4,
+                now,
+                now,
+                0,
+            )
+            .expect("recovery rotate begin");
+        let staged_seed = pending_seed(&service, &recovery.enrollment_id);
+        let (current_time, current_code) =
+            differing_step_code(current_seed, staged_seed, desired_current_time);
+        let confirm_time = current_time + 30;
+        let confirm_code = code_for(staged_seed, confirm_time);
+        let barrier = Arc::new(Barrier::new(2));
+
+        let begin_service = Arc::clone(&service);
+        let begin_barrier = Arc::clone(&barrier);
+        let begin_reauth = SecretText::new(TEST_PASSPHRASE);
+        let begin_code = SecretText::new(current_code);
+        let begin = std::thread::spawn(move || {
+            begin_barrier.wait();
+            begin_service.rotate_begin(
+                "work",
+                None,
+                None,
+                Some(&begin_code),
+                false,
+                false,
+                Some(&begin_reauth),
+                4,
+                current_time,
+                current_time,
+                0,
+            )
+        });
+        let confirm_service = Arc::clone(&service);
+        let confirm_barrier = Arc::clone(&barrier);
+        let confirm_id = recovery.enrollment_id.clone();
+        let confirm_nonce = recovery.nonce.clone();
+        let confirm_code = SecretText::new(confirm_code);
+        let confirm = std::thread::spawn(move || {
+            confirm_barrier.wait();
+            confirm_service.rotate_confirm(
+                &confirm_id,
+                &confirm_nonce,
+                4,
+                &confirm_code,
+                confirm_time,
+                0,
+            )
+        });
+        let begin_result = begin.join().expect("begin join");
+        let confirm_result = confirm.join().expect("confirm join");
+        let outcome = confirm_result.expect("concurrent confirm succeeds");
+        assert_eq!(outcome.generation, generation + 1);
+        assert!(
+            begin_result.is_err(),
+            "rotate_begin must not stage a pending seed from a stale generation: {begin_result:?}"
+        );
+        assert_eq!(service.pending_count(), 0);
+        current_seed = staged_seed;
+        generation += 1;
+        desired_current_time = confirm_time + 30;
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let listing = service.list(&ServicePolicyState::empty(), 0);
+    assert_eq!(listing.profiles[0].generation, generation);
 }

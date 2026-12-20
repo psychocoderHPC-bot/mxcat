@@ -32,6 +32,7 @@ mxcat-matrix = { path = "../mxcat-matrix" }
 mxcat-protocol = { path = "../mxcat-protocol" }
 mxcat-runtime = { path = "../mxcat-runtime" }
 nix = { version = "=0.31.4", features = ["hostname", "term", "poll", "signal", "process"] }
+rustix = { version = "=1.1.6", features = ["termios"] }
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = [

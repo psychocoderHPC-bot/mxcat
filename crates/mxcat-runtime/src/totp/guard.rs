@@ -10,9 +10,10 @@
 //! persisted TOTP binding.
 
 use std::collections::BTreeSet;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 
+use nix::fcntl::{Flock, FlockArg};
 use serde::Deserialize;
 
 use super::{TOTP_VAULT_SCHEMA_VERSION, TotpRuntimeError};
@@ -300,24 +301,40 @@ fn load_backend_marker(path: &Path) -> Result<Option<BackendMarker>, TotpRuntime
     Ok(Some(marker))
 }
 
-/// Validate the external TOTP marker/anchor/backend metadata and persisted
-/// vault artifacts for one service.
-///
-/// A marker naming the service, unreadable or inconsistent metadata, vault
-/// artifacts without their marker/anchor, or a marker/anchor without vault
-/// data fails closed. Callers must run this before writing a `device-v1`
-/// policy record or accepting a local listener.
-pub(crate) fn guard_listener_metadata(
-    paths: &ProfilePaths,
-    service: &str,
-) -> Result<ListenerMetadataGuard, TotpRuntimeError> {
-    mxcat_core::ServiceName::new(service).map_err(|_| TotpRuntimeError::InvalidRequest)?;
-    let anchor_path = anchor_path(paths);
-    let marker = load_binding_marker(&marker_path(&anchor_path))?;
-    let anchor = load_anchor_metadata(&anchor_path)?;
-    let backend = load_backend_marker(&backend_marker_path(&anchor_path))?;
-    let vault = inspect_vault_root(paths)?;
+fn acquire_guard_lock(root: &Path) -> Result<Option<Flock<File>>, TotpRuntimeError> {
+    match fs::symlink_metadata(root) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(TotpRuntimeError::Storage);
+            }
+            validate_private_dir(root).map_err(|_| TotpRuntimeError::Storage)?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(TotpRuntimeError::Storage),
+    }
+    let path = root.join(VAULT_LOCK_FILE);
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(&path).map_err(|_| TotpRuntimeError::Storage)?;
+    let meta = fs::symlink_metadata(&path).map_err(|_| TotpRuntimeError::Storage)?;
+    validate_private_file(&meta).map_err(|_| TotpRuntimeError::Storage)?;
+    Flock::lock(file, FlockArg::LockExclusive)
+        .map(Some)
+        .map_err(|_| TotpRuntimeError::Storage)
+}
 
+fn validate_guard_metadata(
+    service: &str,
+    marker: Option<BindingMarker>,
+    anchor: Option<AnchorFileMetadata>,
+    backend: Option<BackendMarker>,
+    vault: VaultInspection,
+) -> Result<ListenerMetadataGuard, TotpRuntimeError> {
     if marker.is_some() != anchor.is_some() {
         return Err(TotpRuntimeError::Incompatible);
     }
@@ -356,4 +373,44 @@ pub(crate) fn guard_listener_metadata(
             || backend.is_some()
             || vault.any_artifact,
     })
+}
+
+/// Validate the external TOTP marker/anchor/backend metadata and persisted
+/// vault artifacts for one service.
+///
+/// A marker naming the service, unreadable or inconsistent metadata, vault
+/// artifacts without their marker/anchor, or a marker/anchor without vault
+/// data fails closed. Callers must run this before writing a `device-v1`
+/// policy record or accepting a local listener. All metadata is read from one
+/// snapshot under the exclusive profile lock when the vault root exists.
+pub(crate) fn guard_listener_metadata(
+    paths: &ProfilePaths,
+    service: &str,
+) -> Result<ListenerMetadataGuard, TotpRuntimeError> {
+    mxcat_core::ServiceName::new(service).map_err(|_| TotpRuntimeError::InvalidRequest)?;
+    let anchor_path = anchor_path(paths);
+    let root = paths.profile_state_dir.join(VAULT_DIR);
+    for _ in 0..4 {
+        if let Some(_lock) = acquire_guard_lock(&root)? {
+            let marker = load_binding_marker(&marker_path(&anchor_path))?;
+            let anchor = load_anchor_metadata(&anchor_path)?;
+            let backend = load_backend_marker(&backend_marker_path(&anchor_path))?;
+            let vault = inspect_vault_root(paths)?;
+            return validate_guard_metadata(service, marker, anchor, backend, vault);
+        }
+        let marker = load_binding_marker(&marker_path(&anchor_path))?;
+        let anchor = load_anchor_metadata(&anchor_path)?;
+        let backend = load_backend_marker(&backend_marker_path(&anchor_path))?;
+        if path_exists(&root)? {
+            continue;
+        }
+        return validate_guard_metadata(
+            service,
+            marker,
+            anchor,
+            backend,
+            VaultInspection::default(),
+        );
+    }
+    Err(TotpRuntimeError::Storage)
 }

@@ -137,14 +137,121 @@ fn malformed_inputs_do_not_panic() {
 }
 
 #[test]
-fn terminal_qr_write_to_matches_text() {
+fn terminal_qr_write_to_emits_black_on_white_sgr_and_reset() {
     let seed = TotpSeed::from_bytes(TEST_SEED);
     let qr = seed
         .enrollment_terminal_qr("mxcat", "WORK-opencode")
         .expect("QR");
     let mut output = Vec::new();
     qr.write_to(&mut output).expect("write QR");
-    assert_eq!(output, qr.as_str().as_bytes());
+    let prefix = b"\x1b[30;47m";
+    let reset = b"\x1b[0m";
+    assert!(output.starts_with(prefix));
+    assert!(output.ends_with(reset));
+    assert_eq!(
+        &output[prefix.len()..output.len() - reset.len()],
+        qr.as_str().as_bytes()
+    );
+}
+
+fn simulated_palette_bitmap(output: &str, dark_default: bool) -> (usize, Vec<Vec<bool>>) {
+    let mut fg_dark = !dark_default;
+    let mut bg_dark = dark_default;
+    let mut bitmap: Vec<Vec<bool>> = Vec::new();
+    let mut top_row: Vec<bool> = Vec::new();
+    let mut bottom_row: Vec<bool> = Vec::new();
+    let mut chars = output.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            assert_eq!(chars.next(), Some('['));
+            let mut params = String::new();
+            for next in chars.by_ref() {
+                if next == 'm' {
+                    break;
+                }
+                params.push(next);
+            }
+            match params.as_str() {
+                "30;47" => {
+                    fg_dark = true;
+                    bg_dark = false;
+                }
+                "0" => {
+                    fg_dark = !dark_default;
+                    bg_dark = dark_default;
+                }
+                other => panic!("unexpected SGR sequence {other:?}"),
+            }
+            continue;
+        }
+        if ch == '\n' {
+            if !top_row.is_empty() {
+                bitmap.push(std::mem::take(&mut top_row));
+                bitmap.push(std::mem::take(&mut bottom_row));
+            }
+            continue;
+        }
+        let (top_dark, bottom_dark) = match ch {
+            ' ' => (bg_dark, bg_dark),
+            '█' => (fg_dark, fg_dark),
+            '▀' => (fg_dark, bg_dark),
+            '▄' => (bg_dark, fg_dark),
+            other => panic!("unexpected QR glyph {other:?}"),
+        };
+        top_row.push(top_dark);
+        bottom_row.push(bottom_dark);
+    }
+    if !top_row.is_empty() {
+        bitmap.push(top_row);
+        bitmap.push(bottom_row);
+    }
+    let width = bitmap.first().map(Vec::len).unwrap_or(0);
+    assert!(bitmap.iter().all(|row| row.len() == width));
+    (width, bitmap)
+}
+
+#[test]
+fn sgr_terminal_qr_decodes_under_dark_and_light_terminal_palettes() {
+    let seed = TotpSeed::from_bytes(TEST_SEED);
+    let qr = seed
+        .enrollment_terminal_qr("mxcat", "WORK-opencode")
+        .expect("QR");
+    let mut output = Vec::new();
+    qr.write_to(&mut output).expect("write QR");
+    let rendered = String::from_utf8(output).expect("UTF-8 terminal output");
+    let expected = decode_terminal_qr(&qr);
+    for dark_default in [true, false] {
+        let (width, bitmap) = simulated_palette_bitmap(&rendered, dark_default);
+        let height = bitmap.len();
+        assert!(width > 0 && height > 0);
+        let scale = 4usize;
+        let mut image =
+            rqrr::PreparedImage::prepare_from_greyscale(width * scale, height * scale, |x, y| {
+                if bitmap[y / scale][x / scale] { 0 } else { 255 }
+            });
+        let grids = image.detect_grids();
+        assert_eq!(grids.len(), 1, "palette dark={dark_default}");
+        let (_meta, content) = grids[0].decode().expect("decode QR under palette");
+        assert_eq!(content, expected, "palette dark={dark_default}");
+    }
+}
+
+#[test]
+fn max_length_unicode_labels_render_oversized_rectangular_qr() {
+    let seed = TotpSeed::from_bytes(TEST_SEED);
+    let issuer = "é".repeat(64);
+    let account = "界".repeat(85);
+    let uri = seed.otpauth_uri(&issuer, &account).expect("max URI");
+    let qr = uri.render_terminal_qr().expect("QR");
+    let lines: Vec<&str> = qr.as_str().lines().collect();
+    assert!(!lines.is_empty());
+    let width = lines[0].chars().count();
+    assert!(width > 80, "max labels must create a wide QR: {width}");
+    assert!(lines.iter().all(|line| line.chars().count() == width));
+    let decoded = decode_terminal_qr(&qr);
+    let parsed = totp_rs::Totp::from_url(&decoded).expect("decoded URI parses");
+    assert_eq!(parsed.issuer(), Some(issuer.as_str()));
+    assert_eq!(parsed.account_name(), account);
 }
 
 #[test]

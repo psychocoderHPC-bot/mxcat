@@ -1036,8 +1036,8 @@ async fn finish_enrollment_flow(
         expires_in_ms,
         warning: None,
     };
-    let status = emit_outcome(output, render::render_ipc_result(started));
-    if status != 0 {
+    let (status, output_failed) = emit_outcome_detailed(output, render::render_ipc_result(started));
+    if output_failed || status != 0 {
         cancel_pending_enrollment(client, enrollment_id, nonce).await;
         return status;
     }
