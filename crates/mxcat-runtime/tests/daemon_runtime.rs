@@ -493,7 +493,9 @@ async fn profile_isolation_and_invalid_profile_names() {
     assert!(matches!(stopped, IpcResult::Stopped { .. }));
     assert!(job_names(&mut client_a).await.is_empty());
     assert_eq!(job_names(&mut client_b).await, vec!["foo".to_owned()]);
+    wait_until(|| engine_a.running_jobs() == 0).await;
     assert_eq!(engine_a.running_jobs(), 0);
+    wait_until(|| engine_b.running_jobs() == 1).await;
     assert_eq!(engine_b.running_jobs(), 1);
 
     cancel_a.cancel();
