@@ -40,6 +40,10 @@ use thiserror::Error;
 
 /// Minimum PBKDF2 iteration count accepted by the production constructor.
 pub const MIN_PBKDF2_ITERATIONS: u32 = 100_000;
+/// Maximum PBKDF2 iteration count accepted from providers and stored
+/// envelopes. Bounds attacker-controlled header fields so a corrupt envelope
+/// cannot trigger unbounded key-derivation CPU work before MAC verification.
+pub const MAX_PBKDF2_ITERATIONS: u32 = 10_000_000;
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 16;
 const TAG_LEN: usize = 32;
@@ -68,7 +72,7 @@ pub enum StoreError {
     Corrupt,
     #[error("passphrase must not be empty")]
     EmptyPassphrase,
-    #[error("PBKDF2 iteration count is too low")]
+    #[error("PBKDF2 iteration count is out of range")]
     InvalidIterations,
     #[error("randomness source failed")]
     Randomness,
@@ -189,13 +193,14 @@ impl PassphraseKeyProvider {
     /// Creates a provider with an explicit iteration count.
     ///
     /// Counts below [`MIN_PBKDF2_ITERATIONS`] are only intended for
-    /// deterministic tests and are rejected by [`Self::new`].
+    /// deterministic tests and are rejected by [`Self::new`]. Counts above
+    /// [`MAX_PBKDF2_ITERATIONS`] are always rejected.
     #[doc(hidden)]
     pub fn with_iterations(passphrase: &str, iterations: u32) -> Result<Self, StoreError> {
         if passphrase.is_empty() {
             return Err(StoreError::EmptyPassphrase);
         }
-        if iterations == 0 {
+        if iterations == 0 || iterations > MAX_PBKDF2_ITERATIONS {
             return Err(StoreError::InvalidIterations);
         }
         Ok(Self {
@@ -227,6 +232,9 @@ impl KeyProvider for PassphraseKeyProvider {
             Some(0) | None => self.iterations,
             Some(count) => count,
         };
+        if iterations == 0 || iterations > MAX_PBKDF2_ITERATIONS {
+            return Err(StoreError::InvalidIterations);
+        }
         pbkdf2_hmac_sha256(self.passphrase.expose(), salt, iterations, out);
         Ok(())
     }
@@ -359,6 +367,11 @@ fn decrypt_envelope(
     }
     let recorded_iterations =
         u32::from_be_bytes([envelope[5], envelope[6], envelope[7], envelope[8]]);
+    // Reject unbounded attacker-controlled iteration fields before any key
+    // derivation work; the MAC cannot be checked until keys are derived.
+    if recorded_iterations > MAX_PBKDF2_ITERATIONS {
+        return Err(StoreError::InvalidIterations);
+    }
     // `0` is the legacy marker for envelopes written before the iteration
     // count was recorded. Such envelopes derive with the provider defaults.
     let iterations = (recorded_iterations != 0).then_some(recorded_iterations);
@@ -1327,6 +1340,48 @@ mod tests {
             b"legacy-secret",
             "legacy envelopes with no recorded iteration count use provider defaults"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn oversized_iteration_field_is_rejected_before_pbkdf2() {
+        assert!(matches!(
+            PassphraseKeyProvider::with_iterations(
+                "oversized-pass",
+                MAX_PBKDF2_ITERATIONS.saturating_add(1),
+            ),
+            Err(StoreError::InvalidIterations)
+        ));
+        let root = std::env::temp_dir().join(format!(
+            "mxcat-store-oversized-iterations-{}-{}",
+            std::process::id(),
+            hex::encode(random_bytes::<4>().unwrap())
+        ));
+        let provider = PassphraseKeyProvider::with_iterations("oversized-pass", 1000).unwrap();
+        let store = EncryptedFileStore::open(&root, provider).unwrap();
+        store.save("session", b"token-value").unwrap();
+        let path = root.join("session.enc");
+        let original = fs::read(&path).unwrap();
+
+        for oversized in [MAX_PBKDF2_ITERATIONS.saturating_add(1), u32::MAX] {
+            let mut raw = original.clone();
+            raw[5..9].copy_from_slice(&oversized.to_be_bytes());
+            fs::write(&path, raw).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            let check = PassphraseKeyProvider::with_iterations("oversized-pass", 1000).unwrap();
+            let check_store = EncryptedFileStore::open(&root, check).unwrap();
+            assert!(
+                matches!(
+                    check_store.load("session"),
+                    Err(StoreError::InvalidIterations)
+                ),
+                "oversized header iteration field {oversized} must fail before MAC/derivation"
+            );
+        }
         let _ = fs::remove_dir_all(&root);
     }
 
