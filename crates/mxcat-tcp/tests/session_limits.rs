@@ -877,7 +877,7 @@ async fn listener_shutdown_waits_for_cleanup_for_every_concurrent_caller() {
     let first_listener = Arc::clone(&listener);
     let first = tokio::spawn(async move { first_listener.shutdown().await });
 
-    close_entered.acquire().await.expect("close enter permit");
+    let _ = close_entered.acquire().await.expect("close enter permit");
     let second_listener = Arc::clone(&listener);
     let mut second = Box::pin(tokio::spawn(
         async move { second_listener.shutdown().await },
@@ -913,7 +913,7 @@ async fn listener_shutdown_retains_handles_when_caller_is_cancelled() {
     let first_listener = Arc::clone(&listener);
     let mut first = Box::pin(tokio::spawn(async move { first_listener.shutdown().await }));
 
-    close_entered.acquire().await.expect("close enter permit");
+    let _ = close_entered.acquire().await.expect("close enter permit");
     first.as_mut().abort();
     let _ = first.await;
 
