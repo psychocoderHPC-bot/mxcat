@@ -71,7 +71,7 @@ impl StreamGate {
 
     /// Allow the streaming response to complete.
     pub fn release(&self) {
-        let _ = self.tx.send(true);
+        self.tx.send_replace(true);
     }
 
     /// Whether the gate has been released.

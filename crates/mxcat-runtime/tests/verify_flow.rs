@@ -131,6 +131,33 @@ async fn wait_for_prompt(client: &mut IpcClient, device: &str) -> (Vec<SasEmojiI
     }
 }
 
+async fn wait_for_verify_error_ignoring_prompt(
+    client: &mut IpcClient,
+    device: &str,
+) -> mxcat_runtime::IpcError {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match client
+            .call(IpcRequest::VerifyPoll {
+                device: device.to_owned(),
+                include_symbols: false,
+            })
+            .await
+        {
+            Ok(IpcResult::VerifyWaiting { .. })
+            | Ok(IpcResult::VerifyPromptReady { .. })
+            | Ok(IpcResult::VerifyPrompt { .. }) => {}
+            Ok(other) => panic!("unexpected verification poll result: {other:?}"),
+            Err(error) => return error,
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for verification poll error"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 async fn wait_for_poll_error(client: &mut IpcClient, device: &str) -> mxcat_runtime::IpcError {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
@@ -616,6 +643,272 @@ async fn explicit_cancel_command_stops_active_verification() {
     }
     assert_eq!(runtime.hub.verification_confirm_calls("ELEMENT1"), 0);
     assert_eq!(runtime.hub.verification_mismatch_calls("ELEMENT1"), 0);
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prompt_state_cancel_and_disconnect_cancel_backend() {
+    let mut runtime = VerifyEnv::new("verify-prompt-cancel", Duration::from_secs(30)).await;
+    runtime.hub.script_verification_polls(
+        "ELEMENT1",
+        vec![VerificationStatus::Prompt(sample_sas_prompt())],
+    );
+    runtime
+        .client
+        .call(IpcRequest::Verify {
+            device: "ELEMENT1".into(),
+        })
+        .await
+        .unwrap();
+    let (emojis, _) = wait_for_prompt(&mut runtime.client, "ELEMENT1").await;
+    assert_eq!(emojis.len(), 7);
+    let cancelled = runtime
+        .client
+        .call(IpcRequest::VerifyCancel {
+            device: "ELEMENT1".into(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        cancelled,
+        IpcResult::VerifyCancelled { ref device } if device == "ELEMENT1"
+    ));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while runtime.hub.verification_cancel_calls("ELEMENT1") == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "prompt-state cancel must cancel the backend verification"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(runtime.hub.verification_confirm_calls("ELEMENT1"), 0);
+    assert_eq!(runtime.hub.verification_mismatch_calls("ELEMENT1"), 0);
+    assert_eq!(runtime.hub.active_verification_count(), 0);
+    let cleared = runtime
+        .client
+        .call(IpcRequest::VerifyPoll {
+            device: "ELEMENT1".into(),
+            include_symbols: false,
+        })
+        .await
+        .expect_err("cancelled prompt-state verification must clear the active entry");
+    assert_eq!(cleared.code, "NOT_FOUND");
+    runtime.shutdown().await;
+
+    let VerifyEnv {
+        env,
+        hub,
+        cancel,
+        handle,
+        mut client,
+    } = VerifyEnv::new("verify-prompt-disconnect", Duration::from_secs(30)).await;
+    hub.script_verification_polls(
+        "ELEMENT1",
+        vec![VerificationStatus::Prompt(sample_sas_prompt())],
+    );
+    client
+        .call(IpcRequest::Verify {
+            device: "ELEMENT1".into(),
+        })
+        .await
+        .unwrap();
+    let _ = wait_for_prompt(&mut client, "ELEMENT1").await;
+    drop(client);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while hub.verification_cancel_calls("ELEMENT1") == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "prompt-state disconnect must cancel the backend verification"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(hub.verification_confirm_calls("ELEMENT1"), 0);
+    assert_eq!(hub.verification_mismatch_calls("ELEMENT1"), 0);
+    assert_eq!(hub.active_verification_count(), 0);
+    let _keep = &env;
+    cancel.cancel();
+    let report = handle.await.unwrap().unwrap();
+    assert_eq!(report.remaining_tasks, 0);
+    assert!(!report.shutdown_timed_out);
+    assert!(report.socket_removed);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prompt_state_timeout_cancels_backend() {
+    let mut runtime = VerifyEnv::new("verify-prompt-timeout", Duration::from_millis(500)).await;
+    runtime.hub.script_verification_polls(
+        "ELEMENT1",
+        vec![VerificationStatus::Prompt(sample_sas_prompt())],
+    );
+    runtime
+        .client
+        .call(IpcRequest::Verify {
+            device: "ELEMENT1".into(),
+        })
+        .await
+        .unwrap();
+    let (emojis, _) = wait_for_prompt(&mut runtime.client, "ELEMENT1").await;
+    assert_eq!(emojis.len(), 7);
+    let error = wait_for_verify_error_ignoring_prompt(&mut runtime.client, "ELEMENT1").await;
+    assert_eq!(error.code, "VERIFICATION_TIMEOUT");
+    assert_eq!(error.exit_code(), 7);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while runtime.hub.verification_cancel_calls("ELEMENT1") == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "prompt-state timeout must cancel the backend verification"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(runtime.hub.verification_confirm_calls("ELEMENT1"), 0);
+    assert_eq!(runtime.hub.verification_mismatch_calls("ELEMENT1"), 0);
+    assert_eq!(runtime.hub.active_verification_count(), 0);
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wrong_device_verify_respond_cancel_and_poll_are_rejected_without_affecting_active_flow() {
+    let mut runtime = VerifyEnv::new("verify-wrong-device-control", Duration::from_secs(30)).await;
+    runtime.hub.script_verification_polls(
+        "ELEMENT1",
+        vec![VerificationStatus::Prompt(sample_sas_prompt())],
+    );
+    runtime
+        .client
+        .call(IpcRequest::Verify {
+            device: "ELEMENT1".into(),
+        })
+        .await
+        .unwrap();
+    let _ = wait_for_prompt(&mut runtime.client, "ELEMENT1").await;
+
+    let error = runtime
+        .client
+        .call(IpcRequest::VerifyPoll {
+            device: "ELEMENT2".into(),
+            include_symbols: true,
+        })
+        .await
+        .expect_err("wrong-device poll must be rejected");
+    assert_eq!(error.code, "INVALID_REQUEST");
+    assert_eq!(error.exit_code(), 2);
+
+    let error = runtime
+        .client
+        .call(IpcRequest::VerifyCancel {
+            device: "ELEMENT2".into(),
+        })
+        .await
+        .expect_err("wrong-device cancel must be rejected");
+    assert_eq!(error.code, "INVALID_REQUEST");
+    assert_eq!(error.exit_code(), 2);
+    assert_eq!(runtime.hub.verification_cancel_calls("ELEMENT1"), 0);
+    assert_eq!(runtime.hub.active_verification_count(), 1);
+
+    let error = runtime
+        .client
+        .call(IpcRequest::VerifyRespond {
+            device: "ELEMENT2".into(),
+            confirm: true,
+        })
+        .await
+        .expect_err("wrong-device respond must be rejected");
+    assert_eq!(error.code, "INVALID_REQUEST");
+    assert_eq!(error.exit_code(), 2);
+    assert_eq!(runtime.hub.verification_confirm_calls("ELEMENT1"), 0);
+    assert_eq!(runtime.hub.verification_confirm_calls("ELEMENT2"), 0);
+    assert_eq!(runtime.hub.verification_mismatch_calls("ELEMENT1"), 0);
+    assert_eq!(runtime.hub.verification_cancel_calls("ELEMENT1"), 0);
+    assert_eq!(runtime.hub.active_verification_count(), 1);
+
+    let _ = wait_for_prompt(&mut runtime.client, "ELEMENT1").await;
+    let response = runtime
+        .client
+        .call(IpcRequest::VerifyRespond {
+            device: "ELEMENT1".into(),
+            confirm: true,
+        })
+        .await
+        .expect("correct-device confirm must still complete");
+    assert!(matches!(
+        response,
+        IpcResult::VerifyCompleted { ref device } if device == "ELEMENT1"
+    ));
+    assert_eq!(runtime.hub.verification_confirm_calls("ELEMENT1"), 1);
+    assert_eq!(runtime.hub.active_verification_count(), 0);
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pre_prompt_confirm_true_is_rejected_without_retiring_active_flow() {
+    let mut runtime = VerifyEnv::new("verify-pre-prompt-confirm", Duration::from_secs(30)).await;
+    runtime
+        .hub
+        .script_verification_polls("ELEMENT1", vec![VerificationStatus::Accepted]);
+    runtime
+        .client
+        .call(IpcRequest::Verify {
+            device: "ELEMENT1".into(),
+        })
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !matches!(
+        runtime.hub.verification_status_for("ELEMENT1"),
+        Some(VerificationStatus::Accepted)
+    ) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "verification did not reach the pre-prompt accepted state"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let error = runtime
+        .client
+        .call(IpcRequest::VerifyRespond {
+            device: "ELEMENT1".into(),
+            confirm: true,
+        })
+        .await
+        .expect_err("confirm before SAS prompt must be rejected");
+    assert_eq!(error.code, "VERIFICATION_UNSUPPORTED");
+    assert_eq!(error.exit_code(), 10);
+    assert_eq!(runtime.hub.verification_confirm_calls("ELEMENT1"), 0);
+    assert_eq!(runtime.hub.verification_mismatch_calls("ELEMENT1"), 0);
+    assert_eq!(runtime.hub.verification_cancel_calls("ELEMENT1"), 0);
+    assert_eq!(runtime.hub.active_verification_count(), 1);
+    let still_waiting = runtime
+        .client
+        .call(IpcRequest::VerifyPoll {
+            device: "ELEMENT1".into(),
+            include_symbols: false,
+        })
+        .await
+        .expect("rejected pre-prompt confirm must keep the active flow");
+    assert!(
+        matches!(still_waiting, IpcResult::VerifyWaiting { ref device, .. } if device == "ELEMENT1"),
+        "unexpected poll result: {still_waiting:?}"
+    );
+    let cancelled = runtime
+        .client
+        .call(IpcRequest::VerifyCancel {
+            device: "ELEMENT1".into(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        cancelled,
+        IpcResult::VerifyCancelled { ref device } if device == "ELEMENT1"
+    ));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while runtime.hub.verification_cancel_calls("ELEMENT1") == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "cleanup cancel must cancel the backend verification"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(runtime.hub.active_verification_count(), 0);
     runtime.shutdown().await;
 }
 

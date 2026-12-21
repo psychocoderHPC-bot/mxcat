@@ -40,8 +40,8 @@ pub fn format_sas_prompt(emojis: &[SasEmojiInfo], decimals: &[u16]) -> Option<St
             text.push_str(&format!(
                 "\n  {}: {} ({})",
                 index + 1,
-                emoji.symbol,
-                emoji.description
+                escape_control(&emoji.symbol),
+                escape_control(&emoji.description)
             ));
         }
     }

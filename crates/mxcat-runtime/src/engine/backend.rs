@@ -266,6 +266,15 @@ pub enum RefreshOutcome {
         /// Refreshed credentials to persist atomically.
         credentials: StoredCredentials,
     },
+    /// OAuth refresh rotated credentials, but the follow-up whoami
+    /// confirmation failed. The rotated credentials must be persisted before
+    /// the failure is reported so the single-use refresh token is not lost.
+    RotatedUnconfirmed {
+        /// Rotated credentials to validate and persist atomically.
+        credentials: StoredCredentials,
+        /// Non-secret diagnostic for the confirmation failure.
+        message: String,
+    },
     /// Transient network/server failure; stored credentials remain usable.
     Transient {
         /// Non-secret diagnostic.
@@ -1783,12 +1792,14 @@ mod production {
         }
         // Backends constructed directly without an engine still refresh the
         // SDK client's in-memory tokens once before retrying.
-        match live
-            .sdk
-            .refresh_oauth_session_async(now_ms)
-            .await
-            .map_err(|err| EngineError::Backend(err.to_string()))?
-        {
+        let refresh = match live.sdk.refresh_oauth_session_async(now_ms).await {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                let (source, _) = error.into_restore_parts();
+                return Err(EngineError::Backend(source.to_string()));
+            }
+        };
+        match refresh {
             Ok(_) => Ok(()),
             Err(RefreshClass::Terminal(reason)) => Err(EngineError::LoginRequired(format!(
                 "Matrix session refresh rejected: {reason}; run mxcat login"
@@ -2907,12 +2918,31 @@ mod production {
         pub fn refresh_session<'a>(&'a self, now_ms: u64) -> BackendFuture<'a, RefreshOutcome> {
             Box::pin(async move {
                 let live = self.ensure_live()?;
-                match live
-                    .sdk
-                    .refresh_oauth_session_async(now_ms)
-                    .await
-                    .map_err(|err| EngineError::Backend(err.to_string()))?
-                {
+                let refresh = match live.sdk.refresh_oauth_session_async(now_ms).await {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        let (source, rotated) = error.into_restore_parts();
+                        let Some(rotated) = rotated else {
+                            return Err(EngineError::Backend(source.to_string()));
+                        };
+                        let stored = stored_from_matrix_credentials(rotated, now_ms)?;
+                        if stored.user_id != live.own_user.as_str()
+                            || stored.device_id != live.own_device.as_str()
+                        {
+                            let _ = live.sdk.logout().await;
+                            return Ok(RefreshOutcome::Terminal {
+                                message:
+                                    "session refresh changed account or device; login required"
+                                        .into(),
+                            });
+                        }
+                        return Ok(RefreshOutcome::RotatedUnconfirmed {
+                            credentials: stored,
+                            message: source.to_string(),
+                        });
+                    }
+                };
+                match refresh {
                     Ok(refreshed) => {
                         let confirmation = LoginConfirmation {
                             user_id: refreshed.whoami.user_id.as_str().to_owned(),
@@ -3685,17 +3715,30 @@ mod production {
                     self.remove_and_cancel_verification(&verification_id).await;
                     return Err(error);
                 }
-                let matrix_snapshot = {
+                let poll_result = {
                     let mut verification = entry.handle.lock().await;
-                    verification.poll().await.map_err(map_verification_error)?
+                    verification.poll().await
+                };
+                let matrix_snapshot = match poll_result {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => {
+                        self.remove_and_cancel_verification(&verification_id).await;
+                        return Err(map_verification_error(error));
+                    }
                 };
                 if let Err(error) = self.validate_verification_binding(&entry) {
                     self.remove_and_cancel_verification(&verification_id).await;
                     return Err(error);
                 }
                 let terminal = matrix_snapshot.is_terminal();
+                let cancelled = matches!(
+                    matrix_snapshot.phase,
+                    mxcat_matrix::verification::VerificationPhase::Cancelled
+                );
                 let snapshot = map_matrix_verification(&entry.device, matrix_snapshot);
-                if terminal {
+                if cancelled {
+                    self.remove_and_cancel_verification(&verification_id).await;
+                } else if terminal {
                     self.remove_verification(&verification_id);
                 }
                 Ok(snapshot)
@@ -3712,20 +3755,30 @@ mod production {
                     self.remove_and_cancel_verification(&verification_id).await;
                     return Err(error);
                 }
-                let matrix_snapshot = {
+                let confirm_result = {
                     let mut verification = entry.handle.lock().await;
-                    verification
-                        .confirm()
-                        .await
-                        .map_err(map_verification_error)?
+                    verification.confirm().await
+                };
+                let matrix_snapshot = match confirm_result {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => {
+                        self.remove_and_cancel_verification(&verification_id).await;
+                        return Err(map_verification_error(error));
+                    }
                 };
                 if let Err(error) = self.validate_verification_binding(&entry) {
                     self.remove_and_cancel_verification(&verification_id).await;
                     return Err(error);
                 }
                 let terminal = matrix_snapshot.is_terminal();
+                let cancelled = matches!(
+                    matrix_snapshot.phase,
+                    mxcat_matrix::verification::VerificationPhase::Cancelled
+                );
                 let snapshot = map_matrix_verification(&entry.device, matrix_snapshot);
-                if terminal {
+                if cancelled {
+                    self.remove_and_cancel_verification(&verification_id).await;
+                } else if terminal {
                     self.remove_verification(&verification_id);
                 }
                 Ok(snapshot)
