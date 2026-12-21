@@ -883,13 +883,16 @@ mod backend {
                     }
                 }
                 let winning_error = slot.clone();
+                // Publish closed/open state before notifying inbound waiters so
+                // a receiver that observes the terminal queue error also sees
+                // is_closed() immediately.
+                self.open.store(false, Ordering::Release);
+                self.closed.store(true, Ordering::Release);
                 if preserve_frames && winning_error.is_none() {
                     self.inbound.close_graceful();
                 } else {
                     self.inbound.abort(winning_error);
                 }
-                self.open.store(false, Ordering::Release);
-                self.closed.store(true, Ordering::Release);
             } else if force_abort {
                 let winning_error = slot.clone();
                 self.inbound.abort(winning_error);
