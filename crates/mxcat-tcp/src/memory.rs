@@ -23,12 +23,12 @@ use crate::transport::{
 struct MemoryLink {
     closed: CancellationToken,
     frame_queue_capacity: usize,
+    used_ids: Mutex<HashSet<u64>>,
 }
 
 struct MemoryEndpoint {
     inbox: AsyncMutex<mpsc::Receiver<StreamChannel>>,
     remote_inbox: mpsc::Sender<StreamChannel>,
-    used_ids: Mutex<HashSet<u64>>,
     opened_ids: Mutex<Vec<u64>>,
     open_count: AtomicUsize,
     link: Arc<MemoryLink>,
@@ -39,7 +39,7 @@ struct MemoryEndpoint {
 /// Dropping the guard before [`commit`](Self::commit) releases the identifier
 /// so a cancelled or failed open does not burn it permanently.
 struct StreamIdReservation<'a> {
-    endpoint: &'a MemoryEndpoint,
+    link: &'a MemoryLink,
     id: u64,
     committed: bool,
 }
@@ -53,7 +53,7 @@ impl StreamIdReservation<'_> {
 impl Drop for StreamIdReservation<'_> {
     fn drop(&mut self) {
         if !self.committed {
-            self.endpoint
+            self.link
                 .used_ids
                 .lock()
                 .expect("memory transport used ids mutex poisoned")
@@ -98,12 +98,12 @@ impl MemoryTransport {
         let link = Arc::new(MemoryLink {
             closed: CancellationToken::new(),
             frame_queue_capacity,
+            used_ids: Mutex::new(HashSet::new()),
         });
         let a = Self {
             inner: Arc::new(MemoryEndpoint {
                 inbox: AsyncMutex::new(a_in_rx),
                 remote_inbox: b_in_tx,
-                used_ids: Mutex::new(HashSet::new()),
                 opened_ids: Mutex::new(Vec::new()),
                 open_count: AtomicUsize::new(0),
                 link: Arc::clone(&link),
@@ -113,7 +113,6 @@ impl MemoryTransport {
             inner: Arc::new(MemoryEndpoint {
                 inbox: AsyncMutex::new(b_in_rx),
                 remote_inbox: a_in_tx,
-                used_ids: Mutex::new(HashSet::new()),
                 opened_ids: Mutex::new(Vec::new()),
                 open_count: AtomicUsize::new(0),
                 link,
@@ -161,6 +160,7 @@ impl StreamTransport for MemoryTransport {
             {
                 let mut used = self
                     .inner
+                    .link
                     .used_ids
                     .lock()
                     .expect("memory transport used ids mutex poisoned");
@@ -169,7 +169,7 @@ impl StreamTransport for MemoryTransport {
                 }
             }
             let mut reservation = StreamIdReservation {
-                endpoint: self.inner.as_ref(),
+                link: self.inner.link.as_ref(),
                 id,
                 committed: false,
             };
@@ -271,6 +271,26 @@ mod tests {
         assert_eq!(connector.opened_ids(), vec![1, 2]);
         assert_eq!(connector.open_count(), 2);
         drop(first);
+    }
+
+    #[tokio::test]
+    async fn duplicate_stream_id_is_rejected_across_both_endpoints() {
+        let (left, right) = MemoryTransport::pair();
+        let _left_stream = left.open_stream(9).await.expect("open stream 9 from left");
+        let from_right = right.open_stream(9).await;
+        assert_eq!(
+            from_right.err(),
+            Some(TransportError::DuplicateStream { id: 9 })
+        );
+        let accepted = right
+            .accept_stream()
+            .await
+            .expect("accept stream 9")
+            .expect("stream 9 present");
+        assert_eq!(accepted.id(), 9);
+        assert_eq!(left.opened_ids(), vec![9]);
+        assert_eq!(right.opened_ids(), Vec::<u64>::new());
+        assert_eq!(right.open_count(), 0);
     }
 
     #[tokio::test]
