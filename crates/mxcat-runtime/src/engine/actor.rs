@@ -5738,6 +5738,10 @@ impl Actor {
                     tracing::debug!("rejected replayed enrollment message");
                     return;
                 }
+                EnrollmentReplayCheckResult::CapacityExceeded => {
+                    tracing::debug!("enrollment replay cache full; rejecting message");
+                    return;
+                }
                 EnrollmentReplayCheckResult::Accepted(snapshot) => snapshot,
             }
         };

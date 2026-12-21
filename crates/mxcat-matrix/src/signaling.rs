@@ -249,6 +249,8 @@ pub enum RejectReason {
     FutureEvent,
     #[error("duplicate or replayed message")]
     Replay,
+    #[error("deduplication cache is full of unexpired entries")]
+    ReplayCacheFull,
     #[error("wrong event family for this operation")]
     WrongFamily,
 }
@@ -378,7 +380,8 @@ impl DedupKey {
 }
 
 /// Bounded deduplication cache with retention covering the full enrollment
-/// validity window plus a safety margin.
+/// validity window plus a safety margin. Unexpired entries are never evicted;
+/// a full cache fails closed.
 #[derive(Clone, Debug)]
 pub struct DedupCache {
     ttl_ms: u64,
@@ -419,20 +422,15 @@ impl DedupCache {
     }
 
     /// Checks and records a logical id. Returns [`RejectReason::Replay`] for a
-    /// duplicate inside the retention window.
+    /// duplicate inside the retention window and fails closed with
+    /// [`RejectReason::ReplayCacheFull`] instead of evicting unexpired entries.
     pub fn check_and_insert(&mut self, key: DedupKey, now_ms: u64) -> Result<(), RejectReason> {
         self.prune(now_ms);
         if self.seen.contains_key(&key) {
             return Err(RejectReason::Replay);
         }
-        while self.seen.len() >= self.capacity {
-            if let Some((old_key, old_expiry)) = self.order.pop_front() {
-                if self.seen.get(&old_key) == Some(&old_expiry) {
-                    self.seen.remove(&old_key);
-                }
-            } else {
-                break;
-            }
+        if self.seen.len() >= self.capacity {
+            return Err(RejectReason::ReplayCacheFull);
         }
         let expires_at = now_ms.saturating_add(self.ttl_ms);
         self.seen.insert(key.clone(), expires_at);
@@ -923,7 +921,10 @@ fn validate_common_time(
     if sent_ms > now_ms.saturating_add(MAX_CLOCK_SKEW_MS) {
         return Err(RejectReason::FutureEvent);
     }
-    if now_ms > sent_ms.saturating_add(ttl_ms) {
+    let deadline = sent_ms
+        .saturating_add(ttl_ms)
+        .saturating_add(MAX_CLOCK_SKEW_MS);
+    if now_ms > deadline {
         return Err(RejectReason::ExpiredEvent);
     }
     Ok(())
@@ -1888,12 +1889,22 @@ mod tests {
         // Peer key is part of the dedup key.
         let key_other = DedupKey::new(&peer, &key_b, &id);
         cache.check_and_insert(key_other, 100_000).unwrap();
-        // Capacity bound evicts the oldest entry.
+        // A full cache of unexpired entries fails closed and keeps prior
+        // entries replay-protected instead of evicting the oldest one.
         let mut rng = SequenceRandom { byte: 100 };
         let id3 = random_id(&mut rng);
-        cache
-            .check_and_insert(DedupKey::new(&peer, &key_a, &id3), 100_001)
-            .unwrap();
+        let key3 = DedupKey::new(&peer, &key_a, &id3);
+        assert_eq!(
+            cache.check_and_insert(key3.clone(), 100_001),
+            Err(RejectReason::ReplayCacheFull)
+        );
+        assert_eq!(cache.len(), 2);
+        assert_eq!(
+            cache.check_and_insert(key1, 100_001),
+            Err(RejectReason::Replay)
+        );
+        // After the oldest entry expires, capacity frees and insertion succeeds.
+        cache.check_and_insert(key3, 140_000).unwrap();
         assert_eq!(cache.len(), 2);
         // Expiry after at least two minutes.
         let id4 = random_id(&mut rng);
@@ -1902,6 +1913,74 @@ mod tests {
         assert_eq!(
             cache.check_and_insert(key4, 300_000),
             Err(RejectReason::Replay)
+        );
+    }
+
+    #[test]
+    fn protocol_freshness_allows_documented_clock_skew() {
+        let (user, local, peer, _) = ids();
+        let key = DeviceKey::parse("peer-curve-key").unwrap();
+        let directory = directory_with_peer(&peer, &key, true);
+        let mut service = SignalingService::new(user.clone(), local.clone());
+        let mut random = SequenceRandom { byte: 11 };
+        let envelope = ProtocolEnvelope::new(
+            ProtocolKind::Discover,
+            random_id(&mut random),
+            local.clone(),
+            None,
+            1_000,
+            1_000,
+        );
+        let payload = envelope_bytes(&envelope).unwrap();
+        let event = encrypted_event(EVENT_TYPE_SIGNAL, &local, &peer, &key, &user, &payload);
+        let deadline = 1_000 + 1_000 + MAX_CLOCK_SKEW_MS;
+        // Receiver clock ahead of sender within allowed skew stays fresh.
+        service
+            .receive_protocol(&directory, event.clone(), deadline)
+            .unwrap();
+        let mut late_id = envelope.clone();
+        late_id.id = random_id(&mut random);
+        let late_payload = envelope_bytes(&late_id).unwrap();
+        let late = encrypted_event(EVENT_TYPE_SIGNAL, &local, &peer, &key, &user, &late_payload);
+        assert_eq!(
+            service.receive_protocol(&directory, late, deadline + 1),
+            Err(RejectReason::ExpiredEvent)
+        );
+        // Sender timestamp ahead of receiver by exactly the skew is accepted;
+        // one millisecond beyond is rejected.
+        let mut ahead = ProtocolEnvelope::new(
+            ProtocolKind::Discover,
+            random_id(&mut random),
+            local.clone(),
+            None,
+            20_000,
+            1_000,
+        );
+        let ahead_payload = envelope_bytes(&ahead).unwrap();
+        let ahead_event = encrypted_event(
+            EVENT_TYPE_SIGNAL,
+            &local,
+            &peer,
+            &key,
+            &user,
+            &ahead_payload,
+        );
+        service
+            .receive_protocol(&directory, ahead_event, 20_000 - MAX_CLOCK_SKEW_MS)
+            .unwrap();
+        ahead.id = random_id(&mut random);
+        let too_far_payload = envelope_bytes(&ahead).unwrap();
+        let too_far = encrypted_event(
+            EVENT_TYPE_SIGNAL,
+            &local,
+            &peer,
+            &key,
+            &user,
+            &too_far_payload,
+        );
+        assert_eq!(
+            service.receive_protocol(&directory, too_far, 20_000 - MAX_CLOCK_SKEW_MS - 1),
+            Err(RejectReason::FutureEvent)
         );
     }
 
