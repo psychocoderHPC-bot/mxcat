@@ -209,6 +209,10 @@ fn wrong_passphrase_tamper_and_metadata_failures() {
         PassphraseVault::unlock(&SecretString::from(""), &wrapped),
         Err(VaultError::InvalidPassphrase)
     ));
+    assert!(matches!(
+        wrapped.unwrap_key(&SecretString::from("")),
+        Err(VaultError::InvalidPassphrase)
+    ));
 
     let mut tampered = wrapped.clone();
     tampered.ciphertext = flip_first_byte(&tampered.ciphertext);
@@ -499,6 +503,182 @@ fn atomic_store_roundtrip_backup_and_rollback_markers() {
 }
 
 #[test]
+fn store_data_atomic_rejects_rollback_and_tamper_without_mutation() {
+    let dir = TestDir::new("data-fail-closed");
+    let store = VaultStore::open(&dir.path).expect("open");
+    let vault = PassphraseVault::create(&passphrase()).expect("vault");
+    let envelope1 = vault
+        .seal_data(KeyNamespace::Totp, 1, b"one")
+        .expect("seal1");
+    let envelope2 = vault
+        .seal_data(KeyNamespace::Totp, 2, b"two")
+        .expect("seal2");
+    let envelope3 = vault
+        .seal_data(KeyNamespace::Totp, 3, b"three")
+        .expect("seal3");
+    store.store_data_atomic(&envelope1).expect("store1");
+    store.store_data_atomic(&envelope2).expect("store2");
+
+    let current = store.current_path_for_test("totp");
+    let backup = store.backup_path_for_test("totp");
+    let marker = store.marker_path_for_test("totp");
+    let gen2_bytes = fs::read(&current).expect("read gen2");
+    let gen1_bytes = fs::read(&backup).expect("read gen1");
+    let marker_bytes = fs::read(&marker).expect("read marker");
+
+    // Rolled-back current must fail closed without rewriting or deleting state.
+    fs::write(&current, &gen1_bytes).expect("restore-old current");
+    assert!(matches!(
+        store.load_data(KeyNamespace::Totp),
+        Err(VaultError::RollbackDetected)
+    ));
+    assert!(matches!(
+        store.store_data_atomic(&envelope3),
+        Err(VaultError::RollbackDetected)
+    ));
+    assert_eq!(fs::read(&current).expect("current"), gen1_bytes);
+    assert_eq!(fs::read(&backup).expect("backup"), gen1_bytes);
+    assert_eq!(fs::read(&marker).expect("marker"), marker_bytes);
+    assert!(matches!(
+        store.load_data(KeyNamespace::Totp),
+        Err(VaultError::RollbackDetected)
+    ));
+
+    // Tampered current must fail parsing before any mutation.
+    fs::write(&current, &gen2_bytes).expect("restore gen2");
+    assert!(store.load_data(KeyNamespace::Totp).is_ok());
+    fs::write(&current, b"tampered current").expect("tamper current");
+    assert!(matches!(
+        store.load_data(KeyNamespace::Totp),
+        Err(VaultError::InvalidEnvelope)
+    ));
+    assert!(matches!(
+        store.store_data_atomic(&envelope3),
+        Err(VaultError::InvalidEnvelope)
+    ));
+    assert_eq!(fs::read(&current).expect("current"), b"tampered current");
+    assert_eq!(fs::read(&backup).expect("backup"), gen1_bytes);
+    assert_eq!(fs::read(&marker).expect("marker"), marker_bytes);
+
+    // Tampered backup must also be validated before mutation.
+    fs::write(&current, &gen2_bytes).expect("restore gen2");
+    fs::write(&backup, b"tampered backup").expect("tamper backup");
+    assert!(matches!(
+        store.load_data(KeyNamespace::Totp),
+        Err(VaultError::InvalidEnvelope)
+    ));
+    assert!(matches!(
+        store.store_data_atomic(&envelope3),
+        Err(VaultError::InvalidEnvelope)
+    ));
+    assert_eq!(fs::read(&backup).expect("backup"), b"tampered backup");
+
+    // Namespace mismatch is validated per artifact before mutation.
+    let cross = vault
+        .seal_data(KeyNamespace::Matrix, 2, b"cross")
+        .expect("cross");
+    let cross_bytes = cross.to_bytes().expect("cross bytes");
+    fs::write(&current, &cross_bytes).expect("cross current");
+    assert!(matches!(
+        store.load_data(KeyNamespace::Totp),
+        Err(VaultError::NamespaceMismatch)
+    ));
+    assert!(matches!(
+        store.store_data_atomic(&envelope3),
+        Err(VaultError::NamespaceMismatch)
+    ));
+    assert_eq!(fs::read(&current).expect("current"), cross_bytes);
+}
+
+#[test]
+fn store_wrapped_key_atomic_rejects_rollback_and_tamper_without_mutation() {
+    let dir = TestDir::new("wrapped-fail-closed");
+    let store = VaultStore::open(&dir.path).expect("open");
+    let vault = PassphraseVault::create(&passphrase()).expect("vault");
+    let wrapped1 = vault.wrapped().clone();
+    let wrapped2 = vault.rewrap(&other_passphrase(), 2).expect("rewrap2");
+    let wrapped3 = {
+        let third = SecretString::from("third synthetic passphrase");
+        PassphraseVault::unlock(&other_passphrase(), &wrapped2)
+            .expect("unlock")
+            .rewrap(&third, 3)
+            .expect("rewrap3")
+    };
+    store
+        .store_wrapped_key_atomic(&wrapped1)
+        .expect("store key1");
+    store
+        .store_wrapped_key_atomic(&wrapped2)
+        .expect("store key2");
+
+    let current = store.current_path_for_test("vault-key");
+    let backup = store.backup_path_for_test("vault-key");
+    let marker = store.marker_path_for_test("vault-key");
+    let gen1_bytes = wrapped1.to_bytes().expect("gen1 bytes");
+    let gen2_bytes = fs::read(&current).expect("read gen2");
+    let marker_bytes = fs::read(&marker).expect("read marker");
+
+    // Rolled-back wrapped key must fail closed without replacing the artifact.
+    fs::write(&current, &gen1_bytes).expect("restore-old current");
+    assert!(matches!(
+        store.load_wrapped_key(),
+        Err(VaultError::RollbackDetected)
+    ));
+    assert!(matches!(
+        store.store_wrapped_key_atomic(&wrapped3),
+        Err(VaultError::RollbackDetected)
+    ));
+    assert_eq!(fs::read(&current).expect("current"), gen1_bytes);
+    assert_eq!(fs::read(&marker).expect("marker"), marker_bytes);
+    assert!(!backup.exists());
+    assert!(matches!(
+        store.load_wrapped_key(),
+        Err(VaultError::RollbackDetected)
+    ));
+
+    // Tampered current fails parsing before mutation.
+    fs::write(&current, &gen2_bytes).expect("restore gen2");
+    assert!(store.load_wrapped_key().is_ok());
+    fs::write(&current, b"tampered wrapped").expect("tamper current");
+    assert!(matches!(
+        store.load_wrapped_key(),
+        Err(VaultError::InvalidEnvelope)
+    ));
+    assert!(matches!(
+        store.store_wrapped_key_atomic(&wrapped3),
+        Err(VaultError::InvalidEnvelope)
+    ));
+    assert_eq!(fs::read(&current).expect("current"), b"tampered wrapped");
+    assert_eq!(fs::read(&marker).expect("marker"), marker_bytes);
+    assert!(!backup.exists());
+
+    // A leftover backup must fail closed and must not be deleted by a commit.
+    fs::write(&current, &gen2_bytes).expect("restore gen2");
+    fs::write(&backup, &gen1_bytes).expect("plant backup");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&backup, fs::Permissions::from_mode(0o600))
+            .expect("planted backup mode");
+    }
+    assert!(matches!(
+        store.load_wrapped_key(),
+        Err(VaultError::StoreInconsistent)
+    ));
+    assert!(matches!(
+        store.store_wrapped_key_atomic(&wrapped3),
+        Err(VaultError::StoreInconsistent)
+    ));
+    assert_eq!(fs::read(&backup).expect("backup"), gen1_bytes);
+    assert_eq!(fs::read(&current).expect("current"), gen2_bytes);
+    assert_eq!(fs::read(&marker).expect("marker"), marker_bytes);
+    assert!(matches!(
+        store.load_wrapped_key(),
+        Err(VaultError::StoreInconsistent)
+    ));
+}
+
+#[test]
 fn rollback_data_generation_restores_previous_or_removes_first() {
     let dir = TestDir::new("rollback-data");
     let store = VaultStore::open(&dir.path).expect("open");
@@ -645,6 +825,7 @@ fn atomic_store_wrapped_key_and_rollback() {
     let old_envelope = vault.wrapped().to_bytes().expect("old envelope bytes");
     let backup_path = store.backup_path_for_test("vault-key");
     fs::write(&backup_path, &old_envelope).expect("plant old backup");
+    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&backup_path, fs::Permissions::from_mode(0o600))

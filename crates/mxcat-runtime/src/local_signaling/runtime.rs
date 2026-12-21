@@ -1137,17 +1137,27 @@ async fn start_mdns_advertiser(
     interface: &str,
     interface_ipv4: Ipv4Addr,
     port: u16,
+    cancel: &CancellationToken,
 ) -> Result<mxcat_local::mdns::MdnsAdvertiser, EngineError> {
     use mxcat_local::mdns::{MdnsAdvertiser, MdnsError};
     let port = ProtoPort::new(port).map_err(|error| EngineError::Protocol(error.to_string()))?;
     let mut delay = Duration::from_millis(100);
     let mut last = None;
     for attempt in 0..3 {
-        match MdnsAdvertiser::start_with_ipv4(interface, interface_ipv4, port) {
+        if cancel.is_cancelled() {
+            return Err(map_mdns_error(MdnsError::Cancelled));
+        }
+        match MdnsAdvertiser::start_with_ipv4_async(interface, interface_ipv4, port, cancel).await {
             Ok(advertiser) => return Ok(advertiser),
             Err(error @ MdnsError::Unavailable(_)) if attempt < 2 => {
                 last = Some(error);
-                tokio::time::sleep(delay).await;
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {
+                        return Err(map_mdns_error(MdnsError::Cancelled));
+                    }
+                    () = tokio::time::sleep(delay) => {}
+                }
                 delay = (delay * 2).min(Duration::from_millis(400));
             }
             Err(error) => return Err(map_mdns_error(error)),
@@ -1841,7 +1851,9 @@ async fn run_listener_job(
                 ));
             }
         };
-        match start_mdns_advertiser(interface.as_str(), bound_ipv4, local_addr.port()).await {
+        match start_mdns_advertiser(interface.as_str(), bound_ipv4, local_addr.port(), &cancel)
+            .await
+        {
             Ok(advertiser) => Some(advertiser),
             Err(error) => {
                 listener.shutdown().await;

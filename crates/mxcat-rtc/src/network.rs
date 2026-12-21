@@ -29,7 +29,10 @@ pub const LOCAL_POLICY_UNSUPPORTED: &str = "LOCAL_POLICY_UNSUPPORTED";
 pub const LOCAL_POLICY_VIOLATION: &str = "LOCAL_POLICY_VIOLATION";
 
 fn is_uri_token_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.' | b'_')
+    // RFC 3986 schemes allow ALPHA / DIGIT / "+" / "-" / ".". Underscore is
+    // not a scheme character, so a scheme-like token after `_` (for example
+    // `prefix_turn:user:pass@host` in a diagnostic) must still be scanned.
+    byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.')
 }
 
 /// Redact URI userinfo anywhere in a diagnostic string.

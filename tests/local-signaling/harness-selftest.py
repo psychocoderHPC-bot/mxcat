@@ -316,14 +316,22 @@ sys.exit(10)
         bad = write_executable(
             tmp / "mxcat-bad",
             """#!/usr/bin/env python3
+import json
 import sys
 
 args = sys.argv[1:]
 if "--help" in args:
     print("listen connect")
     sys.exit(0)
-print("noise on stdout")
-print("invalid signaling option", file=sys.stderr)
+event = {
+    "schema": 1,
+    "event": "error",
+    "code": "INVALID_ARGUMENT",
+    "message": "invalid signaling option",
+    "recovery": "Use direct or mdns",
+    "exit_status": 2,
+}
+print(json.dumps(event), file=sys.stderr)
 sys.exit(2)
 """,
         )
@@ -353,8 +361,13 @@ sys.exit(2)
             bad_report = json.loads(bad_out.read_text(encoding="utf-8"))
             if bad_report.get("status") != "FAIL":
                 errors.append("feature-off permissive fake report was not FAIL")
-            failures = json.dumps(bad_report.get("results", []))
-            if "LOCAL_SIGNALING_UNSUPPORTED" not in failures:
+            failures = [
+                str(item)
+                for result in bad_report.get("results", [])
+                if isinstance(result, dict)
+                for item in result.get("failures", [])
+            ]
+            if not any("LOCAL_SIGNALING_UNSUPPORTED" in item for item in failures):
                 errors.append("feature-off regression report did not record missing exact error code")
     return errors
 
@@ -451,8 +464,11 @@ json.dump({"available": False, "reason": "no eligible interface"}, open(out, "w"
 print("SKIP: mDNS preflight: no eligible interface")
 """,
             )
-            status, reason, _ = run_matrix.run_mdns(binary, None, unavailable_dir, False, argparse.Namespace())
-            if status != "SKIP" or "no eligible interface" not in reason:
+            unavailable_bin = fake_mdns_binary(tmp / "mxcat-mdns-unavailable")
+            status, reason, _ = run_matrix.run_mdns(
+                unavailable_bin, None, unavailable_dir, True, argparse.Namespace()
+            )
+            if status != "SKIP" or "mDNS socket/interface unavailable" not in reason or "no eligible interface" not in reason:
                 errors.append(f"mdns valid unavailable returned {status}, {reason!r}")
 
             missing_selected_dir = tmp / "missing-selected"
@@ -635,7 +651,7 @@ def test_a1_alias_skip() -> list[str]:
 import json
 import sys
 out = sys.argv[sys.argv.index("--out") + 1]
-json.dump({"case": "A1", "status": "SKIP", "reason": "loopback alias unavailable: 127.0.0.2"}, open(out, "w"))
+json.dump({"case": "A1", "status": "SKIP", "reason": "loopback alias unavailable: 127.0.0.2", "python": "3", "platform": "p"}, open(out, "w"))
 print("SKIP: A1 loopback alias unavailable: 127.0.0.2")
 sys.exit(77)
 """,
@@ -650,6 +666,61 @@ sys.exit(77)
             run_matrix.A1_SCRIPT = real_a1
         if status != "SKIP" or "loopback alias unavailable" not in reason:
             errors.append(f"run_a1 did not propagate SKIP: {status}, {reason!r}, {evidence!r}")
+
+        def check_a1_case(name: str, body: str, expected_status: str) -> None:
+            fake = write_executable(tmp / f"a1_{name}.py", "#!/usr/bin/env python3\n" + body)
+            case_tmp = tmp / f"a1_{name}"
+            case_tmp.mkdir()
+            try:
+                run_matrix.A1_SCRIPT = fake
+                got_status, got_reason, _ = run_matrix.run_a1(
+                    None, None, case_tmp, False, argparse.Namespace()
+                )
+            finally:
+                run_matrix.A1_SCRIPT = real_a1
+            if got_status != expected_status:
+                errors.append(f"run_a1 {name} returned {got_status}, expected {expected_status}: {got_reason!r}")
+
+        check_a1_case(
+            "exit0_no_json",
+            "import sys\nsys.exit(0)\n",
+            "FAIL",
+        )
+        check_a1_case(
+            "exit0_skip_status",
+            """import json
+import sys
+out = sys.argv[sys.argv.index("--out") + 1]
+json.dump({"case": "A1", "status": "SKIP", "reason": "x", "python": "3", "platform": "p"}, open(out, "w"))
+sys.exit(0)
+""",
+            "FAIL",
+        )
+        check_a1_case(
+            "exit0_missing_metadata",
+            """import json
+import sys
+out = sys.argv[sys.argv.index("--out") + 1]
+json.dump({"case": "A1", "status": "PASS", "evidence": ["ok"]}, open(out, "w"))
+sys.exit(0)
+""",
+            "FAIL",
+        )
+        check_a1_case(
+            "exit77_no_json",
+            "import sys\nsys.exit(77)\n",
+            "FAIL",
+        )
+        check_a1_case(
+            "exit0_valid_pass",
+            """import json
+import sys
+out = sys.argv[sys.argv.index("--out") + 1]
+json.dump({"case": "A1", "status": "PASS", "evidence": ["listener=127.0.0.1:1"], "python": "3", "platform": "p"}, open(out, "w"))
+sys.exit(0)
+""",
+            "PASS",
+        )
     return errors
 
 
