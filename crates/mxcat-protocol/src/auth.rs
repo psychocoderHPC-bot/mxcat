@@ -317,7 +317,8 @@ impl AuthMessage {
                 challenge.validate()?;
             }
         }
-        let bytes = serde_json::to_vec(self).map_err(|_| ProtocolError::EncodingFailed)?;
+        let bytes =
+            Zeroizing::new(serde_json::to_vec(self).map_err(|_| ProtocolError::EncodingFailed)?);
         validate_auth_control_len(bytes.len())
     }
 

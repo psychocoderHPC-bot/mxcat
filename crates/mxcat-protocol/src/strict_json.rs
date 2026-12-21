@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+use zeroize::Zeroizing;
 
 use crate::ProtocolError;
 
@@ -47,7 +48,8 @@ impl<'de> Visitor<'de> for NoDuplicateVisitor {
         Ok(NoDuplicate)
     }
 
-    fn visit_string<E>(self, _value: String) -> Result<Self::Value, E> {
+    fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+        let _value = Zeroizing::new(value);
         Ok(NoDuplicate)
     }
 

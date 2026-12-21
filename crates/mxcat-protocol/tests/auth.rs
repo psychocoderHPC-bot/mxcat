@@ -300,3 +300,21 @@ fn totp_code_zeroizes_and_deserializes_through_visitor() {
         );
     }
 }
+
+#[test]
+fn auth_response_escaped_code_decodes_after_strict_duplicate_scan() {
+    let escaped = format!(
+        r#"{{"v":1,"type":"AUTH_RESPONSE","session":"{}","challenge":"{}","code":"\u0031\u0032\u0033\u0034\u0035\u0036"}}"#,
+        session(),
+        challenge()
+    );
+    for decoded in [
+        AuthMessage::from_json_bytes(escaped.as_bytes()).expect("bytes decode"),
+        AuthMessage::from_json_str(&escaped).expect("str decode"),
+    ] {
+        let AuthMessage::AuthResponse { code, .. } = decoded else {
+            panic!("expected AUTH_RESPONSE");
+        };
+        assert_eq!(code.expose(), "123456");
+    }
+}
