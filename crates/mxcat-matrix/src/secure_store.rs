@@ -936,6 +936,14 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    struct PanicKeyProvider;
+
+    impl KeyProvider for PanicKeyProvider {
+        fn derive_keys(&self, _salt: &[u8], _out: &mut [u8; 64]) -> Result<(), StoreError> {
+            panic!("key derivation must not run for oversized encrypted entries");
+        }
+    }
+
     #[test]
     fn rejects_oversized_entries_before_reading_or_authenticating() {
         let root = std::env::temp_dir().join(format!(
@@ -970,6 +978,8 @@ mod tests {
             file.set_len(MAX_ENVELOPE_BYTES as u64 + 1).unwrap();
         }
         assert_eq!(store.load("oversized-file"), Err(StoreError::Corrupt));
+        let spy_store = EncryptedFileStore::open(&root, PanicKeyProvider).unwrap();
+        assert_eq!(spy_store.load("oversized-file"), Err(StoreError::Corrupt));
         let _ = fs::remove_dir_all(&root);
     }
 
