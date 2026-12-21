@@ -705,6 +705,112 @@ async fn cancellation_wakes_idle_forwarder_and_closes_socket() {
     assert!(trailing.is_empty());
 }
 
+async fn spawn_blocked_graceful_fin_ack() -> (SingleForwarder, tokio::io::ReadHalf<DuplexStream>) {
+    let config = StreamConfig {
+        initial_receive_window: 16,
+        ..StreamConfig::default()
+    };
+    let (mut fwd, client_io) = spawn_single_with_duplex(config, 1024, 1).await;
+    let (mut client_read, mut client_write) = tokio::io::split(client_io);
+    client_write
+        .shutdown()
+        .await
+        .expect("shutdown client write half");
+    assert_eq!(recv_frame(&mut fwd.peer_rx).await, Frame::Fin);
+    fwd.peer_tx
+        .send(Frame::FinAck)
+        .await
+        .expect("ack local FIN");
+    fwd.peer_tx
+        .send(Frame::Data(vec![0x42]))
+        .await
+        .expect("send inbound DATA");
+    let mut byte = [0u8; 1];
+    client_read
+        .read_exact(&mut byte)
+        .await
+        .expect("read inbound DATA");
+    assert_eq!(byte, [0x42]);
+    wait_queued_frames(&fwd.peer_rx, 1, "window update fills outbound").await;
+    fwd.peer_tx.send(Frame::Fin).await.expect("send remote FIN");
+    let mut eof = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(2), client_read.read(&mut eof))
+        .await
+        .expect("client EOF timed out")
+        .expect("read client EOF");
+    assert_eq!(read, 0);
+    (fwd, client_read)
+}
+
+#[tokio::test]
+async fn graceful_teardown_flush_is_bounded_when_outbound_full() {
+    let (mut fwd, _client_read) = spawn_blocked_graceful_fin_ack().await;
+    let result = tokio::time::timeout(Duration::from_secs(1), fwd.handle)
+        .await
+        .expect("graceful teardown flush hung on full outbound")
+        .expect("forwarder task panicked");
+    assert!(
+        matches!(result, Err(ForwardError::TransportClosed)),
+        "unexpected forwarder result: {result:?}"
+    );
+    assert_eq!(
+        recv_frame(&mut fwd.peer_rx).await,
+        Frame::WindowUpdate { increment: 1 }
+    );
+    assert!(
+        fwd.peer_rx.recv().await.is_none(),
+        "FIN_ACK must not be reported as sent after bounded teardown failure"
+    );
+}
+
+#[tokio::test]
+async fn graceful_teardown_cancel_dropping_fin_ack_returns_cancelled() {
+    let (fwd, _client_read) = spawn_blocked_graceful_fin_ack().await;
+    let SingleForwarder {
+        peer_tx: _peer_tx,
+        mut peer_rx,
+        cancel,
+        handle,
+    } = fwd;
+    cancel.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(1), handle)
+        .await
+        .expect("cancelled graceful teardown timed out")
+        .expect("forwarder task panicked");
+    assert!(
+        matches!(result, Err(ForwardError::Cancelled)),
+        "unexpected forwarder result: {result:?}"
+    );
+    assert_eq!(
+        recv_frame(&mut peer_rx).await,
+        Frame::WindowUpdate { increment: 1 }
+    );
+    assert!(
+        peer_rx.recv().await.is_none(),
+        "FIN_ACK must not be emitted after cancellation"
+    );
+}
+
+#[tokio::test]
+async fn graceful_teardown_channel_close_dropping_fin_ack_returns_transport_closed() {
+    let (fwd, _client_read) = spawn_blocked_graceful_fin_ack().await;
+    let SingleForwarder {
+        peer_tx: _peer_tx,
+        peer_rx,
+        cancel: _cancel,
+        handle,
+    } = fwd;
+    drop(peer_rx);
+    let result = tokio::time::timeout(Duration::from_secs(1), handle)
+        .await
+        .expect("closed graceful teardown timed out")
+        .expect("forwarder task panicked");
+    assert!(
+        matches!(result, Err(ForwardError::TransportClosed)),
+        "unexpected forwarder result: {result:?}"
+    );
+}
+
 #[tokio::test]
 async fn closing_transport_ends_forwarder() {
     {
