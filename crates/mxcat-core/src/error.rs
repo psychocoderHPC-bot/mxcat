@@ -218,7 +218,7 @@ impl ErrorCode {
                 retryable: false,
             },
             Self::AuthUnsupported => RecoveryAction {
-                action: "Use the supported `device-v1` method; reserved TOTP options do not work in v1.",
+                action: "Use the supported `device-v1` method; for TOTP, rebuild with the `totp-v1` Cargo feature.",
                 retryable: false,
             },
             Self::LocalPolicyUnsupported => RecoveryAction {

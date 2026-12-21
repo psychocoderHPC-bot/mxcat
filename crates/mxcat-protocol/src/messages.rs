@@ -1308,10 +1308,11 @@ impl IceBatchState {
         if !matches!(message.kind, MessageKind::Ice | MessageKind::IceDone) {
             return Err(ProtocolError::WrongMessageKind);
         }
-        if message.session.as_ref() != Some(&self.session)
-            || message.attempt.as_ref() != Some(&self.attempt)
-        {
+        if message.session.as_ref() != Some(&self.session) {
             return Err(ProtocolError::FieldMismatch("session"));
+        }
+        if message.attempt.as_ref() != Some(&self.attempt) {
+            return Err(ProtocolError::FieldMismatch("attempt"));
         }
         let generation = message
             .ice_generation

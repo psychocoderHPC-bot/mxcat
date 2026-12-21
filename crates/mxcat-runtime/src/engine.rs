@@ -170,7 +170,7 @@ pub enum EngineError {
     /// Authorization denied.
     #[error("authorization denied: {0}")]
     AuthDenied(String),
-    /// Authorization method unsupported in v1 (including reserved TOTP).
+    /// Authorization method unsupported by this build (including feature-off or reserved TOTP).
     #[error("authorization unsupported: {0}")]
     AuthUnsupported(String),
     /// Live Matrix backend is not attached or configured.
@@ -399,7 +399,7 @@ impl EngineError {
                 message,
                 ExitStatus::AuthorizationDenied,
                 false,
-                "Use the supported `device-v1` method; TOTP is not available in v1.",
+                "Use the supported `device-v1` method; TOTP requires a build with the `totp-v1` Cargo feature.",
             ),
             Self::BackendUnavailable(message) => ipc(
                 "MATRIX_BACKEND_UNAVAILABLE",

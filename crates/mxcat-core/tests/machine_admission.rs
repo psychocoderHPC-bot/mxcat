@@ -1393,7 +1393,11 @@ fn c05_pending_authorizer_premature_stream_cancel_late_and_stale() {
         AuthorizerDecision::Pending(late_handle.clone()),
     );
     let late_grant = fake.complete(&late_handle, ms(1_000));
-    assert!(matches!(late_grant, Admission::Granted(_)));
+    let late_capability = match &late_grant {
+        Admission::Granted(capability) => capability.clone(),
+        other => panic!("expected late grant, got {other:?}"),
+    };
+    assert!(late_capability.is_live());
     let late_success = decide(
         &mut machine,
         tick(6_000),
@@ -1413,6 +1417,12 @@ fn c05_pending_authorizer_premature_stream_cancel_late_and_stale() {
         Some(CloseReason::AuthorizationTimeout)
     );
     assert_eq!(machine.available_slots(&service), Some(1));
+    assert!(!late_capability.is_live());
+    assert!(
+        late_capability
+            .permit_stream(&late_session, generation)
+            .is_err()
+    );
 }
 
 #[test]
