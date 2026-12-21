@@ -1093,6 +1093,13 @@ mod backend {
                 .remote
                 .lock()
                 .expect("remote description mutex poisoned");
+            // Shutdown sets `closed` before releasing the in-progress
+            // reservation on failure. Recheck under the remote mutex so an
+            // accept that passed the early closed check cannot install a new
+            // reservation after the session already turned terminal.
+            if self.closed.load(Ordering::Acquire) {
+                return Err(RtcError::Closed);
+            }
             if remote_state.installed || remote_state.expected_fingerprint.is_some() {
                 return Err(RtcError::UnsolicitedReoffer);
             }
@@ -1791,23 +1798,25 @@ mod backend {
             }
         }
 
-        /// Fail closed after a listener answer/local-description setup error
-        /// once the stack has already installed the remote description.
+        /// Fail closed after a remote-description or listener answer/local
+        /// description setup error once the stack call started.
         ///
-        /// The pinned stack's SDP rollback resets the signaling state but does
-        /// not undo the ICE/DTLS transports started by the initial
-        /// `set_remote_description`, so retry is not safe. Shutdown clears
-        /// queued early candidates and makes the session terminally Failed.
+        /// The pinned stack can fail after partially applying the description
+        /// and starting media/transports; its SDP rollback does not undo that
+        /// state, so retry is not safe. Transition to terminal shutdown (which
+        /// publishes `closed` before clearing anything) before releasing the
+        /// in-progress fingerprint reservation so a concurrent accept cannot
+        /// slip into the gap. Shutdown also clears queued early candidates.
         async fn fail_remote_description_setup(
             self: &Arc<Self>,
             expected_fingerprint: &DtlsFingerprint,
             error: RtcError,
         ) -> RtcError {
-            self.abort_remote_description(expected_fingerprint);
             tracing::error!(
                 "remote description setup failed after stack install; failing closed: {error}"
             );
             let _ = self.shutdown_with_state(RtcConnectionState::Failed).await;
+            self.abort_remote_description(expected_fingerprint);
             error
         }
     }
@@ -2323,8 +2332,14 @@ mod backend {
             // "no expected remote DTLS fingerprint installed".
             self.inner.begin_remote_description(expected_fingerprint)?;
             if let Err(err) = pc.set_remote_description(description).await {
-                self.inner.abort_remote_description(expected_fingerprint);
-                return Err(RtcError::InvalidSdp(err.to_string()));
+                // The stack can fail after partially applying the description
+                // and starting media/candidate processing, so the session must
+                // fail closed instead of releasing the reservation for retry.
+                let err = RtcError::InvalidSdp(err.to_string());
+                return Err(self
+                    .inner
+                    .fail_remote_description_setup(expected_fingerprint, err)
+                    .await);
             }
             // Prepare the listener answer and local description before marking
             // the remote description installed. A failure here leaves the
@@ -3637,6 +3652,145 @@ mod backend {
                     .await,
                 Err(RtcError::Closed)
             ));
+            assert!(matches!(
+                listener.inner.begin_remote_description(&offer.fingerprint),
+                Err(RtcError::Closed)
+            ));
+            let _ = listener.close().await;
+            let _ = connector.close().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn remote_description_stack_failure_after_partial_apply_fails_closed() {
+            let connector = host_only_session(750, SessionRole::Connector).await;
+            let listener = host_only_session(750, SessionRole::Listener).await;
+            let offer = connector.create_offer().await.expect("offer");
+            let mut stripped = String::new();
+            let mut removed = 0usize;
+            for line in offer.sdp.split_inclusive('\n') {
+                if line.trim_start().starts_with("a=mid:") {
+                    removed += 1;
+                    continue;
+                }
+                stripped.push_str(line);
+            }
+            assert!(removed > 0, "offer SDP has no a=mid line: {}", offer.sdp);
+            let remote = RemoteDescription {
+                version: offer.version,
+                generation: offer.generation,
+                sdp_type: offer.sdp_type,
+                sdp: stripped,
+            };
+            let candidate = CandidateInit {
+                candidate: "candidate:1 1 udp 2122260223 127.0.0.1 5000 typ host".to_owned(),
+                ..Default::default()
+            };
+            assert_eq!(
+                listener
+                    .add_remote_candidate(&RemoteCandidate {
+                        version: SIGNAL_VERSION,
+                        generation: listener.generation(),
+                        candidate,
+                    })
+                    .await
+                    .expect("early candidate"),
+                CandidateOutcome::Queued
+            );
+            let error = listener
+                .accept_remote_description(&remote, &offer.fingerprint)
+                .await
+                .expect_err("stack must reject offer without mid");
+            assert!(matches!(error, RtcError::InvalidSdp(_)), "{error:?}");
+            assert_eq!(listener.connection_state(), RtcConnectionState::Failed);
+            assert!(listener.inner.closed.load(Ordering::Acquire));
+            {
+                let remote_state = listener
+                    .inner
+                    .remote
+                    .lock()
+                    .expect("remote description mutex poisoned");
+                assert!(remote_state.expected_fingerprint.is_none());
+                assert!(
+                    remote_state.early_candidates.is_empty(),
+                    "terminal shutdown must clear queued early candidates"
+                );
+                assert!(!remote_state.installed);
+            }
+            let retry = listener
+                .accept_remote_description(&remote, &offer.fingerprint)
+                .await;
+            assert!(matches!(retry, Err(RtcError::Closed)), "{retry:?}");
+            let _ = listener.close().await;
+            let _ = connector.close().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn remote_description_pre_apply_validation_errors_remain_retryable() {
+            let connector = host_only_session(751, SessionRole::Connector).await;
+            let listener = host_only_session(751, SessionRole::Listener).await;
+            let offer = connector.create_offer().await.expect("offer");
+            let malformed = RemoteDescription {
+                version: offer.version,
+                generation: offer.generation,
+                sdp_type: offer.sdp_type,
+                sdp: "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n".to_owned(),
+            };
+            let invalid = listener
+                .accept_remote_description(&malformed, &offer.fingerprint)
+                .await
+                .expect_err("missing ICE credentials must fail before stack apply");
+            assert!(matches!(invalid, RtcError::InvalidSdp(_)), "{invalid:?}");
+            assert_ne!(listener.connection_state(), RtcConnectionState::Failed);
+            assert!(!listener.inner.closed.load(Ordering::Acquire));
+            assert!(
+                listener
+                    .inner
+                    .remote
+                    .lock()
+                    .expect("remote description mutex poisoned")
+                    .expected_fingerprint
+                    .is_none()
+            );
+
+            let mut parts: Vec<String> = offer
+                .fingerprint
+                .value
+                .split(':')
+                .map(str::to_owned)
+                .collect();
+            let first = u8::from_str_radix(&parts[0], 16).expect("hex fingerprint byte");
+            parts[0] = format!("{:02X}", first ^ 0xFF);
+            let wrong = DtlsFingerprint::new("sha-256", parts.join(":")).expect("wrong fp");
+            let remote = RemoteDescription {
+                version: offer.version,
+                generation: offer.generation,
+                sdp_type: offer.sdp_type,
+                sdp: offer.sdp.clone(),
+            };
+            let mismatch = listener.accept_remote_description(&remote, &wrong).await;
+            assert!(
+                matches!(mismatch, Err(RtcError::FingerprintMismatch)),
+                "{mismatch:?}"
+            );
+            assert_ne!(listener.connection_state(), RtcConnectionState::Failed);
+            assert!(!listener.inner.closed.load(Ordering::Acquire));
+            assert!(
+                listener
+                    .inner
+                    .remote
+                    .lock()
+                    .expect("remote description mutex poisoned")
+                    .expected_fingerprint
+                    .is_none()
+            );
+
+            let answer = listener
+                .accept_remote_description(&remote, &offer.fingerprint)
+                .await
+                .expect("valid retry after pre-apply validation failures")
+                .expect("listener answer");
+            assert_eq!(answer.sdp_type, SdpType::Answer);
+            assert!(!listener.inner.closed.load(Ordering::Acquire));
             let _ = listener.close().await;
             let _ = connector.close().await;
         }
