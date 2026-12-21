@@ -745,6 +745,62 @@ fn verify_cli_pty_interactive_prompt_confirm_false_submits_mismatch() {
 }
 
 #[test]
+fn verify_cli_pty_signal_during_pending_sas_prompt_exits_130_and_restores_echo() {
+    let env = TestEnv::new();
+    let rt = build_rt();
+    let (socket, state, server) =
+        spawn_fake_verify_server_with_mode(&rt, &env, "default", VerifyMode::InteractivePrompt);
+    let session = PtySession::spawn(
+        &env,
+        &["--json", "verify", "--device", "ELEMENT_DEVICE"],
+        &[],
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            session.output_text().contains("Matches the other device?")
+        }),
+        "SAS prompt was not rendered on the controlling terminal: {}",
+        session.output_text()
+    );
+    assert!(
+        session.wait_echo(false, Duration::from_secs(5)),
+        "SAS prompt did not disable terminal echo; output: {}",
+        session.output_text()
+    );
+    assert_json_lines_hide_sas_symbols(&session.output_text());
+    session.send_signal("INT");
+    let result = session.finish(Duration::from_secs(5));
+    assert_eq!(result.status, Some(130), "output: {}", result.output);
+    assert!(
+        result.echo_enabled_after,
+        "terminal echo was not restored after SAS prompt cancellation; output: {}",
+        result.output
+    );
+    assert!(
+        result.output.contains("INTERRUPTED"),
+        "missing INTERRUPTED error: {}",
+        result.output
+    );
+    assert_json_lines_hide_sas_symbols(&result.output);
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            state.lock().unwrap().cancels >= 1
+        }),
+        "verification was not cancelled after SAS prompt interruption"
+    );
+    let guard = state.lock().unwrap();
+    assert_eq!(guard.responds, 0, "signal must not submit a confirmation");
+    assert!(
+        guard.confirmations.is_empty(),
+        "unexpected confirmations: {:?}",
+        guard.confirmations
+    );
+    drop(guard);
+    server.abort();
+    let _ = std::fs::remove_file(socket);
+}
+
+#[test]
 fn verify_cli_without_controlling_tty_requires_interactive_confirmation() {
     let env = TestEnv::new();
     let rt = build_rt();
