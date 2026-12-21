@@ -14,9 +14,9 @@ use std::time::Duration;
 
 use mxcat_protocol::codec::{CloseCode, Frame};
 use mxcat_tcp::{
-    ConnectorListener, ConnectorOptions, ConnectorSession, INITIAL_RECEIVE_WINDOW, InterfaceLookup,
-    ListenerSession, MemoryTransport, SessionConfig, SessionError, SessionExpiry,
-    SessionStopReason, StreamConfig, StreamTransport, TcpErrorCode, TransportError,
+    BoxFuture, ConnectorListener, ConnectorOptions, ConnectorSession, INITIAL_RECEIVE_WINDOW,
+    InterfaceLookup, ListenerSession, MemoryTransport, SessionConfig, SessionError, SessionExpiry,
+    SessionStopReason, StreamChannel, StreamConfig, StreamTransport, TcpErrorCode, TransportError,
     parse_bind_endpoint, prepare_bind, stream_label,
 };
 use session_common::{
@@ -25,6 +25,7 @@ use session_common::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
 
 fn fast_config() -> SessionConfig {
     SessionConfig {
@@ -615,6 +616,47 @@ async fn listener_queue_budget_refuses_third_stream_with_code_3() {
         .expect("target task panicked");
 }
 
+#[test]
+fn session_config_rejects_queue_limits_with_data_capacity_below_initial_window() {
+    let window = INITIAL_RECEIVE_WINDOW as usize;
+    let base = SessionConfig {
+        stream: StreamConfig {
+            control_reserve: 0,
+            ..StreamConfig::default()
+        },
+        ..SessionConfig::default()
+    };
+
+    let mut short_session = base.clone();
+    short_session.stream.session_queue_limit = window - 1;
+    assert!(matches!(
+        short_session.validate(),
+        Err(SessionError::InvalidConfig(_))
+    ));
+    let mut boundary_session = base.clone();
+    boundary_session.stream.session_queue_limit = window;
+    boundary_session.validate().expect("session boundary valid");
+
+    let mut short_daemon = base.clone();
+    short_daemon.stream.daemon_queue_limit = window - 1;
+    assert!(matches!(
+        short_daemon.validate(),
+        Err(SessionError::InvalidConfig(_))
+    ));
+    let mut boundary_daemon = base.clone();
+    boundary_daemon.stream.daemon_queue_limit = window;
+    boundary_daemon.validate().expect("daemon boundary valid");
+
+    let mut reserved = base;
+    reserved.stream.control_reserve = 1;
+    reserved.stream.session_queue_limit = window;
+    reserved.stream.daemon_queue_limit = window;
+    assert!(matches!(
+        reserved.validate(),
+        Err(SessionError::InvalidConfig(_))
+    ));
+}
+
 #[tokio::test]
 async fn session_config_rejects_stream_queue_limit_below_initial_receive_window() {
     let mut config = fast_config();
@@ -667,6 +709,146 @@ async fn session_config_rejects_stream_queue_limit_below_initial_receive_window(
     .err()
     .expect("connector must reject undersized stream queue limit");
     assert!(matches!(error, SessionError::InvalidConfig(_)));
+
+    let (_, listener_transport) = MemoryTransport::pair();
+    let listener_transport = Arc::new(listener_transport);
+    let (_, _, generation) = authorized_session(60, 1);
+    let (listener_auth, _, _) = authorized_session(61, 1);
+    let pin = pin_literal_target(target_addr, generation, Duration::from_secs(5));
+    let mut short_session = fast_config();
+    short_session.stream = StreamConfig {
+        control_reserve: 0,
+        session_queue_limit: INITIAL_RECEIVE_WINDOW as usize - 1,
+        ..StreamConfig::default()
+    };
+    let error = ListenerSession::new(
+        Arc::clone(&listener_transport) as Arc<dyn StreamTransport>,
+        listener_auth,
+        generation,
+        loopback_bind(42017),
+        pin,
+        "127.0.0.1".parse().expect("loopback IP"),
+        short_session,
+    )
+    .err()
+    .expect("listener must reject undersized session queue limit");
+    assert!(matches!(error, SessionError::InvalidConfig(_)));
+
+    let (connector_transport, _listener_transport) = MemoryTransport::pair();
+    let connector_transport = Arc::new(connector_transport);
+    let (connector_auth, _, generation) = authorized_session(62, 1);
+    let local_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind connector listener");
+    let mut short_daemon = fast_config();
+    short_daemon.stream = StreamConfig {
+        control_reserve: 0,
+        daemon_queue_limit: INITIAL_RECEIVE_WINDOW as usize - 1,
+        ..StreamConfig::default()
+    };
+    let error = ConnectorSession::new(
+        Arc::clone(&connector_transport) as Arc<dyn StreamTransport>,
+        ConnectorListener::from_tokio(local_listener, loopback_bind(42018)),
+        connector_auth,
+        generation,
+        ConnectorOptions::new(short_daemon),
+    )
+    .err()
+    .expect("connector must reject undersized daemon queue limit");
+    assert!(matches!(error, SessionError::InvalidConfig(_)));
+}
+
+struct GatedOpenTransport {
+    inner: Arc<MemoryTransport>,
+    open_entered: Notify,
+    open_release: Notify,
+}
+
+impl GatedOpenTransport {
+    fn new(inner: Arc<MemoryTransport>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            open_entered: Notify::new(),
+            open_release: Notify::new(),
+        })
+    }
+}
+
+impl StreamTransport for GatedOpenTransport {
+    fn open_stream<'a>(&'a self, id: u64) -> BoxFuture<'a, Result<StreamChannel, TransportError>> {
+        Box::pin(async move {
+            self.open_entered.notify_one();
+            self.open_release.notified().await;
+            self.inner.open_stream(id).await
+        })
+    }
+
+    fn accept_stream<'a>(&'a self) -> BoxFuture<'a, Result<Option<StreamChannel>, TransportError>> {
+        Box::pin(async move { self.inner.accept_stream().await })
+    }
+
+    fn close<'a>(&'a self) -> BoxFuture<'a, ()> {
+        // Keep the peer endpoint observable until the test inspects the
+        // handshake channel; cancellation still stops the accept loop.
+        Box::pin(async move {})
+    }
+}
+
+#[tokio::test]
+async fn connector_handshake_expiry_stops_before_sending_open() {
+    let (connector_transport, peer_transport) = MemoryTransport::pair();
+    let connector_transport = Arc::new(connector_transport);
+    let peer_transport = Arc::new(peer_transport);
+    let gated = GatedOpenTransport::new(connector_transport);
+    let (connector_auth, _, generation) = authorized_session(63, 1);
+    let expiry = ToggleExpiry::new();
+    let lookup = Arc::new(TestLookup::loopback());
+    let local_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind connector listener");
+    let mut config = fast_config();
+    config.monitor_interval = Duration::from_secs(5);
+    config.open_deadline = Duration::from_secs(5);
+    let connector = ConnectorSession::new(
+        Arc::clone(&gated) as Arc<dyn StreamTransport>,
+        ConnectorListener::from_tokio(local_listener, loopback_bind(42019)),
+        connector_auth,
+        generation,
+        ConnectorOptions::new(config)
+            .with_interface_lookup(Arc::clone(&lookup) as Arc<dyn InterfaceLookup>)
+            .with_expiry_guard(Arc::clone(&expiry) as Arc<dyn SessionExpiry>),
+    )
+    .expect("connector session");
+    let local_addr = connector.local_addr();
+    let _app = connect_local(local_addr).await;
+
+    tokio::time::timeout(Duration::from_secs(2), gated.open_entered.notified())
+        .await
+        .expect("open_stream entry timed out");
+    expiry.expire();
+    gated.open_release.notify_one();
+
+    let mut channel = tokio::time::timeout(Duration::from_secs(2), peer_transport.accept_stream())
+        .await
+        .expect("peer accept timeout")
+        .expect("peer accept error")
+        .expect("peer channel missing");
+    let frame = tokio::time::timeout(Duration::from_secs(2), channel.recv())
+        .await
+        .expect("peer recv timeout");
+    assert!(
+        matches!(frame, Ok(None) | Err(TransportError::Closed)),
+        "connector sent a handshake frame after expiry: {frame:?}"
+    );
+    let reason = tokio::time::timeout(Duration::from_secs(2), connector.wait_stopped())
+        .await
+        .expect("connector stop timeout");
+    assert_eq!(reason, SessionStopReason::SessionLost);
+    connector.shutdown().await;
+    assert_eq!(connector.active_streams(), 0);
+    assert_eq!(connector.session_reserved_bytes(), 0);
+    assert_eq!(connector.daemon_reserved_bytes(), 0);
+    assert_eq!(connector.tracked_tasks(), 0);
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
