@@ -399,7 +399,7 @@ impl EngineError {
                 message,
                 ExitStatus::AuthorizationDenied,
                 false,
-                "Use the supported `device-v1` method; TOTP requires a build with the `totp-v1` Cargo feature.",
+                "Rebuild mxcat with the `totp-v1` Cargo feature for TOTP, or use Matrix signaling; local signaling only supports `local-mtls-v1` and never weakens required TOTP.",
             ),
             Self::BackendUnavailable(message) => ipc(
                 "MATRIX_BACKEND_UNAVAILABLE",
