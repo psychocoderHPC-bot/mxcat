@@ -1771,7 +1771,7 @@ fn wrong_and_failed_rotate_confirm_preserve_old_generation() {
                     &started.enrollment_id,
                     &started.nonce,
                     4,
-                    &SecretText::new(wrong_new),
+                    &SecretText::new(wrong_new.clone()),
                     now + 60,
                     0,
                 )
