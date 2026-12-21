@@ -1618,8 +1618,33 @@ impl RestoredState {
 /// plaintext fallback.
 pub trait SecretKeyProvider: Send + Sync {
     /// Derive 64 bytes of key material (encryption key + MAC key) for a
-    /// 16-byte salt.
+    /// 16-byte salt using the provider's current defaults.
     fn derive_keys(&self, salt: &[u8; 16], out: &mut [u8; 64]) -> Result<(), StoreError>;
+
+    /// PBKDF2 iteration count recorded in newly written envelopes, or `None`
+    /// for providers whose derivation is not parameterized by iterations.
+    fn kdf_iterations(&self) -> Option<u32> {
+        None
+    }
+
+    /// Derive keys for an envelope carrying an optional recorded iteration
+    /// count. `None` denotes a legacy envelope and uses provider defaults.
+    fn derive_keys_with_iterations(
+        &self,
+        salt: &[u8; 16],
+        iterations: Option<u32>,
+        out: &mut [u8; 64],
+    ) -> Result<(), StoreError> {
+        if let Some(iterations) = iterations
+            && let Some(current) = self.kdf_iterations()
+            && current != iterations
+        {
+            return Err(StoreError::KeyProviderUnavailable(
+                "key provider cannot derive with the recorded iteration count".into(),
+            ));
+        }
+        self.derive_keys(salt, out)
+    }
 
     /// Install a passphrase into a deferred provider. Static providers return
     /// an error; callers must not fall back to plaintext.
@@ -1663,6 +1688,20 @@ impl PassphraseKeyProvider {
 impl SecretKeyProvider for PassphraseKeyProvider {
     fn derive_keys(&self, salt: &[u8; 16], out: &mut [u8; 64]) -> Result<(), StoreError> {
         MatrixKeyProvider::derive_keys(&self.inner, salt, out)
+            .map_err(|err| StoreError::KeyProviderUnavailable(err.to_string()))
+    }
+
+    fn kdf_iterations(&self) -> Option<u32> {
+        MatrixKeyProvider::kdf_iterations(&self.inner)
+    }
+
+    fn derive_keys_with_iterations(
+        &self,
+        salt: &[u8; 16],
+        iterations: Option<u32>,
+        out: &mut [u8; 64],
+    ) -> Result<(), StoreError> {
+        MatrixKeyProvider::derive_keys_with_iterations(&self.inner, salt, iterations, out)
             .map_err(|err| StoreError::KeyProviderUnavailable(err.to_string()))
     }
 }
@@ -1729,6 +1768,27 @@ impl SecretKeyProvider for UnlockablePassphraseKeyProvider {
             .map_err(|err| StoreError::KeyProviderUnavailable(err.to_string()))
     }
 
+    fn kdf_iterations(&self) -> Option<u32> {
+        let guard = self.inner.read().expect("passphrase provider lock");
+        guard.as_ref().and_then(MatrixKeyProvider::kdf_iterations)
+    }
+
+    fn derive_keys_with_iterations(
+        &self,
+        salt: &[u8; 16],
+        iterations: Option<u32>,
+        out: &mut [u8; 64],
+    ) -> Result<(), StoreError> {
+        let guard = self.inner.read().expect("passphrase provider lock");
+        let Some(inner) = guard.as_ref() else {
+            return Err(StoreError::KeyProviderUnavailable(
+                "profile store is locked; passphrase required".into(),
+            ));
+        };
+        MatrixKeyProvider::derive_keys_with_iterations(inner, salt, iterations, out)
+            .map_err(|err| StoreError::KeyProviderUnavailable(err.to_string()))
+    }
+
     fn unlock(&self, passphrase: &str) -> Result<(), StoreError> {
         let provider = self.build(passphrase)?;
         let mut guard = self.inner.write().expect("passphrase provider lock");
@@ -1763,6 +1823,22 @@ impl MatrixKeyProvider for KeyBridge {
         let salt: &[u8; 16] = salt.try_into().map_err(|_| MatrixStoreError::Corrupt)?;
         self.0
             .derive_keys(salt, out)
+            .map_err(|err| MatrixStoreError::Unavailable(err.to_string()))
+    }
+
+    fn kdf_iterations(&self) -> Option<u32> {
+        self.0.kdf_iterations()
+    }
+
+    fn derive_keys_with_iterations(
+        &self,
+        salt: &[u8],
+        iterations: Option<u32>,
+        out: &mut [u8; 64],
+    ) -> Result<(), MatrixStoreError> {
+        let salt: &[u8; 16] = salt.try_into().map_err(|_| MatrixStoreError::Corrupt)?;
+        self.0
+            .derive_keys_with_iterations(salt, iterations, out)
             .map_err(|err| MatrixStoreError::Unavailable(err.to_string()))
     }
 }
