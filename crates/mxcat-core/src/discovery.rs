@@ -13,6 +13,7 @@
 //! file I/O is used here.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use crate::error::{CoreError, CoreResult};
 use crate::machine::Tick;
@@ -181,13 +182,31 @@ pub enum DiscoveryResolution {
     },
 }
 
+/// Offer book key that redacts the bound peer key fingerprint from `Debug`.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct OfferKey {
+    service: ServiceName,
+    device: DeviceId,
+    key_fingerprint: String,
+}
+
+impl fmt::Debug for OfferKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OfferKey")
+            .field("service", &self.service)
+            .field("device", &self.device)
+            .field("key_fingerprint", &"<redacted>")
+            .finish()
+    }
+}
+
 /// Bounded offer book for one discovery window.
 ///
 /// Offers are keyed by service, device and bound peer key fingerprint so
 /// distinct verified peers sharing a device identifier remain separate owners.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DiscoveryOffers {
-    entries: BTreeMap<(ServiceName, DeviceId, String), DiscoveryOffer>,
+    entries: BTreeMap<OfferKey, DiscoveryOffer>,
 }
 
 impl DiscoveryOffers {
@@ -217,11 +236,11 @@ impl DiscoveryOffers {
         if offer.validate().is_err() {
             return false;
         }
-        let key = (
-            offer.service.clone(),
-            offer.device_id().clone(),
-            offer.peer().key_fingerprint().to_owned(),
-        );
+        let key = OfferKey {
+            service: offer.service.clone(),
+            device: offer.device_id().clone(),
+            key_fingerprint: offer.peer().key_fingerprint().to_owned(),
+        };
         if let Some(existing) = self.entries.get_mut(&key) {
             if offer.generation > existing.generation {
                 *existing = offer;
@@ -240,8 +259,7 @@ impl DiscoveryOffers {
     /// Drop all offers from a revoked device.
     pub fn remove_device(&mut self, device: &DeviceId) -> usize {
         let before = self.entries.len();
-        self.entries
-            .retain(|(_, key_device, _), _| key_device != device);
+        self.entries.retain(|key, _| &key.device != device);
         before - self.entries.len()
     }
 
@@ -250,7 +268,7 @@ impl DiscoveryOffers {
         let matching: Vec<&DiscoveryOffer> = self
             .entries
             .iter()
-            .filter(|((entry_service, _, _), _)| entry_service == service)
+            .filter(|(key, _)| &key.service == service)
             .map(|(_, offer)| offer)
             .filter(|offer| pinned.is_none_or(|device| offer.device_id() == device))
             .collect();
@@ -271,7 +289,7 @@ impl DiscoveryOffers {
     pub fn for_service(&self, service: &ServiceName) -> Vec<DiscoveryOffer> {
         self.entries
             .iter()
-            .filter(|((entry_service, _, _), _)| entry_service == service)
+            .filter(|(key, _)| &key.service == service)
             .map(|(_, offer)| offer.clone())
             .collect()
     }
