@@ -932,15 +932,9 @@ fn validate_common_time(
 
 fn validate_service(service: Option<&str>, kind: ProtocolKind) -> Result<(), RejectReason> {
     match service {
-        Some(value) => {
-            if value.is_empty()
-                || value.len() > 255
-                || value.chars().any(|c| c.is_whitespace() || c.is_control())
-            {
-                return Err(RejectReason::InvalidService);
-            }
-            Ok(())
-        }
+        Some(value) => mxcat_protocol::ServiceName::new(value)
+            .map(|_| ())
+            .map_err(|_| RejectReason::InvalidService),
         None if kind == ProtocolKind::Discover => Ok(()),
         None => Err(RejectReason::InvalidService),
     }
@@ -948,9 +942,7 @@ fn validate_service(service: Option<&str>, kind: ProtocolKind) -> Result<(), Rej
 
 fn validate_optional_correlation(value: Option<&String>) -> Result<(), RejectReason> {
     if let Some(text) = value
-        && (text.is_empty()
-            || text.len() > 128
-            || text.chars().any(|c| c.is_control() || c.is_whitespace()))
+        && !is_lowercase_hex_32(text)
     {
         return Err(RejectReason::MalformedPayload);
     }
@@ -1258,6 +1250,17 @@ mod tests {
         MessageId::random(source).unwrap()
     }
 
+    fn protocol_envelope(kind: ProtocolKind, service: Option<&str>) -> ProtocolEnvelope {
+        ProtocolEnvelope::new(
+            kind,
+            MessageId::parse("0123456789abcdef0123456789abcdef").unwrap(),
+            DeviceId::parse("PEER1").unwrap(),
+            service.map(ToOwned::to_owned),
+            1_000,
+            30_000,
+        )
+    }
+
     #[test]
     fn sends_only_explicit_approved_recipient_and_handles_failed_recipient() {
         let (user, local, peer, _peer2) = ids();
@@ -1500,6 +1503,144 @@ mod tests {
             service.receive_protocol(&directory, future, 10_000),
             Err(RejectReason::FutureEvent)
         );
+    }
+
+    #[test]
+    fn protocol_freshness_allows_clock_skew_at_boundary_and_saturates() {
+        let peer = DeviceId::parse("PEER1").unwrap();
+        let envelope = protocol_envelope(ProtocolKind::Discover, Some("foo"));
+        let deadline = envelope.sent_ms + envelope.ttl_ms + MAX_CLOCK_SKEW_MS;
+        assert!(encode_protocol_payload(&envelope, &peer, deadline).is_ok());
+        assert_eq!(
+            encode_protocol_payload(&envelope, &peer, deadline + 1),
+            Err(RejectReason::ExpiredEvent)
+        );
+        let payload = encode_protocol_payload(&envelope, &peer, envelope.sent_ms).unwrap();
+        assert!(decode_protocol_payload(&payload, &peer, deadline).is_ok());
+        assert_eq!(
+            decode_protocol_payload(&payload, &peer, deadline + 1),
+            Err(RejectReason::ExpiredEvent)
+        );
+
+        let mut future = protocol_envelope(ProtocolKind::Discover, Some("foo"));
+        future.sent_ms = 50_000;
+        assert!(encode_protocol_payload(&future, &peer, 40_000).is_ok());
+        assert_eq!(
+            encode_protocol_payload(&future, &peer, 39_999),
+            Err(RejectReason::FutureEvent)
+        );
+
+        let mut maxed = envelope;
+        maxed.sent_ms = u64::MAX - 100;
+        assert!(encode_protocol_payload(&maxed, &peer, u64::MAX).is_ok());
+    }
+
+    #[test]
+    fn protocol_service_validation_matches_v1_grammar_and_reserved_totp() {
+        let peer = DeviceId::parse("PEER1").unwrap();
+        for valid in ["a", "Z", "0", "A1", "a.b_c-9", "foo", &"a".repeat(63)] {
+            let envelope = protocol_envelope(ProtocolKind::Grant, Some(valid));
+            assert!(
+                encode_protocol_payload(&envelope, &peer, 1_000).is_ok(),
+                "{valid:?}"
+            );
+        }
+        let too_long = "a".repeat(64);
+        let invalid = [
+            "",
+            ".foo",
+            "-foo",
+            "_foo",
+            "foo bar",
+            "foo\n",
+            "foo/bar",
+            "foo@bar",
+            "foo:bar",
+            "föö",
+            "2fa",
+            "totp-v1",
+            "--2fa",
+            "--2fa-stdin",
+            too_long.as_str(),
+        ];
+        for value in invalid {
+            let envelope = protocol_envelope(ProtocolKind::Grant, Some(value));
+            assert_eq!(
+                encode_protocol_payload(&envelope, &peer, 1_000),
+                Err(RejectReason::InvalidService),
+                "{value:?}"
+            );
+            let bytes = envelope_bytes(&envelope).unwrap();
+            assert_eq!(
+                decode_protocol_payload(&bytes, &peer, 1_000),
+                Err(RejectReason::InvalidService),
+                "{value:?}"
+            );
+        }
+        assert!(
+            encode_protocol_payload(
+                &protocol_envelope(ProtocolKind::Discover, None),
+                &peer,
+                1_000
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            encode_protocol_payload(&protocol_envelope(ProtocolKind::Grant, None), &peer, 1_000),
+            Err(RejectReason::InvalidService)
+        );
+    }
+
+    #[test]
+    fn protocol_correlation_fields_require_32_lowercase_hex() {
+        let peer = DeviceId::parse("PEER1").unwrap();
+        let valid = "0123456789abcdef0123456789abcdef";
+        let fields = ["request_id", "instance", "attempt", "session"];
+        let set = |envelope: &mut ProtocolEnvelope, field: &str, value: String| match field {
+            "request_id" => envelope.request_id = Some(value),
+            "instance" => envelope.instance = Some(value),
+            "attempt" => envelope.attempt = Some(value),
+            "session" => envelope.session = Some(value),
+            _ => unreachable!(),
+        };
+        for field in fields {
+            let mut accepted = protocol_envelope(ProtocolKind::Grant, Some("foo"));
+            set(&mut accepted, field, valid.to_owned());
+            let bytes = encode_protocol_payload(&accepted, &peer, 1_000).unwrap();
+            assert_eq!(
+                decode_protocol_payload(&bytes, &peer, 1_000).unwrap(),
+                accepted
+            );
+        }
+
+        let short = "0".repeat(31);
+        let long = "0".repeat(33);
+        let bad_values = [
+            "",
+            "abcd",
+            short.as_str(),
+            long.as_str(),
+            "0123456789ABCDEF0123456789ABCDEF",
+            "0123456789abcdef0123456789abcdeg",
+            "01234567-89ab-cdef-0123-456789abcdef",
+        ];
+        for field in fields {
+            for bad in bad_values {
+                let mut envelope = protocol_envelope(ProtocolKind::Grant, Some("foo"));
+                set(&mut envelope, field, bad.to_owned());
+                assert_eq!(
+                    encode_protocol_payload(&envelope, &peer, 1_000),
+                    Err(RejectReason::MalformedPayload),
+                    "{field}={bad:?}"
+                );
+                let bytes = envelope_bytes(&envelope).unwrap();
+                assert_eq!(
+                    decode_protocol_payload(&bytes, &peer, 1_000),
+                    Err(RejectReason::MalformedPayload),
+                    "{field}={bad:?}"
+                );
+            }
+        }
     }
 
     fn proto_id(byte: u8) -> mxcat_protocol::MessageId {
