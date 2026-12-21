@@ -20,7 +20,6 @@ use crate::error::{CoreError, CoreResult};
 use crate::local::IdentityDir;
 use crate::model::{
     DurationMs, IcePolicy, InterfaceName, IpFamily, SourcePrefix, StunPolicy, TurnMode,
-    validate_application_addr,
 };
 
 /// ALPN protocol identifier for the authenticated direct signaling stream.
@@ -56,7 +55,10 @@ pub const MAX_CONCURRENT_LOCAL_PROBES: usize = 8;
 /// Maximum trusted local offers retained for one discovery window.
 pub const MAX_LOCAL_DISCOVERY_OFFERS: usize = 64;
 /// Maximum concurrent pending local handshakes.
-pub const MAX_PENDING_LOCAL_HANDSHAKES: usize = 8;
+///
+/// Matches `mxcat_protocol::MAX_PENDING_SIGNAL_HANDSHAKES` and the local
+/// transport defaults documented in `docs/local-signaling.md`.
+pub const MAX_PENDING_LOCAL_HANDSHAKES: usize = 16;
 /// Size of fresh local listener/request identifiers in bytes.
 pub const LOCAL_ID_BYTES: usize = 16;
 /// Size of fresh local listener/request identifiers in lowercase hex.
@@ -168,6 +170,48 @@ impl MatrixSpec {
     }
 }
 
+/// Normalize an IPv4-mapped IPv6 address and validate the local signaling
+/// endpoint policy.
+///
+/// Loopback, RFC 1918 IPv4, IPv6 unique-local and link-local unicast addresses
+/// are permitted. Unspecified, broadcast, multicast and global unicast
+/// addresses are rejected.
+pub fn validate_signal_addr(ip: IpAddr) -> CoreResult<IpAddr> {
+    let normalized = match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    };
+    let permitted = match normalized {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            !v4.is_unspecified()
+                && !v4.is_broadcast()
+                && !v4.is_multicast()
+                && (v4.is_loopback()
+                    || octets[0] == 10
+                    || (octets[0] == 172 && (16..=31).contains(&octets[1]))
+                    || (octets[0] == 192 && octets[1] == 168)
+                    || v4.is_link_local())
+        }
+        IpAddr::V6(v6) => {
+            let first = v6.segments()[0];
+            !v6.is_unspecified()
+                && !v6.is_multicast()
+                && (v6.is_loopback() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80)
+        }
+    };
+    if permitted {
+        Ok(normalized)
+    } else {
+        Err(CoreError::invalid_spec(
+            "local signaling address must be loopback, RFC 1918 IPv4, IPv6 unique-local or link-local unicast",
+        ))
+    }
+}
+
 fn parse_numeric_socket_addr(input: &str, what: &str) -> CoreResult<SocketAddr> {
     if input.is_empty() || !input.is_ascii() {
         return Err(CoreError::invalid_spec(format!(
@@ -233,9 +277,9 @@ fn parse_numeric_socket_addr(input: &str, what: &str) -> CoreResult<SocketAddr> 
     let port: u16 = port_text.parse().map_err(|_| {
         CoreError::invalid_spec(format!("{what} port must be in the range 0 to 65535"))
     })?;
-    let ip = validate_application_addr(ip).map_err(|_| {
+    let ip = validate_signal_addr(ip).map_err(|_| {
         CoreError::invalid_spec(format!(
-            "{what} must be a loopback, RFC 1918 IPv4 or IPv6 unique-local address"
+            "{what} must be a loopback, RFC 1918 IPv4, IPv6 unique-local or link-local unicast address"
         ))
     })?;
     Ok(SocketAddr::new(ip, port))
@@ -243,8 +287,8 @@ fn parse_numeric_socket_addr(input: &str, what: &str) -> CoreResult<SocketAddr> 
 
 /// Validated direct listener signaling bind endpoint.
 ///
-/// Only numeric loopback or permitted private addresses are accepted.
-/// Wildcards, broadcast, multicast, link-local and public addresses are
+/// Only numeric loopback, private or link-local unicast addresses are
+/// accepted. Wildcards, broadcast, multicast and public addresses are
 /// rejected. Port zero requires the explicit test-harness constructor.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SignalBind {
@@ -281,9 +325,9 @@ impl SignalBind {
     }
 
     fn from_socket_addr_internal(addr: SocketAddr, allow_zero: bool) -> CoreResult<Self> {
-        let ip = validate_application_addr(addr.ip()).map_err(|_| {
+        let ip = validate_signal_addr(addr.ip()).map_err(|_| {
             CoreError::invalid_spec(
-                "signal bind must be a loopback, RFC 1918 IPv4 or IPv6 unique-local address",
+                "signal bind must be a loopback, RFC 1918 IPv4, IPv6 unique-local or link-local unicast address",
             )
         })?;
         let addr = SocketAddr::new(ip, addr.port());
@@ -300,8 +344,10 @@ impl SignalBind {
 
     /// Revalidate the bind endpoint and port policy.
     pub fn validate(&self) -> CoreResult<()> {
-        let ip = validate_application_addr(self.addr.ip()).map_err(|_| {
-            CoreError::invalid_spec("signal bind must be loopback or a permitted private address")
+        let ip = validate_signal_addr(self.addr.ip()).map_err(|_| {
+            CoreError::invalid_spec(
+                "signal bind must be loopback or a permitted private/link-local address",
+            )
         })?;
         if ip != self.addr.ip() {
             return Err(CoreError::invalid_spec(
@@ -345,8 +391,9 @@ impl fmt::Display for SignalBind {
 
 /// Validated direct connector or discover peer signaling endpoint.
 ///
-/// The peer must be a numeric unicast address with a nonzero port. Public,
-/// wildcard, broadcast, multicast and DNS endpoints are rejected. A peer
+/// The peer must be a numeric loopback, private or link-local unicast address
+/// with a nonzero port. Public, wildcard, broadcast, multicast and DNS
+/// endpoints are rejected. A peer
 /// endpoint is signaling metadata and is never an application destination.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PeerEndpoint {
@@ -367,9 +414,9 @@ impl PeerEndpoint {
                 "peer endpoint port must be nonzero",
             ));
         }
-        let ip = validate_application_addr(addr.ip()).map_err(|_| {
+        let ip = validate_signal_addr(addr.ip()).map_err(|_| {
             CoreError::invalid_spec(
-                "peer endpoint must be loopback, RFC 1918 IPv4 or IPv6 unique-local unicast",
+                "peer endpoint must be loopback, RFC 1918 IPv4, IPv6 unique-local or link-local unicast",
             )
         })?;
         Ok(Self {
@@ -384,8 +431,10 @@ impl PeerEndpoint {
                 "peer endpoint port must be nonzero",
             ));
         }
-        let ip = validate_application_addr(self.addr.ip()).map_err(|_| {
-            CoreError::invalid_spec("peer endpoint must be a permitted private or loopback address")
+        let ip = validate_signal_addr(self.addr.ip()).map_err(|_| {
+            CoreError::invalid_spec(
+                "peer endpoint must be a permitted private, link-local or loopback address",
+            )
         })?;
         if ip != self.addr.ip() {
             return Err(CoreError::invalid_spec(

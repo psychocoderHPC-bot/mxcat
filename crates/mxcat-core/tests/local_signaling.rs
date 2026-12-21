@@ -12,15 +12,16 @@ use mxcat_core::local::{
     LocalSessionContext, Principal, PrincipalKind, UntrustedEndpoint, VerifiedCertificate,
     verify_local_certificate,
 };
+use mxcat_core::model::validate_application_addr;
 use mxcat_core::model::{
     DeviceId, DurationMs, Generation, IcePolicy, IpFamily, Mode, Port, RequestId, ServiceName,
     SessionId, StunPolicy, TurnMode, VerifiedPeer, VerifiedSessionContext,
 };
 use mxcat_core::signaling::{
     DEFAULT_LOCAL_STARTUP_TIMEOUT, DirectSpec, LOCAL_RETRY_BACKOFF_MAX, LOCAL_RETRY_BACKOFF_MIN,
-    LOCAL_TLS_HANDSHAKE_TIMEOUT, MDNS_DEFAULT_SIGNAL_PORT, MDNS_SERVICE_TYPE, MDNS_TXT_VERSION,
-    MatrixSpec, MdnsSignalPort, MdnsSpec, PeerEndpoint, SIGNALING_ALPN, SignalBind, SignalingMode,
-    SignalingRole, SignalingSpec,
+    LOCAL_TLS_HANDSHAKE_TIMEOUT, MAX_PENDING_LOCAL_HANDSHAKES, MDNS_DEFAULT_SIGNAL_PORT,
+    MDNS_SERVICE_TYPE, MDNS_TXT_VERSION, MatrixSpec, MdnsSignalPort, MdnsSpec, PeerEndpoint,
+    SIGNALING_ALPN, SignalBind, SignalingMode, SignalingRole, SignalingSpec, validate_signal_addr,
 };
 use mxcat_core::{CoreError, ErrorCode};
 
@@ -136,6 +137,68 @@ fn matrix_is_default_and_local_modes_are_explicit() {
         Err(error) if error.code() == ErrorCode::InvalidSpec
     ));
     assert!(MatrixSpec::new().validate().is_ok());
+}
+
+#[test]
+fn local_signal_endpoints_accept_loopback_private_ula_and_link_local() {
+    for good in [
+        "127.0.0.1:19000",
+        "10.77.0.1:19000",
+        "172.16.5.4:19000",
+        "192.168.1.9:19000",
+        "169.254.10.20:19000",
+        "[::1]:19000",
+        "[fd00::1]:19000",
+        "[fe80::1]:19000",
+    ] {
+        let bind = SignalBind::parse(good).expect(good);
+        assert!(bind.validate().is_ok(), "{good}");
+        let peer = PeerEndpoint::parse(good).expect(good);
+        assert!(peer.validate().is_ok(), "{good}");
+    }
+
+    for bad in [
+        "0.0.0.0:19000",
+        "255.255.255.255:19000",
+        "224.0.0.1:19000",
+        "8.8.8.8:19000",
+        "2001:db8::1:19000",
+        "[::]:19000",
+        "[ff02::1]:19000",
+        "[2001:db8::1]:19000",
+        "[::ffff:8.8.8.8]:19000",
+    ] {
+        assert!(SignalBind::parse(bad).is_err(), "{bad}");
+        assert!(PeerEndpoint::parse(bad).is_err(), "{bad}");
+    }
+
+    // IPv4-mapped IPv6 normalizes before policy checks.
+    let mapped_private = SignalBind::parse("[::ffff:10.1.2.3]:19000").expect("mapped private");
+    assert_eq!(mapped_private.ip().to_string(), "10.1.2.3");
+    let mapped_link_local =
+        PeerEndpoint::parse("[::ffff:169.254.3.4]:19000").expect("mapped link-local");
+    assert_eq!(mapped_link_local.ip().to_string(), "169.254.3.4");
+    assert!(matches!(
+        SignalBind::from_socket_addr("[::ffff:10.1.2.3]:19000".parse().unwrap()),
+        Ok(bind) if bind.ip().to_string() == "10.1.2.3"
+    ));
+    assert_eq!(
+        validate_signal_addr("fe80::1".parse().unwrap())
+            .expect("link-local")
+            .to_string(),
+        "fe80::1"
+    );
+
+    // Application target validation stays loopback/private/ULA only.
+    assert!(validate_application_addr("169.254.1.1".parse().unwrap()).is_err());
+    assert!(validate_application_addr("fe80::1".parse().unwrap()).is_err());
+    assert!(validate_application_addr("fd00::1".parse().unwrap()).is_ok());
+    assert!(validate_application_addr("192.168.1.1".parse().unwrap()).is_ok());
+}
+
+#[test]
+fn pending_local_handshake_cap_matches_local_signing_policy() {
+    assert_eq!(MAX_PENDING_LOCAL_HANDSHAKES, 16);
 }
 
 #[test]
