@@ -72,6 +72,7 @@ def main() -> int:
     check(checks, "leading_zero_vectors_present", len(leading_zero_codes) >= 2,
           "fixture includes preserved leading-zero vectors")
 
+    rejected_skew_deltas: list[int] = []
     for case in vectors["skew_cases"]:
         cid = case["id"]
         now_step = int(case["now_unix_secs"]) // 30
@@ -85,6 +86,14 @@ def main() -> int:
             check(checks, f"skew-code/{cid}",
                   totp_code(seed_ascii, int(case["code_time_unix_secs"])) == case["code"],
                   "skew fixture code matches oracle")
+        else:
+            delta = abs(code_step - now_step)
+            rejected_skew_deltas.append(delta)
+            check(checks, f"skew-boundary/{cid}", delta == 2,
+                  "rejected skew fixture exercises the two-step boundary")
+    check(checks, "skew-past-and-future-two-step-rejected",
+          sorted(rejected_skew_deltas) == [2, 2],
+          "fixture rejects both past and future two-step boundary cases")
 
     for index, bad_time in enumerate(vectors["invalid_wall_times"]):
         check(checks, f"invalid-wall-time/{index}",

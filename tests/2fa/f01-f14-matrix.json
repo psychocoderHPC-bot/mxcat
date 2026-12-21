@@ -254,7 +254,7 @@
         "totp-v1-leak-scan"
       ],
       "skip_rules": [
-        "SKIP positive interactive controlling-terminal path (requires a controlling TTY; not executed headlessly); FAIL with --require-cli when the CLI surface is required but absent or runtime/CLI tests are not reported executed"
+        "SKIP positive interactive controlling-terminal path (requires a controlling TTY; not executed headlessly) and runtime/CLI test evidence until reported by the caller; FAIL with --require-cli when the CLI surface is required but absent or incomplete"
       ]
     },
     {
