@@ -34,7 +34,7 @@ use hkdf::Hkdf;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::error::VaultError;
 
@@ -377,23 +377,23 @@ impl WrappedVaultKey {
         derive_wrapping_key(passphrase, &salt, self.kdf_params, &mut derived)?;
         let aad = wrap_aad(self.generation, self.kdf_params, &salt);
         let cipher = XChaCha20Poly1305::new(&AeadKey::from(*derived));
-        let mut plaintext = cipher
-            .decrypt(
-                &XNonce::from(nonce),
-                Payload {
-                    msg: &ciphertext,
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| VaultError::AuthenticationFailed)?;
+        let plaintext = Zeroizing::new(
+            cipher
+                .decrypt(
+                    &XNonce::from(nonce),
+                    Payload {
+                        msg: &ciphertext,
+                        aad: &aad,
+                    },
+                )
+                .map_err(|_| VaultError::AuthenticationFailed)?,
+        );
         if plaintext.len() != VAULT_KEY_LEN {
-            plaintext.zeroize();
             return Err(VaultError::AuthenticationFailed);
         }
-        let mut key_bytes = [0u8; VAULT_KEY_LEN];
+        let mut key_bytes = Zeroizing::new([0u8; VAULT_KEY_LEN]);
         key_bytes.copy_from_slice(&plaintext);
-        plaintext.zeroize();
-        Ok(VaultKey::from_bytes(key_bytes))
+        Ok(VaultKey::from_zeroizing(key_bytes))
     }
 
     fn validate_metadata(&self) -> Result<(), VaultError> {
@@ -471,17 +471,13 @@ impl VaultKey {
     ///
     /// Returns [`VaultError::Randomness`] if OS randomness fails.
     pub fn generate() -> Result<Self, VaultError> {
-        let mut key = [0u8; VAULT_KEY_LEN];
-        getrandom::fill(&mut key).map_err(|_| VaultError::Randomness)?;
-        Ok(Self {
-            key: Zeroizing::new(key),
-        })
+        let mut key = Zeroizing::new([0u8; VAULT_KEY_LEN]);
+        getrandom::fill(&mut key[..]).map_err(|_| VaultError::Randomness)?;
+        Ok(Self { key })
     }
 
-    pub(crate) fn from_bytes(bytes: [u8; VAULT_KEY_LEN]) -> Self {
-        Self {
-            key: Zeroizing::new(bytes),
-        }
+    pub(crate) fn from_zeroizing(key: Zeroizing<[u8; VAULT_KEY_LEN]>) -> Self {
+        Self { key }
     }
 
     pub(crate) fn as_bytes(&self) -> &[u8; VAULT_KEY_LEN] {
