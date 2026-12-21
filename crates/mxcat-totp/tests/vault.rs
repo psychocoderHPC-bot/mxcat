@@ -645,6 +645,7 @@ fn atomic_store_wrapped_key_and_rollback() {
     let old_envelope = vault.wrapped().to_bytes().expect("old envelope bytes");
     let backup_path = store.backup_path_for_test("vault-key");
     fs::write(&backup_path, &old_envelope).expect("plant old backup");
+    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&backup_path, fs::Permissions::from_mode(0o600))
