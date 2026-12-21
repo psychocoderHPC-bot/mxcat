@@ -238,6 +238,20 @@ impl Drop for EchoOffGuard {
     }
 }
 
+/// Disable terminal echo, then write and flush the prompt through an RAII guard.
+///
+/// Constructing the guard first ensures the prompt is entered after echo is
+/// disabled and that echo is restored if writing or flushing fails.
+fn write_prompt_with_echo_off<T>(tty: &mut T, prompt_text: &str) -> io::Result<EchoOffGuard>
+where
+    T: Write + AsFd,
+{
+    let guard = EchoOffGuard::new(tty.as_fd())?;
+    tty.write_all(prompt_text.as_bytes())?;
+    tty.flush()?;
+    Ok(guard)
+}
+
 enum WaitResult {
     Ready,
     Timeout,
@@ -345,16 +359,9 @@ pub fn prompt_totp_code_tty_blocking(
     if !tty.is_terminal() {
         return Ok(None);
     }
-    if tty.write_all(prompt_text.as_bytes()).is_err() || tty.flush().is_err() {
-        return Err(TotpInputError::Io);
-    }
-    let guard = match EchoOffGuard::new(tty.as_fd()) {
+    let guard = match write_prompt_with_echo_off(&mut tty, prompt_text) {
         Ok(guard) => guard,
-        Err(_) => {
-            let _ = tty.write_all(b"\n");
-            let _ = tty.flush();
-            return Err(TotpInputError::Io);
-        }
+        Err(_) => return Err(TotpInputError::Io),
     };
     let deadline = Instant::now() + timeout;
     let mut parser = TotpCodeParser::new();
@@ -510,6 +517,84 @@ mod tests {
 
     fn parse(raw: &[u8]) -> Result<String, TotpInputError> {
         parse_totp_input_bytes(raw).map(|secret| secret.expose().to_owned())
+    }
+
+    struct PromptWriteProbe {
+        inner: std::fs::File,
+        probe: std::fs::File,
+        echo_disabled_during_write: bool,
+        echo_disabled_during_flush: bool,
+        fail_write: bool,
+    }
+
+    impl Write for PromptWriteProbe {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let termios = tcgetattr(self.probe.as_fd()).map_err(io::Error::from)?;
+            assert!(
+                !termios.local_flags.contains(LocalFlags::ECHO),
+                "prompt write ran while terminal echo was enabled"
+            );
+            self.echo_disabled_during_write = true;
+            if self.fail_write {
+                return Err(io::Error::other("injected prompt write failure"));
+            }
+            self.inner.write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            let termios = tcgetattr(self.probe.as_fd()).map_err(io::Error::from)?;
+            assert!(
+                !termios.local_flags.contains(LocalFlags::ECHO),
+                "prompt flush ran while terminal echo was enabled"
+            );
+            self.echo_disabled_during_flush = true;
+            self.inner.flush()
+        }
+    }
+
+    impl AsFd for PromptWriteProbe {
+        fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+            self.inner.as_fd()
+        }
+    }
+
+    fn prompt_write_probe(fail_write: bool) -> (std::fs::File, PromptWriteProbe, Termios) {
+        let pty = nix::pty::openpty(None, None).expect("open pty");
+        let master = std::fs::File::from(pty.master);
+        let inner = std::fs::File::from(pty.slave);
+        let probe = inner.try_clone().expect("clone pty slave probe");
+        let original = tcgetattr(probe.as_fd()).expect("original termios");
+        let writer = PromptWriteProbe {
+            inner,
+            probe: probe.try_clone().expect("clone pty slave for writes"),
+            echo_disabled_during_write: false,
+            echo_disabled_during_flush: false,
+            fail_write,
+        };
+        (master, writer, original)
+    }
+
+    #[test]
+    fn prompt_write_and_flush_run_after_echo_disabled() {
+        let (_master, mut writer, original) = prompt_write_probe(false);
+        let guard =
+            write_prompt_with_echo_off(&mut writer, "Authenticator code: ").expect("prompt");
+        assert!(writer.echo_disabled_during_write);
+        assert!(writer.echo_disabled_during_flush);
+        let during = tcgetattr(writer.probe.as_fd()).expect("termios during prompt");
+        assert!(!during.local_flags.contains(LocalFlags::ECHO));
+        drop(guard);
+        let restored = tcgetattr(writer.probe.as_fd()).expect("termios restored");
+        assert_eq!(restored.local_flags, original.local_flags);
+    }
+
+    #[test]
+    fn prompt_write_failure_restores_echo() {
+        let (_master, mut writer, original) = prompt_write_probe(true);
+        assert!(write_prompt_with_echo_off(&mut writer, "Authenticator code: ").is_err());
+        let restored = tcgetattr(writer.probe.as_fd()).expect("termios restored");
+        assert!(restored.local_flags.contains(LocalFlags::ECHO));
+        assert_eq!(restored.local_flags, original.local_flags);
     }
 
     #[test]
