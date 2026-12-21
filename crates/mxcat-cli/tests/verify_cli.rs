@@ -97,6 +97,15 @@ fn sas_prompt_formatting_and_confirmation_decisions_are_fail_closed() {
     assert!(format_sas_prompt(&emojis[..6], &[1, 2, 3]).is_none());
     assert!(format_sas_prompt(&emojis, &[1, 2]).is_none());
 
+    let mut hostile = sample_emojis();
+    hostile[0].symbol = "\u{1b}[31mX".into();
+    hostile[1].description = "Cat\nInjected\u{7}".into();
+    let sanitized = format_sas_prompt(&hostile, &[1, 2, 3]).expect("sanitized prompt");
+    assert!(!sanitized.contains('\u{1b}'));
+    assert!(!sanitized.contains('\u{7}'));
+    assert!(sanitized.contains("\\x1b[31mX"));
+    assert!(sanitized.contains("Cat\\x0aInjected\\x07"));
+
     assert!(parse_confirmation_answer("y"));
     assert!(parse_confirmation_answer("Y\n"));
     assert!(parse_confirmation_answer("  yes  "));
