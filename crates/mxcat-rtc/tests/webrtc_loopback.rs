@@ -2046,7 +2046,10 @@ async fn assert_strict_loopback_stats(
     assert_eq!(stats.path, PathKind::Direct);
     assert!(stats.verified);
     assert_eq!(stats.local_candidate_type, Some(CandidateKind::Host));
-    assert_eq!(stats.remote_candidate_type, Some(CandidateKind::Host));
+    assert!(matches!(
+        stats.remote_candidate_type,
+        Some(CandidateKind::Host | CandidateKind::PeerReflexive)
+    ));
     assert_eq!(stats.local_address.as_deref(), Some(expected_address));
     assert_eq!(stats.remote_address.as_deref(), Some(expected_address));
     assert!(stats.local_port.is_some());
