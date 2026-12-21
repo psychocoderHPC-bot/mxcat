@@ -1999,6 +1999,73 @@ mod production {
         }
     }
 
+    async fn cleanup_pending_login(pending: ProductionPendingLogin) {
+        let ProductionPendingLogin {
+            sdk,
+            mut task,
+            cancel,
+            ..
+        } = pending;
+        cancel.cancel();
+        if tokio::time::timeout(Duration::from_millis(500), &mut task)
+            .await
+            .is_err()
+        {
+            task.abort();
+            let _ = task.await;
+        }
+        // A task that already completed authorization leaves an authenticated
+        // SDK session behind even though no runtime flow installed it. Revoke
+        // it before dropping the client; an unauthenticated client returns
+        // immediately without network I/O.
+        let _ = tokio::time::timeout(Duration::from_secs(2), sdk.logout()).await;
+    }
+
+    /// Fail-closed rollback for an install that started tearing down the
+    /// previous live session but did not publish its replacement because the
+    /// caller future was cancelled. Dropping the un-disarmed guard clears the
+    /// previous live session and advances the lifecycle epoch so no live
+    /// session is advertised without its sync owner.
+    struct InstallRollback<'a> {
+        inner: &'a ProductionInner,
+        expected_generation: Option<super::SessionGeneration>,
+        armed: bool,
+    }
+
+    impl<'a> InstallRollback<'a> {
+        fn new(
+            inner: &'a ProductionInner,
+            expected_generation: Option<super::SessionGeneration>,
+        ) -> Self {
+            Self {
+                inner,
+                expected_generation,
+                armed: true,
+            }
+        }
+
+        fn disarm(&mut self) {
+            self.armed = false;
+        }
+    }
+
+    impl Drop for InstallRollback<'_> {
+        fn drop(&mut self) {
+            if !self.armed {
+                return;
+            }
+            let mut slot = self.inner.live.lock().expect("live mutex poisoned");
+            let matches = slot.as_ref().is_some_and(|live| {
+                self.expected_generation
+                    .is_none_or(|expected| live.generation == expected)
+            });
+            if matches {
+                slot.take();
+                self.inner.lifecycle_epoch.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
     pub struct ProductionInner {
         live: StdMutex<Option<Arc<LiveShared>>>,
         approvals: Arc<StdMutex<ApprovalState>>,
@@ -2028,7 +2095,7 @@ mod production {
         #[cfg(test)]
         skip_next_install_refresh: AtomicBool,
         #[cfg(test)]
-        pending_login_logout_calls: AtomicU64,
+        pending_login_logout_calls: Arc<AtomicU64>,
     }
 
     /// Removes a verification flow from the production map even when the
@@ -2072,7 +2139,7 @@ mod production {
                 #[cfg(test)]
                 skip_next_install_refresh: AtomicBool::new(false),
                 #[cfg(test)]
-                pending_login_logout_calls: AtomicU64::new(0),
+                pending_login_logout_calls: Arc::new(AtomicU64::new(0)),
             }
         }
 
@@ -2165,33 +2232,29 @@ mod production {
         }
 
         async fn discard_pending_login(&self, pending: ProductionPendingLogin) {
-            let ProductionPendingLogin {
-                sdk, task, cancel, ..
-            } = pending;
-            cancel.cancel();
-            let mut task = task;
-            if tokio::time::timeout(Duration::from_millis(500), &mut task)
-                .await
-                .is_err()
-            {
-                task.abort();
-            }
-            // A task that already completed authorization leaves an
-            // authenticated SDK session behind even though no runtime flow
-            // installed it. Revoke it before dropping the client; an
-            // unauthenticated client returns immediately without network I/O.
             #[cfg(test)]
-            self.pending_login_logout_calls
-                .fetch_add(1, Ordering::SeqCst);
-            let _ = tokio::time::timeout(Duration::from_secs(2), sdk.logout()).await;
+            let logout_calls = self.pending_login_logout_calls.clone();
+            let cleanup = tokio::spawn(async move {
+                cleanup_pending_login(pending).await;
+                #[cfg(test)]
+                logout_calls.fetch_add(1, Ordering::SeqCst);
+            });
+            // Await the detached cleanup normally; dropping this caller future
+            // detaches the spawned task, so caller cancellation cannot suppress
+            // the task abort or authenticated SDK logout.
+            let _ = cleanup.await;
         }
 
         async fn cancel_pending_login(&self) {
-            let pending = self.pending_login.lock().await.take();
+            let (active, pending) = {
+                let mut active_guard = self.active_login_cancel.lock().await;
+                let mut pending_guard = self.pending_login.lock().await;
+                (active_guard.take(), pending_guard.take())
+            };
             // A poll that already took the pending flow out of the slot still
             // owns its cancel token here, so cancellation during rename or
             // install reaches it too.
-            if let Some(active) = self.active_login_cancel.lock().await.take() {
+            if let Some(active) = active {
                 active.cancel.cancel();
             }
             if let Some(pending) = pending {
@@ -2347,6 +2410,11 @@ mod production {
                 .expect("live mutex poisoned")
                 .as_ref()
                 .map(|current| current.generation);
+            // From the moment teardown of the previous sync owner starts,
+            // cancellation before publication must leave no published live
+            // session behind. The guard clears the previous live generation
+            // and advances the epoch fail-closed if this future is dropped.
+            let mut rollback = InstallRollback::new(self, previous_generation);
             self.stop_sync().await;
             self.cancel_verifications(None).await;
             let (tx, rx) = mpsc::channel(64);
@@ -2386,6 +2454,7 @@ mod production {
             self.lifecycle_epoch.fetch_add(1, Ordering::SeqCst);
             *inbound_rx_guard = Some(rx);
             *sync_task_guard = Some(handle);
+            rollback.disarm();
             let stale_verifications = previous_generation
                 .map(|generation| self.take_verifications(Some(generation)))
                 .unwrap_or_default();
@@ -2559,9 +2628,10 @@ mod production {
                         // interval is only the daemon/IPC poll cadence.
                         let interval_ms = 5_000;
                         let active_cancel = cancel.clone();
+                        let mut active_guard = self.active_login_cancel.lock().await;
                         let old_pending = {
                             let mut guard = self.pending_login.lock().await;
-                            guard.replace(ProductionPendingLogin {
+                            let old = guard.replace(ProductionPendingLogin {
                                 sdk,
                                 expected_user: user_id,
                                 expected_device,
@@ -2571,11 +2641,13 @@ mod production {
                                 cancel,
                                 expires_at_ms: request.now_ms.saturating_add(expires_in_ms),
                                 homeserver: homeserver.clone(),
-                            })
+                            });
+                            *active_guard = Some(ActiveLogin {
+                                cancel: active_cancel,
+                            });
+                            old
                         };
-                        *self.active_login_cancel.lock().await = Some(ActiveLogin {
-                            cancel: active_cancel,
-                        });
+                        drop(active_guard);
                         if let Some(old) = old_pending {
                             self.discard_pending_login(old).await;
                         }
@@ -2637,9 +2709,10 @@ mod production {
                         });
                         let sdk = Arc::new(sdk);
                         let active_cancel = cancel.clone();
+                        let mut active_guard = self.active_login_cancel.lock().await;
                         let old_pending = {
                             let mut guard = self.pending_login.lock().await;
-                            guard.replace(ProductionPendingLogin {
+                            let old = guard.replace(ProductionPendingLogin {
                                 sdk,
                                 expected_user: user_id,
                                 expected_device: None,
@@ -2651,11 +2724,13 @@ mod production {
                                     .now_ms
                                     .saturating_add(BROWSER_PKCE_EXPIRY_MS),
                                 homeserver: homeserver.clone(),
-                            })
+                            });
+                            *active_guard = Some(ActiveLogin {
+                                cancel: active_cancel,
+                            });
+                            old
                         };
-                        *self.active_login_cancel.lock().await = Some(ActiveLogin {
-                            cancel: active_cancel,
-                        });
+                        drop(active_guard);
                         if let Some(old) = old_pending {
                             self.discard_pending_login(old).await;
                         }
@@ -2683,10 +2758,11 @@ mod production {
             Box::pin(async move {
                 let _login_op = self.login_op_lock.lock().await;
                 let outcome = self.poll_login_locked(now_ms).await;
+                let pending_finished = self.pending_login.lock().await.is_none();
                 if !matches!(
                     outcome,
                     Ok(LoginPollOutcome::Pending | LoginPollOutcome::SlowDown)
-                ) && self.pending_login.lock().await.is_none()
+                ) && pending_finished
                 {
                     self.active_login_cancel.lock().await.take();
                 }
@@ -4125,17 +4201,7 @@ mod production {
             {
                 pending.cancel.cancel();
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    handle.spawn(async move {
-                        let ProductionPendingLogin { sdk, task, .. } = pending;
-                        let mut task = task;
-                        if tokio::time::timeout(Duration::from_millis(500), &mut task)
-                            .await
-                            .is_err()
-                        {
-                            task.abort();
-                        }
-                        let _ = tokio::time::timeout(Duration::from_secs(2), sdk.logout()).await;
-                    });
+                    handle.spawn(cleanup_pending_login(pending));
                 } else {
                     pending.task.abort();
                 }
@@ -5404,7 +5470,7 @@ mod production {
         }
 
         #[tokio::test]
-        async fn install_cancellation_before_publication_keeps_old_live_session() {
+        async fn install_cancellation_before_publication_fails_closed() {
             let (inner, live, base) = offline_production_live("SELF", 1).await;
             let approval = inner.approval_directory.lock().await;
             inner.skip_next_install_refresh();
@@ -5437,12 +5503,69 @@ mod production {
             install.abort();
             let _ = install.await;
             drop(inbound);
-            let current = inner
-                .live_snapshot()
-                .expect("old live session must remain published");
-            assert_eq!(current.generation, 1);
-            assert_eq!(inner.lifecycle_epoch.load(Ordering::SeqCst), 0);
+            // Teardown of the previous sync owner already ran before the
+            // approval gate, so cancellation must leave no live session
+            // published without its sync owner: clear live and bump the epoch
+            // instead of keeping a stale live generation beside empty sync
+            // state.
+            assert!(
+                inner.live_snapshot().is_none(),
+                "cancelled install must clear the old live session fail-closed"
+            );
+            assert_eq!(inner.lifecycle_epoch.load(Ordering::SeqCst), 1);
             assert!(inner.sync_task.lock().await.is_none());
+            assert!(inner.inbound_rx.lock().await.is_none());
+            drop(inner);
+            drop(live);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[tokio::test]
+        async fn aborting_cancel_login_during_cleanup_still_logs_out_pending_sdk() {
+            let (inner, live, base) = offline_production_live("DEV", 1).await;
+            let (_tx, rx) = oneshot::channel();
+            let task = tokio::spawn(async {
+                std::future::pending::<()>().await;
+            });
+            *inner.pending_login.lock().await = Some(ProductionPendingLogin {
+                sdk: live.sdk.clone(),
+                expected_user: UserId::parse("@alice:example.org").unwrap(),
+                expected_device: Some(MatrixDeviceId::parse("DEV").unwrap()),
+                device_name: None,
+                receiver: rx,
+                task,
+                cancel: CancellationToken::new(),
+                expires_at_ms: 10_000,
+                homeserver: "https://matrix.example.org".to_owned(),
+            });
+            let caller_inner = inner.clone();
+            let caller = tokio::spawn(async move { caller_inner.cancel_login().await });
+            tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    if inner.pending_login.lock().await.is_none() {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("cancel_login must take the pending flow");
+            // The pending login task never finishes, so cleanup is still
+            // waiting on its bounded join timeout here. Aborting the caller
+            // must detach, not suppress, the cleanup task and SDK logout.
+            caller.abort();
+            let _ = caller.await;
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if inner.pending_login_logout_calls.load(Ordering::SeqCst) == 1 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("detached cleanup must finish SDK logout after caller abort");
+            assert_eq!(inner.pending_login_logout_calls.load(Ordering::SeqCst), 1);
             drop(inner);
             drop(live);
             let _ = std::fs::remove_dir_all(&base);
