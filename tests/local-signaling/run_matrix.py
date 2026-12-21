@@ -1213,10 +1213,10 @@ def run_direct_l04(binary: Path | None, fixture: Path | None, tmp: Path, require
 def occupied_port_observation_failures(observation: Any) -> list[str]:
     failures: list[str] = []
     if not isinstance(observation, dict):
-        return ["occupied signaling port pre-cleanup observation missing"]
+        return ["occupied signaling port post-cleanup observation missing"]
     if observation.get("error"):
         return [
-            f"occupied signaling port pre-cleanup observation failed: {observation['error']}"
+            f"occupied signaling port post-cleanup observation failed: {observation['error']}"
         ]
     required = {
         "daemon_socket_live": bool,
@@ -1226,12 +1226,12 @@ def occupied_port_observation_failures(observation: Any) -> list[str]:
     missing = [key for key in required if key not in observation]
     if missing:
         return [
-            f"occupied signaling port pre-cleanup observation missing key(s): {', '.join(missing)}"
+            f"occupied signaling port post-cleanup observation missing key(s): {', '.join(missing)}"
         ]
     for key, expected_type in required.items():
         if not isinstance(observation[key], expected_type):
             failures.append(
-                f"occupied signaling port pre-cleanup observation has invalid {key} type"
+                f"occupied signaling port post-cleanup observation has invalid {key} type"
             )
     if failures:
         return failures
