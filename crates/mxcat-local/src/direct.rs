@@ -1886,6 +1886,81 @@ fn map_refusal(envelope: &Envelope) -> LocalError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    use tokio::io::AsyncReadExt;
+    use tokio_rustls::TlsStream;
+
+    use crate::tls::{build_client_tls, build_server_tls};
+
+    fn write_restricted(path: &std::path::Path, bytes: &[u8]) {
+        use std::io::Write as _;
+
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        file.write_all(bytes).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    fn test_ca() -> (String, rcgen::Issuer<'static, rcgen::KeyPair>) {
+        use rcgen::{
+            BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose,
+            date_time_ymd,
+        };
+
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params
+            .distinguished_name
+            .push(DnType::CommonName, "mxcat direct unit test CA");
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        params.not_before = date_time_ymd(2020, 1, 1);
+        params.not_after = date_time_ymd(2090, 1, 1);
+        let key = KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        let pem = cert.pem();
+        let issuer = Issuer::new(params, key);
+        (pem, issuer)
+    }
+
+    fn write_test_identity(
+        dir: &std::path::Path,
+        ca_pem: &str,
+        issuer: &rcgen::Issuer<'static, rcgen::KeyPair>,
+        san: &str,
+        eku: rcgen::ExtendedKeyUsagePurpose,
+        peer_name: &str,
+    ) -> Identity {
+        use rcgen::{CertificateParams, DnType, IsCa, KeyPair, KeyUsagePurpose, date_time_ymd};
+
+        let mut params = CertificateParams::new(vec![san.to_owned()]).unwrap();
+        params.distinguished_name.push(DnType::CommonName, san);
+        params.is_ca = IsCa::NoCa;
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = vec![eku];
+        params.use_authority_key_identifier_extension = true;
+        params.not_before = date_time_ymd(2020, 1, 1);
+        params.not_after = date_time_ymd(2090, 1, 1);
+        let key = KeyPair::generate().unwrap();
+        let cert = params.signed_by(&key, issuer).unwrap();
+        std::fs::create_dir(dir).unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        write_restricted(&dir.join(crate::identity::CA_FILE), ca_pem.as_bytes());
+        write_restricted(&dir.join(crate::identity::CERT_FILE), cert.pem().as_bytes());
+        write_restricted(
+            &dir.join(crate::identity::KEY_FILE),
+            key.serialize_pem().as_bytes(),
+        );
+        write_restricted(
+            &dir.join(crate::identity::PEER_NAME_FILE),
+            format!("{peer_name}\n").as_bytes(),
+        );
+        Identity::load(dir).unwrap()
+    }
 
     #[tokio::test(start_paused = true)]
     async fn attempt_timeout_mapping_distinguishes_deadline_from_handshake_cap() {
@@ -1898,5 +1973,92 @@ mod tests {
             DirectClient::attempt_timeout_elapsed(now + TLS_HANDSHAKE_TIMEOUT),
             LocalError::Timeout("signaling handshake")
         );
+    }
+
+    #[tokio::test]
+    async fn terminal_send_error_closes_tls_channel_with_live_peer() {
+        let mut entropy = [0u8; 8];
+        getrandom::fill(&mut entropy).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "mxcat-direct-unit-{}-{}",
+            std::process::id(),
+            hex::encode(entropy)
+        ));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (ca_pem, issuer) = test_ca();
+        let listener_san = "listener.mxcat.test";
+        let connector_san = "connector.mxcat.test";
+        let listener_identity = write_test_identity(
+            &root.join("listener"),
+            &ca_pem,
+            &issuer,
+            listener_san,
+            rcgen::ExtendedKeyUsagePurpose::ServerAuth,
+            connector_san,
+        );
+        let connector_identity = write_test_identity(
+            &root.join("connector"),
+            &ca_pem,
+            &issuer,
+            connector_san,
+            rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+            listener_san,
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        let acceptor = build_server_tls(&listener_identity).unwrap();
+        let (connector, server_name, _expected) = build_client_tls(&connector_identity).unwrap();
+        let raw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = raw_listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = raw_listener.accept().await.unwrap();
+            TlsStream::Server(acceptor.accept(tcp).await.unwrap())
+        });
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let client_stream = TlsStream::Client(connector.connect(server_name, tcp).await.unwrap());
+        let mut peer_stream = server.await.unwrap();
+
+        let service_name = ServiceName::new("foo").unwrap();
+        let peer = VerifiedPeer {
+            name: listener_san.to_owned(),
+            fingerprint: Fingerprint::from_bytes([0x11; 32]),
+        };
+        let mut channel = SignalChannel::new(client_stream, peer.clone()).unwrap();
+        channel.fail_next_send();
+        let mut session = Session::new_connector(
+            channel,
+            peer,
+            service_name.clone(),
+            Port::new(18080).unwrap(),
+            ServiceMode::Exclusive,
+            SessionIds {
+                instance: fresh_instance_id().unwrap(),
+                session: fresh_session_id().unwrap(),
+                attempt: fresh_attempt_id().unwrap(),
+            },
+            GrantTiming {
+                handshake_limit_ms: DEFAULT_HANDSHAKE_LIMIT_MS,
+                heartbeat_ms: DEFAULT_HEARTBEAT_MS,
+                lease_timeout_ms: DEFAULT_LEASE_TIMEOUT_MS,
+            },
+        );
+        let mut cancel = Envelope::new(EnvelopeKind::Cancel, service_name).unwrap();
+        cancel.attempt = Some(session.attempt_id().clone());
+
+        let err = session.send(&cancel).await.unwrap_err();
+        assert_eq!(err, LocalError::ConnectionClosed);
+        assert!(session.is_closed());
+
+        let mut buf = [0u8; 1];
+        let read = tokio::time::timeout(Duration::from_secs(2), peer_stream.read(&mut buf))
+            .await
+            .expect("peer must observe TLS channel shutdown promptly");
+        assert_eq!(
+            read.expect("peer read"),
+            0,
+            "peer must observe close_notify/EOF while Session is still alive"
+        );
+        drop(session);
     }
 }
