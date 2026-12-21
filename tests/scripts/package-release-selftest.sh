@@ -90,16 +90,145 @@ expect_binary_failure() {
   fi
 }
 
+expect_features_error() {
+  local label="$1"
+  local expected="$2"
+  shift 2
+  local out_dir="$work/out-invalid-features"
+  if bash "$release_script" --allow-untagged --allow-dirty --source-ref HEAD --dry-run \
+      --target x86_64-unknown-linux-musl --output-dir "$out_dir" "$@" \
+      >"$work/features.stdout" 2>"$work/features.stderr"; then
+    printf 'package-release selftest: %s was accepted\n' "$label" >&2
+    exit 1
+  fi
+  if ! grep -q "$expected" "$work/features.stderr"; then
+    printf 'package-release selftest: %s lacked expected diagnostic\n' "$label" >&2
+    cat "$work/features.stderr" >&2
+    exit 1
+  fi
+  if [[ -e "$out_dir" ]]; then
+    printf 'package-release selftest: %s created output directory\n' "$label" >&2
+    exit 1
+  fi
+}
+
 expect_binary_failure "non-elf" "is not an ELF binary" "$fake_binary" \
   "x86_64-unknown-linux-gnu"
 expect_binary_failure "wrong-arch" \
   "ELF machine 62 does not match target aarch64-unknown-linux-gnu" \
   "$wrong_arch_binary" "aarch64-unknown-linux-gnu"
 
+expect_features_error "--features= (empty)" \
+  "requires a non-empty feature list" --features=
+expect_features_error "--features (empty argument)" \
+  "requires a non-empty feature list" --features ""
+expect_features_error "--features= (whitespace)" \
+  "requires a non-empty feature list" --features="   "
+expect_features_error "--features (whitespace argument)" \
+  "requires a non-empty feature list" --features "   "
+expect_features_error "--features= with --all-features" \
+  "mutually exclusive" --features= --all-features
+expect_features_error "--features (whitespace argument) with --all-features" \
+  "mutually exclusive" --features "   " --all-features
+
+# Exercise SPDX WITH exception parsing through the actual notice bundle
+# generator with deterministic cargo and rustc stubs and a fake ELF binary.
+stub_bin="$work/stub-bin"
+mkdir -p "$stub_bin" "$work/reg/base-license-0.1.0" "$work/reg/with-exception-0.1.0"
+python3 - "$work" <<'PY'
+import json
+import struct
+import sys
+from pathlib import Path
+
+work = Path(sys.argv[1])
+base = work / "reg" / "base-license-0.1.0"
+missing = work / "reg" / "with-exception-0.1.0"
+(base / "LICENSE-GPL-2.0-only").write_text(
+    "GNU GENERAL PUBLIC LICENSE\n" + "Version 2, June 1991\n" * 20,
+    encoding="utf-8",
+)
+metadata = {
+    "packages": [
+        {
+            "name": "base-license",
+            "version": "0.1.0",
+            "source": "registry+https://github.com/rust-lang/crates.io-index",
+            "manifest_path": str(base / "Cargo.toml"),
+            "license": "GPL-2.0-only",
+            "repository": "https://example.invalid/base-license",
+            "authors": [],
+        },
+        {
+            "name": "with-exception",
+            "version": "0.1.0",
+            "source": "registry+https://github.com/rust-lang/crates.io-index",
+            "manifest_path": str(missing / "Cargo.toml"),
+            "license": "GPL-2.0-only WITH Classpath-exception-2.0",
+            "repository": "https://example.invalid/with-exception",
+            "authors": [],
+        },
+    ],
+    "target_directory": str(work / "target"),
+}
+(work / "metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
+(work / "tree.txt").write_text(
+    "base-license v0.1.0\nwith-exception v0.1.0\n",
+    encoding="utf-8",
+)
+elf = bytearray(64)
+elf[:4] = b"\x7fELF"
+elf[4] = 2
+elf[5] = 1
+struct.pack_into("<H", elf, 18, 62)
+(work / "fake-elf").write_bytes(elf)
+PY
+chmod 0755 "$work/fake-elf"
+
+cat >"$stub_bin/rustc" <<'STUB'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "-vV" ]]; then
+  printf 'host: x86_64-unknown-linux-gnu\n'
+  exit 0
+fi
+printf 'rustc stub: unsupported invocation: %s\n' "$*" >&2
+exit 1
+STUB
+cat >"$stub_bin/cargo" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+case "${1:-}" in
+  metadata)
+    cat "$CARGO_STUB_METADATA"
+    ;;
+  tree)
+    cat "$CARGO_STUB_TREE"
+    ;;
+  run)
+    out="${@: -1}"
+    cat >"$out" <<'MAN'
+.TH MxCat 1
+.SH NAME
+mxcat
+.SH OPTIONS
+listen
+connect
+completions
+MAN
+    ;;
+  *)
+    printf 'cargo stub: unsupported invocation: %s\n' "$*" >&2
+    exit 1
+    ;;
+esac
+STUB
+chmod 0755 "$stub_bin/rustc" "$stub_bin/cargo"
+
 dry_dir="$work/dry-run"
 mkdir -p "$dry_dir"
 valid_out="$dry_dir/out-valid"
-bash "$release_script" --allow-untagged --allow-dirty --source-ref HEAD --dry-run \
+PATH="$stub_bin:$PATH" \
+  bash "$release_script" --allow-untagged --allow-dirty --source-ref HEAD --dry-run \
   --target x86_64-unknown-linux-musl --output-dir "$valid_out" \
   >"$work/valid.stdout" 2>"$work/valid.stderr"
 grep -q "target: x86_64-unknown-linux-musl" "$work/valid.stdout"
@@ -110,6 +239,29 @@ fi
 if [[ -n "$(find "$dry_dir" -mindepth 1 -print -quit)" ]]; then
   printf 'package-release selftest: dry-run wrote artifacts:\n' >&2
   find "$dry_dir" -mindepth 1 >&2
+  exit 1
+fi
+
+exception_out="$work/out-with-exception"
+PATH="$stub_bin:$PATH" \
+CARGO_STUB_METADATA="$work/metadata.json" \
+CARGO_STUB_TREE="$work/tree.txt" \
+  bash "$release_script" --allow-untagged --allow-dirty --source-ref HEAD \
+  --target x86_64-unknown-linux-musl --binary "$work/fake-elf" \
+  --output-dir "$exception_out" \
+  >"$work/with-exception.stdout" 2>"$work/with-exception.stderr"
+
+notices="$exception_out/THIRD-PARTY-NOTICES-x86_64-unknown-linux-musl.md"
+grep -Fq -- '- `GPL-2.0-only`: ' "$notices"
+if grep -Fq -- '- `Classpath-exception-2.0`: ' "$notices"; then
+  printf 'package-release selftest: WITH exception was treated as a license id\n' >&2
+  exit 1
+fi
+licenses_tar="$exception_out/mxcat-0.1.0-licenses-x86_64-unknown-linux-musl.tar.gz"
+license_entries="$(tar -tzf "$licenses_tar")"
+grep -q 'texts/GPL-2\.0-only\.txt' <<<"$license_entries"
+if grep -q 'Classpath-exception-2\.0' <<<"$license_entries"; then
+  printf 'package-release selftest: WITH exception produced a license text file\n' >&2
   exit 1
 fi
 

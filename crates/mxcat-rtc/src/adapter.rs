@@ -809,7 +809,7 @@ mod backend {
     use std::collections::HashSet;
     use std::future::Future;
     use std::pin::Pin;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, Weak};
     use std::time::{Duration, Instant};
 
@@ -933,6 +933,30 @@ mod backend {
         }
     }
 
+    struct GatheringTracker {
+        relay_candidates: usize,
+        allowed_candidates: usize,
+        gathering_completed: bool,
+        complete_signaled: bool,
+    }
+
+    impl GatheringTracker {
+        fn new() -> Self {
+            Self {
+                relay_candidates: 0,
+                allowed_candidates: 0,
+                gathering_completed: false,
+                complete_signaled: false,
+            }
+        }
+
+        fn begin(&mut self) {
+            self.relay_candidates = 0;
+            self.allowed_candidates = 0;
+            self.gathering_completed = false;
+        }
+    }
+
     struct RtcSessionInner {
         role: SessionRole,
         generation: Generation,
@@ -958,9 +982,7 @@ mod backend {
         streams: Mutex<StreamBookkeeping>,
         budget: Arc<Mutex<BudgetState>>,
         remote: Mutex<RemoteDescriptionState>,
-        local_relay_candidates: AtomicUsize,
-        local_allowed_candidates: AtomicUsize,
-        gathering_complete_sent: AtomicBool,
+        gathering: Mutex<GatheringTracker>,
         local_policy_error: Mutex<Option<LocalPolicyViolation>>,
         local_path_validated: AtomicBool,
         local_monitor_started: AtomicBool,
@@ -1406,39 +1428,66 @@ mod backend {
             }
         }
 
+        fn begin_gathering_cycle(&self) {
+            let mut gathering = self.gathering.lock().expect("gathering mutex poisoned");
+            gathering.begin();
+        }
+
         fn handle_gathering_state(self: &Arc<Self>, state: RTCIceGatheringState) {
+            let (relay_candidates, allowed_candidates) = {
+                let mut gathering = self.gathering.lock().expect("gathering mutex poisoned");
+                match state {
+                    RTCIceGatheringState::New | RTCIceGatheringState::Gathering => {
+                        gathering.begin();
+                        tracing::debug!(
+                            role = ?self.role,
+                            generation = self.generation.get(),
+                            state = ?state,
+                            "ICE gathering restarted; per-gathering counters reset"
+                        );
+                        return;
+                    }
+                    RTCIceGatheringState::Complete => {}
+                    _ => return,
+                }
+                gathering.gathering_completed = true;
+                (gathering.relay_candidates, gathering.allowed_candidates)
+            };
             tracing::debug!(
                 role = ?self.role,
                 generation = self.generation.get(),
                 state = ?state,
-                local_relay_candidates = self.local_relay_candidates.load(Ordering::Acquire),
+                local_relay_candidates = relay_candidates,
+                local_allowed_candidates = allowed_candidates,
                 "ICE gathering state changed"
             );
-            if state != RTCIceGatheringState::Complete {
-                return;
-            }
-            if self.gathering_complete_sent.swap(true, Ordering::AcqRel) {
-                return;
-            }
-            if self.policy.relay_only() && self.local_relay_candidates.load(Ordering::Acquire) == 0
-            {
+            if self.policy.relay_only() && relay_candidates == 0 {
                 self.fail_closed(
                     "relay-only gathering completed without a relay candidate; failing closed",
                 );
                 return;
             }
-            if self.local_policy().is_some()
-                && self.local_allowed_candidates.load(Ordering::Acquire) == 0
-            {
+            if self.local_policy().is_some() && allowed_candidates == 0 {
                 self.record_local_violation(LocalPolicyViolation::NoAllowedLocalCandidate);
                 self.fail_closed(
                     "strict local policy gathered no allowed local host candidate; failing closed",
                 );
                 return;
             }
-            self.emit_signaling(SignalingEvent::IceGatheringComplete {
-                generation: self.generation,
-            });
+            let first_complete = {
+                let mut gathering = self.gathering.lock().expect("gathering mutex poisoned");
+                if gathering.complete_signaled {
+                    false
+                } else {
+                    gathering.complete_signaled = true;
+                    true
+                }
+            };
+            if first_complete {
+                self.emit_signaling(SignalingEvent::IceGatheringComplete {
+                    generation: self.generation,
+                });
+            }
         }
 
         fn handle_local_candidate(self: &Arc<Self>, event: RTCPeerConnectionIceEvent) {
@@ -1476,11 +1525,13 @@ mod backend {
                 tracing::debug!("dropping local ICE candidate rejected by local policy");
                 return;
             }
-            self.local_allowed_candidates.fetch_add(1, Ordering::AcqRel);
-            let relay_candidates = if is_relay {
-                self.local_relay_candidates.fetch_add(1, Ordering::AcqRel) + 1
-            } else {
-                self.local_relay_candidates.load(Ordering::Acquire)
+            let relay_candidates = {
+                let mut gathering = self.gathering.lock().expect("gathering mutex poisoned");
+                gathering.allowed_candidates += 1;
+                if is_relay {
+                    gathering.relay_candidates += 1;
+                }
+                gathering.relay_candidates
             };
             tracing::debug!(
                 role = ?self.role,
@@ -1530,10 +1581,11 @@ mod backend {
                 error_text: event.error_text,
                 url: event.url,
             });
-            if self.policy.relay_only()
-                && self.gathering_complete_sent.load(Ordering::Acquire)
-                && self.local_relay_candidates.load(Ordering::Acquire) == 0
-            {
+            let relay_lost_after_complete = {
+                let gathering = self.gathering.lock().expect("gathering mutex poisoned");
+                gathering.gathering_completed && gathering.relay_candidates == 0
+            };
+            if self.policy.relay_only() && relay_lost_after_complete {
                 self.fail_closed("relay-only lost its relay candidate; failing closed");
             }
         }
@@ -2044,9 +2096,7 @@ mod backend {
                     expected_fingerprint: None,
                     early_candidates: Vec::new(),
                 }),
-                local_relay_candidates: AtomicUsize::new(0),
-                local_allowed_candidates: AtomicUsize::new(0),
-                gathering_complete_sent: AtomicBool::new(false),
+                gathering: Mutex::new(GatheringTracker::new()),
                 local_policy_error: Mutex::new(None),
                 local_path_validated: AtomicBool::new(false),
                 local_monitor_started: AtomicBool::new(false),
@@ -2848,6 +2898,10 @@ mod backend {
             // rotation is applied for future allocations while an existing
             // RFC 8656 allocation is intentionally retained by the stack.
             if pc.local_description().await.is_some() {
+                // The restarted gathering gets its own candidate counters so
+                // per-gathering relay/local-policy validation is not hidden by
+                // candidates from the previous batch.
+                self.inner.begin_gathering_cycle();
                 pc.restart_ice()
                     .await
                     .map_err(|err| RtcError::Webrtc(err.to_string()))?;
@@ -2873,7 +2927,68 @@ mod backend {
     #[cfg(test)]
     mod admission_tests {
         use super::*;
-        use crate::network::{IpSubnet, StunOption};
+        use crate::network::{
+            IpSubnet, StunOption, TurnCredentialProvider, TurnCredentials, TurnProviderError,
+        };
+        use webrtc::peer_connection::{RTCIceCandidate, RTCIceProtocol};
+
+        struct StaticTurnProvider;
+
+        impl TurnCredentialProvider for StaticTurnProvider {
+            fn credentials(&self) -> Result<TurnCredentials, TurnProviderError> {
+                Ok(TurnCredentials::new(
+                    ["turn:127.0.0.1:3478?transport=udp"],
+                    "turn-user",
+                    "turn-secret",
+                    Duration::from_secs(600),
+                ))
+            }
+        }
+
+        fn ice_candidate_event(
+            typ: RTCIceCandidateType,
+            address: &str,
+            port: u16,
+            related_address: &str,
+            related_port: u16,
+        ) -> RTCPeerConnectionIceEvent {
+            RTCPeerConnectionIceEvent {
+                candidate: RTCIceCandidate {
+                    id: "1".to_owned(),
+                    foundation: "1".to_owned(),
+                    priority: 1,
+                    address: address.to_owned(),
+                    protocol: RTCIceProtocol::Udp,
+                    port,
+                    typ,
+                    component: 1,
+                    related_address: related_address.to_owned(),
+                    related_port,
+                    url: (typ == RTCIceCandidateType::Relay)
+                        .then(|| "turn:127.0.0.1:3478?transport=udp".to_owned()),
+                    ..Default::default()
+                },
+                url: String::new(),
+            }
+        }
+
+        async fn wait_failed_closed(session: &RtcSession) {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if session.inner.closed.load(Ordering::Acquire)
+                        && matches!(
+                            session.connection_state(),
+                            RtcConnectionState::Failed | RtcConnectionState::Closed
+                        )
+                    {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("session did not fail closed");
+        }
 
         async fn host_only_session(generation: u64, role: SessionRole) -> RtcSession {
             let policy =
@@ -3154,6 +3269,127 @@ mod backend {
                 );
                 assert_eq!(listener.active_stream_count(), 0);
             }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn relay_only_restart_gathering_revalidates_zero_relay_candidates() {
+            let policy =
+                NetworkPolicy::new(StunOption::Disabled, TurnMode::Matrix, true, IpFamily::Any)
+                    .unwrap();
+            let session = RtcSession::new_listener(
+                AdapterConfig::loopback_for_tests(Generation::new(700), policy)
+                    .with_network_consent(true)
+                    .with_turn_provider(Arc::new(StaticTurnProvider)),
+            )
+            .await
+            .expect("relay-only listener");
+
+            session.inner.handle_local_candidate(ice_candidate_event(
+                RTCIceCandidateType::Relay,
+                "127.0.0.1",
+                6000,
+                "127.0.0.1",
+                3478,
+            ));
+            session
+                .inner
+                .handle_gathering_state(RTCIceGatheringState::Complete);
+            assert_ne!(session.connection_state(), RtcConnectionState::Failed);
+
+            // A restarted gathering with no relay candidate must fail closed even
+            // though the previous gathering did produce a relay candidate.
+            session
+                .inner
+                .handle_gathering_state(RTCIceGatheringState::Gathering);
+            session
+                .inner
+                .handle_gathering_state(RTCIceGatheringState::Complete);
+            wait_failed_closed(&session).await;
+            assert_eq!(session.connection_state(), RtcConnectionState::Failed);
+            let _ = session.close().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn strict_local_restart_gathering_revalidates_allowed_candidates() {
+            let session = local_loopback_session(701).await;
+            session.inner.handle_local_candidate(ice_candidate_event(
+                RTCIceCandidateType::Host,
+                "127.0.0.1",
+                5000,
+                "0.0.0.0",
+                0,
+            ));
+            session
+                .inner
+                .handle_gathering_state(RTCIceGatheringState::Complete);
+            assert!(session.inner.local_policy_error().is_none());
+
+            // The restarted gathering has its own zeroed counters, so completing
+            // without a fresh allowed host candidate is a strict policy violation.
+            session.inner.begin_gathering_cycle();
+            assert_eq!(
+                {
+                    let gathering = session
+                        .inner
+                        .gathering
+                        .lock()
+                        .expect("gathering mutex poisoned");
+                    (gathering.relay_candidates, gathering.allowed_candidates)
+                },
+                (0, 0)
+            );
+            session
+                .inner
+                .handle_gathering_state(RTCIceGatheringState::Complete);
+            assert_eq!(
+                session.inner.local_policy_error(),
+                Some(LocalPolicyViolation::NoAllowedLocalCandidate)
+            );
+            assert_eq!(session.connection_state(), RtcConnectionState::Failed);
+            wait_failed_closed(&session).await;
+            let _ = session.close().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn restarted_gathering_accepts_fresh_allowed_candidate() {
+            let session = local_loopback_session(702).await;
+            session.inner.handle_local_candidate(ice_candidate_event(
+                RTCIceCandidateType::Host,
+                "127.0.0.1",
+                5000,
+                "0.0.0.0",
+                0,
+            ));
+            session
+                .inner
+                .handle_gathering_state(RTCIceGatheringState::Complete);
+            session
+                .inner
+                .handle_gathering_state(RTCIceGatheringState::Gathering);
+            session.inner.handle_local_candidate(ice_candidate_event(
+                RTCIceCandidateType::Host,
+                "127.0.0.1",
+                5001,
+                "0.0.0.0",
+                0,
+            ));
+            session
+                .inner
+                .handle_gathering_state(RTCIceGatheringState::Complete);
+            assert!(session.inner.local_policy_error().is_none());
+            assert_ne!(session.connection_state(), RtcConnectionState::Failed);
+            assert_eq!(
+                {
+                    let gathering = session
+                        .inner
+                        .gathering
+                        .lock()
+                        .expect("gathering mutex poisoned");
+                    gathering.allowed_candidates
+                },
+                1
+            );
+            let _ = session.close().await;
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

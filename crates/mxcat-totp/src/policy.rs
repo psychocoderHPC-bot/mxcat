@@ -600,8 +600,8 @@ impl RateState {
     /// Returns [`RateDenied`] when the attempt is refused or reaches a
     /// threshold.
     pub fn record_failure(&mut self, now_secs: u64) -> Result<RateAttempt, RateDenied> {
-        self.check(now_secs)?;
         let now = self.advance(now_secs);
+        self.check(now)?;
         self.session_attempts = self.session_attempts.saturating_add(1);
         let peer_failures = self.peer_factor_failures.record_failure(now);
         let factor_failures = self.factor_failures.record_failure(now);
@@ -676,9 +676,19 @@ impl RateState {
 }
 
 /// Nonzero secret generation identifier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(transparent)]
 pub struct SecretGeneration(u64);
+
+impl<'de> Deserialize<'de> for SecretGeneration {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = u64::deserialize(deserializer)?;
+        Self::new(value).map_err(serde::de::Error::custom)
+    }
+}
 
 impl SecretGeneration {
     /// Initial generation for a freshly enrolled profile.

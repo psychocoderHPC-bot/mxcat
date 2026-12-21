@@ -23,15 +23,43 @@ use crate::transport::{
 struct MemoryLink {
     closed: CancellationToken,
     frame_queue_capacity: usize,
+    used_ids: Mutex<HashSet<u64>>,
 }
 
 struct MemoryEndpoint {
     inbox: AsyncMutex<mpsc::Receiver<StreamChannel>>,
     remote_inbox: mpsc::Sender<StreamChannel>,
-    used_ids: Mutex<HashSet<u64>>,
     opened_ids: Mutex<Vec<u64>>,
     open_count: AtomicUsize,
     link: Arc<MemoryLink>,
+}
+
+/// Reserves a stream identifier until the channel open is committed.
+///
+/// Dropping the guard before [`commit`](Self::commit) releases the identifier
+/// so a cancelled or failed open does not burn it permanently.
+struct StreamIdReservation<'a> {
+    link: &'a MemoryLink,
+    id: u64,
+    committed: bool,
+}
+
+impl StreamIdReservation<'_> {
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for StreamIdReservation<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.link
+                .used_ids
+                .lock()
+                .expect("memory transport used ids mutex poisoned")
+                .remove(&self.id);
+        }
+    }
 }
 
 /// One endpoint of an in-memory transport pair.
@@ -70,12 +98,12 @@ impl MemoryTransport {
         let link = Arc::new(MemoryLink {
             closed: CancellationToken::new(),
             frame_queue_capacity,
+            used_ids: Mutex::new(HashSet::new()),
         });
         let a = Self {
             inner: Arc::new(MemoryEndpoint {
                 inbox: AsyncMutex::new(a_in_rx),
                 remote_inbox: b_in_tx,
-                used_ids: Mutex::new(HashSet::new()),
                 opened_ids: Mutex::new(Vec::new()),
                 open_count: AtomicUsize::new(0),
                 link: Arc::clone(&link),
@@ -85,7 +113,6 @@ impl MemoryTransport {
             inner: Arc::new(MemoryEndpoint {
                 inbox: AsyncMutex::new(b_in_rx),
                 remote_inbox: a_in_tx,
-                used_ids: Mutex::new(HashSet::new()),
                 opened_ids: Mutex::new(Vec::new()),
                 open_count: AtomicUsize::new(0),
                 link,
@@ -133,6 +160,7 @@ impl StreamTransport for MemoryTransport {
             {
                 let mut used = self
                     .inner
+                    .link
                     .used_ids
                     .lock()
                     .expect("memory transport used ids mutex poisoned");
@@ -140,6 +168,11 @@ impl StreamTransport for MemoryTransport {
                     return Err(TransportError::DuplicateStream { id });
                 }
             }
+            let mut reservation = StreamIdReservation {
+                link: self.inner.link.as_ref(),
+                id,
+                committed: false,
+            };
 
             let capacity = self.inner.link.frame_queue_capacity;
             let (to_remote_tx, to_remote_rx) = mpsc::channel(capacity);
@@ -167,6 +200,7 @@ impl StreamTransport for MemoryTransport {
             };
             match result {
                 Ok(()) => {
+                    reservation.commit();
                     self.inner
                         .opened_ids
                         .lock()
@@ -195,5 +229,86 @@ impl StreamTransport for MemoryTransport {
         Box::pin(async move {
             self.inner.link.closed.cancel();
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn cancelled_open_releases_reserved_stream_id() {
+        let (connector, listener) = MemoryTransport::pair_with_capacities(2, 1);
+        let connector = Arc::new(connector);
+        let first = connector.open_stream(1).await.expect("open stream 1");
+
+        let blocked = {
+            let connector = Arc::clone(&connector);
+            tokio::spawn(async move { connector.open_stream(2).await })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !blocked.is_finished(),
+            "second open must block on full inbox"
+        );
+        blocked.abort();
+        let _ = blocked.await;
+        assert_eq!(connector.open_count(), 1);
+
+        let accepted = listener
+            .accept_stream()
+            .await
+            .expect("accept stream 1")
+            .expect("stream 1 present");
+        assert_eq!(accepted.id(), 1);
+
+        let second = connector
+            .open_stream(2)
+            .await
+            .expect("cancelled open must not burn id 2");
+        assert_eq!(second.id(), 2);
+        assert_eq!(connector.opened_ids(), vec![1, 2]);
+        assert_eq!(connector.open_count(), 2);
+        drop(first);
+    }
+
+    #[tokio::test]
+    async fn duplicate_stream_id_is_rejected_across_both_endpoints() {
+        let (left, right) = MemoryTransport::pair();
+        let _left_stream = left.open_stream(9).await.expect("open stream 9 from left");
+        let from_right = right.open_stream(9).await;
+        assert_eq!(
+            from_right.err(),
+            Some(TransportError::DuplicateStream { id: 9 })
+        );
+        let accepted = right
+            .accept_stream()
+            .await
+            .expect("accept stream 9")
+            .expect("stream 9 present");
+        assert_eq!(accepted.id(), 9);
+        assert_eq!(left.opened_ids(), vec![9]);
+        assert_eq!(right.opened_ids(), Vec::<u64>::new());
+        assert_eq!(right.open_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn duplicate_stream_id_stays_rejected_after_commit() {
+        let (connector, listener) = MemoryTransport::pair();
+        let _first = connector.open_stream(7).await.expect("open stream 7");
+        let duplicate = connector.open_stream(7).await;
+        assert_eq!(
+            duplicate.err(),
+            Some(TransportError::DuplicateStream { id: 7 })
+        );
+        let again = connector.open_stream(7).await;
+        assert_eq!(again.err(), Some(TransportError::DuplicateStream { id: 7 }));
+        let accepted = listener
+            .accept_stream()
+            .await
+            .expect("accept stream 7")
+            .expect("stream 7 present");
+        assert_eq!(accepted.id(), 7);
     }
 }
