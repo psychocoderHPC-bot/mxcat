@@ -1235,6 +1235,9 @@ impl JobRegistry {
         for id in &ids {
             self.remove_job(id, "client_disconnect", None);
         }
+        for entry in self.jobs.values_mut() {
+            entry.subscribers.remove(&connection_id);
+        }
         ids
     }
 
@@ -1391,6 +1394,9 @@ pub enum DaemonError {
     /// Engine restore failed closed.
     #[error("engine restore failed: {0}")]
     Restore(IpcError),
+    /// Permanent IPC path or peer-identity failure.
+    #[error("daemon IPC error: {0}")]
+    Ipc(IpcError),
     /// Generic I/O failure.
     #[error("daemon I/O error: {0}")]
     Io(String),
@@ -1405,7 +1411,7 @@ pub fn exit_code_for_daemon_error(error: &DaemonError) -> i32 {
         DaemonError::Store(_) | DaemonError::Socket(_) | DaemonError::Io(_) => {
             exit_code_for_ipc(&IpcError::daemon_failure("daemon failure"))
         }
-        DaemonError::Restore(err) => exit_code_for_ipc(err),
+        DaemonError::Restore(err) | DaemonError::Ipc(err) => exit_code_for_ipc(err),
     }
 }
 
@@ -2211,7 +2217,14 @@ impl IpcConnectionHandler for DaemonHandler {
                         } => {
                             let config_path = match config_path {
                                 Some(path) => match path.to_path_buf() {
-                                    Ok(path) => Some(path),
+                                    Ok(path) if path.is_absolute() => Some(path),
+                                    Ok(_) => {
+                                        return HandlerReply::json(IpcResponse::Error {
+                                            error: IpcError::invalid_request(
+                                                "doctor config_path must be absolute",
+                                            ),
+                                        });
+                                    }
                                     Err(error) => {
                                         return HandlerReply::json(IpcResponse::Error { error });
                                     }
@@ -2439,7 +2452,7 @@ impl Daemon {
                     Ok(Some(stream)) => {
                         let connection_id = state.connection_counter.fetch_add(1, Ordering::Relaxed);
                         let (event_tx, event_rx) = mpsc::channel(self.config.event_buffer);
-                        let (critical_tx, critical_rx) = mpsc::unbounded_channel();
+                        let (critical_tx, critical_rx) = mpsc::channel(self.config.event_buffer);
                         let ctx = ConnectionContext {
                             connection_id,
                             peer_uid: self.config.expected_uid,
@@ -2539,8 +2552,10 @@ pub async fn wait_for_ready(
 ) -> Result<IpcClient, DaemonError> {
     let deadline = MonotonicInstant::after(&SystemSuspendClock, timeout);
     loop {
-        if let Ok(client) = IpcClient::connect(&paths.socket_path).await {
-            return Ok(client);
+        match IpcClient::connect(&paths.socket_path).await {
+            Ok(client) => return Ok(client),
+            Err(error) if error.retryable => {}
+            Err(error) => return Err(DaemonError::Ipc(error)),
         }
         if deadline.is_expired(&SystemSuspendClock) {
             return Err(DaemonError::Io(
@@ -2563,8 +2578,10 @@ where
     F: Fn() -> Fut,
     Fut: Future<Output = Result<(), DaemonError>>,
 {
-    if let Ok(client) = IpcClient::connect(&paths.socket_path).await {
-        return Ok(client);
+    match IpcClient::connect(&paths.socket_path).await {
+        Ok(client) => return Ok(client),
+        Err(error) if error.retryable => {}
+        Err(error) => return Err(DaemonError::Ipc(error)),
     }
     match start().await {
         Ok(()) | Err(DaemonError::AlreadyRunning) => {}
@@ -2928,7 +2945,7 @@ mod tests {
     fn critical_events_use_priority_and_fail_when_undeliverable() {
         let mut registry = JobRegistry::new();
         let (owner_tx, _owner_rx) = mpsc::channel(1);
-        let (critical_tx, mut critical_rx) = mpsc::unbounded_channel();
+        let (critical_tx, mut critical_rx) = mpsc::channel(4);
         let mut subscribers = BTreeMap::new();
         subscribers.insert(7, EventSink::new_with_critical(owner_tx, critical_tx));
         let spec = LocalJobSpec::Listen(minimal_local_listen("critical"));
@@ -2971,5 +2988,46 @@ mod tests {
         registry.totp_challenge(&job_id, "svc", "nonce", 1_000);
         assert!(!registry.jobs.contains_key(&job_id));
         assert!(cancel.is_cancelled());
+    }
+
+    #[test]
+    fn disconnect_prunes_subscribers_from_surviving_listener_jobs() {
+        let mut registry = JobRegistry::new();
+        let (tx7, _rx7) = mpsc::channel(4);
+        let (tx8, _rx8) = mpsc::channel(4);
+        let mut first_subscribers = BTreeMap::new();
+        first_subscribers.insert(7, EventSink::new(tx7.clone()));
+        first_subscribers.insert(8, EventSink::new(tx8.clone()));
+        let first_spec = LocalJobSpec::Listen(minimal_local_listen("owned"));
+        let (first_id, _first_cancel) = registry
+            .insert_local_job(
+                &first_spec,
+                JobNamespace::Direct,
+                7,
+                first_subscribers,
+                LocalJobStatus::new(mxcat_core::SignalingMode::Direct),
+            )
+            .expect("insert owned listener");
+        let mut second_subscribers = BTreeMap::new();
+        second_subscribers.insert(8, EventSink::new(tx8));
+        second_subscribers.insert(7, EventSink::new(tx7));
+        let second_spec = LocalJobSpec::Listen(minimal_local_listen("observed"));
+        let (second_id, _second_cancel) = registry
+            .insert_local_job(
+                &second_spec,
+                JobNamespace::Direct,
+                8,
+                second_subscribers,
+                LocalJobStatus::new(mxcat_core::SignalingMode::Direct),
+            )
+            .expect("insert observed listener");
+
+        assert!(registry.cancel_for_connection(7).is_empty());
+        assert!(registry.jobs.contains_key(&first_id));
+        assert!(registry.jobs.contains_key(&second_id));
+        assert!(!registry.jobs[&first_id].subscribers.contains_key(&7));
+        assert!(registry.jobs[&first_id].subscribers.contains_key(&8));
+        assert!(!registry.jobs[&second_id].subscribers.contains_key(&7));
+        assert!(registry.jobs[&second_id].subscribers.contains_key(&8));
     }
 }

@@ -61,17 +61,30 @@ def main() -> int:
                 )
                 continue
             try:
-                json.loads(seed.read_text(encoding="utf-8"))
+                fixture_data = json.loads(source.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                errors.append(
+                    f"{source.relative_to(REPO)}: fixture is not valid JSON ({type(exc).__name__})"
+                )
+                continue
+            try:
+                seed_data = json.loads(seed.read_text(encoding="utf-8"))
             except (OSError, ValueError) as exc:
                 errors.append(
                     f"{seed.relative_to(REPO)}: seed is not valid JSON ({type(exc).__name__})"
+                )
+                continue
+            if seed_data != fixture_data:
+                errors.append(
+                    f"{seed.relative_to(REPO)}: seed content differs from fixture "
+                    f"{source.relative_to(REPO)}"
                 )
     if errors:
         for error in errors:
             print(f"fuzz-corpus-check: error: {error}", file=sys.stderr)
         print(f"fuzz-corpus-check: FAILED ({len(errors)} error(s))", file=sys.stderr)
         return 1
-    print("fuzz-corpus-check: OK (valid message and enrollment fixture seeds present)")
+    print("fuzz-corpus-check: OK (message and enrollment seeds match registered fixtures)")
     return 0
 
 

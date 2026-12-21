@@ -1614,3 +1614,26 @@ fn adapter_config_local_validation_and_unsupported_policy() {
         Err(RtcError::Policy(PolicyError::LocalRequiresHostOnly))
     ));
 }
+
+#[test]
+fn adapter_config_bind_errors_are_classified_as_invalid_config() {
+    let generation = Generation::new(1);
+    let policy =
+        NetworkPolicy::new(StunOption::Disabled, TurnMode::Off, false, IpFamily::Any).unwrap();
+    let error = AdapterConfig::new(generation, policy.clone())
+        .with_udp_bind_addrs(Vec::new())
+        .validate()
+        .expect_err("empty bind list must be rejected");
+    assert!(
+        matches!(&error, RtcError::InvalidConfig(message) if message.contains("must not be empty")),
+        "{error}"
+    );
+    let error = AdapterConfig::new(generation, policy)
+        .with_udp_bind_addrs(vec!["not-a-socket-addr".to_owned()])
+        .validate()
+        .expect_err("unparsable bind address must be rejected");
+    assert!(
+        matches!(&error, RtcError::InvalidConfig(message) if message.contains("invalid UDP bind address")),
+        "{error}"
+    );
+}

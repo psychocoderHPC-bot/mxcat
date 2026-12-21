@@ -24,13 +24,13 @@ This directory contains synthetic fixtures, self-checks, a leak scanner, and a s
 | `runbook-fixtures.json` | Compatibility, downgrade, backup rollback/recovery, and Android-lifecycle expectations. |
 | Acceptance-matrix JSON | Requirement-to-evidence acceptance matrix in this directory with contract, fixture, runtime/CLI, external, Android, and CI layers plus SKIP rules. |
 | `generate-fixtures.sh` | Creates a disposable synthetic vault/enrollment fixture layout outside the repository (`0700` dirs, `0600` files); prints sanitized JSON and never prints passphrases, seeds, codes, or URIs. |
-| `cleanup-fixtures.sh` | Removes only a marked disposable fixture directory outside the repository. |
+| `cleanup-fixtures.sh` | Removes only a marked disposable fixture directory outside the repository; rejects symlinks, `.`/`..` path components, and path-swap races by anchoring marker checks and deletion to an `O_NOFOLLOW` directory descriptor. |
 | `totp_fixture_selftest.py` | Independent test-oracle validation of vectors, Base32/URI template, skew, wall-time range, and stdin cases. |
 | `private_input_harness.py` | Validates private-input/stdin contract cases and probes an optional binary's help surface plus its compiled `totp-v1` feature gate with a non-secret, non-mutating config-error probe; feature-off binaries with identical help fail `--require-cli`. |
 | `policy_fixture_selftest.py` | Validates shared-profile replay/rate/clock/rotation fixture expectations. |
 | `runbook_fixture_selftest.py` | Validates recovery/compatibility/downgrade/Android-lifecycle fixture expectations. |
-| `provenance_selftest.py` | Exercises binary provenance verification, including rejection of an old revision/tree with a matching hash, workspace revision/tree mismatches, and uncommitted workspace changes detected through `git status`/`git diff-index`. |
-| `cleanup_fixtures_selftest.py` | Exercises cleanup refusal for missing/wrong/empty marker content, symlinked markers pointing at valid marker content, symlink targets including trailing slashes, filesystem and repository roots, ancestor directories containing the repository, and targets inside a symlinked repository path. |
+| `provenance_selftest.py` | Exercises binary provenance verification, including rejection of an old revision/tree with a matching hash, workspace revision/tree mismatches, unreadable binaries reported as MISMATCH, and uncommitted workspace changes detected through `git status`/`git diff-index` using an isolated temporary git environment/config. |
+| `cleanup_fixtures_selftest.py` | Exercises cleanup refusal for missing/wrong/empty/symlinked marker content, symlink targets including trailing-slash and trailing-dot spellings, filesystem and repository roots, ancestor directories containing the repository, and targets inside a symlinked repository path; also exercises generator symlink/path-safety refusals and file modes. |
 | `cli_surface_selftest.py` | Exercises required-CLI propagation for feature-off binaries with identical help, feature-on binaries missing `--2fa`/`--2fa-stdin`, and nonzero matrix exits on F04/F05. |
 | `features_selftest.py` | Mutates temporary copies of workspace manifests to verify cross-crate and target-scoped feature resolution and default-off failure for direct and forwarded `local-signaling`, `totp-v1`, and keyring defaults. |
 | `metadata_gate_selftest.py` | Exercises `metadata_gate.py` resolved feature and dependency checks: complete Android TOTP wiring passes; missing `totp-v1` feature, missing normal `mxcat-runtime`->`mxcat-totp` edge, dev-only edge, forbidden packages, forbidden features, and forbidden dependency edges fail closed. |
@@ -44,7 +44,7 @@ Wrappers: [`scripts/2fa-matrix.sh`](../../scripts/2fa-matrix.sh) and [`scripts/2
 
 ## Local dry-run and self-checks
 
-These checks need only Python 3 and bash; they do not build Rust:
+These checks need Python 3, bash, and git; they do not build Rust:
 
 ```bash
 tests/2fa/generate-fixtures.sh --dry-run
@@ -81,10 +81,9 @@ scripts/2fa-matrix.sh --suite all --crate-tests-passed \
 ## Disposable fixture cleanup
 
 ```bash
-out="$(mktemp -d /tmp/mxcat-2fa-fixtures-$$)"
-rmdir "$out"
+out="$(mktemp -d /tmp/mxcat-2fa-fixtures-XXXXXX)"
 tests/2fa/generate-fixtures.sh --out "$out"
 tests/2fa/cleanup-fixtures.sh "$out"
 ```
 
-The generator refuses paths inside the repository, symlinks, and non-empty targets. `cleanup-fixtures.sh` resolves the repository root and target physically, refuses symlink targets (including trailing-slash spellings), the filesystem root, the repository root, any ancestor directory containing the repository, paths inside the physical repository, and directories without the exact marker line `mxcat 2fa disposable synthetic fixture`. It stores generated synthetic passphrases and URI material only in `0600` files under the private directory; stdout and JSON manifests omit all secret values. The generator writes the disposable-fixture marker last; if generation is interrupted before the marker exists, cleanup intentionally refuses the markerless directory and the operator must inspect and remove that private path manually. Never weaken the marker check for interrupted generation. Never commit generated fixture files or CI artifacts containing secret material.
+The generator refuses paths inside the repository, symlink targets, `.`/`..` path components, and non-empty targets, and creates directories/files relative to an `O_NOFOLLOW` directory descriptor (dirfd `mkdirat`/`openat` with `O_EXCL`/`O_NOFOLLOW` for secret files) so a path swap cannot redirect generated secret material. `cleanup-fixtures.sh` resolves the repository root and target physically, refuses symlink targets (including trailing-slash and `.`/`..` spellings), the filesystem root, the repository root, any ancestor directory containing the repository, paths inside the physical repository, and directories without the exact marker line `mxcat 2fa disposable synthetic fixture`. Marker validation and recursive deletion use the same verified `O_NOFOLLOW` directory descriptor, and the final `rmdir` verifies the directory identity, so check-then-delete path swaps cannot delete an unverified tree. It stores generated synthetic passphrases and URI material only in `0600` files under the private directory; stdout and JSON manifests omit all secret values. The generator writes the disposable-fixture marker last; if generation is interrupted before the marker exists, cleanup intentionally refuses the markerless directory and the operator must inspect and remove that private path manually. Never weaken the marker check for interrupted generation. Never commit generated fixture files or CI artifacts containing secret material.

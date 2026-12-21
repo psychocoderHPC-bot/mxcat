@@ -79,6 +79,7 @@ tests/local-signaling/feature-off-rejection.py --bin ./target/release/mxcat
 bash scripts/bench-loopback.sh --help
 bash scripts/bench-loopback.sh --dry-run --out /tmp/mxcat-bench-dry
 bash -n scripts/bench-loopback.sh
+bash tests/scripts/bench_loopback_selftest.sh
 systemd-analyze verify <substituted-unit-copies>
 ```
 

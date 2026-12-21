@@ -124,11 +124,11 @@
     },
     {
       "id": "skew-past-minus2-rejected",
-      "now_unix_secs": 90,
+      "now_unix_secs": 60,
       "code_time_unix_secs": 29,
       "code": "755224",
       "expected": "reject",
-      "reason": "outside one-step skew window"
+      "reason": "outside one-step skew window by two steps"
     }
   ],
   "invalid_wall_times": [0, 253402300800],
@@ -139,7 +139,7 @@
     {"input": "1234567", "reason": "overlong"},
     {"input": " 123456", "reason": "leading space"},
     {"input": "123456 ", "reason": "trailing space"},
-    {"input": "12345\n", "reason": "trailing newline in parsed code"},
+    {"input": "123456\n", "reason": "trailing newline in parsed code"},
     {"input": "+123456", "reason": "sign"},
     {"input": "-123456", "reason": "sign"},
     {"input": "12 456", "reason": "internal space"},

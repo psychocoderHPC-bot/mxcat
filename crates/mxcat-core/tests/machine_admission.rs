@@ -2313,3 +2313,209 @@ fn late_pending_decision_does_not_extend_authorization_deadline() {
         Some(CloseReason::AuthorizationTimeout)
     );
 }
+
+#[test]
+fn duplicate_grant_completion_preserves_active_session_capability() {
+    let mut machine = SessionMachine::new();
+    let service = name("svc");
+    let generation = listen_service(&mut machine, listen("svc"));
+    let peer_a = peer("HOME");
+    let mut authorizer = authorizer_for(std::slice::from_ref(&peer_a));
+    let (session_id, ready) = authorize_session(
+        &mut machine,
+        &mut authorizer,
+        tick(100),
+        &service,
+        generation,
+        request(1),
+        peer_a,
+    );
+    assert!(ready_before_streams(&ready));
+    let capability = machine
+        .admission(&session_id)
+        .expect("active admission")
+        .authorized_session()
+        .expect("active capability")
+        .clone();
+    assert!(capability.is_live());
+
+    let duplicate = decide(
+        &mut machine,
+        tick(101),
+        &session_id,
+        generation,
+        None,
+        AuthorizerDecision::Granted(capability.clone()),
+    );
+    assert!(duplicate.is_empty());
+    assert!(capability.is_live());
+    let stale_tag = decide(
+        &mut machine,
+        tick(102),
+        &session_id,
+        gen_id(generation.get() + 1),
+        None,
+        AuthorizerDecision::Granted(capability.clone()),
+    );
+    assert!(stale_tag.is_empty());
+    assert!(capability.is_live());
+    let admission = machine.admission(&session_id).expect("active admission");
+    assert!(admission.is_authorized());
+    assert_eq!(admission.state(), AdmissionState::Active);
+    assert!(admission.authorized_session().is_some());
+}
+
+fn mint_authorizing_capability(
+    machine: &mut SessionMachine,
+    authorizer: &mut DeviceV1Authorizer,
+    now: Tick,
+    service: &ServiceName,
+    generation: Generation,
+    request_id: RequestId,
+    peer: VerifiedPeer,
+) -> (SessionId, mxcat_core::AuthorizedSession) {
+    let (session_id, _) =
+        reserve_session(machine, now, service, generation, request_id, peer.clone());
+    let begin = start_authorization(machine, now, &session_id, generation, peer);
+    let capability = match authorizer.begin(context_from_begin(&begin)) {
+        Admission::Granted(capability) => capability,
+        other => panic!("expected immediate grant, got {other:?}"),
+    };
+    assert!(capability.is_live());
+    (session_id, capability)
+}
+
+#[test]
+fn late_grant_after_close_invalidates_capability() {
+    let mut machine = SessionMachine::new();
+    let service = name("svc");
+    let generation = listen_service(&mut machine, listen("svc"));
+    let peer_a = peer("HOME");
+    let mut authorizer = authorizer_for(std::slice::from_ref(&peer_a));
+    let (session_id, capability) = mint_authorizing_capability(
+        &mut machine,
+        &mut authorizer,
+        tick(100),
+        &service,
+        generation,
+        request(1),
+        peer_a,
+    );
+    assert_eq!(authorizer.live_session_count(), 1);
+
+    let closed = machine.step(
+        tick(110),
+        Input::Event(Event::ExplicitClose {
+            session_id: session_id.clone(),
+            generation,
+        }),
+    );
+    assert!(closed.iter().any(|effect| matches!(
+        effect,
+        Effect::CancelAuthorization { session_id: id, .. } if *id == session_id
+    )));
+    assert_eq!(
+        machine.admission_state(&session_id),
+        Some(AdmissionState::Closed)
+    );
+    assert!(capability.is_live());
+
+    let late = decide(
+        &mut machine,
+        tick(120),
+        &session_id,
+        generation,
+        None,
+        AuthorizerDecision::Granted(capability.clone()),
+    );
+    assert!(late.is_empty());
+    assert!(!capability.is_live());
+    assert_eq!(authorizer.live_session_count(), 0);
+    assert_eq!(
+        machine.admission_state(&session_id),
+        Some(AdmissionState::Closed)
+    );
+}
+
+#[test]
+fn late_grant_after_authorization_timeout_invalidates_capability() {
+    let mut machine = SessionMachine::new();
+    let service = name("svc");
+    let generation = listen_service(&mut machine, listen("svc"));
+    let peer_a = peer("HOME");
+    let mut authorizer = authorizer_for(std::slice::from_ref(&peer_a));
+    let (session_id, capability) = mint_authorizing_capability(
+        &mut machine,
+        &mut authorizer,
+        tick(100),
+        &service,
+        generation,
+        request(1),
+        peer_a,
+    );
+    assert_eq!(authorizer.live_session_count(), 1);
+
+    let expired = machine.step(tick(30_100), Input::Timer(TimerTick::Tick));
+    assert_eq!(
+        machine.admission_state(&session_id),
+        Some(AdmissionState::Closed)
+    );
+    assert_eq!(
+        machine.closed_reason(&session_id),
+        Some(CloseReason::AuthorizationTimeout)
+    );
+    assert!(
+        expired
+            .iter()
+            .any(|effect| matches!(effect, Effect::ReleaseSlot { .. }))
+    );
+    assert!(capability.is_live());
+
+    let late = decide(
+        &mut machine,
+        tick(30_200),
+        &session_id,
+        generation,
+        None,
+        AuthorizerDecision::Granted(capability.clone()),
+    );
+    assert!(late.is_empty());
+    assert!(!capability.is_live());
+    assert_eq!(authorizer.live_session_count(), 0);
+}
+
+#[test]
+fn stale_generation_grant_rejected_and_invalidated() {
+    let mut machine = SessionMachine::new();
+    let service = name("svc");
+    let generation = listen_service(&mut machine, listen("svc"));
+    let peer_a = peer("HOME");
+    let mut authorizer = authorizer_for(std::slice::from_ref(&peer_a));
+    let (session_id, capability) = mint_authorizing_capability(
+        &mut machine,
+        &mut authorizer,
+        tick(100),
+        &service,
+        generation,
+        request(1),
+        peer_a,
+    );
+    assert_eq!(authorizer.live_session_count(), 1);
+
+    let stale_generation = gen_id(generation.get() + 1);
+    let rejected = decide(
+        &mut machine,
+        tick(110),
+        &session_id,
+        stale_generation,
+        None,
+        AuthorizerDecision::Granted(capability.clone()),
+    );
+    assert!(rejected.is_empty());
+    assert!(!capability.is_live());
+    assert_eq!(authorizer.live_session_count(), 0);
+    assert_eq!(
+        machine.admission_state(&session_id),
+        Some(AdmissionState::Authorizing)
+    );
+}
