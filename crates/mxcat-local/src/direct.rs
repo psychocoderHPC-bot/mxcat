@@ -1887,8 +1887,13 @@ fn validate_refusal_binding(
     if response.request_id.as_ref() != Some(&RequestId::from(request_message_id.clone())) {
         return Err(LocalError::UnexpectedEnvelope("refusal request id"));
     }
-    if response.instance.is_none()
-        || expected_instance.is_some_and(|instance| response.instance.as_ref() != Some(instance))
+    let stale_instance_refusal = response.kind == EnvelopeKind::Reject
+        && response.reason == Some(RefusalReason::StaleInstance)
+        && response.instance.is_some();
+    if !stale_instance_refusal
+        && (response.instance.is_none()
+            || expected_instance
+                .is_some_and(|instance| response.instance.as_ref() != Some(instance)))
     {
         return Err(LocalError::UnexpectedEnvelope("refusal instance"));
     }
@@ -1954,11 +1959,13 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
             let _ = shutdown_tx.send(true);
         });
+        let expected_delay = backoff.next;
+        assert_eq!(expected_delay, ACCEPT_ERROR_BACKOFF_INITIAL * 2);
         let started = Instant::now();
         let stop = wait_accept_error_backoff(&mut shutdown_rx, &mut backoff).await;
         stopper.await.unwrap();
         assert!(stop);
-        assert!(started.elapsed() < backoff.next);
+        assert!(started.elapsed() < expected_delay);
         assert!(started.elapsed() >= Duration::from_millis(5));
     }
 }

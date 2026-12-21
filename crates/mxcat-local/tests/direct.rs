@@ -324,7 +324,7 @@ async fn cancel_releases_attempt_and_capacity() {
 }
 
 #[tokio::test]
-async fn wrong_session_binding_breaks_session_without_peer_switch() {
+async fn wrong_session_binding_preserves_bound_session() {
     let lab = Lab::new();
     let mut listener = DirectListener::bind(config(&lab, ServiceMode::Exclusive))
         .await
@@ -582,6 +582,69 @@ async fn client_deadline_bounds_tls_handshake_for_discover_and_connect() {
     );
     assert_eq!(started.elapsed(), Duration::from_millis(300));
     hold.abort();
+}
+
+#[tokio::test]
+async fn client_deadline_bounds_stalled_discover_exchange() {
+    let lab = Lab::new();
+    let (addr, server) = spawn_scripted_tls_server(&lab, |mut channel| {
+        Box::pin(async move {
+            let _ = channel.recv().await;
+            sleep(Duration::from_secs(30)).await;
+        })
+    })
+    .await;
+    let client = DirectClient::from_identity_dir(&lab.connector_dir).unwrap();
+    let started = Instant::now();
+    let result = client.discover(addr, &service("foo"), deadline(600)).await;
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(result, Err(LocalError::Timeout("startup"))),
+        "stalled discover must fail at caller deadline: {result:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "stalled discover exceeded caller deadline: {elapsed:?}"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn client_deadline_bounds_stalled_reserve_exchange() {
+    let lab = Lab::new();
+    let instance = fresh_instance_id().unwrap();
+    let (addr, server) = spawn_scripted_tls_server(&lab, move |mut channel| {
+        Box::pin(async move {
+            let Ok(discover) = channel.recv().await else {
+                return;
+            };
+            let mut offer = Envelope::new(EnvelopeKind::Offer, discover.service.clone()).unwrap();
+            offer.request_id = Some(RequestId::from(discover.id.clone()));
+            offer.instance = Some(instance);
+            offer.port = Some(Port::new(18080).unwrap());
+            offer.mode = Some(ServiceMode::Exclusive);
+            offer.availability = Some(Availability::Available);
+            if channel.send(&offer).await.is_err() {
+                return;
+            }
+            let _ = channel.recv().await;
+            sleep(Duration::from_secs(30)).await;
+        })
+    })
+    .await;
+    let client = DirectClient::from_identity_dir(&lab.connector_dir).unwrap();
+    let started = Instant::now();
+    let result = client.connect(addr, &service("foo"), deadline(600)).await;
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(result, Err(LocalError::Timeout("startup"))),
+        "stalled reserve must fail at caller deadline: {result:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "stalled reserve exceeded caller deadline: {elapsed:?}"
+    );
+    server.abort();
 }
 
 #[tokio::test]
@@ -1298,6 +1361,93 @@ async fn client_rejects_unbound_reserve_busy_and_reject_responses() {
         .unwrap_err();
     assert!(matches!(err, LocalError::UnexpectedEnvelope(_)), "{err:?}");
     let _ = timeout(Duration::from_secs(1), server).await;
+
+    let (address, server) = spawn_scripted_tls_server(&lab, |mut channel| {
+        Box::pin(async move {
+            let discover = channel.recv().await.unwrap();
+            let offer_instance = fresh_instance_id().unwrap();
+            let mut offer = Envelope::new(EnvelopeKind::Offer, service("foo")).unwrap();
+            offer.request_id = Some(RequestId::from(discover.id.clone()));
+            offer.instance = Some(offer_instance);
+            offer.port = Some(Port::new(18080).unwrap());
+            offer.mode = Some(ServiceMode::Exclusive);
+            offer.availability = Some(Availability::Available);
+            channel.send(&offer).await.unwrap();
+            let reserve = channel.recv().await.unwrap();
+            assert_eq!(reserve.kind, EnvelopeKind::Reserve);
+            let mut reject = Envelope::new(EnvelopeKind::Reject, service("foo")).unwrap();
+            reject.request_id = Some(RequestId::from(reserve.id.clone()));
+            reject.instance = Some(fresh_instance_id().unwrap());
+            reject.reason = Some(RefusalReason::Denied);
+            channel.send(&reject).await.unwrap();
+        })
+    })
+    .await;
+    let err = client
+        .connect(address, &svc, deadline(2000))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, LocalError::UnexpectedEnvelope("refusal instance")),
+        "{err:?}"
+    );
+    let _ = timeout(Duration::from_secs(1), server).await;
+}
+
+#[tokio::test]
+async fn stale_instance_reserve_refusal_maps_to_stale_instance() {
+    let lab = Lab::new();
+    let client = DirectClient::from_identity_dir(&lab.connector_dir).unwrap();
+    let svc = service("foo");
+    let current_instance = fresh_instance_id().unwrap();
+    let (address, server) = spawn_scripted_tls_server(&lab, move |mut channel| {
+        Box::pin(async move {
+            let discover = channel.recv().await.unwrap();
+            let offered_instance = fresh_instance_id().unwrap();
+            assert_ne!(offered_instance, current_instance);
+            let mut offer = Envelope::new(EnvelopeKind::Offer, service("foo")).unwrap();
+            offer.request_id = Some(RequestId::from(discover.id.clone()));
+            offer.instance = Some(offered_instance);
+            offer.port = Some(Port::new(18080).unwrap());
+            offer.mode = Some(ServiceMode::Exclusive);
+            offer.availability = Some(Availability::Available);
+            channel.send(&offer).await.unwrap();
+            let reserve = channel.recv().await.unwrap();
+            assert_eq!(reserve.kind, EnvelopeKind::Reserve);
+            let mut reject = Envelope::new(EnvelopeKind::Reject, service("foo")).unwrap();
+            reject.request_id = Some(RequestId::from(reserve.id.clone()));
+            reject.instance = Some(current_instance);
+            reject.reason = Some(RefusalReason::StaleInstance);
+            channel.send(&reject).await.unwrap();
+        })
+    })
+    .await;
+    let err = client
+        .connect(address, &svc, deadline(2000))
+        .await
+        .unwrap_err();
+    assert_eq!(err, LocalError::StaleInstance);
+    let _ = timeout(Duration::from_secs(1), server).await;
+
+    let listener = DirectListener::bind(config(&lab, ServiceMode::Exclusive))
+        .await
+        .unwrap();
+    let address = listener.local_addr();
+    let mut raw = raw_tls_client(&lab, address).await;
+    let discover = Envelope::discover(svc.clone()).unwrap();
+    raw.send(&discover).await.unwrap();
+    let offer = raw.recv().await.unwrap();
+    let mut reserve = Envelope::new(EnvelopeKind::Reserve, svc).unwrap();
+    reserve.request_id = Some(RequestId::from(offer.id.clone()));
+    reserve.instance = Some(fresh_instance_id().unwrap());
+    reserve.attempt = Some(mxcat_local::fresh_attempt_id().unwrap());
+    raw.send(&reserve).await.unwrap();
+    let reject = raw.recv().await.unwrap();
+    assert_eq!(reject.kind, EnvelopeKind::Reject);
+    assert_eq!(reject.reason, Some(RefusalReason::StaleInstance));
+    assert_eq!(reject.request_id, Some(RequestId::from(reserve.id.clone())));
+    assert_eq!(reject.instance.as_ref(), Some(listener.instance_id()));
+    listener.shutdown().await;
 }
 
 #[tokio::test]

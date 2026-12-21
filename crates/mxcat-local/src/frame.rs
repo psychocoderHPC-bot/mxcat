@@ -128,8 +128,15 @@ impl FrameWriter {
     {
         let frame = encode_frame(payload)?;
         self.flush_pending(writer).await?;
+        let written = writer
+            .write(&frame)
+            .await
+            .map_err(|err| FrameError::Io(err.kind()))?;
+        if written == 0 {
+            return Err(FrameError::Io(std::io::ErrorKind::WriteZero));
+        }
         self.buf = frame;
-        self.offset = 0;
+        self.offset = written;
         self.flush_pending(writer).await
     }
 
@@ -205,8 +212,45 @@ pub fn encode_envelope(envelope: &Envelope) -> Result<Vec<u8>, LocalError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
     use std::time::Duration;
-    use tokio::io::{AsyncReadExt, duplex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+    struct ScriptedWriter {
+        first: Option<Result<usize, io::ErrorKind>>,
+        bytes: Vec<u8>,
+    }
+
+    impl AsyncWrite for ScriptedWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if let Some(first) = self.first.take() {
+                return match first {
+                    Ok(limit) => {
+                        let n = limit.min(buf.len());
+                        self.bytes.extend_from_slice(&buf[..n]);
+                        Poll::Ready(Ok(n))
+                    }
+                    Err(kind) => Poll::Ready(Err(io::Error::from(kind))),
+                };
+            }
+            self.bytes.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn frame_writer_resumes_cancelled_partial_frame_in_order() {
@@ -236,5 +280,53 @@ mod tests {
         assert_eq!(received, expected);
         assert!(state.buf.is_empty());
         assert_eq!(state.offset, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn frame_writer_drops_frame_cancelled_before_first_write() {
+        let (mut writer, mut reader) = duplex(4);
+        writer.write_all(b"full").await.unwrap();
+        let mut state = FrameWriter::new();
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(10),
+            state.write_payload(&mut writer, b"cancelled"),
+        )
+        .await;
+        assert!(cancelled.is_err());
+        assert!(state.buf.is_empty());
+        assert_eq!(state.offset, 0);
+
+        let expected = [
+            b"full".as_slice(),
+            encode_frame(b"next").unwrap().as_slice(),
+        ]
+        .concat();
+        let mut received = vec![0u8; expected.len()];
+        let send = state.write_payload(&mut writer, b"next");
+        let read = reader.read_exact(&mut received);
+        let (sent, read) = tokio::join!(send, read);
+        sent.unwrap();
+        read.unwrap();
+        assert_eq!(received, expected);
+        assert!(state.buf.is_empty());
+        assert_eq!(state.offset, 0);
+    }
+
+    #[tokio::test]
+    async fn frame_writer_drops_frame_after_first_write_error_or_zero() {
+        for first in [Err(io::ErrorKind::BrokenPipe), Ok(0usize)] {
+            let mut writer = ScriptedWriter {
+                first: Some(first),
+                bytes: Vec::new(),
+            };
+            let mut state = FrameWriter::new();
+            assert!(state.write_payload(&mut writer, b"failed").await.is_err());
+            assert!(state.buf.is_empty());
+            assert_eq!(state.offset, 0);
+            assert!(writer.bytes.is_empty());
+
+            state.write_payload(&mut writer, b"next").await.unwrap();
+            assert_eq!(writer.bytes, encode_frame(b"next").unwrap());
+        }
     }
 }
