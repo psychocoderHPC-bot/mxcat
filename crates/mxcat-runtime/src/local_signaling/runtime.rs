@@ -387,8 +387,11 @@ fn listener_policy(
     LocalListenerPolicy::new(expected.clone()).map_err(EngineError::Core)
 }
 
-fn local_authorizer(policy: &LocalListenerPolicy) -> Result<LocalAuthorizer, EngineError> {
-    LocalAuthorizer::new(policy.clone()).map_err(EngineError::Core)
+fn local_authorizer(
+    policy: &LocalListenerPolicy,
+    local_role: LocalRole,
+) -> Result<LocalAuthorizer, EngineError> {
+    LocalAuthorizer::new_for_local_role(policy.clone(), local_role).map_err(EngineError::Core)
 }
 
 fn verified_certificate(
@@ -1548,7 +1551,7 @@ async fn run_listener_session_inner(
         }
         Err(error) => return Err(EngineError::Core(error)),
     }
-    let mut authorizer = local_authorizer(&env.policy)?;
+    let mut authorizer = local_authorizer(&env.policy, LocalRole::Listener)?;
     let capability = match authorize_local_session(
         &mut authorizer,
         sig.as_ref().expect("session present"),
@@ -2129,7 +2132,7 @@ async fn run_connector_session_inner(
         ));
     }
     let path = apply_selected_path(&peer, &env.status, env.ice_interface.as_deref()).await?;
-    let mut authorizer = local_authorizer(&env.policy)?;
+    let mut authorizer = local_authorizer(&env.policy, LocalRole::Connector)?;
     let capability = authorize_local_session(
         &mut authorizer,
         sig.as_ref().expect("session present"),
@@ -3276,6 +3279,79 @@ mod tests {
         let stale = check_mdns_identity(&second, &first, &discovered, &discovered)
             .expect_err("stale generation must be rejected");
         assert_eq!(stale.to_ipc_error().code, "NEGOTIATION_FAILED");
+    }
+
+    fn runtime_test_principal(
+        local_role: LocalRole,
+        name: &str,
+        fp_byte: u8,
+    ) -> core::VerifiedCertificate {
+        let fp = core::CertificateFingerprint::from_bytes([fp_byte; 32]);
+        let binding = core::ChannelBinding::from_bytes([0x22; 32]);
+        let proof =
+            LocalChannelProof::new(core::SIGNALING_ALPN, fp.clone(), binding).expect("test proof");
+        let peer_name = LocalPeerName::new(name).expect("test peer name");
+        let expected = ExpectedPeerNames::new([peer_name.clone()]).expect("test expected");
+        LocalCertificateEvidence::new(local_role, vec![peer_name], fp, proof)
+            .expect("test evidence")
+            .verify(&expected)
+            .expect("test verified principal")
+    }
+
+    fn runtime_test_context(
+        session_byte: u8,
+        principal: core::VerifiedCertificate,
+    ) -> LocalSessionContext {
+        LocalSessionContext::new(
+            core::SessionId::from_bytes([session_byte; 16]),
+            Generation::new(1).expect("test generation"),
+            principal,
+            true,
+            LocalAuthorizationMethod::LocalMtlsV1,
+        )
+        .expect("test context")
+    }
+
+    #[test]
+    fn local_authorizer_enforces_expected_peer_role_per_local_role() {
+        // Listener side expects connector principals.
+        let connector_name = LocalPeerName::new("connector.mxcat.test").expect("name");
+        let policy =
+            LocalListenerPolicy::new(ExpectedPeerNames::new([connector_name]).expect("expected"))
+                .expect("policy");
+        let mut listener_side = local_authorizer(&policy, LocalRole::Listener).expect("authorizer");
+        assert_eq!(listener_side.expected_peer_role(), LocalRole::Connector);
+        let wrong_listener =
+            runtime_test_principal(LocalRole::Connector, "connector.mxcat.test", 0x11);
+        assert!(matches!(
+            listener_side.authorize_local(runtime_test_context(0x31, wrong_listener)),
+            core::Admission::Denied(core::DenialCode::UnapprovedPeer)
+        ));
+        let connector = runtime_test_principal(LocalRole::Listener, "connector.mxcat.test", 0x12);
+        assert!(matches!(
+            listener_side.authorize_local(runtime_test_context(0x32, connector)),
+            core::Admission::Granted(_)
+        ));
+
+        // Connector side expects listener principals.
+        let listener_name = LocalPeerName::new("listener.mxcat.test").expect("name");
+        let policy =
+            LocalListenerPolicy::new(ExpectedPeerNames::new([listener_name]).expect("expected"))
+                .expect("policy");
+        let mut connector_side =
+            local_authorizer(&policy, LocalRole::Connector).expect("authorizer");
+        assert_eq!(connector_side.expected_peer_role(), LocalRole::Listener);
+        let wrong_connector =
+            runtime_test_principal(LocalRole::Listener, "listener.mxcat.test", 0x13);
+        assert!(matches!(
+            connector_side.authorize_local(runtime_test_context(0x33, wrong_connector)),
+            core::Admission::Denied(core::DenialCode::UnapprovedPeer)
+        ));
+        let listener = runtime_test_principal(LocalRole::Connector, "listener.mxcat.test", 0x14);
+        assert!(matches!(
+            connector_side.authorize_local(runtime_test_context(0x34, listener)),
+            core::Admission::Granted(_)
+        ));
     }
 
     #[test]

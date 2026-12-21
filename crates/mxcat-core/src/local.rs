@@ -1137,16 +1137,30 @@ struct IssuedLocalSession {
 #[derive(Debug)]
 pub struct LocalAuthorizer {
     policy: LocalListenerPolicy,
+    expected_peer_role: LocalRole,
     issued: BTreeMap<SessionId, IssuedLocalSession>,
     revoked_peers: BTreeSet<LocalPeerName>,
 }
 
 impl LocalAuthorizer {
-    /// Construct an authorizer from a validated local listener policy.
+    /// Construct a listener-side authorizer from a validated local listener
+    /// policy, expecting authenticated connector principals.
     pub fn new(policy: LocalListenerPolicy) -> CoreResult<Self> {
+        Self::new_for_local_role(policy, LocalRole::Listener)
+    }
+
+    /// Construct an authorizer for one side of the local TLS connection.
+    ///
+    /// The expected authenticated peer role is the opposite of `local_role`:
+    /// listeners authorize connectors and connectors authorize listeners.
+    pub fn new_for_local_role(
+        policy: LocalListenerPolicy,
+        local_role: LocalRole,
+    ) -> CoreResult<Self> {
         policy.validate()?;
         Ok(Self {
             policy,
+            expected_peer_role: local_role.peer_role(),
             issued: BTreeMap::new(),
             revoked_peers: BTreeSet::new(),
         })
@@ -1155,6 +1169,11 @@ impl LocalAuthorizer {
     /// Listener policy currently in force.
     pub const fn policy(&self) -> &LocalListenerPolicy {
         &self.policy
+    }
+
+    /// Authenticated peer role required by this authorizer.
+    pub const fn expected_peer_role(&self) -> LocalRole {
+        self.expected_peer_role
     }
 
     /// Invalidate one session capability while keeping policy state.
@@ -1216,7 +1235,7 @@ impl LocalAuthorizer {
             return Admission::Denied(DenialCode::DtlsNotBound);
         }
         let principal = context.principal();
-        if principal.peer_role() != LocalRole::Connector {
+        if principal.peer_role() != self.expected_peer_role {
             return Admission::Denied(DenialCode::UnapprovedPeer);
         }
         if self.revoked_peers.contains(principal.peer_name())
