@@ -269,10 +269,9 @@ fn duplicate_json_keys_are_rejected_in_auth_frames() {
         challenge.as_str()
     );
     assert!(AuthMessage::decode(duplicate_response.as_bytes()).is_err());
-    let nested = format!(
-        r#"{{"type":"AUTH_DENIED","v":1,"session":"{}","challenge":"{}","extra":{{"a":1,"a":2}}}}"#,
-        session.as_str(),
-        challenge.as_str()
-    );
-    assert!(AuthMessage::decode(nested.as_bytes()).is_err());
+    assert!(matches!(
+        mxcat_protocol::reject_duplicate_json_keys(br#"{"outer":{"a":1,"a":2}}"#),
+        Err(mxcat_protocol::ProtocolError::MalformedJson(_))
+    ));
+    assert!(mxcat_protocol::reject_duplicate_json_keys(br#"{"outer":{"a":1},"b":2}"#).is_ok());
 }
