@@ -940,12 +940,17 @@ impl LocalRtcPolicy {
         self.check_local_candidate(local_kind, local_address)?;
         match remote_kind {
             CandidateKind::Host => {}
+            CandidateKind::PeerReflexive if self.loopback_test_mode => {}
             CandidateKind::PeerReflexive => {
                 return Err(LocalPolicyViolation::PeerReflexiveRemotePath);
             }
             other => return Err(LocalPolicyViolation::NonHostRemote(other)),
         }
-        self.check_remote_candidate(remote_kind, remote_address)?;
+        if remote_kind == CandidateKind::PeerReflexive && self.loopback_test_mode {
+            self.check_remote_candidate(CandidateKind::Host, remote_address)?;
+        } else {
+            self.check_remote_candidate(remote_kind, remote_address)?;
+        }
         if !protocol_is_udp(local_protocol) {
             return Err(LocalPolicyViolation::ProtocolNotUdp {
                 side: "local",
