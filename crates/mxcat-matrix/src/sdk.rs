@@ -948,7 +948,19 @@ impl SdkMatrix {
         match self.client.oauth().refresh_access_token().await {
             Ok(()) => {
                 let credentials = self.session_credentials(now_ms)?;
-                let whoami = self.whoami().await?;
+                let whoami = match self.whoami().await {
+                    Ok(whoami) => whoami,
+                    Err(error) => {
+                        // The refresh token was already rotated and consumed.
+                        // Surface the new credentials with the confirmation
+                        // failure so the caller can persist them instead of
+                        // dropping the only valid refresh token.
+                        return Err(SdkError::RestoreAfterRefresh {
+                            refreshed: Box::new(credentials),
+                            source: Box::new(error),
+                        });
+                    }
+                };
                 Ok(Ok(SdkSessionInfo {
                     whoami,
                     credentials,
@@ -1530,12 +1542,25 @@ impl SdkVerification {
         }
         self.refresh_sas();
         match self.request.state() {
-            VerificationRequestState::Ready { .. } if !self.started_sas => {
-                self.started_sas = true;
+            VerificationRequestState::Ready { their_methods, .. } if !self.started_sas => {
+                if !their_methods.contains(&VerificationMethod::SasV1) {
+                    let reason = "the other device does not support SAS verification";
+                    self.mark_terminal_failure(reason);
+                    return Err(SdkError::VerificationUnsupported(reason.to_owned()));
+                }
                 match self.request.start_sas().await {
-                    Ok(Some(sas)) => self.sas = Some(sas),
-                    Ok(None) => {}
+                    Ok(Some(sas)) => {
+                        self.started_sas = true;
+                        self.sas = Some(sas);
+                    }
+                    Ok(None) => {
+                        // The request was not ready when start_sas ran, or a
+                        // concurrent state transition raced it. Keep
+                        // `started_sas` false so the next poll retries rather
+                        // than stalling in the accepted state forever.
+                    }
                     Err(error) => {
+                        self.started_sas = true;
                         self.mark_terminal_failure("SAS verification start could not be delivered");
                         return Err(map_sdk_error(error));
                     }
@@ -3900,6 +3925,61 @@ mod tests {
                 .iter()
                 .any(|request| request.path.ends_with("/oauth/token")
                     && request.body.contains("test-fixture-old-refresh"))
+        );
+    }
+
+    #[tokio::test]
+    async fn sdk_refresh_confirmation_failure_surfaces_rotated_credentials() {
+        let server = ScriptedMockServer::start(vec![
+            (
+                200,
+                r#"{"user_id":"@alice:example.org","device_id":"LOCAL","is_guest":false}"#
+                    .to_owned(),
+            ),
+            (
+                503,
+                r#"{"errcode":"M_UNKNOWN","error":"transient"}"#.to_owned(),
+            ),
+        ]);
+        let (sdk, _temp) = fresh_local_sdk(server.addr).await;
+        let credentials =
+            oauth_credentials("test-fixture-old-access", Some("test-fixture-old-refresh"));
+        sdk.restore_oauth_session(&credentials, 1)
+            .await
+            .expect("restore succeeds");
+        let error = match sdk.refresh_oauth_session_async(2).await {
+            Ok(Ok(_)) => panic!("post-refresh whoami failure must fail refresh"),
+            Ok(Err(class)) => panic!("unexpected refresh class: {class:?}"),
+            Err(error) => error,
+        };
+        let SdkError::RestoreAfterRefresh { refreshed, source } = error else {
+            panic!("expected RestoreAfterRefresh, got different error: {error:?}");
+        };
+        assert!(matches!(&*source, SdkError::HttpApi(503)));
+        assert_eq!(refreshed.access_token, "test-fixture-new-access");
+        assert_eq!(
+            refreshed.refresh_token.as_deref(),
+            Some("test-fixture-new-refresh")
+        );
+        assert!(refreshed.oauth_session_json.is_some());
+        let requests = server.requests();
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.path.ends_with("/oauth/token")
+                    && request.body.contains("test-fixture-old-refresh")),
+            "expected refresh token exchange on mock homeserver"
+        );
+        let whoami: Vec<_> = requests
+            .iter()
+            .filter(|request| request.path.ends_with("/whoami"))
+            .collect();
+        assert_eq!(whoami.len(), 2);
+        assert!(
+            whoami[1]
+                .headers
+                .to_ascii_lowercase()
+                .contains("authorization: bearer test-fixture-new-access")
         );
     }
 

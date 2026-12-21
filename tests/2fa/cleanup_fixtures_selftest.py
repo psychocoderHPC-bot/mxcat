@@ -187,6 +187,16 @@ def main() -> int:
             and valid_link_target.is_dir(),
             "cleanup must refuse a symlink target even with a trailing slash",
         )
+        result = run_cleanup(SCRIPT, f"{target_link}/.")
+        check(
+            checks,
+            "symlink_target_dot_suffix_refused",
+            result.returncode != 0
+            and target_link.is_symlink()
+            and valid_link_target.is_dir()
+            and (valid_link_target / ".mxcat-2fa-disposable-fixture").is_file(),
+            "cleanup must refuse a symlink target spelled with a link/. suffix",
+        )
 
     failed = [item for item in checks if item["status"] != "PASS"]
     report = {

@@ -1124,7 +1124,8 @@ fn create_os_listener(addr: SocketAddr) -> TcpResult<std::net::TcpListener> {
     use nix::errno::Errno;
     use nix::sys::socket::{
         AddressFamily, Backlog, SockFlag, SockProtocol, SockType, SockaddrIn, SockaddrIn6, bind,
-        listen, setsockopt, socket, sockopt::Ipv6V6Only,
+        listen, setsockopt, socket,
+        sockopt::{Ipv6V6Only, ReuseAddr},
     };
 
     fn map_errno(error: Errno) -> TcpError {
@@ -1150,6 +1151,7 @@ fn create_os_listener(addr: SocketAddr) -> TcpResult<std::net::TcpListener> {
         SockProtocol::Tcp,
     )
     .map_err(map_errno)?;
+    setsockopt(&fd, ReuseAddr, &true).map_err(map_errno)?;
     match addr {
         SocketAddr::V4(v4) => {
             let sockaddr = SockaddrIn::from(v4);
