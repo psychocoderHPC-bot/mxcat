@@ -667,6 +667,32 @@ fn local_authorizer_capability_and_policy_boundaries() {
 }
 
 #[test]
+fn local_authorizer_rejects_listener_role_principal_for_connector_sessions() {
+    let listener = listener_principal("listener.mxcat.test", 0x91);
+    assert_eq!(listener.peer_role(), LocalRole::Listener);
+    let policy = LocalListenerPolicy::new(expected_one("listener.mxcat.test")).expect("policy");
+    let mut authorizer = LocalAuthorizer::new(policy).expect("authorizer");
+    let context = local_context(0x11, 1, listener, LocalAuthorizationMethod::LocalMtlsV1);
+    assert!(context.validate().is_ok());
+    assert!(matches!(
+        authorizer.authorize_local(context),
+        Admission::Denied(mxcat_core::DenialCode::UnapprovedPeer)
+    ));
+    assert_eq!(authorizer.live_session_count(), 0);
+
+    let connector = local_principal("connector.mxcat.test", 0x92);
+    assert_eq!(connector.peer_role(), LocalRole::Connector);
+    let policy = LocalListenerPolicy::new(expected_one("connector.mxcat.test")).expect("policy");
+    let mut authorizer = LocalAuthorizer::new(policy).expect("authorizer");
+    let context = local_context(0x12, 1, connector, LocalAuthorizationMethod::LocalMtlsV1);
+    assert!(matches!(
+        authorizer.authorize_local(context),
+        Admission::Granted(_)
+    ));
+    assert_eq!(authorizer.live_session_count(), 1);
+}
+
+#[test]
 fn local_and_matrix_authorizers_cannot_cross_grant() {
     let local_peer = local_principal("connector.mxcat.test", 0x77);
     let local_policy =

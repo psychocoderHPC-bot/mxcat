@@ -1216,6 +1216,9 @@ impl LocalAuthorizer {
             return Admission::Denied(DenialCode::DtlsNotBound);
         }
         let principal = context.principal();
+        if principal.peer_role() != LocalRole::Connector {
+            return Admission::Denied(DenialCode::UnapprovedPeer);
+        }
         if self.revoked_peers.contains(principal.peer_name())
             || !self.policy.is_peer_approved(principal.peer_name())
         {
