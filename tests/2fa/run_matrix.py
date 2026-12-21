@@ -55,11 +55,22 @@ FIXTURE_SCRIPT_TO_PRECHECK = {
 }
 
 
+def is_regular_file(path: Path | None) -> bool:
+    if path is None:
+        return False
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
 def sha256_file(path: Path | None) -> str | None:
-    if path is None or not path.is_file():
+    if path is None:
         return None
     digest = hashlib.sha256()
     try:
+        if not path.is_file():
+            return None
         with path.open("rb") as handle:
             for chunk in iter(lambda: handle.read(1024 * 1024), b""):
                 digest.update(chunk)
@@ -693,7 +704,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="mxcat-2fa-matrix-") as tmp:
         tmpdir = Path(tmp)
         prechecks = collect_prechecks(
-            tmpdir, binary if binary and binary.is_file() else None, args.require_cli
+            tmpdir, binary if is_regular_file(binary) else None, args.require_cli
         )
 
     probe_result = prechecks["private_input_harness"].get("result", {})

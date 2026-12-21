@@ -63,8 +63,14 @@ EXPECTED_ANDROID_EVENT_IDS = {
 def exact_id_set(items: Any, expected: set[str]) -> bool:
     if not isinstance(items, list):
         return False
-    ids = [item.get("id") for item in items if isinstance(item, dict)]
-    return len(ids) == len(items) and set(ids) == expected
+    if not all(isinstance(item, dict) for item in items):
+        return False
+    ids = [item.get("id") for item in items]
+    return (
+        all(isinstance(item_id, str) for item_id in ids)
+        and len(ids) == len(set(ids)) == len(expected)
+        and set(ids) == expected
+    )
 
 
 def main() -> int:
@@ -77,6 +83,12 @@ def main() -> int:
 
     check(checks, "schema", fixtures.get("schema") == 1 and fixtures.get("synthetic_test_only") is True,
           "schema and test-only marker")
+    check(checks, "exact-id-set-rejects-duplicates",
+          not exact_id_set(
+              [{"id": "A"}, {"id": "A"}, {"id": "B"}], {"A", "B"}
+          )
+          and exact_id_set([{"id": "A"}, {"id": "B"}], {"A", "B"}),
+          "exact_id_set rejects duplicate IDs even when all expected IDs are present")
     expected_ids = [f"F{i:02d}" for i in range(1, 15)]
     check(checks, "acceptance-ids", fixtures.get("acceptance_ids") == expected_ids,
           "F01-F14 listed")

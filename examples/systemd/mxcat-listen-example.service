@@ -18,11 +18,11 @@
 #   systemctl --user enable --now mxcat-listen-example.service
 #
 # This example uses the "default" profile. If you change --profile default to
-# another profile, also update --profile in BOTH ExecStart and ExecStop,
-# Description, After=, Wants=, BindsTo=, and PartOf= to
-# mxcat-daemon@<profile>.service, install/enable that daemon instance, and pick
-# a matching listener unit name so stopping or restarting the daemon manages
-# the listener for the same profile.
+# another profile, also update --profile in BOTH ExecStart and ExecStop, update
+# the profile text in Description=, change the After=, Wants=, BindsTo=, and
+# PartOf= unit references to mxcat-daemon@<profile>.service, install/enable
+# that daemon instance, and pick a matching listener unit name so stopping or
+# restarting the daemon manages the listener for the same profile.
 #
 # The foreground "mxcat listen" process attaches to the daemon and stays
 # active while the listener runs. If the daemon exits unexpectedly, the CLI

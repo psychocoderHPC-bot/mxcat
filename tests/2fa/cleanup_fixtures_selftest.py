@@ -331,6 +331,16 @@ def main() -> int:
             "generator must refuse symlink output spelled with a trailing dot",
         )
 
+        result = run_generator("")
+        check(
+            checks,
+            "generator_explicit_empty_out_refused",
+            result.returncode != 0
+            and "non-empty" in result.stderr
+            and "--out requires a non-empty path" in result.stderr,
+            "generator must reject an explicit empty --out value",
+        )
+
         nonempty = tmp / "generator-nonempty"
         nonempty.mkdir(mode=0o700)
         (nonempty / "sentinel").write_text("keep\n", encoding="utf-8")

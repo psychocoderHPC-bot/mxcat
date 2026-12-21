@@ -50,6 +50,19 @@ class UnreadablePath:
         return "/synthetic/unreadable-binary"
 
 
+class InaccessibleStatPath:
+    """Synthetic path whose is_file() check raises PermissionError."""
+
+    def is_file(self) -> bool:
+        raise PermissionError("synthetic inaccessible ancestor")
+
+    def open(self, mode: str = "rb") -> None:
+        raise AssertionError("open must not be reached")
+
+    def __str__(self) -> str:
+        return "/synthetic/inaccessible-ancestor-binary"
+
+
 def isolated_git_env(root: Path) -> dict[str, str]:
     """Build a minimal git environment unaffected by caller config or GIT_* vars."""
     home = root / "home"
@@ -198,6 +211,17 @@ def main() -> int:
                 and provenance["binary_sha256_actual"] is None
                 and any("cannot be read" in reason for reason in reasons),
                 "unreadable binary path becomes a MISMATCH report instead of raising",
+            )
+            provenance, reasons = run_matrix.build_binary_provenance(
+                InaccessibleStatPath(), workspace_rev, workspace_tree, sha
+            )
+            check(
+                checks,
+                "inaccessible_stat_binary_reports_mismatch",
+                provenance["status"] == "MISMATCH"
+                and provenance["binary_sha256_actual"] is None
+                and any("cannot be read" in reason for reason in reasons),
+                "is_file PermissionError becomes a MISMATCH report instead of raising",
             )
         finally:
             (

@@ -28,12 +28,14 @@ USAGE
 }
 
 out=""
+out_supplied=0
 dry_run=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --out)
       [ "$#" -ge 2 ] || { echo "generate-fixtures: --out requires a path" >&2; exit 2; }
       out="$2"
+      out_supplied=1
       shift 2
       ;;
     --dry-run)
@@ -52,13 +54,16 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-if [ -z "$out" ]; then
+if [ "$out_supplied" -eq 0 ]; then
   if [ "$dry_run" -eq 1 ]; then
     out="/tmp/mxcat-2fa-fixtures-dry-run"
   else
     out="$(mktemp -d /tmp/mxcat-2fa-fixtures-XXXXXX)"
     chmod 0700 "$out"
   fi
+elif [ -z "$out" ]; then
+  echo "generate-fixtures: --out requires a non-empty path" >&2
+  exit 2
 fi
 
 python3 - "$repo_root" "$vectors" "$out" "$dry_run" <<'PY'
