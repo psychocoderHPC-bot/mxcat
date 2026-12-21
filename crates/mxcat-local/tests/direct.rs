@@ -571,7 +571,7 @@ async fn client_attempt_timeout_is_bounded_by_caller_deadline() {
         .discover_with_peer(address, &service("foo"), deadline(250))
         .await;
     assert!(
-        matches!(discover, Err(LocalError::Timeout(_))),
+        matches!(discover, Err(LocalError::Timeout("startup"))),
         "{discover:?}"
     );
     assert!(
@@ -585,7 +585,7 @@ async fn client_attempt_timeout_is_bounded_by_caller_deadline() {
         .connect(address, &service("foo"), deadline(250))
         .await;
     assert!(
-        matches!(connect, Err(LocalError::Timeout(_))),
+        matches!(connect, Err(LocalError::Timeout("startup"))),
         "{connect:?}"
     );
     assert!(
@@ -596,6 +596,76 @@ async fn client_attempt_timeout_is_bounded_by_caller_deadline() {
 
     stall.abort();
     let _ = stall.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn discover_attempt_timeout_covers_offer_stall() {
+    let lab = Lab::new();
+    let client = DirectClient::from_identity_dir(&lab.connector_dir).unwrap();
+    let (address, server) = spawn_scripted_tls_server(&lab, |mut channel| {
+        Box::pin(async move {
+            let discover = channel.recv().await.unwrap();
+            assert_eq!(discover.kind, EnvelopeKind::Discover);
+            sleep(Duration::from_secs(60)).await;
+        })
+    })
+    .await;
+
+    let started = Instant::now();
+    let result = client
+        .discover_with_peer(address, &service("foo"), deadline(250))
+        .await;
+    assert!(
+        matches!(result, Err(LocalError::Timeout("startup"))),
+        "{result:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "discover offer stall exceeded caller deadline: {:?}",
+        started.elapsed()
+    );
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn connect_attempt_timeout_covers_reserve_grant_stall() {
+    let lab = Lab::new();
+    let client = DirectClient::from_identity_dir(&lab.connector_dir).unwrap();
+    let (address, server) = spawn_scripted_tls_server(&lab, |mut channel| {
+        Box::pin(async move {
+            let discover = channel.recv().await.unwrap();
+            assert_eq!(discover.kind, EnvelopeKind::Discover);
+            let offer_instance = fresh_instance_id().unwrap();
+            let mut offer = Envelope::new(EnvelopeKind::Offer, service("foo")).unwrap();
+            offer.request_id = Some(RequestId::from(discover.id.clone()));
+            offer.instance = Some(offer_instance);
+            offer.port = Some(Port::new(18080).unwrap());
+            offer.mode = Some(ServiceMode::Exclusive);
+            offer.availability = Some(Availability::Available);
+            channel.send(&offer).await.unwrap();
+            let reserve = channel.recv().await.unwrap();
+            assert_eq!(reserve.kind, EnvelopeKind::Reserve);
+            sleep(Duration::from_secs(60)).await;
+        })
+    })
+    .await;
+
+    let started = Instant::now();
+    let result = client
+        .connect(address, &service("foo"), deadline(250))
+        .await;
+    assert!(
+        matches!(result, Err(LocalError::Timeout("startup"))),
+        "{result:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "reserve/grant stall exceeded caller deadline: {:?}",
+        started.elapsed()
+    );
+    server.abort();
+    let _ = server.await;
 }
 
 #[tokio::test]
@@ -1129,6 +1199,74 @@ async fn terminal_recv_frame_error_closes_tls_channel() {
         "peer must not read a frame after terminal session error: {peer_read:?}"
     );
     drop(listener_session);
+    listener.shutdown().await;
+}
+
+#[tokio::test]
+async fn terminal_send_error_closes_tls_channel() {
+    let lab = Lab::new();
+    let mut listener = DirectListener::bind(config(&lab, ServiceMode::Exclusive))
+        .await
+        .unwrap();
+    let address = listener.local_addr();
+    let mut stream = raw_tls_stream(&lab, address).await;
+    let svc = service("foo");
+    let discover = Envelope::discover(svc.clone()).unwrap();
+    let discover_bytes = mxcat_local::encode_envelope(&discover).unwrap();
+    mxcat_local::write_frame(&mut stream, &discover_bytes)
+        .await
+        .unwrap();
+    let offer_payload = mxcat_local::read_frame(&mut stream).await.unwrap();
+    let offer = mxcat_local::decode_envelope(&offer_payload).unwrap();
+    assert_eq!(offer.kind, EnvelopeKind::Offer);
+    let mut reserve = Envelope::new(EnvelopeKind::Reserve, svc).unwrap();
+    reserve.request_id = Some(RequestId::from(offer.id.clone()));
+    reserve.instance = offer.instance.clone();
+    reserve.attempt = Some(mxcat_local::fresh_attempt_id().unwrap());
+    let reserve_bytes = mxcat_local::encode_envelope(&reserve).unwrap();
+    mxcat_local::write_frame(&mut stream, &reserve_bytes)
+        .await
+        .unwrap();
+    let grant_payload = mxcat_local::read_frame(&mut stream).await.unwrap();
+    let grant = mxcat_local::decode_envelope(&grant_payload).unwrap();
+    assert_eq!(grant.kind, EnvelopeKind::Grant);
+
+    let mut listener_session = accept_session(&mut listener).await;
+    let answer = rtc_answer(&listener_session);
+    listener_session.send(&answer).await.unwrap();
+    let answer_payload = mxcat_local::read_frame(&mut stream).await.unwrap();
+    let answer = mxcat_local::decode_envelope(&answer_payload).unwrap();
+    assert_eq!(answer.kind, EnvelopeKind::RtcAnswer);
+
+    // Reset the peer so the next Session::send hits a terminal transport error
+    // while the Session still owns its TLS channel.
+    enable_abortive_close(stream.get_ref().0);
+    drop(stream);
+    let started = Instant::now();
+    let err = loop {
+        let answer = rtc_answer(&listener_session);
+        match timeout(Duration::from_secs(2), listener_session.send(&answer)).await {
+            Ok(Ok(())) => {
+                assert!(
+                    started.elapsed() < Duration::from_secs(2),
+                    "send never surfaced peer reset"
+                );
+                sleep(Duration::from_millis(10)).await;
+            }
+            Ok(Err(err)) => break err,
+            Err(_) => panic!("send must fail promptly after peer reset"),
+        }
+    };
+    assert!(
+        matches!(err, LocalError::ConnectionClosed | LocalError::Frame(_)),
+        "{err:?}"
+    );
+    assert!(listener_session.is_closed());
+    assert_eq!(listener.status().active_sessions, 0);
+    assert_eq!(
+        listener_session.recv().await.unwrap_err(),
+        LocalError::ConnectionClosed
+    );
     listener.shutdown().await;
 }
 

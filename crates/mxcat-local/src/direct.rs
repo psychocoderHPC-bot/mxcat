@@ -1882,3 +1882,21 @@ fn map_refusal(envelope: &Envelope) -> LocalError {
         },
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn attempt_timeout_mapping_distinguishes_deadline_from_handshake_cap() {
+        let now = Instant::now();
+        assert_eq!(
+            DirectClient::attempt_timeout_elapsed(now),
+            LocalError::Timeout("startup")
+        );
+        assert_eq!(
+            DirectClient::attempt_timeout_elapsed(now + TLS_HANDSHAKE_TIMEOUT),
+            LocalError::Timeout("signaling handshake")
+        );
+    }
+}
