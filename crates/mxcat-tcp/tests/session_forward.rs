@@ -13,9 +13,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use mxcat_tcp::{
-    ConnectorListener, ConnectorOptions, ConnectorSession, InterfaceLookup, ListenerSession,
-    MemoryTransport, SessionConfig, SessionError, SessionExpiry, SessionStopReason,
-    StreamTransport,
+    BoxFuture, ConnectorListener, ConnectorOptions, ConnectorSession, InterfaceLookup,
+    ListenerSession, MemoryTransport, SessionConfig, SessionError, SessionExpiry,
+    SessionStopReason, StreamChannel, StreamTransport, TransportError,
 };
 use session_common::{
     TestLookup, authorized_session, hash_bytes, loopback_bind, loopback_interface_bind,
@@ -23,6 +23,7 @@ use session_common::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio_util::sync::CancellationToken;
 
 async fn connect_with_timeout(addr: std::net::SocketAddr) -> TcpStream {
     tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(addr))
@@ -688,4 +689,176 @@ async fn expiry_guards_block_existing_stream_forwarding() {
     .expect("listener stop timed out");
     assert_eq!(reason, SessionStopReason::SessionLost);
     listener_stack.shutdown().await;
+}
+
+struct ChannelTokenTransport {
+    inner: Arc<MemoryTransport>,
+    channel_tokens: std::sync::Mutex<Vec<CancellationToken>>,
+}
+
+impl ChannelTokenTransport {
+    fn new(inner: MemoryTransport) -> Self {
+        Self {
+            inner: Arc::new(inner),
+            channel_tokens: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn wrap(&self, channel: StreamChannel) -> StreamChannel {
+        let id = channel.id();
+        let label = channel.label().to_owned();
+        let (sender, receiver) = channel.into_io();
+        let closed = CancellationToken::new();
+        self.channel_tokens
+            .lock()
+            .expect("channel token mutex poisoned")
+            .push(closed.clone());
+        StreamChannel::new(id, label, sender, receiver, closed)
+    }
+
+    fn token(&self, index: usize) -> CancellationToken {
+        self.channel_tokens
+            .lock()
+            .expect("channel token mutex poisoned")[index]
+            .clone()
+    }
+}
+
+impl StreamTransport for ChannelTokenTransport {
+    fn open_stream<'a>(&'a self, id: u64) -> BoxFuture<'a, Result<StreamChannel, TransportError>> {
+        Box::pin(async move {
+            let channel = self.inner.open_stream(id).await?;
+            Ok(self.wrap(channel))
+        })
+    }
+
+    fn accept_stream<'a>(&'a self) -> BoxFuture<'a, Result<Option<StreamChannel>, TransportError>> {
+        Box::pin(async move {
+            Ok(self
+                .inner
+                .accept_stream()
+                .await?
+                .map(|channel| self.wrap(channel)))
+        })
+    }
+
+    fn close<'a>(&'a self) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            for token in self
+                .channel_tokens
+                .lock()
+                .expect("channel token mutex poisoned")
+                .iter()
+            {
+                token.cancel();
+            }
+            self.inner.close().await;
+        })
+    }
+}
+
+async fn run_channel_token_close_case(seed: u8, port_base: u16, close_connector: bool) {
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
+    let target_addr = target_listener.local_addr().expect("target address");
+    let target_task = tokio::spawn(async move {
+        let (mut stream, _) = target_listener.accept().await.expect("target accept");
+        let mut request = [0u8; 4];
+        stream.read_exact(&mut request).await.expect("target read");
+        stream.write_all(&request).await.expect("target echo");
+        let mut rest = Vec::new();
+        let _ = stream.read_to_end(&mut rest).await;
+    });
+
+    let (connector_inner, listener_inner) = MemoryTransport::pair();
+    let connector_transport = Arc::new(ChannelTokenTransport::new(connector_inner));
+    let listener_transport = Arc::new(ChannelTokenTransport::new(listener_inner));
+    let (connector_auth, _, generation) = authorized_session(seed, 1);
+    let (listener_auth, _, _) = authorized_session(seed.wrapping_add(1), 1);
+    let lookup = Arc::new(TestLookup::loopback());
+    let local_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind connector listener");
+    let connector = ConnectorSession::new(
+        Arc::clone(&connector_transport) as Arc<dyn StreamTransport>,
+        ConnectorListener::from_tokio(local_listener, loopback_bind(port_base)),
+        connector_auth,
+        generation,
+        ConnectorOptions::new(fast_config())
+            .with_interface_lookup(Arc::clone(&lookup) as Arc<dyn mxcat_tcp::InterfaceLookup>),
+    )
+    .expect("connector session");
+    let local_addr = connector.local_addr();
+    let pin = pin_literal_target(target_addr, generation, Duration::from_secs(5));
+    let listener = ListenerSession::new(
+        Arc::clone(&listener_transport) as Arc<dyn StreamTransport>,
+        listener_auth,
+        generation,
+        loopback_bind(port_base + 1),
+        pin,
+        "127.0.0.1".parse().expect("loopback IP"),
+        fast_config(),
+    )
+    .expect("listener session");
+
+    let mut app = connect_with_timeout(local_addr).await;
+    app.write_all(b"ping").await.expect("app write");
+    let mut reply = [0u8; 4];
+    app.read_exact(&mut reply).await.expect("app read echo");
+    assert_eq!(&reply, b"ping");
+    wait_for("connector active stream", Duration::from_secs(2), || {
+        connector.active_streams() == 1
+    })
+    .await;
+    wait_for("listener active stream", Duration::from_secs(2), || {
+        listener.active_streams() == 1
+    })
+    .await;
+
+    if close_connector {
+        connector_transport.token(0).cancel();
+    } else {
+        listener_transport.token(0).cancel();
+    }
+    wait_for("connector stream released", Duration::from_secs(3), || {
+        connector.active_streams() == 0
+    })
+    .await;
+    wait_for("listener stream released", Duration::from_secs(3), || {
+        listener.active_streams() == 0
+    })
+    .await;
+    wait_for("connector budget released", Duration::from_secs(3), || {
+        connector.session_reserved_bytes() == 0
+    })
+    .await;
+    wait_for("listener budget released", Duration::from_secs(3), || {
+        listener.session_reserved_bytes() == 0
+    })
+    .await;
+    let mut byte = [0u8; 1];
+    let read_result = tokio::time::timeout(Duration::from_secs(2), app.read(&mut byte))
+        .await
+        .expect("app read timed out after channel close");
+    assert!(
+        matches!(read_result, Ok(0) | Err(_)),
+        "local socket stayed open after channel closure"
+    );
+    tokio::time::timeout(Duration::from_secs(2), target_task)
+        .await
+        .expect("target task timed out")
+        .expect("target task panicked");
+    tokio::time::timeout(Duration::from_secs(3), connector.shutdown())
+        .await
+        .expect("connector shutdown timed out");
+    tokio::time::timeout(Duration::from_secs(3), listener.shutdown())
+        .await
+        .expect("listener shutdown timed out");
+    assert_eq!(connector.tracked_tasks(), 0);
+    assert_eq!(listener.tracked_tasks(), 0);
+}
+
+#[tokio::test]
+async fn channel_closed_token_cancels_active_forwarding_and_releases_budget() {
+    run_channel_token_close_case(70, 40300, true).await;
+    run_channel_token_close_case(72, 40302, false).await;
 }

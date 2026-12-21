@@ -881,6 +881,25 @@ fn e07_dns_resolution_pinning_and_generation_restart() {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn listener_sets_reuseaddr_before_bind() {
+    use nix::sys::socket::sockopt::ReuseAddr;
+
+    let lookup = MockInterfaces::with_loopback();
+    for probe_addr in ["127.0.0.1:0", "[::1]:0"] {
+        let probe = TcpListener::bind(probe_addr).expect("ephemeral probe");
+        let addr = probe.local_addr().expect("ephemeral addr");
+        drop(probe);
+        let bind = parse_bind_endpoint(&addr.to_string()).expect("bind spec");
+        let effective = prepare_bind(&bind, &[], None, &lookup).expect("prepared bind");
+        let bound = effective.bind_listener().expect("bound listener");
+        let reuse: bool =
+            nix::sys::socket::getsockopt(bound.listener(), ReuseAddr).expect("query SO_REUSEADDR");
+        assert!(reuse, "SO_REUSEADDR must be enabled for {addr}");
+    }
+}
+
 #[test]
 fn e15_local_bind_address_in_use_and_ipv6_only() {
     let occupied = TcpListener::bind("127.0.0.1:0").expect("ephemeral listener");

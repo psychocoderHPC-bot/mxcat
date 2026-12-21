@@ -201,7 +201,10 @@ def repo_check(root: Path, vectors: dict[str, Any]) -> list[dict[str, Any]]:
         base = Path(rel).name.lower()
         if rel.startswith("tests/2fa/") or rel.startswith("examples/2fa/") or rel.startswith("docs/"):
             logo_asset = rel.startswith("docs/logo/") and suffix in {".png", ".svg"}
-            if not logo_asset and suffix in {".pem", ".key", ".p12", ".pfx", ".enc", ".png", ".svg", ".ppm", ".pgm"}:
+            if not logo_asset and suffix in {
+                ".pem", ".key", ".p12", ".pfx", ".enc",
+                ".png", ".svg", ".ppm", ".pgm", ".bmp", ".jpg", ".jpeg",
+            }:
                 findings.append({"path": rel, "category": "committed_secret_or_image_extension"})
             if base in {"passphrase", "passphrase.txt", "vault-key", "wrapped-key", "otpauth-uri.txt"}:
                 findings.append({"path": rel, "category": "committed_secret_filename"})
@@ -326,17 +329,29 @@ def self_test(markers: dict[str, Any], vectors: dict[str, Any], root: Path) -> t
         repo_root = base / "repo"
         (repo_root / "docs").mkdir(parents=True, mode=0o700)
         (repo_root / "docs" / "fake.png").write_bytes(b"not-a-real-image")
+        (repo_root / "docs" / "fake.bmp").write_bytes(b"not-a-real-image")
+        (repo_root / "docs" / "fake.jpg").write_bytes(b"not-a-real-image")
+        (repo_root / "docs" / "fake.jpeg").write_bytes(b"not-a-real-image")
         (repo_root / "docs" / "key.pem").write_text("not-a-real-key\n", encoding="utf-8")
         (repo_root / "docs" / "logo").mkdir(mode=0o700)
         (repo_root / "docs" / "logo" / "logo.png").write_bytes(b"not-a-real-image")
         (repo_root / "docs" / "logo" / "logo.svg").write_text("<svg/>\n", encoding="utf-8")
+        (repo_root / "docs" / "logo" / "logo.bmp").write_bytes(b"not-a-real-image")
+        (repo_root / "docs" / "logo" / "logo.jpg").write_bytes(b"not-a-real-image")
+        (repo_root / "docs" / "logo" / "logo.jpeg").write_bytes(b"not-a-real-image")
         (repo_root / "docs" / "logo" / "key.pem").write_text("not-a-real-key\n", encoding="utf-8")
         subprocess.check_call(["git", "init", "-q", str(repo_root)])
         repo_hits = repo_check(repo_root, vectors)
         hits = {(item["path"], item["category"]) for item in repo_hits}
         expected_hits = {
             ("docs/fake.png", "committed_secret_or_image_extension"),
+            ("docs/fake.bmp", "committed_secret_or_image_extension"),
+            ("docs/fake.jpg", "committed_secret_or_image_extension"),
+            ("docs/fake.jpeg", "committed_secret_or_image_extension"),
             ("docs/key.pem", "committed_secret_or_image_extension"),
+            ("docs/logo/logo.bmp", "committed_secret_or_image_extension"),
+            ("docs/logo/logo.jpg", "committed_secret_or_image_extension"),
+            ("docs/logo/logo.jpeg", "committed_secret_or_image_extension"),
             ("docs/logo/key.pem", "committed_secret_or_image_extension"),
         }
         missing_hits = sorted(expected_hits - hits)

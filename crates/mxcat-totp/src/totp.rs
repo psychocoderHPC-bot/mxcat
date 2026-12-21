@@ -14,7 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use constant_time_eq::{constant_time_eq, constant_time_eq_n};
 use totp_rs::{Algorithm, Builder, Secret, Totp};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::TotpError;
 
@@ -99,11 +99,9 @@ impl TotpSeed {
     ///
     /// Returns [`TotpError::Randomness`] when OS randomness fails.
     pub fn generate() -> Result<Self, TotpError> {
-        let mut bytes = [0u8; TOTP_SEED_BYTES];
-        getrandom::fill(&mut bytes).map_err(|_| TotpError::Randomness)?;
-        Ok(Self {
-            bytes: Zeroizing::new(bytes),
-        })
+        let mut bytes = Zeroizing::new([0u8; TOTP_SEED_BYTES]);
+        getrandom::fill(&mut bytes[..]).map_err(|_| TotpError::Randomness)?;
+        Ok(Self { bytes })
     }
 
     /// Construct a seed from exactly 20 bytes.
@@ -111,10 +109,12 @@ impl TotpSeed {
     /// Used when loading a decrypted stored seed and by synthetic RFC test
     /// fixtures. Callers must not pass user-chosen or low-entropy values for a
     /// real profile.
-    pub fn from_bytes(bytes: [u8; TOTP_SEED_BYTES]) -> Self {
-        Self {
+    pub fn from_bytes(mut bytes: [u8; TOTP_SEED_BYTES]) -> Self {
+        let seed = Self {
             bytes: Zeroizing::new(bytes),
-        }
+        };
+        bytes.zeroize();
+        seed
     }
 
     pub(crate) fn as_bytes(&self) -> &[u8; TOTP_SEED_BYTES] {
@@ -127,7 +127,7 @@ impl TotpSeed {
             .with_digits(TOTP_DIGITS)
             .with_skew(u16::try_from(TOTP_SKEW_STEPS).map_err(|_| TotpError::Profile)?)
             .with_step_duration(TOTP_STEP_SECS)
-            .with_secret(Secret::new_stack(*self.bytes))
+            .with_secret(Secret::from(&self.bytes[..]))
             .build()
             .map_err(|_| TotpError::Profile)
     }
@@ -142,7 +142,7 @@ impl TotpSeed {
             .with_digits(TOTP_DIGITS)
             .with_skew(u16::try_from(TOTP_SKEW_STEPS).map_err(|_| TotpError::Profile)?)
             .with_step_duration(TOTP_STEP_SECS)
-            .with_secret(Secret::new_stack(*self.bytes))
+            .with_secret(Secret::from(&self.bytes[..]))
             .with_issuer(Some(issuer))
             .with_account_name(account)
             .build()
@@ -273,11 +273,9 @@ impl OtpCode {
         if bytes.len() != TOTP_DIGITS as usize || !bytes.iter().all(|byte| byte.is_ascii_digit()) {
             return Err(TotpError::InvalidCode);
         }
-        let mut digits = [0u8; TOTP_DIGITS as usize];
+        let mut digits = Zeroizing::new([0u8; TOTP_DIGITS as usize]);
         digits.copy_from_slice(bytes);
-        Ok(Self {
-            digits: Zeroizing::new(digits),
-        })
+        Ok(Self { digits })
     }
 
     fn as_bytes(&self) -> &[u8; TOTP_DIGITS as usize] {

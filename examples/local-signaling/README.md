@@ -13,11 +13,12 @@ These examples describe the Matrix-free local signaling modes. They use only syn
 
 ## Disposable identities
 
-Generate a one-day fixture outside the repository and keep the printed path in `LAB`:
+Create a unique private temporary directory outside the repository and generate a one-day fixture in it:
 
 ```bash
-tests/local-signaling/generate-fixture.sh --out /tmp/mxcat-local-example
-export LAB=/tmp/mxcat-local-example
+LAB="$(mktemp -d "${TMPDIR:-/tmp}/mxcat-local-example-XXXXXX")"
+export LAB
+tests/local-signaling/generate-fixture.sh --out "$LAB"
 ```
 
 Each identity directory is `0700`, `key.pem` is `0600`, and the CA private key is removed after issuance. Remove the fixture when done:

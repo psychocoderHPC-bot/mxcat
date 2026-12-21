@@ -19,7 +19,8 @@ use crate::ipc::ApprovalRequestInfo;
 use crate::store::{
     ApprovalState, ApprovedDevice, ApproverRecord, AuditDecision, AuditLog, AuditRecord,
     DeviceTrustRecord, DeviceTrustState, EnrollmentReplayRecord, EnrollmentReplayState,
-    RestoredState, ServicePolicyRecord, ServicePolicyState, StoredCredentials,
+    MAX_ENROLLMENT_REPLAY_RECORDS, RestoredState, ServicePolicyRecord, ServicePolicyState,
+    StoredCredentials,
 };
 
 /// Maximum pending delegated enrollment requests.
@@ -38,8 +39,9 @@ const _: () = assert!(
     ENROLLMENT_DEDUP_MS
         >= mxcat_protocol::MAX_ENROLLMENT_TTL_MS + mxcat_protocol::MAX_CLOCK_SKEW_MS
 );
-/// Bounded enrollment deduplication cache capacity.
-pub const ENROLLMENT_DEDUP_CAPACITY: usize = 2048;
+/// Bounded enrollment deduplication cache capacity. Unexpired entries are
+/// never evicted; a full cache rejects new messages fail-closed.
+pub const ENROLLMENT_DEDUP_CAPACITY: usize = MAX_ENROLLMENT_REPLAY_RECORDS;
 /// Bounded closed-request memory for single-use decisions.
 pub const CLOSED_REQUEST_CAPACITY: usize = 256;
 
@@ -113,6 +115,7 @@ pub struct TrustChangeOutcome {
 #[derive(Debug, Clone)]
 pub enum EnrollmentReplayCheckResult {
     Replay,
+    CapacityExceeded,
     Accepted(EnrollmentReplayState),
 }
 
@@ -573,8 +576,9 @@ impl AuthState {
         self.audit_log.clone()
     }
 
-    /// Whether an authenticated enrollment message id was already seen inside
-    /// the deduplication window. Returns true for a replay.
+    /// Whether an authenticated enrollment message id must be rejected because
+    /// it was already seen inside the deduplication window or the cache is
+    /// full. Returns true for either fail-closed condition.
     pub fn check_enrollment_replay(
         &mut self,
         sender_device: &str,
@@ -582,19 +586,20 @@ impl AuthState {
         message_id: &str,
         now: u64,
     ) -> bool {
-        matches!(
+        !matches!(
             self.check_enrollment_replay_state(
                 sender_device,
                 sender_key_fingerprint,
                 message_id,
                 now
             ),
-            EnrollmentReplayCheckResult::Replay
+            EnrollmentReplayCheckResult::Accepted(_)
         )
     }
 
     /// Checks and records an authenticated enrollment message id, returning
     /// the bounded replay-state snapshot for durable persistence when new.
+    /// Unexpired entries are never evicted; a full cache rejects new ids.
     pub fn check_enrollment_replay_state(
         &mut self,
         sender_device: &str,
@@ -611,16 +616,8 @@ impl AuthState {
         if self.enrollment_seen.contains_key(&key) {
             return EnrollmentReplayCheckResult::Replay;
         }
-        while self.enrollment_seen.len() >= ENROLLMENT_DEDUP_CAPACITY {
-            let Some(oldest) = self
-                .enrollment_seen
-                .iter()
-                .min_by_key(|(_, expires)| **expires)
-                .map(|(key, _)| key.clone())
-            else {
-                break;
-            };
-            self.enrollment_seen.remove(&oldest);
+        if self.enrollment_seen.len() >= ENROLLMENT_DEDUP_CAPACITY {
+            return EnrollmentReplayCheckResult::CapacityExceeded;
         }
         self.enrollment_seen
             .insert(key, now.saturating_add(ENROLLMENT_DEDUP_MS));
@@ -2997,5 +2994,44 @@ mod tests {
         );
         assert!(!expired.check_enrollment_replay("PEER", "fingerprint", id, after_expiry));
         assert_eq!(expired.enrollment_replay_snapshot().entries.len(), 1);
+    }
+
+    #[test]
+    fn enrollment_replay_cache_fails_closed_instead_of_evicting_unexpired_entries() {
+        let now = 10_000;
+        let mut state = AuthState::new();
+        for index in 0..ENROLLMENT_DEDUP_CAPACITY {
+            let id = format!("{index:032x}");
+            assert!(matches!(
+                state.check_enrollment_replay_state("PEER", "fingerprint", &id, now),
+                EnrollmentReplayCheckResult::Accepted(_)
+            ));
+        }
+        let oldest = "00000000000000000000000000000000";
+        assert!(matches!(
+            state.check_enrollment_replay_state("PEER", "fingerprint", oldest, now),
+            EnrollmentReplayCheckResult::Replay
+        ));
+        let extra = "ffffffffffffffffffffffffffffffff";
+        assert!(matches!(
+            state.check_enrollment_replay_state("PEER", "fingerprint", extra, now),
+            EnrollmentReplayCheckResult::CapacityExceeded
+        ));
+        assert!(state.check_enrollment_replay("PEER", "fingerprint", extra, now));
+        assert_eq!(
+            state.enrollment_replay_snapshot().entries.len(),
+            ENROLLMENT_DEDUP_CAPACITY
+        );
+        assert!(matches!(
+            state.check_enrollment_replay_state("PEER", "fingerprint", oldest, now),
+            EnrollmentReplayCheckResult::Replay
+        ));
+        // Expiry cleanup frees capacity again; unexpired entries stayed put.
+        let after_window = now + ENROLLMENT_DEDUP_MS;
+        assert!(matches!(
+            state.check_enrollment_replay_state("PEER", "fingerprint", extra, after_window),
+            EnrollmentReplayCheckResult::Accepted(_)
+        ));
+        assert_eq!(state.enrollment_replay_snapshot().entries.len(), 1);
     }
 }
