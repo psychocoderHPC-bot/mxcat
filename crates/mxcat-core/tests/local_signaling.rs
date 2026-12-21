@@ -14,7 +14,7 @@ use mxcat_core::local::{
 };
 use mxcat_core::model::{
     DeviceId, DurationMs, Generation, IcePolicy, IpFamily, Mode, Port, RequestId, ServiceName,
-    SessionId, StunPolicy, TurnMode, VerifiedPeer, VerifiedSessionContext,
+    SessionId, StunPolicy, TargetEndpoint, TurnMode, VerifiedPeer, VerifiedSessionContext,
 };
 use mxcat_core::signaling::{
     DEFAULT_LOCAL_STARTUP_TIMEOUT, DirectSpec, LOCAL_RETRY_BACKOFF_MAX, LOCAL_RETRY_BACKOFF_MIN,
@@ -166,6 +166,12 @@ fn direct_spec_validation_enforces_bind_peer_interface_and_startup_semantics() {
     assert_eq!(private_bind.ip().to_string(), "10.77.0.1");
     let v6_bind = SignalBind::parse("[fd00::1]:19000").expect("ULA bind");
     assert!(v6_bind.validate().is_ok());
+    let link_local_v4 = SignalBind::parse("169.254.10.20:19000").expect("link-local IPv4 bind");
+    assert_eq!(link_local_v4.ip().to_string(), "169.254.10.20");
+    assert!(link_local_v4.validate().is_ok());
+    let link_local_v6 = SignalBind::parse("[fe80::1]:19000").expect("link-local IPv6 bind");
+    assert_eq!(link_local_v6.ip().to_string(), "fe80::1");
+    assert!(link_local_v6.validate().is_ok());
 
     for bad in [
         "0.0.0.0:19000",
@@ -204,6 +210,13 @@ fn direct_spec_validation_enforces_bind_peer_interface_and_startup_semantics() {
     );
 
     let peer = PeerEndpoint::parse("127.0.0.1:19000").expect("peer");
+    let link_local_peer_v4 =
+        PeerEndpoint::parse("169.254.10.20:19000").expect("link-local IPv4 peer");
+    assert!(link_local_peer_v4.validate().is_ok());
+    let link_local_peer_v6 = PeerEndpoint::parse("[fe80::1]:19000").expect("link-local IPv6 peer");
+    assert!(link_local_peer_v6.validate().is_ok());
+    assert!(TargetEndpoint::parse("169.254.10.20:80").is_err());
+    assert!(TargetEndpoint::parse("[fe80::1]:80").is_err());
     for bad in [
         "0.0.0.0:19000",
         "10.0.0.1:0",
@@ -770,6 +783,12 @@ fn local_discovery_offers_resolve_ambiguity_without_matrix_identifiers() {
     assert_eq!(endpoint.socket_addr().to_string(), "10.77.0.1:19000");
     assert!(UntrustedEndpoint::new("8.8.8.8:19000".parse().expect("addr"), None).is_err());
     assert!(UntrustedEndpoint::new("10.77.0.1:0".parse().expect("addr"), None).is_err());
+    let link_local = UntrustedEndpoint::new("169.254.10.20:19000".parse().expect("addr"), None)
+        .expect("link-local endpoint");
+    assert!(link_local.validate().is_ok());
+    let link_local_v6 = UntrustedEndpoint::new("[fe80::1]:19000".parse().expect("addr"), None)
+        .expect("link-local IPv6 endpoint");
+    assert!(link_local_v6.validate().is_ok());
 
     let ambiguous_error = CoreError::local_ambiguous("several trusted local listeners");
     assert_eq!(ambiguous_error.code(), ErrorCode::Ambiguous);

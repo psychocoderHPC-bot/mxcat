@@ -1694,3 +1694,29 @@ fn control_plane_trust_refresh_deadline_survives_sync_flaps() {
     assert_eq!(early.grace_deadline(), None);
     assert!(early.admissions_allowed());
 }
+
+#[test]
+fn auth_policy_and_device_authorizer_debug_redact_secrets() {
+    let sid = session_id(0x42);
+    let mut policy = ListenerPolicy::device_v1();
+    policy.approve_peer(device_id("HOME_ID"), TRUSTED_KEY);
+    let policy_debug = format!("{policy:?}");
+    assert!(!policy_debug.contains(TRUSTED_KEY));
+    assert!(policy_debug.contains("approved_peers"));
+
+    let mut authorizer = DeviceV1Authorizer::new(policy).expect("authorizer");
+    let capability = match authorizer.begin(trusted_context(
+        sid.clone(),
+        generation(7),
+        trusted_peer("HOME_ID"),
+    )) {
+        Admission::Granted(capability) => capability,
+        other => panic!("expected grant, got {other:?}"),
+    };
+    assert!(capability.is_live());
+    let authorizer_debug = format!("{authorizer:?}");
+    assert!(!authorizer_debug.contains(TRUSTED_KEY));
+    assert!(!authorizer_debug.contains(sid.as_str()));
+    assert!(authorizer_debug.contains("<opaque>"));
+    assert!(authorizer_debug.contains("<redacted>"));
+}

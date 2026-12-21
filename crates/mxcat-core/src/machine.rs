@@ -1458,10 +1458,11 @@ impl SessionMachine {
     /// Adapters use this after a monotonic clock jump, such as suspend/resume,
     /// to run a timer tick before dispatching or admitting new work.
     pub fn has_overdue_timers(&self, now: Tick) -> bool {
-        if self
-            .control_plane
-            .grace_deadline()
-            .is_some_and(|deadline| now.as_millis() >= deadline.as_millis())
+        if matches!(self.control_plane.state(), ControlPlaneState::GraceExpired)
+            || self
+                .control_plane
+                .grace_deadline()
+                .is_some_and(|deadline| now.as_millis() >= deadline.as_millis())
         {
             return true;
         }
@@ -2243,12 +2244,12 @@ impl SessionMachine {
                 session_id,
                 generation,
                 stream_id,
-            } => self.handle_stream_close(&session_id, generation, stream_id),
+            } => self.handle_stream_close(now, &session_id, generation, stream_id),
             Event::StreamFailure {
                 session_id,
                 generation,
                 stream_id,
-            } => self.handle_stream_failure(&session_id, generation, stream_id),
+            } => self.handle_stream_failure(now, &session_id, generation, stream_id),
         }
     }
 
@@ -3263,38 +3264,54 @@ impl SessionMachine {
 
     fn handle_stream_close(
         &mut self,
+        now: Tick,
         session_id: &SessionId,
         generation: Generation,
         stream_id: u32,
     ) -> Vec<Effect> {
-        let Some(admission) = self.admissions.get_mut(session_id) else {
-            return Vec::new();
-        };
-        if admission.generation != generation || admission.state != AdmissionState::Active {
-            return Vec::new();
-        }
-        if admission.streams.remove(&stream_id).is_none() {
-            return Vec::new();
-        }
-        vec![Effect::CloseStream {
-            session_id: session_id.clone(),
-            generation,
-            stream_id,
-        }]
+        self.close_active_stream(now, session_id, generation, stream_id)
     }
 
     fn handle_stream_failure(
         &mut self,
+        now: Tick,
         session_id: &SessionId,
         generation: Generation,
         stream_id: u32,
     ) -> Vec<Effect> {
-        let Some(admission) = self.admissions.get_mut(session_id) else {
+        self.close_active_stream(now, session_id, generation, stream_id)
+    }
+
+    fn close_active_stream(
+        &mut self,
+        now: Tick,
+        session_id: &SessionId,
+        generation: Generation,
+        stream_id: u32,
+    ) -> Vec<Effect> {
+        let Some(admission) = self.admissions.get(session_id) else {
             return Vec::new();
         };
         if admission.generation != generation || admission.state != AdmissionState::Active {
             return Vec::new();
         }
+        let service = admission.service.clone();
+        if !self.service_generation_live(&service, generation) {
+            return Vec::new();
+        }
+        if !admission.is_authorized() {
+            return self.close_admission(
+                session_id,
+                CloseReason::AuthorizationDenied,
+                CloseEmission::Normal,
+            );
+        }
+        if let Some(effects) = self.enforce_active_lease(now, session_id, generation) {
+            return effects;
+        }
+        let Some(admission) = self.admissions.get_mut(session_id) else {
+            return Vec::new();
+        };
         if admission.streams.remove(&stream_id).is_none() {
             return Vec::new();
         }
@@ -3317,7 +3334,23 @@ impl SessionMachine {
         let Some(admission) = self.admissions.get(&session_id) else {
             return Vec::new();
         };
-        if admission.generation != generation || admission.state != AdmissionState::Authorizing {
+        if admission.generation != generation {
+            return Vec::new();
+        }
+        if admission.state == AdmissionState::Active {
+            // Duplicate completion for an already-active admission: preserve the
+            // stored live capability when the grant is the same capability.
+            if let AuthorizerDecision::Granted(capability) = &decision
+                && admission.is_authorized()
+                && admission
+                    .authorized_session()
+                    .is_some_and(|stored| stored.is_same_capability(capability))
+            {
+                capability_guard.disarm();
+            }
+            return Vec::new();
+        }
+        if admission.state != AdmissionState::Authorizing {
             return Vec::new();
         }
         let service = admission.service.clone();
