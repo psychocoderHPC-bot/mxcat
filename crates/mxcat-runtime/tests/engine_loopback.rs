@@ -2056,6 +2056,49 @@ async fn http_fixture_loads_assets_and_streams_over_loopback_session() {
     setup.shutdown().await;
 }
 
+#[tokio::test]
+async fn stream_gate_release_before_subscribe_and_request_is_observed() {
+    let gate = http_ws::StreamGate::new();
+    assert!(!gate.is_released());
+    gate.release();
+    assert!(
+        gate.is_released(),
+        "release before any receiver subscribed must not be lost"
+    );
+    tokio::time::timeout(Duration::from_secs(1), gate.wait())
+        .await
+        .expect("gate wait must observe an earlier release");
+
+    let fixture = http_ws::HttpWsFixture::start(gate).await;
+    let mut stream = tokio::net::TcpStream::connect(fixture.addr)
+        .await
+        .expect("stream connect");
+    stream
+        .write_all(b"GET /stream HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut received = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut received))
+        .await
+        .expect("stream completion timeout")
+        .expect("stream completion read");
+    wait_until(Duration::from_secs(3), || async {
+        fixture.stats.streams_finished.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    let split = received
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("stream header terminator")
+        + 4;
+    assert_eq!(
+        String::from_utf8(decode_chunked(&received[split..])).expect("stream body utf8"),
+        http_ws::STREAM_CHUNKS.concat()
+    );
+    assert_eq!(fixture.stats.stream_requests.load(Ordering::SeqCst), 1);
+    fixture.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn websocket_echo_tabs_remain_independent_over_loopback_session() {
     let gate = http_ws::StreamGate::new();
@@ -2683,6 +2726,75 @@ async fn sync_failure_stops_admissions_until_trust_refresh() {
         .unwrap();
     target_task.abort();
     setup.shutdown().await;
+}
+
+#[tokio::test]
+async fn loopback_rtc_peer_validates_remote_candidate_version_generation_and_policy() {
+    use mxcat_runtime::RtcBackend as _;
+
+    let hub = LoopbackHub::new();
+    let backend = LoopbackRtcBackend::new(hub.clone(), "PEER1");
+    let policy = mxcat_rtc::NetworkPolicy::new(
+        mxcat_rtc::StunOption::Disabled,
+        mxcat_rtc::TurnMode::Off,
+        false,
+        mxcat_rtc::IpFamily::V4,
+    )
+    .unwrap();
+    let peer = backend
+        .create_session(mxcat_runtime::RtcSessionRequest {
+            role: mxcat_runtime::RtcRole::Listener,
+            session_id: "candidate-validation".into(),
+            generation: mxcat_core::Generation::new(2).unwrap(),
+            network_policy: policy,
+            network_consent: false,
+            limits: mxcat_rtc::SessionLimits::default(),
+            turn_credentials: None,
+            turn_provider: None,
+        })
+        .await
+        .expect("create loopback peer");
+    let candidate = |version, generation: u64, line: &str| mxcat_rtc::RemoteCandidate {
+        version,
+        generation: mxcat_rtc::Generation::new(generation),
+        candidate: mxcat_rtc::CandidateInit {
+            candidate: line.into(),
+            ..mxcat_rtc::CandidateInit::default()
+        },
+    };
+    let host_line = "candidate:1 1 udp 2122260223 127.0.0.1 40000 typ host";
+    let valid = candidate(mxcat_rtc::SIGNAL_VERSION, 2, host_line);
+    assert_eq!(
+        peer.add_remote_candidate(&valid).await.unwrap(),
+        mxcat_rtc::CandidateOutcome::Applied
+    );
+    assert_eq!(hub.remote_candidates_applied("PEER1"), 1);
+
+    let stale = candidate(mxcat_rtc::SIGNAL_VERSION, 1, host_line);
+    assert_eq!(
+        peer.add_remote_candidate(&stale).await.unwrap(),
+        mxcat_rtc::CandidateOutcome::DroppedStaleGeneration
+    );
+    let wrong_version = candidate(mxcat_rtc::SIGNAL_VERSION + 1, 2, host_line);
+    let error = peer
+        .add_remote_candidate(&wrong_version)
+        .await
+        .expect_err("unsupported candidate version must fail");
+    assert!(matches!(error, mxcat_runtime::EngineError::Negotiation(_)));
+    let wrong_family = candidate(
+        mxcat_rtc::SIGNAL_VERSION,
+        2,
+        "candidate:1 1 udp 2122260223 fd00::1 40000 typ host",
+    );
+    assert_eq!(
+        peer.add_remote_candidate(&wrong_family).await.unwrap(),
+        mxcat_rtc::CandidateOutcome::DroppedPolicy
+    );
+    assert_eq!(
+        hub.remote_candidates_applied("PEER1"),
+        1,
+        "rejected candidates must not be recorded as applied"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

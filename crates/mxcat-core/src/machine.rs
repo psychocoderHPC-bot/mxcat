@@ -1001,6 +1001,7 @@ pub struct SessionAdmission {
     state: AdmissionState,
     reserved_at: Tick,
     handshake_deadline: Option<Tick>,
+    authorizing_started_at: Option<Tick>,
     authorizing_deadline: Option<Tick>,
     challenge: Option<ChallengeHandle>,
     authorization: Option<AuthorizedSession>,
@@ -2584,6 +2585,20 @@ impl SessionMachine {
                 "reservation requires a verified and explicitly approved peer",
             );
         }
+        let gate_state = self
+            .control_plane
+            .refresh(MonotonicMs::from_millis(now.as_millis()));
+        if gate_state == ControlPlaneState::GraceExpired {
+            let mut effects = self.close_grace_expired_admissions(now);
+            effects.push(Effect::SendBusy {
+                service,
+                request_id,
+                generation,
+                peer: peer.device_id().clone(),
+                retry_after: BUSY_RETRY_DELAY,
+            });
+            return effects;
+        }
         let existing = self
             .admissions
             .values()
@@ -2600,6 +2615,33 @@ impl SessionMachine {
                     "conflicting duplicate reservation for the same request",
                 );
             }
+            let expired = match admission.state {
+                AdmissionState::Reserved | AdmissionState::Negotiating => admission
+                    .handshake_deadline
+                    .filter(|deadline| now >= *deadline)
+                    .map(|_| CloseReason::HandshakeTimeout),
+                AdmissionState::Authorizing => admission
+                    .authorizing_deadline
+                    .filter(|deadline| now >= *deadline)
+                    .map(|_| CloseReason::AuthorizationTimeout),
+                _ => None,
+            };
+            if let Some(reason) = expired {
+                let mut effects =
+                    self.close_admission(&admission.session_id, reason, CloseEmission::Normal);
+                if reason == CloseReason::AuthorizationTimeout {
+                    effects.extend(error_effect_detail(
+                        ErrorCode::AuthDenied,
+                        "pending authorization decision deadline elapsed",
+                    ));
+                } else {
+                    effects.extend(error_effect_detail(
+                        ErrorCode::NegotiationFailed,
+                        "handshake deadline elapsed before validated HELLO",
+                    ));
+                }
+                return effects;
+            }
             return vec![Effect::SendGrant {
                 service,
                 request_id,
@@ -2612,8 +2654,6 @@ impl SessionMachine {
                 lease_timeout,
             }];
         }
-        self.control_plane
-            .refresh(MonotonicMs::from_millis(now.as_millis()));
         if !self.control_plane.admissions_allowed()
             || self.occupied_slots(&service, generation) >= max_clients
         {
@@ -2638,6 +2678,7 @@ impl SessionMachine {
             state: AdmissionState::Reserved,
             reserved_at: now,
             handshake_deadline: Some(now.saturating_add(handshake_limit)),
+            authorizing_started_at: None,
             authorizing_deadline: None,
             challenge: None,
             authorization: None,
@@ -2811,6 +2852,7 @@ impl SessionMachine {
             admission.method = Some(method.clone());
             admission.dtls_bound = dtls_bound;
             admission.handshake_deadline = None;
+            admission.authorizing_started_at = Some(now);
             admission.authorizing_deadline = Some(now.saturating_add(decision_timeout));
             admission.challenge = None;
             effects.push(Effect::BeginAuthorization {
@@ -3359,8 +3401,15 @@ impl SessionMachine {
                 }
                 if let Some(admission) = self.admissions.get_mut(&session_id) {
                     if required_method != AuthorizationMethod::TotpV1 {
-                        admission.authorizing_deadline =
-                            Some(now.saturating_add(handle.deadline()));
+                        let deadline = admission
+                            .authorizing_started_at
+                            .unwrap_or(now)
+                            .saturating_add(handle.deadline());
+                        admission.authorizing_deadline = Some(
+                            admission
+                                .authorizing_deadline
+                                .map_or(deadline, |existing| existing.min(deadline)),
+                        );
                     }
                     admission.challenge = Some(handle);
                 }
@@ -3446,6 +3495,7 @@ impl SessionMachine {
                     capability_guard.disarm();
                     admission.challenge = None;
                     admission.handshake_deadline = None;
+                    admission.authorizing_started_at = None;
                     admission.authorizing_deadline = None;
                     admission.lease = Some(lease);
                     admission.last_activity = now;

@@ -488,20 +488,33 @@ async fn run_connector_stream(
                 return Err(SessionError::Unauthorized);
             }
             let (tcp_read, tcp_write) = socket.into_split();
-            let (outbound, inbound) = channel.into_io();
-            match forward_tcp_stream_with_send_window_and_expiry_and_budget(
+            let (outbound, inbound, channel_closed) = channel.into_io_with_closed();
+            let forward_cancel = rt.cancel.child_token();
+            let forward = forward_tcp_stream_with_send_window_and_expiry_and_budget(
                 tcp_read,
                 tcp_write,
                 inbound,
                 outbound,
                 rt.config.stream,
                 receive_credit,
-                rt.cancel.clone(),
+                forward_cancel.clone(),
                 rt.expiry.clone(),
                 rt.state.session_budget(),
-            )
-            .await
-            {
+            );
+            tokio::pin!(forward);
+            let forward_result = tokio::select! {
+                biased;
+                result = &mut forward => Some(result),
+                () = channel_closed.cancelled() => {
+                    forward_cancel.cancel();
+                    None
+                }
+            };
+            let forward_result = match forward_result {
+                Some(result) => result,
+                None => forward.await,
+            };
+            match forward_result {
                 Ok(()) => {}
                 Err(ForwardError::SessionExpired) => {
                     rt.stop.request(SessionStopReason::SessionLost);

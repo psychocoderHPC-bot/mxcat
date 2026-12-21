@@ -21,8 +21,8 @@
 [Unit]
 Description=mxcat profile daemon (%i)
 Documentation=man:mxcat(1)
-After=network-online.target
-Wants=network-online.target
+# Do not order against network-online.target: it belongs to the system manager
+# and is not available to user units. mxcat contacts Matrix and WebRTC on demand.
 
 [Service]
 Type=simple

@@ -161,6 +161,36 @@ fn rotation_metadata_invalidates_old_challenges() {
 }
 
 #[test]
+fn rotation_metadata_rejects_zero_generation_on_deserialize() {
+    assert!(serde_json::from_str::<SecretGeneration>("0").is_err());
+    assert_eq!(
+        serde_json::from_str::<SecretGeneration>("1").expect("generation 1"),
+        SecretGeneration::initial()
+    );
+    let zero_metadata = r#"{"schema_version":1,"generation":0}"#;
+    assert!(serde_json::from_str::<RotationMetadata>(zero_metadata).is_err());
+    let valid_metadata = r#"{"schema_version":1,"generation":1}"#;
+    assert_eq!(
+        serde_json::from_str::<RotationMetadata>(valid_metadata).expect("valid metadata"),
+        RotationMetadata::new()
+    );
+}
+
+#[test]
+fn rate_expired_cooldown_resets_stale_session_attempts_before_failure() {
+    let mut state = RateState::new();
+    state.last_seen_secs = 1_000;
+    state.session_attempts = RATE_SESSION_MAX_ATTEMPTS;
+    state.cooldown_until_secs = Some(1_000 + RATE_COOLDOWN_SECS);
+    let expiry = 1_000 + RATE_COOLDOWN_SECS;
+    let attempt = state
+        .record_failure(expiry)
+        .expect("expired cooldown clears the stale session limit");
+    assert_eq!(attempt.session_attempts_remaining, 2);
+    assert_eq!(attempt.cooldown_until_secs, None);
+}
+
+#[test]
 fn rate_session_attempt_limit_and_reset() {
     assert_eq!(RATE_SESSION_MAX_ATTEMPTS, 3);
     let mut state = RateState::new();
@@ -259,11 +289,37 @@ fn rate_backward_clock_does_not_rewind() {
     );
     // A lower timestamp must not clear the cooldown or expiry window.
     assert_eq!(state.check(500), Err(RateDenied::Cooldown));
+    assert_eq!(state.last_seen_secs, 1_000);
+    assert_eq!(state.cooldown_until_secs, Some(1_000 + RATE_COOLDOWN_SECS));
+    // A backdated failure must not rewind the high-water clock or cooldown.
+    assert_eq!(state.record_failure(100), Err(RateDenied::Cooldown));
+    assert_eq!(state.last_seen_secs, 1_000);
     state.start_new_session();
     assert_eq!(state.check(1_000 + RATE_COOLDOWN_SECS), Ok(()));
     state.record_success(1_000 + RATE_COOLDOWN_SECS);
+    assert_eq!(state.last_seen_secs, 1_000 + RATE_COOLDOWN_SECS);
     // After the window advanced, a backdated check still uses the high-water time.
     assert_eq!(state.check(100), Ok(()));
+    assert_eq!(state.last_seen_secs, 1_000 + RATE_COOLDOWN_SECS);
+
+    // Isolate the failure-window clamp: without clamping, 500 < window start
+    // would make active_failures return 0 and falsely allow the attempt.
+    let mut windowed = RateState::new();
+    windowed.last_seen_secs = 1_000;
+    windowed.peer_factor_failures = FailureWindow {
+        failures: RATE_PEER_FACTOR_MAX_FAILURES,
+        window_start_secs: Some(1_000),
+    };
+    assert_eq!(windowed.check(500), Err(RateDenied::PeerFactorLimit));
+    assert_eq!(windowed.check(1_000), Err(RateDenied::PeerFactorLimit));
+    assert_eq!(windowed.check(1_000 + RATE_FAILURE_WINDOW_SECS), Ok(()));
+    // Backdated updates keep the high-water timestamp and active window.
+    windowed.record_success(500);
+    assert_eq!(windowed.last_seen_secs, 1_000);
+    assert_eq!(
+        windowed.peer_factor_failures.failures,
+        RATE_PEER_FACTOR_MAX_FAILURES
+    );
 }
 
 #[test]
