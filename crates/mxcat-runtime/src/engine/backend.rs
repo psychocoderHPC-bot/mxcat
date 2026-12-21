@@ -1996,6 +1996,87 @@ mod production {
         }
     }
 
+    async fn cancel_verification_entries(entries: Vec<(String, Arc<Mutex<SdkVerification>>)>) {
+        for (verification_id, handle) in entries {
+            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                let mut verification = handle.lock().await;
+                let _ = verification.cancel().await;
+            })
+            .await;
+            tracing::debug!(
+                verification_id = %verification_id,
+                "cancelled active Matrix verification during lifecycle change"
+            );
+        }
+    }
+
+    async fn cleanup_pending_login(pending: ProductionPendingLogin) {
+        let ProductionPendingLogin {
+            sdk,
+            mut task,
+            cancel,
+            ..
+        } = pending;
+        cancel.cancel();
+        if tokio::time::timeout(Duration::from_millis(500), &mut task)
+            .await
+            .is_err()
+        {
+            task.abort();
+            let _ = task.await;
+        }
+        // A task that already completed authorization leaves an authenticated
+        // SDK session behind even though no runtime flow installed it. Revoke
+        // it before dropping the client; an unauthenticated client returns
+        // immediately without network I/O.
+        let _ = tokio::time::timeout(Duration::from_secs(2), sdk.logout()).await;
+    }
+
+    /// Fail-closed rollback for an install that started tearing down the
+    /// previous live session but did not publish its replacement because the
+    /// caller future was cancelled. Dropping the un-disarmed guard clears the
+    /// previous live session and advances the lifecycle epoch so no live
+    /// session is advertised without its sync owner.
+    struct InstallRollback<'a> {
+        inner: &'a ProductionInner,
+        expected_generation: Option<super::SessionGeneration>,
+        armed: bool,
+    }
+
+    impl<'a> InstallRollback<'a> {
+        fn new(
+            inner: &'a ProductionInner,
+            expected_generation: Option<super::SessionGeneration>,
+        ) -> Self {
+            Self {
+                inner,
+                expected_generation,
+                armed: true,
+            }
+        }
+
+        fn disarm(&mut self) {
+            self.armed = false;
+        }
+    }
+
+    impl Drop for InstallRollback<'_> {
+        fn drop(&mut self) {
+            if !self.armed {
+                return;
+            }
+            let mut slot = self.inner.live.lock().expect("live mutex poisoned");
+            let matches = slot.as_ref().is_some_and(|live| {
+                self.expected_generation
+                    .is_none_or(|expected| live.generation == expected)
+            });
+            if matches {
+                slot.take();
+                self.inner.lifecycle_epoch.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
     pub struct ProductionInner {
         live: StdMutex<Option<Arc<LiveShared>>>,
         approvals: Arc<StdMutex<ApprovalState>>,
@@ -2022,6 +2103,10 @@ mod production {
         install_failure_cleanups: AtomicU64,
         #[cfg(test)]
         install_refresh_gates: StdMutex<Vec<InstallRefreshGate>>,
+        #[cfg(test)]
+        skip_next_install_refresh: AtomicBool,
+        #[cfg(test)]
+        pending_login_logout_calls: Arc<AtomicU64>,
     }
 
     /// Removes a verification flow from the production map even when the
@@ -2062,7 +2147,16 @@ mod production {
                 install_failure_cleanups: AtomicU64::new(0),
                 #[cfg(test)]
                 install_refresh_gates: StdMutex::new(Vec::new()),
+                #[cfg(test)]
+                skip_next_install_refresh: AtomicBool::new(false),
+                #[cfg(test)]
+                pending_login_logout_calls: Arc::new(AtomicU64::new(0)),
             }
+        }
+
+        #[cfg(test)]
+        fn skip_next_install_refresh(&self) {
+            self.skip_next_install_refresh.store(true, Ordering::SeqCst);
         }
 
         #[cfg(test)]
@@ -2145,36 +2239,37 @@ mod production {
         }
 
         async fn cancel_verifications(&self, generation: Option<super::SessionGeneration>) {
-            for (verification_id, handle) in self.take_verifications(generation) {
-                let _ = tokio::time::timeout(Duration::from_secs(2), async {
-                    let mut verification = handle.lock().await;
-                    let _ = verification.cancel().await;
-                })
-                .await;
-                tracing::debug!(
-                    verification_id = %verification_id,
-                    "cancelled active Matrix verification during lifecycle change"
-                );
-            }
+            cancel_verification_entries(self.take_verifications(generation)).await;
+        }
+
+        async fn discard_pending_login(&self, pending: ProductionPendingLogin) {
+            #[cfg(test)]
+            let logout_calls = self.pending_login_logout_calls.clone();
+            let cleanup = tokio::spawn(async move {
+                cleanup_pending_login(pending).await;
+                #[cfg(test)]
+                logout_calls.fetch_add(1, Ordering::SeqCst);
+            });
+            // Await the detached cleanup normally; dropping this caller future
+            // detaches the spawned task, so caller cancellation cannot suppress
+            // the task abort or authenticated SDK logout.
+            let _ = cleanup.await;
         }
 
         async fn cancel_pending_login(&self) {
-            let pending = self.pending_login.lock().await.take();
+            let (active, pending) = {
+                let mut active_guard = self.active_login_cancel.lock().await;
+                let mut pending_guard = self.pending_login.lock().await;
+                (active_guard.take(), pending_guard.take())
+            };
             // A poll that already took the pending flow out of the slot still
             // owns its cancel token here, so cancellation during rename or
             // install reaches it too.
-            if let Some(active) = self.active_login_cancel.lock().await.take() {
+            if let Some(active) = active {
                 active.cancel.cancel();
             }
             if let Some(pending) = pending {
-                pending.cancel.cancel();
-                let mut task = pending.task;
-                if tokio::time::timeout(Duration::from_millis(500), &mut task)
-                    .await
-                    .is_err()
-                {
-                    task.abort();
-                }
+                self.discard_pending_login(pending).await;
             }
         }
 
@@ -2271,6 +2366,10 @@ mod production {
                 .pop();
             let refresh = async {
                 #[cfg(test)]
+                if self.skip_next_install_refresh.swap(false, Ordering::SeqCst) {
+                    return Ok::<_, SdkError>((Vec::new(), Vec::new()));
+                }
+                #[cfg(test)]
                 if let Some(gate) = refresh_gate.as_ref() {
                     gate.block().await;
                 }
@@ -2322,47 +2421,65 @@ mod production {
                 .expect("live mutex poisoned")
                 .as_ref()
                 .map(|current| current.generation);
+            // From the moment teardown of the previous sync owner starts,
+            // cancellation before publication must leave no published live
+            // session behind. The guard clears the previous live generation
+            // and advances the epoch fail-closed if this future is dropped.
+            let mut rollback = InstallRollback::new(self, previous_generation);
             self.stop_sync().await;
             self.cancel_verifications(None).await;
             let (tx, rx) = mpsc::channel(64);
-            {
-                // Hold the common approval/directory serialization across
-                // snapshotting approvals, applying them to the new directory
-                // and publishing the live session so a concurrent
-                // sync_approvals cannot target the old session and leave the
-                // new directory with an older approval snapshot.
-                let _approval_guard = self.approval_directory.lock().await;
-                if self.shutdown_token.is_cancelled() {
-                    return Err(EngineError::BackendUnavailable(
-                        "matrix backend is shutting down".into(),
-                    ));
-                }
-                let approvals = self
-                    .approvals
-                    .lock()
-                    .expect("approvals mutex poisoned")
-                    .clone();
-                live.apply_approvals(&approvals);
-                self.privacy_poisoned.store(false, Ordering::SeqCst);
-                *self.live.lock().expect("live mutex poisoned") = Some(live.clone());
-                self.lifecycle_epoch.fetch_add(1, Ordering::SeqCst);
-                *self.inbound_rx.lock().await = Some(rx);
+            // Acquire every publication lock before mutating live state so the
+            // only cancellation points happen before or during rollback-safe
+            // setup; once published there is no await left that could drop an
+            // install halfway through replacing the live session and sync loop.
+            let _approval_guard = self.approval_directory.lock().await;
+            let mut inbound_rx_guard = self.inbound_rx.lock().await;
+            let mut sync_task_guard = self.sync_task.lock().await;
+            if self.shutdown_token.is_cancelled() {
+                return Err(EngineError::BackendUnavailable(
+                    "matrix backend is shutting down".into(),
+                ));
             }
-            if let Some(previous_generation) = previous_generation {
-                // Cancel any verification that raced the install while still
-                // bound to the previous live generation; never touch flows
-                // started on the newly published generation.
-                self.cancel_verifications(Some(previous_generation)).await;
-            }
+            // Hold the common approval/directory serialization across
+            // snapshotting approvals, applying them to the new directory,
+            // publishing the live session and replacing the sync owner so a
+            // concurrent sync_approvals cannot target the old session and leave
+            // the new directory with an older approval snapshot.
+            let approvals = self
+                .approvals
+                .lock()
+                .expect("approvals mutex poisoned")
+                .clone();
+            live.apply_approvals(&approvals);
             let source: Arc<dyn FilteredSyncSource> = Arc::new(ProductionSyncSource {
-                live,
+                live: live.clone(),
                 approvals: self.approvals.clone(),
                 approval_directory: self.approval_directory.clone(),
                 auth_refresh: self.auth_refresh.clone(),
             });
             let handle =
                 spawn_filtered_sync(source, tx, CancellationToken::new(), SyncTiming::default());
-            *self.sync_task.lock().await = Some(handle);
+            self.privacy_poisoned.store(false, Ordering::SeqCst);
+            *self.live.lock().expect("live mutex poisoned") = Some(live.clone());
+            self.lifecycle_epoch.fetch_add(1, Ordering::SeqCst);
+            *inbound_rx_guard = Some(rx);
+            *sync_task_guard = Some(handle);
+            rollback.disarm();
+            let stale_verifications = previous_generation
+                .map(|generation| self.take_verifications(Some(generation)))
+                .unwrap_or_default();
+            drop(sync_task_guard);
+            drop(inbound_rx_guard);
+            drop(_approval_guard);
+            if !stale_verifications.is_empty() {
+                // Cancel any verification that raced the install while still
+                // bound to the previous live generation; never touch flows
+                // started on the newly published generation. The map removal
+                // above is synchronous, so the detached cleanup cannot race
+                // publication or block the install after it became visible.
+                tokio::spawn(cancel_verification_entries(stale_verifications));
+            }
             Ok(super::InstalledSession {
                 identity,
                 generation,
@@ -2522,13 +2639,10 @@ mod production {
                         // interval is only the daemon/IPC poll cadence.
                         let interval_ms = 5_000;
                         let active_cancel = cancel.clone();
-                        {
+                        let mut active_guard = self.active_login_cancel.lock().await;
+                        let old_pending = {
                             let mut guard = self.pending_login.lock().await;
-                            if let Some(old) = guard.take() {
-                                old.cancel.cancel();
-                                old.task.abort();
-                            }
-                            *guard = Some(ProductionPendingLogin {
+                            let old = guard.replace(ProductionPendingLogin {
                                 sdk,
                                 expected_user: user_id,
                                 expected_device,
@@ -2539,10 +2653,15 @@ mod production {
                                 expires_at_ms: request.now_ms.saturating_add(expires_in_ms),
                                 homeserver: homeserver.clone(),
                             });
+                            *active_guard = Some(ActiveLogin {
+                                cancel: active_cancel,
+                            });
+                            old
+                        };
+                        drop(active_guard);
+                        if let Some(old) = old_pending {
+                            self.discard_pending_login(old).await;
                         }
-                        *self.active_login_cancel.lock().await = Some(ActiveLogin {
-                            cancel: active_cancel,
-                        });
                         Ok(LoginStart {
                             state: "device_code_pending".to_owned(),
                             method: "device_code".to_owned(),
@@ -2601,13 +2720,10 @@ mod production {
                         });
                         let sdk = Arc::new(sdk);
                         let active_cancel = cancel.clone();
-                        {
+                        let mut active_guard = self.active_login_cancel.lock().await;
+                        let old_pending = {
                             let mut guard = self.pending_login.lock().await;
-                            if let Some(old) = guard.take() {
-                                old.cancel.cancel();
-                                old.task.abort();
-                            }
-                            *guard = Some(ProductionPendingLogin {
+                            let old = guard.replace(ProductionPendingLogin {
                                 sdk,
                                 expected_user: user_id,
                                 expected_device: None,
@@ -2620,10 +2736,15 @@ mod production {
                                     .saturating_add(BROWSER_PKCE_EXPIRY_MS),
                                 homeserver: homeserver.clone(),
                             });
+                            *active_guard = Some(ActiveLogin {
+                                cancel: active_cancel,
+                            });
+                            old
+                        };
+                        drop(active_guard);
+                        if let Some(old) = old_pending {
+                            self.discard_pending_login(old).await;
                         }
-                        *self.active_login_cancel.lock().await = Some(ActiveLogin {
-                            cancel: active_cancel,
-                        });
                         Ok(LoginStart {
                             state: "browser_pkce_pending".to_owned(),
                             method: "browser_pkce".to_owned(),
@@ -2648,10 +2769,11 @@ mod production {
             Box::pin(async move {
                 let _login_op = self.login_op_lock.lock().await;
                 let outcome = self.poll_login_locked(now_ms).await;
+                let pending_finished = self.pending_login.lock().await.is_none();
                 if !matches!(
                     outcome,
                     Ok(LoginPollOutcome::Pending | LoginPollOutcome::SlowDown)
-                ) && self.pending_login.lock().await.is_none()
+                ) && pending_finished
                 {
                     self.active_login_cancel.lock().await.take();
                 }
@@ -2671,19 +2793,19 @@ mod production {
             let Some(pending) = guard.as_mut() else {
                 return Ok(LoginPollOutcome::Failed("no pending login".into()));
             };
-            if pending.cancel.is_cancelled() {
-                if let Some(old) = guard.take() {
-                    old.cancel.cancel();
-                    old.task.abort();
+            let cancelled = pending.cancel.is_cancelled();
+            let expired = now_ms >= pending.expires_at_ms;
+            if cancelled || expired {
+                let old = guard.take();
+                drop(guard);
+                if let Some(old) = old {
+                    self.discard_pending_login(old).await;
                 }
-                return Ok(LoginPollOutcome::Failed("login was cancelled".into()));
-            }
-            if now_ms >= pending.expires_at_ms {
-                if let Some(old) = guard.take() {
-                    old.cancel.cancel();
-                    old.task.abort();
-                }
-                return Ok(LoginPollOutcome::ExpiredToken);
+                return Ok(if cancelled {
+                    LoginPollOutcome::Failed("login was cancelled".into())
+                } else {
+                    LoginPollOutcome::ExpiredToken
+                });
             }
             match pending.receiver.try_recv() {
                 Ok(Ok(info)) => {
@@ -2738,7 +2860,14 @@ mod production {
                         let _ = pending.sdk.logout().await;
                         return Ok(LoginPollOutcome::Failed("login was cancelled".into()));
                     }
-                    let credentials = stored_from_sdk_session(&info, now_ms, &pending.homeserver)?;
+                    let credentials =
+                        match stored_from_sdk_session(&info, now_ms, &pending.homeserver) {
+                            Ok(credentials) => credentials,
+                            Err(error) => {
+                                let _ = pending.sdk.logout().await;
+                                return Err(error);
+                            }
+                        };
                     let confirmation = LoginConfirmation {
                         user_id: own_user.as_str().to_owned(),
                         device_id: own_device.as_str().to_owned(),
@@ -2772,9 +2901,10 @@ mod production {
                     })
                 }
                 Ok(Err(err)) => {
-                    if let Some(pending) = guard.take() {
-                        pending.cancel.cancel();
-                        pending.task.abort();
+                    let old = guard.take();
+                    drop(guard);
+                    if let Some(old) = old {
+                        self.discard_pending_login(old).await;
                     }
                     Ok(match err {
                         SdkError::LoginDenied => LoginPollOutcome::AccessDenied,
@@ -2792,18 +2922,20 @@ mod production {
                 }
                 Err(oneshot::error::TryRecvError::Empty) => {
                     if pending.cancel.is_cancelled() {
-                        if let Some(old) = guard.take() {
-                            old.cancel.cancel();
-                            old.task.abort();
+                        let old = guard.take();
+                        drop(guard);
+                        if let Some(old) = old {
+                            self.discard_pending_login(old).await;
                         }
                         return Ok(LoginPollOutcome::Failed("login was cancelled".into()));
                     }
                     Ok(LoginPollOutcome::Pending)
                 }
                 Err(oneshot::error::TryRecvError::Closed) => {
-                    if let Some(pending) = guard.take() {
-                        pending.cancel.cancel();
-                        pending.task.abort();
+                    let old = guard.take();
+                    drop(guard);
+                    if let Some(old) = old {
+                        self.discard_pending_login(old).await;
                     }
                     Ok(LoginPollOutcome::Failed(
                         "login task ended without a result".into(),
@@ -4121,7 +4253,11 @@ mod production {
                 && let Some(pending) = slot.take()
             {
                 pending.cancel.cancel();
-                pending.task.abort();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(cleanup_pending_login(pending));
+                } else {
+                    pending.task.abort();
+                }
             }
             if let Ok(mut verifications) = self.verifications.lock() {
                 verifications.clear();
@@ -4316,6 +4452,27 @@ mod production {
         use crate::store::{ApprovedDevice, ApproverRecord, CREDENTIALS_SCHEMA_VERSION};
         use mxcat_matrix::privacy::PrivacyViolation;
         use mxcat_matrix::sdk::{SdkConfig, mark_store_poisoned, store_is_poisoned};
+
+        fn offline_session_info() -> SdkSessionInfo {
+            let user_id = UserId::parse("@alice:example.org").unwrap();
+            let device_id = MatrixDeviceId::parse("DEV").unwrap();
+            SdkSessionInfo {
+                whoami: mxcat_matrix::identity::WhoAmI {
+                    user_id: user_id.clone(),
+                    device_id: Some(device_id.clone()),
+                    is_guest: false,
+                },
+                credentials: MatrixCredentials {
+                    user_id,
+                    device_id,
+                    homeserver: "https://matrix.example.org".to_owned(),
+                    access_token: "token".to_owned(),
+                    refresh_token: None,
+                    oauth_session_json: Some("{}".to_owned()),
+                    saved_at_ms: 0,
+                },
+            }
+        }
 
         async fn offline_production_live(
             device: &str,
@@ -5300,6 +5457,168 @@ mod production {
                 "shutdown must clear the sync task handle"
             );
             gate.release();
+            drop(inner);
+            drop(live);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[tokio::test]
+        async fn cancel_pending_login_logs_out_discarded_flow() {
+            let (inner, live, base) = offline_production_live("DEV", 1).await;
+            let (tx, rx) = oneshot::channel();
+            let _ = tx.send(Ok(offline_session_info()));
+            let task = tokio::spawn(async {});
+            *inner.pending_login.lock().await = Some(ProductionPendingLogin {
+                sdk: live.sdk.clone(),
+                expected_user: UserId::parse("@alice:example.org").unwrap(),
+                expected_device: Some(MatrixDeviceId::parse("DEV").unwrap()),
+                device_name: None,
+                receiver: rx,
+                task,
+                cancel: CancellationToken::new(),
+                expires_at_ms: 10_000,
+                homeserver: "https://matrix.example.org".to_owned(),
+            });
+            inner.cancel_pending_login().await;
+            assert!(inner.pending_login.lock().await.is_none());
+            assert!(inner.active_login_cancel.lock().await.is_none());
+            assert_eq!(
+                inner.pending_login_logout_calls.load(Ordering::SeqCst),
+                1,
+                "discarded pending login must attempt SDK logout"
+            );
+            drop(inner);
+            drop(live);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[tokio::test]
+        async fn poll_login_expiry_logs_out_discarded_flow() {
+            let (inner, live, base) = offline_production_live("DEV", 1).await;
+            let (tx, rx) = oneshot::channel();
+            let _ = tx.send(Ok(offline_session_info()));
+            let task = tokio::spawn(async {});
+            *inner.pending_login.lock().await = Some(ProductionPendingLogin {
+                sdk: live.sdk.clone(),
+                expected_user: UserId::parse("@alice:example.org").unwrap(),
+                expected_device: Some(MatrixDeviceId::parse("DEV").unwrap()),
+                device_name: None,
+                receiver: rx,
+                task,
+                cancel: CancellationToken::new(),
+                expires_at_ms: 10,
+                homeserver: "https://matrix.example.org".to_owned(),
+            });
+            let outcome = inner.poll_login(20).await.expect("expiry outcome");
+            assert!(matches!(outcome, LoginPollOutcome::ExpiredToken));
+            assert!(inner.pending_login.lock().await.is_none());
+            assert_eq!(
+                inner.pending_login_logout_calls.load(Ordering::SeqCst),
+                1,
+                "expired pending login must attempt SDK logout"
+            );
+            drop(inner);
+            drop(live);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[tokio::test]
+        async fn install_cancellation_before_publication_fails_closed() {
+            let (inner, live, base) = offline_production_live("SELF", 1).await;
+            let approval = inner.approval_directory.lock().await;
+            inner.skip_next_install_refresh();
+            let task_inner = inner.clone();
+            let sdk = live.sdk.clone();
+            let install = tokio::spawn(async move {
+                task_inner
+                    .install_live(
+                        sdk,
+                        UserId::parse("@alice:example.org").unwrap(),
+                        MatrixDeviceId::parse("NEXT").unwrap(),
+                    )
+                    .await
+            });
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if inner.install_lock.try_lock().is_err() {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("install must reach the approval gate");
+            drop(approval);
+            let inbound = inner.inbound_rx.lock().await;
+            for _ in 0..5 {
+                tokio::task::yield_now().await;
+            }
+            install.abort();
+            let _ = install.await;
+            drop(inbound);
+            // Teardown of the previous sync owner already ran before the
+            // approval gate, so cancellation must leave no live session
+            // published without its sync owner: clear live and bump the epoch
+            // instead of keeping a stale live generation beside empty sync
+            // state.
+            assert!(
+                inner.live_snapshot().is_none(),
+                "cancelled install must clear the old live session fail-closed"
+            );
+            assert_eq!(inner.lifecycle_epoch.load(Ordering::SeqCst), 1);
+            assert!(inner.sync_task.lock().await.is_none());
+            assert!(inner.inbound_rx.lock().await.is_none());
+            drop(inner);
+            drop(live);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[tokio::test]
+        async fn aborting_cancel_login_during_cleanup_still_logs_out_pending_sdk() {
+            let (inner, live, base) = offline_production_live("DEV", 1).await;
+            let (_tx, rx) = oneshot::channel();
+            let task = tokio::spawn(async {
+                std::future::pending::<()>().await;
+            });
+            *inner.pending_login.lock().await = Some(ProductionPendingLogin {
+                sdk: live.sdk.clone(),
+                expected_user: UserId::parse("@alice:example.org").unwrap(),
+                expected_device: Some(MatrixDeviceId::parse("DEV").unwrap()),
+                device_name: None,
+                receiver: rx,
+                task,
+                cancel: CancellationToken::new(),
+                expires_at_ms: 10_000,
+                homeserver: "https://matrix.example.org".to_owned(),
+            });
+            let caller_inner = inner.clone();
+            let caller = tokio::spawn(async move { caller_inner.cancel_login().await });
+            tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    if inner.pending_login.lock().await.is_none() {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("cancel_login must take the pending flow");
+            // The pending login task never finishes, so cleanup is still
+            // waiting on its bounded join timeout here. Aborting the caller
+            // must detach, not suppress, the cleanup task and SDK logout.
+            caller.abort();
+            let _ = caller.await;
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if inner.pending_login_logout_calls.load(Ordering::SeqCst) == 1 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("detached cleanup must finish SDK logout after caller abort");
+            assert_eq!(inner.pending_login_logout_calls.load(Ordering::SeqCst), 1);
             drop(inner);
             drop(live);
             let _ = std::fs::remove_dir_all(&base);

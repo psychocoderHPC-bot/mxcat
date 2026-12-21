@@ -660,6 +660,12 @@ fn c05_protocol_ice_batch_tracks_pair_generation_and_candidate_cap() {
         state.accept(&wrong_session),
         Err(ProtocolError::FieldMismatch("session"))
     );
+    let mut wrong_attempt = ice();
+    wrong_attempt.attempt = Some(AttemptId::new("22222222222222222222222222222222").expect("id"));
+    assert_eq!(
+        state.accept(&wrong_attempt),
+        Err(ProtocolError::FieldMismatch("attempt"))
+    );
     let mut wrong_generation = ice();
     wrong_generation.ice_generation = Some(IceGeneration::new(2));
     assert_eq!(

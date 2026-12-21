@@ -149,10 +149,11 @@ impl IceTracker {
         if !matches!(envelope.kind, EnvelopeKind::Ice | EnvelopeKind::IceDone) {
             return Err(ProtocolError::WrongMessageKind);
         }
-        if envelope.session.as_ref() != Some(&self.session)
-            || envelope.attempt.as_ref() != Some(&self.attempt)
-        {
+        if envelope.session.as_ref() != Some(&self.session) {
             return Err(ProtocolError::FieldMismatch("session"));
+        }
+        if envelope.attempt.as_ref() != Some(&self.attempt) {
+            return Err(ProtocolError::FieldMismatch("attempt"));
         }
         let generation = envelope
             .ice_generation
