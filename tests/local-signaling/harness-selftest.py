@@ -569,14 +569,25 @@ sys.exit(8)
             return observation
 
         result = run_matrix.run_profile(
-            fake, root, "lab-test", ["listen"], timeout=5.0, observe=observe_running
+            fake,
+            root,
+            "lab-test",
+            ["listen"],
+            timeout=5.0,
+            observe=observe_running,
+            post_cleanup_observe=observe_running,
         )
         if result["returncode"] != 8:
             errors.append(f"run_profile fake returned {result!r}")
-        observed = result.get("cleanup_observation") or {}
-        if observed.get("child_alive") is not False or observed.get("daemon_alive") is not False:
+        pre_observed = result.get("pre_cleanup_observation") or {}
+        if pre_observed.get("child_alive") is not True or pre_observed.get("daemon_alive") is not True:
             errors.append(
-                f"run_profile observation did not run after cleanup: {observed!r}"
+                f"run_profile pre-cleanup observation did not see live child/daemon: {pre_observed!r}"
+            )
+        post_observed = result.get("post_cleanup_observation") or {}
+        if post_observed.get("child_alive") is not False or post_observed.get("daemon_alive") is not False:
+            errors.append(
+                f"run_profile post-cleanup observation did not confirm cleanup: {post_observed!r}"
             )
         pid_path = root / "tmp" / "child.pid"
         if not pid_path.is_file():
@@ -683,7 +694,7 @@ sys.exit(0)
         result = run_matrix.run_profile(
             fake, root, "lab-test", ["listen"], timeout=5.0, observe=broken_observer
         )
-        observation = result.get("cleanup_observation")
+        observation = result.get("pre_cleanup_observation")
         if (
             not isinstance(observation, dict)
             or "observer boom" not in str(observation.get("error", ""))

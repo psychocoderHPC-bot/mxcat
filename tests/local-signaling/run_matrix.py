@@ -401,6 +401,15 @@ def cleanup_new_daemons(root: Path, profile: str, before: set[int]) -> None:
     terminate_pids(profile_daemon_pids(root, profile) - before)
 
 
+def capture_observation(observer: Callable[[], Any] | None) -> Any:
+    if observer is None:
+        return None
+    try:
+        return observer()
+    except Exception as exc:  # noqa: BLE001
+        return {"error": f"{type(exc).__name__}: {exc}"}
+
+
 def run_profile(
     binary: Path,
     root: Path,
@@ -408,6 +417,7 @@ def run_profile(
     args: list[str],
     timeout: float = 15.0,
     observe: Callable[[], Any] | None = None,
+    post_cleanup_observe: Callable[[], Any] | None = None,
 ) -> dict[str, Any]:
     cmd = [str(binary), "--profile", profile, *args]
     existing_daemons = profile_daemon_pids(root, profile)
@@ -436,7 +446,8 @@ def run_profile(
     stdout = ""
     stderr = ""
     returncode = -1
-    observation: Any = None
+    pre_cleanup_observation: Any = None
+    post_cleanup_observation: Any = None
     try:
         try:
             stdout, stderr = proc.communicate(timeout=timeout)
@@ -451,6 +462,11 @@ def run_profile(
                 stdout, stderr = proc.communicate()
             returncode = -1
     finally:
+        # Snapshot the command's own leftovers before cleanup removes them, so
+        # callers can distinguish a self-cleaning command from a leaking one
+        # that cleanup happened to hide.
+        if observe is not None:
+            pre_cleanup_observation = capture_observation(observe)
         # One-shot CLI commands may auto-start a detached daemon plus helpers
         # in this process group; terminate both so nothing outlives the command.
         cleanup_process_group(pgid)
@@ -460,11 +476,8 @@ def run_profile(
                 proc.wait(timeout=1.0)
             except subprocess.TimeoutExpired:
                 pass
-        if observe is not None:
-            try:
-                observation = observe()
-            except Exception as exc:  # noqa: BLE001
-                observation = {"error": f"{type(exc).__name__}: {exc}"}
+        if post_cleanup_observe is not None:
+            post_cleanup_observation = capture_observation(post_cleanup_observe)
     result = {
         "command": cmd,
         "returncode": returncode,
@@ -473,7 +486,9 @@ def run_profile(
         "timed_out": timed_out,
     }
     if observe is not None:
-        result["cleanup_observation"] = observation
+        result["pre_cleanup_observation"] = pre_cleanup_observation
+    if post_cleanup_observe is not None:
+        result["post_cleanup_observation"] = post_cleanup_observation
     return result
 
 
@@ -1210,13 +1225,13 @@ def run_direct_l04(binary: Path | None, fixture: Path | None, tmp: Path, require
         target.close()
 
 
-def occupied_port_observation_failures(observation: Any) -> list[str]:
+def occupied_port_observation_failures(observation: Any, phase: str = "pre-cleanup") -> list[str]:
     failures: list[str] = []
     if not isinstance(observation, dict):
-        return ["occupied signaling port post-cleanup observation missing"]
+        return [f"occupied signaling port {phase} observation missing"]
     if observation.get("error"):
         return [
-            f"occupied signaling port post-cleanup observation failed: {observation['error']}"
+            f"occupied signaling port {phase} observation failed: {observation['error']}"
         ]
     required = {
         "daemon_socket_live": bool,
@@ -1226,12 +1241,12 @@ def occupied_port_observation_failures(observation: Any) -> list[str]:
     missing = [key for key in required if key not in observation]
     if missing:
         return [
-            f"occupied signaling port post-cleanup observation missing key(s): {', '.join(missing)}"
+            f"occupied signaling port {phase} observation missing key(s): {', '.join(missing)}"
         ]
     for key, expected_type in required.items():
         if not isinstance(observation[key], expected_type):
             failures.append(
-                f"occupied signaling port post-cleanup observation has invalid {key} type"
+                f"occupied signaling port {phase} observation has invalid {key} type"
             )
     if failures:
         return failures
@@ -1328,6 +1343,7 @@ def run_direct_l07(binary: Path | None, fixture: Path | None, tmp: Path, require
              "--signal-bind", f"127.0.0.1:{occupied_port}", "--identity-dir", str(fixture / "listener"), "--json"],
             timeout=10.0,
             observe=inspect_occupied,
+            post_cleanup_observe=inspect_occupied,
         )
         combined = f"{result['stdout']}\n{result['stderr']}"
         if result["timed_out"]:
@@ -1337,7 +1353,14 @@ def run_direct_l07(binary: Path | None, fixture: Path | None, tmp: Path, require
         elif not re.search(r"(ADDRESS_IN_USE|LOCAL_SOCKET_FAILURE|in use|bind)", combined, re.IGNORECASE):
             failures.append(f"occupied signaling port diagnostic unclear: {first_line(combined)}")
         failures.extend(
-            occupied_port_observation_failures(result.get("cleanup_observation"))
+            occupied_port_observation_failures(
+                result.get("pre_cleanup_observation"), "pre-cleanup"
+            )
+        )
+        failures.extend(
+            occupied_port_observation_failures(
+                result.get("post_cleanup_observation"), "post-cleanup"
+            )
         )
         if target.count != 0:
             failures.append(f"occupied signaling port opened {target.count} target connection(s)")
