@@ -501,7 +501,17 @@ impl MdnsDaemonGuard {
 
     async fn shutdown_async(&mut self) {
         if let Some(receiver) = self.take_shutdown_receiver() {
-            let _ = tokio::time::timeout(Duration::from_secs(2), receiver.recv_async()).await;
+            let _ = tokio::time::timeout(DAEMON_RESPONSE_TIMEOUT, receiver.recv_async()).await;
+        }
+    }
+
+    async fn shutdown_async_cancellable(&mut self, cancel: &CancellationToken) -> bool {
+        let Some(receiver) = self.take_shutdown_receiver() else {
+            return true;
+        };
+        match await_daemon_response(receiver.recv_async(), cancel).await {
+            DaemonResponse::Cancelled => false,
+            DaemonResponse::Received(_) | DaemonResponse::TimedOut => true,
         }
     }
 }
@@ -524,18 +534,34 @@ fn configure_scope(daemon: &ServiceDaemon, interface: &str) -> Result<(), MdnsEr
     Ok(())
 }
 
-fn daemon_status(
-    daemon: &ServiceDaemon,
+const DAEMON_RESPONSE_TIMEOUT: Duration = Duration::from_secs(2);
+
+enum DaemonResponse<T> {
+    Received(T),
+    TimedOut,
+    Cancelled,
+}
+
+async fn await_daemon_response<T>(
+    future: impl std::future::Future<Output = Result<T, mdns_sd::RecvError>>,
+    cancel: &CancellationToken,
+) -> DaemonResponse<T> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => DaemonResponse::Cancelled,
+        result = tokio::time::timeout(DAEMON_RESPONSE_TIMEOUT, future) => match result {
+            Ok(Ok(value)) => DaemonResponse::Received(value),
+            Ok(Err(_)) | Err(_) => DaemonResponse::TimedOut,
+        }
+    }
+}
+
+fn mdns_status_from_daemon(
+    status: DaemonStatus,
     interface: &str,
     interface_ipv4: Ipv4Addr,
     require_membership: bool,
 ) -> Result<MdnsStatus, MdnsError> {
-    let receiver = daemon
-        .status()
-        .map_err(|_| MdnsError::Unavailable("status query"))?;
-    let status = receiver
-        .recv_timeout(Duration::from_secs(2))
-        .map_err(|_| MdnsError::Unavailable("status timeout"))?;
     let running = match status {
         DaemonStatus::Running(running) => running,
         _ => return Err(MdnsError::Unavailable("daemon shutdown")),
@@ -582,6 +608,42 @@ fn daemon_status(
             Some("use explicit direct signaling mode with --peer IP:PORT")
         },
     })
+}
+
+fn daemon_status(
+    daemon: &ServiceDaemon,
+    interface: &str,
+    interface_ipv4: Ipv4Addr,
+    require_membership: bool,
+) -> Result<MdnsStatus, MdnsError> {
+    let receiver = daemon
+        .status()
+        .map_err(|_| MdnsError::Unavailable("status query"))?;
+    let status = receiver
+        .recv_timeout(DAEMON_RESPONSE_TIMEOUT)
+        .map_err(|_| MdnsError::Unavailable("status timeout"))?;
+    mdns_status_from_daemon(status, interface, interface_ipv4, require_membership)
+}
+
+async fn daemon_status_async(
+    daemon: &ServiceDaemon,
+    interface: &str,
+    interface_ipv4: Ipv4Addr,
+    require_membership: bool,
+    cancel: &CancellationToken,
+) -> Result<MdnsStatus, MdnsError> {
+    if cancel.is_cancelled() {
+        return Err(MdnsError::Cancelled);
+    }
+    let receiver = daemon
+        .status()
+        .map_err(|_| MdnsError::Unavailable("status query"))?;
+    let status = match await_daemon_response(receiver.recv_async(), cancel).await {
+        DaemonResponse::Received(status) => status,
+        DaemonResponse::TimedOut => return Err(MdnsError::Unavailable("status timeout")),
+        DaemonResponse::Cancelled => return Err(MdnsError::Cancelled),
+    };
+    mdns_status_from_daemon(status, interface, interface_ipv4, require_membership)
 }
 
 /// Build the minimal DNS-SD announcement fixture for one interface.
@@ -663,6 +725,30 @@ impl MdnsAdvertiser {
         Self::start_with_ipv4_inner(interface, advertised_ipv4, service_port, false)
     }
 
+    /// Async advertisement startup with prompt cancellation during scope
+    /// verification.
+    pub async fn start_async(
+        interface: &str,
+        service_port: Port,
+        cancel: &CancellationToken,
+    ) -> Result<Self, MdnsError> {
+        let interface_ipv4 = interface_ipv4(interface)?;
+        Self::start_with_ipv4_async_inner(interface, interface_ipv4, service_port, true, cancel)
+            .await
+    }
+
+    /// Async advertisement startup for a pre-selected bound IPv4 with prompt
+    /// cancellation during scope verification.
+    pub async fn start_with_ipv4_async(
+        interface: &str,
+        interface_ipv4: Ipv4Addr,
+        service_port: Port,
+        cancel: &CancellationToken,
+    ) -> Result<Self, MdnsError> {
+        Self::start_with_ipv4_async_inner(interface, interface_ipv4, service_port, true, cancel)
+            .await
+    }
+
     fn start_with_ipv4_inner(
         interface: &str,
         interface_ipv4: Ipv4Addr,
@@ -683,11 +769,8 @@ impl MdnsAdvertiser {
             &instance_label,
             &hostname,
         )?;
-        let fullname = info.get_fullname().to_owned();
-        daemon
-            .daemon()
-            .register(info)
-            .map_err(|_| MdnsError::Unavailable("service registration"))?;
+        // Verify the scoped interface before registering, so an unusable
+        // scope never publishes an advertisement.
         let status = daemon_status(
             daemon.daemon(),
             interface,
@@ -695,9 +778,70 @@ impl MdnsAdvertiser {
             require_membership,
         )?;
         if !status.scoped_ok {
-            daemon.unregister(&fullname);
             return Err(status.scope_error());
         }
+        let fullname = info.get_fullname().to_owned();
+        daemon
+            .daemon()
+            .register(info)
+            .map_err(|_| MdnsError::Unavailable("service registration"))?;
+        Ok(Self {
+            daemon: Some(daemon),
+            fullname,
+            instance_label,
+            hostname,
+            interface: interface.to_owned(),
+            interface_ipv4,
+            service_port,
+            shutdown_done: false,
+        })
+    }
+
+    async fn start_with_ipv4_async_inner(
+        interface: &str,
+        interface_ipv4: Ipv4Addr,
+        service_port: Port,
+        require_membership: bool,
+        cancel: &CancellationToken,
+    ) -> Result<Self, MdnsError> {
+        if cancel.is_cancelled() {
+            return Err(MdnsError::Cancelled);
+        }
+        if !is_private_ipv4(interface_ipv4) {
+            return Err(MdnsError::Interface(InterfaceError::NoAddress));
+        }
+        let instance_label = random_label()?;
+        let hostname = format!("{}.local.", random_label()?);
+        let daemon = MdnsDaemonGuard::new()?;
+        configure_scope(daemon.daemon(), interface)?;
+        let info = build_service_info(
+            interface,
+            interface_ipv4,
+            service_port,
+            &instance_label,
+            &hostname,
+        )?;
+        // Verify the scoped interface before registering, so an unusable
+        // scope never publishes an advertisement.
+        let status = daemon_status_async(
+            daemon.daemon(),
+            interface,
+            interface_ipv4,
+            require_membership,
+            cancel,
+        )
+        .await?;
+        if !status.scoped_ok {
+            return Err(status.scope_error());
+        }
+        if cancel.is_cancelled() {
+            return Err(MdnsError::Cancelled);
+        }
+        let fullname = info.get_fullname().to_owned();
+        daemon
+            .daemon()
+            .register(info)
+            .map_err(|_| MdnsError::Unavailable("service registration"))?;
         Ok(Self {
             daemon: Some(daemon),
             fullname,
@@ -793,14 +937,49 @@ impl MdnsBrowser {
         let interface_ipv4 = interface_ipv4(interface)?;
         let daemon = MdnsDaemonGuard::new()?;
         configure_scope(daemon.daemon(), interface)?;
-        let receiver = daemon
-            .daemon()
-            .browse(SERVICE_TYPE)
-            .map_err(|_| MdnsError::Unavailable("browse"))?;
+        // Verify the scoped interface before browsing, so an unusable scope
+        // never sends multicast queries.
         let status = daemon_status(daemon.daemon(), interface, interface_ipv4, true)?;
         if !status.scoped_ok {
             return Err(status.scope_error());
         }
+        let receiver = daemon
+            .daemon()
+            .browse(SERVICE_TYPE)
+            .map_err(|_| MdnsError::Unavailable("browse"))?;
+        Ok(Self {
+            daemon,
+            receiver,
+            interface: interface.to_owned(),
+            interface_ipv4,
+        })
+    }
+
+    /// Async scope-verified browser startup with prompt cancellation.
+    pub async fn start_async(
+        interface: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Self, MdnsError> {
+        if cancel.is_cancelled() {
+            return Err(MdnsError::Cancelled);
+        }
+        let interface_ipv4 = interface_ipv4(interface)?;
+        let daemon = MdnsDaemonGuard::new()?;
+        configure_scope(daemon.daemon(), interface)?;
+        // Verify the scoped interface before browsing, so an unusable scope
+        // never sends multicast queries.
+        let status =
+            daemon_status_async(daemon.daemon(), interface, interface_ipv4, true, cancel).await?;
+        if !status.scoped_ok {
+            return Err(status.scope_error());
+        }
+        if cancel.is_cancelled() {
+            return Err(MdnsError::Cancelled);
+        }
+        let receiver = daemon
+            .daemon()
+            .browse(SERVICE_TYPE)
+            .map_err(|_| MdnsError::Unavailable("browse"))?;
         Ok(Self {
             daemon,
             receiver,
@@ -824,9 +1003,9 @@ impl MdnsBrowser {
         self.daemon.shutdown();
     }
 
-    async fn shutdown_internal(mut self) {
+    async fn shutdown_internal(mut self, cancel: &CancellationToken) -> bool {
         self.daemon.stop_browse(SERVICE_TYPE);
-        self.daemon.shutdown_async().await;
+        self.daemon.shutdown_async_cancellable(cancel).await
     }
 }
 
@@ -880,7 +1059,7 @@ pub async fn discover_mdns_scoped_cancellable(
     if cancel.is_cancelled() {
         return Err(MdnsError::Cancelled);
     }
-    let mut browser = MdnsBrowser::start(&config.interface)?;
+    let mut browser = MdnsBrowser::start_async(&config.interface, cancel).await?;
     let mut collector = DiscoveryCollector::new(
         config.local_instance_label.clone(),
         config.local_hostname.clone(),
@@ -967,7 +1146,9 @@ pub async fn discover_mdns_scoped_cancellable(
     };
     match drain_outcome {
         0 => {
-            browser.shutdown_internal().await;
+            if !browser.shutdown_internal(cancel).await {
+                return Err(MdnsError::Cancelled);
+            }
             select_single_trusted(matches)
         }
         1 => {
@@ -979,7 +1160,9 @@ pub async fn discover_mdns_scoped_cancellable(
         _ => {
             probes.abort_all();
             while probes.join_next().await.is_some() {}
-            browser.shutdown_internal().await;
+            if !browser.shutdown_internal(cancel).await {
+                return Err(MdnsError::Cancelled);
+            }
             select_single_trusted(matches)
         }
     }
@@ -1107,6 +1290,51 @@ mod tests {
         assert!(
             after <= baseline + 2,
             "mDNS daemon threads leaked across failing startups: before={baseline} after={after}"
+        );
+    }
+
+    #[tokio::test]
+    async fn await_daemon_response_returns_cancelled_promptly() {
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let pending: std::future::Pending<Result<DaemonStatus, mdns_sd::RecvError>> =
+            std::future::pending();
+        let started = std::time::Instant::now();
+        let response = await_daemon_response(pending, &cancel).await;
+        assert!(matches!(response, DaemonResponse::Cancelled));
+        assert!(started.elapsed() < Duration::from_millis(250));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn await_daemon_response_times_out_after_bounded_wait() {
+        let cancel = CancellationToken::new();
+        let pending: std::future::Pending<Result<DaemonStatus, mdns_sd::RecvError>> =
+            std::future::pending();
+        let response = await_daemon_response(pending, &cancel).await;
+        assert!(matches!(response, DaemonResponse::TimedOut));
+    }
+
+    #[tokio::test]
+    async fn cancelled_async_starts_fail_before_daemon_work() {
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let port = Port::new(19000).unwrap();
+        assert_eq!(
+            MdnsAdvertiser::start_with_ipv4_async(
+                "mxcat-no-such-interface",
+                Ipv4Addr::new(10, 77, 0, 1),
+                port,
+                &cancel,
+            )
+            .await
+            .err(),
+            Some(MdnsError::Cancelled)
+        );
+        assert_eq!(
+            MdnsBrowser::start_async("mxcat-no-such-interface", &cancel)
+                .await
+                .err(),
+            Some(MdnsError::Cancelled)
         );
     }
 
