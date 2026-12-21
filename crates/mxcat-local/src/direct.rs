@@ -1213,6 +1213,7 @@ impl Session {
             SendWake::Result(result) => {
                 if result.is_err() {
                     self.fail_and_close();
+                    close_channel(&mut self.channel).await;
                 } else if matches!(envelope.kind, EnvelopeKind::Close | EnvelopeKind::Cancel) {
                     self.closed = true;
                     self.cleanup();
@@ -1278,6 +1279,7 @@ impl Session {
                 Ok(envelope) => envelope,
                 Err(err) => {
                     self.fail_and_close();
+                    close_channel(&mut self.channel).await;
                     return Err(err);
                 }
             },
@@ -1568,22 +1570,33 @@ impl DirectClient {
         }
     }
 
+    fn attempt_timeout_elapsed(deadline: Instant) -> LocalError {
+        if Instant::now() >= deadline {
+            LocalError::Timeout("startup")
+        } else {
+            LocalError::Timeout("signaling handshake")
+        }
+    }
+
     async fn discover_attempt_with_peer(
         &self,
         peer: SocketAddr,
         service: &ServiceName,
-        tcp_budget: Duration,
+        deadline: Instant,
     ) -> LocalResult<(DiscoveryOffer, VerifiedPeer)> {
+        let tcp_budget = deadline.saturating_duration_since(Instant::now());
         let tcp = Self::connect_tcp(peer, tcp_budget).await?;
+        let handshake_deadline = deadline.min(Instant::now() + TLS_HANDSHAKE_TIMEOUT);
         let handshake = async {
             let (mut channel, peer_info) = self.connect_authenticated(tcp).await?;
             let offer = Self::discover_on_channel(&mut channel, service).await?;
             let _ = channel.shutdown().await;
             Ok((offer_fields(&offer)?, peer_info))
         };
-        tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, handshake)
-            .await
-            .map_err(|_| LocalError::Timeout("signaling handshake"))?
+        match tokio::time::timeout_at(handshake_deadline, handshake).await {
+            Ok(result) => result,
+            Err(_) => Err(Self::attempt_timeout_elapsed(deadline)),
+        }
     }
 
     /// Discover an exact service over one authenticated stream attempt and
@@ -1601,9 +1614,8 @@ impl DirectClient {
             if now >= deadline {
                 return Err(LocalError::Timeout("startup"));
             }
-            let remaining = deadline.saturating_duration_since(now);
             let attempt = self
-                .discover_attempt_with_peer(peer, service, remaining)
+                .discover_attempt_with_peer(peer, service, deadline)
                 .await;
             match attempt {
                 Ok(offer) => return Ok(offer),
@@ -1631,10 +1643,12 @@ impl DirectClient {
         &self,
         peer: SocketAddr,
         service: &ServiceName,
-        tcp_budget: Duration,
+        deadline: Instant,
         expected_peer: Option<&VerifiedPeer>,
     ) -> LocalResult<Session> {
+        let tcp_budget = deadline.saturating_duration_since(Instant::now());
         let tcp = Self::connect_tcp(peer, tcp_budget).await?;
+        let handshake_deadline = deadline.min(Instant::now() + TLS_HANDSHAKE_TIMEOUT);
         let handshake = async {
             let (mut channel, peer_info) = self.connect_authenticated(tcp).await?;
             if let Some(expected) = expected_peer
@@ -1721,9 +1735,10 @@ impl DirectClient {
                 _ => Err(LocalError::UnexpectedEnvelope("reserve response")),
             }
         };
-        tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, handshake)
-            .await
-            .map_err(|_| LocalError::Timeout("signaling handshake"))?
+        match tokio::time::timeout_at(handshake_deadline, handshake).await {
+            Ok(result) => result,
+            Err(_) => Err(Self::attempt_timeout_elapsed(deadline)),
+        }
     }
 
     async fn connect_inner(
@@ -1740,9 +1755,8 @@ impl DirectClient {
             if now >= deadline {
                 return Err(LocalError::Timeout("startup"));
             }
-            let remaining = deadline.saturating_duration_since(now);
             let attempt = self
-                .connect_attempt(peer, service, remaining, expected_peer)
+                .connect_attempt(peer, service, deadline, expected_peer)
                 .await;
             match attempt {
                 Ok(session) => return Ok(session),

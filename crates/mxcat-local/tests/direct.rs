@@ -550,6 +550,54 @@ async fn tls_handshake_deadline_is_five_seconds() {
     hold_client.abort();
 }
 
+#[tokio::test(start_paused = true)]
+async fn client_attempt_timeout_is_bounded_by_caller_deadline() {
+    let lab = Lab::new();
+    let client = DirectClient::from_identity_dir(&lab.connector_dir).unwrap();
+    let raw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = raw_listener.local_addr().unwrap();
+    let stall = tokio::spawn(async move {
+        let mut held = Vec::new();
+        loop {
+            match raw_listener.accept().await {
+                Ok((tcp, _)) => held.push(tcp),
+                Err(_) => break,
+            }
+        }
+    });
+
+    let started = Instant::now();
+    let discover = client
+        .discover_with_peer(address, &service("foo"), deadline(250))
+        .await;
+    assert!(
+        matches!(discover, Err(LocalError::Timeout(_))),
+        "{discover:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "discover exceeded caller deadline: {:?}",
+        started.elapsed()
+    );
+
+    let started = Instant::now();
+    let connect = client
+        .connect(address, &service("foo"), deadline(250))
+        .await;
+    assert!(
+        matches!(connect, Err(LocalError::Timeout(_))),
+        "{connect:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "connect exceeded caller deadline: {:?}",
+        started.elapsed()
+    );
+
+    stall.abort();
+    let _ = stall.await;
+}
+
 #[tokio::test]
 async fn pending_handshake_cap_rejects_excess_connections() {
     let lab = Lab::new();
@@ -1021,6 +1069,66 @@ async fn send_cancel_marks_connector_session_closed_and_rejects_further_io() {
     assert_eq!(received.kind, EnvelopeKind::Cancel);
     assert!(listener_session.is_closed());
     assert_eq!(listener.status().active_sessions, 0);
+    listener.shutdown().await;
+}
+
+#[tokio::test]
+async fn terminal_recv_frame_error_closes_tls_channel() {
+    let lab = Lab::new();
+    let mut listener = DirectListener::bind(config(&lab, ServiceMode::Exclusive))
+        .await
+        .unwrap();
+    let address = listener.local_addr();
+    let mut stream = raw_tls_stream(&lab, address).await;
+    let svc = service("foo");
+    let discover = Envelope::discover(svc.clone()).unwrap();
+    let discover_bytes = mxcat_local::encode_envelope(&discover).unwrap();
+    mxcat_local::write_frame(&mut stream, &discover_bytes)
+        .await
+        .unwrap();
+    let offer_payload = mxcat_local::read_frame(&mut stream).await.unwrap();
+    let offer = mxcat_local::decode_envelope(&offer_payload).unwrap();
+    assert_eq!(offer.kind, EnvelopeKind::Offer);
+    let mut reserve = Envelope::new(EnvelopeKind::Reserve, svc).unwrap();
+    reserve.request_id = Some(RequestId::from(offer.id.clone()));
+    reserve.instance = offer.instance.clone();
+    reserve.attempt = Some(mxcat_local::fresh_attempt_id().unwrap());
+    let reserve_bytes = mxcat_local::encode_envelope(&reserve).unwrap();
+    mxcat_local::write_frame(&mut stream, &reserve_bytes)
+        .await
+        .unwrap();
+    let grant_payload = mxcat_local::read_frame(&mut stream).await.unwrap();
+    let grant = mxcat_local::decode_envelope(&grant_payload).unwrap();
+    assert_eq!(grant.kind, EnvelopeKind::Grant);
+
+    let mut listener_session = accept_session(&mut listener).await;
+    assert!(!listener_session.is_closed());
+
+    // A zero-length frame triggers a terminal frame error while the peer keeps
+    // its TLS connection open.
+    stream.write_all(&[0u8; 4]).await.unwrap();
+    stream.flush().await.unwrap();
+    let err = timeout(Duration::from_secs(2), listener_session.recv())
+        .await
+        .expect("recv must fail on zero-length frame")
+        .unwrap_err();
+    assert!(
+        matches!(err, LocalError::Frame(mxcat_local::FrameError::ZeroLength)),
+        "{err:?}"
+    );
+    assert!(listener_session.is_closed());
+    assert_eq!(listener.status().active_sessions, 0);
+
+    // Keep the Session alive so closure proves the terminal error shut down the
+    // TLS channel instead of relying on Session::drop.
+    let peer_read = timeout(Duration::from_secs(2), mxcat_local::read_frame(&mut stream))
+        .await
+        .expect("peer must observe closed TLS channel");
+    assert!(
+        peer_read.is_err(),
+        "peer must not read a frame after terminal session error: {peer_read:?}"
+    );
+    drop(listener_session);
     listener.shutdown().await;
 }
 
