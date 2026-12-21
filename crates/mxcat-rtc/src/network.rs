@@ -68,11 +68,34 @@ fn is_lookahead_hard_stop(byte: u8) -> bool {
 }
 
 fn authority_looks_complete(bytes: &[u8]) -> bool {
-    !bytes.is_empty()
-        && bytes.contains(&b':')
-        && bytes.iter().all(|byte| {
+    let Some(colon) = bytes.iter().rposition(|byte| *byte == b':') else {
+        return false;
+    };
+    let host = &bytes[..colon];
+    let port = &bytes[colon + 1..];
+    !host.is_empty()
+        && !port.is_empty()
+        && port.iter().all(|byte| byte.is_ascii_digit())
+        && host.iter().all(|byte| {
             byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b':' | b'[' | b']')
         })
+}
+
+fn comma_is_token_boundary(bytes: &[u8], next: usize) -> bool {
+    if is_known_uri_scheme_at(bytes, next) {
+        return true;
+    }
+    let mut end = next;
+    while end < bytes.len() && !is_lookahead_hard_stop(bytes[end]) {
+        end += 1;
+    }
+    let token = &bytes[next..end];
+    let Some(at) = token.iter().rposition(|byte| *byte == b'@') else {
+        return true;
+    };
+    // A host-like suffix after `@` means a malformed credential continuation,
+    // not an unrelated `email@host` token.
+    !token[at + 1..].contains(&b':')
 }
 
 /// Find the last `@` belonging to the current malformed URI candidate.
@@ -105,12 +128,17 @@ fn bounded_lookahead_last_at(
             return None;
         }
         let mut end = start;
+        let mut saw_at = false;
         while end < bytes.len() && !is_lookahead_hard_stop(bytes[end]) {
-            if end > start
-                && !bytes[start..end].contains(&b'@')
-                && is_known_uri_scheme_at(bytes, end)
-            {
+            let byte = bytes[end];
+            if saw_at && matches!(byte, b'/' | b'?' | b'#') {
                 break;
+            }
+            if !saw_at && end > start && is_known_uri_scheme_at(bytes, end) {
+                break;
+            }
+            if byte == b'@' {
+                saw_at = true;
             }
             end += 1;
         }
@@ -128,12 +156,17 @@ fn bounded_lookahead_last_at(
     if delimiter == b'"' {
         end += 1;
     }
+    let mut saw_at = false;
     while end < bytes.len() && !is_lookahead_hard_stop(bytes[end]) {
-        if end > authority_end
-            && !bytes[authority_end..end].contains(&b'@')
-            && is_known_uri_scheme_at(bytes, end)
-        {
+        let byte = bytes[end];
+        if saw_at && matches!(byte, b'/' | b'?' | b'#') {
             break;
+        }
+        if !saw_at && end > authority_end && is_known_uri_scheme_at(bytes, end) {
+            break;
+        }
+        if byte == b'@' {
+            saw_at = true;
         }
         end += 1;
     }
@@ -194,27 +227,45 @@ fn redact_uri_userinfo_text(text: &str) -> String {
                 break;
             }
             if matches!(byte, b',' | b';')
-                && (authority_looks_complete(&bytes[authority_start..authority_end])
-                    || is_known_uri_scheme_at(bytes, authority_end + 1))
+                && (is_known_uri_scheme_at(bytes, authority_end + 1)
+                    || (authority_looks_complete(&bytes[authority_start..authority_end])
+                        && comma_is_token_boundary(bytes, authority_end + 1)))
             {
                 break;
             }
             authority_end += 1;
         }
-        let mut last_at = bytes[authority_start..authority_end]
+        let last_at = bytes[authority_start..authority_end]
             .iter()
             .rposition(|byte| *byte == b'@')
             .map(|offset| authority_start + offset);
-        if authority_end < bytes.len()
-            && let Some(candidate) =
-                bounded_lookahead_last_at(bytes, authority_start, authority_end)
-        {
-            last_at = Some(last_at.map_or(candidate, |at| at.max(candidate)));
-        }
+        // Only look across an invalid delimiter when no `@` has appeared in
+        // the current authority yet. Once userinfo is present, delimiters such
+        // as `/` or `?` start path/query text and later `@` characters there
+        // must stay untouched.
+        let last_at = last_at.or_else(|| {
+            (authority_end < bytes.len())
+                .then(|| bounded_lookahead_last_at(bytes, authority_start, authority_end))
+                .flatten()
+        });
         if let Some(at) = last_at {
             out.push_str(&text[index..authority_start]);
             out.push_str("<redacted>@");
-            index = at + 1;
+            let host_start = at + 1;
+            let host_end = if at < authority_end {
+                authority_end
+            } else {
+                let mut end = host_start;
+                while end < bytes.len()
+                    && !is_lookahead_hard_stop(bytes[end])
+                    && !matches!(bytes[end], b'/' | b'?' | b'#')
+                {
+                    end += 1;
+                }
+                end
+            };
+            out.push_str(&text[host_start..host_end]);
+            index = host_end;
             continue;
         }
         out.push_str(&text[index..authority_end]);

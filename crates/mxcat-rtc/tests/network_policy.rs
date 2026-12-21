@@ -812,7 +812,9 @@ fn uri_redaction_fails_closed_when_delimiters_precede_at() {
         "turn:turn-user#turn-pass@turn.example.org:3478?transport=udp",
         "turn:turn-user\"turn-pass@turn.example.org:3478?transport=udp",
         "turn:turn-user turn-pass@turn.example.org:3478?transport=udp",
-        "turn:turn-user@turn-pass/turn-tail@turn.example.org:3478?transport=udp",
+        "turn:turn-user:turn-pass,part@turn.example.org:3478?transport=udp",
+        "turn:turn-user:turn-pass;part@turn.example.org:3478?transport=udp",
+        "turn:turn-user/turn-pass@turn-tail@turn.example.org:3478?transport=udp",
     ];
     for uri in turn_cases {
         for secret in ["turn-user", "turn-pass", "turn-tail"] {
@@ -844,7 +846,9 @@ fn uri_redaction_fails_closed_when_delimiters_precede_at() {
         "stun:stun-user#stun-pass@stun.example.org:3478",
         "stun:stun-user\"stun-pass@stun.example.org:3478",
         "stun:stun-user stun-pass@stun.example.org:3478",
-        "stun:stun-user@stun-pass/stun-tail@stun.example.org:3478",
+        "stun:stun-user:stun-pass,part@stun.example.org:3478",
+        "stun:stun-user:stun-pass;part@stun.example.org:3478",
+        "stun:stun-user/stun-pass@stun-tail@stun.example.org:3478",
     ];
     for uri in stun_cases {
         let error = NetworkPolicy::new(
@@ -870,6 +874,8 @@ fn uri_redaction_fails_closed_when_delimiters_precede_at() {
         "relay failed for turn:prov-user#prov-pass@turn.example.org:3478?transport=udp",
         "relay failed for turn:prov-user\"prov-pass@turn.example.org:3478?transport=udp",
         "relay failed for turn:prov-user prov-pass@turn.example.org:3478?transport=udp",
+        "relay failed for turn:prov-user:prov-pass,part@turn.example.org:3478?transport=udp",
+        "relay failed for turn:prov-user:prov-pass;part@turn.example.org:3478?transport=udp",
     ];
     for message in provider_cases {
         let provider_error = TurnProviderError::new(message);
@@ -960,6 +966,39 @@ fn uri_redaction_bounds_lookahead_to_current_token() {
         let debug = format!("{provider_error:?}");
         assert!(!debug.contains("user:pass"), "{message}: {debug}");
         assert!(!debug.contains("turn:user"), "{message}: {debug}");
+    }
+}
+
+#[test]
+fn uri_redaction_preserves_path_and_query_text_after_userinfo() {
+    for (message, expected) in [
+        (
+            "relay failed for turn:user:pass@host:3478?transport=udp&user=email@host",
+            "relay failed for turn:<redacted>@host:3478?transport=udp&user=email@host",
+        ),
+        (
+            "relay failed for turn:user:pass@host:3478/path/email@host",
+            "relay failed for turn:<redacted>@host:3478/path/email@host",
+        ),
+        (
+            "relay failed for turn:user/pass@host:3478?transport=udp&user=email@host",
+            "relay failed for turn:<redacted>@host:3478?transport=udp&user=email@host",
+        ),
+        (
+            "relay failed for turn:user/pass@host:3478/path/email@host",
+            "relay failed for turn:<redacted>@host:3478/path/email@host",
+        ),
+    ] {
+        let provider_error = TurnProviderError::new(message);
+        assert_eq!(provider_error.to_string(), expected);
+        let debug = format!("{provider_error:?}");
+        assert!(!debug.contains("user:pass"), "{message}: {debug}");
+        assert!(!debug.contains("user/pass"), "{message}: {debug}");
+        assert!(debug.contains("email@host"), "{message}: {debug}");
+        assert!(
+            debug.contains("/path/email@host") || debug.contains("&user=email@host"),
+            "{message}: {debug}"
+        );
     }
 }
 
