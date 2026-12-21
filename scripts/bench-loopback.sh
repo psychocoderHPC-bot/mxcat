@@ -22,7 +22,8 @@ Usage: scripts/bench-loopback.sh [OPTIONS]
 
 Options:
   --out DIR    Write raw logs, metadata and summary to DIR.
-               Default: ${TMPDIR:-/tmp}/mxcat-bench-<UTC timestamp>
+               Default: a fresh unique ${TMPDIR:-/tmp}/mxcat-bench-<UTC timestamp>-XXXXXX
+               directory
   --dry-run    Print metadata and the cargo command without building or running.
   -h, --help   Show this help.
 
@@ -71,7 +72,12 @@ done
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 if [[ -z "$out" ]]; then
-    out="${TMPDIR:-/tmp}/mxcat-bench-$(date -u +%Y%m%dT%H%M%SZ)"
+    default_prefix="${TMPDIR:-/tmp}/mxcat-bench-$(date -u +%Y%m%dT%H%M%SZ)"
+    if ((dry_run == 1)); then
+        out="${default_prefix}-XXXXXX"
+    else
+        out="$(mktemp -d "${default_prefix}-XXXXXX")"
+    fi
 fi
 
 if ! command -v cargo >/dev/null 2>&1; then

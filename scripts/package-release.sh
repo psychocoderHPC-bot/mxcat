@@ -901,6 +901,9 @@ forbidden_names = {".env", "id_rsa", "id_ed25519"}
 
 def archive_tree(stage_root, output):
     entries = sorted(p for p in stage_root.iterdir() if p.name != ".DS_Store")
+    for entry in entries:
+        if entry.is_symlink():
+            raise SystemExit(f"package-release: error: refusing symlink in archive: {entry}")
     top_dirs = [p for p in entries if p.is_dir()]
     if len(top_dirs) != 1 or len(entries) != 1:
         raise SystemExit(f"package-release: error: unexpected staging layout: {stage_root}")
@@ -910,6 +913,10 @@ def archive_tree(stage_root, output):
         dirnames.sort()
         filenames.sort()
         current_path = Path(current)
+        for dirname in dirnames:
+            dir_path = current_path / dirname
+            if dir_path.is_symlink():
+                raise SystemExit(f"package-release: error: refusing symlink in archive: {dir_path}")
         rel_dir = current_path.relative_to(stage_root)
         items.append((rel_dir.as_posix(), "dir", current_path))
         for filename in filenames:
