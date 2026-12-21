@@ -1127,7 +1127,13 @@ mod tests {
 
         let mut totp = listen_request(direct(SignalingRole::Listen), host_only());
         totp.authorization_method = Some("totp-v1".into());
-        assert_eq!(totp.validate().unwrap_err().code, "AUTH_UNSUPPORTED");
+        let totp_error = totp.validate().unwrap_err();
+        assert_eq!(totp_error.code, "AUTH_UNSUPPORTED");
+        let recovery = totp_error.recovery.as_deref().unwrap_or_default();
+        assert!(
+            recovery.contains("local-mtls-v1"),
+            "local TOTP recovery must mention local-mtls-v1: {recovery}"
+        );
 
         let mut substitution = listen_request(direct(SignalingRole::Listen), host_only());
         substitution.authorization_method = Some("device-v1".into());
