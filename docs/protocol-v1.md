@@ -159,8 +159,8 @@ Home client        Matrix             Work listener      Other device
 
 ## Timing and deduplication
 
-- Use wall time only for event freshness. Discovery and negotiation require TTL at most 30 seconds, allow at most 10 seconds clock skew, and report large local clock errors. Enrollment uses a 120-second TTL ceiling.
-- Deduplicate authenticated messages for at least 140 seconds (120-second enrollment TTL plus 10-second clock skew plus a 10-second margin) with a bounded cache keyed by authenticated peer and logical event identity. Enrollment consumed message IDs are persisted across restart in the private profile store with bounded expiry cleanup. TTL alone cannot prevent replay.
+- Use wall time only for event freshness. Discovery and negotiation require TTL at most 30 seconds, allow at most 10 seconds clock skew in either direction (future timestamp or receiver clock ahead of expiry), and report large local clock errors. Enrollment uses a 120-second TTL ceiling.
+- Deduplicate authenticated messages for at least 140 seconds (120-second enrollment TTL plus 10-second clock skew plus a 10-second margin) with a cache keyed by authenticated peer and logical event identity. The cache is bounded at 2048 live entries and never evicts unexpired entries; when full, new messages are rejected fail-closed. Enrollment consumed message IDs are persisted across restart in the private profile store with bounded expiry cleanup and the same fail-closed capacity behavior. TTL alone cannot prevent replay.
 - Require a live outstanding request and a current random listener generation. A fresh grant and channel confirmation are mandatory before any target socket opens. An offline device waking hours later must not replay old commands.
 - The listener's admission serializes `reserve` events. It confirms the service generation and peer before atomically claiming capacity. An identical live reservation returns the same live grant idempotently.
 - Count negotiating and authorizing sessions toward capacity. The configured handshake deadline starts at grant and ends on validated `HELLO`. A pending policy decision has a separate bounded deadline. Every exit path frees capacity exactly once.
@@ -182,7 +182,7 @@ The listener enforces authorization locally in a dedicated state after the encry
 | Authorizing | Rejection, expiry, cancellation, or revoked device | Close and release slot |
 | Negotiating | Cancellation, timeout, or failed transport | Dispose peer, release slot |
 | Active | Valid heartbeat response | Refresh that session's lease only |
-| Active | 60 seconds without response or transient ICE disruption | Enter Suspect, keep slot while checking |
+| Active | Half the negotiated lease timeout (60 seconds at the default 120-second timeout) without a valid response or transient ICE disruption | Enter Suspect, keep slot while checking |
 | Suspect | Fresh response on the current session | Return to Active |
 | Active or Suspect | Explicit close, terminal transport failure, revoked trust, or lease deadline | Invalidate generation, close streams, release slot |
 | Any | Stop listener | Cancel pending work and close all sessions for that service |
@@ -262,10 +262,10 @@ On channel open, the connector sends OPEN on that channel. The listener checks t
 | Stream ID | Unique within a session, never reused |
 | Discovery window | 3 seconds default |
 | Event TTL and clock skew | At most 30 seconds TTL for service messages, 120 seconds ceiling for enrollment, at most 10 seconds skew |
-| Message deduplication | At least 140 seconds (enrollment TTL + skew + margin), bounded cache; consumed enrollment IDs persisted |
+| Message deduplication | At least 140 seconds (enrollment TTL + skew + margin), bounded at 2048 live entries, fails closed when full and never evicts unexpired entries; consumed enrollment IDs persisted |
 | Handshake deadline | 30 seconds default from grant through validated HELLO; grant accepts up to 300 seconds |
 | Heartbeat interval | 20 seconds default each direction; grant accepts up to 120 seconds |
-| Lease timeout | 120 seconds default; suspect at half; at least three heartbeats enforced by grant validation; grant accepts up to 1 hour |
+| Lease timeout | 120 seconds default; enters Suspect at half the negotiated timeout; at least three heartbeats enforced by grant validation; grant accepts up to 1 hour |
 | Busy wait | 150 seconds default; retry every 5 seconds with bounded jitter |
 | Enrollment request | 120 seconds expiry; 16 pending cap; 5 per 60 seconds per requester; single use |
 | Enrollment audit log | Private `audit.json`, schema-versioned, atomic, at most 512 records, identifiers/decisions/timestamps only |

@@ -168,6 +168,45 @@ impl MatrixSpec {
     }
 }
 
+/// Validate a direct signaling bind or peer address.
+///
+/// Local signaling permits loopback, RFC 1918 IPv4, IPv6 unique-local and
+/// link-local unicast addresses (IPv4 `169.254.0.0/16`, IPv6 `fe80::/10`).
+/// IPv4-mapped IPv6 addresses are normalized before the policy check.
+/// Wildcards, broadcast, multicast and public addresses remain rejected.
+/// Application targets continue to use [`validate_application_addr`], which
+/// rejects link-local addresses.
+pub fn validate_signal_addr(ip: IpAddr) -> CoreResult<IpAddr> {
+    let normalized = match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+    };
+    let permitted = match normalized {
+        IpAddr::V4(v4) => {
+            !v4.is_unspecified()
+                && !v4.is_broadcast()
+                && !v4.is_multicast()
+                && (v4.is_link_local() || validate_application_addr(IpAddr::V4(v4)).is_ok())
+        }
+        IpAddr::V6(v6) => {
+            let first = v6.segments()[0];
+            !v6.is_unspecified()
+                && !v6.is_multicast()
+                && ((first & 0xffc0) == 0xfe80 || validate_application_addr(IpAddr::V6(v6)).is_ok())
+        }
+    };
+    if permitted {
+        Ok(normalized)
+    } else {
+        Err(CoreError::invalid_spec(
+            "signaling address must be loopback, RFC 1918 IPv4, IPv6 unique-local or link-local unicast",
+        ))
+    }
+}
+
 fn parse_numeric_socket_addr(input: &str, what: &str) -> CoreResult<SocketAddr> {
     if input.is_empty() || !input.is_ascii() {
         return Err(CoreError::invalid_spec(format!(
@@ -233,9 +272,9 @@ fn parse_numeric_socket_addr(input: &str, what: &str) -> CoreResult<SocketAddr> 
     let port: u16 = port_text.parse().map_err(|_| {
         CoreError::invalid_spec(format!("{what} port must be in the range 0 to 65535"))
     })?;
-    let ip = validate_application_addr(ip).map_err(|_| {
+    let ip = validate_signal_addr(ip).map_err(|_| {
         CoreError::invalid_spec(format!(
-            "{what} must be a loopback, RFC 1918 IPv4 or IPv6 unique-local address"
+            "{what} must be a loopback, RFC 1918 IPv4, IPv6 unique-local or link-local unicast address"
         ))
     })?;
     Ok(SocketAddr::new(ip, port))
@@ -243,9 +282,10 @@ fn parse_numeric_socket_addr(input: &str, what: &str) -> CoreResult<SocketAddr> 
 
 /// Validated direct listener signaling bind endpoint.
 ///
-/// Only numeric loopback or permitted private addresses are accepted.
-/// Wildcards, broadcast, multicast, link-local and public addresses are
-/// rejected. Port zero requires the explicit test-harness constructor.
+/// Numeric loopback, RFC 1918 IPv4, IPv6 unique-local and link-local unicast
+/// addresses are accepted. Wildcards, broadcast, multicast and public
+/// addresses are rejected. Port zero requires the explicit test-harness
+/// constructor.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SignalBind {
     addr: SocketAddr,
@@ -281,9 +321,9 @@ impl SignalBind {
     }
 
     fn from_socket_addr_internal(addr: SocketAddr, allow_zero: bool) -> CoreResult<Self> {
-        let ip = validate_application_addr(addr.ip()).map_err(|_| {
+        let ip = validate_signal_addr(addr.ip()).map_err(|_| {
             CoreError::invalid_spec(
-                "signal bind must be a loopback, RFC 1918 IPv4 or IPv6 unique-local address",
+                "signal bind must be a loopback, RFC 1918 IPv4, IPv6 unique-local or link-local unicast address",
             )
         })?;
         let addr = SocketAddr::new(ip, addr.port());
@@ -300,8 +340,8 @@ impl SignalBind {
 
     /// Revalidate the bind endpoint and port policy.
     pub fn validate(&self) -> CoreResult<()> {
-        let ip = validate_application_addr(self.addr.ip()).map_err(|_| {
-            CoreError::invalid_spec("signal bind must be loopback or a permitted private address")
+        let ip = validate_signal_addr(self.addr.ip()).map_err(|_| {
+            CoreError::invalid_spec("signal bind must be loopback, private or link-local unicast")
         })?;
         if ip != self.addr.ip() {
             return Err(CoreError::invalid_spec(
@@ -345,9 +385,11 @@ impl fmt::Display for SignalBind {
 
 /// Validated direct connector or discover peer signaling endpoint.
 ///
-/// The peer must be a numeric unicast address with a nonzero port. Public,
-/// wildcard, broadcast, multicast and DNS endpoints are rejected. A peer
-/// endpoint is signaling metadata and is never an application destination.
+/// The peer must be a numeric unicast address with a nonzero port. Loopback,
+/// RFC 1918 IPv4, IPv6 unique-local and link-local unicast addresses are
+/// accepted. Public, wildcard, broadcast, multicast and DNS endpoints are
+/// rejected. A peer endpoint is signaling metadata and is never an
+/// application destination.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PeerEndpoint {
     addr: SocketAddr,
@@ -367,9 +409,9 @@ impl PeerEndpoint {
                 "peer endpoint port must be nonzero",
             ));
         }
-        let ip = validate_application_addr(addr.ip()).map_err(|_| {
+        let ip = validate_signal_addr(addr.ip()).map_err(|_| {
             CoreError::invalid_spec(
-                "peer endpoint must be loopback, RFC 1918 IPv4 or IPv6 unique-local unicast",
+                "peer endpoint must be loopback, RFC 1918 IPv4, IPv6 unique-local or link-local unicast",
             )
         })?;
         Ok(Self {
@@ -384,8 +426,8 @@ impl PeerEndpoint {
                 "peer endpoint port must be nonzero",
             ));
         }
-        let ip = validate_application_addr(self.addr.ip()).map_err(|_| {
-            CoreError::invalid_spec("peer endpoint must be a permitted private or loopback address")
+        let ip = validate_signal_addr(self.addr.ip()).map_err(|_| {
+            CoreError::invalid_spec("peer endpoint must be loopback, private or link-local unicast")
         })?;
         if ip != self.addr.ip() {
             return Err(CoreError::invalid_spec(

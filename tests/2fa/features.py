@@ -130,29 +130,30 @@ def _dependency_packages(data: dict[str, Any]) -> dict[str, str]:
     }
 
 
-def _target_dependency_features(data: dict[str, Any]) -> dict[str, list[str]]:
-    """Dependency features added by target-specific dependency tables."""
+def _dependency_features(data: dict[str, Any]) -> dict[str, list[str]]:
+    """Dependency features added by normal, build, and target dependency tables."""
     added: dict[str, list[str]] = {}
-    targets = data.get("target", {})
-    if not isinstance(targets, dict):
-        return added
-    for target_cfg in targets.values():
-        if not isinstance(target_cfg, dict):
-            continue
-        for table_name in ("dependencies", "build-dependencies"):
-            table = target_cfg.get(table_name, {})
-            if not isinstance(table, dict):
+    for table in _dependency_tables(data):
+        for key, spec in table.items():
+            if not isinstance(spec, dict):
                 continue
-            for key, spec in table.items():
-                if not isinstance(spec, dict):
-                    continue
-                feature_list = spec.get("features", [])
-                if not isinstance(feature_list, list):
-                    continue
-                added.setdefault(key, []).extend(
-                    str(feature) for feature in feature_list if isinstance(feature, str)
-                )
+            feature_list = spec.get("features", [])
+            if not isinstance(feature_list, list):
+                continue
+            added.setdefault(key, []).extend(
+                str(feature) for feature in feature_list if isinstance(feature, str)
+            )
     return {key: sorted(set(values)) for key, values in added.items()}
+
+
+def _unconditional_dependency_keys(data: dict[str, Any]) -> list[str]:
+    """Dependency keys that are enabled even without a feature activation."""
+    keys: set[str] = set()
+    for table in _dependency_tables(data):
+        for key, spec in table.items():
+            if not isinstance(spec, dict) or not spec.get("optional", False):
+                keys.add(key)
+    return sorted(keys)
 
 
 def _workspace_manifests(root: Path) -> dict[str, tuple[Path, dict[str, Any]]]:
@@ -185,7 +186,8 @@ def resolve_closure(
     feature_map: dict[str, dict[str, list[str]]],
     deps_map: dict[str, dict[str, str]],
     start: list[str],
-    target_dep_features: dict[str, dict[str, list[str]]] | None = None,
+    dependency_features: dict[str, dict[str, list[str]]] | None = None,
+    unconditional_dependencies: dict[str, list[str]] | None = None,
     dep_specs: dict[str, dict[str, dict[str, Any]]] | None = None,
 ) -> set[tuple[str, str]]:
     """Resolve crate/feature entries across workspace manifests.
@@ -193,10 +195,14 @@ def resolve_closure(
     Non-optional dependencies always contribute their dependency-spec features
     and, unless default-features=false, their default feature closure across all
     dependency/build-dependency tables (including target-scoped entries).
-    Optional dependencies contribute dependency-spec features, target-scoped
-    features and their default closure only once activated by a feature.
+    Optional dependencies contribute dependency-spec features, all-table
+    dependency features and their default closure only once activated by a
+    feature. Features on unconditional dependencies are always active, so
+    default-off checks cannot be weakened by moving a dependency or its features
+    between tables.
     """
-    target_dep_features = target_dep_features or {}
+    dependency_features = dependency_features or {}
+    unconditional_dependencies = unconditional_dependencies or {}
     dep_specs = dep_specs or {}
     seen: set[tuple[str, str]] = set()
     stack: list[tuple[str, str]] = []
@@ -212,16 +218,19 @@ def resolve_closure(
         ensure_crate(target)
         spec = dep_specs.get(owner, {}).get(dep_key)
         if spec is not None:
-            for feature in spec.get("features", []):
-                stack.append((target, str(feature)))
+            features = [str(feature) for feature in spec.get("features", [])]
             default_features = spec.get("default_features", True)
         else:
+            features = []
             default_features = True
+        for feature in dependency_features.get(owner, {}).get(dep_key, []):
+            if feature not in features:
+                features.append(feature)
+        for feature in features:
+            stack.append((target, feature))
         if default_features:
             for feature in feature_map.get(target, {}).get("default", []):
                 stack.append((target, feature))
-        for feature in target_dep_features.get(owner, {}).get(dep_key, []):
-            stack.append((target, feature))
         for feature in pending_weak.pop((owner, dep_key), []):
             stack.append((target, feature))
 
@@ -232,6 +241,8 @@ def resolve_closure(
         for dep_key, spec in dep_specs.get(owner, {}).items():
             if not spec.get("optional", False):
                 activate_dependency(owner, dep_key)
+        for dep_key in unconditional_dependencies.get(owner, []):
+            activate_dependency(owner, dep_key)
 
     def push_entry(current_crate: str, entry: str) -> None:
         if entry.startswith("dep:"):
@@ -283,7 +294,8 @@ def detect(root: Path = REPO) -> dict[str, Any]:
     manifests = _workspace_manifests(root)
     features: dict[str, dict[str, list[str]]] = {}
     deps_map: dict[str, dict[str, str]] = {}
-    target_dep_features: dict[str, dict[str, list[str]]] = {}
+    dependency_features: dict[str, dict[str, list[str]]] = {}
+    unconditional_dependencies: dict[str, list[str]] = {}
     dep_specs: dict[str, dict[str, dict[str, Any]]] = {}
     for name, (_, data) in manifests.items():
         feature_table = data.get("features", {})
@@ -293,13 +305,15 @@ def detect(root: Path = REPO) -> dict[str, Any]:
             if isinstance(value, list)
         }
         deps_map[name] = _dependency_packages(data)
-        target_dep_features[name] = _target_dependency_features(data)
+        dependency_features[name] = _dependency_features(data)
+        unconditional_dependencies[name] = _unconditional_dependency_keys(data)
         dep_specs[name] = _dependency_specs(data)
     for crate in TRACKED_CRATES:
         if crate not in features:
             features[crate] = feature_data(crate, root)
             deps_map[crate] = {}
-            target_dep_features[crate] = {}
+            dependency_features[crate] = {}
+            unconditional_dependencies[crate] = []
             dep_specs[crate] = {}
 
     resolutions: dict[str, set[tuple[str, str]]] = {}
@@ -310,7 +324,8 @@ def detect(root: Path = REPO) -> dict[str, Any]:
             features,
             deps_map,
             data.get("default", []),
-            target_dep_features,
+            dependency_features,
+            unconditional_dependencies,
             dep_specs,
         )
         resolutions[crate] = resolved

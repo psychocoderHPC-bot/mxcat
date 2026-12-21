@@ -200,6 +200,7 @@ def main() -> int:
         )
         for check_id, suffix in (
             ("symlink_target_trailing_slash_refused", "/"),
+            ("symlink_target_dot_suffix_refused", "/."),
             ("symlink_target_trailing_dot_refused", "/."),
             ("symlink_target_trailing_dot_slash_refused", "/./"),
             ("symlink_target_trailing_dot_slash_dot_refused", "/./."),

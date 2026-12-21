@@ -249,6 +249,8 @@ pub enum RejectReason {
     FutureEvent,
     #[error("duplicate or replayed message")]
     Replay,
+    #[error("deduplication cache is full of unexpired entries")]
+    ReplayCacheFull,
     #[error("wrong event family for this operation")]
     WrongFamily,
 }
@@ -378,7 +380,8 @@ impl DedupKey {
 }
 
 /// Bounded deduplication cache with retention covering the full enrollment
-/// validity window plus a safety margin.
+/// validity window plus a safety margin. Unexpired entries are never evicted;
+/// a full cache fails closed.
 #[derive(Clone, Debug)]
 pub struct DedupCache {
     ttl_ms: u64,
@@ -419,20 +422,15 @@ impl DedupCache {
     }
 
     /// Checks and records a logical id. Returns [`RejectReason::Replay`] for a
-    /// duplicate inside the retention window.
+    /// duplicate inside the retention window and fails closed with
+    /// [`RejectReason::ReplayCacheFull`] instead of evicting unexpired entries.
     pub fn check_and_insert(&mut self, key: DedupKey, now_ms: u64) -> Result<(), RejectReason> {
         self.prune(now_ms);
         if self.seen.contains_key(&key) {
             return Err(RejectReason::Replay);
         }
-        while self.seen.len() >= self.capacity {
-            if let Some((old_key, old_expiry)) = self.order.pop_front() {
-                if self.seen.get(&old_key) == Some(&old_expiry) {
-                    self.seen.remove(&old_key);
-                }
-            } else {
-                break;
-            }
+        if self.seen.len() >= self.capacity {
+            return Err(RejectReason::ReplayCacheFull);
         }
         let expires_at = now_ms.saturating_add(self.ttl_ms);
         self.seen.insert(key.clone(), expires_at);
@@ -923,7 +921,10 @@ fn validate_common_time(
     if sent_ms > now_ms.saturating_add(MAX_CLOCK_SKEW_MS) {
         return Err(RejectReason::FutureEvent);
     }
-    if now_ms > sent_ms.saturating_add(ttl_ms) {
+    let deadline = sent_ms
+        .saturating_add(ttl_ms)
+        .saturating_add(MAX_CLOCK_SKEW_MS);
+    if now_ms > deadline {
         return Err(RejectReason::ExpiredEvent);
     }
     Ok(())
@@ -931,15 +932,9 @@ fn validate_common_time(
 
 fn validate_service(service: Option<&str>, kind: ProtocolKind) -> Result<(), RejectReason> {
     match service {
-        Some(value) => {
-            if value.is_empty()
-                || value.len() > 255
-                || value.chars().any(|c| c.is_whitespace() || c.is_control())
-            {
-                return Err(RejectReason::InvalidService);
-            }
-            Ok(())
-        }
+        Some(value) => mxcat_protocol::ServiceName::new(value)
+            .map(|_| ())
+            .map_err(|_| RejectReason::InvalidService),
         None if kind == ProtocolKind::Discover => Ok(()),
         None => Err(RejectReason::InvalidService),
     }
@@ -947,9 +942,7 @@ fn validate_service(service: Option<&str>, kind: ProtocolKind) -> Result<(), Rej
 
 fn validate_optional_correlation(value: Option<&String>) -> Result<(), RejectReason> {
     if let Some(text) = value
-        && (text.is_empty()
-            || text.len() > 128
-            || text.chars().any(|c| c.is_control() || c.is_whitespace()))
+        && !is_lowercase_hex_32(text)
     {
         return Err(RejectReason::MalformedPayload);
     }
@@ -1257,6 +1250,17 @@ mod tests {
         MessageId::random(source).unwrap()
     }
 
+    fn protocol_envelope(kind: ProtocolKind, service: Option<&str>) -> ProtocolEnvelope {
+        ProtocolEnvelope::new(
+            kind,
+            MessageId::parse("0123456789abcdef0123456789abcdef").unwrap(),
+            DeviceId::parse("PEER1").unwrap(),
+            service.map(ToOwned::to_owned),
+            1_000,
+            30_000,
+        )
+    }
+
     #[test]
     fn sends_only_explicit_approved_recipient_and_handles_failed_recipient() {
         let (user, local, peer, _peer2) = ids();
@@ -1499,6 +1503,144 @@ mod tests {
             service.receive_protocol(&directory, future, 10_000),
             Err(RejectReason::FutureEvent)
         );
+    }
+
+    #[test]
+    fn protocol_freshness_allows_clock_skew_at_boundary_and_saturates() {
+        let peer = DeviceId::parse("PEER1").unwrap();
+        let envelope = protocol_envelope(ProtocolKind::Discover, Some("foo"));
+        let deadline = envelope.sent_ms + envelope.ttl_ms + MAX_CLOCK_SKEW_MS;
+        assert!(encode_protocol_payload(&envelope, &peer, deadline).is_ok());
+        assert_eq!(
+            encode_protocol_payload(&envelope, &peer, deadline + 1),
+            Err(RejectReason::ExpiredEvent)
+        );
+        let payload = encode_protocol_payload(&envelope, &peer, envelope.sent_ms).unwrap();
+        assert!(decode_protocol_payload(&payload, &peer, deadline).is_ok());
+        assert_eq!(
+            decode_protocol_payload(&payload, &peer, deadline + 1),
+            Err(RejectReason::ExpiredEvent)
+        );
+
+        let mut future = protocol_envelope(ProtocolKind::Discover, Some("foo"));
+        future.sent_ms = 50_000;
+        assert!(encode_protocol_payload(&future, &peer, 40_000).is_ok());
+        assert_eq!(
+            encode_protocol_payload(&future, &peer, 39_999),
+            Err(RejectReason::FutureEvent)
+        );
+
+        let mut maxed = envelope;
+        maxed.sent_ms = u64::MAX - 100;
+        assert!(encode_protocol_payload(&maxed, &peer, u64::MAX).is_ok());
+    }
+
+    #[test]
+    fn protocol_service_validation_matches_v1_grammar_and_reserved_totp() {
+        let peer = DeviceId::parse("PEER1").unwrap();
+        for valid in ["a", "Z", "0", "A1", "a.b_c-9", "foo", &"a".repeat(63)] {
+            let envelope = protocol_envelope(ProtocolKind::Grant, Some(valid));
+            assert!(
+                encode_protocol_payload(&envelope, &peer, 1_000).is_ok(),
+                "{valid:?}"
+            );
+        }
+        let too_long = "a".repeat(64);
+        let invalid = [
+            "",
+            ".foo",
+            "-foo",
+            "_foo",
+            "foo bar",
+            "foo\n",
+            "foo/bar",
+            "foo@bar",
+            "foo:bar",
+            "föö",
+            "2fa",
+            "totp-v1",
+            "--2fa",
+            "--2fa-stdin",
+            too_long.as_str(),
+        ];
+        for value in invalid {
+            let envelope = protocol_envelope(ProtocolKind::Grant, Some(value));
+            assert_eq!(
+                encode_protocol_payload(&envelope, &peer, 1_000),
+                Err(RejectReason::InvalidService),
+                "{value:?}"
+            );
+            let bytes = envelope_bytes(&envelope).unwrap();
+            assert_eq!(
+                decode_protocol_payload(&bytes, &peer, 1_000),
+                Err(RejectReason::InvalidService),
+                "{value:?}"
+            );
+        }
+        assert!(
+            encode_protocol_payload(
+                &protocol_envelope(ProtocolKind::Discover, None),
+                &peer,
+                1_000
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            encode_protocol_payload(&protocol_envelope(ProtocolKind::Grant, None), &peer, 1_000),
+            Err(RejectReason::InvalidService)
+        );
+    }
+
+    #[test]
+    fn protocol_correlation_fields_require_32_lowercase_hex() {
+        let peer = DeviceId::parse("PEER1").unwrap();
+        let valid = "0123456789abcdef0123456789abcdef";
+        let fields = ["request_id", "instance", "attempt", "session"];
+        let set = |envelope: &mut ProtocolEnvelope, field: &str, value: String| match field {
+            "request_id" => envelope.request_id = Some(value),
+            "instance" => envelope.instance = Some(value),
+            "attempt" => envelope.attempt = Some(value),
+            "session" => envelope.session = Some(value),
+            _ => unreachable!(),
+        };
+        for field in fields {
+            let mut accepted = protocol_envelope(ProtocolKind::Grant, Some("foo"));
+            set(&mut accepted, field, valid.to_owned());
+            let bytes = encode_protocol_payload(&accepted, &peer, 1_000).unwrap();
+            assert_eq!(
+                decode_protocol_payload(&bytes, &peer, 1_000).unwrap(),
+                accepted
+            );
+        }
+
+        let short = "0".repeat(31);
+        let long = "0".repeat(33);
+        let bad_values = [
+            "",
+            "abcd",
+            short.as_str(),
+            long.as_str(),
+            "0123456789ABCDEF0123456789ABCDEF",
+            "0123456789abcdef0123456789abcdeg",
+            "01234567-89ab-cdef-0123-456789abcdef",
+        ];
+        for field in fields {
+            for bad in bad_values {
+                let mut envelope = protocol_envelope(ProtocolKind::Grant, Some("foo"));
+                set(&mut envelope, field, bad.to_owned());
+                assert_eq!(
+                    encode_protocol_payload(&envelope, &peer, 1_000),
+                    Err(RejectReason::MalformedPayload),
+                    "{field}={bad:?}"
+                );
+                let bytes = envelope_bytes(&envelope).unwrap();
+                assert_eq!(
+                    decode_protocol_payload(&bytes, &peer, 1_000),
+                    Err(RejectReason::MalformedPayload),
+                    "{field}={bad:?}"
+                );
+            }
+        }
     }
 
     fn proto_id(byte: u8) -> mxcat_protocol::MessageId {
@@ -1888,12 +2030,22 @@ mod tests {
         // Peer key is part of the dedup key.
         let key_other = DedupKey::new(&peer, &key_b, &id);
         cache.check_and_insert(key_other, 100_000).unwrap();
-        // Capacity bound evicts the oldest entry.
+        // A full cache of unexpired entries fails closed and keeps prior
+        // entries replay-protected instead of evicting the oldest one.
         let mut rng = SequenceRandom { byte: 100 };
         let id3 = random_id(&mut rng);
-        cache
-            .check_and_insert(DedupKey::new(&peer, &key_a, &id3), 100_001)
-            .unwrap();
+        let key3 = DedupKey::new(&peer, &key_a, &id3);
+        assert_eq!(
+            cache.check_and_insert(key3.clone(), 100_001),
+            Err(RejectReason::ReplayCacheFull)
+        );
+        assert_eq!(cache.len(), 2);
+        assert_eq!(
+            cache.check_and_insert(key1, 100_001),
+            Err(RejectReason::Replay)
+        );
+        // After the oldest entry expires, capacity frees and insertion succeeds.
+        cache.check_and_insert(key3, 140_000).unwrap();
         assert_eq!(cache.len(), 2);
         // Expiry after at least two minutes.
         let id4 = random_id(&mut rng);
@@ -1902,6 +2054,74 @@ mod tests {
         assert_eq!(
             cache.check_and_insert(key4, 300_000),
             Err(RejectReason::Replay)
+        );
+    }
+
+    #[test]
+    fn protocol_freshness_allows_documented_clock_skew() {
+        let (user, local, peer, _) = ids();
+        let key = DeviceKey::parse("peer-curve-key").unwrap();
+        let directory = directory_with_peer(&peer, &key, true);
+        let mut service = SignalingService::new(user.clone(), local.clone());
+        let mut random = SequenceRandom { byte: 11 };
+        let envelope = ProtocolEnvelope::new(
+            ProtocolKind::Discover,
+            random_id(&mut random),
+            local.clone(),
+            None,
+            1_000,
+            1_000,
+        );
+        let payload = envelope_bytes(&envelope).unwrap();
+        let event = encrypted_event(EVENT_TYPE_SIGNAL, &local, &peer, &key, &user, &payload);
+        let deadline = 1_000 + 1_000 + MAX_CLOCK_SKEW_MS;
+        // Receiver clock ahead of sender within allowed skew stays fresh.
+        service
+            .receive_protocol(&directory, event.clone(), deadline)
+            .unwrap();
+        let mut late_id = envelope.clone();
+        late_id.id = random_id(&mut random);
+        let late_payload = envelope_bytes(&late_id).unwrap();
+        let late = encrypted_event(EVENT_TYPE_SIGNAL, &local, &peer, &key, &user, &late_payload);
+        assert_eq!(
+            service.receive_protocol(&directory, late, deadline + 1),
+            Err(RejectReason::ExpiredEvent)
+        );
+        // Sender timestamp ahead of receiver by exactly the skew is accepted;
+        // one millisecond beyond is rejected.
+        let mut ahead = ProtocolEnvelope::new(
+            ProtocolKind::Discover,
+            random_id(&mut random),
+            local.clone(),
+            None,
+            20_000,
+            1_000,
+        );
+        let ahead_payload = envelope_bytes(&ahead).unwrap();
+        let ahead_event = encrypted_event(
+            EVENT_TYPE_SIGNAL,
+            &local,
+            &peer,
+            &key,
+            &user,
+            &ahead_payload,
+        );
+        service
+            .receive_protocol(&directory, ahead_event, 20_000 - MAX_CLOCK_SKEW_MS)
+            .unwrap();
+        ahead.id = random_id(&mut random);
+        let too_far_payload = envelope_bytes(&ahead).unwrap();
+        let too_far = encrypted_event(
+            EVENT_TYPE_SIGNAL,
+            &local,
+            &peer,
+            &key,
+            &user,
+            &too_far_payload,
+        );
+        assert_eq!(
+            service.receive_protocol(&directory, too_far, 20_000 - MAX_CLOCK_SKEW_MS - 1),
+            Err(RejectReason::FutureEvent)
         );
     }
 

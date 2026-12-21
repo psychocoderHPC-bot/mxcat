@@ -14,8 +14,8 @@ use std::time::Duration;
 use mxcat_protocol::codec::{CloseCode, Frame};
 use mxcat_tcp::{
     ConnectorListener, ConnectorOptions, ConnectorSession, DaemonQueueBudget,
-    INITIAL_RECEIVE_WINDOW, InterfaceLookup, ListenerSession, MemoryTransport, SessionConfig,
-    StreamConfig, StreamTransport, stream_label,
+    INITIAL_RECEIVE_WINDOW, InterfaceLookup, ListenerSession, MAX_STREAM_ID, MemoryTransport,
+    SessionConfig, StreamConfig, StreamTransport, stream_label,
 };
 use session_common::{
     ManualTransport, TestLookup, authorized_session, loopback_bind, pin_literal_target, wait_for,
@@ -520,11 +520,12 @@ async fn stream_reset_affects_only_its_own_stream() {
         .await
         .expect("send DATA");
     second.send(Frame::Fin).await.expect("send FIN");
-    let mut got_data = false;
+    let expected = b"hello".as_slice();
+    let mut received = Vec::new();
     let mut got_fin = false;
     let mut got_fin_ack = false;
     let mut sent_fin_ack = false;
-    while !(got_data && got_fin && got_fin_ack) {
+    while !(received.as_slice() == expected && got_fin && got_fin_ack) {
         let frame = tokio::time::timeout(Duration::from_secs(2), second.recv())
             .await
             .expect("second recv timeout")
@@ -532,8 +533,11 @@ async fn stream_reset_affects_only_its_own_stream() {
             .expect("second frame");
         match frame {
             Frame::Data(payload) => {
-                assert_eq!(payload, b"hello");
-                got_data = true;
+                received.extend_from_slice(&payload);
+                assert!(
+                    received.len() <= expected.len(),
+                    "surviving stream echoed unexpected bytes"
+                );
             }
             Frame::Fin => {
                 assert!(!got_fin);
@@ -553,6 +557,7 @@ async fn stream_reset_affects_only_its_own_stream() {
             other => panic!("unexpected frame on surviving stream: {other:?}"),
         }
     }
+    assert_eq!(received.as_slice(), expected);
     let _ = second.close().await;
     tokio::time::timeout(Duration::from_secs(3), listener.wait_idle())
         .await
@@ -600,6 +605,23 @@ async fn manual_transport_duplicate_id_and_invalid_label_are_rejected() {
         .expect("mislabel frame");
     assert_eq!(reply, Frame::OpenErr(CloseCode::Protocol));
     let _ = bad_label.close().await;
+
+    // A stream id above MAX_STREAM_ID is rejected with code 4.
+    let oversized_id = MAX_STREAM_ID + 1;
+    let mut above_max = manual.connect_peer(oversized_id, stream_label(oversized_id));
+    above_max
+        .send(Frame::Open {
+            receive_credit: INITIAL_RECEIVE_WINDOW,
+        })
+        .await
+        .expect("send above-max OPEN");
+    let reply = tokio::time::timeout(Duration::from_secs(2), above_max.recv())
+        .await
+        .expect("above-max reply timeout")
+        .expect("above-max recv")
+        .expect("above-max frame");
+    assert_eq!(reply, Frame::OpenErr(CloseCode::Protocol));
+    let _ = above_max.close().await;
 
     // First valid stream id 7 is admitted.
     let mut first = manual.connect_peer(7, stream_label(7));

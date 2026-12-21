@@ -21,8 +21,9 @@
 //! TOTP verification uses wall-clock Unix seconds only. Interactive deadlines
 //! and suspend-aware monotonic time are owned by the runtime.
 //!
-//! The crate minimizes secret copies and zeroizes secret buffers on drop, but
-//! does not claim perfect memory erasure.
+//! The crate minimizes secret copies and zeroizes owned secret buffers on
+//! drop, but cannot erase caller-supplied inputs or claim perfect memory
+//! erasure.
 //!
 //! # Example
 //!
