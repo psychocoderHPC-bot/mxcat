@@ -501,6 +501,44 @@ fn production_advertiser_requires_selected_ipv4_in_daemon_membership() {
     drop(advertiser);
 }
 
+#[test]
+fn fixture_advertiser_status_retains_fixture_membership_requirement() {
+    let Some(interface) = eligible_mdns_interface() else {
+        return;
+    };
+    let Ok(probe) = MdnsBrowser::start(&interface) else {
+        return;
+    };
+    drop(probe);
+    std::thread::sleep(Duration::from_millis(50));
+    let Ok(actual) = mxcat_local::interface_ipv4(&interface) else {
+        return;
+    };
+    let Ok(prefix) = mxcat_local::interface_ipv4_prefix(&interface) else {
+        return;
+    };
+    let host_bits = if prefix.prefix_len >= 32 {
+        0
+    } else {
+        (1u32 << (32 - prefix.prefix_len)) - 1
+    };
+    let network = u32::from(prefix.network);
+    let synthetic = (1..=u32::min(host_bits, 64)).find_map(|offset| {
+        let candidate = Ipv4Addr::from(network | (offset & host_bits));
+        (candidate != actual && mxcat_local::is_private_ipv4(candidate)).then_some(candidate)
+    });
+    let Some(synthetic) = synthetic else {
+        return;
+    };
+    let port = Port::new(19000).unwrap();
+    let advertiser = MdnsAdvertiser::fixture_advertise_ipv4(&interface, synthetic, port)
+        .expect("fixture advertiser accepts synthetic address");
+    let status = advertiser.status().expect("fixture status");
+    assert!(status.scoped_ok, "{}", status.diagnostic());
+    assert!(!status.ipv4_membership_matches);
+    drop(advertiser);
+}
+
 #[tokio::test]
 async fn cancellation_token_stops_inflight_discovery_promptly_without_thread_leak() {
     let Some(interface) = eligible_mdns_interface() else {
