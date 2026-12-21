@@ -134,6 +134,22 @@ impl InterfaceLookup for MockInterfaces {
     }
 }
 
+struct FailingInterfaces;
+
+impl InterfaceLookup for FailingInterfaces {
+    fn interface_addresses(&self, _interface: &str) -> TcpResult<Vec<IpAddr>> {
+        Err(TcpError::BindAddressRequired(
+            "mock interface lookup failure".to_owned(),
+        ))
+    }
+
+    fn local_addresses(&self) -> TcpResult<Vec<IpAddr>> {
+        Err(TcpError::BindNotLocal(
+            "mock local address lookup failure".to_owned(),
+        ))
+    }
+}
+
 #[test]
 fn e01_role_and_selector_canonicalization() {
     let expected = parse_target_endpoint("127.0.0.1:4096").expect("valid target");
@@ -675,6 +691,17 @@ fn e06_interface_selection_and_address_removal() {
         effective.check_address(&lookup).unwrap(),
         BoundAddressStatus::Removed
     );
+    assert_code(
+        effective.check_address(&FailingInterfaces),
+        TcpErrorCode::BindNotLocal,
+    );
+
+    lookup.set_interface("lan0", &["192.168.50.10"]);
+    let effective = prepare_bind(&interface_bind, &allow, None, &lookup).expect("interface bind");
+    assert_code(
+        effective.check_address(&FailingInterfaces),
+        TcpErrorCode::BindAddressRequired,
+    );
 
     // The loopback interface resolves to 127.0.0.1 with the implicit
     // loopback policy and rejects --allow-from like other loopback binds.
@@ -803,6 +830,95 @@ fn e07_dns_resolution_pinning_and_generation_restart() {
         TcpErrorCode::InvalidEndpoint,
     );
     assert_eq!(resolver2.calls(), 2);
+
+    let generation3 = Generation::new(3).expect("generation");
+    let failing_renew = MockResolver::failing();
+    assert_code(
+        listener_pin.renew(&failing_renew, generation3, &config),
+        TcpErrorCode::TargetResolutionFailed,
+    );
+    assert_eq!(failing_renew.calls(), 1);
+    assert_eq!(
+        listener_pin.generation(),
+        Generation::new(2).expect("generation")
+    );
+    assert_eq!(
+        listener_pin.pinned().addresses(),
+        &["10.1.2.3:12345".parse::<SocketAddr>().unwrap()]
+    );
+
+    let denied_renew = MockResolver::new(&["8.8.8.8"]);
+    assert_code(
+        listener_pin.renew(&denied_renew, generation3, &config),
+        TcpErrorCode::TargetAddressDenied,
+    );
+    assert_eq!(denied_renew.calls(), 1);
+    assert_eq!(
+        listener_pin.generation(),
+        Generation::new(2).expect("generation")
+    );
+    assert_eq!(
+        listener_pin.pinned().addresses(),
+        &["10.1.2.3:12345".parse::<SocketAddr>().unwrap()]
+    );
+
+    let new_endpoint = parse_target_endpoint("newhost:23456").expect("new DNS target");
+    let unused = MockResolver::new(&["127.0.0.1"]);
+    assert_code(
+        listener_pin.renew_with_target(new_endpoint.clone(), &unused, generation1, &config),
+        TcpErrorCode::InvalidEndpoint,
+    );
+    assert_code(
+        listener_pin.renew_with_target(
+            new_endpoint.clone(),
+            &unused,
+            Generation::new(2).expect("generation"),
+            &config,
+        ),
+        TcpErrorCode::InvalidEndpoint,
+    );
+    assert_eq!(unused.calls(), 0);
+
+    let failing_target_renew = MockResolver::failing();
+    assert_code(
+        listener_pin.renew_with_target(
+            new_endpoint.clone(),
+            &failing_target_renew,
+            generation3,
+            &config,
+        ),
+        TcpErrorCode::TargetResolutionFailed,
+    );
+    assert_eq!(failing_target_renew.calls(), 1);
+    assert_eq!(
+        listener_pin.generation(),
+        Generation::new(2).expect("generation")
+    );
+    assert_eq!(listener_pin.pinned().port(), port(12345));
+    assert_eq!(
+        listener_pin.pinned().local_owner_detail().host.as_deref(),
+        Some("alpaka")
+    );
+    assert_eq!(
+        listener_pin.pinned().addresses(),
+        &["10.1.2.3:12345".parse::<SocketAddr>().unwrap()]
+    );
+
+    let new_resolver = MockResolver::new(&["127.0.0.1"]);
+    listener_pin
+        .renew_with_target(new_endpoint, &new_resolver, generation3, &config)
+        .expect("new target renewal");
+    assert_eq!(new_resolver.calls(), 1);
+    assert_eq!(new_resolver.last_host().as_deref(), Some("newhost"));
+    assert_eq!(listener_pin.generation(), generation3);
+    assert_eq!(
+        listener_pin.pinned().addresses(),
+        &["127.0.0.1:23456".parse::<SocketAddr>().unwrap()]
+    );
+    assert_eq!(
+        listener_pin.pinned().local_owner_detail().host.as_deref(),
+        Some("newhost")
+    );
 
     for answers in [
         vec!["127.0.0.1", "8.8.8.8"],

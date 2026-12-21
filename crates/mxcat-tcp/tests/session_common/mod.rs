@@ -30,6 +30,7 @@ use tokio_util::sync::CancellationToken;
 pub struct TestLookup {
     addresses: Mutex<Vec<IpAddr>>,
     interfaces: Mutex<HashMap<String, Vec<IpAddr>>>,
+    failing: AtomicBool,
 }
 
 impl TestLookup {
@@ -48,6 +49,7 @@ impl TestLookup {
                     .collect(),
             ),
             interfaces: Mutex::new(HashMap::new()),
+            failing: AtomicBool::new(false),
         }
     }
 
@@ -76,10 +78,19 @@ impl TestLookup {
         self.set_addresses(addresses);
         self.set_interface("lo", addresses);
     }
+
+    pub fn set_failing(&self, failing: bool) {
+        self.failing.store(failing, Ordering::SeqCst);
+    }
 }
 
 impl InterfaceLookup for TestLookup {
     fn interface_addresses(&self, interface: &str) -> TcpResult<Vec<IpAddr>> {
+        if self.failing.load(Ordering::SeqCst) {
+            return Err(mxcat_tcp::TcpError::BindAddressRequired(
+                "test lookup failure".to_owned(),
+            ));
+        }
         Ok(self
             .interfaces
             .lock()
@@ -90,6 +101,11 @@ impl InterfaceLookup for TestLookup {
     }
 
     fn local_addresses(&self) -> TcpResult<Vec<IpAddr>> {
+        if self.failing.load(Ordering::SeqCst) {
+            return Err(mxcat_tcp::TcpError::BindNotLocal(
+                "test lookup failure".to_owned(),
+            ));
+        }
         Ok(self
             .addresses
             .lock()
