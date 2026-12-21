@@ -250,6 +250,7 @@ impl MatrixBackend for RefreshBackend {
                     }
                 }
                 RefreshOutcome::Terminal { .. } => state.identity = None,
+                RefreshOutcome::RotatedUnconfirmed { .. } => {}
                 RefreshOutcome::Transient { .. } => {}
             }
             state.active -= 1;
@@ -984,6 +985,47 @@ async fn missing_refresh_token_past_expiry_fails_closed_after_attempt() {
     scan_tree_for_secrets(
         &fixture.paths.profile_state_dir,
         &["test-fixture-stale-access"],
+    );
+    let report = fixture.shutdown().await;
+    assert_eq!(report.remaining_tasks, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rotated_credentials_persist_when_post_refresh_confirmation_fails() {
+    let mut fixture = Fixture::start(
+        "auth-refresh-rotated-unconfirmed",
+        10_000,
+        short_policy(),
+        credentials("test-fixture-stale-access", 10_000, Some(11_000)),
+    )
+    .await;
+    fixture
+        .wait_status(|status| matches!(status, AuthRefreshStatus::Scheduled { .. }))
+        .await;
+    fixture.backend.push(RefreshOutcome::RotatedUnconfirmed {
+        credentials: credentials("test-fixture-rotated-access", 10_800, None),
+        message: "matrix server error during post-refresh whoami".into(),
+    });
+    fixture.clock.set(10_800);
+    fixture.timer.trigger();
+    let retrying = fixture
+        .wait_status(|status| matches!(status, AuthRefreshStatus::Retrying { attempts: 1, .. }))
+        .await;
+    assert!(matches!(retrying, AuthRefreshStatus::Retrying { .. }));
+    assert_eq!(fixture.backend.calls(), 1);
+    assert!(fixture.backend.own_identity().is_some());
+    let persisted = fixture
+        .store
+        .load_credentials()
+        .expect("load persisted rotation")
+        .expect("rotated credentials must be persisted despite confirmation failure");
+    assert_eq!(
+        persisted.access_token.expose(),
+        "test-fixture-rotated-access"
+    );
+    assert!(
+        persisted.access_token_expires_at_ms.is_some(),
+        "rotated credentials must have stamped expiry"
     );
     let report = fixture.shutdown().await;
     assert_eq!(report.remaining_tasks, 0);
