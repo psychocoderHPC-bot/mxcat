@@ -13,13 +13,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use mxcat_tcp::{
-    BoxFuture, ConnectorListener, ConnectorOptions, ConnectorSession, ListenerSession,
-    MemoryTransport, SessionConfig, SessionError, SessionExpiry, SessionStopReason, StreamChannel,
-    StreamTransport, TransportError,
+    BoxFuture, ConnectorListener, ConnectorOptions, ConnectorSession, InterfaceLookup,
+    ListenerSession, MemoryTransport, SessionConfig, SessionError, SessionExpiry,
+    SessionStopReason, StreamChannel, StreamTransport, TransportError,
 };
 use session_common::{
-    TestLookup, authorized_session, hash_bytes, loopback_bind, pin_literal_target, pseudo_random,
-    wait_for,
+    TestLookup, authorized_session, hash_bytes, loopback_bind, loopback_interface_bind,
+    pin_literal_target, pseudo_random, wait_for,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -265,6 +265,21 @@ async fn session_loss_closes_listener_and_streams_and_releases_budget() {
     );
 }
 
+#[test]
+fn test_lookup_interface_addresses_are_name_scoped() {
+    let lookup = TestLookup::with_addresses(&["192.168.50.10"]);
+    lookup.set_interface("lan0", &["192.168.50.11"]);
+    assert_eq!(
+        lookup.interface_addresses("lan0").unwrap(),
+        vec!["192.168.50.11".parse::<std::net::IpAddr>().unwrap()]
+    );
+    assert!(lookup.interface_addresses("lan1").unwrap().is_empty());
+    assert_eq!(
+        lookup.local_addresses().unwrap(),
+        vec!["192.168.50.10".parse::<std::net::IpAddr>().unwrap()]
+    );
+}
+
 #[tokio::test]
 async fn bound_address_check_failure_stops_connector_and_streams() {
     let target_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
@@ -367,7 +382,8 @@ async fn bound_address_removal_stops_listener_and_streams() {
     let local_listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind connector listener");
-    let connector_listener = ConnectorListener::from_tokio(local_listener, loopback_bind(40004));
+    let connector_listener =
+        ConnectorListener::from_tokio(local_listener, loopback_interface_bind(40004));
     let connector = ConnectorSession::new(
         Arc::clone(&connector_transport) as Arc<dyn StreamTransport>,
         connector_listener,

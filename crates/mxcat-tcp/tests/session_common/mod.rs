@@ -5,6 +5,7 @@
 
 #![allow(dead_code)]
 
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,21 +19,25 @@ use mxcat_core::{
 };
 use mxcat_protocol::codec::Frame;
 use mxcat_tcp::{
-    BoxFuture, EffectiveBind, InterfaceLookup, OsTargetResolver, PinnedTarget, SessionExpiry,
-    StreamChannel, StreamTransport, TargetPinConfig, TcpResult, TransportError, parse_allow_from,
-    parse_bind_endpoint, parse_target_endpoint, prepare_bind,
+    BoxFuture, EffectiveBind, EndpointSelectors, InterfaceLookup, OsTargetResolver, PinnedTarget,
+    SessionExpiry, StreamChannel, StreamTransport, TargetPinConfig, TcpResult, TransportError,
+    parse_allow_from, parse_bind_endpoint, parse_target_endpoint, prepare_bind,
+    resolve_connect_bind,
 };
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio_util::sync::CancellationToken;
 
 pub struct TestLookup {
     addresses: Mutex<Vec<IpAddr>>,
+    interfaces: Mutex<HashMap<String, Vec<IpAddr>>>,
     failing: AtomicBool,
 }
 
 impl TestLookup {
     pub fn loopback() -> Self {
-        Self::with_addresses(&["127.0.0.1"])
+        let lookup = Self::with_addresses(&["127.0.0.1"]);
+        lookup.set_interface("lo", &["127.0.0.1"]);
+        lookup
     }
 
     pub fn with_addresses(addresses: &[&str]) -> Self {
@@ -43,6 +48,7 @@ impl TestLookup {
                     .map(|value| value.parse().expect("valid test IP"))
                     .collect(),
             ),
+            interfaces: Mutex::new(HashMap::new()),
             failing: AtomicBool::new(false),
         }
     }
@@ -54,12 +60,23 @@ impl TestLookup {
             .collect();
     }
 
+    pub fn set_interface(&self, interface: &str, addresses: &[&str]) {
+        self.interfaces
+            .lock()
+            .expect("test lookup interfaces mutex poisoned")
+            .insert(
+                interface.to_owned(),
+                addresses
+                    .iter()
+                    .map(|value| value.parse().expect("valid test IP"))
+                    .collect(),
+            );
+    }
+
     pub fn set_present(&self, present: bool) {
-        if present {
-            self.set_addresses(&["127.0.0.1"]);
-        } else {
-            self.set_addresses(&[]);
-        }
+        let addresses: &[&str] = if present { &["127.0.0.1"] } else { &[] };
+        self.set_addresses(addresses);
+        self.set_interface("lo", addresses);
     }
 
     pub fn set_failing(&self, failing: bool) {
@@ -68,17 +85,19 @@ impl TestLookup {
 }
 
 impl InterfaceLookup for TestLookup {
-    fn interface_addresses(&self, _interface: &str) -> TcpResult<Vec<IpAddr>> {
+    fn interface_addresses(&self, interface: &str) -> TcpResult<Vec<IpAddr>> {
         if self.failing.load(Ordering::SeqCst) {
             return Err(mxcat_tcp::TcpError::BindAddressRequired(
                 "test lookup failure".to_owned(),
             ));
         }
         Ok(self
-            .addresses
+            .interfaces
             .lock()
-            .expect("test lookup mutex poisoned")
-            .clone())
+            .expect("test lookup interfaces mutex poisoned")
+            .get(interface)
+            .cloned()
+            .unwrap_or_default())
     }
 
     fn local_addresses(&self) -> TcpResult<Vec<IpAddr>> {
@@ -121,6 +140,18 @@ pub fn loopback_bind(port: u16) -> EffectiveBind {
     let lookup = TestLookup::loopback();
     let bind = parse_bind_endpoint(&format!("127.0.0.1:{port}")).expect("loopback bind spec");
     prepare_bind(&bind, &[], None, &lookup).expect("loopback effective bind")
+}
+
+pub fn loopback_interface_bind(port: u16) -> EffectiveBind {
+    let lookup = TestLookup::loopback();
+    let port_text = port.to_string();
+    let bind = resolve_connect_bind(&EndpointSelectors::connect(
+        None,
+        Some("lo"),
+        Some(&port_text),
+    ))
+    .expect("loopback interface bind spec");
+    prepare_bind(&bind, &[], None, &lookup).expect("loopback interface effective bind")
 }
 
 pub fn restricted_bind_denying_loopback() -> EffectiveBind {

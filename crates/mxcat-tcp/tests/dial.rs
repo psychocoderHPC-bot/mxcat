@@ -124,10 +124,31 @@ fn grant(
     }
 }
 
-fn assert_denied(admission: Admission, expected: DenialCode) {
+async fn assert_denied(
+    admission: Admission,
+    expected: DenialCode,
+    bind: &EffectiveBind,
+    plan: &PinnedConnectPlan,
+    session_id: &SessionId,
+    generation: Generation,
+) {
     match admission {
         Admission::Denied(code) => assert_eq!(code, expected),
-        Admission::Granted(session) => panic!("unexpected grant: {session}"),
+        Admission::Granted(session) => {
+            let permit = session
+                .permit_stream(session_id, generation)
+                .expect("unexpected grant did not mint a stream permit");
+            let context = DialContext::new(
+                &session,
+                &permit,
+                bind,
+                plan,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                generation,
+            );
+            let outcome = dial_pinned_target(&context).await;
+            panic!("denied admission returned a granted capability that dialed: {outcome:?}");
+        }
         Admission::Pending(handle) => panic!("unexpected pending: {handle}"),
     }
 }
@@ -237,8 +258,8 @@ async fn denied_admissions_have_no_capability_and_open_nothing() {
     let addr = target.local_addr().expect("target address");
     let generation = generation(1);
     let session_id = sid(2);
-    let _plan = literal_plan(addr, generation, Duration::from_secs(5));
-    let _bind = loopback_bind();
+    let plan = literal_plan(addr, generation, Duration::from_secs(5));
+    let bind = loopback_bind();
 
     let mut authorizer = authorizer_for("device-a");
     let unverified = VerifiedPeer::from_adapter(
@@ -258,7 +279,15 @@ async fn denied_admissions_have_no_capability_and_open_nothing() {
         )
         .expect("context"),
     );
-    assert_denied(admission, DenialCode::UnverifiedPeer);
+    assert_denied(
+        admission,
+        DenialCode::UnverifiedPeer,
+        &bind,
+        &plan,
+        &session_id,
+        generation,
+    )
+    .await;
 
     let mut authorizer = authorizer_for("device-a");
     let unapproved = VerifiedPeer::from_adapter(
@@ -278,7 +307,15 @@ async fn denied_admissions_have_no_capability_and_open_nothing() {
         )
         .expect("context"),
     );
-    assert_denied(admission, DenialCode::UnapprovedPeer);
+    assert_denied(
+        admission,
+        DenialCode::UnapprovedPeer,
+        &bind,
+        &plan,
+        &session_id,
+        generation,
+    )
+    .await;
 
     let mut authorizer = authorizer_for("device-a");
     let admission = authorizer.begin(
@@ -291,7 +328,15 @@ async fn denied_admissions_have_no_capability_and_open_nothing() {
         )
         .expect("context"),
     );
-    assert_denied(admission, DenialCode::UnknownPeer);
+    assert_denied(
+        admission,
+        DenialCode::UnknownPeer,
+        &bind,
+        &plan,
+        &session_id,
+        generation,
+    )
+    .await;
 
     let mut authorizer = authorizer_for("device-a");
     let admission = authorizer.begin(
@@ -304,12 +349,20 @@ async fn denied_admissions_have_no_capability_and_open_nothing() {
         )
         .expect("context"),
     );
-    assert_denied(admission, DenialCode::DtlsNotBound);
+    assert_denied(
+        admission,
+        DenialCode::DtlsNotBound,
+        &bind,
+        &plan,
+        &session_id,
+        generation,
+    )
+    .await;
 
     let mut authorizer = authorizer_for("device-a");
     let admission = authorizer.begin(
         VerifiedSessionContext::new(
-            session_id,
+            session_id.clone(),
             generation,
             trusted_peer("device-a"),
             true,
@@ -317,14 +370,107 @@ async fn denied_admissions_have_no_capability_and_open_nothing() {
         )
         .expect("context"),
     );
-    assert_denied(admission, DenialCode::UnsupportedMethod);
+    assert_denied(
+        admission,
+        DenialCode::UnsupportedMethod,
+        &bind,
+        &plan,
+        &session_id,
+        generation,
+    )
+    .await;
 
-    // No capability exists for any denied admission, so no dial context can
-    // be constructed and the target receives zero connections.
+    // Revoking trust both denies reauthorization and invalidates the previously
+    // issued capability, so the real dial path fails without touching the target.
+    let mut authorizer = authorizer_for("device-a");
+    let revoked_id = sid(8);
+    let revoked_session = grant(
+        &mut authorizer,
+        revoked_id.clone(),
+        generation,
+        trusted_peer("device-a"),
+    );
+    let revoked_permit = revoked_session
+        .permit_stream(&revoked_id, generation)
+        .expect("permit");
+    assert_eq!(authorizer.revoke_peer(&device_id("device-a")), 1);
+    assert!(!revoked_session.is_live());
+    let admission = authorizer.begin(
+        VerifiedSessionContext::new(
+            revoked_id.clone(),
+            generation,
+            trusted_peer("device-a"),
+            true,
+            AuthorizationMethod::DeviceV1,
+        )
+        .expect("context"),
+    );
+    assert_denied(
+        admission,
+        DenialCode::UnknownPeer,
+        &bind,
+        &plan,
+        &revoked_id,
+        generation,
+    )
+    .await;
+    let context = DialContext::new(
+        &revoked_session,
+        &revoked_permit,
+        &bind,
+        &plan,
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        generation,
+    );
+    let error = dial_pinned_target(&context)
+        .await
+        .expect_err("revoked peer capability must not dial");
+    assert_eq!(error.code(), OpenErrCode::Protocol);
+    assert!(
+        error.detail().contains("not live"),
+        "unexpected revoked dial detail: {}",
+        error.detail()
+    );
+
+    // No denied admission opened a target connection; the same harness and
+    // target still accept a legitimate dial and therefore make that assertion
+    // observable.
     assert_no_connection(&target).await;
+    let mut authorizer = authorizer_for("device-a");
+    let control_id = sid(9);
+    let control_session = grant(
+        &mut authorizer,
+        control_id.clone(),
+        generation,
+        trusted_peer("device-a"),
+    );
+    let control_permit = control_session
+        .permit_stream(&control_id, generation)
+        .expect("control permit");
+    let control = DialContext::new(
+        &control_session,
+        &control_permit,
+        &bind,
+        &plan,
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        generation,
+    );
+    let stream = dial_pinned_target(&control)
+        .await
+        .expect("legitimate control dial");
+    let _server = accept_one(&target).await;
+    drop(stream);
 }
 
-struct PendingAuthorizer;
+struct PendingAuthorizer {
+    prior: Option<AuthorizedSession>,
+}
+
+impl PendingAuthorizer {
+    fn new(prior: Option<AuthorizedSession>) -> Self {
+        Self { prior }
+    }
+}
 
 impl SessionAuthorizer for PendingAuthorizer {
     fn begin(&mut self, context: VerifiedSessionContext) -> Admission {
@@ -338,14 +484,23 @@ impl SessionAuthorizer for PendingAuthorizer {
         Admission::Pending(handle)
     }
 
-    fn cancel(&mut self, _session_id: SessionId) {}
+    fn cancel(&mut self, session_id: SessionId) {
+        if let Some(prior) = self.prior.take()
+            && prior.session_id() == &session_id
+        {
+            prior.invalidate();
+        }
+    }
 }
 
 #[tokio::test]
 async fn pending_admission_cannot_dial_and_opens_nothing() {
     let target = TcpListener::bind("127.0.0.1:0").await.expect("target");
+    let addr = target.local_addr().expect("target address");
     let generation = generation(1);
     let session_id = sid(7);
+    let plan = literal_plan(addr, generation, Duration::from_secs(5));
+    let bind = loopback_bind();
     let context = VerifiedSessionContext::new(
         session_id.clone(),
         generation,
@@ -355,15 +510,94 @@ async fn pending_admission_cannot_dial_and_opens_nothing() {
     )
     .expect("context");
 
-    let mut authorizer = PendingAuthorizer;
+    let mut granting = authorizer_for("device-a");
+    let prior_session = grant(
+        &mut granting,
+        session_id.clone(),
+        generation,
+        trusted_peer("device-a"),
+    );
+    let prior_permit = prior_session
+        .permit_stream(&session_id, generation)
+        .expect("prior permit");
+    let mut authorizer = PendingAuthorizer::new(Some(prior_session.clone()));
     match authorizer.begin(context) {
         Admission::Pending(handle) => {
             assert_eq!(handle.session_id(), &session_id);
             assert_eq!(handle.generation(), generation);
+            assert_eq!(
+                handle.deadline(),
+                DurationMs::from_secs(5).expect("deadline")
+            );
+            assert!(!handle.is_expired(DurationMs::from_millis(4_999)));
+            assert!(handle.is_expired(DurationMs::from_secs(5).expect("deadline")));
         }
-        other => panic!("expected pending admission, got {other:?}"),
+        Admission::Granted(session) => {
+            let permit = session
+                .permit_stream(&session_id, generation)
+                .expect("unexpected pending grant did not mint a permit");
+            let context = DialContext::new(
+                &session,
+                &permit,
+                &bind,
+                &plan,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                generation,
+            );
+            let outcome = dial_pinned_target(&context).await;
+            panic!("pending admission returned a granted capability that dialed: {outcome:?}");
+        }
+        Admission::Denied(code) => panic!("expected pending admission, got denial {code}"),
     }
+    assert!(prior_session.is_live());
+    authorizer.cancel(session_id.clone());
+    assert!(!prior_session.is_live());
+
+    // A cancelled pending attempt cannot dial with the prior capability, and
+    // the target still accepts a legitimate control dial.
+    let prior_context = DialContext::new(
+        &prior_session,
+        &prior_permit,
+        &bind,
+        &plan,
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        generation,
+    );
+    let error = dial_pinned_target(&prior_context)
+        .await
+        .expect_err("cancelled authorization cannot dial");
+    assert_eq!(error.code(), OpenErrCode::Protocol);
+    assert!(
+        error.detail().contains("not live"),
+        "unexpected cancelled dial detail: {}",
+        error.detail()
+    );
     assert_no_connection(&target).await;
+
+    let mut control_authorizer = authorizer_for("device-a");
+    let control_id = sid(10);
+    let control_session = grant(
+        &mut control_authorizer,
+        control_id.clone(),
+        generation,
+        trusted_peer("device-a"),
+    );
+    let control_permit = control_session
+        .permit_stream(&control_id, generation)
+        .expect("control permit");
+    let control = DialContext::new(
+        &control_session,
+        &control_permit,
+        &bind,
+        &plan,
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        generation,
+    );
+    let stream = dial_pinned_target(&control)
+        .await
+        .expect("legitimate control dial");
+    let _server = accept_one(&target).await;
+    drop(stream);
 }
 
 #[tokio::test]
@@ -434,18 +668,26 @@ async fn invalidated_stale_and_mismatched_authorization_fail_without_connecting(
         generation2,
         trusted_peer("device-a"),
     );
+    assert!(!old_session.is_live());
+    // Keep the old generation on the dial context so only capability
+    // invalidation can reject it, not a generation mismatch.
     let context = DialContext::new(
         &old_session,
         &old_permit,
         &bind,
         &plan,
         localhost,
-        generation2,
+        generation1,
     );
     let error = dial_pinned_target(&context)
         .await
         .expect_err("replaced generation must fail");
     assert_eq!(error.code(), OpenErrCode::Protocol);
+    assert!(
+        error.detail().contains("not live"),
+        "unexpected reauthorization dial detail: {}",
+        error.detail()
+    );
     assert_no_connection(&target).await;
 
     // A permit minted for another session does not authorize this session.
@@ -696,4 +938,41 @@ async fn cancelled_dial_returns_without_connecting() {
     assert_eq!(error.code(), OpenErrCode::Refused);
     assert!(error.detail().contains("cancel"));
     assert_no_connection(&target).await;
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[tokio::test]
+async fn cancelled_dial_returns_promptly_while_connect_is_pending() {
+    let (listener, addr) = full_backlog_listener();
+    let _filler = std::net::TcpStream::connect(addr).expect("fill listen backlog");
+    let fixture = fixture();
+    let plan = literal_plan(addr, fixture.generation, Duration::from_secs(30));
+    let token = CancellationToken::new();
+    let cancel = token.clone();
+    let handle = tokio::spawn(async move {
+        let context = default_context(&fixture, &plan).with_cancel(&cancel);
+        dial_pinned_target(&context).await
+    });
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !handle.is_finished(),
+        "dial returned before cancellation while connect was pending"
+    );
+    let cancelled_at = Instant::now();
+    token.cancel();
+    let error = tokio::time::timeout(Duration::from_secs(1), handle)
+        .await
+        .expect("cancelled dial did not wake promptly")
+        .expect("dial task panicked")
+        .expect_err("pending cancelled dial must fail");
+    assert_eq!(error.code(), OpenErrCode::Refused);
+    assert!(error.detail().contains("cancel"));
+    assert!(
+        cancelled_at.elapsed() < Duration::from_secs(1),
+        "cancellation took too long: {:?}",
+        cancelled_at.elapsed()
+    );
+    drop(_filler);
+    drop(listener);
 }
