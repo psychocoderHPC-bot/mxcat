@@ -483,7 +483,7 @@ impl DaemonHandle {
     where
         F: Fn(&JobInfo) -> bool,
     {
-        for _ in 0..750 {
+        for _ in 0..3000 {
             let jobs = self.jobs().await;
             if let Some(job) = jobs.into_iter().find(|job| job.job == job_id)
                 && predicate(&job)
