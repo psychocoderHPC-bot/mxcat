@@ -169,9 +169,14 @@ fn direct_spec_validation_enforces_bind_peer_interface_and_startup_semantics() {
     let link_local_v4 = SignalBind::parse("169.254.10.20:19000").expect("link-local IPv4 bind");
     assert_eq!(link_local_v4.ip().to_string(), "169.254.10.20");
     assert!(link_local_v4.validate().is_ok());
-    let link_local_v6 = SignalBind::parse("[fe80::1]:19000").expect("link-local IPv6 bind");
-    assert_eq!(link_local_v6.ip().to_string(), "fe80::1");
-    assert!(link_local_v6.validate().is_ok());
+    let scoped_link_local = std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+        "fe80::1".parse().expect("link-local IPv6"),
+        19000,
+        0,
+        2,
+    ));
+    assert!(SignalBind::from_socket_addr(scoped_link_local).is_err());
+    assert!(SignalBind::from_socket_addr_for_test_harness(scoped_link_local).is_err());
 
     for bad in [
         "0.0.0.0:19000",
@@ -181,6 +186,9 @@ fn direct_spec_validation_enforces_bind_peer_interface_and_startup_semantics() {
         "localhost:19000",
         "127.0.0.1:0",
         "127.0.0.1",
+        "[fe80::1]:19000",
+        "[fe80::1%1]:19000",
+        "[fe80::1%eth0]:19000",
     ] {
         assert!(SignalBind::parse(bad).is_err(), "{bad}");
     }
@@ -213,8 +221,13 @@ fn direct_spec_validation_enforces_bind_peer_interface_and_startup_semantics() {
     let link_local_peer_v4 =
         PeerEndpoint::parse("169.254.10.20:19000").expect("link-local IPv4 peer");
     assert!(link_local_peer_v4.validate().is_ok());
-    let link_local_peer_v6 = PeerEndpoint::parse("[fe80::1]:19000").expect("link-local IPv6 peer");
-    assert!(link_local_peer_v6.validate().is_ok());
+    let scoped_link_local_peer = std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+        "fe80::1".parse().expect("link-local IPv6"),
+        19000,
+        0,
+        2,
+    ));
+    assert!(PeerEndpoint::from_socket_addr(scoped_link_local_peer).is_err());
     assert!(TargetEndpoint::parse("169.254.10.20:80").is_err());
     assert!(TargetEndpoint::parse("[fe80::1]:80").is_err());
     for bad in [
@@ -223,6 +236,9 @@ fn direct_spec_validation_enforces_bind_peer_interface_and_startup_semantics() {
         "224.0.0.1:19000",
         "192.0.2.1:19000",
         "listener.mxcat.test:19000",
+        "[fe80::1]:19000",
+        "[fe80::1%1]:19000",
+        "[fe80::1%eth0]:19000",
     ] {
         assert!(PeerEndpoint::parse(bad).is_err(), "{bad}");
     }
@@ -786,9 +802,14 @@ fn local_discovery_offers_resolve_ambiguity_without_matrix_identifiers() {
     let link_local = UntrustedEndpoint::new("169.254.10.20:19000".parse().expect("addr"), None)
         .expect("link-local endpoint");
     assert!(link_local.validate().is_ok());
-    let link_local_v6 = UntrustedEndpoint::new("[fe80::1]:19000".parse().expect("addr"), None)
-        .expect("link-local IPv6 endpoint");
-    assert!(link_local_v6.validate().is_ok());
+    assert!(UntrustedEndpoint::new("[fe80::1]:19000".parse().expect("addr"), None).is_err());
+    let scoped_link_local = std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+        "fe80::1".parse().expect("link-local IPv6"),
+        19000,
+        0,
+        2,
+    ));
+    assert!(UntrustedEndpoint::new(scoped_link_local, None).is_err());
 
     let ambiguous_error = CoreError::local_ambiguous("several trusted local listeners");
     assert_eq!(ambiguous_error.code(), ErrorCode::Ambiguous);
