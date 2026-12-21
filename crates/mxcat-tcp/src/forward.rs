@@ -1046,8 +1046,15 @@ async fn tcp_to_transport<R: AsyncRead + Unpin>(
 
             let events = {
                 let mut state = shared.state.lock().await;
+                if shared.stop.is_cancelled() {
+                    return shared.stop_result();
+                }
+                if state.half_close.is_closed() {
+                    return shared.stop_result();
+                }
                 match state.half_close.on_local_data_sent(len) {
                     Ok(events) => events,
+                    Err(StreamStateError::StreamClosed) => return shared.stop_result(),
                     Err(error) => {
                         return fail_stream(shared, outbound, CloseCode::Protocol, error.into());
                     }
@@ -1134,7 +1141,10 @@ async fn transport_to_tcp<W: AsyncWrite + Unpin>(
         }
 
         let can_read = if remote_fin_pending {
-            false
+            // Keep reading control frames while buffered DATA drains to TCP so
+            // a peer RESET can abort a blocked local writer. DATA after FIN is
+            // still rejected in the frame handler below.
+            true
         } else {
             let state = shared.state.lock().await;
             if shared.stop.is_cancelled() {
@@ -1250,6 +1260,14 @@ async fn transport_to_tcp<W: AsyncWrite + Unpin>(
 
                 match frame {
                     Frame::Data(payload) => {
+                        if remote_fin_pending {
+                            return fail_stream(
+                                shared,
+                                outbound,
+                                CloseCode::Protocol,
+                                StreamStateError::RemoteDataAfterFin.into(),
+                            );
+                        }
                         let len = payload.len();
                         let accepted = {
                             let mut state = shared.state.lock().await;
@@ -1332,5 +1350,80 @@ async fn transport_to_tcp<W: AsyncWrite + Unpin>(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn queued_data_observing_concurrent_reset_does_not_queue_protocol_reset() {
+        let config = StreamConfig {
+            initial_receive_window: 16,
+            max_data_payload: 16,
+            ..StreamConfig::default()
+        };
+        let daemon = DaemonQueueBudget::new(&config).expect("daemon budget");
+        let session_budget = SessionQueueBudget::new(&config, daemon).expect("session budget");
+        let _session_reservation = session_budget
+            .reserve(config.initial_receive_window as usize)
+            .expect("session reserve");
+        let outbound_budget =
+            DirectionQueueBudget::new(&config, Arc::clone(&session_budget)).expect("stream budget");
+        let mut inbound_stream_budget =
+            QueueBudget::new(QueueScope::Stream, config.stream_queue_limit);
+        inbound_stream_budget
+            .try_reserve(config.initial_receive_window as usize)
+            .expect("inbound reserve");
+        let cancel = CancellationToken::new();
+        let (transport_closed, _transport_closed_rx) = mpsc::channel::<Frame>(1);
+        let shared = Shared {
+            state: Mutex::new(SharedState {
+                flow: FlowWindow::new(config.initial_receive_window),
+                half_close: HalfCloseState::new(EndpointRole::Connector),
+                inbound_stream_budget,
+                outbound_budget,
+            }),
+            session_budget: Arc::clone(&session_budget),
+            window_updated: Notify::new(),
+            stop: cancel.child_token(),
+            external: cancel,
+            expiry: None,
+            graceful: AtomicBool::new(false),
+            transport_closed,
+        };
+        let control = Arc::new(OutboundControl::new());
+        let (data_tx, mut data_rx) = mpsc::channel::<DataRequest>(1);
+        let outbound = OutboundSender {
+            control: Arc::clone(&control),
+            data: data_tx,
+        };
+        let (mut client, mut tcp_read) = tokio::io::duplex(64);
+        client.write_all(b"x").await.expect("write request");
+        let max_chunk = max_chunk_len(config.max_data_payload).expect("chunk size");
+
+        let reset = async {
+            let request = data_rx.recv().await.expect("queued DATA request");
+            let mut state = shared.state.lock().await;
+            request.ack.send(()).expect("ack queued DATA");
+            tokio::task::yield_now().await;
+            let _ = state.half_close.on_reset();
+            drop(state);
+            // Let the uplink observe the terminal half-close state before
+            // stop cancellation, matching the production reset ordering.
+            tokio::task::yield_now().await;
+            shared.stop.cancel();
+        };
+        let (result, ()) = tokio::join!(
+            tcp_to_transport(&shared, &mut tcp_read, &outbound, config, max_chunk),
+            reset
+        );
+        assert!(result.is_ok(), "unexpected uplink result: {result:?}");
+        assert!(
+            !control.has_reset(),
+            "concurrent peer RESET must not trigger a protocol RESET"
+        );
     }
 }

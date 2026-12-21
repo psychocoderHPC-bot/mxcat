@@ -142,7 +142,20 @@ impl StreamChannel {
 
     /// Split the channel into its bounded frame sender and receiver.
     pub fn into_io(self) -> (mpsc::Sender<Frame>, mpsc::Receiver<Frame>) {
-        (self.sender, self.receiver)
+        let (sender, receiver, _closed) = self.into_io_with_closed();
+        (sender, receiver)
+    }
+
+    /// Split the channel into its bounded frame sender, receiver and closure
+    /// token so active forwarders observe channel-only closure.
+    pub fn into_io_with_closed(
+        self,
+    ) -> (
+        mpsc::Sender<Frame>,
+        mpsc::Receiver<Frame>,
+        CancellationToken,
+    ) {
+        (self.sender, self.receiver, self.closed)
     }
 
     /// Close the channel and release its queue endpoints.
