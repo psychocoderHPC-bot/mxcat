@@ -1121,15 +1121,6 @@ async fn terminal_revocation_fails_closed_and_requires_login() {
         .await;
     assert_eq!(fixture.backend.calls(), 1);
     assert!(fixture.store.load_credentials().unwrap().is_none());
-    assert!(
-        fixture.backend.own_identity().is_none(),
-        "terminal revocation cleanup removes the backend live session"
-    );
-    assert_eq!(
-        fixture.backend.discard_calls(),
-        1,
-        "terminal revocation cleanup must discard the stale backend session once"
-    );
     let error = fixture
         .engine
         .refresh_session(&fixture.context())
@@ -1165,6 +1156,18 @@ async fn terminal_revocation_fails_closed_and_requires_login() {
             .controlled
             .wait_for_blocked_is_locked(Duration::from_secs(3)),
         "scheduler must process the post-revocation timer wake"
+    );
+    // The scheduler publishes Revoked before discarding the stale backend
+    // session. Reaching the next tick's store lock check proves the awaited
+    // cleanup has completed, so assert its effects here.
+    assert!(
+        fixture.backend.own_identity().is_none(),
+        "terminal revocation cleanup removes the backend live session"
+    );
+    assert_eq!(
+        fixture.backend.discard_calls(),
+        1,
+        "terminal revocation cleanup must discard the stale backend session once"
     );
     let backend = fixture.backend.clone();
     fixture.controlled.release_blocked_is_locked();
