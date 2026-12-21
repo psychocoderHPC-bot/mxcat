@@ -213,6 +213,15 @@ def main() -> int:
             and (valid_link_target / ".mxcat-2fa-disposable-fixture").is_file(),
             "cleanup must refuse a symlink target spelled with a trailing dot",
         )
+        check(
+            checks,
+            "symlink_target_dot_suffix_refused",
+            result.returncode != 0
+            and target_link.is_symlink()
+            and valid_link_target.is_dir()
+            and (valid_link_target / ".mxcat-2fa-disposable-fixture").is_file(),
+            "cleanup must refuse a symlink target spelled with a link/. suffix",
+        )
 
         marker_symlink_dir = tmp / "marker-symlink"
         marker_symlink_dir.mkdir(mode=0o700)

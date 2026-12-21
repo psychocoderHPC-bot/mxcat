@@ -37,12 +37,47 @@ fn listener_unit_binds_lifecycle_to_daemon_and_uses_connect_only_exec_stop() {
     assert!(exec_stop.contains(" stop "), "ExecStop={exec_stop}");
     assert!(exec_stop.contains("--connect-only"), "ExecStop={exec_stop}");
     assert!(exec_stop.contains("--name example"), "ExecStop={exec_stop}");
-    let start_binary = exec_start.split_whitespace().next().unwrap();
-    let stop_binary = exec_stop.split_whitespace().next().unwrap();
+    let start_tokens: Vec<&str> = exec_start.split_whitespace().collect();
+    let stop_tokens: Vec<&str> = exec_stop.split_whitespace().collect();
     assert_eq!(
-        start_binary, stop_binary,
+        start_tokens.first(),
+        stop_tokens.first(),
         "ExecStart and ExecStop must use the same binary path"
     );
+    let start_profile = flag_value(&start_tokens, "--profile")
+        .unwrap_or_else(|| panic!("ExecStart missing --profile: {exec_start}"));
+    let stop_profile = flag_value(&stop_tokens, "--profile")
+        .unwrap_or_else(|| panic!("ExecStop missing --profile: {exec_stop}"));
+    assert_eq!(
+        start_profile, stop_profile,
+        "ExecStart and ExecStop must target the same profile"
+    );
+    let start_service = start_tokens
+        .windows(2)
+        .find_map(|pair| (pair[0] == "listen").then_some(pair[1]))
+        .unwrap_or_else(|| panic!("ExecStart missing listen <name>: {exec_start}"));
+    let stop_service = flag_value(&stop_tokens, "--name")
+        .unwrap_or_else(|| panic!("ExecStop missing --name: {exec_stop}"));
+    assert_eq!(
+        start_service, stop_service,
+        "ExecStart listener name and ExecStop --name must match"
+    );
+    assert!(
+        stop_tokens.contains(&"stop"),
+        "ExecStop must invoke the stop subcommand: {exec_stop}"
+    );
+}
+
+fn flag_value<'a>(tokens: &'a [&str], flag: &str) -> Option<&'a str> {
+    tokens.iter().enumerate().find_map(|(index, token)| {
+        if *token == flag {
+            tokens.get(index + 1).copied()
+        } else {
+            token
+                .strip_prefix(flag)
+                .and_then(|rest| rest.strip_prefix('='))
+        }
+    })
 }
 
 #[test]

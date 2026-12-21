@@ -71,7 +71,7 @@ scripts/local-signaling-matrix.sh --suite feature-off \
   --out /tmp/mxcat-feature-off-matrix.json
 ```
 
-The TCP preflight needs only Python 3 and loopback aliases `127.0.0.2` and `127.0.0.3`. If an alias cannot be bound it writes a JSON `SKIP` result and exits 77; `run_matrix.py` records `SKIP` only for that distinct status and treats other failures as `FAIL`.
+The TCP preflight needs only Python 3 and loopback aliases `127.0.0.2` and `127.0.0.3`. If an alias cannot be bound it writes a JSON `SKIP` result and exits 77; `run_matrix.py` records `SKIP` only when both the distinct exit status and a valid JSON `SKIP` result with metadata are present, and requires a valid JSON `PASS` result for success.
 
 The feature-off harness creates a fresh private `HOME`, `XDG_RUNTIME_DIR`, `XDG_STATE_HOME`, and `XDG_CONFIG_HOME` per case, runs every local command with `--json`, and requires empty stdout plus a single stderr JSON error event: `LOCAL_SIGNALING_UNSUPPORTED` with exit 10 for direct and mDNS commands, and `INVALID_ARGUMENT` with exit 2 for `memory`. It scans the entire profile root for `daemon.sock`, `daemon.lock`, `credentials.enc`, `credentials.revoked`, `approvals.json`, `policies.json`, and `audit.json` using the same shared list as the matrix runner.
 
