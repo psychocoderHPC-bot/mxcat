@@ -249,7 +249,10 @@ impl MatrixBackend for RefreshBackend {
                         });
                     }
                 }
-                RefreshOutcome::Terminal { .. } => state.identity = None,
+                RefreshOutcome::Terminal { .. } => {
+                    // Leave the live session attached so engine fail-closed
+                    // cleanup must explicitly discard this stale session.
+                }
                 RefreshOutcome::RotatedUnconfirmed { .. } => {}
                 RefreshOutcome::Transient { .. } => {}
             }
@@ -402,6 +405,16 @@ fn credentials(token: &str, saved_at_ms: u64, expires_at_ms: Option<u64>) -> Sto
         access_token_expires_at_ms: expires_at_ms,
         saved_at_ms,
     }
+}
+
+fn credentials_without_refresh_token(
+    token: &str,
+    saved_at_ms: u64,
+    expires_at_ms: Option<u64>,
+) -> StoredCredentials {
+    let mut credentials = credentials(token, saved_at_ms, expires_at_ms);
+    credentials.refresh_token = None;
+    credentials
 }
 
 fn refreshed(token: &str, saved_at_ms: u64, expires_at_ms: Option<u64>) -> RefreshOutcome {
@@ -916,7 +929,7 @@ async fn missing_refresh_token_past_expiry_fails_closed_after_attempt() {
         "auth-refresh-missing-token",
         10_000,
         short_policy(),
-        credentials("test-fixture-stale-access", 10_000, Some(11_000)),
+        credentials_without_refresh_token("test-fixture-stale-access", 10_000, Some(11_000)),
     )
     .await;
     fixture
@@ -953,7 +966,15 @@ async fn missing_refresh_token_past_expiry_fails_closed_after_attempt() {
         1,
         "missing refresh token must be detected only after a refresh attempt"
     );
-    assert!(fixture.backend.own_identity().is_none());
+    assert!(
+        fixture.backend.own_identity().is_none(),
+        "engine cleanup must remove the stale backend session"
+    );
+    assert_eq!(
+        fixture.backend.discard_calls(),
+        1,
+        "engine cleanup must discard the stale backend session once"
+    );
     assert!(fixture.store.load_credentials().unwrap().is_none());
     let error = fixture
         .engine
@@ -1142,10 +1163,6 @@ async fn terminal_revocation_fails_closed_and_requires_login() {
         .await;
     assert_eq!(fixture.backend.calls(), 1);
     assert!(fixture.store.load_credentials().unwrap().is_none());
-    assert!(
-        fixture.backend.own_identity().is_none(),
-        "terminal revocation removes the backend live session"
-    );
     let error = fixture
         .engine
         .refresh_session(&fixture.context())
@@ -1172,12 +1189,37 @@ async fn terminal_revocation_fails_closed_and_requires_login() {
         other => panic!("expected doctor, got {other:?}"),
     }
     // A later timer wake with no credentials must not call the backend again.
+    // Pause the scheduler at the first store lock check after the wake so the
+    // assertion runs only after it demonstrably processed the timer event.
+    fixture.controlled.arm_block_is_locked_after(0);
     fixture.timer.trigger();
-    tokio::task::yield_now().await;
-    tokio::task::yield_now().await;
-    assert_eq!(fixture.backend.calls(), 1);
+    assert!(
+        fixture
+            .controlled
+            .wait_for_blocked_is_locked(Duration::from_secs(3)),
+        "scheduler must process the post-revocation timer wake"
+    );
+    // The scheduler publishes Revoked before discarding the stale backend
+    // session. Reaching the next tick's store lock check proves the awaited
+    // cleanup has completed, so assert its effects here.
+    assert!(
+        fixture.backend.own_identity().is_none(),
+        "terminal revocation cleanup removes the backend live session"
+    );
+    assert_eq!(
+        fixture.backend.discard_calls(),
+        1,
+        "terminal revocation cleanup must discard the stale backend session once"
+    );
+    let backend = fixture.backend.clone();
+    fixture.controlled.release_blocked_is_locked();
     let report = fixture.shutdown().await;
     assert_eq!(report.remaining_tasks, 0);
+    assert_eq!(
+        backend.calls(),
+        1,
+        "post-revocation timer wake must not call the backend after the tick completes"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2013,10 +2055,9 @@ async fn concurrent_fresh_login_survives_fail_closed_delete() {
         0,
         "fail-closed cleanup must not log out the fresh session"
     );
-    assert_eq!(
-        fixture.backend.discard_calls(),
-        0,
-        "fail-closed cleanup must not discard the fresh session"
+    assert!(
+        fixture.backend.discard_calls() <= 1,
+        "fail-closed cleanup may discard only the stale session, never the fresh one"
     );
     let live = fixture
         .backend
@@ -2043,6 +2084,7 @@ async fn concurrent_fresh_login_survives_fail_closed_delete() {
         .await;
     // A later terminal fail-closed for the fresh session must remain terminal:
     // the earlier login status reset cannot run later and overwrite it.
+    let discards_before = fixture.backend.discard_calls();
     fixture.backend.push(RefreshOutcome::Terminal {
         message: "newer revocation".into(),
     });
@@ -2056,6 +2098,12 @@ async fn concurrent_fresh_login_survives_fail_closed_delete() {
         fixture.engine.auth_refresh_status(),
         AuthRefreshStatus::Revoked { .. }
     ));
+    assert_eq!(
+        fixture.backend.discard_calls(),
+        discards_before + 1,
+        "newer terminal cleanup must discard the fresh session once"
+    );
+    assert!(fixture.backend.own_identity().is_none());
     assert!(fixture.store.load_credentials().unwrap().is_none());
     let report = fixture.shutdown().await;
     assert_eq!(report.remaining_tasks, 0);
