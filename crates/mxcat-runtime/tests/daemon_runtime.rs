@@ -494,7 +494,9 @@ async fn profile_isolation_and_invalid_profile_names() {
     assert!(matches!(stopped, IpcResult::Stopped { .. }));
     assert!(job_names(&mut client_a).await.is_empty());
     assert_eq!(job_names(&mut client_b).await, vec!["foo".to_owned()]);
+    wait_until(|| engine_a.running_jobs() == 0).await;
     assert_eq!(engine_a.running_jobs(), 0);
+    wait_until(|| engine_b.running_jobs() == 1).await;
     assert_eq!(engine_b.running_jobs(), 1);
 
     cancel_a.cancel();
@@ -716,7 +718,10 @@ async fn shutdown_cleanup_has_no_leaked_tasks_or_socket() {
     assert_eq!(report.remaining_tasks, 0);
     assert!(!report.shutdown_timed_out);
     assert!(report.socket_removed);
-    assert!((1..=2).contains(&report.stopped_jobs));
+    assert_eq!(
+        report.stopped_jobs, 2,
+        "both registered jobs must be cancelled by daemon shutdown"
+    );
     assert_ne!(report.reason, DaemonExitReason::IdleTimeout);
     assert!(!paths.socket_path.exists());
     assert_eq!(engine.data().shutdown_calls, 1);

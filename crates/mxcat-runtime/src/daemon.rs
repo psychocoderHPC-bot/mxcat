@@ -2357,6 +2357,10 @@ impl Daemon {
 
         let shutdown = Shutdown::new();
         let token = shutdown.token();
+        // Connections observe a separate token that is cancelled only after
+        // the job registry snapshot, so on_disconnect cannot race shutdown's
+        // cancel_all and make stopped_jobs nondeterministic.
+        let connection_shutdown = CancellationToken::new();
         let exit_reason = Arc::new(AtomicU8::new(0));
         let state = Arc::new(DaemonState {
             config: self.config.clone(),
@@ -2450,7 +2454,7 @@ impl Daemon {
                         };
                         let handler = handler.clone();
                         let config = connection_config.clone();
-                        let connection_token = token.clone();
+                        let connection_token = connection_shutdown.clone();
                         shutdown.spawn(async move {
                             let _active = active;
                             serve_connection_with_priority(
@@ -2475,11 +2479,12 @@ impl Daemon {
         }
 
         let shutdown_deadline = tokio::time::Instant::now() + self.config.shutdown_timeout;
-        shutdown.cancel();
         let stopped_jobs = {
             let mut registry = state.registry();
             registry.shutdown().len()
         };
+        connection_shutdown.cancel();
+        shutdown.cancel();
         let engine_completed = tokio::time::timeout_at(
             shutdown_deadline,
             self.engine.shutdown_with_deadline(shutdown_deadline),

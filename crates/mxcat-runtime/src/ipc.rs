@@ -3989,21 +3989,6 @@ fn validate_client_socket_path(path: &Path, expected_uid: u32) -> Result<(), Ipc
     if path.as_os_str().is_empty() {
         return Err(IpcError::ipc_failure("unsafe IPC socket path"));
     }
-    let parent = path
-        .parent()
-        .ok_or_else(|| IpcError::ipc_failure("IPC socket path has no parent directory"))?;
-    validate_client_private_dir(parent, expected_uid)?;
-    // Profile layout is <runtime_base>/mxcat/<profile>/daemon.sock. Validate
-    // the profile and mxcat directories and the shared XDG runtime base so a
-    // permissive or symlinked base is refused before connecting.
-    if path.file_name() == Some(OsStr::new("daemon.sock"))
-        && let Some(runtime_root) = parent.parent()
-        && runtime_root.file_name() == Some(OsStr::new("mxcat"))
-        && let Some(runtime_base) = runtime_root.parent()
-    {
-        validate_client_private_dir(runtime_root, expected_uid)?;
-        validate_client_private_dir(runtime_base, expected_uid)?;
-    }
     let meta = std::fs::symlink_metadata(path)
         .map_err(|err| IpcError::ipc_failure(format!("IPC socket unavailable: {}", err.kind())))?;
     if meta.file_type().is_symlink() {
@@ -4019,6 +4004,21 @@ fn validate_client_socket_path(path: &Path, expected_uid: u32) -> Result<(), Ipc
         return Err(IpcError::ipc_failure(
             "IPC socket permissions are not private",
         ));
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| IpcError::ipc_failure("IPC socket path has no parent directory"))?;
+    validate_client_private_dir(parent, expected_uid)?;
+    // Profile layout is <runtime_base>/mxcat/<profile>/daemon.sock. Validate
+    // the profile and mxcat directories and the shared XDG runtime base so a
+    // permissive or symlinked base is refused before connecting.
+    if path.file_name() == Some(OsStr::new("daemon.sock"))
+        && let Some(runtime_root) = parent.parent()
+        && runtime_root.file_name() == Some(OsStr::new("mxcat"))
+        && let Some(runtime_base) = runtime_root.parent()
+    {
+        validate_client_private_dir(runtime_root, expected_uid)?;
+        validate_client_private_dir(runtime_base, expected_uid)?;
     }
     Ok(())
 }
