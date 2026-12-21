@@ -61,7 +61,12 @@ if [ ! -d "$trimmed_target" ]; then
   exit 2
 fi
 
-resolved="$(cd -- "$trimmed_target" && pwd -P)"
+logical_target="$(cd -L -- "$trimmed_target" && pwd -L)"
+resolved="$(cd -P -- "$trimmed_target" && pwd -P)"
+if [ "$logical_target" != "$resolved" ]; then
+  echo "cleanup-fixtures: refusing symlink target" >&2
+  exit 2
+fi
 if [ "$resolved" = "/" ] || [ "$repo_root" = "/" ]; then
   echo "cleanup-fixtures: refusing filesystem root or repository root target" >&2
   exit 2

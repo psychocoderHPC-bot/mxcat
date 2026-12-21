@@ -71,12 +71,11 @@ while (($# > 0)); do
 done
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+default_prefix=""
 if [[ -z "$out" ]]; then
     default_prefix="${TMPDIR:-/tmp}/mxcat-bench-$(date -u +%Y%m%dT%H%M%SZ)"
     if ((dry_run == 1)); then
         out="${default_prefix}-XXXXXX"
-    else
-        out="$(mktemp -d "${default_prefix}-XXXXXX")"
     fi
 fi
 
@@ -106,7 +105,22 @@ mem_total="$(awk '/^MemTotal:/ {print $2 " kB"}' /proc/meminfo 2>/dev/null || tr
 if [[ -z "$mem_total" ]]; then
     mem_total="unknown"
 fi
-clk_tck="$(getconf CLK_TCK 2>/dev/null || printf 100)"
+if [[ -n "${MXCAT_BENCH_CLK_TCK:-}" ]]; then
+    clk_tck="$MXCAT_BENCH_CLK_TCK"
+else
+    clk_tck="$(getconf CLK_TCK 2>/dev/null || printf 100)"
+fi
+if ! [[ "$clk_tck" =~ ^[1-9][0-9]*$ ]]; then
+    printf 'error: invalid CLK_TCK value %q (expected positive integer)\n' "$clk_tck" >&2
+    exit 2
+fi
+clk_tck_max=1000000
+if (( ${#clk_tck} > ${#clk_tck_max} )) || \
+    { (( ${#clk_tck} == ${#clk_tck_max} )) && [[ "$clk_tck" > "$clk_tck_max" ]]; }; then
+    printf 'error: CLK_TCK value %s exceeds supported maximum %s\n' \
+        "$clk_tck" "$clk_tck_max" >&2
+    exit 2
+fi
 target_dir="${CARGO_TARGET_DIR:-$repo_root/target}"
 jobs="${CARGO_BUILD_JOBS:-$(nproc 2>/dev/null || printf 1)}"
 timestamp="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -140,6 +154,9 @@ if ((dry_run == 1)); then
     exit 0
 fi
 
+if [[ -z "$out" ]]; then
+    out="$(mktemp -d "${default_prefix}-XXXXXX")"
+fi
 if [[ "$out" != /* ]]; then
     out="$(pwd)/$out"
 fi

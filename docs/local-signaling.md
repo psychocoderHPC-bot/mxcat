@@ -75,7 +75,7 @@ TLS uses standard rustls verification with the fixture CA only:
 - The stream negotiates ALPN `mxcat-signal/1`; a missing or different ALPN is rejected before any envelope is exchanged.
 - The client verifies the listener certificate and uses its configured listener name for SNI and hostname verification even when dialing a numeric address.
 - The listener verifies the client chain and explicitly checks the connector SAN against its `peer-name` list. The verified certificate public-key fingerprint (SHA-256 of the SPKI DER) is bound to grants and sessions.
-- Every connection has a five-second TLS/mTLS signaling handshake deadline independent of the endpoint-appearance startup budget. `--startup-timeout` bounds discovery and endpoint appearance; once an endpoint appears, its authenticated signaling handshake has its own bounded deadline.
+- Every direct client attempt bounds the TLS/mTLS handshake, discovery offer exchange and reserve/grant exchange together by the earlier of the caller deadline and a five-second handshake ceiling, so an attempt ends within `min(caller deadline, 5s)`. The listener's TLS accept deadline remains five seconds. `--startup-timeout` bounds the overall discovery/connect retry loop and endpoint appearance; once an endpoint appears, each authenticated attempt must complete TLS, discovery and reservation within the remaining startup budget and the five-second ceiling.
 - Service names, source IP addresses, multicast replies, and timestamps are never proof of identity. Authentication completes before a service name is sent in mDNS mode and before any service offer is returned.
 
 ### Direct wire framing

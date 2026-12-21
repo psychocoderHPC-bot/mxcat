@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 mxcat contributors
 # SPDX-License-Identifier: MPL-2.0
 #
-# Self-tests for scripts/bench-loopback.sh default output directory handling.
+# Self-tests for scripts/bench-loopback.sh output directory and CLK_TCK handling.
 
 set -euo pipefail
 
@@ -56,8 +56,8 @@ chmod 0755 "$work/bin/cargo" "$work/bin/rustc" "$work/bin/date"
 run_bench() {
     local out_file="$1"
     shift
-    PATH="$work/bin:$PATH" TMPDIR="$work/tmp" bash "$bench_script" "$@" \
-        >"$out_file" 2>&1
+    env -u MXCAT_BENCH_CLK_TCK PATH="$work/bin:$PATH" TMPDIR="$work/tmp" \
+        bash "$bench_script" "$@" >"$out_file" 2>&1
 }
 
 run_bench "$work/dry-run.out" --dry-run
@@ -77,6 +77,45 @@ if [[ -e "$dry_out" ]]; then
         "$dry_out" >&2
     exit 1
 fi
+
+env -u MXCAT_BENCH_CLK_TCK PATH="$work/bin:$PATH" TMPDIR="$work/tmp" \
+    MXCAT_BENCH_CLK_TCK=250 bash "$bench_script" --dry-run \
+    >"$work/clk-override.out" 2>&1
+if ! grep -qx 'clk_tck=250' "$work/clk-override.out"; then
+    printf 'bench-loopback selftest: MXCAT_BENCH_CLK_TCK override was not honored\n' >&2
+    cat "$work/clk-override.out" >&2
+    exit 1
+fi
+
+if env -u MXCAT_BENCH_CLK_TCK PATH="$work/bin:$PATH" TMPDIR="$work/tmp" \
+    MXCAT_BENCH_CLK_TCK=not-a-number bash "$bench_script" --dry-run \
+    >"$work/clk-invalid.out" 2>&1; then
+    printf 'bench-loopback selftest: invalid MXCAT_BENCH_CLK_TCK was accepted\n' >&2
+    cat "$work/clk-invalid.out" >&2
+    exit 1
+fi
+if ! grep -q 'invalid CLK_TCK value' "$work/clk-invalid.out"; then
+    printf 'bench-loopback selftest: invalid CLK_TCK lacked diagnostic\n' >&2
+    cat "$work/clk-invalid.out" >&2
+    exit 1
+fi
+
+for oversized in 1000001 18446744073709551616; do
+    if env -u MXCAT_BENCH_CLK_TCK PATH="$work/bin:$PATH" TMPDIR="$work/tmp" \
+        MXCAT_BENCH_CLK_TCK="$oversized" bash "$bench_script" --dry-run \
+        >"$work/clk-oversized.out" 2>&1; then
+        printf 'bench-loopback selftest: oversized MXCAT_BENCH_CLK_TCK %s was accepted\n' \
+            "$oversized" >&2
+        cat "$work/clk-oversized.out" >&2
+        exit 1
+    fi
+    if ! grep -q 'exceeds supported maximum' "$work/clk-oversized.out"; then
+        printf 'bench-loopback selftest: oversized CLK_TCK %s lacked diagnostic\n' \
+            "$oversized" >&2
+        cat "$work/clk-oversized.out" >&2
+        exit 1
+    fi
+done
 
 run_bench "$work/run1.out" &
 pid1=$!
@@ -106,6 +145,12 @@ for dir in "$out1" "$out2"; do
     esac
     if [[ ! -f "$dir/metadata.txt" || ! -f "$dir/raw.log" || ! -f "$dir/summary.txt" ]]; then
         printf 'bench-loopback selftest: missing artifacts under %s\n' "$dir" >&2
+        exit 1
+    fi
+    mode="$(stat -c '%a' "$dir" 2>/dev/null || printf unknown)"
+    if [[ "$mode" != "700" ]]; then
+        printf 'bench-loopback selftest: default output directory mode is %s, expected 700: %s\n' \
+            "$mode" "$dir" >&2
         exit 1
     fi
 done

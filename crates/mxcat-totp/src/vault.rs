@@ -29,12 +29,12 @@ use std::time::{Duration, Instant};
 
 use argon2::{Algorithm as Argon2Algorithm, Argon2, Version as Argon2Version};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{Key as AeadKey, XChaCha20Poly1305, XNonce};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use hkdf::Hkdf;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::error::VaultError;
 
@@ -217,6 +217,10 @@ fn derive_wrapping_key(
         .map_err(|_| VaultError::DerivationFailed)
 }
 
+fn cipher_from_key(key: &[u8]) -> Result<XChaCha20Poly1305, VaultError> {
+    XChaCha20Poly1305::new_from_slice(key).map_err(|_| VaultError::DerivationFailed)
+}
+
 fn wrap_aad(generation: u64, params: Argon2Params, salt: &[u8; ARGON2_SALT_LEN]) -> Vec<u8> {
     let mut aad = Vec::with_capacity(WRAP_KEY_DOMAIN.len() + 32);
     aad.extend_from_slice(WRAP_KEY_DOMAIN);
@@ -324,7 +328,7 @@ impl WrappedVaultKey {
         let mut derived = Zeroizing::new([0u8; VAULT_KEY_LEN]);
         derive_wrapping_key(passphrase, &salt, params, &mut derived)?;
         let aad = wrap_aad(generation, params, &salt);
-        let cipher = XChaCha20Poly1305::new(&AeadKey::from(*derived));
+        let cipher = cipher_from_key(&derived[..])?;
         let ciphertext = cipher
             .encrypt(
                 &XNonce::from(nonce),
@@ -357,6 +361,9 @@ impl WrappedVaultKey {
     ///
     /// Returns validation, derivation or authentication errors.
     pub fn unwrap_key(&self, passphrase: &SecretString) -> Result<VaultKey, VaultError> {
+        if passphrase.expose_secret().is_empty() {
+            return Err(VaultError::InvalidPassphrase);
+        }
         self.validate_metadata()?;
         let salt_vec =
             decode_b64_exact(&self.salt, ARGON2_SALT_LEN).map_err(|()| VaultError::InvalidSalt)?;
@@ -376,24 +383,24 @@ impl WrappedVaultKey {
         let mut derived = Zeroizing::new([0u8; VAULT_KEY_LEN]);
         derive_wrapping_key(passphrase, &salt, self.kdf_params, &mut derived)?;
         let aad = wrap_aad(self.generation, self.kdf_params, &salt);
-        let cipher = XChaCha20Poly1305::new(&AeadKey::from(*derived));
-        let mut plaintext = cipher
-            .decrypt(
-                &XNonce::from(nonce),
-                Payload {
-                    msg: &ciphertext,
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| VaultError::AuthenticationFailed)?;
+        let cipher = cipher_from_key(&derived[..])?;
+        let plaintext = Zeroizing::new(
+            cipher
+                .decrypt(
+                    &XNonce::from(nonce),
+                    Payload {
+                        msg: &ciphertext,
+                        aad: &aad,
+                    },
+                )
+                .map_err(|_| VaultError::AuthenticationFailed)?,
+        );
         if plaintext.len() != VAULT_KEY_LEN {
-            plaintext.zeroize();
             return Err(VaultError::AuthenticationFailed);
         }
-        let mut key_bytes = [0u8; VAULT_KEY_LEN];
+        let mut key_bytes = Zeroizing::new([0u8; VAULT_KEY_LEN]);
         key_bytes.copy_from_slice(&plaintext);
-        plaintext.zeroize();
-        Ok(VaultKey::from_bytes(key_bytes))
+        Ok(VaultKey::from_zeroizing(key_bytes))
     }
 
     fn validate_metadata(&self) -> Result<(), VaultError> {
@@ -471,17 +478,13 @@ impl VaultKey {
     ///
     /// Returns [`VaultError::Randomness`] if OS randomness fails.
     pub fn generate() -> Result<Self, VaultError> {
-        let mut key = [0u8; VAULT_KEY_LEN];
-        getrandom::fill(&mut key).map_err(|_| VaultError::Randomness)?;
-        Ok(Self {
-            key: Zeroizing::new(key),
-        })
+        let mut key = Zeroizing::new([0u8; VAULT_KEY_LEN]);
+        getrandom::fill(&mut key[..]).map_err(|_| VaultError::Randomness)?;
+        Ok(Self::from_zeroizing(key))
     }
 
-    pub(crate) fn from_bytes(bytes: [u8; VAULT_KEY_LEN]) -> Self {
-        Self {
-            key: Zeroizing::new(bytes),
-        }
+    pub(crate) fn from_zeroizing(key: Zeroizing<[u8; VAULT_KEY_LEN]>) -> Self {
+        Self { key }
     }
 
     pub(crate) fn as_bytes(&self) -> &[u8; VAULT_KEY_LEN] {
@@ -517,7 +520,7 @@ impl VaultKey {
         getrandom::fill(&mut nonce).map_err(|_| VaultError::Randomness)?;
         let derived = self.derive_data_key(namespace)?;
         let aad = data_aad(namespace, generation);
-        let cipher = XChaCha20Poly1305::new(&AeadKey::from(*derived));
+        let cipher = cipher_from_key(&derived[..])?;
         let ciphertext = cipher
             .encrypt(
                 &XNonce::from(nonce),
@@ -560,7 +563,7 @@ impl VaultKey {
         }
         let derived = self.derive_data_key(envelope.namespace)?;
         let aad = data_aad(envelope.namespace, envelope.generation);
-        let cipher = XChaCha20Poly1305::new(&AeadKey::from(*derived));
+        let cipher = cipher_from_key(&derived[..])?;
         let plaintext = cipher
             .decrypt(
                 &XNonce::from(nonce),
@@ -964,13 +967,17 @@ impl VaultStore {
         }))
     }
 
-    fn commit_atomic(
+    fn commit_atomic<F>(
         &self,
         artifact: &str,
         bytes: &[u8],
         generation: u64,
         retain_backup: bool,
-    ) -> Result<StoreMarker, VaultError> {
+        validate_existing: F,
+    ) -> Result<StoreMarker, VaultError>
+    where
+        F: FnOnce(&StoreMarker, &[u8], Option<&[u8]>) -> Result<(), VaultError>,
+    {
         if generation == 0 {
             return Err(VaultError::InvalidGeneration);
         }
@@ -980,7 +987,7 @@ impl VaultStore {
         let existing_marker = self.read_marker_if_present(artifact)?;
         let current_exists = Self::path_exists(&current_path)?;
         let backup_exists = Self::path_exists(&backup_path)?;
-        match &existing_marker {
+        let previous = match &existing_marker {
             Some(marker) => {
                 if generation <= marker.generation {
                     return Err(VaultError::NonMonotonicGeneration);
@@ -988,6 +995,14 @@ impl VaultStore {
                 if !current_exists {
                     return Err(VaultError::StoreInconsistent);
                 }
+                let current = Self::read_private_bytes(&current_path)?;
+                let backup = if backup_exists {
+                    Some(Self::read_private_bytes(&backup_path)?)
+                } else {
+                    None
+                };
+                validate_existing(marker, &current, backup.as_deref())?;
+                Some(current)
             }
             None => {
                 if current_exists || backup_exists {
@@ -996,12 +1011,8 @@ impl VaultStore {
                 if generation != 1 {
                     return Err(VaultError::NonMonotonicGeneration);
                 }
+                None
             }
-        }
-        let previous = if current_exists {
-            Some(Self::read_private_bytes(&current_path)?)
-        } else {
-            None
         };
         if retain_backup {
             if let Some(old) = &previous {
@@ -1035,6 +1046,51 @@ impl VaultStore {
         Ok(marker)
     }
 
+    fn validate_data_artifact(
+        namespace: KeyNamespace,
+        marker: &StoreMarker,
+        current: &[u8],
+        backup: Option<&[u8]>,
+    ) -> Result<DataEnvelope, VaultError> {
+        let envelope = DataEnvelope::from_bytes(current)?;
+        if envelope.namespace != namespace {
+            return Err(VaultError::NamespaceMismatch);
+        }
+        if envelope.generation < marker.generation {
+            return Err(VaultError::RollbackDetected);
+        }
+        if envelope.generation > marker.generation {
+            return Err(VaultError::StoreInconsistent);
+        }
+        if let Some(backup_bytes) = backup {
+            let backup_envelope = DataEnvelope::from_bytes(backup_bytes)?;
+            if backup_envelope.namespace != namespace
+                || backup_envelope.generation > marker.generation
+            {
+                return Err(VaultError::StoreInconsistent);
+            }
+        }
+        Ok(envelope)
+    }
+
+    fn validate_wrapped_key_artifact(
+        marker: &StoreMarker,
+        current: &[u8],
+        backup: Option<&[u8]>,
+    ) -> Result<WrappedVaultKey, VaultError> {
+        let wrapped = WrappedVaultKey::from_bytes(current)?;
+        if wrapped.generation < marker.generation {
+            return Err(VaultError::RollbackDetected);
+        }
+        if wrapped.generation > marker.generation {
+            return Err(VaultError::StoreInconsistent);
+        }
+        if backup.is_some() {
+            return Err(VaultError::StoreInconsistent);
+        }
+        Ok(wrapped)
+    }
+
     /// Load a data envelope for a namespace after marker and backup rollback
     /// checks.
     ///
@@ -1052,24 +1108,8 @@ impl VaultStore {
             backup,
             marker,
         } = loaded;
-        let envelope = DataEnvelope::from_bytes(&current)?;
-        if envelope.namespace != namespace {
-            return Err(VaultError::NamespaceMismatch);
-        }
-        if envelope.generation < marker.generation {
-            return Err(VaultError::RollbackDetected);
-        }
-        if envelope.generation > marker.generation {
-            return Err(VaultError::StoreInconsistent);
-        }
-        if let Some(backup_bytes) = backup {
-            let backup_envelope = DataEnvelope::from_bytes(&backup_bytes)?;
-            if backup_envelope.namespace != namespace
-                || backup_envelope.generation > marker.generation
-            {
-                return Err(VaultError::StoreInconsistent);
-            }
-        }
+        let envelope =
+            Self::validate_data_artifact(namespace, &marker, &current, backup.as_deref())?;
         Ok(Some(StoredData { envelope, marker }))
     }
 
@@ -1086,11 +1126,15 @@ impl VaultStore {
     pub fn store_data_atomic(&self, envelope: &DataEnvelope) -> Result<StoreMarker, VaultError> {
         envelope.validate_metadata()?;
         let bytes = envelope.to_bytes()?;
+        let namespace = envelope.namespace;
         self.commit_atomic(
-            envelope.namespace.artifact(),
+            namespace.artifact(),
             &bytes,
             envelope.generation,
             true,
+            |marker, current, backup| {
+                Self::validate_data_artifact(namespace, marker, current, backup).map(|_| ())
+            },
         )
     }
 
@@ -1171,18 +1215,7 @@ impl VaultStore {
             backup,
             marker,
         } = loaded;
-        let wrapped = WrappedVaultKey::from_bytes(&current)?;
-        if wrapped.generation < marker.generation {
-            return Err(VaultError::RollbackDetected);
-        }
-        if wrapped.generation > marker.generation {
-            return Err(VaultError::StoreInconsistent);
-        }
-        if backup.is_some() {
-            // A wrapped-key backup retains a superseded passphrase envelope.
-            // Current stores never retain one; reject any leftover backup.
-            return Err(VaultError::StoreInconsistent);
-        }
+        let wrapped = Self::validate_wrapped_key_artifact(&marker, &current, backup.as_deref())?;
         Ok(Some(StoredWrappedKey { wrapped, marker }))
     }
 
@@ -1203,6 +1236,14 @@ impl VaultStore {
         wrapped: &WrappedVaultKey,
     ) -> Result<StoreMarker, VaultError> {
         let bytes = wrapped.to_bytes()?;
-        self.commit_atomic(KEY_ARTIFACT, &bytes, wrapped.generation, false)
+        self.commit_atomic(
+            KEY_ARTIFACT,
+            &bytes,
+            wrapped.generation,
+            false,
+            |marker, current, backup| {
+                Self::validate_wrapped_key_artifact(marker, current, backup).map(|_| ())
+            },
+        )
     }
 }
