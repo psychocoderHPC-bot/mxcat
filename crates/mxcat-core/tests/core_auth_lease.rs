@@ -21,11 +21,11 @@ use mxcat_core::model::{
 use mxcat_core::{
     Admission, AttemptId, AuthorizationMethod, AuthorizedSession, BindSpec, ChallengeHandle,
     ChallengeId, ConnectSpec, ControlPlaneGate, ControlPlaneState, CoreError, DenialCode, DeviceId,
-    DeviceV1Authorizer, DurationMs, ErrorCode, ExitStatus, Generation, IcePolicy, IpFamily, JobId,
-    Lease, LeaseCloseReason, LeaseConfig, LeaseState, ListenSpec, ListenerPolicy, Mode,
-    MonotonicMs, PingNonce, Pong, PongOutcome, Port, RecoveryAction, RequestId, ServiceName,
-    SessionAuthorizer, SessionId, SourcePrefix, StunPolicy, StunUri, TargetEndpoint, TurnMode,
-    VerifiedPeer, VerifiedSessionContext,
+    DeviceV1Authorizer, DiscoveryOffer, DiscoveryOffers, DurationMs, ErrorCode, ExitStatus,
+    Generation, IcePolicy, IpFamily, JobId, Lease, LeaseCloseReason, LeaseConfig, LeaseState,
+    ListenSpec, ListenerPolicy, Mode, MonotonicMs, PingNonce, Pong, PongOutcome, Port,
+    RecoveryAction, RequestId, ServiceName, SessionAuthorizer, SessionId, SourcePrefix, StunPolicy,
+    StunUri, TargetEndpoint, TurnMode, VerifiedPeer, VerifiedSessionContext,
 };
 
 fn session_id(seed: u8) -> SessionId {
@@ -661,6 +661,25 @@ fn model_ice_policy_stun_selection_and_validation() {
     assert!(IpFamily::parse("v4").is_ok());
     assert!(IpFamily::parse("v6").is_ok());
     assert!(IpFamily::parse("bad").is_err());
+}
+
+#[test]
+fn discovery_offers_debug_redacts_peer_fingerprint_key() {
+    let peer = VerifiedPeer::trusted(device_id("HOME_ID"), "fingerprint-secret-token").unwrap();
+    let offer = DiscoveryOffer::new(
+        ServiceName::new("work").unwrap(),
+        RequestId::from_bytes([1; 16]),
+        generation(1),
+        peer,
+        Port::new(8080).unwrap(),
+        Mode::Exclusive,
+        true,
+    );
+    let mut offers = DiscoveryOffers::new();
+    assert!(offers.insert(offer));
+    let offers_debug = format!("{offers:?}");
+    assert!(offers_debug.contains("<redacted>"));
+    assert!(!offers_debug.contains("fingerprint-secret-token"));
 }
 
 #[test]

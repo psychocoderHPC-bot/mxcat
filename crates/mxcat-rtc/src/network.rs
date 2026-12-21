@@ -29,7 +29,10 @@ pub const LOCAL_POLICY_UNSUPPORTED: &str = "LOCAL_POLICY_UNSUPPORTED";
 pub const LOCAL_POLICY_VIOLATION: &str = "LOCAL_POLICY_VIOLATION";
 
 fn is_uri_token_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.' | b'_')
+    // RFC 3986 schemes allow ALPHA / DIGIT / "+" / "-" / ".". Underscore is
+    // not a scheme character, so a scheme-like token after `_` (for example
+    // `prefix_turn:user:pass@host` in a diagnostic) must still be scanned.
+    byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.')
 }
 
 /// Redact URI userinfo anywhere in a diagnostic string.
@@ -940,12 +943,17 @@ impl LocalRtcPolicy {
         self.check_local_candidate(local_kind, local_address)?;
         match remote_kind {
             CandidateKind::Host => {}
+            CandidateKind::PeerReflexive if self.loopback_test_mode => {}
             CandidateKind::PeerReflexive => {
                 return Err(LocalPolicyViolation::PeerReflexiveRemotePath);
             }
             other => return Err(LocalPolicyViolation::NonHostRemote(other)),
         }
-        self.check_remote_candidate(remote_kind, remote_address)?;
+        if remote_kind == CandidateKind::PeerReflexive && self.loopback_test_mode {
+            self.check_remote_candidate(CandidateKind::Host, remote_address)?;
+        } else {
+            self.check_remote_candidate(remote_kind, remote_address)?;
+        }
         if !protocol_is_udp(local_protocol) {
             return Err(LocalPolicyViolation::ProtocolNotUdp {
                 side: "local",

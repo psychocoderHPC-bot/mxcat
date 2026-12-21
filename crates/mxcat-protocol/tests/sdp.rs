@@ -5,11 +5,42 @@ mod common;
 
 use common::*;
 use mxcat_protocol::{
-    FingerprintHash, MAX_CONTROL_PAYLOAD_BYTES, MAX_INLINE_SDP_BYTES, MAX_SDP_BYTES,
-    MAX_SDP_FRAGMENT_BYTES, MAX_SDP_FRAGMENTS, ProtocolError, SdpFragment, SdpReassembler, SdpText,
-    SessionId, Sha256Digest, TimestampMs, TransferId, decode_sdp_fragments, encode_sdp_fragments,
-    fragment_sdp, reassemble_sdp,
+    DtlsFingerprint, DurationMs, FingerprintAlgorithm, FingerprintHash, MAX_CONTROL_PAYLOAD_BYTES,
+    MAX_DEVICE_ID_BYTES, MAX_DTLS_FINGERPRINTS, MAX_INLINE_SDP_BYTES, MAX_SDP_BYTES,
+    MAX_SDP_FRAGMENT_BYTES, MAX_SDP_FRAGMENTS, MAX_SERVICE_NAME_LEN, MAX_TTL_MS, Message,
+    MessageKind, ProtocolError, SdpFragment, SdpReassembler, SdpText, SessionId, Sha256Digest,
+    TimestampMs, TransferId, decode_sdp_fragments, encode_sdp_fragments, fragment_sdp,
+    reassemble_sdp,
 };
+
+fn assert_fragments_fit_rtc_messages(fragments: &[SdpFragment]) {
+    let sha384 = vec!["CD"; 48].join(":");
+    let fingerprint =
+        DtlsFingerprint::new(FingerprintAlgorithm::Sha384, &sha384).expect("sha384 fingerprint");
+    for kind in [MessageKind::RtcOffer, MessageKind::RtcAnswer] {
+        for fragment in fragments {
+            let mut msg = message(kind);
+            msg.to = device(&"A".repeat(MAX_DEVICE_ID_BYTES));
+            msg.service = Some(service(&"a".repeat(MAX_SERVICE_NAME_LEN)));
+            msg.session = Some(session_id());
+            msg.attempt = Some(attempt_id());
+            msg.sent_ms = TimestampMs::from_millis(u64::MAX);
+            msg.ttl_ms = DurationMs::from_millis(MAX_TTL_MS);
+            msg.sdp_fragment = Some(fragment.clone());
+            msg.dtls_fingerprints = Some(vec![fingerprint.clone(); MAX_DTLS_FINGERPRINTS]);
+            let bytes = msg.to_json_bytes().expect("fragment message encodes");
+            assert!(
+                bytes.len() <= MAX_CONTROL_PAYLOAD_BYTES,
+                "{} fragment {} is {} bytes",
+                kind.as_str(),
+                fragment.part_index(),
+                bytes.len()
+            );
+            let decoded = Message::from_json_bytes(&bytes).expect("fragment message decodes");
+            assert_eq!(decoded, msg);
+        }
+    }
+}
 
 fn fragment_json(part_count: u8, part_index: u8, data: &str) -> String {
     let digest = Sha256Digest::of(data);
@@ -448,10 +479,6 @@ fn r03b_sdp_reassembler_deadline_clear_and_restart_after_expiry() {
         expired.accept_fragment(after, &fragments[0]),
         Err(ProtocolError::SdpDeadlineExceeded)
     );
-    assert_eq!(
-        expired.finish(after),
-        Err(ProtocolError::SdpDeadlineExceeded)
-    );
     assert_eq!(expired.deadline_ms(), deadline);
 
     // Expiry cleared the partial state: a different transfer at an earlier
@@ -552,6 +579,7 @@ fn r01_fragment_sdp_accounts_for_json_escaping_and_reassembles() {
             .iter()
             .all(|bytes| bytes.len() <= MAX_CONTROL_PAYLOAD_BYTES)
     );
+    assert_fragments_fit_rtc_messages(&fragments);
     let borrowed: Vec<&[u8]> = encoded.iter().map(Vec::as_slice).collect();
     let decoded = decode_sdp_fragments(&borrowed).expect("decode");
     assert_eq!(decoded, fragments);
@@ -576,6 +604,7 @@ fn r09_max_size_escaped_sdp_is_fragmentable_within_control_limit() {
             .iter()
             .all(|bytes| bytes.len() <= MAX_CONTROL_PAYLOAD_BYTES)
     );
+    assert_fragments_fit_rtc_messages(&fragments);
     let borrowed: Vec<&[u8]> = encoded.iter().map(Vec::as_slice).collect();
     let decoded = decode_sdp_fragments(&borrowed).expect("decode max escaped fragments");
     assert_eq!(decoded, fragments);

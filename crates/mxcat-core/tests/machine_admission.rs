@@ -2294,3 +2294,196 @@ fn stream_close_and_failure_require_live_authorization() {
         Some(CloseReason::AuthorizationDenied)
     );
 }
+
+#[test]
+fn expired_duplicate_reservation_is_closed_and_not_regranted() {
+    let mut machine = SessionMachine::new();
+    let service = name("svc");
+    let generation = listen_service(&mut machine, listen("svc"));
+    let peer_a = peer("HOME");
+
+    let (reserved, _) = reserve_session(
+        &mut machine,
+        tick(1_000),
+        &service,
+        generation,
+        request(1),
+        peer_a.clone(),
+    );
+    let duplicate = machine.step(
+        tick(30_999),
+        Input::Event(Event::Reserve {
+            service: service.clone(),
+            request_id: request(1),
+            generation,
+            peer: peer_a.clone(),
+        }),
+    );
+    assert!(matches!(
+        duplicate.as_slice(),
+        [Effect::SendGrant { session_id, .. }] if *session_id == reserved
+    ));
+
+    let expired = machine.step(
+        tick(31_000),
+        Input::Event(Event::Reserve {
+            service: service.clone(),
+            request_id: request(1),
+            generation,
+            peer: peer_a.clone(),
+        }),
+    );
+    assert!(
+        !expired
+            .iter()
+            .any(|effect| matches!(effect, Effect::SendGrant { .. }))
+    );
+    assert_eq!(count_release(&expired), 1);
+    assert_eq!(
+        machine.admission_state(&reserved),
+        Some(AdmissionState::Closed)
+    );
+    assert_eq!(
+        machine.closed_reason(&reserved),
+        Some(CloseReason::HandshakeTimeout)
+    );
+    assert_eq!(machine.available_slots(&service), Some(1));
+
+    let (authorizing, _) = reserve_session(
+        &mut machine,
+        tick(32_000),
+        &service,
+        generation,
+        request(2),
+        peer_a.clone(),
+    );
+    start_authorization(
+        &mut machine,
+        tick(32_000),
+        &authorizing,
+        generation,
+        peer_a.clone(),
+    );
+    let expired_auth = machine.step(
+        tick(62_000),
+        Input::Event(Event::Reserve {
+            service: service.clone(),
+            request_id: request(2),
+            generation,
+            peer: peer_a,
+        }),
+    );
+    assert!(
+        !expired_auth
+            .iter()
+            .any(|effect| matches!(effect, Effect::SendGrant { .. }))
+    );
+    assert_eq!(count_release(&expired_auth), 1);
+    assert_eq!(
+        machine.admission_state(&authorizing),
+        Some(AdmissionState::Closed)
+    );
+    assert_eq!(
+        machine.closed_reason(&authorizing),
+        Some(CloseReason::AuthorizationTimeout)
+    );
+    assert_eq!(machine.available_slots(&service), Some(1));
+}
+
+#[test]
+fn control_plane_grace_expired_duplicate_reservation_is_rejected() {
+    let mut machine = SessionMachine::new();
+    let service = name("svc");
+    let generation = listen_service(&mut machine, listen("svc"));
+    let peer_a = peer("HOME");
+    let mut authorizer = authorizer_for(std::slice::from_ref(&peer_a));
+    let (session_id, _) = authorize_session(
+        &mut machine,
+        &mut authorizer,
+        tick(0),
+        &service,
+        generation,
+        request(1),
+        peer_a.clone(),
+    );
+    let failed = machine.step(tick(0), Input::Event(Event::SyncFailed));
+    assert!(failed.is_empty());
+
+    let duplicate = machine.step(
+        tick(120_000),
+        Input::Event(Event::Reserve {
+            service: service.clone(),
+            request_id: request(1),
+            generation,
+            peer: peer_a,
+        }),
+    );
+    assert!(
+        !duplicate
+            .iter()
+            .any(|effect| matches!(effect, Effect::SendGrant { .. }))
+    );
+    assert!(duplicate.iter().any(is_busy));
+    assert_eq!(count_release(&duplicate), 1);
+    assert_eq!(
+        machine.admission_state(&session_id),
+        Some(AdmissionState::Closed)
+    );
+    assert_eq!(
+        machine.closed_reason(&session_id),
+        Some(CloseReason::ControlGraceExpired)
+    );
+    assert_eq!(machine.available_slots(&service), Some(1));
+}
+
+#[test]
+fn late_pending_decision_does_not_extend_authorization_deadline() {
+    let mut machine = SessionMachine::new();
+    let service = name("svc");
+    let generation = listen_service(&mut machine, listen("svc"));
+    let peer_a = peer("HOME");
+    let (session_id, _) = reserve_session(
+        &mut machine,
+        tick(0),
+        &service,
+        generation,
+        request(1),
+        peer_a.clone(),
+    );
+    start_authorization(&mut machine, tick(0), &session_id, generation, peer_a);
+    let handle = ChallengeHandle::new(
+        ChallengeId::from_bytes([0x77; 16]),
+        session_id.clone(),
+        generation,
+        ms(30_000),
+    )
+    .expect("challenge handle");
+    let pending = decide(
+        &mut machine,
+        tick(20_000),
+        &session_id,
+        generation,
+        None,
+        AuthorizerDecision::Pending(handle),
+    );
+    assert!(pending.is_empty());
+    assert_eq!(
+        machine
+            .admission(&session_id)
+            .expect("admission")
+            .authorizing_deadline(),
+        Some(tick(30_000))
+    );
+
+    let at_deadline = machine.step(tick(30_000), Input::Timer(TimerTick::Tick));
+    assert_eq!(count_release(&at_deadline), 1);
+    assert!(at_deadline.iter().any(|effect| matches!(
+        effect,
+        Effect::CancelAuthorization { session_id: cancelled, .. }
+            if *cancelled == session_id
+    )));
+    assert_eq!(
+        machine.closed_reason(&session_id),
+        Some(CloseReason::AuthorizationTimeout)
+    );
+}

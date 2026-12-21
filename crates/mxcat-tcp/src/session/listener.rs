@@ -362,7 +362,8 @@ async fn run_listener_stream(
     id: u64,
 ) -> Result<(), SessionError> {
     let deadline = Instant::now() + rt.config.open_deadline;
-    let first = match recv_handshake(&mut channel, deadline, &rt.cancel).await {
+    let first = match recv_handshake(&mut channel, deadline, &rt.cancel, rt.expiry.as_deref()).await
+    {
         Ok(Some(frame)) => frame,
         Ok(None) => {
             let _ = channel.close().await;
@@ -376,6 +377,12 @@ async fn run_listener_stream(
         Err(HandshakeError::Cancelled) => {
             let _ = channel.close().await;
             return Err(SessionError::Cancelled);
+        }
+        Err(HandshakeError::Expired) => {
+            send_open_err(&channel, CloseCode::Refused, rt.config.open_deadline).await;
+            let _ = channel.close().await;
+            rt.stop.request(SessionStopReason::SessionLost);
+            return Err(SessionError::Unauthorized);
         }
         Err(HandshakeError::Transport(error)) => {
             let _ = channel.close().await;
@@ -461,7 +468,15 @@ async fn run_listener_stream(
             };
             ok_frame.validate(&rt.limits)?;
             let reply_deadline = Instant::now() + rt.config.open_deadline;
-            match send_handshake(&channel, ok_frame, reply_deadline, &rt.cancel).await {
+            match send_handshake(
+                &channel,
+                ok_frame,
+                reply_deadline,
+                &rt.cancel,
+                rt.expiry.as_deref(),
+            )
+            .await
+            {
                 Ok(()) => {}
                 Err(HandshakeError::Timeout) => {
                     let _ = channel.close().await;
@@ -470,6 +485,11 @@ async fn run_listener_stream(
                 Err(HandshakeError::Cancelled) => {
                     let _ = channel.close().await;
                     return Err(SessionError::Cancelled);
+                }
+                Err(HandshakeError::Expired) => {
+                    let _ = channel.close().await;
+                    rt.stop.request(SessionStopReason::SessionLost);
+                    return Err(SessionError::Unauthorized);
                 }
                 Err(HandshakeError::Transport(error)) => {
                     let _ = channel.close().await;
@@ -482,20 +502,33 @@ async fn run_listener_stream(
                 return Err(SessionError::Unauthorized);
             }
             let (tcp_read, tcp_write) = stream.into_split();
-            let (outbound, inbound) = channel.into_io();
-            match forward_tcp_stream_with_send_window_and_expiry_and_budget(
+            let (outbound, inbound, channel_closed) = channel.into_io_with_closed();
+            let forward_cancel = rt.cancel.child_token();
+            let forward = forward_tcp_stream_with_send_window_and_expiry_and_budget(
                 tcp_read,
                 tcp_write,
                 inbound,
                 outbound,
                 rt.config.stream,
                 receive_credit,
-                rt.cancel.clone(),
+                forward_cancel.clone(),
                 rt.expiry.clone(),
                 rt.state.session_budget(),
-            )
-            .await
-            {
+            );
+            tokio::pin!(forward);
+            let forward_result = tokio::select! {
+                biased;
+                result = &mut forward => Some(result),
+                () = channel_closed.cancelled() => {
+                    forward_cancel.cancel();
+                    None
+                }
+            };
+            let forward_result = match forward_result {
+                Some(result) => result,
+                None => forward.await,
+            };
+            match forward_result {
                 Ok(()) => {}
                 Err(ForwardError::SessionExpired) => {
                     rt.stop.request(SessionStopReason::SessionLost);

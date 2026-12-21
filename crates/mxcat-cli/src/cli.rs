@@ -203,6 +203,14 @@ pub struct ServiceName(String);
 impl ServiceName {
     /// Validate and wrap a service name.
     pub fn new(raw: &str) -> Result<Self, CliError> {
+        if mxcat_core::auth::is_reserved_totp_identifier(raw) {
+            return Err(CliError::new(
+                INVALID_ARGUMENT,
+                format!(
+                    "service name {raw:?} is reserved for an unsupported authentication feature"
+                ),
+            ));
+        }
         validate_service_name(raw, "service name").map(Self)
     }
 
@@ -2060,7 +2068,7 @@ fn validate_matrix_id(raw: &str) -> Result<String, CliError> {
     parse_host_and_port(server, false, true, "Matrix server name", false).map_err(|error| {
         CliError::new(
             INVALID_ARGUMENT,
-            format!("{}: {}", invalid(), error.message()),
+            format!("{}: {}", invalid().message(), error.message()),
         )
     })?;
     Ok(raw.to_string())
@@ -2097,7 +2105,11 @@ fn validate_homeserver_url(raw: &str) -> Result<String, CliError> {
     parse_host_and_port(authority, false, true, "homeserver URL", false).map_err(|error| {
         CliError::new(
             INVALID_ARGUMENT,
-            format!("{}: {}", invalid("bad authority"), error.message()),
+            format!(
+                "{}: {}",
+                invalid("bad authority").message(),
+                error.message()
+            ),
         )
     })?;
     Ok(raw.to_string())
@@ -2843,7 +2855,11 @@ pub(crate) fn parse_stun_uri(raw: &str) -> Result<StunEndpoint, CliError> {
         parse_host_and_port(rest, true, true, "STUN URI", false).map_err(|error| {
             CliError::new(
                 INVALID_ENDPOINT,
-                format!("{}: {}", invalid("bad host or port"), error.message()),
+                format!(
+                    "{}: {}",
+                    invalid("bad host or port").message(),
+                    error.message()
+                ),
             )
         })?;
     let port = port.ok_or_else(|| invalid("missing port"))?;
