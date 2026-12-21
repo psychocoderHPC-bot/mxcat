@@ -289,11 +289,37 @@ fn rate_backward_clock_does_not_rewind() {
     );
     // A lower timestamp must not clear the cooldown or expiry window.
     assert_eq!(state.check(500), Err(RateDenied::Cooldown));
+    assert_eq!(state.last_seen_secs, 1_000);
+    assert_eq!(state.cooldown_until_secs, Some(1_000 + RATE_COOLDOWN_SECS));
+    // A backdated failure must not rewind the high-water clock or cooldown.
+    assert_eq!(state.record_failure(100), Err(RateDenied::Cooldown));
+    assert_eq!(state.last_seen_secs, 1_000);
     state.start_new_session();
     assert_eq!(state.check(1_000 + RATE_COOLDOWN_SECS), Ok(()));
     state.record_success(1_000 + RATE_COOLDOWN_SECS);
+    assert_eq!(state.last_seen_secs, 1_000 + RATE_COOLDOWN_SECS);
     // After the window advanced, a backdated check still uses the high-water time.
     assert_eq!(state.check(100), Ok(()));
+    assert_eq!(state.last_seen_secs, 1_000 + RATE_COOLDOWN_SECS);
+
+    // Isolate the failure-window clamp: without clamping, 500 < window start
+    // would make active_failures return 0 and falsely allow the attempt.
+    let mut windowed = RateState::new();
+    windowed.last_seen_secs = 1_000;
+    windowed.peer_factor_failures = FailureWindow {
+        failures: RATE_PEER_FACTOR_MAX_FAILURES,
+        window_start_secs: Some(1_000),
+    };
+    assert_eq!(windowed.check(500), Err(RateDenied::PeerFactorLimit));
+    assert_eq!(windowed.check(1_000), Err(RateDenied::PeerFactorLimit));
+    assert_eq!(windowed.check(1_000 + RATE_FAILURE_WINDOW_SECS), Ok(()));
+    // Backdated updates keep the high-water timestamp and active window.
+    windowed.record_success(500);
+    assert_eq!(windowed.last_seen_secs, 1_000);
+    assert_eq!(
+        windowed.peer_factor_failures.failures,
+        RATE_PEER_FACTOR_MAX_FAILURES
+    );
 }
 
 #[test]

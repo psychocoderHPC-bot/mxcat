@@ -28,9 +28,10 @@ pub const INVALID_REQUEST: &str = "INVALID_REQUEST";
 /// Maximum accepted TOTP input bytes (six digits plus CRLF).
 pub const MAX_TOTP_INPUT_BYTES: usize = 8;
 
-/// Explicit black foreground on white background so terminal light/dark
+/// Reset inherited SGR attributes (reverse video, bold, conceal), then set
+/// explicit black foreground on white background so terminal light/dark
 /// profiles cannot invert the QR polarity.
-const QR_SGR_BLACK_ON_WHITE: &[u8] = b"\x1b[30;47m";
+const QR_SGR_BLACK_ON_WHITE: &[u8] = b"\x1b[0;30;47m";
 /// Reset SGR attributes after the QR block.
 const QR_SGR_RESET: &[u8] = b"\x1b[0m";
 
@@ -509,6 +510,12 @@ mod tests {
 
     fn parse(raw: &[u8]) -> Result<String, TotpInputError> {
         parse_totp_input_bytes(raw).map(|secret| secret.expose().to_owned())
+    }
+
+    #[test]
+    fn qr_sgr_prefix_resets_inherited_attributes_before_colors() {
+        assert_eq!(QR_SGR_BLACK_ON_WHITE, b"\x1b[0;30;47m");
+        assert_eq!(QR_SGR_RESET, b"\x1b[0m");
     }
 
     #[test]
