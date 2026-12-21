@@ -413,7 +413,7 @@ impl<K: KeyProvider> SecureStore for EncryptedFileStore<K> {
             let mut envelope = Vec::new();
             file.read_to_end(&mut envelope)?;
             let plaintext = decrypt_envelope(&self.key_provider, &envelope)?;
-            return Ok(Some(plaintext));
+            Ok(Some(plaintext))
         }
         #[cfg(not(unix))]
         {
@@ -526,7 +526,7 @@ impl<K: KeyProvider> SecureStore for EncryptedFileStore<K> {
             }
             drop(file);
             sync_dir_handle(&root_file)?;
-            return Ok(());
+            Ok(())
         }
         #[cfg(not(unix))]
         {
