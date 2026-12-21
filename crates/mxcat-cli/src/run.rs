@@ -934,6 +934,9 @@ async fn call_with_unlock(
                     Err(event) if event.code == "INTERRUPTED" => {
                         return Err(interrupted_ipc_error());
                     }
+                    Err(event) if event.code == totp::INVALID_REQUEST => {
+                        return Err(mxcat_runtime::IpcError::invalid_request(event.message));
+                    }
                     Err(_) => return Err(error),
                 };
             call_or_interrupt(client, IpcRequest::Unlock { passphrase }, cancel).await?;
@@ -1629,10 +1632,7 @@ async fn run_login(
     let passphrase =
         match prompt_passphrase_signal("Matrix profile store passphrase: ", cancel).await {
             Ok(passphrase) => passphrase,
-            Err(event) if event.code == "INTERRUPTED" => {
-                return write_stderr_error(output, &event);
-            }
-            Err(_) => None,
+            Err(event) => return write_stderr_error(output, &event),
         };
     let request = IpcRequest::Login {
         user,

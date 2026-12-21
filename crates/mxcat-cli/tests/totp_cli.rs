@@ -1729,6 +1729,8 @@ mod feature_on {
 
     struct AdminState {
         list_calls: usize,
+        unlock_calls: usize,
+        lock_init: bool,
         init_calls: usize,
         init_cancels: Vec<(String, String)>,
         init_confirms: Vec<String>,
@@ -1765,6 +1767,8 @@ mod feature_on {
             .expect("socket mode");
         let state = Arc::new(Mutex::new(AdminState {
             list_calls: 0,
+            unlock_calls: 0,
+            lock_init: false,
             init_calls: 0,
             init_cancels: Vec::new(),
             init_confirms: Vec::new(),
@@ -1815,14 +1819,36 @@ mod feature_on {
                                 }
                             }
                             IpcRequest::TotpInit { name, .. } => {
-                                state.lock().unwrap().init_calls += 1;
+                                let mut guard = state.lock().unwrap();
+                                guard.init_calls += 1;
+                                if guard.lock_init {
+                                    IpcResponse::Error {
+                                        error: IpcError::new(
+                                            "STORE_LOCKED",
+                                            "profile store is locked",
+                                            mxcat_core::ExitStatus::LoginOrTrustRequired,
+                                            false,
+                                        ),
+                                    }
+                                } else {
+                                    IpcResponse::Ok {
+                                        result: IpcResult::TotpEnrollmentStarted {
+                                            enrollment_id: "c".repeat(32),
+                                            nonce: "d".repeat(32),
+                                            name,
+                                            expires_in_ms: 300_000,
+                                            warning: None,
+                                        },
+                                    }
+                                }
+                            }
+                            IpcRequest::Unlock { .. } => {
+                                state.lock().unwrap().unlock_calls += 1;
                                 IpcResponse::Ok {
-                                    result: IpcResult::TotpEnrollmentStarted {
-                                        enrollment_id: "c".repeat(32),
-                                        nonce: "d".repeat(32),
-                                        name,
-                                        expires_in_ms: 300_000,
-                                        warning: None,
+                                    result: IpcResult::Unlocked {
+                                        user: None,
+                                        device: None,
+                                        homeserver: None,
                                     },
                                 }
                             }
@@ -2469,6 +2495,57 @@ mod feature_on {
         assert_eq!(guard.qr_calls, 0);
         assert!(guard.init_confirms.is_empty());
         assert!(guard.confirm_codes.is_empty());
+        drop(guard);
+        server.abort();
+    }
+
+    #[test]
+    fn overlong_passphrase_on_auto_unlock_reports_invalid_request() {
+        let env = TestEnv::new();
+        let rt = build_rt();
+        let (state, server) = spawn_admin_server(&rt, &env, "passphrase");
+        state.lock().unwrap().lock_init = true;
+        let mut session =
+            common::PtySession::spawn(&env, &["--json", "2fa", "init", "-n", "work"], &[]);
+        assert!(
+            session.wait_echo(false, std::time::Duration::from_secs(5)),
+            "auto-unlock passphrase prompt did not disable echo: {}",
+            session.output_text()
+        );
+        let mut overlong = "C".repeat(1025);
+        overlong.push_str("trailing-junk\n");
+        session.write_input(&overlong);
+        let status = session
+            .wait_exit(std::time::Duration::from_secs(10))
+            .expect("child did not exit")
+            .expect("exit code");
+        let pending = session.read_pending_input(std::time::Duration::from_millis(100));
+        assert!(
+            pending.is_empty(),
+            "overlong auto-unlock passphrase left queued tty bytes: {pending:?}"
+        );
+        let result = session.finish(std::time::Duration::from_secs(5));
+        assert_eq!(
+            status, 2,
+            "overlong auto-unlock passphrase must exit INVALID_REQUEST: {}",
+            result.output
+        );
+        assert!(
+            result.output.contains("INVALID_REQUEST") && result.output.contains("1024"),
+            "overlong auto-unlock passphrase output: {}",
+            result.output
+        );
+        assert!(
+            !result.output.contains("trailing-junk") && !result.output.contains("CCCC"),
+            "queued auto-unlock passphrase input was echoed or rendered: {}",
+            result.output
+        );
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.init_calls, 1);
+        assert_eq!(
+            guard.unlock_calls, 0,
+            "overlong passphrase must not be sent to Unlock"
+        );
         drop(guard);
         server.abort();
     }
