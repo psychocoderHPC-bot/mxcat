@@ -442,9 +442,19 @@ fn candidate_limits_and_ice_tracker_are_enforced() {
     wrong_gen.ice_generation = Some(IceGeneration::new(2));
     assert!(mismatch_tracker.accept(&wrong_gen).is_err());
 
-    let mut wrong_session = first_batch;
+    let mut wrong_session = first_batch.clone();
     wrong_session.session = Some(fresh_session_id().unwrap());
-    assert!(mismatch_tracker.accept(&wrong_session).is_err());
+    assert_eq!(
+        mismatch_tracker.accept(&wrong_session),
+        Err(mxcat_protocol::ProtocolError::FieldMismatch("session"))
+    );
+
+    let mut wrong_attempt = first_batch;
+    wrong_attempt.attempt = Some(fresh_attempt_id().unwrap());
+    assert_eq!(
+        mismatch_tracker.accept(&wrong_attempt),
+        Err(mxcat_protocol::ProtocolError::FieldMismatch("attempt"))
+    );
 }
 
 #[test]

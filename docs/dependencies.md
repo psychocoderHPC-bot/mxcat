@@ -160,7 +160,7 @@ The project is MPL-2.0. Cargo dependencies retain their original licenses and SP
 
 cargo-deny is configured with the repository `deny.toml`:
 
-- `advisories ok`: no RUSTSEC advisory was reported for the locked graph at review time. The `advisories.ignore` list is empty. The advisory database changes over time, so CI must rerun this gate on every change.
+- `advisories ok`: no unignored RUSTSEC advisory was reported for the locked graph at review time. `yanked = "deny"` and `unmaintained = "all"` fail CI on yanked or unmaintained crates; `advisories.ignore` contains only reviewed unmaintained transitive exceptions with no safe upgrade (`RUSTSEC-2026-0370`, `RUSTSEC-2026-0371`, `RUSTSEC-2026-0372` for keyring/zbus 5.19, and `RUSTSEC-2026-0543` for chrono via matrix-sdk/oauth2). The advisory database changes over time, so CI must rerun this gate on every change.
 - `bans ok`: no banned crates; `multiple-versions` is set to `warn` and `wildcards` to `allow`. Duplicate-version warnings appear mainly from the older crypto and procedural-macro stack pulled by `webrtc`/`rtc` 0.21.4 alongside the newer stack used by `matrix-sdk` 0.21.0. The lockfile contains multiple versions of several crate names when all cross-platform and optional entries are counted. These warnings do not fail the policy.
 - `licenses ok`: results are described above, including possible `license-not-encountered` warnings for unused allow-list entries.
 - `sources ok`: `unknown-registry` and `unknown-git` are denied; only `https://github.com/rust-lang/crates.io-index` is allowed and `allow-git` is empty. All third-party packages are crates.io registry packages.

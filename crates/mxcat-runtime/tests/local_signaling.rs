@@ -1359,6 +1359,20 @@ async fn local_mdns_policy_error_and_stored_matrix_policy_rejection() {
         .await
         .expect_err("reserved TOTP method is unsupported");
     assert_eq!(error.code, "AUTH_UNSUPPORTED");
+    let recovery = error.recovery.as_deref().unwrap_or_default();
+    assert!(
+        recovery.contains("local-mtls-v1"),
+        "local TOTP IPC recovery must mention local-mtls-v1: {recovery}"
+    );
+
+    let mapped =
+        mxcat_runtime::EngineError::AuthUnsupported("local TOTP rejected".into()).to_ipc_error();
+    assert_eq!(mapped.code, "AUTH_UNSUPPORTED");
+    let mapped_recovery = mapped.recovery.as_deref().unwrap_or_default();
+    assert!(
+        mapped_recovery.contains("local-mtls-v1"),
+        "engine AuthUnsupported recovery must mention local-mtls-v1: {mapped_recovery}"
+    );
 
     daemon.shutdown().await;
 }

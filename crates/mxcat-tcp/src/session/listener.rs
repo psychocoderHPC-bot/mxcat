@@ -348,7 +348,8 @@ async fn run_listener_stream(
     id: u64,
 ) -> Result<(), SessionError> {
     let deadline = Instant::now() + rt.config.open_deadline;
-    let first = match recv_handshake(&mut channel, deadline, &rt.cancel).await {
+    let first = match recv_handshake(&mut channel, deadline, &rt.cancel, rt.expiry.as_deref()).await
+    {
         Ok(Some(frame)) => frame,
         Ok(None) => {
             let _ = channel.close().await;
@@ -362,6 +363,12 @@ async fn run_listener_stream(
         Err(HandshakeError::Cancelled) => {
             let _ = channel.close().await;
             return Err(SessionError::Cancelled);
+        }
+        Err(HandshakeError::Expired) => {
+            send_open_err(&channel, CloseCode::Refused, rt.config.open_deadline).await;
+            let _ = channel.close().await;
+            rt.stop.request(SessionStopReason::SessionLost);
+            return Err(SessionError::Unauthorized);
         }
         Err(HandshakeError::Transport(error)) => {
             let _ = channel.close().await;
@@ -447,7 +454,15 @@ async fn run_listener_stream(
             };
             ok_frame.validate(&rt.limits)?;
             let reply_deadline = Instant::now() + rt.config.open_deadline;
-            match send_handshake(&channel, ok_frame, reply_deadline, &rt.cancel).await {
+            match send_handshake(
+                &channel,
+                ok_frame,
+                reply_deadline,
+                &rt.cancel,
+                rt.expiry.as_deref(),
+            )
+            .await
+            {
                 Ok(()) => {}
                 Err(HandshakeError::Timeout) => {
                     let _ = channel.close().await;
@@ -456,6 +471,11 @@ async fn run_listener_stream(
                 Err(HandshakeError::Cancelled) => {
                     let _ = channel.close().await;
                     return Err(SessionError::Cancelled);
+                }
+                Err(HandshakeError::Expired) => {
+                    let _ = channel.close().await;
+                    rt.stop.request(SessionStopReason::SessionLost);
+                    return Err(SessionError::Unauthorized);
                 }
                 Err(HandshakeError::Transport(error)) => {
                     let _ = channel.close().await;
