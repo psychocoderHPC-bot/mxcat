@@ -248,7 +248,7 @@ fn local_connect(
         allow_from: Vec::new(),
         device: None,
         wait_ms: 0,
-        discovery_timeout_ms: 1_000,
+        discovery_timeout_ms: 10_000,
         ice: host_only(),
         signaling,
         authorization_method: None,
