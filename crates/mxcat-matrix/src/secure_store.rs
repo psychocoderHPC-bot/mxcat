@@ -400,7 +400,7 @@ impl<K: KeyProvider> SecureStore for EncryptedFileStore<K> {
                 .file_name()
                 .and_then(|name| name.to_str())
                 .ok_or(StoreError::InvalidName)?;
-            let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+            let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK;
             let fd = match openat(&root_file, entry_name, flags, Mode::empty()) {
                 Ok(fd) => fd,
                 Err(Errno::ENOENT) => return Ok(None),
@@ -417,7 +417,9 @@ impl<K: KeyProvider> SecureStore for EncryptedFileStore<K> {
         }
         #[cfg(not(unix))]
         {
-            check_ancestors_no_symlink(&self.root)?;
+            if !validate_non_unix_root(&self.root)? {
+                return Ok(None);
+            }
             let meta = match fs::symlink_metadata(&path) {
                 Ok(meta) => meta,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -476,18 +478,61 @@ impl<K: KeyProvider> SecureStore for EncryptedFileStore<K> {
             let file = File::from(fd);
             let meta = file.metadata()?;
             validate_private_file(&path, &meta)?;
-            drop(file);
-            match unlinkat(&root_file, entry_name, UnlinkatFlags::NoRemoveDir) {
+            use nix::fcntl::{AtFlags, renameat};
+            use nix::sys::stat::fstatat;
+            use std::os::unix::fs::MetadataExt;
+            let named = match fstatat(&root_file, entry_name, AtFlags::AT_SYMLINK_NOFOLLOW) {
+                Ok(stat) => stat,
+                Err(Errno::ENOENT) => {
+                    return Err(StoreError::Unavailable(
+                        "store entry disappeared before delete".into(),
+                    ));
+                }
+                Err(Errno::ELOOP) => return Err(StoreError::Symlink),
+                Err(errno) => return Err(StoreError::Io(errno.to_string())),
+            };
+            if named.st_dev as u64 != meta.dev() || named.st_ino as u64 != meta.ino() {
+                return Err(StoreError::Unavailable(
+                    "store entry changed before delete".into(),
+                ));
+            }
+            #[cfg(test)]
+            test_hooks::before_delete_unlink(&path)?;
+            // Atomically isolate the directory entry, then prove the captured
+            // entry is the validated descriptor before unlinking it.
+            let tombstone = unique_temp_name(".delete")?;
+            match renameat(&root_file, entry_name, &root_file, tombstone.as_str()) {
                 Ok(()) => {}
-                Err(Errno::ENOENT) => return Ok(()),
+                Err(Errno::ENOENT) => {
+                    return Err(StoreError::Unavailable(
+                        "store entry disappeared during delete".into(),
+                    ));
+                }
                 Err(errno) => return Err(StoreError::Io(errno.to_string())),
             }
+            let captured =
+                match fstatat(&root_file, tombstone.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW) {
+                    Ok(stat) => stat,
+                    Err(errno) => return Err(StoreError::Io(errno.to_string())),
+                };
+            if captured.st_dev as u64 != meta.dev() || captured.st_ino as u64 != meta.ino() {
+                return Err(StoreError::Unavailable(
+                    "store entry changed during delete".into(),
+                ));
+            }
+            match unlinkat(&root_file, tombstone.as_str(), UnlinkatFlags::NoRemoveDir) {
+                Ok(()) => {}
+                Err(errno) => return Err(StoreError::Io(errno.to_string())),
+            }
+            drop(file);
             sync_dir_handle(&root_file)?;
             return Ok(());
         }
         #[cfg(not(unix))]
         {
-            check_ancestors_no_symlink(&self.root)?;
+            if !validate_non_unix_root(&self.root)? {
+                return Ok(());
+            }
             match fs::symlink_metadata(&path) {
                 Ok(meta) => {
                     if meta.file_type().is_symlink() {
@@ -504,43 +549,83 @@ impl<K: KeyProvider> SecureStore for EncryptedFileStore<K> {
     }
 }
 
-/// Opens the store root without following a final symlink and rejects any
-/// symlinked ancestor before every entry operation.
-fn open_private_root_dir(root: &Path) -> Result<Option<File>, StoreError> {
+#[cfg(not(unix))]
+fn validate_non_unix_root(root: &Path) -> Result<bool, StoreError> {
     check_ancestors_no_symlink(root)?;
-    #[cfg(unix)]
-    {
-        use nix::errno::Errno;
-        use nix::fcntl::{OFlag, open};
-        use nix::sys::stat::Mode;
+    match fs::symlink_metadata(root) {
+        Ok(meta) => {
+            validate_private_directory_meta(&meta)?;
+            Ok(true)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
 
-        let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
-        let fd = match open(root, flags, Mode::empty()) {
-            Ok(fd) => fd,
-            Err(Errno::ENOENT) => return Ok(None),
-            Err(Errno::ELOOP) => return Err(StoreError::Symlink),
-            Err(Errno::ENOTDIR) => {
+/// Opens the store root by walking each path component with
+/// `O_DIRECTORY|O_NOFOLLOW`, so neither a symlinked root nor a swapped
+/// ancestor can redirect entry operations.
+#[cfg(unix)]
+fn open_private_root_dir(root: &Path) -> Result<Option<File>, StoreError> {
+    use std::path::Component;
+
+    use nix::errno::Errno;
+    use nix::fcntl::{OFlag, open, openat};
+    use nix::sys::stat::Mode;
+
+    let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let start = if root.is_absolute() {
+        Path::new("/")
+    } else {
+        Path::new(".")
+    };
+    let fd = open(start, flags, Mode::empty()).map_err(|errno| match errno {
+        Errno::ELOOP => StoreError::Symlink,
+        Errno::ENOTDIR => StoreError::Unavailable("store root is not a directory".into()),
+        _ => StoreError::Io(errno.to_string()),
+    })?;
+    let mut current = File::from(fd);
+    for component in root.components() {
+        match component {
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => {
                 return Err(StoreError::Unavailable(
-                    "store root is not a directory".into(),
+                    "store root must not contain parent traversal".into(),
                 ));
             }
-            Err(errno) => return Err(StoreError::Io(errno.to_string())),
-        };
-        let file = File::from(fd);
-        validate_private_directory_meta(&file.metadata()?)?;
-        Ok(Some(file))
-    }
-    #[cfg(not(unix))]
-    {
-        match fs::symlink_metadata(root) {
-            Ok(meta) => {
-                validate_private_directory_meta(&meta)?;
-                Ok(Some(File::open(root)?))
+            Component::Normal(name) => {
+                let next = match openat(&current, name, flags, Mode::empty()) {
+                    Ok(fd) => File::from(fd),
+                    Err(Errno::ENOENT) => return Ok(None),
+                    Err(Errno::ELOOP) => return Err(StoreError::Symlink),
+                    Err(Errno::ENOTDIR) => {
+                        use nix::fcntl::AtFlags;
+                        use nix::sys::stat::{SFlag, fstatat};
+                        let is_symlink = fstatat(&current, name, AtFlags::AT_SYMLINK_NOFOLLOW)
+                            .ok()
+                            .is_some_and(|stat| {
+                                SFlag::from_bits_truncate(stat.st_mode).contains(SFlag::S_IFLNK)
+                            });
+                        if is_symlink {
+                            return Err(StoreError::Symlink);
+                        }
+                        return Err(StoreError::Unavailable(
+                            "store ancestor is not a directory".into(),
+                        ));
+                    }
+                    Err(errno) => return Err(StoreError::Io(errno.to_string())),
+                };
+                current = next;
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(err.into()),
+            Component::Prefix(_) => {
+                return Err(StoreError::Unavailable(
+                    "store root has an unsupported prefix".into(),
+                ));
+            }
         }
     }
+    validate_private_directory_meta(&current.metadata()?)?;
+    Ok(Some(current))
 }
 
 fn current_uid() -> Option<u32> {
@@ -922,11 +1007,27 @@ fn atomic_private_write(root: &Path, target: &Path, bytes: &[u8]) -> Result<(), 
 
 #[cfg(test)]
 pub(crate) mod test_hooks {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
+    use std::path::{Path, PathBuf};
 
     thread_local! {
         static FAIL_DIR_SYNCS: Cell<usize> = const { Cell::new(0) };
         static DIR_SYNC_CALLS: Cell<usize> = const { Cell::new(0) };
+        static BEFORE_DELETE_SWAP: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn swap_entry_before_delete_unlink(replacement: PathBuf) {
+        BEFORE_DELETE_SWAP.with(|slot| *slot.borrow_mut() = Some(replacement));
+    }
+
+    pub(crate) fn before_delete_unlink(entry: &Path) -> Result<(), super::StoreError> {
+        let replacement = BEFORE_DELETE_SWAP.with(|slot| slot.borrow_mut().take());
+        if let Some(replacement) = replacement {
+            let moved = entry.with_extension("moved-by-test");
+            std::fs::rename(entry, &moved).map_err(super::StoreError::from)?;
+            std::fs::rename(&replacement, entry).map_err(super::StoreError::from)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn fail_next_dir_syncs(count: usize) {
@@ -1187,6 +1288,78 @@ mod tests {
             "rejected delete must not touch the symlink target"
         );
         let _ = fs::remove_file(&real_parent);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn store_load_and_delete_reject_fifo_without_blocking() {
+        use nix::sys::stat::Mode;
+        use nix::unistd::mkfifo;
+        let base = std::env::temp_dir().join(format!(
+            "mxcat-store-fifo-safety-{}-{}",
+            std::process::id(),
+            hex::encode(random_bytes::<4>().unwrap())
+        ));
+        ensure_private_directory(&base).unwrap();
+        let root = base.join("store");
+        let provider = PassphraseKeyProvider::with_iterations("p", 1000).unwrap();
+        let store = EncryptedFileStore::open(&root, provider).unwrap();
+        mkfifo(&root.join("credentials.enc"), Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+        assert_eq!(
+            store.load("credentials"),
+            Err(StoreError::Unavailable(
+                "entry is not a regular file".into()
+            ))
+        );
+        assert_eq!(
+            store.delete("credentials"),
+            Err(StoreError::Unavailable(
+                "entry is not a regular file".into()
+            ))
+        );
+        assert!(root.join("credentials.enc").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn store_delete_fails_closed_when_entry_is_swapped_after_identity_check() {
+        let base = std::env::temp_dir().join(format!(
+            "mxcat-store-delete-race-{}-{}",
+            std::process::id(),
+            hex::encode(random_bytes::<4>().unwrap())
+        ));
+        ensure_private_directory(&base).unwrap();
+        let root = base.join("store");
+        let provider = PassphraseKeyProvider::with_iterations("p", 1000).unwrap();
+        let store = EncryptedFileStore::open(&root, provider).unwrap();
+        store.save("credentials", b"original").unwrap();
+        let original = fs::read(root.join("credentials.enc")).unwrap();
+        let replacement = base.join("replacement");
+        fs::write(&replacement, b"replacement").unwrap();
+        test_hooks::swap_entry_before_delete_unlink(replacement);
+        assert_eq!(
+            store.delete("credentials"),
+            Err(StoreError::Unavailable(
+                "store entry changed during delete".into()
+            ))
+        );
+        assert_eq!(
+            fs::read(root.join("credentials.moved-by-test")).unwrap(),
+            original,
+            "validated descriptor must still refer to the original entry"
+        );
+        let captured: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(".delete-"))
+            })
+            .collect();
+        assert_eq!(captured.len(), 1, "unchecked replacement must be retained");
+        assert_eq!(fs::read(&captured[0]).unwrap(), b"replacement");
+        assert!(!root.join("credentials.enc").exists());
         let _ = fs::remove_dir_all(&base);
     }
 
