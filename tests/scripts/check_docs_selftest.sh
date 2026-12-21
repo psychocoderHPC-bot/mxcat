@@ -149,7 +149,7 @@ expect_invalid_verb() {
   {
     printf '%s\n' '<!--'
     printf '%s\n' 'SPDX-FileCopyrightText: 2026 mxcat contributors'
-    printf '%s\n' 'SPDX-License-Identifier: MPL-2.0'
+    printf '%s: MPL-2.0\n' 'SPDX-License-Identifier'
     printf '%s\n' '-->'
     printf '%s\n' ''
     printf '%s\n' '# Verb self-test'
