@@ -189,6 +189,8 @@ jobs:
         run: bash scripts/check-docs.sh
       - name: Run check-docs self-test
         run: bash tests/scripts/check_docs_selftest.sh
+      - name: Run bench-loopback self-test
+        run: bash tests/scripts/bench_loopback_selftest.sh
       - name: Check Markdown links with lychee
         run: |
           curl -fsSL -o "$RUNNER_TEMP/lychee.tar.gz" \
@@ -365,6 +367,8 @@ jobs:
           sudo install -m 0755 "$RUNNER_TEMP/cargo-deny-0.22.3-x86_64-unknown-linux-musl/cargo-deny" /usr/local/bin/cargo-deny
       - name: Assert deny targets cover every CI cross target
         run: python3 scripts/check-deny-targets.py
+      - name: Run check-deny-targets self-test
+        run: python3 tests/scripts/check_deny_targets_selftest.py
       - name: Check advisories, licenses, bans and sources
         run: cargo deny check
       - name: Check fuzz harness dependency policy

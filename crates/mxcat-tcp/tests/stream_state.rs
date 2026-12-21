@@ -272,11 +272,17 @@ fn tiny_flow_windows_clamp_nonzero_watermarks_and_never_stick_paused_empty() {
 #[test]
 fn flow_window_reserve_and_release_bounds() {
     let mut flow = FlowWindow::new(2048);
+    assert_eq!(flow.advertised_remaining(), 2048);
     assert_eq!(flow.pending_reserved(), 2048);
+
     flow.reserve(10).unwrap();
+    assert_eq!(flow.advertised_remaining(), 2058);
     assert_eq!(flow.pending_reserved(), 2058);
+
     flow.release(58).unwrap();
+    assert_eq!(flow.advertised_remaining(), 2000);
     assert_eq!(flow.pending_reserved(), 2000);
+
     assert_eq!(
         flow.release(2001),
         Err(StreamStateError::ReservedUnderflow {
@@ -284,7 +290,85 @@ fn flow_window_reserve_and_release_bounds() {
             requested: 2001,
         })
     );
+    assert_eq!(flow.advertised_remaining(), 2000);
     assert_eq!(flow.pending_reserved(), 2000);
+
+    flow.accept_data(2000).unwrap();
+    assert_eq!(flow.advertised_remaining(), 0);
+    assert_eq!(flow.pending_reserved(), 0);
+    assert_eq!(flow.queued_bytes(), 2000);
+    assert_eq!(
+        flow.accept_data(1),
+        Err(StreamStateError::WindowExceeded {
+            requested: 1,
+            remaining: 0,
+        })
+    );
+    assert_eq!(
+        flow.release(1),
+        Err(StreamStateError::ReservedUnderflow {
+            reserved: 0,
+            requested: 1,
+        })
+    );
+}
+
+#[test]
+fn flow_window_reserve_extends_advertised_credit_until_withdrawn() {
+    let mut flow = FlowWindow::new(2048);
+
+    flow.reserve(1024).unwrap();
+    assert_eq!(flow.advertised_remaining(), 3072);
+    assert_eq!(flow.pending_reserved(), 3072);
+    flow.accept_data(3072).unwrap();
+    assert_eq!(flow.advertised_remaining(), 0);
+    assert_eq!(flow.pending_reserved(), 0);
+    assert_eq!(flow.queued_bytes(), 3072);
+    assert_eq!(flow.received_bytes(), 3072);
+
+    assert_eq!(flow.acknowledge_tcp_write(1024).unwrap(), 1024);
+    assert_eq!(flow.advertised_remaining(), 1024);
+    assert_eq!(flow.pending_reserved(), 1024);
+
+    flow.release(1024).unwrap();
+    assert_eq!(flow.advertised_remaining(), 0);
+    assert_eq!(flow.pending_reserved(), 0);
+    assert_eq!(
+        flow.accept_data(1),
+        Err(StreamStateError::WindowExceeded {
+            requested: 1,
+            remaining: 0,
+        })
+    );
+
+    flow.reserve(4).unwrap();
+    assert_eq!(flow.advertised_remaining(), 4);
+    assert_eq!(flow.pending_reserved(), 4);
+    flow.accept_data(4).unwrap();
+    assert_eq!(flow.advertised_remaining(), 0);
+    assert_eq!(flow.pending_reserved(), 0);
+    assert_eq!(flow.queued_bytes(), 2048 + 4);
+}
+
+#[test]
+fn flow_window_reserve_rejects_overflow_without_mutation() {
+    let mut flow = FlowWindow::new(1024);
+
+    let too_much = u32::MAX as usize - 1024 + 1;
+    assert_eq!(
+        flow.reserve(too_much),
+        Err(StreamStateError::WindowOverflow)
+    );
+    assert_eq!(flow.advertised_remaining(), 1024);
+    assert_eq!(flow.pending_reserved(), 1024);
+
+    flow.reserve(u32::MAX as usize - 1024).unwrap();
+    assert_eq!(flow.advertised_remaining(), u32::MAX);
+    assert_eq!(flow.pending_reserved(), u32::MAX as usize);
+
+    assert_eq!(flow.reserve(1), Err(StreamStateError::WindowOverflow));
+    assert_eq!(flow.advertised_remaining(), u32::MAX);
+    assert_eq!(flow.pending_reserved(), u32::MAX as usize);
 }
 
 #[test]
@@ -352,6 +436,79 @@ fn queue_budget_control_reserve_is_protected() {
         QueueBudget::with_control_reserve(QueueScope::Session, 100, 101),
         Err(StreamStateError::InvalidControlReserve)
     );
+}
+
+#[test]
+fn queue_budget_control_beyond_reserve_borrows_data_capacity() {
+    let mut session = QueueBudget::with_control_reserve(QueueScope::Session, 1000, 300).unwrap();
+    session.try_reserve_control(700).unwrap();
+    assert_eq!(session.control_used(), 700);
+    assert_eq!(session.data_limit(), 700);
+    assert_eq!(session.available(), 300);
+
+    session.try_reserve(200).unwrap();
+    assert_eq!(session.used(), 200);
+    assert_eq!(session.available(), 100);
+
+    let error = session.try_reserve(101).unwrap_err();
+    assert_eq!(error.scope(), QueueScope::Session);
+    assert_eq!(error.limit(), 1000);
+    assert_eq!(error.data_limit(), 700);
+    assert_eq!(error.used(), 200);
+    assert_eq!(error.control_used(), 700);
+    assert_eq!(error.requested(), 101);
+    let diagnostic = error.to_string();
+    assert!(diagnostic.contains("limit 1000"));
+    assert!(diagnostic.contains("data limit 700"));
+    assert!(diagnostic.contains("used 200"));
+    assert!(diagnostic.contains("control used 700"));
+    assert!(diagnostic.contains("requested 101"));
+
+    session.try_reserve(100).unwrap();
+    assert_eq!(session.used(), 300);
+    assert_eq!(session.available(), 0);
+    assert_eq!(session.try_reserve(1).unwrap_err().used(), 300);
+}
+
+#[test]
+fn queue_budget_control_failure_reports_data_and_control_usage() {
+    let mut session = QueueBudget::with_control_reserve(QueueScope::Session, 1000, 300).unwrap();
+    session.try_reserve(500).unwrap();
+    session.try_reserve_control(300).unwrap();
+    assert_eq!(session.available(), 200);
+
+    let error = session.try_reserve_control(201).unwrap_err();
+    assert_eq!(error.scope(), QueueScope::Session);
+    assert_eq!(error.limit(), 1000);
+    assert_eq!(error.data_limit(), 700);
+    assert_eq!(error.used(), 500);
+    assert_eq!(error.control_used(), 300);
+    assert_eq!(error.requested(), 201);
+    let diagnostic = error.to_string();
+    assert!(diagnostic.contains("limit 1000"));
+    assert!(diagnostic.contains("data limit 700"));
+    assert!(diagnostic.contains("used 500"));
+    assert!(diagnostic.contains("control used 300"));
+    assert!(diagnostic.contains("requested 201"));
+    assert_eq!(session.control_used(), 300);
+
+    session.try_reserve_control(200).unwrap();
+    assert_eq!(session.control_used(), 500);
+    assert_eq!(session.available(), 0);
+
+    let control_error = session.try_reserve_control(1).unwrap_err();
+    assert_eq!(control_error.used(), 500);
+    assert_eq!(control_error.control_used(), 500);
+    let data_error = session.try_reserve(1).unwrap_err();
+    assert_eq!(data_error.used(), 500);
+    assert_eq!(data_error.control_used(), 500);
+
+    let overflow = session.try_reserve_control(usize::MAX).unwrap_err();
+    assert_eq!(overflow.limit(), 1000);
+    assert_eq!(overflow.data_limit(), 700);
+    assert_eq!(overflow.used(), 500);
+    assert_eq!(overflow.control_used(), 500);
+    assert_eq!(overflow.requested(), usize::MAX);
 }
 
 #[test]
