@@ -2669,6 +2669,158 @@ mod tests {
         }
     }
 
+    struct EmptyTestStore;
+
+    impl StateStore for EmptyTestStore {
+        fn load_credentials(&self) -> Result<Option<crate::store::StoredCredentials>, StoreError> {
+            Ok(None)
+        }
+
+        fn save_credentials(
+            &self,
+            _credentials: &crate::store::StoredCredentials,
+        ) -> Result<(), StoreError> {
+            Ok(())
+        }
+
+        fn delete_credentials(&self) -> Result<(), StoreError> {
+            Ok(())
+        }
+
+        fn load_approvals(&self) -> Result<crate::store::ApprovalState, StoreError> {
+            Ok(crate::store::ApprovalState::empty())
+        }
+
+        fn save_approvals(
+            &self,
+            _approvals: &crate::store::ApprovalState,
+        ) -> Result<(), StoreError> {
+            Ok(())
+        }
+
+        fn load_service_policies(&self) -> Result<crate::store::ServicePolicyState, StoreError> {
+            Ok(crate::store::ServicePolicyState::empty())
+        }
+
+        fn save_service_policy(
+            &self,
+            _record: &crate::store::ServicePolicyRecord,
+        ) -> Result<(), StoreError> {
+            Ok(())
+        }
+    }
+
+    struct StopTestEngine;
+
+    impl EngineHandler for StopTestEngine {
+        fn handle_command<'a>(
+            &'a self,
+            _ctx: &'a EngineContext,
+            _command: EngineCommand,
+        ) -> EngineFuture<'a, Result<IpcResult, IpcError>> {
+            Box::pin(async { Err(IpcError::invalid_request("unused")) })
+        }
+
+        fn start_job<'a>(
+            &'a self,
+            _ctx: &'a EngineContext,
+            _job: JobContext,
+            _spec: JobSpec,
+            _cancel: CancellationToken,
+            _events: JobEventSender,
+        ) -> EngineFuture<'a, Result<(), IpcError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn daemon_stop_waits_for_local_job_completion_receiver() {
+        let base = std::env::temp_dir().join(format!(
+            "mxcat-daemon-stop-completion-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let paths = crate::store::ProfilePaths {
+            profile: "test".to_owned(),
+            config_path: base.join("config.toml"),
+            state_root: base.join("state"),
+            profile_state_dir: base.join("state/test"),
+            runtime_base: base.join("runtime"),
+            runtime_root: base.join("runtime/mxcat"),
+            runtime_dir: base.join("runtime/mxcat/test"),
+            socket_path: base.join("runtime/mxcat/test/daemon.sock"),
+            lock_path: base.join("runtime/mxcat/test/daemon.lock"),
+        };
+        let engine: Arc<dyn EngineHandler> = Arc::new(StopTestEngine);
+        let store: Arc<dyn StateStore> = Arc::new(EmptyTestStore);
+        let state = Arc::new(DaemonState {
+            config: DaemonConfig::new(paths).expect("config"),
+            engine,
+            store,
+            registry: Arc::new(Mutex::new(JobRegistry::new())),
+            activity: Arc::new(IdleTimer::new(Duration::from_secs(60))),
+            connection_counter: AtomicU64::new(1),
+            active_connections: AtomicU64::new(0),
+            idle_gate: Mutex::new(()),
+            shutdown: Shutdown::new(),
+            bound_account: None,
+        });
+        let spec = LocalJobSpec::Listen(minimal_local_listen("foo"));
+        let (job_id, _cancel) = state
+            .registry()
+            .insert_local_job(
+                &spec,
+                JobNamespace::Direct,
+                7,
+                BTreeMap::new(),
+                LocalJobStatus::new(mxcat_core::SignalingMode::Direct),
+            )
+            .expect("insert local job");
+        let (completion_tx, completion_rx) = oneshot::channel();
+        state
+            .registry()
+            .set_local_completion(&job_id, completion_rx);
+        let completion = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let _ = completion_tx.send(());
+        });
+        let handler = DaemonHandler {
+            state: state.clone(),
+        };
+        let (event_tx, _event_rx) = mpsc::channel(4);
+        let ctx = ConnectionContext {
+            connection_id: 7,
+            peer_uid: state.config.expected_uid,
+            profile: "test".to_owned(),
+            events: EventSink::new(event_tx),
+            disconnect: CancellationToken::new(),
+        };
+        let frame = RequestFrame::new(
+            crate::ipc::RequestId::generate(),
+            IpcRequest::Stop {
+                selector: StopSelectorWire::Job {
+                    job: job_id.clone(),
+                },
+            },
+        );
+        let started = std::time::Instant::now();
+        let reply = handler.handle_request(&ctx, frame).await;
+        assert!(
+            started.elapsed() >= Duration::from_millis(70),
+            "Stop must wait for local job teardown completion"
+        );
+        assert!(completion.await.is_ok());
+        match reply.response {
+            IpcResponse::Ok {
+                result: IpcResult::Stopped { job },
+            } => assert_eq!(job, job_id),
+            other => panic!("unexpected stop response: {other:?}"),
+        }
+    }
+
     #[test]
     fn ready_event_redacts_owner_local_bind_for_observer_subscribers() {
         let mut registry = JobRegistry::new();

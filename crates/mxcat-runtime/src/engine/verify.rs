@@ -114,6 +114,26 @@ async fn send_update(
     }
 }
 
+/// Deliver the final terminal outcome even when the verification deadline has
+/// expired or cancellation was already requested. Uses a fresh bounded
+/// deadline so the actor always observes terminal verification state.
+async fn send_terminal_update(
+    tx: &mpsc::Sender<ActorMsg>,
+    clock: Arc<dyn SuspendAwareClock>,
+    message: ActorMsg,
+) {
+    let deadline = MonotonicInstant::after(clock.as_ref(), Duration::from_secs(2));
+    let send = tx.send(message);
+    tokio::pin!(send);
+    tokio::select! {
+        biased;
+        result = &mut send => {
+            let _ = result;
+        }
+        () = sleep_until_monotonic(clock, deadline) => {}
+    }
+}
+
 fn cancelled_failure(message: &str) -> VerificationFailure {
     VerificationFailure {
         kind: VerificationFailureKind::Cancelled,
@@ -302,28 +322,41 @@ pub(crate) async fn run_verification_driver(
                                         },
                                     )
                                     .await;
-                                    let _ = decision
-                                        .ack
-                                        .send(Ok(VerificationOutcome::Snapshot(snapshot.clone())));
                                     match send_result {
-                                        UpdateSend::Sent => {}
-                                        UpdateSend::Cancelled => {
-                                            cancel_backend(&backend, &verification_id).await;
-                                            break VerificationOutcome::Failed(cancelled_failure(
-                                                "verification cancelled by the local client",
+                                        UpdateSend::Sent => {
+                                            let _ = decision.ack.send(Ok(
+                                                VerificationOutcome::Snapshot(snapshot.clone()),
                                             ));
+                                        }
+                                        UpdateSend::Cancelled => {
+                                            let failure = cancelled_failure(
+                                                "verification cancelled by the local client",
+                                            );
+                                            cancel_backend(&backend, &verification_id).await;
+                                            let _ = decision
+                                                .ack
+                                                .send(Err(failure.clone().into_engine_error()));
+                                            break VerificationOutcome::Failed(failure);
                                         }
                                         UpdateSend::TimedOut => {
-                                            cancel_backend(&backend, &verification_id).await;
-                                            break VerificationOutcome::Failed(timeout_failure(
+                                            let failure = timeout_failure(
                                                 "verification timed out waiting for confirmation",
-                                            ));
+                                            );
+                                            cancel_backend(&backend, &verification_id).await;
+                                            let _ = decision
+                                                .ack
+                                                .send(Err(failure.clone().into_engine_error()));
+                                            break VerificationOutcome::Failed(failure);
                                         }
                                         UpdateSend::Closed => {
-                                            cancel_backend(&backend, &verification_id).await;
-                                            break VerificationOutcome::Failed(cancelled_failure(
+                                            let failure = cancelled_failure(
                                                 "verification task stopped",
-                                            ));
+                                            );
+                                            cancel_backend(&backend, &verification_id).await;
+                                            let _ = decision
+                                                .ack
+                                                .send(Err(failure.clone().into_engine_error()));
+                                            break VerificationOutcome::Failed(failure);
                                         }
                                     }
                                     if let Some(failure) = status_failure(&snapshot.status) {
@@ -477,11 +510,9 @@ pub(crate) async fn run_verification_driver(
     if let VerificationOutcome::Failed(failure) = &outcome {
         drain_decision(&mut decisions, failure.clone());
     }
-    let _ = send_update(
+    send_terminal_update(
         &tx,
-        &cancel,
         monotonic_clock.clone(),
-        deadline,
         ActorMsg::VerificationUpdate {
             connection_id,
             generation,
@@ -520,6 +551,34 @@ mod tests {
                 .expect_err("queued decision must fail");
             assert!(matches!(error, EngineError::VerificationCancelled(_)));
         }
+    }
+
+    #[tokio::test]
+    async fn send_terminal_update_waits_for_channel_capacity_after_original_deadline() {
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.send(ActorMsg::ConnectionClosed { connection_id: 0 })
+            .await
+            .unwrap();
+        let sender_tx = tx.clone();
+        let sender = tokio::spawn(async move {
+            send_terminal_update(
+                &sender_tx,
+                Arc::new(SystemSuspendClock),
+                ActorMsg::ConnectionClosed { connection_id: 1 },
+            )
+            .await;
+        });
+        let drain = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _first = rx.recv().await;
+            rx.recv().await
+        });
+        let received = drain.await.unwrap();
+        assert!(matches!(
+            received,
+            Some(ActorMsg::ConnectionClosed { connection_id: 1 })
+        ));
+        sender.await.unwrap();
     }
 
     #[tokio::test]

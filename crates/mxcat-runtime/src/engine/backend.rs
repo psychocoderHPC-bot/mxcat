@@ -2034,6 +2034,8 @@ mod production {
         #[cfg(test)]
         install_failure_cleanups: AtomicU64,
         #[cfg(test)]
+        discard_login_logouts: AtomicU64,
+        #[cfg(test)]
         install_refresh_gates: StdMutex<Vec<InstallRefreshGate>>,
     }
 
@@ -2073,6 +2075,8 @@ mod production {
                 fail_next_install: AtomicBool::new(false),
                 #[cfg(test)]
                 install_failure_cleanups: AtomicU64::new(0),
+                #[cfg(test)]
+                discard_login_logouts: AtomicU64::new(0),
                 #[cfg(test)]
                 install_refresh_gates: StdMutex::new(Vec::new()),
             }
@@ -2171,7 +2175,7 @@ mod production {
             }
         }
 
-        async fn discard_pending_login(pending: ProductionPendingLogin) {
+        async fn discard_pending_login(&self, pending: ProductionPendingLogin) {
             pending.cancel.cancel();
             let mut task = pending.task;
             if tokio::time::timeout(Duration::from_millis(500), &mut task)
@@ -2181,6 +2185,8 @@ mod production {
                 task.abort();
                 let _ = task.await;
             }
+            #[cfg(test)]
+            self.discard_login_logouts.fetch_add(1, Ordering::SeqCst);
             let _ = tokio::time::timeout(Duration::from_secs(2), pending.sdk.logout()).await;
         }
 
@@ -2193,7 +2199,7 @@ mod production {
                 active.cancel.cancel();
             }
             if let Some(pending) = pending {
-                Self::discard_pending_login(pending).await;
+                self.discard_pending_login(pending).await;
             }
         }
 
@@ -2564,7 +2570,7 @@ mod production {
                             cancel: active_cancel,
                         });
                         if let Some(old) = old {
-                            Self::discard_pending_login(old).await;
+                            self.discard_pending_login(old).await;
                         }
                         Ok(LoginStart {
                             state: "device_code_pending".to_owned(),
@@ -2645,7 +2651,7 @@ mod production {
                             cancel: active_cancel,
                         });
                         if let Some(old) = old {
-                            Self::discard_pending_login(old).await;
+                            self.discard_pending_login(old).await;
                         }
                         Ok(LoginStart {
                             state: "browser_pkce_pending".to_owned(),
@@ -2698,7 +2704,7 @@ mod production {
                 let old = guard.take();
                 drop(guard);
                 if let Some(old) = old {
-                    Self::discard_pending_login(old).await;
+                    self.discard_pending_login(old).await;
                 }
                 return Ok(LoginPollOutcome::Failed("login was cancelled".into()));
             }
@@ -2706,7 +2712,7 @@ mod production {
                 let old = guard.take();
                 drop(guard);
                 if let Some(old) = old {
-                    Self::discard_pending_login(old).await;
+                    self.discard_pending_login(old).await;
                 }
                 return Ok(LoginPollOutcome::ExpiredToken);
             }
@@ -2805,7 +2811,7 @@ mod production {
                     let pending = guard.take();
                     drop(guard);
                     if let Some(pending) = pending {
-                        Self::discard_pending_login(pending).await;
+                        self.discard_pending_login(pending).await;
                     }
                     Ok(match err {
                         SdkError::LoginDenied => LoginPollOutcome::AccessDenied,
@@ -2826,7 +2832,7 @@ mod production {
                         let old = guard.take();
                         drop(guard);
                         if let Some(old) = old {
-                            Self::discard_pending_login(old).await;
+                            self.discard_pending_login(old).await;
                         }
                         return Ok(LoginPollOutcome::Failed("login was cancelled".into()));
                     }
@@ -2836,7 +2842,7 @@ mod production {
                     let pending = guard.take();
                     drop(guard);
                     if let Some(pending) = pending {
-                        Self::discard_pending_login(pending).await;
+                        self.discard_pending_login(pending).await;
                     }
                     Ok(LoginPollOutcome::Failed(
                         "login task ended without a result".into(),
@@ -4425,6 +4431,53 @@ mod production {
             assert!(inner.pending_login.lock().await.is_none());
             assert!(inner.active_login_cancel.lock().await.is_none());
             assert!(inner.live_snapshot().is_none());
+            drop(inner);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[tokio::test]
+        async fn cancel_pending_login_discards_sdk_session() {
+            let base = std::env::temp_dir().join(format!(
+                "mxcat-runtime-discard-login-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let state_dir = base.join("profile");
+            let server = mxcat_matrix::identity::ServerName::parse("example.org").unwrap();
+            let config = SdkConfig::new(server, &state_dir, "passphrase")
+                .unwrap()
+                .with_homeserver_override("https://matrix.example.org")
+                .unwrap();
+            let sdk = Arc::new(
+                SdkMatrix::connect(&config)
+                    .await
+                    .expect("offline sdk connect"),
+            );
+            let cancel = CancellationToken::new();
+            let task_cancel = cancel.clone();
+            let task = tokio::spawn(async move {
+                task_cancel.cancelled().await;
+            });
+            let (_tx, rx) = oneshot::channel();
+            let inner = ProductionInner::new();
+            *inner.pending_login.lock().await = Some(ProductionPendingLogin {
+                sdk,
+                expected_user: UserId::parse("@alice:example.org").unwrap(),
+                expected_device: Some(MatrixDeviceId::parse("DEV").unwrap()),
+                device_name: None,
+                receiver: rx,
+                task,
+                cancel,
+                expires_at_ms: 10_000,
+                homeserver: "https://matrix.example.org".to_owned(),
+            });
+            inner.cancel_pending_login().await;
+            assert!(inner.pending_login.lock().await.is_none());
+            assert_eq!(inner.discard_login_logouts.load(Ordering::SeqCst), 1);
+            assert!(inner.active_login_cancel.lock().await.is_none());
             drop(inner);
             let _ = std::fs::remove_dir_all(&base);
         }

@@ -2170,6 +2170,7 @@ async fn revoke(
         let pending_before: Vec<PendingApproval> = if was_approver {
             auth.pending_requests
                 .values()
+                .chain(auth.requester_prompts.values())
                 .filter(|request| request.approver_device == device)
                 .cloned()
                 .collect()
@@ -2735,6 +2736,7 @@ async fn approver_remove(
         let pending_before: Vec<PendingApproval> = auth
             .pending_requests
             .values()
+            .chain(auth.requester_prompts.values())
             .filter(|request| request.approver_device == device)
             .cloned()
             .collect();

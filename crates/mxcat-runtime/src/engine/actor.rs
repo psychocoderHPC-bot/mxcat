@@ -9801,6 +9801,104 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn enrollment_challenge_requires_matching_outgoing_request_and_sender() {
+        let auth = Arc::new(Mutex::new(AuthState::new()));
+        let listener_key = mxcat_matrix::identity::DeviceKey::parse("curve-key-LISTENER").unwrap();
+        let listener_fp = listener_key.full_fingerprint();
+        {
+            let mut state = auth.lock().unwrap();
+            state.own_identity = Some(crate::OwnIdentity {
+                user_id: "@alice:example.org".to_owned(),
+                device_id: "WORK".to_owned(),
+                device_key: Some("curve-key-WORK".to_owned()),
+            });
+            state.boot_generation = 7;
+            state.approvals = ApprovalState {
+                schema_version: crate::store::APPROVALS_SCHEMA_VERSION,
+                approved_devices: vec![crate::store::ApprovedDevice {
+                    device_id: "LISTENER".into(),
+                    key_fingerprint: listener_fp.clone(),
+                    delegated_by: None,
+                    approved_at_ms: 1,
+                }],
+                approvers: Vec::new(),
+            };
+        }
+        let (tx, _rx) = mpsc::channel(8);
+        let mut actor = verification_test_actor(auth.clone(), tx);
+        let now = proto::now_ms();
+        let request_id = "0123456789abcdef0123456789abcdef";
+        let message = proto::enrollment_challenge(
+            "WORK",
+            request_id,
+            7,
+            "fedcba9876543210fedcba9876543210",
+            "WORK",
+            "curve-key-WORK",
+            "ADMIN",
+            "ABCD-EF01-2345-6789",
+            now,
+        )
+        .expect("challenge message");
+        let inbound = InboundEnrollment {
+            sender_device: "LISTENER".into(),
+            sender_key: "curve-key-LISTENER".into(),
+            sender_key_fingerprint: listener_fp,
+            verified: true,
+            message,
+        };
+        actor.handle_enrollment_challenge(inbound.clone(), "WORK", now);
+        assert!(
+            !auth
+                .lock()
+                .unwrap()
+                .requester_prompts
+                .contains_key(request_id)
+        );
+
+        auth.lock()
+            .unwrap()
+            .outgoing_requests
+            .insert("11111111111111111111111111111111".into(), "LISTENER".into());
+        actor.handle_enrollment_challenge(inbound.clone(), "WORK", now);
+        assert!(
+            !auth
+                .lock()
+                .unwrap()
+                .requester_prompts
+                .contains_key(request_id),
+            "challenge must match the exact outgoing request id"
+        );
+
+        auth.lock()
+            .unwrap()
+            .outgoing_requests
+            .insert(request_id.into(), "OTHER".into());
+        actor.handle_enrollment_challenge(inbound.clone(), "WORK", now);
+        assert!(
+            !auth
+                .lock()
+                .unwrap()
+                .requester_prompts
+                .contains_key(request_id),
+            "challenge sender must match the recorded target"
+        );
+
+        auth.lock()
+            .unwrap()
+            .outgoing_requests
+            .insert(request_id.into(), "LISTENER".into());
+        actor.handle_enrollment_challenge(inbound, "WORK", now);
+        assert!(
+            auth.lock()
+                .unwrap()
+                .requester_prompts
+                .contains_key(request_id),
+            "matching request id and sender must create the requester prompt"
+        );
+    }
+
+    #[tokio::test]
     async fn stale_verification_updates_are_ignored_and_terminal_failure_revokes() {
         use crate::engine::backend::VerificationFailure;
         let auth = Arc::new(Mutex::new(AuthState::new()));
