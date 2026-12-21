@@ -257,6 +257,74 @@ def main() -> int:
             "activated optional mxcat-totp pulls its default keyring closure",
         )
 
+        def runtime_target_conflicting_defaults(root: Path) -> None:
+            edit_manifest(
+                root, "mxcat-totp", "default = []", 'default = ["keyring"]'
+            )
+            edit_manifest(
+                root,
+                "mxcat-runtime",
+                'default = ["matrix-sdk", "webrtc-backend"]',
+                'default = ["matrix-sdk", "webrtc-backend", "totp-v1"]',
+            )
+            edit_manifest(
+                root,
+                "mxcat-runtime",
+                'mxcat-totp = { path = "../mxcat-totp", optional = true, features = ["keyring"] }',
+                'mxcat-totp = { path = "../mxcat-totp", optional = true, default-features = false }',
+            )
+
+        result = mutated_detect(
+            tmp, "runtime-target-conflicting-defaults", runtime_target_conflicting_defaults
+        )
+        check(
+            checks,
+            "conflicting_target_default_features_fail_closed",
+            not default_off_passes(result)
+            and result["mxcat_totp_keyring_default_on"] is True
+            and "mxcat-runtime" in result["mxcat_totp_keyring_default_on_crates"]
+            and "mxcat-totp/keyring"
+            in result["default_feature_closures"]["mxcat-runtime"],
+            "base default-enabled edge must keep optional dependency defaults despite target default-features=false",
+        )
+
+        def runtime_build_conflicting_defaults(root: Path) -> None:
+            edit_manifest(
+                root, "mxcat-totp", "default = []", 'default = ["keyring"]'
+            )
+            edit_manifest(
+                root,
+                "mxcat-runtime",
+                'mxcat-totp = { path = "../mxcat-totp", optional = true }',
+                'mxcat-totp = { path = "../mxcat-totp", optional = true, default-features = false }',
+            )
+            edit_manifest(
+                root,
+                "mxcat-runtime",
+                'mxcat-totp = { path = "../mxcat-totp", optional = true, features = ["keyring"] }',
+                'mxcat-totp = { path = "../mxcat-totp", optional = true, default-features = false }',
+            )
+            manifest = root / "crates" / "mxcat-runtime" / "Cargo.toml"
+            manifest.write_text(
+                manifest.read_text(encoding="utf-8")
+                + '\n[build-dependencies]\nmxcat-totp = { path = "../mxcat-totp" }\n',
+                encoding="utf-8",
+            )
+
+        result = mutated_detect(
+            tmp, "runtime-build-conflicting-defaults", runtime_build_conflicting_defaults
+        )
+        check(
+            checks,
+            "conflicting_build_default_features_fail_closed",
+            not default_off_passes(result)
+            and result["mxcat_totp_keyring_default_on"] is True
+            and "mxcat-runtime" in result["mxcat_totp_keyring_default_on_crates"]
+            and "mxcat-totp/keyring"
+            in result["default_feature_closures"]["mxcat-runtime"],
+            "normal/build duplicate declarations enable defaults when any active edge enables them",
+        )
+
         def totp_keyring(root: Path) -> None:
             edit_manifest(
                 root, "mxcat-totp", "default = []", 'default = ["keyring"]'

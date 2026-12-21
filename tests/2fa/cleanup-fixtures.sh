@@ -49,9 +49,17 @@ if [ -z "$target" ]; then
 fi
 
 trimmed_target="$target"
-while [ "$trimmed_target" != "/" ] && [ "${trimmed_target%/}" != "$trimmed_target" ]; do
-  trimmed_target="${trimmed_target%/}"
+while :; do
+  case "$trimmed_target" in
+    "/") break ;;
+    */.) trimmed_target="${trimmed_target%/.}" ;;
+    */) trimmed_target="${trimmed_target%/}" ;;
+    *) break ;;
+  esac
 done
+if [ -z "$trimmed_target" ]; then
+  trimmed_target="/"
+fi
 if [ -L "$trimmed_target" ]; then
   echo "cleanup-fixtures: refusing symlink target" >&2
   exit 2

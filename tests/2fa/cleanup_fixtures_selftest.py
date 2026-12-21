@@ -189,6 +189,7 @@ def main() -> int:
         (valid_link_target / ".mxcat-2fa-disposable-fixture").write_text(
             MARKER_TEXT, encoding="utf-8"
         )
+        (valid_link_target / "sentinel").write_text("keep\n", encoding="utf-8")
         target_link.symlink_to(valid_link_target)
         result = run_cleanup(SCRIPT, target_link)
         check(
@@ -197,15 +198,24 @@ def main() -> int:
             result.returncode != 0 and valid_link_target.is_dir(),
             "cleanup must refuse a symlink target",
         )
-        result = run_cleanup(SCRIPT, f"{target_link}/")
-        check(
-            checks,
-            "symlink_target_trailing_slash_refused",
-            result.returncode != 0
-            and target_link.is_symlink()
-            and valid_link_target.is_dir(),
-            "cleanup must refuse a symlink target even with a trailing slash",
-        )
+        for check_id, suffix in (
+            ("symlink_target_trailing_slash_refused", "/"),
+            ("symlink_target_trailing_dot_refused", "/."),
+            ("symlink_target_trailing_dot_slash_refused", "/./"),
+            ("symlink_target_trailing_dot_slash_dot_refused", "/./."),
+            ("symlink_target_double_slash_dot_refused", "//.//"),
+        ):
+            result = run_cleanup(SCRIPT, f"{target_link}{suffix}")
+            check(
+                checks,
+                check_id,
+                result.returncode != 0
+                and target_link.is_symlink()
+                and valid_link_target.is_dir()
+                and (valid_link_target / ".mxcat-2fa-disposable-fixture").is_file()
+                and (valid_link_target / "sentinel").is_file(),
+                "cleanup must refuse a symlink target despite trailing slash/dot variants without deleting its target",
+            )
 
     failed = [item for item in checks if item["status"] != "PASS"]
     report = {

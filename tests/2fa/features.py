@@ -106,8 +106,10 @@ def _dependency_specs(data: dict[str, Any]) -> dict[str, dict[str, Any]]:
                 }
             else:
                 current["optional"] = current["optional"] and entry_optional
+                # Cargo treats dependency declarations as separate edges; any
+                # active edge without default-features=false enables defaults.
                 current["default_features"] = (
-                    current["default_features"] and entry_default
+                    current["default_features"] or entry_default
                 )
                 for feature in entry_features:
                     if feature not in current["features"]:
