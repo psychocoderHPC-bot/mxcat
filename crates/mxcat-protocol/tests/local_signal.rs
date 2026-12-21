@@ -266,14 +266,25 @@ fn local_grant_accepts_only_local_method_and_matrix_rejects_it() {
         LocalAuthorizationMethod::CertificateV1,
         LocalAuthorizationMethod::LocalMtlsV1
     );
-    assert!(matches!(
+    assert_eq!(
         LocalAuthorizationMethod::parse("device-v1"),
-        Err(ProtocolError::UnsupportedAuthorizationMethod(_))
-    ));
-    assert!(matches!(
-        LocalAuthorizationMethod::parse("totp-v1"),
-        Err(ProtocolError::UnsupportedAuthorizationMethod(_))
-    ));
+        Err(ProtocolError::UnsupportedAuthorizationMethod(
+            "device-v1".to_owned()
+        ))
+    );
+    for reserved in mxcat_protocol::RESERVED_TOTP_IDENTIFIERS {
+        assert_eq!(
+            LocalAuthorizationMethod::parse(reserved),
+            Err(ProtocolError::ReservedTotp(reserved.to_owned())),
+            "{reserved}"
+        );
+    }
+    assert_eq!(
+        LocalAuthorizationMethod::parse("local-mtls-v2"),
+        Err(ProtocolError::UnsupportedAuthorizationMethod(
+            "local-mtls-v2".to_owned()
+        ))
+    );
     assert!(matches!(
         AuthorizationMethod::parse("local-mtls-v1"),
         Err(ProtocolError::UnsupportedAuthorizationMethod(_))
