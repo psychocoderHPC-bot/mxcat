@@ -10,6 +10,15 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// Maximum permits accepted by `tokio::sync::Semaphore`.
+///
+/// Configuration validation is compiled without the WebRTC backend, so the
+/// same bound is kept here and checked before every `Semaphore::new` call.
+#[cfg(feature = "webrtc-backend")]
+const SEMAPHORE_MAX_PERMITS: usize = tokio::sync::Semaphore::MAX_PERMITS;
+#[cfg(not(feature = "webrtc-backend"))]
+const SEMAPHORE_MAX_PERMITS: usize = usize::MAX >> 3;
+
 /// Default per-channel WebRTC send-buffer limit.
 pub const DEFAULT_SEND_BUFFER_LIMIT_BYTES: usize = 128 * 1024;
 /// Default outbound application-queue frame bound per channel.
@@ -203,6 +212,14 @@ impl ChannelConfig {
         if self.send_buffer_limit_bytes > u32::MAX as usize
             || self.outbound_queue_bytes > u32::MAX as usize
             || self.receive_queue_bytes > u32::MAX as usize
+        {
+            return Err(ConfigError::LimitTooLarge);
+        }
+        if self.outbound_queue_bytes > SEMAPHORE_MAX_PERMITS
+            || self.outbound_queue_frames > SEMAPHORE_MAX_PERMITS
+            || self.receive_queue_bytes > SEMAPHORE_MAX_PERMITS
+            || self.receive_queue_frames > SEMAPHORE_MAX_PERMITS
+            || self.max_frame_bytes > SEMAPHORE_MAX_PERMITS
         {
             return Err(ConfigError::LimitTooLarge);
         }
@@ -819,24 +836,33 @@ mod backend {
         }
 
         fn mark_remote_closed(&self, error: Option<ChannelError>) {
-            let first = !self.closed.swap(true, Ordering::AcqRel);
-            self.open.store(false, Ordering::Release);
-            self.cancel.cancel();
+            // Publish the terminal error under the same mutex before making
+            // closure or cancellation visible. A waiter that observes
+            // `closed` or `cancel` must read the specific error, never a stale
+            // `Closed`.
+            let first = {
+                let mut slot = self
+                    .terminal_error
+                    .lock()
+                    .expect("terminal error mutex poisoned");
+                if self.closed.load(Ordering::Acquire) {
+                    false
+                } else {
+                    if slot.is_none() {
+                        *slot = error.clone();
+                    }
+                    self.open.store(false, Ordering::Release);
+                    self.closed.store(true, Ordering::Release);
+                    true
+                }
+            };
             // A backend error observed while another shutdown already closed the
             // channel must not reclassify its terminal outcome (e.g. a graceful
             // or peer-loss close racing local data-channel teardown).
             if !first {
                 return;
             }
-            if let Some(err) = &error {
-                let mut slot = self
-                    .terminal_error
-                    .lock()
-                    .expect("terminal error mutex poisoned");
-                if slot.is_none() {
-                    *slot = Some(err.clone());
-                }
-            }
+            self.cancel.cancel();
             if let Some(err) = error {
                 self.inbound.abort(Some(err));
             } else {
@@ -850,16 +876,18 @@ mod backend {
         }
 
         fn begin_shutdown(&self, error: Option<ChannelError>) {
-            self.closed.store(true, Ordering::Release);
-            self.open.store(false, Ordering::Release);
-            if let Some(err) = &error {
+            {
                 let mut slot = self
                     .terminal_error
                     .lock()
                     .expect("terminal error mutex poisoned");
-                if slot.is_none() {
+                if let Some(err) = &error
+                    && slot.is_none()
+                {
                     *slot = Some(err.clone());
                 }
+                self.open.store(false, Ordering::Release);
+                self.closed.store(true, Ordering::Release);
             }
             self.cancel.cancel();
             self.inbound.abort(error);
@@ -1164,13 +1192,20 @@ mod backend {
 
     #[cfg(test)]
     mod tests {
-        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::{Arc, Mutex};
         use std::time::Duration;
 
         use bytes::BytesMut;
+        use tokio::sync::Semaphore;
+        use tokio::sync::mpsc::{self, UnboundedReceiver};
+        use tokio_util::sync::CancellationToken;
         use webrtc::data_channel::{DataChannelEvent, RTCDataChannelMessage};
 
-        use super::{Channel, ChannelConfig, ChannelError, ChannelKind, FakeDataChannel};
+        use super::{
+            Channel, ChannelConfig, ChannelError, ChannelHandle, ChannelInner, ChannelKind,
+            FakeDataChannel, InboundQueue, OutboundFrame, TaskSet,
+        };
 
         fn binary_message(data: &[u8]) -> DataChannelEvent {
             DataChannelEvent::OnMessage(RTCDataChannelMessage {
@@ -1192,6 +1227,169 @@ mod backend {
             tokio::time::timeout(Duration::from_secs(1), channel.recv())
                 .await
                 .expect("channel recv timeout")
+        }
+
+        fn test_inner(
+            config: ChannelConfig,
+        ) -> (Arc<ChannelInner>, UnboundedReceiver<OutboundFrame>) {
+            let (outbound_tx, outbound_rx) = mpsc::unbounded_channel();
+            let inbound = Arc::new(InboundQueue::new(
+                config.receive_queue_frames,
+                config.receive_queue_bytes,
+            ));
+            let kind = ChannelKind::Stream { id: 99 };
+            let inner = Arc::new(ChannelInner {
+                kind,
+                label: kind.label(),
+                dc: Mutex::new(None),
+                cancel: CancellationToken::new(),
+                closed: AtomicBool::new(false),
+                open: AtomicBool::new(false),
+                terminal_error: Mutex::new(None),
+                open_notify: tokio::sync::Notify::new(),
+                outbound_bytes: Arc::new(Semaphore::new(config.outbound_queue_bytes)),
+                outbound_frames: Arc::new(Semaphore::new(config.outbound_queue_frames)),
+                outbound_tx,
+                inbound,
+                config,
+                buffered_high_hints: AtomicU64::new(0),
+                buffered_low_hints: AtomicU64::new(0),
+            });
+            (inner, outbound_rx)
+        }
+
+        fn test_channel(inner: Arc<ChannelInner>) -> Channel {
+            Channel {
+                handle: Arc::new(ChannelHandle {
+                    inner,
+                    tasks: TaskSet::new(Vec::new()),
+                    lease: Mutex::new(None),
+                }),
+            }
+        }
+
+        #[test]
+        fn semaphore_limit_exceeding_config_is_rejected_before_construction() {
+            let over = Semaphore::MAX_PERMITS + 1;
+            let configs = [
+                ChannelConfig {
+                    outbound_queue_frames: over,
+                    ..ChannelConfig::default()
+                },
+                ChannelConfig {
+                    receive_queue_frames: over,
+                    ..ChannelConfig::default()
+                },
+                ChannelConfig {
+                    outbound_queue_bytes: over,
+                    ..ChannelConfig::default()
+                },
+                ChannelConfig {
+                    receive_queue_bytes: over,
+                    ..ChannelConfig::default()
+                },
+                ChannelConfig {
+                    max_frame_bytes: over,
+                    outbound_queue_bytes: over,
+                    receive_queue_bytes: over,
+                    credit: super::super::CreditConfig {
+                        initial_receive_credit: 1,
+                        max_receive_credit: 1,
+                    },
+                    ..ChannelConfig::default()
+                },
+            ];
+            for config in configs {
+                let fake = Arc::new(FakeDataChannel::new(Vec::new()));
+                let result = Channel::from_fake(ChannelKind::Control, fake, config);
+                assert!(
+                    matches!(result, Err(ChannelError::Protocol(_))),
+                    "over-limit config must be rejected before Semaphore::new: {:?}",
+                    result.err()
+                );
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn terminal_error_published_before_closed_and_cancel_visible() {
+            let (inner, _rx) = test_inner(ChannelConfig::default());
+            let guard = inner
+                .terminal_error
+                .lock()
+                .expect("terminal error mutex poisoned");
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let worker_inner = Arc::clone(&inner);
+            let worker_barrier = Arc::clone(&barrier);
+            let worker = std::thread::spawn(move || {
+                worker_barrier.wait();
+                worker_inner.fail(ChannelError::Backend("boom".to_owned()));
+            });
+            barrier.wait();
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(
+                !inner.closed.load(Ordering::Acquire),
+                "closed became visible while terminal error was unpublished"
+            );
+            assert!(
+                !inner.cancel.is_cancelled(),
+                "cancel became visible while terminal error was unpublished"
+            );
+            drop(guard);
+            worker.join().expect("fail thread panicked");
+            assert!(inner.cancel.is_cancelled());
+            assert_eq!(
+                inner.closed_error(),
+                ChannelError::Backend("boom".to_owned())
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn waiters_and_blocked_sender_observe_terminal_error() {
+            let config = ChannelConfig {
+                outbound_queue_bytes: 8,
+                outbound_queue_frames: 2,
+                max_frame_bytes: 8,
+                receive_queue_bytes: 16,
+                receive_queue_frames: 2,
+                credit: super::super::CreditConfig {
+                    initial_receive_credit: 8,
+                    max_receive_credit: 16,
+                },
+                ..ChannelConfig::default()
+            };
+            let (inner, _rx) = test_inner(config);
+            let channel = test_channel(Arc::clone(&inner));
+            channel.send([1u8; 8]).await.expect("first frame accepted");
+            let recv_waiter = {
+                let channel = channel.clone();
+                tokio::spawn(async move { channel.recv().await })
+            };
+            let open_waiter = {
+                let inner = Arc::clone(&inner);
+                tokio::spawn(async move { inner.wait_open_internal().await })
+            };
+            let send_waiter = {
+                let channel = channel.clone();
+                tokio::spawn(async move { channel.send([2u8; 8]).await })
+            };
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let error = ChannelError::Backend("terminal boom".to_owned());
+            inner.fail(error.clone());
+            let recv_result = tokio::time::timeout(Duration::from_secs(1), recv_waiter)
+                .await
+                .expect("recv waiter timeout")
+                .expect("recv waiter join");
+            assert_eq!(recv_result, Err(error.clone()));
+            let open_result = tokio::time::timeout(Duration::from_secs(1), open_waiter)
+                .await
+                .expect("open waiter timeout")
+                .expect("open waiter join");
+            assert_eq!(open_result, Err(error.clone()));
+            let send_result = tokio::time::timeout(Duration::from_secs(1), send_waiter)
+                .await
+                .expect("send waiter timeout")
+                .expect("send waiter join");
+            assert_eq!(send_result, Err(error));
         }
 
         #[tokio::test]
