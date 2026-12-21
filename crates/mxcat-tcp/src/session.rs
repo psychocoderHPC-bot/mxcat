@@ -106,11 +106,28 @@ impl SessionConfig {
                 self.stream.initial_receive_window
             )));
         }
-        if self.stream.stream_queue_limit < self.stream.initial_receive_window as usize {
+        let initial_window = self.stream.initial_receive_window as usize;
+        if self.stream.stream_queue_limit < initial_window {
             return Err(SessionError::InvalidConfig(format!(
                 "stream queue limit {} is smaller than the initial receive window {}",
                 self.stream.stream_queue_limit, self.stream.initial_receive_window
             )));
+        }
+        for (scope, limit) in [
+            ("session", self.stream.session_queue_limit),
+            ("daemon", self.stream.daemon_queue_limit),
+        ] {
+            let Some(data_limit) = limit.checked_sub(self.stream.control_reserve) else {
+                return Err(SessionError::InvalidConfig(format!(
+                    "{scope} queue limit {limit} is smaller than the control reserve {}",
+                    self.stream.control_reserve
+                )));
+            };
+            if data_limit < initial_window {
+                return Err(SessionError::InvalidConfig(format!(
+                    "{scope} queue limit {limit} provides {data_limit} bytes of data capacity, smaller than the initial receive window {initial_window}"
+                )));
+            }
         }
         if self.stream.max_streams_per_session == 0 {
             return Err(SessionError::InvalidConfig(
@@ -516,9 +533,11 @@ pub(crate) fn authorized_now(
     }
 }
 
+#[derive(Debug)]
 pub(crate) enum HandshakeError {
     Timeout,
     Cancelled,
+    Expired,
     Transport(TransportError),
 }
 
@@ -538,9 +557,13 @@ pub(crate) async fn send_handshake(
     frame: Frame,
     deadline: Instant,
     cancel: &CancellationToken,
+    expiry: Option<&dyn SessionExpiry>,
 ) -> Result<(), HandshakeError> {
+    if expiry_expired(expiry) {
+        return Err(HandshakeError::Expired);
+    }
     let remaining = remaining_before(deadline)?;
-    tokio::select! {
+    let result = tokio::select! {
         biased;
         () = cancel.cancelled() => Err(HandshakeError::Cancelled),
         result = tokio::time::timeout(remaining, channel.send(frame)) => match result {
@@ -548,16 +571,24 @@ pub(crate) async fn send_handshake(
             Ok(Err(error)) => Err(HandshakeError::Transport(error)),
             Err(_) => Err(HandshakeError::Timeout),
         },
+    };
+    if expiry_expired(expiry) {
+        return Err(HandshakeError::Expired);
     }
+    result
 }
 
 pub(crate) async fn recv_handshake(
     channel: &mut StreamChannel,
     deadline: Instant,
     cancel: &CancellationToken,
+    expiry: Option<&dyn SessionExpiry>,
 ) -> Result<Option<Frame>, HandshakeError> {
+    if expiry_expired(expiry) {
+        return Err(HandshakeError::Expired);
+    }
     let remaining = remaining_before(deadline)?;
-    tokio::select! {
+    let result = tokio::select! {
         biased;
         () = cancel.cancelled() => Err(HandshakeError::Cancelled),
         result = tokio::time::timeout(remaining, channel.recv()) => match result {
@@ -565,7 +596,11 @@ pub(crate) async fn recv_handshake(
             Ok(Err(error)) => Err(HandshakeError::Transport(error)),
             Err(_) => Err(HandshakeError::Timeout),
         },
+    };
+    if expiry_expired(expiry) {
+        return Err(HandshakeError::Expired);
     }
+    result
 }
 
 pub(crate) async fn send_control_best_effort(
@@ -588,7 +623,64 @@ impl From<StreamStateError> for SessionError {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use super::*;
+
+    struct ToggleExpiry {
+        expired: AtomicBool,
+    }
+
+    impl SessionExpiry for ToggleExpiry {
+        fn is_expired(&self) -> bool {
+            self.expired.load(Ordering::SeqCst)
+        }
+    }
+
+    #[tokio::test]
+    async fn handshake_guards_reject_expired_session_before_io() {
+        let expiry = ToggleExpiry {
+            expired: AtomicBool::new(true),
+        };
+        let (to_peer_tx, mut to_peer_rx) = tokio::sync::mpsc::channel(4);
+        let (from_peer_tx, from_peer_rx) = tokio::sync::mpsc::channel(4);
+        let mut channel = StreamChannel::new(
+            1,
+            crate::transport::stream_label(1),
+            to_peer_tx,
+            from_peer_rx,
+            CancellationToken::new(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let cancel = CancellationToken::new();
+        let open = Frame::Open {
+            receive_credit: INITIAL_RECEIVE_WINDOW,
+        };
+        assert!(matches!(
+            send_handshake(&channel, open, deadline, &cancel, Some(&expiry)).await,
+            Err(HandshakeError::Expired)
+        ));
+        assert!(to_peer_rx.try_recv().is_err());
+
+        let open_ok = Frame::OpenOk {
+            receive_credit: INITIAL_RECEIVE_WINDOW,
+        };
+        from_peer_tx
+            .send(open_ok.clone())
+            .await
+            .expect("queue OPEN_OK");
+        assert!(matches!(
+            recv_handshake(&mut channel, deadline, &cancel, Some(&expiry)).await,
+            Err(HandshakeError::Expired)
+        ));
+        assert_eq!(
+            recv_handshake(&mut channel, deadline, &cancel, None)
+                .await
+                .expect("unexpired receive")
+                .expect("queued frame"),
+            open_ok
+        );
+    }
 
     #[test]
     fn connector_stream_ids_are_unique_and_capped_at_4096() {

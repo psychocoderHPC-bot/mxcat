@@ -390,39 +390,113 @@ fn eligible_mdns_interface() -> Option<String> {
         .find(|name| mxcat_local::interface_ipv4(name).is_ok())
 }
 
-fn live_thread_count() -> Option<usize> {
-    std::fs::read_dir("/proc/self/task")
-        .ok()
-        .map(|entries| entries.count())
+const MDNS_TEST_TIMEOUT: Duration = Duration::from_secs(2);
+const MDNS_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Serialize live mDNS daemon tests so thread counts are process-wide stable.
+static MDNS_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn mdns_test_guard_sync() -> tokio::sync::MutexGuard<'static, ()> {
+    MDNS_TEST_LOCK.blocking_lock()
+}
+
+async fn mdns_test_guard() -> tokio::sync::MutexGuard<'static, ()> {
+    MDNS_TEST_LOCK.lock().await
+}
+
+fn mdns_daemon_thread_count() -> Option<usize> {
+    let mut count = 0;
+    for entry in std::fs::read_dir("/proc/self/task").ok()?.flatten() {
+        let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) else {
+            continue;
+        };
+        if comm.trim_end() == "mDNS_daemon" {
+            count += 1;
+        }
+    }
+    Some(count)
+}
+
+fn wait_for_mdns_daemon_threads_sync(expected: usize, context: &str) {
+    let deadline = std::time::Instant::now() + MDNS_TEST_TIMEOUT;
+    loop {
+        let count = mdns_daemon_thread_count().expect("read mDNS daemon thread count");
+        if count == expected {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{context}: expected {expected} mDNS daemon threads, observed {count}"
+        );
+        std::thread::sleep(MDNS_POLL_INTERVAL);
+    }
+}
+
+async fn wait_for_mdns_daemon_threads(expected: usize, context: &str) {
+    let deadline = tokio::time::Instant::now() + MDNS_TEST_TIMEOUT;
+    loop {
+        let count = mdns_daemon_thread_count().expect("read mDNS daemon thread count");
+        if count == expected {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{context}: expected {expected} mDNS daemon threads, observed {count}"
+        );
+        tokio::time::sleep(MDNS_POLL_INTERVAL).await;
+    }
+}
+
+async fn wait_for_discovery_in_flight<T>(task: &tokio::task::JoinHandle<T>, baseline: usize) {
+    let deadline = tokio::time::Instant::now() + MDNS_TEST_TIMEOUT;
+    loop {
+        assert!(
+            !task.is_finished(),
+            "discovery finished before cancellation or abort"
+        );
+        let count = mdns_daemon_thread_count().expect("read mDNS daemon thread count");
+        if count > baseline {
+            assert!(
+                !task.is_finished(),
+                "discovery finished before cancellation or abort"
+            );
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "discovery did not start its mDNS daemon before the deadline"
+        );
+        tokio::time::sleep(MDNS_POLL_INTERVAL).await;
+    }
 }
 
 #[test]
 fn browser_and_advertiser_drop_shut_down_daemon_repeatedly() {
+    let _guard = mdns_test_guard_sync();
     let Some(interface) = eligible_mdns_interface() else {
+        return;
+    };
+    let Some(baseline) = mdns_daemon_thread_count() else {
         return;
     };
     let Ok(probe) = MdnsBrowser::start(&interface) else {
         // mDNS sockets are unavailable in this environment.
+        wait_for_mdns_daemon_threads_sync(baseline, "failed browser probe drop");
         return;
     };
     drop(probe);
-    std::thread::sleep(Duration::from_millis(50));
-    let Some(baseline) = live_thread_count() else {
-        return;
-    };
+    wait_for_mdns_daemon_threads_sync(baseline, "browser probe drop");
     let port = Port::new(19000).unwrap();
     for _ in 0..3 {
         let browser = MdnsBrowser::start(&interface).expect("restart mDNS browser");
         drop(browser);
+        wait_for_mdns_daemon_threads_sync(baseline, "browser drop");
         let advertiser = MdnsAdvertiser::start(&interface, port).expect("start advertiser");
         drop(advertiser);
+        wait_for_mdns_daemon_threads_sync(baseline, "advertiser drop");
     }
-    std::thread::sleep(Duration::from_millis(150));
-    let after = live_thread_count().unwrap_or(baseline);
-    assert!(
-        after <= baseline + 2,
-        "mDNS daemon threads leaked after repeated drop: before={baseline} after={after}"
-    );
+    let after = mdns_daemon_thread_count().unwrap_or(baseline);
+    assert_eq!(after, baseline, "mDNS daemon threads leaked after drop");
 }
 
 #[tokio::test]
@@ -460,14 +534,19 @@ async fn scoped_discovery_rejects_subnet_not_containing_interface_ipv4() {
 
 #[test]
 fn production_advertiser_requires_selected_ipv4_in_daemon_membership() {
+    let _guard = mdns_test_guard_sync();
     let Some(interface) = eligible_mdns_interface() else {
         return;
     };
+    let Some(baseline) = mdns_daemon_thread_count() else {
+        return;
+    };
     let Ok(probe) = MdnsBrowser::start(&interface) else {
+        wait_for_mdns_daemon_threads_sync(baseline, "failed browser probe drop");
         return;
     };
     drop(probe);
-    std::thread::sleep(Duration::from_millis(50));
+    wait_for_mdns_daemon_threads_sync(baseline, "browser probe drop");
     let Ok(actual) = mxcat_local::interface_ipv4(&interface) else {
         return;
     };
@@ -491,6 +570,7 @@ fn production_advertiser_requires_selected_ipv4_in_daemon_membership() {
     let error = MdnsAdvertiser::start_with_ipv4(&interface, wrong, port)
         .err()
         .expect("advertiser must reject IPv4 absent from daemon membership");
+    wait_for_mdns_daemon_threads_sync(baseline, "rejected advertiser drop");
     assert!(matches!(error, MdnsError::ScopeUnavailable(_)), "{error:?}");
     assert!(
         error.to_string().contains("ipv4_membership_matches=false"),
@@ -499,18 +579,24 @@ fn production_advertiser_requires_selected_ipv4_in_daemon_membership() {
     let advertiser = MdnsAdvertiser::start_with_ipv4(&interface, actual, port)
         .expect("advertiser accepts selected interface IPv4");
     drop(advertiser);
+    wait_for_mdns_daemon_threads_sync(baseline, "production advertiser drop");
 }
 
 #[test]
 fn fixture_advertiser_status_retains_fixture_membership_requirement() {
+    let _guard = mdns_test_guard_sync();
     let Some(interface) = eligible_mdns_interface() else {
         return;
     };
+    let Some(baseline) = mdns_daemon_thread_count() else {
+        return;
+    };
     let Ok(probe) = MdnsBrowser::start(&interface) else {
+        wait_for_mdns_daemon_threads_sync(baseline, "failed browser probe drop");
         return;
     };
     drop(probe);
-    std::thread::sleep(Duration::from_millis(50));
+    wait_for_mdns_daemon_threads_sync(baseline, "browser probe drop");
     let Ok(actual) = mxcat_local::interface_ipv4(&interface) else {
         return;
     };
@@ -537,21 +623,24 @@ fn fixture_advertiser_status_retains_fixture_membership_requirement() {
     assert!(status.scoped_ok, "{}", status.diagnostic());
     assert!(!status.ipv4_membership_matches);
     drop(advertiser);
+    wait_for_mdns_daemon_threads_sync(baseline, "fixture advertiser drop");
 }
 
 #[tokio::test]
 async fn cancellation_token_stops_inflight_discovery_promptly_without_thread_leak() {
+    let _guard = mdns_test_guard().await;
     let Some(interface) = eligible_mdns_interface() else {
         return;
     };
+    let Some(baseline) = mdns_daemon_thread_count() else {
+        return;
+    };
     let Ok(probe) = MdnsBrowser::start(&interface) else {
+        wait_for_mdns_daemon_threads(baseline, "failed browser probe drop").await;
         return;
     };
     drop(probe);
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let Some(baseline) = live_thread_count() else {
-        return;
-    };
+    wait_for_mdns_daemon_threads(baseline, "browser probe drop").await;
     let lab = common::Lab::new();
     let config = MdnsDiscoveryConfig::new(
         &interface,
@@ -565,8 +654,7 @@ async fn cancellation_token_stops_inflight_discovery_promptly_without_thread_lea
         tokio::spawn(
             async move { discover_mdns_scoped_cancellable(&config, None, &cancel_task).await },
         );
-    tokio::time::sleep(Duration::from_millis(120)).await;
-    assert!(!task.is_finished(), "discovery should still be in flight");
+    wait_for_discovery_in_flight(&task, baseline).await;
     let started = std::time::Instant::now();
     cancel.cancel();
     let result = tokio::time::timeout(Duration::from_millis(800), task)
@@ -576,27 +664,29 @@ async fn cancellation_token_stops_inflight_discovery_promptly_without_thread_lea
     let elapsed = started.elapsed();
     assert_eq!(result, Err(MdnsError::Cancelled));
     assert!(elapsed < Duration::from_millis(800), "{elapsed:?}");
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let after = live_thread_count().unwrap_or(baseline);
-    assert!(
-        after <= baseline + 2,
-        "cancelled mDNS discovery leaked daemon threads: before={baseline} after={after}"
+    wait_for_mdns_daemon_threads(baseline, "cancelled mDNS discovery").await;
+    let after = mdns_daemon_thread_count().unwrap_or(baseline);
+    assert_eq!(
+        after, baseline,
+        "cancelled mDNS discovery leaked daemon threads"
     );
 }
 
 #[tokio::test]
 async fn cancelled_discovery_future_shuts_down_browser_daemon() {
+    let _guard = mdns_test_guard().await;
     let Some(interface) = eligible_mdns_interface() else {
         return;
     };
+    let Some(baseline) = mdns_daemon_thread_count() else {
+        return;
+    };
     let Ok(probe) = MdnsBrowser::start(&interface) else {
+        wait_for_mdns_daemon_threads(baseline, "failed browser probe drop").await;
         return;
     };
     drop(probe);
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let Some(baseline) = live_thread_count() else {
-        return;
-    };
+    wait_for_mdns_daemon_threads(baseline, "browser probe drop").await;
     let lab = common::Lab::new();
     let config = MdnsDiscoveryConfig::new(
         &interface,
@@ -604,16 +694,18 @@ async fn cancelled_discovery_future_shuts_down_browser_daemon() {
         ServiceName::new("foo").unwrap(),
         tokio::time::Instant::now() + Duration::from_secs(30),
     );
-    let task = tokio::spawn(async move {
-        let _ = discover_mdns_scoped(&config, None).await;
-    });
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    let task = tokio::spawn(async move { discover_mdns_scoped(&config, None).await });
+    wait_for_discovery_in_flight(&task, baseline).await;
     task.abort();
-    let _ = task.await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let after = live_thread_count().unwrap_or(baseline);
+    let join = task.await;
     assert!(
-        after <= baseline + 2,
-        "cancelled mDNS discovery leaked daemon threads: before={baseline} after={after}"
+        join.is_err() && join.unwrap_err().is_cancelled(),
+        "discovery task must be cancelled while in flight"
+    );
+    wait_for_mdns_daemon_threads(baseline, "aborted mDNS discovery").await;
+    let after = mdns_daemon_thread_count().unwrap_or(baseline);
+    assert_eq!(
+        after, baseline,
+        "aborted mDNS discovery leaked daemon threads"
     );
 }

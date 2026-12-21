@@ -4,6 +4,7 @@
 mod common;
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -493,7 +494,9 @@ async fn profile_isolation_and_invalid_profile_names() {
     assert!(matches!(stopped, IpcResult::Stopped { .. }));
     assert!(job_names(&mut client_a).await.is_empty());
     assert_eq!(job_names(&mut client_b).await, vec!["foo".to_owned()]);
+    wait_until(|| engine_a.running_jobs() == 0).await;
     assert_eq!(engine_a.running_jobs(), 0);
+    wait_until(|| engine_b.running_jobs() == 1).await;
     assert_eq!(engine_b.running_jobs(), 1);
 
     cancel_a.cancel();
@@ -715,7 +718,10 @@ async fn shutdown_cleanup_has_no_leaked_tasks_or_socket() {
     assert_eq!(report.remaining_tasks, 0);
     assert!(!report.shutdown_timed_out);
     assert!(report.socket_removed);
-    assert!((1..=2).contains(&report.stopped_jobs));
+    assert_eq!(
+        report.stopped_jobs, 2,
+        "both registered jobs must be cancelled by daemon shutdown"
+    );
     assert_ne!(report.reason, DaemonExitReason::IdleTimeout);
     assert!(!paths.socket_path.exists());
     assert_eq!(engine.data().shutdown_calls, 1);
@@ -884,4 +890,50 @@ async fn logout_does_not_delete_credentials_saved_after_engine_logout() {
     let report = handle.await.unwrap().unwrap();
     assert_eq!(report.remaining_tasks, 0);
     let _ = (engine, env);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_cancellation_wins_while_connections_are_continuously_acceptable() {
+    let env = TestEnv::new();
+    let paths = env.paths("default");
+    let engine = Arc::new(MockEngine::new());
+    let cancel = CancellationToken::new();
+    let handle = spawn_daemon(
+        DaemonConfig::new(paths.clone()).unwrap(),
+        engine.clone(),
+        env.store(&paths),
+        cancel.clone(),
+    )
+    .await;
+    drop(ready_client(&paths).await);
+    tokio::task::yield_now().await;
+    let stop = Arc::new(AtomicBool::new(false));
+    let socket_path = paths.socket_path.clone();
+    let flood_stop = stop.clone();
+    let flood = std::thread::spawn(move || {
+        let mut held = Vec::new();
+        while !flood_stop.load(Ordering::Relaxed) {
+            match std::os::unix::net::UnixStream::connect(&socket_path) {
+                Ok(stream) => {
+                    held.push(stream);
+                    if held.len() > 64 {
+                        held.remove(0);
+                    }
+                }
+                Err(_) => std::thread::yield_now(),
+            }
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    cancel.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(1), handle).await;
+    stop.store(true, Ordering::Relaxed);
+    flood.join().expect("flood thread join");
+    let report = result
+        .expect("cancellation must win while connections keep arriving")
+        .expect("daemon join")
+        .expect("daemon result");
+    assert!(report.socket_removed);
+    assert!(!paths.socket_path.exists());
+    assert_eq!(report.remaining_tasks, 0);
 }
