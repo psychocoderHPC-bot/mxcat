@@ -13,16 +13,16 @@ use std::time::Duration;
 
 use mxcat_protocol::codec::{CloseCode, Frame};
 use mxcat_tcp::{
-    ConnectorListener, ConnectorOptions, ConnectorSession, DaemonQueueBudget,
+    BoxFuture, ConnectorListener, ConnectorOptions, ConnectorSession, DaemonQueueBudget,
     INITIAL_RECEIVE_WINDOW, InterfaceLookup, ListenerSession, MemoryTransport, SessionConfig,
-    StreamConfig, StreamTransport, stream_label,
+    StreamChannel, StreamConfig, StreamTransport, TransportError, stream_label,
 };
 use session_common::{
     ManualTransport, TestLookup, authorized_session, loopback_bind, pin_literal_target, wait_for,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot;
+use tokio::sync::{Semaphore, oneshot};
 
 fn fast_config() -> SessionConfig {
     SessionConfig {
@@ -814,4 +814,125 @@ async fn shared_daemon_budget_limits_streams_across_sessions_and_releases() {
     drop((first, second, third, fourth));
     target_task.abort();
     let _ = target_task.await;
+}
+
+struct GatedCloseTransport {
+    inner: Arc<ManualTransport>,
+    close_entered: Arc<Semaphore>,
+    close_release: Arc<Semaphore>,
+}
+
+impl StreamTransport for GatedCloseTransport {
+    fn open_stream<'a>(&'a self, id: u64) -> BoxFuture<'a, Result<StreamChannel, TransportError>> {
+        self.inner.open_stream(id)
+    }
+
+    fn accept_stream<'a>(&'a self) -> BoxFuture<'a, Result<Option<StreamChannel>, TransportError>> {
+        self.inner.accept_stream()
+    }
+
+    fn close<'a>(&'a self) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            self.close_entered.add_permits(1);
+            let _ = self.close_release.acquire().await;
+            self.inner.close().await;
+        })
+    }
+}
+
+async fn start_gated_listener(
+    config: SessionConfig,
+) -> (ListenerSession, Arc<Semaphore>, Arc<Semaphore>) {
+    let inner = Arc::new(ManualTransport::new());
+    let close_entered = Arc::new(Semaphore::new(0));
+    let close_release = Arc::new(Semaphore::new(0));
+    let transport = Arc::new(GatedCloseTransport {
+        inner,
+        close_entered: Arc::clone(&close_entered),
+        close_release: Arc::clone(&close_release),
+    });
+    let (listener_auth, _, generation) = authorized_session(22, 1);
+    let target = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind target listener");
+    let target_addr = target.local_addr().expect("target address");
+    let pin = pin_literal_target(target_addr, generation, Duration::from_secs(5));
+    let listener = ListenerSession::new(
+        transport as Arc<dyn StreamTransport>,
+        listener_auth,
+        generation,
+        loopback_bind(41001),
+        pin,
+        "127.0.0.1".parse().expect("loopback IP"),
+        config,
+    )
+    .expect("listener session");
+    (listener, close_entered, close_release)
+}
+
+#[tokio::test]
+async fn listener_shutdown_waits_for_cleanup_for_every_concurrent_caller() {
+    let (listener, close_entered, close_release) = start_gated_listener(fast_config()).await;
+    let listener = Arc::new(listener);
+    let first_listener = Arc::clone(&listener);
+    let first = tokio::spawn(async move { first_listener.shutdown().await });
+
+    close_entered.acquire().await.expect("close enter permit");
+    let second_listener = Arc::clone(&listener);
+    let mut second = Box::pin(tokio::spawn(
+        async move { second_listener.shutdown().await },
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut second)
+            .await
+            .is_err(),
+        "second shutdown returned before accept cleanup finished"
+    );
+    assert!(
+        !first.is_finished(),
+        "first shutdown returned before accept cleanup finished"
+    );
+
+    close_release.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(2), first)
+        .await
+        .expect("first shutdown timeout")
+        .expect("first shutdown task panicked");
+    tokio::time::timeout(Duration::from_secs(2), second)
+        .await
+        .expect("second shutdown timeout")
+        .expect("second shutdown task panicked");
+    assert_eq!(listener.tracked_tasks(), 0);
+    assert!(listener.is_stopped());
+}
+
+#[tokio::test]
+async fn listener_shutdown_retains_handles_when_caller_is_cancelled() {
+    let (listener, close_entered, close_release) = start_gated_listener(fast_config()).await;
+    let listener = Arc::new(listener);
+    let first_listener = Arc::clone(&listener);
+    let mut first = Box::pin(tokio::spawn(async move { first_listener.shutdown().await }));
+
+    close_entered.acquire().await.expect("close enter permit");
+    first.as_mut().abort();
+    let _ = first.await;
+
+    let second_listener = Arc::clone(&listener);
+    let mut second = Box::pin(tokio::spawn(
+        async move { second_listener.shutdown().await },
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut second)
+            .await
+            .is_err(),
+        "shutdown after cancelled caller returned before accept cleanup finished"
+    );
+
+    close_release.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(2), second)
+        .await
+        .expect("second shutdown timeout")
+        .expect("second shutdown task panicked");
+    assert_eq!(listener.tracked_tasks(), 0);
+    assert!(listener.is_stopped());
 }
