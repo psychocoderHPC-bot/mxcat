@@ -717,10 +717,7 @@ pub(crate) enum PostRenameSyncPolicy {
     KeepCommitted,
 }
 
-fn rollback_committed_target(
-    backup_path: &Option<PathBuf>,
-    target: &Path,
-) -> std::io::Result<()> {
+fn rollback_committed_target(backup_path: &Option<PathBuf>, target: &Path) -> std::io::Result<()> {
     #[cfg(test)]
     test_hooks::before_rollback()?;
     match backup_path {
