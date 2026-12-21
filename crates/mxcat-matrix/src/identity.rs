@@ -702,13 +702,9 @@ impl AuthMetadata {
 }
 
 fn validate_https_endpoint(value: &str) -> Result<(), IdentityError> {
-    // Matrix/OAuth metadata endpoints may include paths but never credentials.
-    if !value.starts_with("https://") || value.contains('@') {
-        return Err(IdentityError::InsecureAuthMetadataUrl);
-    }
-    if value.chars().any(|c| c.is_whitespace() || c.is_control()) || value.contains('#') {
-        return Err(IdentityError::InsecureAuthMetadataUrl);
-    }
+    // Matrix/OAuth metadata endpoints may include paths but never credentials,
+    // queries, fragments or malformed authorities.
+    parse_https_url(value).map_err(|_| IdentityError::InsecureAuthMetadataUrl)?;
     Ok(())
 }
 
@@ -1042,6 +1038,8 @@ pub struct CredentialManager<S: SecureStore> {
 }
 
 fn validate_credentials(credentials: &Credentials) -> Result<(), CredentialError> {
+    UserId::parse(credentials.user_id.as_str()).map_err(CredentialError::Identity)?;
+    DeviceId::parse(credentials.device_id.as_str()).map_err(CredentialError::Identity)?;
     if credentials.access_token.is_empty() {
         return Err(CredentialError::MalformedCredentials);
     }
@@ -1098,10 +1096,12 @@ impl<S: SecureStore> CredentialManager<S> {
             return Ok(());
         }
         let credentials = match raw {
-            Some(bytes) => Some(
-                serde_json::from_slice::<Credentials>(&bytes)
-                    .map_err(|_| CredentialError::MalformedCredentials)?,
-            ),
+            Some(bytes) => {
+                let credentials = serde_json::from_slice::<Credentials>(&bytes)
+                    .map_err(|_| CredentialError::MalformedCredentials)?;
+                validate_credentials(&credentials)?;
+                Some(credentials)
+            }
             None => None,
         };
         state.credentials = credentials;
@@ -2162,6 +2162,29 @@ mod tests {
             LoginMethod::Unsupported { .. }
         ));
         assert!(AuthMetadata::parse(r#"{"issuer":"http://auth.example.org"}"#).is_err());
+        for url in [
+            "https://",
+            "https:///path",
+            "https://auth.example.org:0",
+            "https://auth.example.org:99999",
+            "https://auth.example.org:port",
+            "https://[2001:db8::1",
+            "https://user:pass@auth.example.org",
+            "https://auth.example.org?query=1",
+            "https://auth.example.org/#fragment",
+            "https://.auth.example.org",
+            "HTTPS://auth.example.org/device\n",
+        ] {
+            let body = format!(
+                r#"{{"authorization_endpoint":{}}}"#,
+                serde_json::Value::String(url.to_owned())
+            );
+            assert_eq!(
+                AuthMetadata::parse(&body),
+                Err(IdentityError::InsecureAuthMetadataUrl),
+                "{url:?} must be rejected"
+            );
+        }
     }
 
     #[test]
@@ -2352,6 +2375,51 @@ mod tests {
             manager.refresh_single_owner(generation + 2, |_| Ok(creds.clone())),
             Err(CredentialError::LoginRequired)
         ));
+    }
+
+    #[test]
+    fn load_rejects_malformed_serialized_credentials() {
+        let valid = serde_json::json!({
+            "user_id": "@alice:example.org",
+            "device_id": "DEVICE1",
+            "homeserver": "https://matrix.example.org",
+            "access_token": "secret-token",
+            "refresh_token": "secret-refresh",
+            "saved_at_ms": 1
+        });
+        let invalid_cases = [
+            ("user_id", serde_json::json!("not-a-user")),
+            ("user_id", serde_json::json!("@alice:bad server")),
+            ("device_id", serde_json::json!("bad device")),
+            ("device_id", serde_json::json!("")),
+            ("homeserver", serde_json::json!("http://matrix.example.org")),
+            (
+                "homeserver",
+                serde_json::json!("https://matrix.example.org?x=1"),
+            ),
+            ("access_token", serde_json::json!("")),
+            ("oauth_session_json", serde_json::json!("")),
+        ];
+        for (field, value) in invalid_cases {
+            let mut malformed = valid.clone();
+            malformed[field] = value;
+            let store = mem_store();
+            store
+                .save("credentials", &serde_json::to_vec(&malformed).unwrap())
+                .unwrap();
+            let manager = CredentialManager::new(store);
+            assert!(
+                manager.load().is_err(),
+                "malformed {field} must fail closed"
+            );
+        }
+        let store = mem_store();
+        store
+            .save("credentials", &serde_json::to_vec(&valid).unwrap())
+            .unwrap();
+        let loaded = CredentialManager::new(store).load().unwrap().unwrap();
+        assert_eq!(loaded.user_id, UserId::parse("@alice:example.org").unwrap());
+        assert_eq!(loaded.access_token, "secret-token");
     }
 
     #[derive(Clone)]
