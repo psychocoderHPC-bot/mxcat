@@ -819,6 +819,9 @@ async fn connector_handshake_expiry_stops_before_sending_open() {
             .with_expiry_guard(Arc::clone(&expiry) as Arc<dyn SessionExpiry>),
     )
     .expect("connector session");
+    // Let the initial immediate monitor tick run before expiring, so the next
+    // 5-second tick cannot race the gated open path.
+    tokio::time::sleep(Duration::from_millis(30)).await;
     let local_addr = connector.local_addr();
     let _app = connect_local(local_addr).await;
 
@@ -828,19 +831,18 @@ async fn connector_handshake_expiry_stops_before_sending_open() {
     expiry.expire();
     gated.open_release.notify_one();
 
-    match tokio::time::timeout(Duration::from_millis(300), peer_transport.accept_stream()).await {
-        Ok(Ok(Some(mut channel))) => {
-            let frame = tokio::time::timeout(Duration::from_millis(300), channel.recv())
-                .await
-                .expect("peer recv timeout");
-            assert!(
-                matches!(frame, Ok(None) | Err(TransportError::Closed)),
-                "connector sent a handshake frame after expiry: {frame:?}"
-            );
-        }
-        Ok(Ok(None)) | Err(_) => {}
-        Ok(Err(error)) => panic!("peer accept error: {error:?}"),
-    }
+    let mut channel = tokio::time::timeout(Duration::from_secs(2), peer_transport.accept_stream())
+        .await
+        .expect("peer accept timeout")
+        .expect("peer accept error")
+        .expect("peer observed no stream channel");
+    let frame = tokio::time::timeout(Duration::from_secs(2), channel.recv())
+        .await
+        .expect("peer recv timeout");
+    assert!(
+        matches!(frame, Ok(None) | Err(TransportError::Closed)),
+        "connector sent a handshake frame after expiry: {frame:?}"
+    );
     let reason = tokio::time::timeout(Duration::from_secs(2), connector.wait_stopped())
         .await
         .expect("connector stop timeout");
