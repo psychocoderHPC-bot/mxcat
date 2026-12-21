@@ -311,6 +311,21 @@ impl PrivacyGuard {
             Some(object) => object,
             None => return Err(self.fail(PrivacyViolation::MalformedResponse)),
         };
+        if object.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "next_batch"
+                    | "rooms"
+                    | "presence"
+                    | "account_data"
+                    | "to_device"
+                    | "device_lists"
+                    | "device_one_time_keys_count"
+                    | "device_unused_fallback_key_types"
+            )
+        }) {
+            return Err(self.fail(PrivacyViolation::MalformedResponse));
+        }
 
         if let Some(rooms) = object.get("rooms") {
             match rooms {
@@ -534,7 +549,8 @@ mod tests {
             "account_data":{{"events":[]}},
             "to_device":{{"events":[{{"type":"{}","sender":"@alice:example.org","content":{{"ciphertext":"opaque"}}}}]}},
             "device_lists":{{"changed":["@alice:example.org"],"left":[]}},
-            "device_one_time_keys_count":{{"signed_curve25519":1}}
+            "device_one_time_keys_count":{{"signed_curve25519":1}},
+            "device_unused_fallback_key_types":["signed_curve25519"]
         }}"#,
             EVENT_TYPE_SIGNAL
         );
@@ -593,6 +609,9 @@ mod tests {
             r#"{"device_lists":{"changed":"@alice:example.org","left":[]}}"#,
             r#"{"device_lists":{"changed":[],"left":42}}"#,
             r#"{"device_lists":{"changed":[],"left":[]},"device_lists":{"changed":["@a:example.org"],"left":[]}}"#,
+            // Unknown top-level sync keys must fail closed.
+            r#"{"next_batch":"s","rooms":{"join":{}},"mystery":{"event":"LEAK"}}"#,
+            r#"{"unknown":[]}"#,
             // Unknown keys in parsed containers.
             r#"{"rooms":{"join":{},"mystery":{}}}"#,
             r#"{"presence":{"events":[],"extra":true}}"#,

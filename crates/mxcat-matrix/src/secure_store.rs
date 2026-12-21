@@ -387,21 +387,53 @@ impl<K: KeyProvider + fmt::Debug> fmt::Debug for EncryptedFileStore<K> {
 impl<K: KeyProvider> SecureStore for EncryptedFileStore<K> {
     fn load(&self, name: &str) -> Result<Option<Vec<u8>>, StoreError> {
         let path = self.entry_path(name)?;
-        let meta = match fs::symlink_metadata(&path) {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(err.into()),
-        };
-        validate_private_file(&path, &meta)?;
-        let mut file = match File::open(&path) {
-            Ok(file) => file,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(err.into()),
-        };
-        let mut envelope = Vec::new();
-        file.read_to_end(&mut envelope)?;
-        let plaintext = decrypt_envelope(&self.key_provider, &envelope)?;
-        Ok(Some(plaintext))
+        #[cfg(unix)]
+        {
+            use nix::errno::Errno;
+            use nix::fcntl::{OFlag, openat};
+            use nix::sys::stat::Mode;
+
+            let Some(root_file) = open_private_root_dir(&self.root)? else {
+                return Ok(None);
+            };
+            let entry_name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or(StoreError::InvalidName)?;
+            let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+            let fd = match openat(&root_file, entry_name, flags, Mode::empty()) {
+                Ok(fd) => fd,
+                Err(Errno::ENOENT) => return Ok(None),
+                Err(Errno::ELOOP) => return Err(StoreError::Symlink),
+                Err(errno) => return Err(StoreError::Io(errno.to_string())),
+            };
+            let mut file = File::from(fd);
+            let meta = file.metadata()?;
+            validate_private_file(&path, &meta)?;
+            let mut envelope = Vec::new();
+            file.read_to_end(&mut envelope)?;
+            let plaintext = decrypt_envelope(&self.key_provider, &envelope)?;
+            return Ok(Some(plaintext));
+        }
+        #[cfg(not(unix))]
+        {
+            check_ancestors_no_symlink(&self.root)?;
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(err.into()),
+            };
+            validate_private_file(&path, &meta)?;
+            let mut file = match File::open(&path) {
+                Ok(file) => file,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(err.into()),
+            };
+            let mut envelope = Vec::new();
+            file.read_to_end(&mut envelope)?;
+            let plaintext = decrypt_envelope(&self.key_provider, &envelope)?;
+            Ok(Some(plaintext))
+        }
     }
 
     fn save(&self, name: &str, bytes: &[u8]) -> Result<(), StoreError> {
@@ -420,16 +452,92 @@ impl<K: KeyProvider> SecureStore for EncryptedFileStore<K> {
 
     fn delete(&self, name: &str) -> Result<(), StoreError> {
         let path = self.entry_path(name)?;
-        match fs::symlink_metadata(&path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(StoreError::Symlink);
-                }
-                fs::remove_file(&path)?;
-                sync_dir(&self.root)?;
-                Ok(())
+        #[cfg(unix)]
+        {
+            use nix::errno::Errno;
+            use nix::fcntl::{OFlag, openat};
+            use nix::sys::stat::Mode;
+            use nix::unistd::{UnlinkatFlags, unlinkat};
+
+            let Some(root_file) = open_private_root_dir(&self.root)? else {
+                return Ok(());
+            };
+            let entry_name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or(StoreError::InvalidName)?;
+            let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK;
+            let fd = match openat(&root_file, entry_name, flags, Mode::empty()) {
+                Ok(fd) => fd,
+                Err(Errno::ENOENT) => return Ok(()),
+                Err(Errno::ELOOP) => return Err(StoreError::Symlink),
+                Err(errno) => return Err(StoreError::Io(errno.to_string())),
+            };
+            let file = File::from(fd);
+            let meta = file.metadata()?;
+            validate_private_file(&path, &meta)?;
+            drop(file);
+            match unlinkat(&root_file, entry_name, UnlinkatFlags::NoRemoveDir) {
+                Ok(()) => {}
+                Err(Errno::ENOENT) => return Ok(()),
+                Err(errno) => return Err(StoreError::Io(errno.to_string())),
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            sync_dir_handle(&root_file)?;
+            return Ok(());
+        }
+        #[cfg(not(unix))]
+        {
+            check_ancestors_no_symlink(&self.root)?;
+            match fs::symlink_metadata(&path) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(StoreError::Symlink);
+                    }
+                    fs::remove_file(&path)?;
+                    sync_dir(&self.root)?;
+                    Ok(())
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(err.into()),
+            }
+        }
+    }
+}
+
+/// Opens the store root without following a final symlink and rejects any
+/// symlinked ancestor before every entry operation.
+fn open_private_root_dir(root: &Path) -> Result<Option<File>, StoreError> {
+    check_ancestors_no_symlink(root)?;
+    #[cfg(unix)]
+    {
+        use nix::errno::Errno;
+        use nix::fcntl::{OFlag, open};
+        use nix::sys::stat::Mode;
+
+        let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+        let fd = match open(root, flags, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::ENOENT) => return Ok(None),
+            Err(Errno::ELOOP) => return Err(StoreError::Symlink),
+            Err(Errno::ENOTDIR) => {
+                return Err(StoreError::Unavailable(
+                    "store root is not a directory".into(),
+                ));
+            }
+            Err(errno) => return Err(StoreError::Io(errno.to_string())),
+        };
+        let file = File::from(fd);
+        validate_private_directory_meta(&file.metadata()?)?;
+        Ok(Some(file))
+    }
+    #[cfg(not(unix))]
+    {
+        match fs::symlink_metadata(root) {
+            Ok(meta) => {
+                validate_private_directory_meta(&meta)?;
+                Ok(Some(File::open(root)?))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(err.into()),
         }
     }
@@ -584,6 +692,11 @@ pub(crate) fn validate_private_tree(root: &Path) -> Result<(), StoreError> {
 /// private (0700-equivalent), refusing symlinks, foreign ownership and
 /// unsupported file types.
 pub fn harden_private_tree(root: &Path) -> Result<(), StoreError> {
+    check_ancestors_no_symlink(root)?;
+    harden_private_tree_inner(root)
+}
+
+fn harden_private_tree_inner(root: &Path) -> Result<(), StoreError> {
     let meta = fs::symlink_metadata(root)?;
     if meta.file_type().is_symlink() {
         return Err(StoreError::Symlink);
@@ -598,7 +711,7 @@ pub fn harden_private_tree(root: &Path) -> Result<(), StoreError> {
         }
         for entry in fs::read_dir(root)? {
             let entry = entry?;
-            harden_private_tree(&entry.path())?;
+            harden_private_tree_inner(&entry.path())?;
         }
     } else if meta.is_file() {
         #[cfg(unix)]
@@ -665,9 +778,13 @@ pub(crate) enum PostRenameSyncPolicy {
 }
 
 fn sync_dir(path: &Path) -> Result<(), StoreError> {
+    let dir = File::open(path)?;
+    sync_dir_handle(&dir)
+}
+
+fn sync_dir_handle(dir: &File) -> Result<(), StoreError> {
     #[cfg(test)]
     test_hooks::before_dir_sync()?;
-    let dir = File::open(path)?;
     dir.sync_all()?;
     Ok(())
 }
@@ -1038,6 +1155,38 @@ mod tests {
         assert_eq!(validate_private_tree(&tree), Err(StoreError::Symlink));
         fs::remove_file(&link).unwrap();
         validate_private_tree(&tree).unwrap();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn store_load_and_delete_reject_symlinked_ancestor_without_touching_target() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!(
+            "mxcat-store-ancestor-safety-{}-{}",
+            std::process::id(),
+            hex::encode(random_bytes::<4>().unwrap())
+        ));
+        ensure_private_directory(&base).unwrap();
+        let real_parent = base.join("real");
+        ensure_private_directory(&real_parent).unwrap();
+        let root = real_parent.join("store");
+        let provider = PassphraseKeyProvider::with_iterations("p", 1000).unwrap();
+        let store = EncryptedFileStore::open(&root, provider).unwrap();
+        store.save("credentials", b"secret").unwrap();
+
+        let moved = base.join("moved");
+        fs::rename(&real_parent, &moved).unwrap();
+        symlink(&moved, &real_parent).unwrap();
+        assert_eq!(store.load("credentials"), Err(StoreError::Symlink));
+        assert_eq!(store.delete("credentials"), Err(StoreError::Symlink));
+        assert_eq!(
+            fs::read(moved.join("store").join("credentials.enc"))
+                .unwrap()
+                .is_empty(),
+            false,
+            "rejected delete must not touch the symlink target"
+        );
+        let _ = fs::remove_file(&real_parent);
         let _ = fs::remove_dir_all(&base);
     }
 
