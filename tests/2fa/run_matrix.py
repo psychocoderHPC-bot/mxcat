@@ -59,9 +59,12 @@ def sha256_file(path: Path | None) -> str | None:
     if path is None or not path.is_file():
         return None
     digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
+    try:
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+    except OSError:
+        return None
     return digest.hexdigest()
 
 
@@ -81,7 +84,9 @@ def resolve_git_tree(revision: str) -> str | None:
         return None
 
 
-def git_workspace_state(root: Path = REPO) -> dict[str, Any]:
+def git_workspace_state(
+    root: Path = REPO, env: dict[str, str] | None = None
+) -> dict[str, Any]:
     """Capture `git status` and `git diff-index` cleanliness versus HEAD."""
     try:
         status = subprocess.run(
@@ -99,6 +104,7 @@ def git_workspace_state(root: Path = REPO) -> dict[str, Any]:
             text=True,
             timeout=15.0,
             check=False,
+            env=env,
         )
         diff_index = subprocess.run(
             ["git", "-C", str(root), "diff-index", "--quiet", "HEAD", "--"],
@@ -107,6 +113,7 @@ def git_workspace_state(root: Path = REPO) -> dict[str, Any]:
             stderr=subprocess.DEVNULL,
             timeout=15.0,
             check=False,
+            env=env,
         )
     except (OSError, subprocess.TimeoutExpired):
         return {
@@ -209,7 +216,9 @@ def build_binary_provenance(
         expected_valid = True
     actual_sha = sha256_file(binary)
     if actual_sha is None:
-        reasons.append("binary path does not exist or is not a regular file")
+        reasons.append(
+            "binary path does not exist, is not a regular file, or cannot be read"
+        )
     sha_matches = expected_valid and actual_sha is not None and actual_sha == expected_text
     if expected_valid and actual_sha is not None and not sha_matches:
         reasons.append(
@@ -531,7 +540,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--list", action="store_true", help="list cases and exit")
     parser.add_argument("--dry-run", action="store_true", help="print plan without executing prechecks")
-    parser.add_argument("--suite", default="all", help=f"one of {', '.join(SUITES)}")
+    parser.add_argument(
+        "--suite",
+        choices=list(SUITES),
+        default="all",
+        help=f"one of {', '.join(SUITES)}",
+    )
     parser.add_argument("--case", action="append", default=[], help="select case id (repeatable)")
     parser.add_argument("--bin", help="optional mxcat binary for CLI surface probing")
     parser.add_argument("--binary-revision",
@@ -571,7 +585,7 @@ def main() -> int:
             print(f"{case['id']}: {case['title']}")
         return 0
 
-    requested_ids = args.case or SUITES.get(args.suite, [])
+    requested_ids = args.case or SUITES[args.suite]
     if args.case:
         unknown = [case_id for case_id in args.case if case_id not in by_id]
         if unknown:
@@ -594,18 +608,34 @@ def main() -> int:
     }
 
     if args.dry_run:
+        dry_run_provenance, _ = build_binary_provenance(None, None, None, None)
+        dry_run_note = "Dry-run plan only; no fixtures, binaries or cargo tests were executed."
         result = {
             "schema": 1,
             "synthetic_test_only": True,
+            "status": "PLANNED",
+            "reason": dry_run_note,
             "dry_run": True,
             "source_spec": matrix.get("source_spec"),
-            "workspace_revision": git_revision(),
-            "workspace_revision_tree": git_tree(),
+            "binary_revision": None,
+            "binary_revision_tree": None,
+            "binary_sha256": None,
+            "workspace_revision": dry_run_provenance["workspace_revision"],
+            "workspace_revision_tree": dry_run_provenance["workspace_revision_tree"],
+            "binary_provenance": dry_run_provenance,
+            "feature_set": {
+                "suite": args.suite,
+                "selected_cases": [case["id"] for case in selected],
+                "cargo_features": detect_features(),
+            },
+            "os": host_info(),
+            "tool_versions": tool_versions(),
             "cases": [
                 {
                     "case": case["id"],
                     "title": case.get("title", ""),
                     "status": "PLANNED",
+                    "reason": "dry-run plan only; case not executed",
                     "layers": {name: layer.get("status") for name, layer in case.get("layers", {}).items()},
                     "fixtures": matrix.get("fixtures", {}),
                     "ci_jobs": case.get("ci_jobs", []),
@@ -620,11 +650,12 @@ def main() -> int:
                 "runbook_fixture_selftest.py",
                 "leak-scan.py --self-test --repo-check",
             ],
-            "note": "Dry-run plan only; no fixtures, binaries or cargo tests were executed.",
+            "note": dry_run_note,
         }
         write_json(Path(args.out) if args.out else None, result)
         return 0
 
+    features = detect_features()
     provenance, provenance_errors = build_binary_provenance(
         binary,
         args.binary_revision,
@@ -632,12 +663,15 @@ def main() -> int:
         args.binary_sha256,
     )
     if provenance_errors:
+        failure_message = "binary provenance verification failed: " + "; ".join(
+            provenance_errors
+        )
         failure = {
             "schema": 1,
             "synthetic_test_only": True,
             "status": "FAIL",
-            "error": "binary provenance verification failed: "
-            + "; ".join(provenance_errors),
+            "reason": failure_message,
+            "error": failure_message,
             "source_spec": matrix.get("source_spec"),
             "binary_revision": provenance["binary_revision"],
             "binary_revision_tree": provenance["binary_revision_tree"],
@@ -645,12 +679,17 @@ def main() -> int:
             "workspace_revision": provenance["workspace_revision"],
             "workspace_revision_tree": provenance["workspace_revision_tree"],
             "binary_provenance": provenance,
+            "feature_set": {
+                "suite": args.suite,
+                "selected_cases": [case["id"] for case in selected],
+                "cargo_features": features,
+            },
+            "os": host_info(),
+            "tool_versions": tool_versions(),
             "note": "Matrix evaluation did not run because binary provenance verification failed.",
         }
         write_json(Path(args.out) if args.out else None, failure)
         return 2
-
-    features = detect_features()
     with tempfile.TemporaryDirectory(prefix="mxcat-2fa-matrix-") as tmp:
         tmpdir = Path(tmp)
         prechecks = collect_prechecks(

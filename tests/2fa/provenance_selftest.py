@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
 import subprocess
 import sys
 import tempfile
@@ -34,6 +35,40 @@ def check(checks: list[dict[str, Any]], check_id: str, condition: bool, reason: 
             "reason": reason if reason else ("ok" if condition else "assertion failed"),
         }
     )
+
+
+class UnreadablePath:
+    """Synthetic path whose regular-file check succeeds but open fails."""
+
+    def is_file(self) -> bool:
+        return True
+
+    def open(self, mode: str = "rb") -> None:
+        raise PermissionError("synthetic unreadable binary")
+
+    def __str__(self) -> str:
+        return "/synthetic/unreadable-binary"
+
+
+def isolated_git_env(root: Path) -> dict[str, str]:
+    """Build a minimal git environment unaffected by caller config or GIT_* vars."""
+    home = root / "home"
+    home.mkdir(mode=0o700, exist_ok=True)
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(
+        {
+            "HOME": str(home),
+            "XDG_CONFIG_HOME": str(home / ".config"),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.invalid",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.invalid",
+        }
+    )
+    return env
 
 
 def main() -> int:
@@ -152,6 +187,18 @@ def main() -> int:
                 and not reasons,
                 "workspace dirty state is recorded even without a binary",
             )
+            run_matrix.git_workspace_state = lambda: dict(clean_state)
+            provenance, reasons = run_matrix.build_binary_provenance(
+                UnreadablePath(), workspace_rev, workspace_tree, sha
+            )
+            check(
+                checks,
+                "unreadable_binary_reports_mismatch",
+                provenance["status"] == "MISMATCH"
+                and provenance["binary_sha256_actual"] is None
+                and any("cannot be read" in reason for reason in reasons),
+                "unreadable binary path becomes a MISMATCH report instead of raising",
+            )
         finally:
             (
                 run_matrix.git_revision,
@@ -162,12 +209,29 @@ def main() -> int:
 
         git_repo = Path(tmp) / "repo-cleanliness"
         git_repo.mkdir(mode=0o700)
-        git = ["git", "-C", str(git_repo), "-c", "user.name=Test", "-c", "user.email=test@example.invalid"]
-        subprocess.run([*git, "init", "-q"], check=True)
+        git_env = isolated_git_env(Path(tmp))
+        git = [
+            "git",
+            "-C",
+            str(git_repo),
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "tag.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "init.defaultBranch=main",
+        ]
+        subprocess.run([*git, "init", "-q"], check=True, env=git_env)
         (git_repo / "tracked.txt").write_text("clean\n", encoding="utf-8")
-        subprocess.run([*git, "add", "tracked.txt"], check=True)
-        subprocess.run([*git, "commit", "-q", "-m", "initial"], check=True)
-        state = run_matrix.git_workspace_state(git_repo)
+        subprocess.run([*git, "add", "tracked.txt"], check=True, env=git_env)
+        subprocess.run([*git, "commit", "-q", "-m", "initial"], check=True, env=git_env)
+        state = run_matrix.git_workspace_state(git_repo, env=git_env)
         check(
             checks,
             "git_status_clean_detected",
@@ -177,7 +241,7 @@ def main() -> int:
             "clean temporary repository is detected as clean",
         )
         (git_repo / "tracked.txt").write_text("modified\n", encoding="utf-8")
-        state = run_matrix.git_workspace_state(git_repo)
+        state = run_matrix.git_workspace_state(git_repo, env=git_env)
         check(
             checks,
             "git_status_unstaged_modification_detected",
@@ -185,17 +249,17 @@ def main() -> int:
             and state.get("diff_index_dirty") is True,
             "unstaged modification is detected via git status and diff-index",
         )
-        subprocess.run([*git, "add", "tracked.txt"], check=True)
-        state = run_matrix.git_workspace_state(git_repo)
+        subprocess.run([*git, "add", "tracked.txt"], check=True, env=git_env)
+        state = run_matrix.git_workspace_state(git_repo, env=git_env)
         check(
             checks,
             "git_status_staged_modification_detected",
             state.get("dirty") is True and state.get("status_dirty") is True,
             "staged modification is detected via git status",
         )
-        subprocess.run([*git, "commit", "-q", "-m", "modified"], check=True)
+        subprocess.run([*git, "commit", "-q", "-m", "modified"], check=True, env=git_env)
         (git_repo / "untracked.txt").write_text("new\n", encoding="utf-8")
-        state = run_matrix.git_workspace_state(git_repo)
+        state = run_matrix.git_workspace_state(git_repo, env=git_env)
         check(
             checks,
             "git_status_untracked_file_detected",

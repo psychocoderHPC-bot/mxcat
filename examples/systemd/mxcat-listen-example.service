@@ -7,10 +7,22 @@
 # service name, target, optional flags, and BOTH the ExecStart and ExecStop
 # binary path. mxcat never installs unit files.
 #
+# Install the per-profile daemon template first; the listener unit depends on
+# the same-profile daemon instance:
+#
+#   install -Dm644 -t ~/.config/systemd/user examples/systemd/mxcat-daemon@.service
 #   install -Dm644 examples/systemd/mxcat-listen-example.service \
 #       ~/.config/systemd/user/mxcat-listen-example.service
 #   systemctl --user daemon-reload
+#   systemctl --user enable --now mxcat-daemon@default.service
 #   systemctl --user enable --now mxcat-listen-example.service
+#
+# This example uses the "default" profile. If you change --profile default to
+# another profile, also update --profile in BOTH ExecStart and ExecStop,
+# Description, After=, Wants=, BindsTo=, and PartOf= to
+# mxcat-daemon@<profile>.service, install/enable that daemon instance, and pick
+# a matching listener unit name so stopping or restarting the daemon manages
+# the listener for the same profile.
 #
 # The foreground "mxcat listen" process attaches to the daemon and stays
 # active while the listener runs. If the daemon exits unexpectedly, the CLI

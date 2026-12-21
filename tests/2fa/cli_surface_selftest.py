@@ -140,6 +140,32 @@ def run_matrix_case(
     return proc.returncode, data
 
 
+REPORT_REQUIRED_FIELDS = (
+    "binary_revision",
+    "binary_revision_tree",
+    "binary_sha256",
+    "feature_set",
+    "os",
+    "tool_versions",
+    "workspace_revision",
+    "workspace_revision_tree",
+    "binary_provenance",
+)
+
+
+def run_matrix_raw(*args: str) -> tuple[int, str]:
+    proc = subprocess.run(
+        [sys.executable, str(HERE / "run_matrix.py"), *args],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=120.0,
+        check=False,
+    )
+    return proc.returncode, proc.stderr
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", help="write sanitized JSON result")
@@ -267,6 +293,116 @@ def main() -> int:
             full_matrix_code == 0
             and full_cases.get("F04", {}).get("status") == "PASS",
             "matrix must pass F04 when the complete required CLI surface is present",
+        )
+
+        invalid_suite_code, invalid_suite_stderr = run_matrix_raw(
+            "--suite", "not-a-real-suite", "--out", str(tmp / "invalid-suite.json")
+        )
+        check(
+            checks,
+            "unknown_suite_rejected",
+            invalid_suite_code != 0
+            and not (tmp / "invalid-suite.json").exists()
+            and "not-a-real-suite" in invalid_suite_stderr,
+            "unknown --suite must be rejected instead of silently running the matrix",
+        )
+
+        dry_out = tmp / "dry-run.json"
+        dry_code, dry_stderr = run_matrix_raw(
+            "--dry-run", "--suite", "leak", "--out", str(dry_out)
+        )
+        dry_data = json.loads(dry_out.read_text(encoding="utf-8")) if dry_out.exists() else {}
+        missing_dry_fields = [
+            field for field in REPORT_REQUIRED_FIELDS if field not in dry_data
+        ]
+        dry_cases = dry_data.get("cases", [])
+        check(
+            checks,
+            "dry_run_report_has_required_fields",
+            dry_code == 0
+            and isinstance(dry_data.get("status"), str)
+            and dry_data.get("dry_run") is True
+            and not missing_dry_fields
+            and len(dry_cases) == 1
+            and all(
+                field in dry_cases[0]
+                for field in ("case", "status", "reason")
+            ),
+            f"dry-run report fields incomplete: {missing_dry_fields}; stderr={dry_stderr!r}",
+        )
+
+        bad_bin = tmp / "provenance-bad-bin"
+        bad_bin.write_bytes(b"synthetic provenance failure binary")
+        failed_out = tmp / "provenance-failure.json"
+        failed_code, failed_stderr = run_matrix_raw(
+            "--suite",
+            "leak",
+            "--bin",
+            str(bad_bin),
+            "--binary-revision",
+            "0" * 40,
+            "--binary-sha256",
+            "0" * 64,
+            "--out",
+            str(failed_out),
+        )
+        failed_data = (
+            json.loads(failed_out.read_text(encoding="utf-8"))
+            if failed_out.exists()
+            else {}
+        )
+        missing_failed_fields = [
+            field for field in REPORT_REQUIRED_FIELDS if field not in failed_data
+        ]
+        check(
+            checks,
+            "provenance_failure_report_has_required_fields",
+            failed_code == 2
+            and failed_data.get("status") == "FAIL"
+            and isinstance(failed_data.get("reason"), str)
+            and not missing_failed_fields
+            and isinstance(failed_data.get("binary_provenance"), dict),
+            f"provenance failure report fields incomplete: {missing_failed_fields}; stderr={failed_stderr!r}",
+        )
+
+        matrix_data = json.loads(
+            (HERE / "f01-f14-matrix.json").read_text(encoding="utf-8")
+        )
+        f05 = next(case for case in matrix_data["cases"] if case["id"] == "F05")
+        f05_skip_text = " ".join(f05.get("skip_rules", []))
+        prechecks = {
+            "totp_fixture_selftest": {"status": "PASS", "exit_status": 0},
+            "private_input_harness": {
+                "status": "PASS",
+                "fixture_status": "PASS",
+                "exit_status": 0,
+            },
+            "policy_fixture_selftest": {"status": "PASS", "exit_status": 0},
+            "runbook_fixture_selftest": {"status": "PASS", "exit_status": 0},
+            "leak_scan": {"status": "PASS", "exit_status": 0},
+        }
+        full_probe = {
+            "status": "PASS",
+            "totp_v1_feature_active": True,
+            "twofa_command_present": True,
+            "twofa_stdin_flag_present": True,
+            "twofa_listen_flag_present": True,
+        }
+        f05_result = run_matrix.evaluate_case(
+            f05, prechecks, True, False, True, full_probe
+        )
+        check(
+            checks,
+            "f05_skip_rule_matches_require_cli_behavior",
+            "runtime/CLI tests are not reported executed" not in f05_skip_text
+            and "FAIL with --require-cli when the CLI surface is required but absent or incomplete"
+            in f05_skip_text
+            and f05_result.get("status") == "SKIP"
+            and any(
+                "not executed by this runner invocation" in json.dumps(layer)
+                for layer in f05_result.get("layers", {}).values()
+            ),
+            "F05 skip rule must describe missing runtime/CLI evidence as SKIP, not FAIL",
         )
 
     failed = [item for item in checks if item["status"] != "PASS"]
