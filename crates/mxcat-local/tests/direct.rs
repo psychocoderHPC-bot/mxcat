@@ -565,6 +565,121 @@ async fn tls_handshake_deadline_is_five_seconds() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn client_attempt_timeout_is_bounded_by_caller_deadline() {
+    let lab = Lab::new();
+    let client = DirectClient::from_identity_dir(&lab.connector_dir).unwrap();
+    let raw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = raw_listener.local_addr().unwrap();
+    let stall = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((tcp, _)) = raw_listener.accept().await {
+            held.push(tcp);
+        }
+    });
+
+    let started = Instant::now();
+    let discover = client
+        .discover_with_peer(address, &service("foo"), deadline(250))
+        .await;
+    assert!(
+        matches!(discover, Err(LocalError::Timeout("startup"))),
+        "{discover:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "discover exceeded caller deadline: {:?}",
+        started.elapsed()
+    );
+
+    let started = Instant::now();
+    let connect = client
+        .connect(address, &service("foo"), deadline(250))
+        .await;
+    assert!(
+        matches!(connect, Err(LocalError::Timeout("startup"))),
+        "{connect:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "connect exceeded caller deadline: {:?}",
+        started.elapsed()
+    );
+
+    stall.abort();
+    let _ = stall.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn discover_attempt_timeout_covers_offer_stall() {
+    let lab = Lab::new();
+    let client = DirectClient::from_identity_dir(&lab.connector_dir).unwrap();
+    let (address, server) = spawn_scripted_tls_server(&lab, |mut channel| {
+        Box::pin(async move {
+            let discover = channel.recv().await.unwrap();
+            assert_eq!(discover.kind, EnvelopeKind::Discover);
+            sleep(Duration::from_secs(60)).await;
+        })
+    })
+    .await;
+
+    let started = Instant::now();
+    let result = client
+        .discover_with_peer(address, &service("foo"), deadline(250))
+        .await;
+    assert!(
+        matches!(result, Err(LocalError::Timeout("startup"))),
+        "{result:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "discover offer stall exceeded caller deadline: {:?}",
+        started.elapsed()
+    );
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn connect_attempt_timeout_covers_reserve_grant_stall() {
+    let lab = Lab::new();
+    let client = DirectClient::from_identity_dir(&lab.connector_dir).unwrap();
+    let (address, server) = spawn_scripted_tls_server(&lab, |mut channel| {
+        Box::pin(async move {
+            let discover = channel.recv().await.unwrap();
+            assert_eq!(discover.kind, EnvelopeKind::Discover);
+            let offer_instance = fresh_instance_id().unwrap();
+            let mut offer = Envelope::new(EnvelopeKind::Offer, service("foo")).unwrap();
+            offer.request_id = Some(RequestId::from(discover.id.clone()));
+            offer.instance = Some(offer_instance);
+            offer.port = Some(Port::new(18080).unwrap());
+            offer.mode = Some(ServiceMode::Exclusive);
+            offer.availability = Some(Availability::Available);
+            channel.send(&offer).await.unwrap();
+            let reserve = channel.recv().await.unwrap();
+            assert_eq!(reserve.kind, EnvelopeKind::Reserve);
+            sleep(Duration::from_secs(60)).await;
+        })
+    })
+    .await;
+
+    let started = Instant::now();
+    let result = client
+        .connect(address, &service("foo"), deadline(250))
+        .await;
+    assert!(
+        matches!(result, Err(LocalError::Timeout("startup"))),
+        "{result:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "reserve/grant stall exceeded caller deadline: {:?}",
+        started.elapsed()
+    );
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn client_deadline_bounds_tls_handshake_for_discover_and_connect() {
     let lab = Lab::new();
     let raw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1126,9 +1241,10 @@ async fn signal_channel_peer_reset_maps_to_connection_closed() {
         LocalError::ConnectionClosed,
         "peer reset must map to ConnectionClosed, not frame/protocol corruption"
     );
-    let _ = timeout(Duration::from_secs(2), server)
+    timeout(Duration::from_secs(2), server)
         .await
-        .expect("scripted server done");
+        .expect("scripted server done")
+        .expect("scripted server task");
 }
 
 #[tokio::test]
@@ -1265,6 +1381,66 @@ async fn send_cancel_marks_connector_session_closed_and_rejects_further_io() {
     assert_eq!(received.kind, EnvelopeKind::Cancel);
     assert!(listener_session.is_closed());
     assert_eq!(listener.status().active_sessions, 0);
+    listener.shutdown().await;
+}
+
+#[tokio::test]
+async fn terminal_recv_frame_error_closes_tls_channel() {
+    let lab = Lab::new();
+    let mut listener = DirectListener::bind(config(&lab, ServiceMode::Exclusive))
+        .await
+        .unwrap();
+    let address = listener.local_addr();
+    let mut stream = raw_tls_stream(&lab, address).await;
+    let svc = service("foo");
+    let discover = Envelope::discover(svc.clone()).unwrap();
+    let discover_bytes = mxcat_local::encode_envelope(&discover).unwrap();
+    mxcat_local::write_frame(&mut stream, &discover_bytes)
+        .await
+        .unwrap();
+    let offer_payload = mxcat_local::read_frame(&mut stream).await.unwrap();
+    let offer = mxcat_local::decode_envelope(&offer_payload).unwrap();
+    assert_eq!(offer.kind, EnvelopeKind::Offer);
+    let mut reserve = Envelope::new(EnvelopeKind::Reserve, svc).unwrap();
+    reserve.request_id = Some(RequestId::from(offer.id.clone()));
+    reserve.instance = offer.instance.clone();
+    reserve.attempt = Some(mxcat_local::fresh_attempt_id().unwrap());
+    let reserve_bytes = mxcat_local::encode_envelope(&reserve).unwrap();
+    mxcat_local::write_frame(&mut stream, &reserve_bytes)
+        .await
+        .unwrap();
+    let grant_payload = mxcat_local::read_frame(&mut stream).await.unwrap();
+    let grant = mxcat_local::decode_envelope(&grant_payload).unwrap();
+    assert_eq!(grant.kind, EnvelopeKind::Grant);
+
+    let mut listener_session = accept_session(&mut listener).await;
+    assert!(!listener_session.is_closed());
+
+    // A zero-length frame triggers a terminal frame error while the peer keeps
+    // its TLS connection open.
+    stream.write_all(&[0u8; 4]).await.unwrap();
+    stream.flush().await.unwrap();
+    let err = timeout(Duration::from_secs(2), listener_session.recv())
+        .await
+        .expect("recv must fail on zero-length frame")
+        .unwrap_err();
+    assert!(
+        matches!(err, LocalError::Frame(mxcat_local::FrameError::ZeroLength)),
+        "{err:?}"
+    );
+    assert!(listener_session.is_closed());
+    assert_eq!(listener.status().active_sessions, 0);
+
+    // Keep the Session alive so closure proves the terminal error shut down the
+    // TLS channel instead of relying on Session::drop.
+    let peer_read = timeout(Duration::from_secs(2), mxcat_local::read_frame(&mut stream))
+        .await
+        .expect("peer must observe closed TLS channel");
+    assert!(
+        peer_read.is_err(),
+        "peer must not read a frame after terminal session error: {peer_read:?}"
+    );
+    drop(listener_session);
     listener.shutdown().await;
 }
 
@@ -1427,7 +1603,10 @@ async fn client_rejects_unbound_discover_busy_and_reject_responses() {
         .await
         .unwrap_err();
     assert!(matches!(err, LocalError::UnexpectedEnvelope(_)), "{err:?}");
-    let _ = timeout(Duration::from_secs(1), server).await;
+    timeout(Duration::from_secs(1), server)
+        .await
+        .expect("scripted server timed out")
+        .expect("scripted server task");
 
     let (address, server) = spawn_scripted_tls_server(&lab, |mut channel| {
         Box::pin(async move {
@@ -1445,7 +1624,10 @@ async fn client_rejects_unbound_discover_busy_and_reject_responses() {
         .await
         .unwrap_err();
     assert!(matches!(err, LocalError::UnexpectedEnvelope(_)), "{err:?}");
-    let _ = timeout(Duration::from_secs(1), server).await;
+    timeout(Duration::from_secs(1), server)
+        .await
+        .expect("scripted server timed out")
+        .expect("scripted server task");
 }
 
 #[tokio::test]
@@ -1480,7 +1662,10 @@ async fn client_rejects_unbound_reserve_busy_and_reject_responses() {
         .await
         .unwrap_err();
     assert!(matches!(err, LocalError::UnexpectedEnvelope(_)), "{err:?}");
-    let _ = timeout(Duration::from_secs(1), server).await;
+    timeout(Duration::from_secs(1), server)
+        .await
+        .expect("scripted server timed out")
+        .expect("scripted server task");
 
     let (address, server) = spawn_scripted_tls_server(&lab, |mut channel| {
         Box::pin(async move {
@@ -1508,7 +1693,10 @@ async fn client_rejects_unbound_reserve_busy_and_reject_responses() {
         .await
         .unwrap_err();
     assert!(matches!(err, LocalError::UnexpectedEnvelope(_)), "{err:?}");
-    let _ = timeout(Duration::from_secs(1), server).await;
+    timeout(Duration::from_secs(1), server)
+        .await
+        .expect("scripted server timed out")
+        .expect("scripted server task");
 
     let (address, server) = spawn_scripted_tls_server(&lab, |mut channel| {
         Box::pin(async move {
@@ -1600,6 +1788,14 @@ async fn stale_instance_reserve_refusal_maps_to_stale_instance() {
 
 #[tokio::test]
 async fn pinned_connect_rejects_same_san_replayed_instance_with_different_key() {
+    #[derive(Debug)]
+    struct EvilListenerReport {
+        connections: usize,
+        frames_per_connection: Vec<Vec<EnvelopeKind>>,
+        plain_reserve_seen: bool,
+        plain_grant_sent: bool,
+    }
+
     let lab = Lab::new();
     let listener = DirectListener::bind(config(&lab, ServiceMode::Exclusive))
         .await
@@ -1630,48 +1826,91 @@ async fn pinned_connect_rejects_same_san_replayed_instance_with_different_key() 
     let replay_instance = offer.instance.clone();
     let service_name = service("foo");
     let server = tokio::spawn(async move {
-        for _ in 0..2 {
-            let Ok(Ok((tcp, _))) = timeout(Duration::from_secs(3), raw.accept()).await else {
-                break;
-            };
-            let Ok(Ok((mut stream, _peer))) = timeout(
-                Duration::from_secs(2),
-                mxcat_local::tls::accept_tls(&acceptor, tcp, &names),
-            )
+        let mut report = EvilListenerReport {
+            connections: 0,
+            frames_per_connection: Vec::new(),
+            plain_reserve_seen: false,
+            plain_grant_sent: false,
+        };
+
+        // Connection 1: unpinned replay connection completes discover/offer and
+        // reserve/grant, which demonstrates the server is otherwise functional.
+        let (tcp, _) = timeout(Duration::from_secs(3), raw.accept())
             .await
-            else {
-                continue;
-            };
-            // The pinned connection must reject the certificate before sending
-            // any service name.
-            let Ok(payload) = mxcat_local::read_frame(&mut stream).await else {
-                continue;
-            };
-            let discover = mxcat_local::decode_envelope(&payload).unwrap();
-            assert_eq!(discover.kind, EnvelopeKind::Discover);
-            let mut offer_env = Envelope::new(EnvelopeKind::Offer, service_name.clone()).unwrap();
-            offer_env.request_id = Some(RequestId::from(discover.id.clone()));
-            offer_env.instance = Some(replay_instance.clone());
-            offer_env.port = Some(Port::new(18080).unwrap());
-            offer_env.mode = Some(ServiceMode::Exclusive);
-            offer_env.availability = Some(Availability::Available);
-            let bytes = mxcat_local::encode_envelope(&offer_env).unwrap();
-            mxcat_local::write_frame(&mut stream, &bytes).await.unwrap();
-            let payload = mxcat_local::read_frame(&mut stream).await.unwrap();
-            let reserve = mxcat_local::decode_envelope(&payload).unwrap();
-            assert_eq!(reserve.kind, EnvelopeKind::Reserve);
-            let mut grant = Envelope::new(EnvelopeKind::Grant, service_name.clone()).unwrap();
-            grant.request_id = Some(RequestId::from(reserve.id.clone()));
-            grant.instance = Some(replay_instance.clone());
-            grant.attempt = reserve.attempt.clone();
-            grant.session = Some(fresh_session_id().unwrap());
-            grant.auth_method = Some(mxcat_local::LocalAuthMethod::CertificateV1);
-            grant.handshake_limit_ms = Some(mxcat_protocol::DurationMs::from_millis(30_000));
-            grant.heartbeat_ms = Some(mxcat_protocol::DurationMs::from_millis(20_000));
-            grant.lease_timeout_ms = Some(mxcat_protocol::DurationMs::from_millis(120_000));
-            let bytes = mxcat_local::encode_envelope(&grant).unwrap();
-            mxcat_local::write_frame(&mut stream, &bytes).await.unwrap();
+            .expect("unpinned accept timed out")
+            .expect("unpinned accept");
+        report.connections += 1;
+        report.frames_per_connection.push(Vec::new());
+        let (mut stream, _peer) = timeout(
+            Duration::from_secs(2),
+            mxcat_local::tls::accept_tls(&acceptor, tcp, &names),
+        )
+        .await
+        .expect("unpinned TLS accept timed out")
+        .expect("unpinned TLS accept");
+        let payload = mxcat_local::read_frame(&mut stream)
+            .await
+            .expect("unpinned discover frame");
+        let discover = mxcat_local::decode_envelope(&payload).unwrap();
+        assert_eq!(discover.kind, EnvelopeKind::Discover);
+        report.frames_per_connection[0].push(discover.kind);
+        let mut offer_env = Envelope::new(EnvelopeKind::Offer, service_name.clone()).unwrap();
+        offer_env.request_id = Some(RequestId::from(discover.id.clone()));
+        offer_env.instance = Some(replay_instance.clone());
+        offer_env.port = Some(Port::new(18080).unwrap());
+        offer_env.mode = Some(ServiceMode::Exclusive);
+        offer_env.availability = Some(Availability::Available);
+        let bytes = mxcat_local::encode_envelope(&offer_env).unwrap();
+        mxcat_local::write_frame(&mut stream, &bytes).await.unwrap();
+        let payload = mxcat_local::read_frame(&mut stream)
+            .await
+            .expect("unpinned reserve frame");
+        let reserve = mxcat_local::decode_envelope(&payload).unwrap();
+        assert_eq!(reserve.kind, EnvelopeKind::Reserve);
+        report.frames_per_connection[0].push(reserve.kind);
+        report.plain_reserve_seen = true;
+        let mut grant = Envelope::new(EnvelopeKind::Grant, service_name.clone()).unwrap();
+        grant.request_id = Some(RequestId::from(reserve.id.clone()));
+        grant.instance = Some(replay_instance.clone());
+        grant.attempt = reserve.attempt.clone();
+        grant.session = Some(fresh_session_id().unwrap());
+        grant.auth_method = Some(mxcat_local::LocalAuthMethod::CertificateV1);
+        grant.handshake_limit_ms = Some(mxcat_protocol::DurationMs::from_millis(30_000));
+        grant.heartbeat_ms = Some(mxcat_protocol::DurationMs::from_millis(20_000));
+        grant.lease_timeout_ms = Some(mxcat_protocol::DurationMs::from_millis(120_000));
+        let bytes = mxcat_local::encode_envelope(&grant).unwrap();
+        mxcat_local::write_frame(&mut stream, &bytes).await.unwrap();
+        report.plain_grant_sent = true;
+        drop(stream);
+
+        // Connection 2: the pinned connection must reject the certificate before
+        // sending any frame (no Discover, Reserve or Grant request).
+        let (tcp, _) = timeout(Duration::from_secs(3), raw.accept())
+            .await
+            .expect("pinned accept timed out")
+            .expect("pinned accept");
+        report.connections += 1;
+        report.frames_per_connection.push(Vec::new());
+        match timeout(
+            Duration::from_secs(2),
+            mxcat_local::tls::accept_tls(&acceptor, tcp, &names),
+        )
+        .await
+        {
+            Ok(Ok((mut stream, _peer))) => {
+                match timeout(Duration::from_secs(2), mxcat_local::read_frame(&mut stream)).await {
+                    Ok(Ok(payload)) => {
+                        let envelope = mxcat_local::decode_envelope(&payload).unwrap();
+                        report.frames_per_connection[1].push(envelope.kind);
+                    }
+                    Ok(Err(_)) => {}
+                    Err(_) => panic!("pinned connection stayed open without a frame or close"),
+                }
+            }
+            Ok(Err(_)) => {}
+            Err(_) => panic!("pinned TLS accept timed out"),
         }
+        report
     });
 
     // Without pinning, a trusted certificate with the same SAN that replays the
@@ -1692,9 +1931,29 @@ async fn pinned_connect_rejects_same_san_replayed_instance_with_different_key() 
         matches!(pinned, Err(LocalError::PeerRejected(_))),
         "pinned connect must reject a different key: {pinned:?}"
     );
-    let _ = timeout(Duration::from_secs(3), server).await;
+    let report = timeout(Duration::from_secs(3), server)
+        .await
+        .expect("evil listener timed out")
+        .expect("evil listener task");
+    assert_eq!(report.connections, 2, "{report:?}");
+    assert!(report.plain_reserve_seen, "{report:?}");
+    assert!(report.plain_grant_sent, "{report:?}");
+    assert_eq!(
+        report.frames_per_connection[0],
+        vec![EnvelopeKind::Discover, EnvelopeKind::Reserve],
+        "unpinned replay flow must complete discovery and reserve: {report:?}"
+    );
+    assert!(
+        report.frames_per_connection[1].is_empty(),
+        "pinned connect must not send any frame before rejection: {report:?}"
+    );
+    assert!(
+        !report.frames_per_connection[1]
+            .iter()
+            .any(|kind| matches!(kind, EnvelopeKind::Reserve | EnvelopeKind::Grant)),
+        "pinned connect must not send Reserve or Grant: {report:?}"
+    );
 }
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn active_session_recv_survives_split_frame_across_stats_tick() {
     let lab = Lab::new();

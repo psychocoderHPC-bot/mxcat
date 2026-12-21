@@ -22,6 +22,8 @@ pub struct SignalChannel {
     channel_binding: [u8; 32],
     /// Decoded stream bytes retained across cancelled `recv` futures.
     read_buf: Vec<u8>,
+    #[cfg(test)]
+    fail_next_send: bool,
     /// Outgoing frame bytes retained across cancelled `send` futures.
     write_state: FrameWriter,
 }
@@ -43,8 +45,16 @@ impl SignalChannel {
             peer,
             channel_binding,
             read_buf: Vec::new(),
+            #[cfg(test)]
+            fail_next_send: false,
             write_state: FrameWriter::new(),
         })
+    }
+
+    /// Deterministically fail the next `send` before touching the TLS stream.
+    #[cfg(test)]
+    pub(crate) fn fail_next_send(&mut self) {
+        self.fail_next_send = true;
     }
 
     /// Verified peer certificate principal.
@@ -63,6 +73,11 @@ impl SignalChannel {
     /// this future on a `select!` branch does not desynchronize the stream:
     /// the next send finishes the interrupted frame before writing the next.
     pub async fn send(&mut self, envelope: &Envelope) -> LocalResult<()> {
+        #[cfg(test)]
+        if self.fail_next_send {
+            self.fail_next_send = false;
+            return Err(LocalError::ConnectionClosed);
+        }
         let payload = encode_envelope(envelope)?;
         self.write_state
             .write_payload(&mut self.stream, &payload)
