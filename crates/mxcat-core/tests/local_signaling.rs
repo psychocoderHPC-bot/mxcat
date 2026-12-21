@@ -250,10 +250,7 @@ fn signaling_accepts_link_local_unicast_while_application_targets_reject_it() {
     assert_eq!(bind_v6.ip().to_string(), "fe80::1");
     assert!(bind_v6.validate().is_ok());
     assert!(SignalBind::parse("[fe80::1]:0").is_err());
-    assert!(matches!(
-        DirectSpec::listener(bind_v4.clone(), dir.clone(), None),
-        Ok(_)
-    ));
+    assert!(DirectSpec::listener(bind_v4.clone(), dir.clone(), None).is_ok());
 
     let peer_v4 = PeerEndpoint::parse("169.254.10.20:19000").expect("link-local IPv4 peer");
     assert_eq!(peer_v4.ip().to_string(), "169.254.10.20");
