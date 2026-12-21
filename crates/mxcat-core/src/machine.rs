@@ -3985,11 +3985,10 @@ impl SessionMachine {
     fn capability_is_stored_active(&self, capability: &AuthorizedSession) -> bool {
         self.admissions.values().any(|admission| {
             admission.state == AdmissionState::Active
-                && admission.authorization.as_ref().is_some_and(|stored| {
-                    stored.is_live()
-                        && stored.session_id() == capability.session_id()
-                        && stored.generation() == capability.generation()
-                })
+                && admission
+                    .authorization
+                    .as_ref()
+                    .is_some_and(|stored| stored.is_same_capability(capability))
         })
     }
 
