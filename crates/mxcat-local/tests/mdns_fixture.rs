@@ -6,7 +6,6 @@
 mod common;
 
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use mxcat_local::mdns::{
@@ -395,12 +394,14 @@ const MDNS_TEST_TIMEOUT: Duration = Duration::from_secs(2);
 const MDNS_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Serialize live mDNS daemon tests so thread counts are process-wide stable.
-static MDNS_TEST_LOCK: Mutex<()> = Mutex::new(());
+static MDNS_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-fn mdns_test_guard() -> MutexGuard<'static, ()> {
-    MDNS_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+fn mdns_test_guard_sync() -> tokio::sync::MutexGuard<'static, ()> {
+    MDNS_TEST_LOCK.blocking_lock()
+}
+
+async fn mdns_test_guard() -> tokio::sync::MutexGuard<'static, ()> {
+    MDNS_TEST_LOCK.lock().await
 }
 
 fn mdns_daemon_thread_count() -> Option<usize> {
@@ -471,7 +472,7 @@ async fn wait_for_discovery_in_flight<T>(task: &tokio::task::JoinHandle<T>, base
 
 #[test]
 fn browser_and_advertiser_drop_shut_down_daemon_repeatedly() {
-    let _guard = mdns_test_guard();
+    let _guard = mdns_test_guard_sync();
     let Some(interface) = eligible_mdns_interface() else {
         return;
     };
@@ -533,7 +534,7 @@ async fn scoped_discovery_rejects_subnet_not_containing_interface_ipv4() {
 
 #[test]
 fn production_advertiser_requires_selected_ipv4_in_daemon_membership() {
-    let _guard = mdns_test_guard();
+    let _guard = mdns_test_guard_sync();
     let Some(interface) = eligible_mdns_interface() else {
         return;
     };
@@ -583,7 +584,7 @@ fn production_advertiser_requires_selected_ipv4_in_daemon_membership() {
 
 #[tokio::test]
 async fn cancellation_token_stops_inflight_discovery_promptly_without_thread_leak() {
-    let _guard = mdns_test_guard();
+    let _guard = mdns_test_guard().await;
     let Some(interface) = eligible_mdns_interface() else {
         return;
     };
@@ -629,7 +630,7 @@ async fn cancellation_token_stops_inflight_discovery_promptly_without_thread_lea
 
 #[tokio::test]
 async fn cancelled_discovery_future_shuts_down_browser_daemon() {
-    let _guard = mdns_test_guard();
+    let _guard = mdns_test_guard().await;
     let Some(interface) = eligible_mdns_interface() else {
         return;
     };

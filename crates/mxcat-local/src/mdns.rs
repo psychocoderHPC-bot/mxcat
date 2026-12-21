@@ -1076,24 +1076,46 @@ mod tests {
         assert!(error.contains("explicit direct signaling mode"));
     }
 
-    fn live_thread_count() -> Option<usize> {
-        std::fs::read_dir("/proc/self/task")
-            .ok()
-            .map(|entries| entries.count())
+    fn mdns_daemon_thread_count() -> Option<usize> {
+        let mut count = 0;
+        for entry in std::fs::read_dir("/proc/self/task").ok()?.flatten() {
+            let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) else {
+                continue;
+            };
+            if comm.trim_end() == "mDNS_daemon" {
+                count += 1;
+            }
+        }
+        Some(count)
+    }
+
+    fn wait_for_mdns_daemon_threads(expected: usize, context: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let count = mdns_daemon_thread_count().expect("read mDNS daemon thread count");
+            if count == expected {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{context}: expected {expected} mDNS daemon threads, observed {count}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]
     fn daemon_guard_shuts_down_on_error_and_drop_without_thread_leak() {
+        let Some(baseline) = mdns_daemon_thread_count() else {
+            return;
+        };
         let Ok(mut probe) = MdnsDaemonGuard::new() else {
             // mDNS daemon sockets are unavailable in this environment.
             return;
         };
         probe.shutdown();
         drop(probe);
-        std::thread::sleep(Duration::from_millis(50));
-        let Some(baseline) = live_thread_count() else {
-            return;
-        };
+        wait_for_mdns_daemon_threads(baseline, "probe shutdown");
         for _ in 0..8 {
             let result: Result<(), MdnsError> = (|| {
                 let guard = MdnsDaemonGuard::new()?;
@@ -1102,11 +1124,11 @@ mod tests {
             })();
             assert!(result.is_err());
         }
-        std::thread::sleep(Duration::from_millis(150));
-        let after = live_thread_count().unwrap_or(baseline);
-        assert!(
-            after <= baseline + 2,
-            "mDNS daemon threads leaked across failing startups: before={baseline} after={after}"
+        wait_for_mdns_daemon_threads(baseline, "failing startup drop");
+        let after = mdns_daemon_thread_count().unwrap_or(baseline);
+        assert_eq!(
+            after, baseline,
+            "mDNS daemon threads leaked across failing startups"
         );
     }
 
