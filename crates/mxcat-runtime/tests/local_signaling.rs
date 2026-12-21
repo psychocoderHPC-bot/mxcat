@@ -195,7 +195,7 @@ fn direct_signal(
         peer,
         ice_interface: ice_interface.map(str::to_owned),
         identity_dir: identity_dir.to_string_lossy().into_owned(),
-        startup_timeout_ms: if listener { None } else { Some(5_000) },
+        startup_timeout_ms: if listener { None } else { Some(30_000) },
         local_subnets: Vec::new(),
         remote_subnets: Vec::new(),
     }
@@ -248,7 +248,7 @@ fn local_connect(
         allow_from: Vec::new(),
         device: None,
         wait_ms: 0,
-        discovery_timeout_ms: 10_000,
+        discovery_timeout_ms: 1_000,
         ice: host_only(),
         signaling,
         authorization_method: None,
