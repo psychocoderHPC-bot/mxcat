@@ -1038,6 +1038,7 @@ pub struct ChildSession {
     pub lines: std::sync::mpsc::Receiver<String>,
     stdout_reader: Option<std::thread::JoinHandle<()>>,
     stderr_pipe: Option<std::process::ChildStderr>,
+    reaped: bool,
 }
 
 impl ChildSession {
@@ -1070,13 +1071,14 @@ impl ChildSession {
             lines: rx,
             stdout_reader: Some(reader),
             stderr_pipe: Some(stderr),
+            reaped: false,
         }
     }
 
     pub fn wait_line(&self, timeout: Duration) -> String {
-        self.lines
-            .recv_timeout(timeout)
-            .expect("timed out waiting for child output line")
+        self.lines.recv_timeout(timeout).unwrap_or_else(|error| {
+            panic!("timed out waiting for child output line after {timeout:?}: {error}")
+        })
     }
 
     pub fn wait_output_line<F>(&self, timeout: Duration, predicate: F) -> String
@@ -1099,7 +1101,30 @@ impl ChildSession {
 
     pub fn finish(mut self, timeout: Duration) -> (std::process::ExitStatus, String, String) {
         use std::io::Read;
-        let status = wait_child(&mut self.child, timeout).expect("child did not exit in time");
+        let status = match wait_child(&mut self.child, timeout) {
+            Some(status) => status,
+            None => {
+                let _ = self.child.kill();
+                let wait_result = self.child.wait();
+                self.reaped = true;
+                let mut stderr_text = String::new();
+                if let Some(mut stderr) = self.stderr_pipe.take() {
+                    let _ = stderr.read_to_string(&mut stderr_text);
+                }
+                if let Some(reader) = self.stdout_reader.take() {
+                    let _ = reader.join();
+                }
+                let mut stdout_lines = Vec::new();
+                while let Ok(line) = self.lines.try_recv() {
+                    stdout_lines.push(line);
+                }
+                panic!(
+                    "child did not exit within {timeout:?}; killed and reaped (wait={wait_result:?}); stdout: {}; stderr: {stderr_text}",
+                    stdout_lines.join("\n")
+                );
+            }
+        };
+        self.reaped = true;
         let mut stderr_text = String::new();
         if let Some(mut stderr) = self.stderr_pipe.take() {
             let _ = stderr.read_to_string(&mut stderr_text);
@@ -1117,6 +1142,20 @@ impl ChildSession {
             format!("{}\n", stdout_lines.join("\n"))
         };
         (status, stdout_text, stderr_text)
+    }
+}
+
+impl Drop for ChildSession {
+    fn drop(&mut self) {
+        if !self.reaped {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            self.reaped = true;
+        }
+        drop(self.stderr_pipe.take());
+        if let Some(reader) = self.stdout_reader.take() {
+            let _ = reader.join();
+        }
     }
 }
 

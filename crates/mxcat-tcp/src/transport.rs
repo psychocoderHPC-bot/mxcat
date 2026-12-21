@@ -48,7 +48,7 @@ pub fn parse_stream_label(label: &str) -> Option<u64> {
         return None;
     }
     let id = rest.parse::<u64>().ok()?;
-    (id != 0).then_some(id)
+    (id != 0 && id <= MAX_STREAM_ID).then_some(id)
 }
 
 /// Transport-provider error.
@@ -142,7 +142,20 @@ impl StreamChannel {
 
     /// Split the channel into its bounded frame sender and receiver.
     pub fn into_io(self) -> (mpsc::Sender<Frame>, mpsc::Receiver<Frame>) {
-        (self.sender, self.receiver)
+        let (sender, receiver, _closed) = self.into_io_with_closed();
+        (sender, receiver)
+    }
+
+    /// Split the channel into its bounded frame sender, receiver and closure
+    /// token so active forwarders observe channel-only closure.
+    pub fn into_io_with_closed(
+        self,
+    ) -> (
+        mpsc::Sender<Frame>,
+        mpsc::Receiver<Frame>,
+        CancellationToken,
+    ) {
+        (self.sender, self.receiver, self.closed)
     }
 
     /// Close the channel and release its queue endpoints.
@@ -194,6 +207,9 @@ mod tests {
             "mxcat.v1.tcp.-1",
             "mxcat.v1.tcp.1.extra",
             "mxcat.v1.tcp.1 ",
+            "mxcat.v1.tcp.4097",
+            "mxcat.v1.tcp.5000",
+            "mxcat.v1.tcp.18446744073709551616",
         ] {
             assert_eq!(parse_stream_label(invalid), None, "{invalid}");
         }

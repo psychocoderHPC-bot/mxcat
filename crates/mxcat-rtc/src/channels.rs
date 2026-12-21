@@ -10,6 +10,15 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// Maximum permits accepted by `tokio::sync::Semaphore`.
+///
+/// Configuration validation is compiled without the WebRTC backend, so the
+/// same bound is kept here and checked before every `Semaphore::new` call.
+#[cfg(feature = "webrtc-backend")]
+const SEMAPHORE_MAX_PERMITS: usize = tokio::sync::Semaphore::MAX_PERMITS;
+#[cfg(not(feature = "webrtc-backend"))]
+const SEMAPHORE_MAX_PERMITS: usize = usize::MAX >> 3;
+
 /// Default per-channel WebRTC send-buffer limit.
 pub const DEFAULT_SEND_BUFFER_LIMIT_BYTES: usize = 128 * 1024;
 /// Default outbound application-queue frame bound per channel.
@@ -203,6 +212,14 @@ impl ChannelConfig {
         if self.send_buffer_limit_bytes > u32::MAX as usize
             || self.outbound_queue_bytes > u32::MAX as usize
             || self.receive_queue_bytes > u32::MAX as usize
+        {
+            return Err(ConfigError::LimitTooLarge);
+        }
+        if self.outbound_queue_bytes > SEMAPHORE_MAX_PERMITS
+            || self.outbound_queue_frames > SEMAPHORE_MAX_PERMITS
+            || self.receive_queue_bytes > SEMAPHORE_MAX_PERMITS
+            || self.receive_queue_frames > SEMAPHORE_MAX_PERMITS
+            || self.max_frame_bytes > SEMAPHORE_MAX_PERMITS
         {
             return Err(ConfigError::LimitTooLarge);
         }
@@ -629,11 +646,15 @@ mod backend {
 
         fn abort(&self, error: Option<ChannelError>) {
             let mut state = self.state.lock().expect("inbound queue mutex poisoned");
+            let was_closed = state.closed;
             state.closed = true;
             state.frames.clear();
             state.bytes = 0;
-            if error.is_some() {
-                state.error = error;
+            // Only the first terminal transition publishes an error. Later
+            // close paths may clear frames or propagate the winning error, but
+            // must not re-publish an error after a receiver consumed it.
+            if !was_closed && let Some(error) = error {
+                state.error = Some(error);
             }
             drop(state);
             self.not_empty.notify_waiters();
@@ -657,6 +678,10 @@ mod backend {
         closed: AtomicBool,
         open: AtomicBool,
         terminal_error: Mutex<Option<ChannelError>>,
+        #[cfg(test)]
+        terminal_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+        #[cfg(test)]
+        terminal_lock_waiters: std::sync::atomic::AtomicUsize,
         open_notify: Notify,
         outbound_bytes: Arc<Semaphore>,
         outbound_frames: Arc<Semaphore>,
@@ -667,10 +692,20 @@ mod backend {
     }
 
     impl ChannelInner {
-        fn closed_error(&self) -> ChannelError {
-            self.terminal_error
+        fn lock_terminal_error(&self) -> std::sync::MutexGuard<'_, Option<ChannelError>> {
+            #[cfg(test)]
+            self.terminal_lock_waiters.fetch_add(1, Ordering::SeqCst);
+            let guard = self
+                .terminal_error
                 .lock()
-                .expect("terminal error mutex poisoned")
+                .expect("terminal error mutex poisoned");
+            #[cfg(test)]
+            self.terminal_lock_waiters.fetch_sub(1, Ordering::SeqCst);
+            guard
+        }
+
+        fn closed_error(&self) -> ChannelError {
+            self.lock_terminal_error()
                 .clone()
                 .unwrap_or(ChannelError::Closed)
         }
@@ -818,30 +853,61 @@ mod backend {
             }
         }
 
+        /// Establish or reinforce the terminal outcome while holding the
+        /// terminal_error mutex across the synchronous inbound queue transition.
+        ///
+        /// `preserve_frames` keeps already-queued frames for a graceful remote
+        /// close. `force_abort` clears inbound frames even when another terminal
+        /// outcome already won; it propagates the stored winning error.
+        fn publish_terminal(
+            &self,
+            error: Option<ChannelError>,
+            preserve_frames: bool,
+            force_abort: bool,
+        ) -> bool {
+            let mut slot = self.lock_terminal_error();
+            let first = !self.closed.load(Ordering::Acquire);
+            if first {
+                if slot.is_none() {
+                    *slot = error;
+                }
+                #[cfg(test)]
+                {
+                    let hook = self
+                        .terminal_hook
+                        .lock()
+                        .expect("terminal hook mutex poisoned")
+                        .clone();
+                    if let Some(hook) = hook {
+                        hook();
+                    }
+                }
+                let winning_error = slot.clone();
+                // Publish closed/open state before notifying inbound waiters so
+                // a receiver that observes the terminal queue error also sees
+                // is_closed() immediately.
+                self.open.store(false, Ordering::Release);
+                self.closed.store(true, Ordering::Release);
+                if preserve_frames && winning_error.is_none() {
+                    self.inbound.close_graceful();
+                } else {
+                    self.inbound.abort(winning_error);
+                }
+            } else if force_abort {
+                let winning_error = slot.clone();
+                self.inbound.abort(winning_error);
+            }
+            first
+        }
+
         fn mark_remote_closed(&self, error: Option<ChannelError>) {
-            let first = !self.closed.swap(true, Ordering::AcqRel);
-            self.open.store(false, Ordering::Release);
-            self.cancel.cancel();
             // A backend error observed while another shutdown already closed the
             // channel must not reclassify its terminal outcome (e.g. a graceful
             // or peer-loss close racing local data-channel teardown).
-            if !first {
+            if !self.publish_terminal(error, true, false) {
                 return;
             }
-            if let Some(err) = &error {
-                let mut slot = self
-                    .terminal_error
-                    .lock()
-                    .expect("terminal error mutex poisoned");
-                if slot.is_none() {
-                    *slot = Some(err.clone());
-                }
-            }
-            if let Some(err) = error {
-                self.inbound.abort(Some(err));
-            } else {
-                self.inbound.close_graceful();
-            }
+            self.cancel.cancel();
             self.open_notify.notify_waiters();
         }
 
@@ -850,19 +916,11 @@ mod backend {
         }
 
         fn begin_shutdown(&self, error: Option<ChannelError>) {
-            self.closed.store(true, Ordering::Release);
-            self.open.store(false, Ordering::Release);
-            if let Some(err) = &error {
-                let mut slot = self
-                    .terminal_error
-                    .lock()
-                    .expect("terminal error mutex poisoned");
-                if slot.is_none() {
-                    *slot = Some(err.clone());
-                }
-            }
+            // Propagate the stored winning error (including one set by a
+            // concurrent fail) into the inbound abort so a later `None` cannot
+            // close the queue without publishing that error.
+            self.publish_terminal(error, false, true);
             self.cancel.cancel();
-            self.inbound.abort(error);
             self.open_notify.notify_waiters();
         }
     }
@@ -1008,6 +1066,10 @@ mod backend {
                 closed: AtomicBool::new(false),
                 open: AtomicBool::new(false),
                 terminal_error: Mutex::new(None),
+                #[cfg(test)]
+                terminal_hook: Mutex::new(None),
+                #[cfg(test)]
+                terminal_lock_waiters: std::sync::atomic::AtomicUsize::new(0),
                 open_notify: Notify::new(),
                 outbound_bytes,
                 outbound_frames,
@@ -1164,13 +1226,21 @@ mod backend {
 
     #[cfg(test)]
     mod tests {
-        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::task::Poll;
         use std::time::Duration;
 
         use bytes::BytesMut;
+        use tokio::sync::Semaphore;
+        use tokio::sync::mpsc::{self, UnboundedReceiver};
+        use tokio_util::sync::CancellationToken;
         use webrtc::data_channel::{DataChannelEvent, RTCDataChannelMessage};
 
-        use super::{Channel, ChannelConfig, ChannelError, ChannelKind, FakeDataChannel};
+        use super::{
+            Channel, ChannelConfig, ChannelError, ChannelHandle, ChannelInner, ChannelKind,
+            FakeDataChannel, InboundQueue, OutboundFrame, TaskSet,
+        };
 
         fn binary_message(data: &[u8]) -> DataChannelEvent {
             DataChannelEvent::OnMessage(RTCDataChannelMessage {
@@ -1192,6 +1262,221 @@ mod backend {
             tokio::time::timeout(Duration::from_secs(1), channel.recv())
                 .await
                 .expect("channel recv timeout")
+        }
+
+        fn test_inner(
+            config: ChannelConfig,
+        ) -> (Arc<ChannelInner>, UnboundedReceiver<OutboundFrame>) {
+            let (outbound_tx, outbound_rx) = mpsc::unbounded_channel();
+            let inbound = Arc::new(InboundQueue::new(
+                config.receive_queue_frames,
+                config.receive_queue_bytes,
+            ));
+            let kind = ChannelKind::Stream { id: 99 };
+            let inner = Arc::new(ChannelInner {
+                kind,
+                label: kind.label(),
+                dc: Mutex::new(None),
+                cancel: CancellationToken::new(),
+                closed: AtomicBool::new(false),
+                open: AtomicBool::new(false),
+                terminal_error: Mutex::new(None),
+                terminal_hook: Mutex::new(None),
+                terminal_lock_waiters: std::sync::atomic::AtomicUsize::new(0),
+                open_notify: tokio::sync::Notify::new(),
+                outbound_bytes: Arc::new(Semaphore::new(config.outbound_queue_bytes)),
+                outbound_frames: Arc::new(Semaphore::new(config.outbound_queue_frames)),
+                outbound_tx,
+                inbound,
+                config,
+                buffered_high_hints: AtomicU64::new(0),
+                buffered_low_hints: AtomicU64::new(0),
+            });
+            (inner, outbound_rx)
+        }
+
+        fn test_channel(inner: Arc<ChannelInner>) -> Channel {
+            Channel {
+                handle: Arc::new(ChannelHandle {
+                    inner,
+                    tasks: TaskSet::new(Vec::new()),
+                    lease: Mutex::new(None),
+                }),
+            }
+        }
+
+        #[test]
+        fn semaphore_limit_exceeding_config_is_rejected_before_construction() {
+            let over = Semaphore::MAX_PERMITS + 1;
+            let configs = [
+                ChannelConfig {
+                    outbound_queue_frames: over,
+                    ..ChannelConfig::default()
+                },
+                ChannelConfig {
+                    receive_queue_frames: over,
+                    ..ChannelConfig::default()
+                },
+                ChannelConfig {
+                    outbound_queue_bytes: over,
+                    ..ChannelConfig::default()
+                },
+                ChannelConfig {
+                    receive_queue_bytes: over,
+                    ..ChannelConfig::default()
+                },
+                ChannelConfig {
+                    max_frame_bytes: over,
+                    outbound_queue_bytes: over,
+                    receive_queue_bytes: over,
+                    credit: super::super::CreditConfig {
+                        initial_receive_credit: 1,
+                        max_receive_credit: 1,
+                    },
+                    ..ChannelConfig::default()
+                },
+            ];
+            for config in configs {
+                let fake = Arc::new(FakeDataChannel::new(Vec::new()));
+                let result = Channel::from_fake(ChannelKind::Control, fake, config);
+                assert!(
+                    matches!(result, Err(ChannelError::Protocol(_))),
+                    "over-limit config must be rejected before Semaphore::new: {:?}",
+                    result.err()
+                );
+            }
+        }
+
+        fn poll_once<F: std::future::Future>(
+            future: std::pin::Pin<&mut F>,
+        ) -> std::task::Poll<F::Output> {
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            future.poll(&mut context)
+        }
+
+        fn install_pause_hook(
+            inner: &ChannelInner,
+        ) -> (Arc<std::sync::Barrier>, Arc<std::sync::Barrier>) {
+            let entered = Arc::new(std::sync::Barrier::new(2));
+            let release = Arc::new(std::sync::Barrier::new(2));
+            let hook_entered = Arc::clone(&entered);
+            let hook_release = Arc::clone(&release);
+            *inner
+                .terminal_hook
+                .lock()
+                .expect("terminal hook mutex poisoned") = Some(Arc::new(move || {
+                hook_entered.wait();
+                hook_release.wait();
+            }));
+            (entered, release)
+        }
+
+        fn wait_for_terminal_lock_waiter(inner: &ChannelInner) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while inner.terminal_lock_waiters.load(Ordering::SeqCst) == 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "racing closer never attempted the terminal_error lock"
+                );
+                std::thread::yield_now();
+            }
+        }
+
+        #[test]
+        fn terminal_error_published_before_closed_and_cancel_visible() {
+            let (inner, _rx) = test_inner(ChannelConfig::default());
+            let (entered, release) = install_pause_hook(&inner);
+            let worker_inner = Arc::clone(&inner);
+            let worker = std::thread::spawn(move || {
+                worker_inner.fail(ChannelError::Backend("boom".to_owned()));
+            });
+            entered.wait();
+            assert!(
+                !inner.closed.load(Ordering::Acquire),
+                "closed became visible while terminal error was unpublished"
+            );
+            assert!(
+                !inner.cancel.is_cancelled(),
+                "cancel became visible while terminal error was unpublished"
+            );
+            release.wait();
+            worker.join().expect("fail thread panicked");
+            assert!(inner.cancel.is_cancelled());
+            assert!(inner.closed.load(Ordering::Acquire));
+            assert_eq!(
+                inner.closed_error(),
+                ChannelError::Backend("boom".to_owned())
+            );
+        }
+
+        #[test]
+        fn racing_close_and_fail_publish_same_terminal_error_to_all_waiters() {
+            let config = ChannelConfig {
+                outbound_queue_bytes: 8,
+                outbound_queue_frames: 2,
+                max_frame_bytes: 8,
+                receive_queue_bytes: 16,
+                receive_queue_frames: 2,
+                credit: super::super::CreditConfig {
+                    initial_receive_credit: 8,
+                    max_receive_credit: 16,
+                },
+                ..ChannelConfig::default()
+            };
+            let (inner, _rx) = test_inner(config);
+            let channel = test_channel(Arc::clone(&inner));
+            {
+                let mut first_send = std::pin::pin!(channel.send([1u8; 8]));
+                assert_eq!(poll_once(first_send.as_mut()), Poll::Ready(Ok(())));
+            }
+
+            let mut recv_future = std::pin::pin!(channel.recv());
+            assert!(matches!(poll_once(recv_future.as_mut()), Poll::Pending));
+            let open_inner = Arc::clone(&inner);
+            let mut open_future = std::pin::pin!(open_inner.wait_open_internal());
+            assert!(matches!(poll_once(open_future.as_mut()), Poll::Pending));
+            let mut send_future = std::pin::pin!(channel.send([2u8; 8]));
+            assert!(
+                matches!(poll_once(send_future.as_mut()), Poll::Pending),
+                "second send must be blocked on exhausted outbound permits"
+            );
+
+            let error = ChannelError::Backend("terminal boom".to_owned());
+            let (entered, release) = install_pause_hook(&inner);
+            let fail_inner = Arc::clone(&inner);
+            let fail_error = error.clone();
+            let fail_worker = std::thread::spawn(move || {
+                fail_inner.fail(fail_error);
+            });
+            // The fail path now holds terminal_error inside publish_terminal.
+            entered.wait();
+            let close_inner = Arc::clone(&inner);
+            let close_worker = std::thread::spawn(move || {
+                close_inner.begin_shutdown(None);
+            });
+            // Deterministically observe the racing closer blocked on the
+            // terminal_error lock while fail still owns it.
+            wait_for_terminal_lock_waiter(&inner);
+            release.wait();
+            fail_worker.join().expect("fail thread panicked");
+            close_worker.join().expect("close thread panicked");
+
+            assert_eq!(
+                poll_once(recv_future.as_mut()),
+                Poll::Ready(Err(error.clone())),
+                "recv waiter must observe the winning terminal error"
+            );
+            assert_eq!(
+                poll_once(open_future.as_mut()),
+                Poll::Ready(Err(error.clone())),
+                "wait_open must observe the winning terminal error"
+            );
+            assert_eq!(
+                poll_once(send_future.as_mut()),
+                Poll::Ready(Err(error.clone())),
+                "blocked send must observe the winning terminal error"
+            );
+            assert_eq!(inner.closed_error(), error);
         }
 
         #[tokio::test]

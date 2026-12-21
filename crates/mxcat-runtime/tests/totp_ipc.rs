@@ -644,10 +644,12 @@ async fn totp_ipc_capability_enrollment_binding_rotation_and_secrets() {
     // Secret hygiene over every stored profile file.
     let seed_hex = hex::encode(seed);
     let seed_b32 = data_encoding::BASE32_NOPAD.encode(&seed);
+    let new_seed_hex = hex::encode(new_seed);
     let new_b32 = data_encoding::BASE32_NOPAD.encode(&new_seed);
     let mut forbidden = vec![
         seed_hex,
         seed_b32,
+        new_seed_hex,
         new_b32,
         PASSPHRASE.to_owned(),
         "otpauth://".to_owned(),
