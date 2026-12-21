@@ -423,7 +423,15 @@ async fn run_connector_stream(
         receive_credit: rt.config.stream.initial_receive_window,
     };
     open_frame.validate(&rt.limits)?;
-    match send_handshake(&channel, open_frame, deadline, &rt.cancel).await {
+    match send_handshake(
+        &channel,
+        open_frame,
+        deadline,
+        &rt.cancel,
+        rt.expiry.as_deref(),
+    )
+    .await
+    {
         Ok(()) => {}
         Err(HandshakeError::Timeout) => {
             let _ = channel.close().await;
@@ -433,13 +441,19 @@ async fn run_connector_stream(
             let _ = channel.close().await;
             return Err(SessionError::Cancelled);
         }
+        Err(HandshakeError::Expired) => {
+            let _ = channel.close().await;
+            rt.stop.request(SessionStopReason::SessionLost);
+            return Err(SessionError::Unauthorized);
+        }
         Err(HandshakeError::Transport(error)) => {
             let _ = channel.close().await;
             return Err(SessionError::Transport(error));
         }
     }
 
-    let reply = match recv_handshake(&mut channel, deadline, &rt.cancel).await {
+    let reply = match recv_handshake(&mut channel, deadline, &rt.cancel, rt.expiry.as_deref()).await
+    {
         Ok(reply) => reply,
         Err(HandshakeError::Timeout) => {
             let _ = channel.close().await;
@@ -448,6 +462,11 @@ async fn run_connector_stream(
         Err(HandshakeError::Cancelled) => {
             let _ = channel.close().await;
             return Err(SessionError::Cancelled);
+        }
+        Err(HandshakeError::Expired) => {
+            let _ = channel.close().await;
+            rt.stop.request(SessionStopReason::SessionLost);
+            return Err(SessionError::Unauthorized);
         }
         Err(HandshakeError::Transport(error)) => {
             let _ = channel.close().await;
@@ -488,20 +507,33 @@ async fn run_connector_stream(
                 return Err(SessionError::Unauthorized);
             }
             let (tcp_read, tcp_write) = socket.into_split();
-            let (outbound, inbound) = channel.into_io();
-            match forward_tcp_stream_with_send_window_and_expiry_and_budget(
+            let (outbound, inbound, channel_closed) = channel.into_io_with_closed();
+            let forward_cancel = rt.cancel.child_token();
+            let forward = forward_tcp_stream_with_send_window_and_expiry_and_budget(
                 tcp_read,
                 tcp_write,
                 inbound,
                 outbound,
                 rt.config.stream,
                 receive_credit,
-                rt.cancel.clone(),
+                forward_cancel.clone(),
                 rt.expiry.clone(),
                 rt.state.session_budget(),
-            )
-            .await
-            {
+            );
+            tokio::pin!(forward);
+            let forward_result = tokio::select! {
+                biased;
+                result = &mut forward => Some(result),
+                () = channel_closed.cancelled() => {
+                    forward_cancel.cancel();
+                    None
+                }
+            };
+            let forward_result = match forward_result {
+                Some(result) => result,
+                None => forward.await,
+            };
+            match forward_result {
                 Ok(()) => {}
                 Err(ForwardError::SessionExpired) => {
                     rt.stop.request(SessionStopReason::SessionLost);

@@ -862,28 +862,63 @@ def run_a1(binary: Path | None, fixture: Path | None, tmp: Path, require_cli: bo
     except (OSError, subprocess.TimeoutExpired) as exc:
         return "FAIL", f"A1 preflight failed to run: {exc}", None
     data: dict[str, Any] | None = None
+    load_error = "A1 preflight did not write a JSON result"
     if out.is_file():
         try:
             loaded = json.loads(out.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            load_error = f"A1 preflight wrote invalid JSON: {exc}"
+        else:
             if isinstance(loaded, dict):
                 data = loaded
-        except (OSError, json.JSONDecodeError):
-            data = None
+                load_error = ""
+            else:
+                load_error = "A1 preflight JSON result is not an object"
+
+    def valid_metadata(payload: dict[str, Any]) -> str:
+        if payload.get("case") != "A1":
+            return f"A1 JSON result has unexpected case={payload.get('case')!r}"
+        for field in ("python", "platform"):
+            value = payload.get(field)
+            if not isinstance(value, str) or not value.strip():
+                return f"A1 JSON result lacks a non-empty {field} field"
+        return ""
+
     if result.returncode == A1_SKIP_EXIT:
-        if not isinstance(data, dict) or data.get("status") != "SKIP":
-            return "FAIL", "A1 exited 77 without a SKIP JSON report", None
-        reason = str(data.get("reason") or "").strip()
-        if not reason:
-            return "FAIL", "A1 SKIP JSON report lacks a reason", None
+        if data is None:
+            return "FAIL", f"A1 exited {A1_SKIP_EXIT} without a valid JSON SKIP result: {load_error}", None
+        if data.get("status") != "SKIP":
+            return "FAIL", f"A1 exited {A1_SKIP_EXIT} but JSON status is {data.get('status')!r}, expected 'SKIP'", None
+        metadata_error = valid_metadata(data)
+        if metadata_error:
+            return "FAIL", metadata_error, None
+        reason = data.get("reason")
+        if not isinstance(reason, str) or not reason.strip():
+            return "FAIL", "A1 JSON SKIP result lacks a non-empty reason", None
         evidence: dict[str, Any] = {"skip_reason": reason}
-        if "python" in data:
-            evidence["python"] = data["python"]
+        for field in ("python", "platform"):
+            evidence[field] = data[field]
         return "SKIP", reason, evidence
     if result.returncode == 0:
-        if not isinstance(data, dict) or data.get("status") != "PASS":
-            status_label = data.get("status") if isinstance(data, dict) else None
-            return "FAIL", f"A1 exited 0 without a PASS JSON report (status={status_label!r})", None
-        return "PASS", "fixed bind, collision, source selection, reverse data after EOF", {"python": data.get("python", sys.version.split()[0])}
+        if data is None:
+            return "FAIL", f"A1 exited 0 without a valid JSON PASS result: {load_error}", None
+        if data.get("status") != "PASS":
+            return "FAIL", f"A1 exited 0 but JSON status is {data.get('status')!r}, expected 'PASS'", None
+        metadata_error = valid_metadata(data)
+        if metadata_error:
+            return "FAIL", metadata_error, None
+        assertions = data.get("evidence")
+        if (
+            not isinstance(assertions, list)
+            or not assertions
+            or not all(isinstance(item, str) and item.strip() for item in assertions)
+        ):
+            return "FAIL", "A1 JSON PASS result lacks non-empty evidence metadata", None
+        return "PASS", "fixed bind, collision, source selection, reverse data after EOF", {
+            "python": data["python"],
+            "platform": data["platform"],
+            "assertions": assertions,
+        }
     return "FAIL", first_line(result.stderr or result.stdout) or f"A1 exited {result.returncode}", None
 
 

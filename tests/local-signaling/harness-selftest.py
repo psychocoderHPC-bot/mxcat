@@ -340,12 +340,13 @@ if "memory" in args:
 event = {
     "schema": 1,
     "event": "error",
-    "code": "WRONG_CODE",
-    "message": "local-signaling rejected",
-    "exit_status": 10,
+    "code": "INVALID_ARGUMENT",
+    "message": "invalid signaling option",
+    "recovery": "Use direct or mdns",
+    "exit_status": 2,
 }
 print(json.dumps(event), file=sys.stderr)
-sys.exit(10)
+sys.exit(2)
 """,
         )
         bad_out = tmp / "bad.json"
@@ -484,8 +485,9 @@ json.dump({"available": False, "reason": "no eligible interface"}, open(out, "w"
 print("SKIP: mDNS preflight: no eligible interface")
 """,
             )
+            unavailable_bin = fake_mdns_binary(tmp / "mxcat-mdns-unavailable")
             status, reason, evidence = run_matrix.run_mdns(
-                feature_bin, tmp, unavailable_dir, False, argparse.Namespace()
+                unavailable_bin, tmp, unavailable_dir, True, argparse.Namespace()
             )
             if (
                 status != "SKIP"
@@ -782,7 +784,7 @@ def test_a1_alias_skip() -> list[str]:
 import json
 import sys
 out = sys.argv[sys.argv.index("--out") + 1]
-json.dump({"case": "A1", "status": "SKIP", "reason": "loopback alias unavailable: 127.0.0.2"}, open(out, "w"))
+json.dump({"case": "A1", "status": "SKIP", "reason": "loopback alias unavailable: 127.0.0.2", "python": "3", "platform": "p"}, open(out, "w"))
 print("SKIP: A1 loopback alias unavailable: 127.0.0.2")
 sys.exit(77)
 """,
@@ -797,6 +799,61 @@ sys.exit(77)
             run_matrix.A1_SCRIPT = real_a1
         if status != "SKIP" or "loopback alias unavailable" not in reason:
             errors.append(f"run_a1 did not propagate SKIP: {status}, {reason!r}, {evidence!r}")
+
+        def check_a1_case(name: str, body: str, expected_status: str) -> None:
+            fake = write_executable(tmp / f"a1_{name}.py", "#!/usr/bin/env python3\n" + body)
+            case_tmp = tmp / f"a1_{name}"
+            case_tmp.mkdir()
+            try:
+                run_matrix.A1_SCRIPT = fake
+                got_status, got_reason, _ = run_matrix.run_a1(
+                    None, None, case_tmp, False, argparse.Namespace()
+                )
+            finally:
+                run_matrix.A1_SCRIPT = real_a1
+            if got_status != expected_status:
+                errors.append(f"run_a1 {name} returned {got_status}, expected {expected_status}: {got_reason!r}")
+
+        check_a1_case(
+            "exit0_no_json",
+            "import sys\nsys.exit(0)\n",
+            "FAIL",
+        )
+        check_a1_case(
+            "exit0_skip_status",
+            """import json
+import sys
+out = sys.argv[sys.argv.index("--out") + 1]
+json.dump({"case": "A1", "status": "SKIP", "reason": "x", "python": "3", "platform": "p"}, open(out, "w"))
+sys.exit(0)
+""",
+            "FAIL",
+        )
+        check_a1_case(
+            "exit0_missing_metadata",
+            """import json
+import sys
+out = sys.argv[sys.argv.index("--out") + 1]
+json.dump({"case": "A1", "status": "PASS", "evidence": ["ok"]}, open(out, "w"))
+sys.exit(0)
+""",
+            "FAIL",
+        )
+        check_a1_case(
+            "exit77_no_json",
+            "import sys\nsys.exit(77)\n",
+            "FAIL",
+        )
+        check_a1_case(
+            "exit0_valid_pass",
+            """import json
+import sys
+out = sys.argv[sys.argv.index("--out") + 1]
+json.dump({"case": "A1", "status": "PASS", "evidence": ["listener=127.0.0.1:1"], "python": "3", "platform": "p"}, open(out, "w"))
+sys.exit(0)
+""",
+            "PASS",
+        )
     return errors
 
 
@@ -1087,6 +1144,10 @@ json.dump(
         "reason": "fake",
         "checks": {{"fixture": "PASS"}},
         "results": [],
+        "case": "A1",
+        "python": "3",
+        "platform": "p",
+        "evidence": ["ok"],
     }},
     open(out, "w", encoding="utf-8"),
 )
