@@ -451,11 +451,6 @@ def run_profile(
                 stdout, stderr = proc.communicate()
             returncode = -1
     finally:
-        if observe is not None:
-            try:
-                observation = observe()
-            except Exception as exc:  # noqa: BLE001
-                observation = {"error": f"{type(exc).__name__}: {exc}"}
         # One-shot CLI commands may auto-start a detached daemon plus helpers
         # in this process group; terminate both so nothing outlives the command.
         cleanup_process_group(pgid)
@@ -465,6 +460,11 @@ def run_profile(
                 proc.wait(timeout=1.0)
             except subprocess.TimeoutExpired:
                 pass
+        if observe is not None:
+            try:
+                observation = observe()
+            except Exception as exc:  # noqa: BLE001
+                observation = {"error": f"{type(exc).__name__}: {exc}"}
     result = {
         "command": cmd,
         "returncode": returncode,
@@ -473,7 +473,7 @@ def run_profile(
         "timed_out": timed_out,
     }
     if observe is not None:
-        result["pre_cleanup"] = observation
+        result["cleanup_observation"] = observation
     return result
 
 
@@ -1337,7 +1337,7 @@ def run_direct_l07(binary: Path | None, fixture: Path | None, tmp: Path, require
         elif not re.search(r"(ADDRESS_IN_USE|LOCAL_SOCKET_FAILURE|in use|bind)", combined, re.IGNORECASE):
             failures.append(f"occupied signaling port diagnostic unclear: {first_line(combined)}")
         failures.extend(
-            occupied_port_observation_failures(result.get("pre_cleanup"))
+            occupied_port_observation_failures(result.get("cleanup_observation"))
         )
         if target.count != 0:
             failures.append(f"occupied signaling port opened {target.count} target connection(s)")
