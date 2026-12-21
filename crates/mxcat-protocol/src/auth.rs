@@ -11,7 +11,9 @@
 use std::fmt;
 use std::str::FromStr;
 
+use serde::de::Visitor;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::limits::{
     MAX_TOTP_AUTHORIZATION_TIMEOUT_MS, TOTP_CODE_DIGITS, validate_auth_control_len,
@@ -45,14 +47,9 @@ impl AuthMessageKind {
 /// Validated six-digit ASCII TOTP response code.
 ///
 /// Leading zeros are preserved. `Debug` and `Display` never reveal the value.
-#[derive(Clone, PartialEq, Eq, Hash)]
+/// Stored digits are zeroized on drop.
+#[derive(Clone, PartialEq, Eq, Hash, Zeroize, ZeroizeOnDrop)]
 pub struct TotpCode([u8; TOTP_CODE_DIGITS]);
-
-impl Drop for TotpCode {
-    fn drop(&mut self) {
-        self.0.fill(0);
-    }
-}
 
 impl TotpCode {
     /// Parse exactly six ASCII digits.
@@ -111,10 +108,28 @@ impl Serialize for TotpCode {
     }
 }
 
+struct TotpCodeVisitor;
+
+impl Visitor<'_> for TotpCodeVisitor {
+    type Value = TotpCode;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a six-digit ASCII TOTP code")
+    }
+
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        TotpCode::new(value).map_err(E::custom)
+    }
+
+    fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+        let value = Zeroizing::new(value);
+        self.visit_str(value.as_str())
+    }
+}
+
 impl<'de> Deserialize<'de> for TotpCode {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = String::deserialize(deserializer)?;
-        Self::new(&value).map_err(serde::de::Error::custom)
+        deserializer.deserialize_str(TotpCodeVisitor)
     }
 }
 

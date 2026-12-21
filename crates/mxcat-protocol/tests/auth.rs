@@ -276,3 +276,27 @@ fn duplicate_json_keys_are_rejected_in_auth_frames() {
     );
     assert!(AuthMessage::decode(nested.as_bytes()).is_err());
 }
+
+#[test]
+fn totp_code_zeroizes_and_deserializes_through_visitor() {
+    fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+    assert_zeroize_on_drop::<TotpCode>();
+
+    let code: TotpCode = serde_json::from_str("\"012345\"").expect("deserialize code");
+    assert_eq!(code.expose(), "012345");
+    let escaped: TotpCode = serde_json::from_str(r#""\u0030\u0031\u0032\u0033\u0034\u0035""#)
+        .expect("deserialize escaped code");
+    assert_eq!(escaped, code);
+
+    let mut zeroized = code.clone();
+    zeroize::Zeroize::zeroize(&mut zeroized);
+    assert!(zeroized.validate().is_err());
+    assert!(code.validate().is_ok());
+
+    for invalid in ["\"12345\"", "\"12a456\"", "123456", "null"] {
+        assert!(
+            serde_json::from_str::<TotpCode>(invalid).is_err(),
+            "{invalid}"
+        );
+    }
+}
