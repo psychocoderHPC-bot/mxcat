@@ -558,11 +558,8 @@ async fn client_attempt_timeout_is_bounded_by_caller_deadline() {
     let address = raw_listener.local_addr().unwrap();
     let stall = tokio::spawn(async move {
         let mut held = Vec::new();
-        loop {
-            match raw_listener.accept().await {
-                Ok((tcp, _)) => held.push(tcp),
-                Err(_) => break,
-            }
+        while let Ok((tcp, _)) = raw_listener.accept().await {
+            held.push(tcp);
         }
     });
 
