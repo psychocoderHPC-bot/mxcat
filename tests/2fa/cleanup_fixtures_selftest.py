@@ -3,8 +3,9 @@
 # SPDX-License-Identifier: MPL-2.0
 """Self-tests for 2FA disposable-fixture cleanup safety guards.
 
-Exercises marker-content validation, symlink targets (including trailing
-slashes), filesystem root, repository root, ancestor directories containing
+Exercises marker-content validation, symlinked marker files, symlink
+targets (including trailing-slash and trailing-dot spellings and dot path
+components), filesystem root, repository root, ancestor directories containing
 the repository, and cleanup invoked through a symlinked repository path. Uses
 temporary directories and synthetic marker text only.
 """
@@ -186,6 +187,7 @@ def main() -> int:
         (valid_link_target / ".mxcat-2fa-disposable-fixture").write_text(
             MARKER_TEXT, encoding="utf-8"
         )
+        (valid_link_target / "sentinel").write_text("keep\n", encoding="utf-8")
         target_link.symlink_to(valid_link_target)
         result = run_cleanup(SCRIPT, target_link)
         check(
@@ -194,51 +196,43 @@ def main() -> int:
             result.returncode != 0 and valid_link_target.is_dir(),
             "cleanup must refuse a symlink target",
         )
-        result = run_cleanup(SCRIPT, f"{target_link}/")
-        check(
-            checks,
-            "symlink_target_trailing_slash_refused",
-            result.returncode != 0
-            and target_link.is_symlink()
-            and valid_link_target.is_dir(),
-            "cleanup must refuse a symlink target even with a trailing slash",
-        )
-        result = run_cleanup(SCRIPT, f"{target_link}/.")
-        check(
-            checks,
-            "symlink_target_trailing_dot_refused",
-            result.returncode != 0
-            and target_link.is_symlink()
-            and valid_link_target.is_dir()
-            and (valid_link_target / ".mxcat-2fa-disposable-fixture").is_file(),
-            "cleanup must refuse a symlink target spelled with a trailing dot",
-        )
-        check(
-            checks,
-            "symlink_target_dot_suffix_refused",
-            result.returncode != 0
-            and target_link.is_symlink()
-            and valid_link_target.is_dir()
-            and (valid_link_target / ".mxcat-2fa-disposable-fixture").is_file(),
-            "cleanup must refuse a symlink target spelled with a link/. suffix",
-        )
+        for check_id, suffix in (
+            ("symlink_target_trailing_slash_refused", "/"),
+            ("symlink_target_trailing_dot_refused", "/."),
+            ("symlink_target_dot_suffix_refused", "/."),
+            ("symlink_target_trailing_dot_slash_refused", "/./"),
+            ("symlink_target_trailing_dot_slash_dot_refused", "/./."),
+            ("symlink_target_double_slash_dot_refused", "//.//"),
+        ):
+            result = run_cleanup(SCRIPT, f"{target_link}{suffix}")
+            check(
+                checks,
+                check_id,
+                result.returncode != 0
+                and target_link.is_symlink()
+                and valid_link_target.is_dir()
+                and (valid_link_target / ".mxcat-2fa-disposable-fixture").is_file()
+                and (valid_link_target / "sentinel").is_file(),
+                "cleanup must refuse a symlink target despite trailing slash/dot variants without deleting its target",
+            )
 
         marker_symlink_dir = tmp / "marker-symlink"
         marker_symlink_dir.mkdir(mode=0o700)
         outside_marker = tmp / "outside-marker"
         outside_marker.write_text(MARKER_TEXT, encoding="utf-8")
-        (marker_symlink_dir / ".mxcat-2fa-disposable-fixture").symlink_to(
-            outside_marker
-        )
+        marker_link = marker_symlink_dir / ".mxcat-2fa-disposable-fixture"
+        marker_link.symlink_to(outside_marker)
         (marker_symlink_dir / "sentinel").write_text("keep\n", encoding="utf-8")
         result = run_cleanup(SCRIPT, marker_symlink_dir)
         check(
             checks,
             "symlink_marker_refused",
             result.returncode != 0
+            and marker_symlink_dir.is_dir()
+            and marker_link.is_symlink()
             and (marker_symlink_dir / "sentinel").is_file()
             and outside_marker.is_file(),
-            "cleanup must refuse a symlinked disposable-fixture marker",
+            "cleanup must refuse a symlinked marker even when it points to valid marker content",
         )
 
         dot_target = tmp / "dot-component"
