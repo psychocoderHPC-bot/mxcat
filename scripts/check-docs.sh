@@ -397,6 +397,14 @@ def extract_mxcat_invocations(line: str) -> list[tuple[str, list[str]]]:
         if is_redirection(token):
             idx += 2
             continue
+        if (
+            command_start
+            and token.isdigit()
+            and idx + 1 < len(tokens)
+            and is_redirection(tokens[idx + 1])
+        ):
+            idx += 1
+            continue
         if not command_start:
             idx += 1
             continue
@@ -436,6 +444,13 @@ def ends_with_line_continuation(line: str) -> bool:
     return trailing % 2 == 1
 
 
+def strip_console_prompt(line: str) -> str:
+    stripped = line.lstrip()
+    if stripped.startswith("$") and (len(stripped) == 1 or stripped[1].isspace()):
+        return stripped[1:].lstrip()
+    return line
+
+
 for path in markdown_files:
     text = path.read_text(encoding="utf-8")
     in_fence = False
@@ -462,6 +477,8 @@ for path in markdown_files:
                 pending_line = None
                 continue
             segment = line.rstrip()
+            if fence_lang == "console":
+                segment = strip_console_prompt(segment)
             continues = ends_with_line_continuation(segment)
             if continues:
                 segment = segment[:-1]

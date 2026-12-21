@@ -146,6 +146,7 @@ fi
 expect_invalid_verb() {
   local label="$1"
   local snippet="$2"
+  local fence_lang="${3:-bash}"
   {
     printf '%s\n' '<!--'
     printf '%s\n' 'SPDX-FileCopyrightText: 2026 mxcat contributors'
@@ -154,7 +155,7 @@ expect_invalid_verb() {
     printf '%s\n' ''
     printf '%s\n' '# Verb self-test'
     printf '%s\n' ''
-    printf '%s\n' '```bash'
+    printf '%s%s\n' '```' "$fence_lang"
     printf '%s\n' "$snippet"
     printf '%s\n' '```'
   } >"$valid_doc"
@@ -194,5 +195,10 @@ expect_invalid_verb 'timeout separator duration wrapper' 'timeout -- 5 mxcat fro
 expect_invalid_verb 'nohup wrapper' 'nohup mxcat frobnicate'
 expect_invalid_verb 'xargs wrapper' 'xargs -I {} mxcat frobnicate'
 expect_invalid_verb 'assignment prefix' 'FOO=1 mxcat frobnicate'
+expect_invalid_verb 'leading fd redirection' '2>/dev/null mxcat frobnicate'
+expect_invalid_verb 'leading fd redirection spaced' '2> /dev/null mxcat frobnicate'
+expect_invalid_verb 'leading fd duplication' '2>&1 mxcat frobnicate'
+expect_invalid_verb 'leading multiple fd redirections' '2>/dev/null 3>&1 mxcat frobnicate'
+expect_invalid_verb 'console prompt' '$ mxcat frobnicate' console
 
 printf 'check-docs selftest: PASS\n'
