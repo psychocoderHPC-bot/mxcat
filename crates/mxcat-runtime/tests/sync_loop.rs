@@ -46,6 +46,7 @@ struct MockState {
     refresh_script: VecDeque<Result<TrustRefresh, SyncFailure>>,
     refresh_gates: VecDeque<Arc<tokio::sync::Semaphore>>,
     refresh_calls: usize,
+    refresh_times: Vec<tokio::time::Instant>,
     event_rx: Option<mpsc::UnboundedReceiver<IncomingTransportEvent>>,
     device_rx: Option<mpsc::UnboundedReceiver<()>>,
 }
@@ -94,6 +95,7 @@ impl MockSource {
                 refresh_script: VecDeque::new(),
                 refresh_gates: VecDeque::new(),
                 refresh_calls: 0,
+                refresh_times: Vec::new(),
                 event_rx: Some(event_rx),
                 device_rx: Some(device_rx),
             }),
@@ -118,6 +120,10 @@ impl MockSource {
 
     fn refresh_calls(&self) -> usize {
         self.state.lock().unwrap().refresh_calls
+    }
+
+    fn refresh_times(&self) -> Vec<tokio::time::Instant> {
+        self.state.lock().unwrap().refresh_times.clone()
     }
 
     fn set_start_failure(&self, failure: SyncFailure) {
@@ -208,6 +214,7 @@ impl FilteredSyncSource for MockSource {
             let (gate, script) = {
                 let mut state = self.state.lock().unwrap();
                 state.refresh_calls += 1;
+                state.refresh_times.push(tokio::time::Instant::now());
                 (
                     state.refresh_gates.pop_front(),
                     state
@@ -607,6 +614,195 @@ async fn trust_refreshed_waits_for_device_update_during_refresh() {
         SyncLoopEvent::Control(SyncControl::TrustRefreshed)
     );
     assert_eq!(source.refresh_calls(), 2);
+    handle.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(1), handle.wait()).await;
+}
+
+#[tokio::test]
+async fn trust_refresh_drains_ready_device_update_before_trust_refreshed() {
+    let source = MockSource::new(vec![
+        ScriptedSync::Transient("offline".into()),
+        ScriptedSync::Ok(AllowedSyncSummary::default()),
+        ScriptedSync::Pending,
+    ]);
+    let gate = source.block_next_refresh();
+    source.push_refresh(Ok(TrustRefresh {
+        revoked_devices: vec!["FIRST".into()],
+        changed_devices: Vec::new(),
+    }));
+    source.push_refresh(Ok(TrustRefresh {
+        revoked_devices: vec!["SECOND".into()],
+        changed_devices: Vec::new(),
+    }));
+    let (tx, mut rx) = mpsc::channel(16);
+    let handle = spawn_filtered_sync(source.clone(), tx, CancellationToken::new(), test_timing());
+    let mut controls = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match rx.recv().await {
+                Some(SyncLoopEvent::Control(control)) => {
+                    controls.push(control.clone());
+                    if matches!(control, SyncControl::Restored) {
+                        break;
+                    }
+                }
+                Some(_) => {}
+                None => panic!("channel closed before restore"),
+            }
+        }
+    })
+    .await
+    .expect("restore control timeout");
+    wait_until_refresh_calls(&source, 1).await;
+    // Queue the device update and release the blocked refresh without yielding,
+    // so both the refresh result and the device update are ready when the
+    // biased select resumes. The ready update must be drained before
+    // TrustRefreshed is emitted for the first snapshot.
+    source.signal_device_update();
+    gate.add_permits(1);
+    wait_until_refresh_calls(&source, 2).await;
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            match rx.recv().await {
+                Some(SyncLoopEvent::Control(control)) => {
+                    controls.push(control.clone());
+                    if matches!(control, SyncControl::TrustRefreshed) {
+                        break;
+                    }
+                }
+                Some(_) => {}
+                None => panic!("channel closed before trust refresh"),
+            }
+        }
+    })
+    .await
+    .expect("trust refreshed timeout");
+    assert_eq!(
+        controls,
+        vec![
+            SyncControl::Failed {
+                reason: SyncFailure::Transient("offline".into()),
+            },
+            SyncControl::Restored,
+            SyncControl::TrustChanged {
+                revoked_devices: vec!["FIRST".into()],
+                changed_devices: Vec::new(),
+            },
+            SyncControl::TrustChanged {
+                revoked_devices: vec!["SECOND".into()],
+                changed_devices: Vec::new(),
+            },
+            SyncControl::TrustRefreshed,
+        ]
+    );
+    assert_eq!(source.refresh_calls(), 2);
+    handle.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(1), handle.wait()).await;
+}
+
+#[tokio::test]
+async fn device_update_refreshes_trust_while_sync_is_failing() {
+    let source = MockSource::new(vec![
+        ScriptedSync::Transient("offline".into()),
+        ScriptedSync::Pending,
+    ]);
+    source.push_refresh(Ok(TrustRefresh {
+        revoked_devices: vec!["PEER".into()],
+        changed_devices: Vec::new(),
+    }));
+    let (tx, mut rx) = mpsc::channel(16);
+    let handle = spawn_filtered_sync(source.clone(), tx, CancellationToken::new(), test_timing());
+    let failed = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .expect("failed control timeout")
+        .expect("control present");
+    assert!(matches!(
+        failed,
+        SyncLoopEvent::Control(SyncControl::Failed { .. })
+    ));
+    source.signal_device_update();
+    let mut saw_trust_change = false;
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            match rx.recv().await {
+                Some(SyncLoopEvent::Control(SyncControl::TrustChanged {
+                    revoked_devices, ..
+                })) => {
+                    if revoked_devices == vec!["PEER".to_owned()] {
+                        saw_trust_change = true;
+                        break;
+                    }
+                }
+                Some(_) => {}
+                None => panic!("channel closed before trust change"),
+            }
+        }
+    })
+    .await
+    .expect("trust change during failing sync timeout");
+    assert!(saw_trust_change);
+    assert_eq!(source.refresh_calls(), 1);
+    handle.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(1), handle.wait()).await;
+}
+
+#[tokio::test]
+async fn transient_trust_refresh_failures_back_off_without_flapping() {
+    let source = MockSource::new(vec![
+        ScriptedSync::Ok(AllowedSyncSummary {
+            trust_revalidation_required: true,
+            ..AllowedSyncSummary::default()
+        }),
+        ScriptedSync::Pending,
+    ]);
+    source.push_refresh(Err(SyncFailure::Transient("offline".into())));
+    source.push_refresh(Err(SyncFailure::Transient("offline".into())));
+    source.push_refresh(Ok(TrustRefresh {
+        revoked_devices: vec!["PEER".into()],
+        changed_devices: Vec::new(),
+    }));
+    let timing = SyncTiming {
+        success_delay: Duration::from_millis(1),
+        backoff_initial: Duration::from_millis(20),
+        backoff_max: Duration::from_millis(80),
+    };
+    let (tx, mut rx) = mpsc::channel(16);
+    let handle = spawn_filtered_sync(source.clone(), tx, CancellationToken::new(), timing);
+    let mut controls = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match rx.recv().await {
+                Some(SyncLoopEvent::Control(control)) => {
+                    controls.push(control.clone());
+                    if matches!(control, SyncControl::TrustRefreshed) {
+                        break;
+                    }
+                }
+                Some(_) => {}
+                None => panic!("channel closed before trust refreshed"),
+            }
+        }
+    })
+    .await
+    .expect("trust refresh retry timeout");
+    assert_eq!(
+        controls,
+        vec![
+            SyncControl::Failed {
+                reason: SyncFailure::Transient("offline".into()),
+            },
+            SyncControl::Restored,
+            SyncControl::TrustChanged {
+                revoked_devices: vec!["PEER".into()],
+                changed_devices: Vec::new(),
+            },
+            SyncControl::TrustRefreshed,
+        ]
+    );
+    let times = source.refresh_times();
+    assert_eq!(times.len(), 3);
+    assert!(times[1].saturating_duration_since(times[0]) >= Duration::from_millis(15));
+    assert!(times[2].saturating_duration_since(times[1]) >= Duration::from_millis(30));
     handle.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(1), handle.wait()).await;
 }

@@ -1056,20 +1056,23 @@ async fn scheduler_tick(
                 .await;
             let completed_at = inner.now_ms();
             match result {
-                Ok(credentials) => {
-                    let new_snapshot = match inner.credentials_snapshot_with_epoch() {
-                        Ok(Some((current, epoch))) => RefreshSnapshot::new(epoch, &current),
+                Ok(_credentials) => {
+                    let (new_snapshot, new_deadline) = match inner.credentials_snapshot_with_epoch()
+                    {
+                        Ok(Some((current, epoch))) => {
+                            let deadline = refresh_deadline(
+                                current.saved_at_ms,
+                                current.access_token_expires_at_ms,
+                                completed_at,
+                                policy,
+                            );
+                            (RefreshSnapshot::new(epoch, &current), deadline)
+                        }
                         _ => {
                             tracker.clear();
                             return max_wait;
                         }
                     };
-                    let new_deadline = refresh_deadline(
-                        credentials.saved_at_ms,
-                        credentials.access_token_expires_at_ms,
-                        completed_at,
-                        policy,
-                    );
                     tracker.snapshot = Some(new_snapshot);
                     tracker.deadline = Some(new_deadline);
                     tracker.attempts = 0;
