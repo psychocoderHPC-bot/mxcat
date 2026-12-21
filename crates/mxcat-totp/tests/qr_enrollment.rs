@@ -144,7 +144,7 @@ fn terminal_qr_write_to_emits_black_on_white_sgr_and_reset() {
         .expect("QR");
     let mut output = Vec::new();
     qr.write_to(&mut output).expect("write QR");
-    let prefix = b"\x1b[30;47m";
+    let prefix = b"\x1b[0;30;47m";
     let reset = b"\x1b[0m";
     assert!(output.starts_with(prefix));
     assert!(output.ends_with(reset));
@@ -157,6 +157,7 @@ fn terminal_qr_write_to_emits_black_on_white_sgr_and_reset() {
 fn simulated_palette_bitmap(output: &str, dark_default: bool) -> (usize, Vec<Vec<bool>>) {
     let mut fg_dark = !dark_default;
     let mut bg_dark = dark_default;
+    let mut reverse = false;
     let mut bitmap: Vec<Vec<bool>> = Vec::new();
     let mut top_row: Vec<bool> = Vec::new();
     let mut bottom_row: Vec<bool> = Vec::new();
@@ -172,11 +173,14 @@ fn simulated_palette_bitmap(output: &str, dark_default: bool) -> (usize, Vec<Vec
                 params.push(next);
             }
             match params.as_str() {
-                "30;47" => {
+                "7" => reverse = true,
+                "0;30;47" => {
+                    reverse = false;
                     fg_dark = true;
                     bg_dark = false;
                 }
                 "0" => {
+                    reverse = false;
                     fg_dark = !dark_default;
                     bg_dark = dark_default;
                 }
@@ -191,6 +195,11 @@ fn simulated_palette_bitmap(output: &str, dark_default: bool) -> (usize, Vec<Vec
             }
             continue;
         }
+        let (fg_dark, bg_dark) = if reverse {
+            (bg_dark, fg_dark)
+        } else {
+            (fg_dark, bg_dark)
+        };
         let (top_dark, bottom_dark) = match ch {
             ' ' => (bg_dark, bg_dark),
             '█' => (fg_dark, fg_dark),
@@ -220,8 +229,11 @@ fn sgr_terminal_qr_decodes_under_dark_and_light_terminal_palettes() {
     qr.write_to(&mut output).expect("write QR");
     let rendered = String::from_utf8(output).expect("UTF-8 terminal output");
     let expected = decode_terminal_qr(&qr);
+    // Simulate a terminal that enters the QR with reverse video still active.
+    let rendered_with_inherited_reverse = format!("\x1b[7m{rendered}");
     for dark_default in [true, false] {
-        let (width, bitmap) = simulated_palette_bitmap(&rendered, dark_default);
+        let (width, bitmap) =
+            simulated_palette_bitmap(&rendered_with_inherited_reverse, dark_default);
         let height = bitmap.len();
         assert!(width > 0 && height > 0);
         let scale = 4usize;

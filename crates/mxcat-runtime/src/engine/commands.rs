@@ -1922,7 +1922,17 @@ async fn verify_respond(
             } else {
                 None
             };
-            finish_verification(actor_tx, ctx.connection_id).await;
+            // Wrong-device requests and confirmations before the SAS prompt
+            // are rejected without terminating the active flow.
+            let non_terminal = matches!(&error, EngineError::InvalidRequest(_))
+                || matches!(
+                    &error,
+                    EngineError::VerificationUnsupported(message)
+                        if message == "SAS symbols are not ready for confirmation"
+                );
+            if !non_terminal {
+                finish_verification(actor_tx, ctx.connection_id).await;
+            }
             if let Some(result) = revoke_result {
                 result?;
             }

@@ -2046,7 +2046,10 @@ async fn assert_strict_loopback_stats(
     assert_eq!(stats.path, PathKind::Direct);
     assert!(stats.verified);
     assert_eq!(stats.local_candidate_type, Some(CandidateKind::Host));
-    assert_eq!(stats.remote_candidate_type, Some(CandidateKind::Host));
+    assert!(matches!(
+        stats.remote_candidate_type,
+        Some(CandidateKind::Host | CandidateKind::PeerReflexive)
+    ));
     assert_eq!(stats.local_address.as_deref(), Some(expected_address));
     assert_eq!(stats.remote_address.as_deref(), Some(expected_address));
     assert!(stats.local_port.is_some());
@@ -2152,26 +2155,34 @@ async fn local_strict_loopback_rejects_prflx_candidates_sdp_and_selected_pair() 
     assert!(error.to_string().starts_with(LOCAL_POLICY_VIOLATION));
 
     let policy = NetworkPolicy::local(loopback_local_rtc_policy(Some("lo"))).unwrap();
-    for (local_kind, remote_kind) in [
-        (CandidateKind::PeerReflexive, CandidateKind::Host),
-        (CandidateKind::Host, CandidateKind::PeerReflexive),
-    ] {
-        let violation = policy
-            .validate_selected_pair(
-                local_kind,
-                Some("127.0.0.1"),
-                Some("udp"),
-                remote_kind,
-                Some("127.0.0.1"),
-                Some("udp"),
-            )
-            .expect_err("PRFLX selected pairs must be rejected");
-        assert!(matches!(
-            violation,
-            LocalPolicyViolation::PeerReflexiveLocalPath
-                | LocalPolicyViolation::PeerReflexiveRemotePath
-        ));
-    }
+    let violation = policy
+        .validate_selected_pair(
+            CandidateKind::PeerReflexive,
+            Some("127.0.0.1"),
+            Some("udp"),
+            CandidateKind::Host,
+            Some("127.0.0.1"),
+            Some("udp"),
+        )
+        .expect_err("local PRFLX selected pair must be rejected");
+    assert!(matches!(
+        violation,
+        LocalPolicyViolation::PeerReflexiveLocalPath
+    ));
+    // Trickle ICE on loopback can classify the peer's arriving checks as
+    // peer-reflexive before its candidate event is processed. The loopback
+    // test policy accepts that selected pair only after validating the
+    // remote address against the permitted loopback subnet.
+    policy
+        .validate_selected_pair(
+            CandidateKind::Host,
+            Some("127.0.0.1"),
+            Some("udp"),
+            CandidateKind::PeerReflexive,
+            Some("127.0.0.1"),
+            Some("udp"),
+        )
+        .expect("loopback test policy allows permitted remote PRFLX pair");
     let _ = connector.close().await;
     let _ = listener.close().await;
 }

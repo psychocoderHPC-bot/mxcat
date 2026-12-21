@@ -2325,8 +2325,12 @@ mod feature_on {
         let output = result.output.replace("\r\n", "\n");
         assert_eq!(result.status, Some(0), "output: {output}");
         let warning = mxcat_cli::totp::ENROLLMENT_WARNING;
-        let sgr = "\x1b[30;47m";
+        let sgr = "\x1b[0;30;47m";
         let reset = "\x1b[0m";
+        assert!(
+            sgr.starts_with("\x1b[0;"),
+            "SGR must reset inherited attributes"
+        );
         let sgr_at = output.find(sgr).expect("explicit black-on-white SGR");
         let reset_at = output.find(reset).expect("SGR reset");
         assert!(sgr_at < reset_at, "SGR/reset ordering in {output:?}");
