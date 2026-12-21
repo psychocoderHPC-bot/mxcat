@@ -1189,9 +1189,7 @@ impl JobRegistry {
         status: &str,
         error: Option<IpcError>,
     ) -> Option<Option<oneshot::Receiver<()>>> {
-        let Some(entry) = self.jobs.remove(job_id) else {
-            return None;
-        };
+        let entry = self.jobs.remove(job_id)?;
         let completion = entry.completion;
         entry.cancel.cancel();
         let event = IpcEvent::JobEnded {
