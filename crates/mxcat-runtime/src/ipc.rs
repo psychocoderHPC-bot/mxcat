@@ -3384,8 +3384,8 @@ pub enum IpcServerError {
     /// Socket path is a symlink.
     #[error("refusing symlink at socket path")]
     Symlink,
-    /// Socket path exists and is not a Unix socket.
-    #[error("socket path already exists and is not a socket")]
+    /// Socket path exists and is not a replaceable stale Unix socket.
+    #[error("socket path already exists")]
     ExistingPath,
     /// Socket filesystem operation failed.
     #[error("socket I/O error: {0}")]
@@ -3467,8 +3467,31 @@ impl IpcServer {
                         return Err(IpcServerError::UnsafeSocket);
                     }
                 }
-                std::fs::remove_file(socket_path)
-                    .map_err(|err| IpcServerError::Io(err.kind().to_string()))?;
+                // A same-UID socket may still be served by a live daemon. Probe
+                // it and fail closed instead of unlinking a live endpoint. Only
+                // a socket that refuses connections is treated as stale.
+                let probe = tokio::time::timeout(
+                    std::time::Duration::from_millis(500),
+                    UnixStream::connect(socket_path),
+                )
+                .await;
+                match probe {
+                    Ok(Ok(stream)) => {
+                        drop(stream);
+                        return Err(IpcServerError::ExistingPath);
+                    }
+                    Ok(Err(err)) if err.kind() == std::io::ErrorKind::ConnectionRefused => {}
+                    Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Ok(Err(err)) => {
+                        return Err(IpcServerError::Io(err.kind().to_string()));
+                    }
+                    Err(_) => return Err(IpcServerError::ExistingPath),
+                }
+                match std::fs::remove_file(socket_path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(IpcServerError::Io(err.kind().to_string())),
+                }
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(IpcServerError::Io(err.kind().to_string())),
@@ -3508,10 +3531,31 @@ impl IpcServer {
     /// Accept the next connection from the expected UID. Untrusted peers are
     /// dropped without reading requests or sending data.
     pub async fn accept_verified(&self) -> io::Result<UnixStream> {
+        let cancel = CancellationToken::new();
+        match self.accept_verified_cancellable(&cancel).await? {
+            Some(stream) => Ok(stream),
+            None => unreachable!("uncancellable token never cancels"),
+        }
+    }
+
+    /// Accept the next connection from the expected UID while honoring
+    /// cancellation. Untrusted peers are dropped without reading requests or
+    /// sending data. Returns `Ok(None)` when cancellation is observed.
+    pub(crate) async fn accept_verified_cancellable(
+        &self,
+        cancel: &CancellationToken,
+    ) -> io::Result<Option<UnixStream>> {
         loop {
-            let (stream, _addr) = self.listener.accept().await?;
+            if cancel.is_cancelled() {
+                return Ok(None);
+            }
+            let (stream, _addr) = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Ok(None),
+                accepted = self.listener.accept() => accepted?,
+            };
             match self.peer_uid_source.peer_uid(&stream) {
-                Ok(uid) if uid == self.expected_uid => return Ok(stream),
+                Ok(uid) if uid == self.expected_uid => return Ok(Some(stream)),
                 Ok(uid) => {
                     tracing::warn!(
                         peer_uid = uid,
@@ -3945,21 +3989,6 @@ fn validate_client_socket_path(path: &Path, expected_uid: u32) -> Result<(), Ipc
     if path.as_os_str().is_empty() {
         return Err(IpcError::ipc_failure("unsafe IPC socket path"));
     }
-    let parent = path
-        .parent()
-        .ok_or_else(|| IpcError::ipc_failure("IPC socket path has no parent directory"))?;
-    validate_client_private_dir(parent, expected_uid)?;
-    // Profile layout is <runtime_base>/mxcat/<profile>/daemon.sock. Validate
-    // the profile and mxcat directories and the shared XDG runtime base so a
-    // permissive or symlinked base is refused before connecting.
-    if path.file_name() == Some(OsStr::new("daemon.sock"))
-        && let Some(runtime_root) = parent.parent()
-        && runtime_root.file_name() == Some(OsStr::new("mxcat"))
-        && let Some(runtime_base) = runtime_root.parent()
-    {
-        validate_client_private_dir(runtime_root, expected_uid)?;
-        validate_client_private_dir(runtime_base, expected_uid)?;
-    }
     let meta = std::fs::symlink_metadata(path)
         .map_err(|err| IpcError::ipc_failure(format!("IPC socket unavailable: {}", err.kind())))?;
     if meta.file_type().is_symlink() {
@@ -3975,6 +4004,21 @@ fn validate_client_socket_path(path: &Path, expected_uid: u32) -> Result<(), Ipc
         return Err(IpcError::ipc_failure(
             "IPC socket permissions are not private",
         ));
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| IpcError::ipc_failure("IPC socket path has no parent directory"))?;
+    validate_client_private_dir(parent, expected_uid)?;
+    // Profile layout is <runtime_base>/mxcat/<profile>/daemon.sock. Validate
+    // the profile and mxcat directories and the shared XDG runtime base so a
+    // permissive or symlinked base is refused before connecting.
+    if path.file_name() == Some(OsStr::new("daemon.sock"))
+        && let Some(runtime_root) = parent.parent()
+        && runtime_root.file_name() == Some(OsStr::new("mxcat"))
+        && let Some(runtime_base) = runtime_root.parent()
+    {
+        validate_client_private_dir(runtime_root, expected_uid)?;
+        validate_client_private_dir(runtime_base, expected_uid)?;
     }
     Ok(())
 }
@@ -4283,6 +4327,52 @@ fn validate_event_protocol(frame: &EventFrame) -> Result<(), IpcError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct SignalingForeignPeer {
+        rejected: Arc<tokio::sync::Notify>,
+    }
+
+    impl PeerUidSource for SignalingForeignPeer {
+        fn peer_uid(&self, _stream: &UnixStream) -> Result<u32, String> {
+            self.rejected.notify_one();
+            Ok(2000)
+        }
+    }
+
+    #[tokio::test]
+    async fn accept_verified_cancellable_cancels_after_rejected_peer() {
+        let path = std::env::temp_dir().join(format!("mxcat-ipc-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).expect("bind listener");
+        let rejected = Arc::new(tokio::sync::Notify::new());
+        let server = IpcServer {
+            listener,
+            socket_path: path.clone(),
+            expected_uid: 1000,
+            peer_uid_source: Arc::new(SignalingForeignPeer {
+                rejected: rejected.clone(),
+            }),
+        };
+        let client = UnixStream::connect(&path).await.expect("connect");
+        let cancel = CancellationToken::new();
+        let accept_cancel = cancel.clone();
+        let accept =
+            tokio::spawn(async move { server.accept_verified_cancellable(&accept_cancel).await });
+        tokio::time::timeout(std::time::Duration::from_secs(1), rejected.notified())
+            .await
+            .expect("rejected peer must be observed");
+        let started = tokio::time::Instant::now();
+        cancel.cancel();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), accept)
+            .await
+            .expect("cancelled accept must return promptly")
+            .expect("accept task join")
+            .expect("cancelled accept");
+        assert!(result.is_none());
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        drop(client);
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn private_frame_is_non_json_bounded_and_debug_redacted() {

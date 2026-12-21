@@ -2536,6 +2536,7 @@ impl Actor {
         while let Some((input, source)) = queue.pop_front() {
             let now = self.now_tick();
             let effects = self.machine.step(now, input);
+            let _ = self.machine.drain_effects();
             for effect in effects {
                 self.handle_effect(effect, source.as_deref(), &mut queue);
             }
@@ -5759,6 +5760,10 @@ impl Actor {
             ) {
                 EnrollmentReplayCheckResult::Replay => {
                     tracing::debug!("rejected replayed enrollment message");
+                    return;
+                }
+                EnrollmentReplayCheckResult::CapacityExceeded => {
+                    tracing::debug!("enrollment replay cache full; rejecting message");
                     return;
                 }
                 EnrollmentReplayCheckResult::Accepted(snapshot) => snapshot,
@@ -9490,6 +9495,22 @@ mod tests {
     use super::*;
     #[cfg(feature = "totp-v1")]
     use mxcat_core::TotpDenialCause;
+
+    #[test]
+    fn apply_input_drains_pending_core_effects() {
+        let (tx, _rx) = mpsc::channel(8);
+        let auth = Arc::new(Mutex::new(AuthState::new()));
+        let mut actor = verification_test_actor(auth, tx);
+        let service = core::ServiceName::new("drain-test").expect("service");
+        let spec = core::ListenSpec::new(
+            service.clone(),
+            core::TargetEndpoint::parse("127.0.0.1:8080").expect("target"),
+        )
+        .expect("listen spec");
+        actor.apply_input(Input::Command(core::Command::Listen(spec)), None);
+        assert!(actor.machine.pending_effects().is_empty());
+        assert!(actor.machine.service(&service).is_some());
+    }
 
     #[test]
     fn session_config_fits_data_chunks_in_rtc_raw_frame_limit() {

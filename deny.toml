@@ -13,7 +13,15 @@ all-features = true
 feature-depth = 1
 
 [advisories]
-ignore = []
+version = 2
+yanked = "deny"
+unmaintained = "all"
+ignore = [
+    { id = "RUSTSEC-2026-0370", reason = "zvariant is a transitive keyring/zbus 5.19 dependency; upstream merged it into zbus 6.0 and no safe upgrade is available." },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names is a transitive keyring/zbus 5.19 dependency; upstream merged it into zbus 6.0 and no safe upgrade is available." },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive is a transitive keyring/zbus 5.19 dependency; upstream merged it into zbus 6.0 and no safe upgrade is available." },
+    { id = "RUSTSEC-2026-0543", reason = "chrono is a transitive matrix-sdk/oauth2 dependency; no safe upgrade is available and upstream migration to jiff/time is pending." },
+]
 
 [licenses]
 allow = [

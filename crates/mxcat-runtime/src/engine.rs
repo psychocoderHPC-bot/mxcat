@@ -170,7 +170,7 @@ pub enum EngineError {
     /// Authorization denied.
     #[error("authorization denied: {0}")]
     AuthDenied(String),
-    /// Authorization method unsupported in v1 (including reserved TOTP).
+    /// Authorization method unsupported by this build (including feature-off or reserved TOTP).
     #[error("authorization unsupported: {0}")]
     AuthUnsupported(String),
     /// Live Matrix backend is not attached or configured.
@@ -399,7 +399,7 @@ impl EngineError {
                 message,
                 ExitStatus::AuthorizationDenied,
                 false,
-                "Use the supported `device-v1` method; TOTP is not available in v1.",
+                "Rebuild mxcat with the `totp-v1` Cargo feature for TOTP, or use Matrix signaling; local signaling only supports `local-mtls-v1` and never weakens required TOTP.",
             ),
             Self::BackendUnavailable(message) => ipc(
                 "MATRIX_BACKEND_UNAVAILABLE",
@@ -1058,8 +1058,8 @@ impl EngineInner {
     pub(crate) async fn clear_session_for_logout(
         &self,
         store: &dyn StateStore,
+        _credential: tokio::sync::MutexGuard<'_, ()>,
     ) -> ClearedSessionOutcome {
-        let _credential = self.credential_lock.lock().await;
         let _operation = self.approval_gate.lock_raw().await;
         let (had_credentials, session, expected_fingerprint, credentials_epoch) = {
             let mut auth = self.auth.lock().expect("auth mutex poisoned");

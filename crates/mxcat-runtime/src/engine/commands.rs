@@ -406,78 +406,101 @@ async fn restore_prior_login_session(
         }
     }
 
-    let stray_session;
+    let mut stray_session = None;
+    let mut failed_session = None;
+    let mut restore_error = None;
     {
         let _credential = inner.credential_lock.lock().await;
         let _operation = inner.approval_gate.lock_raw().await;
         let mut auth = inner.auth.lock().expect("auth mutex poisoned");
         let prior_fingerprint = super::auth_refresh::credential_fingerprint(&prior.credentials);
-        if let Some(current) = auth.credentials.as_ref()
-            && super::auth_refresh::credential_fingerprint(current) != prior_fingerprint
-        {
-            // Newer credentials were installed concurrently; keep them and
-            // detach the restored prior session instead of overwriting them.
+        let current_matches_prior = auth.credentials.as_ref().is_some_and(|current| {
+            super::auth_refresh::credential_fingerprint(current) == prior_fingerprint
+        });
+        if !current_matches_prior {
+            // Newer credentials were installed or the session was cleared
+            // concurrently; keep that state and detach the restored session
+            // instead of resurrecting the prior login.
             stray_session = restored_session.take();
         } else {
-            stray_session = None;
-            let target_fingerprint = super::auth_refresh::credential_fingerprint(&credentials);
-            let stored_matches =
-                ctx.store
-                    .load_credentials()
-                    .ok()
-                    .flatten()
-                    .is_some_and(|stored| {
-                        super::auth_refresh::credential_fingerprint(&stored) == target_fingerprint
-                    });
-            if !stored_matches && let Err(error) = ctx.store.save_credentials(&credentials) {
-                tracing::debug!(
-                    %error,
-                    "failed to restore prior credentials after rejected login"
-                );
-            }
-            match ctx.store.load_account_binding() {
-                Ok(None) => {
-                    if let Err(error) = ctx
-                        .store
-                        .save_account_binding(&AccountBinding::new(credentials.user_id.clone()))
-                    {
-                        tracing::debug!(
-                            %error,
-                            "failed to persist account binding after rejected login"
-                        );
+            let persistence = (|| -> Result<(), EngineError> {
+                let target_fingerprint = super::auth_refresh::credential_fingerprint(&credentials);
+                let stored = ctx.store.load_credentials().map_err(EngineError::Storage)?;
+                let stored_matches = stored.as_ref().is_some_and(|stored| {
+                    super::auth_refresh::credential_fingerprint(stored) == target_fingerprint
+                });
+                if !stored_matches {
+                    ctx.store
+                        .save_credentials(&credentials)
+                        .map_err(EngineError::Storage)?;
+                }
+                match ctx
+                    .store
+                    .load_account_binding()
+                    .map_err(EngineError::Storage)?
+                {
+                    None => {
+                        ctx.store
+                            .save_account_binding(&AccountBinding::new(credentials.user_id.clone()))
+                            .map_err(EngineError::Storage)?;
+                    }
+                    Some(binding) => {
+                        binding.validate().map_err(EngineError::Storage)?;
+                        if binding.user_id != credentials.user_id {
+                            return Err(EngineError::AccountMismatch(
+                                "persisted account binding belongs to a different Matrix account"
+                                    .into(),
+                            ));
+                        }
                     }
                 }
-                Ok(Some(binding)) => {
-                    if let Err(error) = binding.validate() {
-                        tracing::debug!(
-                            %error,
-                            "invalid persisted account binding after rejected login"
-                        );
+                Ok(())
+            })();
+            match persistence {
+                Ok(()) => {
+                    auth.account_binding = Some(credentials.user_id.clone());
+                    auth.credentials = Some(credentials);
+                    if let Some(session) = restored_session.take() {
+                        auth.own_identity = Some(session.identity);
+                        auth.own_session_generation = Some(session.generation);
+                    } else {
+                        auth.own_identity = None;
+                        auth.own_session_generation = None;
                     }
+                    auth.bump_credentials_epoch();
+                    inner.revoke_refresh_owner();
+                    inner.reset_refresh_status_after_credentials_installed();
                 }
                 Err(error) => {
                     tracing::debug!(
                         %error,
-                        "failed to load account binding after rejected login"
+                        "failed to restore prior login session state after rejected login"
                     );
+                    auth.clear_session();
+                    drop(auth);
+                    inner.revoke_refresh_owner();
+                    if let Err(clear_error) =
+                        inner.delete_credentials_fail_closed(ctx.store.as_ref(), None)
+                    {
+                        tracing::debug!(
+                            %clear_error,
+                            "failed to clear credentials after failed prior-session restore"
+                        );
+                    }
+                    failed_session = restored_session.take();
+                    restore_error = Some(error);
                 }
             }
-            auth.account_binding = Some(credentials.user_id.clone());
-            auth.credentials = Some(credentials);
-            if let Some(session) = restored_session.take() {
-                auth.own_identity = Some(session.identity);
-                auth.own_session_generation = Some(session.generation);
-            } else {
-                auth.own_identity = None;
-                auth.own_session_generation = None;
-            }
-            auth.bump_credentials_epoch();
-            inner.revoke_refresh_owner();
-            inner.reset_refresh_status_after_credentials_installed();
         }
     }
     if let Some(session) = stray_session {
         let _ = inner.backend.logout_session(&session).await;
+    }
+    if let Some(session) = failed_session {
+        let _ = inner.backend.logout_session(&session).await;
+    }
+    if let Some(error) = restore_error {
+        return Err(error);
     }
     Ok(())
 }
@@ -1460,7 +1483,25 @@ async fn unlock(
                 inner.reset_refresh_status_after_credentials_installed();
                 (true, true)
             } else {
-                (false, auth.credentials.is_some())
+                // Persistence failed after a refresh may already have replaced
+                // the stored credentials. Clear session state and that exact
+                // stored generation atomically under credential_lock instead
+                // of validating a pre-refresh snapshot that no longer matches
+                // disk and would skip cleanup.
+                let expected_fingerprint =
+                    super::auth_refresh::credential_fingerprint(&installed_credentials);
+                auth.clear_session();
+                drop(auth);
+                inner.revoke_refresh_owner();
+                if let Err(clear_error) = inner
+                    .delete_credentials_fail_closed(ctx.store.as_ref(), Some(expected_fingerprint))
+                {
+                    tracing::debug!(
+                        %clear_error,
+                        "failed to clear credentials after unlock persistence failure"
+                    );
+                }
+                (false, false)
             }
         } else {
             if auth.credentials.is_none() {
@@ -1473,9 +1514,6 @@ async fn unlock(
         if let Some(session) = &restored_session {
             let _ = inner.backend.logout_session(session).await;
         }
-        let _ = inner
-            .clear_session_if_unchanged(ctx.store.as_ref(), &snapshot)
-            .await;
         return Err(error);
     }
     if !accepted {
@@ -1922,7 +1960,17 @@ async fn verify_respond(
             } else {
                 None
             };
-            finish_verification(actor_tx, ctx.connection_id).await;
+            // Wrong-device requests and confirmations before the SAS prompt
+            // are rejected without terminating the active flow.
+            let non_terminal = matches!(&error, EngineError::InvalidRequest(_))
+                || matches!(
+                    &error,
+                    EngineError::VerificationUnsupported(message)
+                        if message == "SAS symbols are not ready for confirmation"
+                );
+            if !non_terminal {
+                finish_verification(actor_tx, ctx.connection_id).await;
+            }
             if let Some(result) = revoke_result {
                 result?;
             }
@@ -2307,6 +2355,11 @@ async fn logout(
     actor_tx: &mpsc::Sender<ActorMsg>,
     ctx: &EngineContext,
 ) -> Result<IpcResult, EngineError> {
+    // Serialize with login start through rejected-login restore, acquire the
+    // credential lock, then release login_start_lock before the slow store
+    // delete. A concurrent fresh login may then start and wait on
+    // credential_lock instead of being rejected as busy while logout deletes.
+    let _login_start = inner.login_start_lock.lock().await;
     // Cancel any pending interactive login flow before clearing the session so
     // an old poll cannot install credentials or a backend session after logout.
     cancel_pending_login(inner).await;
@@ -2314,7 +2367,11 @@ async fn logout(
     // approval gate before actor cleanup or remote network I/O. Capture the
     // exact cleared backend session binding and credential epoch so a fresh
     // login that installs a new session during logout is never logged out.
-    let outcome = inner.clear_session_for_logout(ctx.store.as_ref()).await;
+    let credential = inner.credential_lock.lock().await;
+    drop(_login_start);
+    let outcome = inner
+        .clear_session_for_logout(ctx.store.as_ref(), credential)
+        .await;
     let (reply_tx, reply_rx) = oneshot::channel();
     actor_tx
         .send(ActorMsg::Logout { reply: reply_tx })
@@ -3743,6 +3800,9 @@ async fn lock_command(
     ctx: &EngineContext,
 ) -> Result<IpcResult, EngineError> {
     let _lifecycle = inner.lifecycle_lock.lock().await;
+    // Serialize with login start so a flow cannot be installed after Lock's
+    // cancellation pass and resume while the store is locked.
+    let _login_start = inner.login_start_lock.lock().await;
     // A locked profile must not keep a pending login flow that could resume
     // and install credentials while the store is locked.
     cancel_pending_login(inner).await;

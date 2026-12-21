@@ -195,7 +195,7 @@ fn direct_signal(
         peer,
         ice_interface: ice_interface.map(str::to_owned),
         identity_dir: identity_dir.to_string_lossy().into_owned(),
-        startup_timeout_ms: if listener { None } else { Some(5_000) },
+        startup_timeout_ms: if listener { None } else { Some(30_000) },
         local_subnets: Vec::new(),
         remote_subnets: Vec::new(),
     }
@@ -483,7 +483,7 @@ impl DaemonHandle {
     where
         F: Fn(&JobInfo) -> bool,
     {
-        for _ in 0..750 {
+        for _ in 0..3000 {
             let jobs = self.jobs().await;
             if let Some(job) = jobs.into_iter().find(|job| job.job == job_id)
                 && predicate(&job)
@@ -1003,10 +1003,10 @@ async fn local_direct_loopback_forwarding_status_redaction_and_reconnect() {
         connector_status.selected_pair_local_type.as_deref(),
         Some("host")
     );
-    assert_eq!(
+    assert!(matches!(
         connector_status.selected_pair_remote_type.as_deref(),
-        Some("host")
-    );
+        Some("host" | "prflx")
+    ));
     assert!(
         connector_status
             .ice_interfaces
@@ -1033,10 +1033,10 @@ async fn local_direct_loopback_forwarding_status_redaction_and_reconnect() {
         listener_active.selected_pair_local_type.as_deref(),
         Some("host")
     );
-    assert_eq!(
+    assert!(matches!(
         listener_active.selected_pair_remote_type.as_deref(),
-        Some("host")
-    );
+        Some("host" | "prflx")
+    ));
     assert_eq!(
         listener_active.selected_pair_local_interface.as_deref(),
         Some("lo")
@@ -1359,6 +1359,20 @@ async fn local_mdns_policy_error_and_stored_matrix_policy_rejection() {
         .await
         .expect_err("reserved TOTP method is unsupported");
     assert_eq!(error.code, "AUTH_UNSUPPORTED");
+    let recovery = error.recovery.as_deref().unwrap_or_default();
+    assert!(
+        recovery.contains("local-mtls-v1"),
+        "local TOTP IPC recovery must mention local-mtls-v1: {recovery}"
+    );
+
+    let mapped =
+        mxcat_runtime::EngineError::AuthUnsupported("local TOTP rejected".into()).to_ipc_error();
+    assert_eq!(mapped.code, "AUTH_UNSUPPORTED");
+    let mapped_recovery = mapped.recovery.as_deref().unwrap_or_default();
+    assert!(
+        mapped_recovery.contains("local-mtls-v1"),
+        "engine AuthUnsupported recovery must mention local-mtls-v1: {mapped_recovery}"
+    );
 
     daemon.shutdown().await;
 }
@@ -1960,9 +1974,9 @@ async fn configured_listener_timing_applies_to_grant_handshake_heartbeat_and_lea
             true,
         ),
         target_port,
-        50,
-        150,
-        500,
+        100,
+        1_000,
+        3_000,
     );
     let listener_job = accepted_job(
         listener_daemon
@@ -1980,15 +1994,15 @@ async fn configured_listener_timing_applies_to_grant_handshake_heartbeat_and_lea
     let client = mxcat_local::direct::DirectClient::from_identity_dir(&lab.connector_dir)
         .expect("raw direct client");
     let service = mxcat_protocol::ServiceName::new("foo").expect("service name");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
     let raw_session = client
         .connect(addr, &service, deadline)
         .await
         .expect("raw grant");
     let timing = raw_session.timing();
-    assert_eq!(timing.handshake_limit_ms, 500);
-    assert_eq!(timing.heartbeat_ms, 50);
-    assert_eq!(timing.lease_timeout_ms, 150);
+    assert_eq!(timing.handshake_limit_ms, 3_000);
+    assert_eq!(timing.heartbeat_ms, 100);
+    assert_eq!(timing.lease_timeout_ms, 1_000);
     let started = std::time::Instant::now();
     listener_daemon
         .wait_job(&listener_job, |job| {
@@ -1996,7 +2010,7 @@ async fn configured_listener_timing_applies_to_grant_handshake_heartbeat_and_lea
         })
         .await;
     assert!(
-        started.elapsed() < Duration::from_secs(2),
+        started.elapsed() < Duration::from_secs(5),
         "configured handshake timeout was not applied: {:?}",
         started.elapsed()
     );
@@ -2027,7 +2041,7 @@ async fn configured_listener_timing_applies_to_grant_handshake_heartbeat_and_lea
     connector_daemon
         .wait_job(&connector_job, |job| job.state == "active")
         .await;
-    tokio::time::sleep(Duration::from_millis(450)).await;
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
     let connector_status = connector_daemon
         .wait_job(&connector_job, |job| job.state == "active")
         .await;

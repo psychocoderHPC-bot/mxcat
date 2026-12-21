@@ -14,13 +14,14 @@ use mxcat_core::local::{
 };
 use mxcat_core::model::{
     DeviceId, DurationMs, Generation, IcePolicy, IpFamily, Mode, Port, RequestId, ServiceName,
-    SessionId, StunPolicy, TurnMode, VerifiedPeer, VerifiedSessionContext,
+    SessionId, StunPolicy, TargetEndpoint, TurnMode, VerifiedPeer, VerifiedSessionContext,
+    validate_application_addr,
 };
 use mxcat_core::signaling::{
     DEFAULT_LOCAL_STARTUP_TIMEOUT, DirectSpec, LOCAL_RETRY_BACKOFF_MAX, LOCAL_RETRY_BACKOFF_MIN,
     LOCAL_TLS_HANDSHAKE_TIMEOUT, MDNS_DEFAULT_SIGNAL_PORT, MDNS_SERVICE_TYPE, MDNS_TXT_VERSION,
     MatrixSpec, MdnsSignalPort, MdnsSpec, PeerEndpoint, SIGNALING_ALPN, SignalBind, SignalingMode,
-    SignalingRole, SignalingSpec,
+    SignalingRole, SignalingSpec, validate_signal_addr,
 };
 use mxcat_core::{CoreError, ErrorCode};
 
@@ -237,6 +238,62 @@ fn direct_spec_validation_enforces_bind_peer_interface_and_startup_semantics() {
         zero_timeout,
         Err(error) if error.code() == ErrorCode::InvalidSpec
     ));
+}
+
+#[test]
+fn signaling_accepts_link_local_unicast_while_application_targets_reject_it() {
+    let dir = IdentityDir::new("/tmp/lab/listener").expect("dir");
+    let bind_v4 = SignalBind::parse("169.254.10.20:19000").expect("link-local IPv4 bind");
+    assert_eq!(bind_v4.ip().to_string(), "169.254.10.20");
+    assert!(bind_v4.validate().is_ok());
+    let bind_v6 = SignalBind::parse("[fe80::1]:19000").expect("link-local IPv6 bind");
+    assert_eq!(bind_v6.ip().to_string(), "fe80::1");
+    assert!(bind_v6.validate().is_ok());
+    assert!(SignalBind::parse("[fe80::1]:0").is_err());
+    assert!(DirectSpec::listener(bind_v4.clone(), dir.clone(), None).is_ok());
+
+    let peer_v4 = PeerEndpoint::parse("169.254.10.20:19000").expect("link-local IPv4 peer");
+    assert_eq!(peer_v4.ip().to_string(), "169.254.10.20");
+    assert!(peer_v4.validate().is_ok());
+    let peer_v6 = PeerEndpoint::parse("[fe80::abcd]:19000").expect("link-local IPv6 peer");
+    assert_eq!(peer_v6.ip().to_string(), "fe80::abcd");
+    assert!(peer_v6.validate().is_ok());
+    assert!(PeerEndpoint::from_socket_addr("169.254.1.2:19000".parse().unwrap()).is_ok());
+    assert!(PeerEndpoint::from_socket_addr("[fe80::2]:19000".parse().unwrap()).is_ok());
+
+    assert_eq!(
+        validate_signal_addr("::ffff:169.254.10.20".parse().unwrap()).unwrap(),
+        "169.254.10.20".parse::<std::net::IpAddr>().unwrap()
+    );
+    assert!(validate_signal_addr("fe80::1".parse().unwrap()).is_ok());
+    for bad in [
+        "::ffff:8.8.8.8",
+        "0.0.0.0",
+        "255.255.255.255",
+        "224.0.0.1",
+        "ff02::1",
+        "2001:db8::1",
+        "::",
+    ] {
+        assert!(
+            validate_signal_addr(bad.parse().unwrap()).is_err(),
+            "signaling {bad}"
+        );
+    }
+    for bad in ["169.254.10.20:0", "[fe80::1%eth0]:19000", "fe80::1:19000"] {
+        assert!(PeerEndpoint::parse(bad).is_err(), "peer {bad}");
+    }
+    for bad in ["169.254.10.20:0", "[fe80::1%eth0]:19000"] {
+        assert!(SignalBind::parse(bad).is_err(), "bind {bad}");
+    }
+
+    for target in ["169.254.10.20:80", "[fe80::1]:80"] {
+        assert!(TargetEndpoint::parse(target).is_err(), "target {target}");
+    }
+    assert!(TargetEndpoint::parse("10.0.0.5:80").is_ok());
+    assert!(validate_application_addr("169.254.10.20".parse().unwrap()).is_err());
+    assert!(validate_application_addr("fe80::1".parse().unwrap()).is_err());
+    assert!(validate_application_addr("fd00::1".parse().unwrap()).is_ok());
 }
 
 #[test]
@@ -648,8 +705,14 @@ fn policy_method_substitution_is_rejected_without_weakening_matrix() {
         let error = LocalListenerPolicy::from_method_identifier(totp, expected.clone())
             .expect_err("TOTP rejected");
         assert_eq!(error.code(), ErrorCode::AuthUnsupported, "{totp}");
+        assert!(
+            error.recovery().action.contains("local-mtls-v1"),
+            "local TOTP recovery must point at local-mtls-v1: {}",
+            error.recovery().action
+        );
         let parse_error = LocalAuthorizationMethod::parse(totp).expect_err("TOTP parse");
         assert_eq!(parse_error.code(), ErrorCode::AuthUnsupported, "{totp}");
+        assert!(parse_error.recovery().action.contains("local-mtls-v1"));
     }
     let unknown =
         LocalListenerPolicy::from_method_identifier("other", expected.clone()).expect_err("other");

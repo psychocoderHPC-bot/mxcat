@@ -468,7 +468,7 @@
         "crates/mxcat-protocol/tests/local_signal.rs::incremental_decoder_handles_chunks_multiple_frames_and_partial_end",
         "crates/mxcat-local/tests/framing.rs::oversized_declared_length_is_rejected_before_body",
         "crates/mxcat-local/tests/framing.rs::zero_length_and_truncated_frames_are_rejected",
-        "crates/mxcat-local/tests/direct.rs::wrong_session_binding_breaks_session_without_peer_switch"
+        "crates/mxcat-local/tests/direct.rs::wrong_session_binding_preserves_bound_session"
       ]
     },
     {

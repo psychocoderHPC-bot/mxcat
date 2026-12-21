@@ -806,52 +806,72 @@ impl EngineInner {
                         )
                         .await;
                 }
-                let persist = {
-                    // Serialize refresh persistence with speculative restore
-                    // installation and acceptance. Unlock/restore holds
-                    // `session_restore_lock` across the backend restore await,
-                    // so refresh cannot install new credentials while a restore
-                    // is about to replace or be judged against the live
-                    // generation. Lock order is session_restore_lock ->
-                    // credential_lock; the restore paths take credential_lock
-                    // only after this lock, so there is no inversion.
-                    let _restore = self.session_restore_lock.lock().await;
-                    let _credential = self.credential_lock.lock().await;
-                    let mut auth = self.auth.lock().expect("auth mutex poisoned");
-                    let backend_session = self.backend.live_session();
-                    let backend_changed = match (
-                        auth.own_session_generation,
-                        backend_session.as_ref().map(|session| session.generation),
-                    ) {
-                        (Some(expected), Some(current)) => expected != current,
-                        (Some(_), None) => true,
-                        (None, _) => false,
-                    };
-                    if let SnapshotCheck::Superseded(current) =
-                        check_refresh_snapshot_locked(&auth, observed)
-                    {
-                        PersistOutcome::Superseded(current)
-                    } else if backend_changed {
-                        PersistOutcome::Superseded(auth.credentials.clone())
-                    } else if let Err(error) = store.save_credentials(&credentials) {
-                        PersistOutcome::Failed(error)
-                    } else {
-                        let identity = backend_session
-                            .as_ref()
-                            .map(|session| session.identity.clone())
-                            .or_else(|| auth.own_identity.clone());
-                        let generation = backend_session
-                            .map(|session| session.generation)
-                            .or(auth.own_session_generation);
-                        auth.credentials = Some(credentials.clone());
-                        auth.own_identity = identity;
-                        auth.own_session_generation = generation;
-                        auth.bump_credentials_epoch();
-                        PersistOutcome::Installed(credentials)
-                    }
-                };
+                let persist = self
+                    .persist_refreshed_credentials(store, observed, credentials)
+                    .await;
                 match persist {
                     PersistOutcome::Installed(credentials) => Ok(credentials),
+                    PersistOutcome::Superseded(current) => superseded_result(current),
+                    PersistOutcome::Failed(error) => {
+                        self.fail_refresh_closed(
+                            store,
+                            observed,
+                            AuthRefreshStatus::FailedClosed {
+                                at_ms: completed_at,
+                                reason: "refreshed credentials could not be persisted".to_owned(),
+                            },
+                            "refresh_persistence_failed",
+                            EngineError::Storage(error),
+                        )
+                        .await
+                    }
+                }
+            }
+            RefreshOutcome::RotatedUnconfirmed {
+                mut credentials,
+                message,
+            } => {
+                let matches = credentials.user_id == current.user_id
+                    && credentials.device_id == current.device_id
+                    && super::homeserver_urls_equal(&credentials.homeserver, &current.homeserver)
+                    && credentials.has_oauth_session();
+                if !matches {
+                    return self
+                        .fail_refresh_closed(
+                            store,
+                            observed,
+                            AuthRefreshStatus::FailedClosed {
+                                at_ms: self.now_ms(),
+                                reason: "refreshed session changed account or device, homeserver or OAuth session".to_owned(),
+                            },
+                            "refresh_identity_mismatch",
+                            EngineError::LoginAccountMismatch(
+                                "session refresh changed account, device, homeserver or OAuth session; login required".into(),
+                            ),
+                        )
+                        .await;
+                }
+                let completed_at = self.now_ms();
+                self.stamp_credentials_expiry(&mut credentials, completed_at);
+                if let Err(error) = credentials.validate() {
+                    return self
+                        .fail_refresh_closed(
+                            store,
+                            observed,
+                            AuthRefreshStatus::FailedClosed {
+                                at_ms: completed_at,
+                                reason: "refreshed credentials could not be persisted".to_owned(),
+                            },
+                            "refresh_persistence_failed",
+                            EngineError::Storage(error),
+                        )
+                        .await;
+                }
+                let persist = self
+                    .persist_refreshed_credentials(store, observed, credentials)
+                    .await;
+                match persist {
+                    PersistOutcome::Installed(_) => Err(EngineError::Backend(message)),
                     PersistOutcome::Superseded(current) => superseded_result(current),
                     PersistOutcome::Failed(error) => {
                         self.fail_refresh_closed(
@@ -901,6 +921,54 @@ impl EngineInner {
                 }
                 Err(EngineError::Network(message))
             }
+        }
+    }
+
+    async fn persist_refreshed_credentials(
+        &self,
+        store: &Arc<dyn StateStore>,
+        observed: RefreshSnapshot,
+        credentials: StoredCredentials,
+    ) -> PersistOutcome {
+        // Serialize refresh persistence with speculative restore
+        // installation and acceptance. Unlock/restore holds
+        // `session_restore_lock` across the backend restore await,
+        // so refresh cannot install new credentials while a restore
+        // is about to replace or be judged against the live
+        // generation. Lock order is session_restore_lock ->
+        // credential_lock; the restore paths take credential_lock
+        // only after this lock, so there is no inversion.
+        let _restore = self.session_restore_lock.lock().await;
+        let _credential = self.credential_lock.lock().await;
+        let mut auth = self.auth.lock().expect("auth mutex poisoned");
+        let backend_session = self.backend.live_session();
+        let backend_changed = match (
+            auth.own_session_generation,
+            backend_session.as_ref().map(|session| session.generation),
+        ) {
+            (Some(expected), Some(current)) => expected != current,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if let SnapshotCheck::Superseded(current) = check_refresh_snapshot_locked(&auth, observed) {
+            PersistOutcome::Superseded(current)
+        } else if backend_changed {
+            PersistOutcome::Superseded(auth.credentials.clone())
+        } else if let Err(error) = store.save_credentials(&credentials) {
+            PersistOutcome::Failed(error)
+        } else {
+            let identity = backend_session
+                .as_ref()
+                .map(|session| session.identity.clone())
+                .or_else(|| auth.own_identity.clone());
+            let generation = backend_session
+                .map(|session| session.generation)
+                .or(auth.own_session_generation);
+            auth.credentials = Some(credentials.clone());
+            auth.own_identity = identity;
+            auth.own_session_generation = generation;
+            auth.bump_credentials_epoch();
+            PersistOutcome::Installed(credentials)
         }
     }
 }
