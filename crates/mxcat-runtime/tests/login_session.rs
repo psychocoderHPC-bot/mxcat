@@ -587,6 +587,7 @@ impl MatrixBackend for MockLoginBackend {
                 RefreshOutcome::Terminal { .. } => {
                     guard.live_identity = None;
                 }
+                RefreshOutcome::RotatedUnconfirmed { .. } => {}
                 RefreshOutcome::Transient { .. } => {}
             }
             Ok(outcome)

@@ -53,6 +53,20 @@ fn redaction_removes_secrets_sdp_private_addresses_and_long_tokens() {
     assert!(non_ipv6.contains("12:34:56"), "{non_ipv6}");
     assert!(non_ipv6.contains("1:2:3:4:5:6:7:8:9"), "{non_ipv6}");
 
+    let delimited_v6 = redact_log_line(
+        "peer=fd00::1 quoted=\"2001:db8::5\" single='2001:4860:4860::8888' json={\"addr\":\"fe80::2\"}",
+    );
+    for leaked in ["fd00::1", "2001:db8::5", "2001:4860:4860::8888", "fe80::2"] {
+        assert!(
+            !delimited_v6.contains(leaked),
+            "{leaked} leaked: {delimited_v6}"
+        );
+    }
+    assert!(
+        delimited_v6.matches("<redacted-ip>").count() >= 4,
+        "{delimited_v6}"
+    );
+
     let payload = redact_log_line("payload=RAW-PAYLOAD-SECRET sdp=offer-body");
     assert!(!payload.contains("RAW-PAYLOAD-SECRET"));
     assert!(!payload.contains("offer-body"));
@@ -273,6 +287,77 @@ fn long_log_lines_are_truncated_and_redacted() {
     assert!(
         contents.len() <= MAX_LOG_LINE_BYTES + 128,
         "truncated output must stay bounded, got {} bytes",
+        contents.len()
+    );
+}
+
+#[test]
+fn secret_fragments_straddling_truncation_boundary_are_redacted() {
+    let env = TestEnv::new();
+    let paths = env.paths("default");
+    paths.prepare_state().unwrap();
+    let log_path = paths.profile_state_dir.join("boundary.log");
+    let dispatch = build_dispatch(&LogOptions {
+        log_file: Some(log_path.clone()),
+        ..LogOptions::default()
+    })
+    .unwrap();
+    let token = format!("{}{}", "ZXCVBNMASDFGH", "JKLQWERTYUIOP1234567890abcd");
+    let uri = "https://alice:URI-SECRET@turn.example.org/path";
+    tracing::dispatcher::with_default(&dispatch, || {
+        for delta in (-256isize..=256).step_by(8) {
+            let target = (MAX_LOG_LINE_BYTES as isize + delta).max(0) as usize;
+            let filler = "ok ".repeat(target / 3);
+            tracing::warn!("{filler}{token}");
+            tracing::warn!("{filler}{uri}");
+        }
+    });
+    let contents = fs::read_to_string(&log_path).unwrap();
+    assert!(
+        !contents.contains(&token[..12]),
+        "partial long token leaked across truncation boundary"
+    );
+    assert!(
+        !contents.contains("URI-SECRET"),
+        "partial URI credentials leaked across truncation boundary"
+    );
+    assert!(
+        contents.contains("[truncated]"),
+        "long boundary lines must be marked truncated"
+    );
+    assert!(contents.len() > MAX_LOG_LINE_BYTES);
+}
+
+#[test]
+fn over_limit_log_lines_emit_bounded_placeholder_without_secret_fragments() {
+    let env = TestEnv::new();
+    let paths = env.paths("default");
+    paths.prepare_state().unwrap();
+    let log_path = paths.profile_state_dir.join("overflow.log");
+    let dispatch = build_dispatch(&LogOptions {
+        log_file: Some(log_path.clone()),
+        ..LogOptions::default()
+    })
+    .unwrap();
+    let token = format!(
+        "{}{}{}",
+        "OVERFLOW-TOKEN-", "0123456789", "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    );
+    tracing::dispatcher::with_default(&dispatch, || {
+        let huge = "filler ".repeat(10_000);
+        tracing::warn!("start access_token={} {huge} end", token);
+    });
+    let contents = fs::read_to_string(&log_path).unwrap();
+    assert!(contents.contains("<redacted-long-line>"), "{contents}");
+    assert!(contents.contains("[truncated]"), "{contents}");
+    assert!(!contents.contains("OVERFLOW-TOKEN"), "{contents}");
+    assert!(
+        !contents.contains("filler"),
+        "overflow placeholder must stay bounded"
+    );
+    assert!(
+        contents.len() <= MAX_LOG_LINE_BYTES,
+        "overflow output must stay bounded, got {} bytes",
         contents.len()
     );
 }

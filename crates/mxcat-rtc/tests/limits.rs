@@ -204,6 +204,56 @@ fn session_cross_field_limits_are_validated() {
 }
 
 #[test]
+fn semaphore_limit_bounds_are_validated() {
+    let max = usize::MAX >> 3;
+    let accepted = ChannelConfig {
+        outbound_queue_frames: max,
+        receive_queue_frames: max,
+        ..ChannelConfig::default()
+    };
+    assert_eq!(accepted.validate(), Ok(()));
+
+    let over = max + 1;
+    let configs = [
+        ChannelConfig {
+            outbound_queue_frames: over,
+            ..ChannelConfig::default()
+        },
+        ChannelConfig {
+            receive_queue_frames: over,
+            ..ChannelConfig::default()
+        },
+        ChannelConfig {
+            outbound_queue_bytes: over,
+            ..ChannelConfig::default()
+        },
+        ChannelConfig {
+            receive_queue_bytes: over,
+            ..ChannelConfig::default()
+        },
+        ChannelConfig {
+            max_frame_bytes: over,
+            outbound_queue_bytes: over,
+            receive_queue_bytes: over,
+            ..ChannelConfig::default()
+        },
+    ];
+    for config in configs {
+        assert_eq!(
+            config.validate(),
+            Err(ConfigError::LimitTooLarge),
+            "over-limit config must be rejected: {config:?}"
+        );
+    }
+
+    let limits = SessionLimits {
+        outbound_queue_frames: over,
+        ..SessionLimits::default()
+    };
+    assert_eq!(limits.validate(), Err(ConfigError::LimitTooLarge));
+}
+
+#[test]
 fn control_and_stream_labels_are_strict() {
     assert_eq!(CONTROL_LABEL, "mxcat.v1.control");
     assert_eq!(control_label(), "mxcat.v1.control");

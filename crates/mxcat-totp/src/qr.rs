@@ -18,9 +18,10 @@ use zeroize::Zeroizing;
 
 use crate::error::TotpError;
 
-/// Explicit black foreground on white background for scanner polarity,
+/// Reset inherited SGR attributes (reverse video, bold, conceal), then set
+/// explicit black foreground on white background for scanner polarity,
 /// independent of the terminal's configured light or dark palette.
-const QR_SGR_BLACK_ON_WHITE: &[u8] = b"\x1b[30;47m";
+const QR_SGR_BLACK_ON_WHITE: &[u8] = b"\x1b[0;30;47m";
 /// Reset any SGR attributes after the QR block.
 const QR_SGR_RESET: &[u8] = b"\x1b[0m";
 
@@ -100,6 +101,7 @@ mod tests {
         assert!(qr.as_str().contains('█'));
         let mut out = Vec::new();
         qr.write_to(&mut out).expect("write");
+        assert_eq!(QR_SGR_BLACK_ON_WHITE, b"\x1b[0;30;47m");
         assert!(out.starts_with(QR_SGR_BLACK_ON_WHITE));
         assert!(out.ends_with(QR_SGR_RESET));
         assert_eq!(

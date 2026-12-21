@@ -768,6 +768,61 @@ fn uri_redaction_covers_userinfo_sub_delims_in_turn_stun_and_provider_warnings()
 }
 
 #[test]
+fn uri_redaction_detects_scheme_after_underscore_prefix() {
+    let policy =
+        NetworkPolicy::new(StunOption::Disabled, TurnMode::Matrix, false, IpFamily::Any).unwrap();
+    let provider_error = TurnProviderError::new(
+        "relay failed for prefix_turn:under_user:under_pass@turn.example.org:3478?transport=udp",
+    );
+    let direct = format!("{provider_error} {provider_error:?}");
+    assert!(!direct.contains("under_user"), "{direct}");
+    assert!(!direct.contains("under_pass"), "{direct}");
+    assert!(
+        direct.contains("prefix_turn:<redacted>@turn.example.org"),
+        "{direct}"
+    );
+
+    let failing_provider = Arc::new(CountingProvider {
+        calls: AtomicUsize::new(0),
+        result: Err(provider_error),
+    });
+    let resolved = policy
+        .resolve_ice_servers(Some(failing_provider.as_ref()))
+        .unwrap();
+    let warning_text = format!("{:?} {:?}", resolved.warnings, resolved);
+    assert!(!warning_text.contains("under_user"), "{warning_text}");
+    assert!(!warning_text.contains("under_pass"), "{warning_text}");
+    assert!(
+        warning_text.contains("prefix_turn:<redacted>@turn.example.org"),
+        "{warning_text}"
+    );
+
+    // Userinfo without a password has only the scheme colon; the scheme still
+    // starts immediately after the underscore prefix.
+    let userinfo_only = TurnProviderError::new("prefix_turn:under_user@turn.example.org:3478");
+    let text = format!("{userinfo_only}");
+    assert!(!text.contains("under_user"), "{text}");
+    assert!(
+        text.contains("prefix_turn:<redacted>@turn.example.org"),
+        "{text}"
+    );
+
+    let creds = TurnCredentials::new(
+        ["prefix_turn:under_user:under_pass@turn.example.org:3478"],
+        "turn-user",
+        "turn-secret",
+        Duration::from_secs(60),
+    );
+    let debug = format!("{creds:?}");
+    assert!(!debug.contains("under_user"), "{debug}");
+    assert!(!debug.contains("under_pass"), "{debug}");
+    assert!(
+        debug.contains("prefix_turn:<redacted>@turn.example.org"),
+        "{debug}"
+    );
+}
+
+#[test]
 fn disclosure_lists_configured_hosts_and_metadata_exposure() {
     let default = NetworkPolicy::default().disclosure();
     assert_eq!(default.stun_servers(), [DEFAULT_STUN_URI.to_owned()]);
