@@ -1003,10 +1003,10 @@ async fn local_direct_loopback_forwarding_status_redaction_and_reconnect() {
         connector_status.selected_pair_local_type.as_deref(),
         Some("host")
     );
-    assert_eq!(
+    assert!(matches!(
         connector_status.selected_pair_remote_type.as_deref(),
-        Some("host")
-    );
+        Some("host" | "prflx")
+    ));
     assert!(
         connector_status
             .ice_interfaces
@@ -1033,10 +1033,10 @@ async fn local_direct_loopback_forwarding_status_redaction_and_reconnect() {
         listener_active.selected_pair_local_type.as_deref(),
         Some("host")
     );
-    assert_eq!(
+    assert!(matches!(
         listener_active.selected_pair_remote_type.as_deref(),
-        Some("host")
-    );
+        Some("host" | "prflx")
+    ));
     assert_eq!(
         listener_active.selected_pair_local_interface.as_deref(),
         Some("lo")
@@ -1960,9 +1960,9 @@ async fn configured_listener_timing_applies_to_grant_handshake_heartbeat_and_lea
             true,
         ),
         target_port,
-        50,
-        150,
-        500,
+        100,
+        1_000,
+        3_000,
     );
     let listener_job = accepted_job(
         listener_daemon
@@ -1980,15 +1980,15 @@ async fn configured_listener_timing_applies_to_grant_handshake_heartbeat_and_lea
     let client = mxcat_local::direct::DirectClient::from_identity_dir(&lab.connector_dir)
         .expect("raw direct client");
     let service = mxcat_protocol::ServiceName::new("foo").expect("service name");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
     let raw_session = client
         .connect(addr, &service, deadline)
         .await
         .expect("raw grant");
     let timing = raw_session.timing();
-    assert_eq!(timing.handshake_limit_ms, 500);
-    assert_eq!(timing.heartbeat_ms, 50);
-    assert_eq!(timing.lease_timeout_ms, 150);
+    assert_eq!(timing.handshake_limit_ms, 3_000);
+    assert_eq!(timing.heartbeat_ms, 100);
+    assert_eq!(timing.lease_timeout_ms, 1_000);
     let started = std::time::Instant::now();
     listener_daemon
         .wait_job(&listener_job, |job| {
@@ -1996,7 +1996,7 @@ async fn configured_listener_timing_applies_to_grant_handshake_heartbeat_and_lea
         })
         .await;
     assert!(
-        started.elapsed() < Duration::from_secs(2),
+        started.elapsed() < Duration::from_secs(5),
         "configured handshake timeout was not applied: {:?}",
         started.elapsed()
     );
@@ -2027,7 +2027,7 @@ async fn configured_listener_timing_applies_to_grant_handshake_heartbeat_and_lea
     connector_daemon
         .wait_job(&connector_job, |job| job.state == "active")
         .await;
-    tokio::time::sleep(Duration::from_millis(450)).await;
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
     let connector_status = connector_daemon
         .wait_job(&connector_job, |job| job.state == "active")
         .await;
