@@ -907,6 +907,115 @@ fn uri_redaction_fails_closed_when_delimiters_precede_at() {
 }
 
 #[test]
+fn uri_redaction_handles_incomplete_and_portless_credential_continuations() {
+    let policy =
+        NetworkPolicy::new(StunOption::Disabled, TurnMode::Matrix, false, IpFamily::Any).unwrap();
+    let turn_cases = [
+        (
+            "turn:user:pass @host:3478",
+            "turn:<redacted>@host:3478",
+            &["user:pass", "pass @"][..],
+        ),
+        (
+            "turn:user:pa ss@host:3478",
+            "turn:<redacted>@host:3478",
+            &["user:pa", "pa ss"][..],
+        ),
+        (
+            "turn:user pass@host",
+            "turn:<redacted>@host",
+            &["user pass", "pass@host"][..],
+        ),
+        (
+            "turn:user foo:bar@host:3478",
+            "turn:<redacted>@host:3478",
+            &["user foo", "foo:bar"][..],
+        ),
+        (
+            "turn:user:1234,pass@host",
+            "turn:<redacted>@host",
+            &["user:1234", "1234,pass", "pass@host"][..],
+        ),
+    ];
+    for (uri, expected, secrets) in turn_cases {
+        let provider_error = TurnProviderError::new(format!("relay failed for {uri}"));
+        let message = provider_error.to_string();
+        assert_eq!(
+            message,
+            format!("relay failed for {expected}"),
+            "{uri}: {message}"
+        );
+        let debug = format!("{provider_error:?}");
+        for secret in secrets {
+            assert!(!message.contains(secret), "{uri}: {message}");
+            assert!(!debug.contains(secret), "{uri}: {debug}");
+        }
+
+        let creds =
+            TurnCredentials::new([uri], "turn-user", "turn-secret", Duration::from_secs(60));
+        let creds_debug = format!("{creds:?}");
+        assert!(creds_debug.contains(expected), "{uri}: {creds_debug}");
+        for secret in secrets {
+            assert!(!creds_debug.contains(secret), "{uri}: {creds_debug}");
+        }
+        assert!(!creds_debug.contains("turn-user"), "{uri}: {creds_debug}");
+        assert!(!creds_debug.contains("turn-secret"), "{uri}: {creds_debug}");
+
+        let error = policy
+            .validate_turn_credentials(&creds)
+            .expect_err("malformed credential URI must be rejected");
+        let text = format!("{error} {error:?}");
+        assert!(text.contains(expected), "{uri}: {text}");
+        for secret in secrets {
+            assert!(!text.contains(secret), "{uri}: {text}");
+        }
+        assert!(!text.contains("turn-secret"), "{uri}: {text}");
+    }
+
+    let stun_cases = [
+        (
+            "stun:stun-user:stun-pass @stun.example.org:3478",
+            "stun:<redacted>@stun.example.org:3478",
+            &["stun-user", "stun-pass"][..],
+        ),
+        (
+            "stun:stun-user:pa ss@stun.example.org:3478",
+            "stun:<redacted>@stun.example.org:3478",
+            &["stun-user", "pa ss"][..],
+        ),
+        (
+            "stun:stun-user pass@stun",
+            "stun:<redacted>@stun",
+            &["stun-user", "pass@stun"][..],
+        ),
+        (
+            "stun:stun-user foo:bar@stun.example.org:3478",
+            "stun:<redacted>@stun.example.org:3478",
+            &["stun-user", "foo:bar"][..],
+        ),
+        (
+            "stun:stun-user:1234,pass@stun",
+            "stun:<redacted>@stun",
+            &["stun-user", "1234,pass", "pass@stun"][..],
+        ),
+    ];
+    for (uri, expected, secrets) in stun_cases {
+        let error = NetworkPolicy::new(
+            StunOption::replacement([uri]),
+            TurnMode::Off,
+            false,
+            IpFamily::Any,
+        )
+        .expect_err("malformed STUN URI must be rejected");
+        let text = format!("{error} {error:?}");
+        assert!(text.contains(expected), "{uri}: {text}");
+        for secret in secrets {
+            assert!(!text.contains(secret), "{uri}: {text}");
+        }
+    }
+}
+
+#[test]
 fn uri_redaction_bounds_lookahead_to_current_token() {
     let policy =
         NetworkPolicy::new(StunOption::Disabled, TurnMode::Matrix, false, IpFamily::Any).unwrap();
@@ -916,7 +1025,6 @@ fn uri_redaction_bounds_lookahead_to_current_token() {
         "relay failed for turn:turn.example.org:3478/path contact email@host",
         "relay failed for turn:turn.example.org:3478/path \"email@host\"",
         "relay failed for turn:turn.example.org:3478?transport=udp,email@host",
-        "relay failed for turn:turn.example.org:3478,email@host",
         "relay failed for turn:turn.example.org:3478; contact email@host",
     ] {
         let provider_error = TurnProviderError::new(message);
@@ -928,6 +1036,19 @@ fn uri_redaction_bounds_lookahead_to_current_token() {
         );
         assert!(debug.contains("email@host"), "{message}: {debug}");
     }
+
+    // A comma-joined token containing `@` can be a credential continuation
+    // with a portless host, so redaction fails closed instead of treating it as
+    // an unrelated email token.
+    let provider_error =
+        TurnProviderError::new("relay failed for turn:turn.example.org:3478,email@host");
+    assert_eq!(
+        provider_error.to_string(),
+        "relay failed for turn:<redacted>@host"
+    );
+    let debug = format!("{provider_error:?}");
+    assert!(!debug.contains("email@host"), "{debug}");
+    assert!(debug.contains("turn:<redacted>@host"), "{debug}");
 
     let failing_provider = Arc::new(CountingProvider {
         calls: AtomicUsize::new(0),

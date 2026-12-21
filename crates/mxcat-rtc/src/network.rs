@@ -90,12 +90,10 @@ fn comma_is_token_boundary(bytes: &[u8], next: usize) -> bool {
         end += 1;
     }
     let token = &bytes[next..end];
-    let Some(at) = token.iter().rposition(|byte| *byte == b'@') else {
-        return true;
-    };
-    // A host-like suffix after `@` means a malformed credential continuation,
-    // not an unrelated `email@host` token.
-    !token[at + 1..].contains(&b':')
+    // A token containing `@` may be a malformed credential continuation,
+    // including one whose host omits the port. Treating it as a boundary fails
+    // open, so keep such tokens inside the current URI candidate.
+    !token.contains(&b'@')
 }
 
 /// Find the last `@` belonging to the current malformed URI candidate.
@@ -114,8 +112,8 @@ fn bounded_lookahead_last_at(
     if delimiter.is_ascii_control() || delimiter.is_ascii_whitespace() {
         // Only cross whitespace when the prefix is not a complete host:port
         // authority and the following token looks like a credential
-        // continuation whose `@` is followed by a URI host:port.
-        if bytes[authority_start..authority_end].contains(&b':') {
+        // continuation containing `@` (with or without an explicit port).
+        if authority_looks_complete(&bytes[authority_start..authority_end]) {
             return None;
         }
         let mut start = authority_end;
@@ -143,11 +141,10 @@ fn bounded_lookahead_last_at(
             end += 1;
         }
         let slice = &bytes[start..end];
-        let at = slice.iter().rposition(|byte| *byte == b'@')?;
-        if slice[..at].contains(&b':') || !slice[at + 1..].contains(&b':') {
-            return None;
-        }
-        return Some(start + at);
+        return slice
+            .iter()
+            .rposition(|byte| *byte == b'@')
+            .map(|at| start + at);
     }
 
     // `/`, `?`, `#` and `"` are invalid delimiters inside a malformed
