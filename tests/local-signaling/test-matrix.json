@@ -384,7 +384,7 @@
       ],
       "runner": "runbook_b",
       "requirements": ["Linux VM with sudo, iproute2, util-linux, Python 3, curl, OpenSSL", "feature-on mxcat binary", "approved disposable network-capable runner"],
-      "skip_rules": ["skip on ordinary/shared CI when MXCAT_RUN_LOCAL_SIGNALING_NETNS is not enabled or privileges/tooling/binary are missing"],
+      "skip_rules": ["skip on ordinary/shared CI when MXCAT_RUN_LOCAL_SIGNALING_NETNS is not enabled or privileges/tooling/binary are missing", "preflight-only runner records SKIP even when enabled with all prerequisites present because operator lab sequences are not dispatched"],
       "evidence": "permitted source matches bytes, denied source increments counter without new OPEN/target dial, target sees listener-side address 10.77.1.1"
     },
     {
@@ -397,7 +397,7 @@
       ],
       "runner": "runbook_c",
       "requirements": ["rootless Podman", "preloaded pinned test and target images", "DNS-enabled private network", "feature-on mxcat binary"],
-      "skip_rules": ["skip when Podman, preloaded pinned images, or rootless DNS networking is unavailable, or MXCAT_RUN_LOCAL_SIGNALING_PODMAN is not enabled"],
+      "skip_rules": ["skip when Podman, preloaded pinned images, or rootless DNS networking is unavailable, or MXCAT_RUN_LOCAL_SIGNALING_PODMAN is not enabled", "preflight-only runner records SKIP even when enabled with all prerequisites present because operator lab sequences are not dispatched"],
       "evidence": "listener resolves alpakaContainer and pins per generation; connector has no target DNS/connectivity; host publish fallback uses loopback"
     },
     {

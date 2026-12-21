@@ -1210,6 +1210,44 @@ def run_direct_l04(binary: Path | None, fixture: Path | None, tmp: Path, require
         target.close()
 
 
+def occupied_port_observation_failures(observation: Any) -> list[str]:
+    failures: list[str] = []
+    if not isinstance(observation, dict):
+        return ["occupied signaling port pre-cleanup observation missing"]
+    if observation.get("error"):
+        return [
+            f"occupied signaling port pre-cleanup observation failed: {observation['error']}"
+        ]
+    required = {
+        "daemon_socket_live": bool,
+        "daemon_pids": list,
+        "matrix_state_leaks": list,
+    }
+    missing = [key for key in required if key not in observation]
+    if missing:
+        return [
+            f"occupied signaling port pre-cleanup observation missing key(s): {', '.join(missing)}"
+        ]
+    for key, expected_type in required.items():
+        if not isinstance(observation[key], expected_type):
+            failures.append(
+                f"occupied signaling port pre-cleanup observation has invalid {key} type"
+            )
+    if failures:
+        return failures
+    if observation["daemon_socket_live"]:
+        failures.append("occupied signaling port left a live daemon behind")
+    if observation["daemon_pids"]:
+        failures.append(
+            f"occupied signaling port left daemon process(es) running: {observation['daemon_pids']}"
+        )
+    if observation["matrix_state_leaks"]:
+        failures.append(
+            f"occupied signaling port created Matrix state: {observation['matrix_state_leaks']}"
+        )
+    return failures
+
+
 def run_direct_l07(binary: Path | None, fixture: Path | None, tmp: Path, require_cli: bool, args: argparse.Namespace) -> tuple[str, str, Any]:
     ok, reason = detect_cli(binary)
     if not ok:
@@ -1298,16 +1336,9 @@ def run_direct_l07(binary: Path | None, fixture: Path | None, tmp: Path, require
             failures.append("occupied signaling port listen succeeded unexpectedly")
         elif not re.search(r"(ADDRESS_IN_USE|LOCAL_SOCKET_FAILURE|in use|bind)", combined, re.IGNORECASE):
             failures.append(f"occupied signaling port diagnostic unclear: {first_line(combined)}")
-        occupied_observation = result.get("pre_cleanup") or {}
-        if occupied_observation.get("daemon_socket_live"):
-            failures.append("occupied signaling port left a live daemon behind")
-        if occupied_observation.get("daemon_pids"):
-            failures.append(
-                f"occupied signaling port left daemon process(es) running: {occupied_observation['daemon_pids']}"
-            )
-        occupied_leaks = occupied_observation.get("matrix_state_leaks", [])
-        if occupied_leaks:
-            failures.append(f"occupied signaling port created Matrix state: {occupied_leaks}")
+        failures.extend(
+            occupied_port_observation_failures(result.get("pre_cleanup"))
+        )
         if target.count != 0:
             failures.append(f"occupied signaling port opened {target.count} target connection(s)")
     finally:
@@ -1442,14 +1473,30 @@ def run_runbook_b(binary: Path | None, fixture: Path | None, tmp: Path, require_
         return "SKIP", "isolated network-namespace runner not enabled; set MXCAT_RUN_LOCAL_SIGNALING_NETNS=1 on an approved disposable Linux VM/runner with sudo, iproute2 and util-linux", None
     ok, reason = runbook_prereq_b(binary)
     if not ok:
-        return "SKIP", f"Runbook B prerequisites unavailable: {reason}", None
-    existing: list[str] = []
+        return (
+            "SKIP",
+            f"Runbook B prerequisites unavailable: {reason}",
+            {"preflight": "failed", "reason": reason},
+        )
     try:
         listed = run_cmd(["ip", "netns", "list"], timeout=5.0)
-        names = {line.split()[0] for line in listed.stdout.splitlines() if line.strip()}
-        existing = sorted(names & {"mx-l", "mx-c", "mx-t", "mx-d"})
-    except (OSError, subprocess.TimeoutExpired):
-        pass
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        detail = f"cannot list network namespaces: {exc}"
+        return (
+            "SKIP",
+            f"Runbook B preflight failed: {detail}",
+            {"preflight": "failed", "error": detail},
+        )
+    if listed.returncode != 0:
+        detail = first_line(listed.stderr or listed.stdout) or f"exited {listed.returncode}"
+        detail = f"ip netns list exited {listed.returncode}: {detail}"
+        return (
+            "SKIP",
+            f"Runbook B preflight failed: {detail}",
+            {"preflight": "failed", "error": detail},
+        )
+    names = {line.split()[0] for line in listed.stdout.splitlines() if line.strip()}
+    existing = sorted(names & {"mx-l", "mx-c", "mx-t", "mx-d"})
     if existing:
         return "SKIP", f"reserved Runbook B namespaces already exist: {', '.join(existing)}", {"preflight": "failed", "reserved_namespaces": existing}
     return "SKIP", "Runbook B preflight succeeded, but this runner is preflight-only and does not dispatch the isolated network-namespace lab sequence documented in test-matrix.json", {"preflight": "passed", "dispatch": "not implemented"}
@@ -1461,7 +1508,11 @@ def run_runbook_c(binary: Path | None, fixture: Path | None, tmp: Path, require_
         return "SKIP", "rootless Podman container job not enabled; set MXCAT_RUN_LOCAL_SIGNALING_PODMAN=1 with preloaded pinned image digests on an isolated runner", None
     ok, reason = runbook_prereq_c(binary)
     if not ok:
-        return "SKIP", f"Runbook C prerequisites unavailable: {reason}", None
+        return (
+            "SKIP",
+            f"Runbook C prerequisites unavailable: {reason}",
+            {"preflight": "failed", "reason": reason},
+        )
     return "SKIP", "Runbook C preflight succeeded, but this runner is preflight-only and does not dispatch the isolated rootless Podman lab sequence documented in test-matrix.json", {"preflight": "passed", "dispatch": "not implemented"}
 
 

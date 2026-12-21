@@ -641,6 +641,58 @@ sys.exit(8)
     return errors
 
 
+
+def test_observer_error_validation() -> list[str]:
+    errors: list[str] = []
+    clean = {
+        "daemon_socket_live": False,
+        "daemon_pids": [],
+        "matrix_state_leaks": [],
+    }
+    if run_matrix.occupied_port_observation_failures(clean):
+        errors.append("clean occupied-port observation was rejected")
+    if not run_matrix.occupied_port_observation_failures(None):
+        errors.append("missing occupied-port observation was treated as clean")
+    error_observation = {"error": "RuntimeError: observer boom"}
+    failures = run_matrix.occupied_port_observation_failures(error_observation)
+    if not any("observation failed" in item for item in failures):
+        errors.append(f"observer error observation was not rejected: {failures!r}")
+    missing = run_matrix.occupied_port_observation_failures({"daemon_socket_live": False})
+    if not any("missing key" in item for item in missing):
+        errors.append(f"missing occupied-port observation keys were not rejected: {missing!r}")
+    leaked = run_matrix.occupied_port_observation_failures(
+        {"daemon_socket_live": True, "daemon_pids": [123], "matrix_state_leaks": ["audit.json"]}
+    )
+    if len(leaked) != 3:
+        errors.append(f"observed daemon/state leaks were not all reported: {leaked!r}")
+
+    with tempfile.TemporaryDirectory(prefix="mxcat-observer-error-selftest-") as raw:
+        tmp = Path(raw)
+        fake = write_executable(
+            tmp / "mxcat-observer-fake",
+            """#!/usr/bin/env python3
+import sys
+sys.exit(0)
+""",
+        )
+        root = run_matrix.make_profile_root(tmp, "profile-observer-error")
+
+        def broken_observer() -> dict[str, Any]:
+            raise RuntimeError("observer boom")
+
+        result = run_matrix.run_profile(
+            fake, root, "lab-test", ["listen"], timeout=5.0, observe=broken_observer
+        )
+        observation = result.get("pre_cleanup")
+        if (
+            not isinstance(observation, dict)
+            or "observer boom" not in str(observation.get("error", ""))
+        ):
+            errors.append(f"run_profile did not record observer exception: {observation!r}")
+        if not run_matrix.occupied_port_observation_failures(observation):
+            errors.append("run_profile observer exception would allow a false PASS")
+    return errors
+
 def test_a1_alias_skip() -> list[str]:
     errors: list[str] = []
 
@@ -1081,6 +1133,53 @@ def test_runbook_preflight_only() -> list[str]:
                     errors.append(
                         f"runbook {label} did not record preflight-only evidence: {evidence!r}"
                     )
+
+            run_matrix.run_cmd = lambda cmd, env=None, timeout=20.0: subprocess.CompletedProcess(
+                cmd, 2, "", "namespace list denied"
+            )
+            status, reason, evidence = run_matrix.run_runbook_b(None, None, tmp, False, args)
+            if status != "SKIP" or "preflight failed" not in reason or "exited 2" not in reason:
+                errors.append(f"runbook B nonzero netns list returned {status}, {reason!r}")
+            if (
+                not isinstance(evidence, dict)
+                or evidence.get("preflight") != "failed"
+                or "exited 2" not in str(evidence.get("error", ""))
+            ):
+                errors.append(f"runbook B nonzero netns list evidence was {evidence!r}")
+
+            def raise_oserror(cmd: list[str], env: dict[str, str] | None = None, timeout: float = 20.0) -> Any:
+                raise OSError("ip unavailable")
+
+            run_matrix.run_cmd = raise_oserror
+            status, reason, evidence = run_matrix.run_runbook_b(None, None, tmp, False, args)
+            if status != "SKIP" or "preflight failed" not in reason or "cannot list network namespaces" not in reason:
+                errors.append(f"runbook B OSError netns list returned {status}, {reason!r}")
+            if not isinstance(evidence, dict) or evidence.get("preflight") != "failed":
+                errors.append(f"runbook B OSError netns list evidence was {evidence!r}")
+
+            def raise_timeout(cmd: list[str], env: dict[str, str] | None = None, timeout: float = 20.0) -> Any:
+                raise subprocess.TimeoutExpired(cmd, 5.0)
+
+            run_matrix.run_cmd = raise_timeout
+            status, reason, evidence = run_matrix.run_runbook_b(None, None, tmp, False, args)
+            if status != "SKIP" or "preflight failed" not in reason or "cannot list network namespaces" not in reason:
+                errors.append(f"runbook B timeout netns list returned {status}, {reason!r}")
+            if not isinstance(evidence, dict) or evidence.get("preflight") != "failed":
+                errors.append(f"runbook B timeout netns list evidence was {evidence!r}")
+
+            run_matrix.runbook_prereq_b = lambda binary: (False, "missing sudo privilege")
+            status, reason, evidence = run_matrix.run_runbook_b(None, None, tmp, False, args)
+            if status != "SKIP" or "prerequisites unavailable" not in reason:
+                errors.append(f"runbook B prereq failure returned {status}, {reason!r}")
+            if not isinstance(evidence, dict) or evidence.get("preflight") != "failed":
+                errors.append(f"runbook B prereq failure evidence was {evidence!r}")
+
+            run_matrix.runbook_prereq_c = lambda binary: (False, "Podman is not installed")
+            status, reason, evidence = run_matrix.run_runbook_c(None, None, tmp, False, args)
+            if status != "SKIP" or "prerequisites unavailable" not in reason:
+                errors.append(f"runbook C prereq failure returned {status}, {reason!r}")
+            if not isinstance(evidence, dict) or evidence.get("preflight") != "failed":
+                errors.append(f"runbook C prereq failure evidence was {evidence!r}")
     finally:
         run_matrix.runbook_prereq_b = real_prereq_b
         run_matrix.runbook_prereq_c = real_prereq_c
@@ -1349,6 +1448,7 @@ def main() -> int:
         ("feature_off_fake_binaries", test_feature_off_fake_binaries),
         ("mdns_preflight_failures", test_mdns_preflight_failures),
         ("run_profile_and_stop_listener_cleanup", test_run_profile_and_stop_listener_cleanup),
+        ("observer_error_validation", test_observer_error_validation),
         ("a1_alias_skip", test_a1_alias_skip),
         ("a1_explicit_checks", test_a1_explicit_checks),
         ("run_matrix_report_validation", test_run_matrix_report_validation),
