@@ -717,6 +717,22 @@ pub(crate) enum PostRenameSyncPolicy {
     KeepCommitted,
 }
 
+fn rollback_committed_target(
+    backup_path: &Option<PathBuf>,
+    target: &Path,
+) -> std::io::Result<()> {
+    #[cfg(test)]
+    test_hooks::before_rollback()?;
+    match backup_path {
+        Some(backup) => fs::rename(backup, target),
+        None => match fs::remove_file(target) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        },
+    }
+}
+
 fn sync_dir(path: &Path) -> Result<(), StoreError> {
     #[cfg(test)]
     test_hooks::before_dir_sync()?;
@@ -825,18 +841,7 @@ pub(crate) fn atomic_replace_private_file_with_policy(
             ))
         }
         PostRenameSyncPolicy::Rollback => {
-            let rollback_result = (|| -> std::io::Result<()> {
-                #[cfg(test)]
-                test_hooks::before_rollback()?;
-                match &backup_path {
-                    Some(backup) => fs::rename(backup, target),
-                    None => match fs::remove_file(target) {
-                        Ok(()) => Ok(()),
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                        Err(err) => Err(err),
-                    },
-                }
-            })();
+            let rollback_result = rollback_committed_target(&backup_path, target);
             if rollback_result.is_ok() {
                 let _ = sync_dir(parent);
                 if let Some(backup) = &backup_path {
