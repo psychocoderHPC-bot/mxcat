@@ -32,6 +32,117 @@ fn is_uri_token_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.' | b'_')
 }
 
+fn is_known_uri_scheme_at(bytes: &[u8], start: usize) -> bool {
+    if start >= bytes.len() || !bytes[start].is_ascii_alphabetic() {
+        return false;
+    }
+    if start > 0 && is_uri_token_byte(bytes[start - 1]) {
+        return false;
+    }
+    let mut end = start + 1;
+    while end < bytes.len()
+        && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'+' | b'-' | b'.'))
+    {
+        end += 1;
+    }
+    if end >= bytes.len() || bytes[end] != b':' {
+        return false;
+    }
+    let scheme = &bytes[start..end];
+    [
+        b"turn".as_slice(),
+        b"turns".as_slice(),
+        b"stun".as_slice(),
+        b"stuns".as_slice(),
+        b"http".as_slice(),
+        b"https".as_slice(),
+        b"ws".as_slice(),
+        b"wss".as_slice(),
+    ]
+    .iter()
+    .any(|known| scheme.eq_ignore_ascii_case(known))
+}
+
+fn is_lookahead_hard_stop(byte: u8) -> bool {
+    byte.is_ascii_control() || byte.is_ascii_whitespace() || matches!(byte, b'"' | b',' | b';')
+}
+
+fn authority_looks_complete(bytes: &[u8]) -> bool {
+    !bytes.is_empty()
+        && bytes.contains(&b':')
+        && bytes.iter().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b':' | b'[' | b']')
+        })
+}
+
+/// Find the last `@` belonging to the current malformed URI candidate.
+///
+/// The lookahead is bounded to the current URI/token so a later unrelated
+/// `email@host` or second URI cannot redact the first URI and intervening text.
+fn bounded_lookahead_last_at(
+    bytes: &[u8],
+    authority_start: usize,
+    authority_end: usize,
+) -> Option<usize> {
+    let delimiter = *bytes.get(authority_end)?;
+    if matches!(delimiter, b',' | b';') {
+        return None;
+    }
+    if delimiter.is_ascii_control() || delimiter.is_ascii_whitespace() {
+        // Only cross whitespace when the prefix is not a complete host:port
+        // authority and the following token looks like a credential
+        // continuation whose `@` is followed by a URI host:port.
+        if bytes[authority_start..authority_end].contains(&b':') {
+            return None;
+        }
+        let mut start = authority_end;
+        while start < bytes.len()
+            && (bytes[start].is_ascii_control() || bytes[start].is_ascii_whitespace())
+        {
+            start += 1;
+        }
+        if start >= bytes.len() || is_known_uri_scheme_at(bytes, start) {
+            return None;
+        }
+        let mut end = start;
+        while end < bytes.len() && !is_lookahead_hard_stop(bytes[end]) {
+            if end > start
+                && !bytes[start..end].contains(&b'@')
+                && is_known_uri_scheme_at(bytes, end)
+            {
+                break;
+            }
+            end += 1;
+        }
+        let slice = &bytes[start..end];
+        let at = slice.iter().rposition(|byte| *byte == b'@')?;
+        if slice[..at].contains(&b':') || !slice[at + 1..].contains(&b':') {
+            return None;
+        }
+        return Some(start + at);
+    }
+
+    // `/`, `?`, `#` and `"` are invalid delimiters inside a malformed
+    // authority before `@`; scan the current token only.
+    let mut end = authority_end;
+    if delimiter == b'"' {
+        end += 1;
+    }
+    while end < bytes.len() && !is_lookahead_hard_stop(bytes[end]) {
+        if end > authority_end
+            && !bytes[authority_end..end].contains(&b'@')
+            && is_known_uri_scheme_at(bytes, end)
+        {
+            break;
+        }
+        end += 1;
+    }
+    bytes[authority_end..end]
+        .iter()
+        .rposition(|byte| *byte == b'@')
+        .map(|offset| authority_end + offset)
+}
+
 /// Redact URI userinfo anywhere in a diagnostic string.
 ///
 /// Policy errors and provider messages may contain a raw URI plus surrounding
@@ -73,10 +184,18 @@ fn redact_uri_userinfo_text(text: &str) -> String {
             // IPv6 literals contain `]`; only actual authority delimiters,
             // double-quote, control and whitespace end the authority scan. A
             // diagnostic such as `turn:user;part,pass@host:3478` must redact
-            // through the last `@` before the real delimiter.
+            // through the last `@` before the real delimiter. A comma or
+            // semicolon after a complete host:port authority, or before
+            // another URI scheme, separates diagnostics/tokens.
             if byte.is_ascii_control()
                 || byte.is_ascii_whitespace()
                 || matches!(byte, b'/' | b'?' | b'#' | b'"')
+            {
+                break;
+            }
+            if matches!(byte, b',' | b';')
+                && (authority_looks_complete(&bytes[authority_start..authority_end])
+                    || is_known_uri_scheme_at(bytes, authority_end + 1))
             {
                 break;
             }
@@ -86,17 +205,10 @@ fn redact_uri_userinfo_text(text: &str) -> String {
             .iter()
             .rposition(|byte| *byte == b'@')
             .map(|offset| authority_start + offset);
-        // Fail closed when a delimiter appears before the end of malformed
-        // userinfo. The delimiter may itself be embedded in credentials (for
-        // example `/`, `?`, `#`, `"` or whitespace) or may follow an earlier
-        // `@`; if any `@` remains in the URI text, redact from the authority
-        // start through the last one instead of echoing credential fragments.
         if authority_end < bytes.len()
-            && let Some(offset) = bytes[authority_end..]
-                .iter()
-                .rposition(|byte| *byte == b'@')
+            && let Some(candidate) =
+                bounded_lookahead_last_at(bytes, authority_start, authority_end)
         {
-            let candidate = authority_end + offset;
             last_at = Some(last_at.map_or(candidate, |at| at.max(candidate)));
         }
         if let Some(at) = last_at {
@@ -105,8 +217,8 @@ fn redact_uri_userinfo_text(text: &str) -> String {
             index = at + 1;
             continue;
         }
-        out.push_str(&text[index..=scheme_end]);
-        index = scheme_end + 1;
+        out.push_str(&text[index..authority_end]);
+        index = authority_end;
     }
     out
 }

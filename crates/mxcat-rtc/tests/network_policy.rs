@@ -901,6 +901,69 @@ fn uri_redaction_fails_closed_when_delimiters_precede_at() {
 }
 
 #[test]
+fn uri_redaction_bounds_lookahead_to_current_token() {
+    let policy =
+        NetworkPolicy::new(StunOption::Disabled, TurnMode::Matrix, false, IpFamily::Any).unwrap();
+    for message in [
+        "relay failed for turn:turn.example.org:3478 contact email@host",
+        "relay failed for turn:turn.example.org:3478?transport=udp contact email@host",
+        "relay failed for turn:turn.example.org:3478/path contact email@host",
+        "relay failed for turn:turn.example.org:3478/path \"email@host\"",
+        "relay failed for turn:turn.example.org:3478?transport=udp,email@host",
+        "relay failed for turn:turn.example.org:3478,email@host",
+        "relay failed for turn:turn.example.org:3478; contact email@host",
+    ] {
+        let provider_error = TurnProviderError::new(message);
+        assert_eq!(provider_error.to_string(), message);
+        let debug = format!("{provider_error:?}");
+        assert!(
+            debug.contains("turn.example.org:3478"),
+            "{message}: {debug}"
+        );
+        assert!(debug.contains("email@host"), "{message}: {debug}");
+    }
+
+    let failing_provider = Arc::new(CountingProvider {
+        calls: AtomicUsize::new(0),
+        result: Err(TurnProviderError::new(
+            "relay failed for turn:turn.example.org:3478 contact email@host",
+        )),
+    });
+    let resolved = policy
+        .resolve_ice_servers(Some(failing_provider.as_ref()))
+        .unwrap();
+    let warning_text = format!("{:?} {:?}", resolved.warnings, resolved);
+    assert!(
+        warning_text.contains("turn:turn.example.org:3478 contact email@host"),
+        "{warning_text}"
+    );
+
+    for (message, expected_prefix) in [
+        (
+            "relay failed for turn:turn.example.org:3478 and turn:user:pass@relay.example.org:3478?transport=udp",
+            "relay failed for turn:turn.example.org:3478 and turn:<redacted>@relay.example.org:3478",
+        ),
+        (
+            "relay failed for turn:turn.example.org:3478,turn:user:pass@relay.example.org:3478?transport=udp",
+            "relay failed for turn:turn.example.org:3478,turn:<redacted>@relay.example.org:3478",
+        ),
+        (
+            "relay failed for turn:turn.example.org:3478?transport=udp,turn:user:pass@relay.example.org:3478?transport=udp",
+            "relay failed for turn:turn.example.org:3478?transport=udp,turn:<redacted>@relay.example.org:3478",
+        ),
+    ] {
+        let provider_error = TurnProviderError::new(message);
+        let text = provider_error.to_string();
+        assert!(text.contains(expected_prefix), "{message}: {text}");
+        assert!(!text.contains("user:pass"), "{message}: {text}");
+        assert!(!text.contains("turn:user"), "{message}: {text}");
+        let debug = format!("{provider_error:?}");
+        assert!(!debug.contains("user:pass"), "{message}: {debug}");
+        assert!(!debug.contains("turn:user"), "{message}: {debug}");
+    }
+}
+
+#[test]
 fn disclosure_lists_configured_hosts_and_metadata_exposure() {
     let default = NetworkPolicy::default().disclosure();
     assert_eq!(default.stun_servers(), [DEFAULT_STUN_URI.to_owned()]);
