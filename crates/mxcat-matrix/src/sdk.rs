@@ -1921,8 +1921,18 @@ async fn complete_oauth_login(
     result
 }
 
+fn login_installed_tokens(
+    before: Option<&matrix_sdk::SessionTokens>,
+    after: Option<&matrix_sdk::SessionTokens>,
+) -> bool {
+    after.is_some() && after != before
+}
+
 async fn best_effort_logout(client: &Client) {
     if client.logout().await.is_ok() {
+        return;
+    }
+    if revoke_oauth_token_direct(client).await {
         return;
     }
     // Fallback for OAuth setups whose revocation endpoint cannot be used from
@@ -1930,6 +1940,46 @@ async fn best_effort_logout(client: &Client) {
     let _ = client
         .send(matrix_sdk::ruma::api::client::session::logout::v3::Request::new())
         .await;
+}
+
+async fn revoke_oauth_token_direct(client: &Client) -> bool {
+    let oauth = client.oauth();
+    let Some(client_id) = oauth.client_id() else {
+        return false;
+    };
+    let Some(tokens) = client.session_tokens() else {
+        return false;
+    };
+    let Ok(metadata) = oauth.server_metadata().await else {
+        return false;
+    };
+    let allow_http = client.homeserver().scheme() == "http";
+    let Ok(http) = reqwest::Client::builder()
+        .https_only(!allow_http)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .build()
+    else {
+        return false;
+    };
+    let Ok(mut encoded) = reqwest::Url::parse("https://placeholder.invalid/") else {
+        return false;
+    };
+    {
+        let mut query = encoded.query_pairs_mut();
+        query.append_pair("token", &tokens.access_token);
+        query.append_pair("token_type_hint", "access_token");
+        query.append_pair("client_id", client_id.as_str());
+    }
+    let body = encoded.query().unwrap_or_default().to_owned();
+    matches!(
+        http.post(metadata.revocation_endpoint)
+            .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(body)
+            .send()
+            .await,
+        Ok(response) if response.status().is_success()
+    )
 }
 
 /// Device-code login handle exposing only user-safe verification fields.
@@ -1979,7 +2029,16 @@ impl SdkDeviceCodeLogin {
     /// logout so no server session is leaked.
     pub async fn finish(self) -> Result<SdkSessionInfo, SdkError> {
         let expected_device = self.inner.device_id().as_str().to_owned();
-        self.inner.finish().await.map_err(map_device_code_error)?;
+        let tokens_before = self.client.session_tokens();
+        if let Err(error) = self.inner.finish().await {
+            if login_installed_tokens(
+                tokens_before.as_ref(),
+                self.client.session_tokens().as_ref(),
+            ) {
+                best_effort_logout(&self.client).await;
+            }
+            return Err(map_device_code_error(error));
+        }
         complete_oauth_login(
             &self.client,
             self.expected_user.as_ref(),
@@ -2049,11 +2108,22 @@ impl SdkBrowserPkceLogin {
     /// best-effort logout so no server session is leaked.
     pub async fn finish(self, redirected: &str) -> Result<SdkSessionInfo, SdkError> {
         let url = reqwest::Url::parse(redirected).map_err(|_| SdkError::Encoding)?;
-        self.client
+        let tokens_before = self.client.session_tokens();
+        if self
+            .client
             .oauth()
             .finish_login(UrlOrQuery::from(url))
             .await
-            .map_err(|_| SdkError::LoginFailed)?;
+            .is_err()
+        {
+            if login_installed_tokens(
+                tokens_before.as_ref(),
+                self.client.session_tokens().as_ref(),
+            ) {
+                best_effort_logout(&self.client).await;
+            }
+            return Err(SdkError::LoginFailed);
+        }
         complete_oauth_login(
             &self.client,
             self.expected_user.as_ref(),
@@ -3698,6 +3768,15 @@ mod tests {
             sync: Vec<(u16, String)>,
             turn: Vec<(u16, String)>,
         ) -> Self {
+            Self::start_with_scripts_and_revoke(whoami, sync, turn, 200)
+        }
+
+        fn start_with_scripts_and_revoke(
+            whoami: Vec<(u16, String)>,
+            sync: Vec<(u16, String)>,
+            turn: Vec<(u16, String)>,
+            revoke_status: u16,
+        ) -> Self {
             let listener =
                 std::net::TcpListener::bind("127.0.0.1:0").expect("bind scripted mock homeserver");
             listener
@@ -3729,6 +3808,7 @@ mod tests {
                             &thread_whoami,
                             &thread_sync,
                             &thread_turn,
+                            revoke_status,
                         ),
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(2));
@@ -3766,6 +3846,7 @@ mod tests {
         whoami: &Mutex<std::collections::VecDeque<(u16, String)>>,
         sync: &Mutex<std::collections::VecDeque<(u16, String)>>,
         turn: &Mutex<std::collections::VecDeque<(u16, String)>>,
+        revoke_status: u16,
     ) {
         use std::io::Read;
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -3874,7 +3955,12 @@ mod tests {
                 ),
             )
         } else if method == "POST" && path.ends_with("/oauth/revoke") {
-            (200, "{}".to_owned())
+            let body = if revoke_status == 200 {
+                "{}".to_owned()
+            } else {
+                r#"{"error":"temporarily_unavailable"}"#.to_owned()
+            };
+            (revoke_status, body)
         } else if method == "POST" && path.ends_with("/oauth/token") {
             (
                 200,
@@ -3959,6 +4045,158 @@ mod tests {
                 .contains("authorization: bearer test-fixture-new-access")
                 || logout.body.contains("test-fixture-new-access"),
             "logout must revoke the granted access token: {logout:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sdk_device_load_session_whoami_failure_logs_out_after_token_exchange() {
+        let server = ScriptedMockServer::start(vec![(
+            503,
+            r#"{"errcode":"M_UNKNOWN","error":"temporarily unavailable"}"#.to_owned(),
+        )]);
+        let (sdk, _temp) = fresh_local_sdk(server.addr).await;
+        let login = sdk
+            .start_device_code_login(None)
+            .await
+            .expect("device code login starts");
+        let error = match login.finish().await {
+            Ok(_) => panic!("load_session whoami failure must fail login"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, SdkError::LoginFailed),
+            "unexpected error: {error:?}"
+        );
+        let requests = server.requests();
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.path.ends_with("/oauth/token")),
+            "token exchange must occur before load_session: {requests:?}"
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.path.ends_with("/whoami"))
+                .count(),
+            1,
+            "failure must occur inside SDK load_session: {requests:?}"
+        );
+        let revokes: Vec<_> = requests
+            .iter()
+            .filter(|request| request.path.ends_with("/oauth/revoke"))
+            .collect();
+        assert_eq!(
+            revokes.len(),
+            1,
+            "post-exchange finish failure must revoke the granted token: {requests:?}"
+        );
+        assert!(revokes[0].body.contains("test-fixture-new-access"));
+        assert!(
+            !requests
+                .iter()
+                .any(|request| request.path.ends_with("/logout")),
+            "successful revocation must not trigger Matrix logout fallback: {requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sdk_browser_load_session_whoami_failure_revokes_then_falls_back_to_logout() {
+        let server = ScriptedMockServer::start_with_scripts_and_revoke(
+            vec![(
+                503,
+                r#"{"errcode":"M_UNKNOWN","error":"temporarily unavailable"}"#.to_owned(),
+            )],
+            Vec::new(),
+            Vec::new(),
+            503,
+        );
+        let (sdk, _temp) = fresh_local_sdk(server.addr).await;
+        let login = sdk
+            .start_browser_pkce_login("https://app.example.org/callback", None, None)
+            .await
+            .expect("browser PKCE login starts");
+        let auth_url = reqwest::Url::parse(login.url()).expect("authorization URL");
+        let state = auth_url
+            .query_pairs()
+            .find_map(|(key, value)| (key == "state").then(|| value.into_owned()))
+            .expect("state query parameter");
+        let redirect =
+            format!("https://app.example.org/callback?code=test-fixture-auth-code&state={state}");
+        let error = match login.finish(&redirect).await {
+            Ok(_) => panic!("load_session whoami failure must fail login"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, SdkError::LoginFailed),
+            "unexpected error: {error:?}"
+        );
+        let requests = server.requests();
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.path.ends_with("/oauth/token")),
+            "authorization code exchange must occur before load_session: {requests:?}"
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.path.ends_with("/whoami"))
+                .count(),
+            1,
+            "failure must occur inside SDK load_session: {requests:?}"
+        );
+        let revoke_index = requests
+            .iter()
+            .position(|request| request.path.ends_with("/oauth/revoke"))
+            .expect("failed revocation attempt");
+        let logout_index = requests
+            .iter()
+            .position(|request| request.path.ends_with("/logout"))
+            .expect("Matrix logout fallback");
+        assert!(
+            revoke_index < logout_index,
+            "Matrix logout must follow failed revocation: {requests:?}"
+        );
+        assert!(
+            requests[revoke_index]
+                .body
+                .contains("test-fixture-new-access")
+        );
+        assert!(
+            requests[logout_index]
+                .headers
+                .to_ascii_lowercase()
+                .contains("authorization: bearer test-fixture-new-access"),
+            "fallback logout must be authenticated with the granted token: {}",
+            requests[logout_index].headers
+        );
+    }
+
+    #[tokio::test]
+    async fn sdk_browser_invalid_state_does_not_logout_before_token_exchange() {
+        let server = ScriptedMockServer::start(Vec::new());
+        let (sdk, _temp) = fresh_local_sdk(server.addr).await;
+        let login = sdk
+            .start_browser_pkce_login("https://app.example.org/callback", None, None)
+            .await
+            .expect("browser PKCE login starts");
+        let error = match login
+            .finish("https://app.example.org/callback?code=test-fixture-code&state=wrong-state")
+            .await
+        {
+            Ok(_) => panic!("invalid state must fail"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, SdkError::LoginFailed));
+        let requests = server.requests();
+        assert!(
+            !requests.iter().any(|request| {
+                request.path.ends_with("/oauth/token")
+                    || request.path.ends_with("/oauth/revoke")
+                    || request.path.ends_with("/logout")
+            }),
+            "pre-exchange failure must not attempt token or logout: {requests:?}"
         );
     }
 
