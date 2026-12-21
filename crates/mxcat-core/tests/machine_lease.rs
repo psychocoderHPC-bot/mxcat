@@ -1288,3 +1288,143 @@ fn catch_up_ping_is_sent_when_deferral_would_cross_release_deadline() {
         Some(Tick::from_millis(230_100))
     );
 }
+
+#[test]
+fn stream_close_and_failure_at_release_deadline_enforce_lease() {
+    let mut machine = SessionMachine::new();
+    let clock = ManualClock::new(MonotonicMs::ZERO);
+    let service = name("svc");
+    let generation = listen_service(&mut machine, listen_multi("svc", 2));
+    let peer_close = peer("HOME");
+    let peer_failure = peer("WORK");
+    let mut authorizer = authorizer_for(&[peer_close.clone(), peer_failure.clone()]);
+    let (close_session, _) = authorize_session(
+        &mut machine,
+        &mut authorizer,
+        Tick::ZERO,
+        &service,
+        generation,
+        request(1),
+        peer_close,
+    );
+    let (failure_session, _) = authorize_session(
+        &mut machine,
+        &mut authorizer,
+        Tick::ZERO,
+        &service,
+        generation,
+        request(2),
+        peer_failure,
+    );
+    for (session_id, stream_id) in [
+        (&close_session, 1),
+        (&close_session, 2),
+        (&failure_session, 1),
+    ] {
+        let opened = machine.step(
+            tick_at(&clock, 1_000),
+            Input::Event(Event::StreamOpen {
+                session_id: session_id.clone(),
+                generation,
+                stream_id,
+                receive_credit: 1024,
+            }),
+        );
+        assert!(
+            opened
+                .iter()
+                .any(|effect| matches!(effect, Effect::AcceptStream { .. }))
+        );
+    }
+
+    let at_deadline = tick_at(&clock, 120_000);
+    let closed = machine.step(
+        at_deadline,
+        Input::Event(Event::StreamClose {
+            session_id: close_session.clone(),
+            generation,
+            stream_id: 1,
+        }),
+    );
+    assert_eq!(count_release(&closed), 1);
+    assert!(closed.iter().any(|effect| matches!(
+        effect,
+        Effect::CloseSession {
+            session_id,
+            reason: CloseReason::LeaseExpired,
+            ..
+        } if *session_id == close_session
+    )));
+    assert_eq!(
+        closed
+            .iter()
+            .filter(|effect| matches!(effect, Effect::CloseStream { .. }))
+            .count(),
+        2
+    );
+    assert_eq!(
+        machine.admission_state(&close_session),
+        Some(AdmissionState::Closed)
+    );
+    assert_eq!(
+        machine.closed_reason(&close_session),
+        Some(CloseReason::LeaseExpired)
+    );
+    assert_eq!(machine.available_slots(&service), Some(1));
+
+    let failed = machine.step(
+        at_deadline,
+        Input::Event(Event::StreamFailure {
+            session_id: failure_session.clone(),
+            generation,
+            stream_id: 1,
+        }),
+    );
+    assert_eq!(count_release(&failed), 1);
+    assert!(failed.iter().any(|effect| matches!(
+        effect,
+        Effect::CloseSession {
+            session_id,
+            reason: CloseReason::LeaseExpired,
+            ..
+        } if *session_id == failure_session
+    )));
+    assert!(failed.iter().any(|effect| matches!(
+        effect,
+        Effect::CloseStream {
+            session_id,
+            stream_id: 1,
+            ..
+        } if *session_id == failure_session
+    )));
+    assert_eq!(
+        machine.admission_state(&failure_session),
+        Some(AdmissionState::Closed)
+    );
+    assert_eq!(
+        machine.closed_reason(&failure_session),
+        Some(CloseReason::LeaseExpired)
+    );
+    assert_eq!(machine.available_slots(&service), Some(2));
+}
+
+#[test]
+fn has_overdue_timers_reports_expired_control_plane_grace() {
+    let mut machine = SessionMachine::new();
+    let _generation = listen_service(&mut machine, listen("svc"));
+
+    let failed = machine.step(Tick::ZERO, Input::Event(Event::SyncFailed));
+    assert!(failed.is_empty());
+    assert!(!machine.has_overdue_timers(Tick::from_millis(119_999)));
+    assert!(machine.has_overdue_timers(Tick::from_millis(120_000)));
+
+    let expired = machine.step(Tick::from_millis(120_000), Input::Timer(TimerTick::Tick));
+    assert!(expired.is_empty());
+    assert_eq!(
+        machine.control_plane_state(),
+        ControlPlaneState::GraceExpired
+    );
+    assert_eq!(machine.control_plane_grace_deadline(), None);
+    assert!(machine.has_overdue_timers(Tick::from_millis(120_000)));
+    assert!(machine.has_overdue_timers(Tick::from_millis(999_999)));
+}

@@ -482,6 +482,20 @@ async fn endpoint_policy_rejects_wildcard_public_multicast_and_zero_port() {
     assert!(validate_bind_endpoint("127.0.0.1:0".parse().unwrap()).is_ok());
     assert!(validate_bind_endpoint(loopback).is_ok());
     assert!(validate_bind_endpoint(private).is_ok());
+    let link_local_v4: SocketAddr = "169.254.10.20:19000".parse().unwrap();
+    assert!(validate_bind_endpoint(link_local_v4).is_ok());
+    assert!(validate_peer_endpoint(link_local_v4).is_ok());
+    let link_local_v6: SocketAddr = "[fe80::1]:19000".parse().unwrap();
+    let scoped_link_local_v6 = SocketAddr::V6(std::net::SocketAddrV6::new(
+        "fe80::1".parse().unwrap(),
+        19000,
+        0,
+        2,
+    ));
+    assert!(validate_bind_endpoint(link_local_v6).is_err());
+    assert!(validate_bind_endpoint(scoped_link_local_v6).is_err());
+    assert!(validate_peer_endpoint(link_local_v6).is_err());
+    assert!(validate_peer_endpoint(scoped_link_local_v6).is_err());
     assert!(validate_peer_endpoint("127.0.0.1:0".parse().unwrap()).is_err());
     assert!(validate_peer_endpoint(public).is_err());
     assert!(validate_peer_endpoint(loopback).is_ok());

@@ -199,12 +199,23 @@ pub fn classify_authorizing_control(message_type: &str) -> CoreResult<Authorizin
 }
 
 /// Listener-local authorization policy.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ListenerPolicy {
     required_method: AuthorizationMethod,
     approved_peers: BTreeMap<DeviceId, BTreeSet<String>>,
     pending_decision_timeout: DurationMs,
     totp_binding: Option<TotpBinding>,
+}
+
+impl fmt::Debug for ListenerPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ListenerPolicy")
+            .field("required_method", &self.required_method.as_str())
+            .field("approved_peers", &self.approved_peers.len())
+            .field("pending_decision_timeout", &self.pending_decision_timeout)
+            .field("totp_binding", &self.totp_binding)
+            .finish()
+    }
 }
 
 impl ListenerPolicy {
@@ -521,6 +532,13 @@ impl AuthorizedSession {
         }
     }
 
+    /// Whether two handles refer to the exact same underlying capability.
+    pub(crate) fn is_same_capability(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.live, &other.live)
+            && self.session_id == other.session_id
+            && self.generation == other.generation
+    }
+
     /// Whether a stream open attempt matches this live session and generation.
     pub fn permits_generation(&self, session_id: &SessionId, generation: Generation) -> bool {
         self.is_live() && self.session_id == *session_id && self.generation == generation
@@ -674,7 +692,6 @@ pub trait SessionAuthorizer {
     }
 }
 
-#[derive(Debug)]
 struct IssuedSession {
     session: AuthorizedSession,
     generation: Generation,
@@ -682,11 +699,30 @@ struct IssuedSession {
     key_fingerprint: String,
 }
 
+impl fmt::Debug for IssuedSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IssuedSession")
+            .field("session", &self.session)
+            .field("generation", &self.generation)
+            .field("device_id", &self.device_id)
+            .field("key_fingerprint", &"<redacted>")
+            .finish()
+    }
+}
+
 /// Fail-closed `device-v1` listener authorization policy.
-#[derive(Debug)]
 pub struct DeviceV1Authorizer {
     policy: ListenerPolicy,
     issued: BTreeMap<SessionId, IssuedSession>,
+}
+
+impl fmt::Debug for DeviceV1Authorizer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeviceV1Authorizer")
+            .field("policy", &self.policy)
+            .field("issued", &self.issued.values().collect::<Vec<_>>())
+            .finish()
+    }
 }
 
 impl DeviceV1Authorizer {

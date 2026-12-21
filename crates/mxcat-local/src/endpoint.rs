@@ -88,16 +88,16 @@ pub fn is_private_ipv4(addr: Ipv4Addr) -> bool {
     addr.is_private() || addr.is_link_local()
 }
 
-fn is_private_ipv6(addr: Ipv6Addr) -> bool {
+fn is_unique_local_ipv6(addr: Ipv6Addr) -> bool {
     let first = addr.segments()[0];
-    (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
+    (first & 0xfe00) == 0xfc00
 }
 
 /// Whether an address is permitted as a local signaling bind or peer endpoint.
 ///
-/// Loopback, RFC 1918 private, link-local and IPv6 unique-local/link-local
-/// addresses are permitted. Unspecified, multicast, broadcast and public
-/// global unicast addresses are rejected.
+/// Loopback, RFC 1918 private, IPv4 link-local and IPv6 unique-local addresses
+/// are permitted. Unspecified, multicast, broadcast, public and IPv6 link-local
+/// addresses are rejected because IPv6 link-local scope IDs are not preserved.
 pub fn is_permitted_local_ip(addr: IpAddr) -> bool {
     match addr {
         IpAddr::V4(v4) => {
@@ -110,7 +110,9 @@ pub fn is_permitted_local_ip(addr: IpAddr) -> bool {
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return is_permitted_local_ip(IpAddr::V4(mapped));
             }
-            !v6.is_unspecified() && !v6.is_multicast() && (v6.is_loopback() || is_private_ipv6(v6))
+            !v6.is_unspecified()
+                && !v6.is_multicast()
+                && (v6.is_loopback() || is_unique_local_ipv6(v6))
         }
     }
 }
@@ -119,7 +121,7 @@ pub fn is_permitted_local_ip(addr: IpAddr) -> bool {
 pub fn validate_bind_endpoint(addr: SocketAddr) -> LocalResult<()> {
     if !is_permitted_local_ip(addr.ip()) {
         return Err(LocalError::EndpointRejected(
-            "bind address must be loopback or private/link-local",
+            "bind address must be loopback, private or IPv4 link-local",
         ));
     }
     Ok(())
