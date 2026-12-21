@@ -194,6 +194,24 @@ async fn stale_socket_is_replaced_privately_and_non_sockets_are_preserved() {
     assert_eq!(fs::read(socket).unwrap(), b"not-a-socket");
     fs::remove_file(socket).unwrap();
 
+    // A live same-UID socket is still being served and must not be unlinked.
+    {
+        use std::os::unix::fs::MetadataExt;
+        let live = StdUnixListener::bind(socket).unwrap();
+        set_mode(socket, 0o600);
+        let before = fs::symlink_metadata(socket).unwrap();
+        let error = IpcServer::bind(socket, uid, Arc::new(FixedPeerUid(uid)))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, IpcServerError::ExistingPath));
+        let after = fs::symlink_metadata(socket).unwrap();
+        assert_eq!(before.ino(), after.ino());
+        assert_eq!(after.uid(), uid);
+        let _connect = std::os::unix::net::UnixStream::connect(socket).unwrap();
+        drop(live);
+    }
+    fs::remove_file(socket).unwrap();
+
     // A socket left behind by a dropped listener is stale and safely replaced.
     {
         let stale = StdUnixListener::bind(socket).unwrap();

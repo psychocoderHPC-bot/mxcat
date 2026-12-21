@@ -2295,6 +2295,37 @@ impl LoopbackRtcBackend {
     }
 }
 
+fn loopback_candidate_fields(candidate: &str) -> Option<(&str, &str, &str)> {
+    let value = candidate.strip_prefix("candidate:").unwrap_or(candidate);
+    let fields: Vec<&str> = value.split_whitespace().collect();
+    if fields.len() < 8 || fields[6] != "typ" {
+        return None;
+    }
+    Some((fields[4], fields[2], fields[7]))
+}
+
+fn loopback_candidate_allowed(policy: &NetworkPolicy, candidate: &str) -> bool {
+    let parsed = loopback_candidate_fields(candidate);
+    if policy.is_local_only() {
+        let Some((address, protocol, candidate_type)) = parsed else {
+            return false;
+        };
+        if !protocol.eq_ignore_ascii_case("udp") {
+            return false;
+        }
+        let kind = match candidate_type.to_ascii_lowercase().as_str() {
+            "host" => CandidateKind::Host,
+            "srflx" => CandidateKind::ServerReflexive,
+            "prflx" => CandidateKind::PeerReflexive,
+            "relay" => CandidateKind::Relay,
+            _ => CandidateKind::Unknown,
+        };
+        policy.allows_remote_candidate_kind(kind, Some(address))
+    } else {
+        policy.allows_address_family(parsed.map(|(address, _, _)| address))
+    }
+}
+
 struct LoopbackRtcPeer {
     hub: Arc<LoopbackHub>,
     local_device: String,
@@ -2499,6 +2530,18 @@ impl RtcPeer for LoopbackRtcPeer {
         candidate: &'a RemoteCandidate,
     ) -> RtcFuture<'a, CandidateOutcome> {
         Box::pin(async move {
+            if candidate.version != SIGNAL_VERSION {
+                return Err(EngineError::Negotiation(format!(
+                    "unsupported loopback candidate version {} (expected {SIGNAL_VERSION})",
+                    candidate.version
+                )));
+            }
+            if candidate.generation != self.generation {
+                return Ok(CandidateOutcome::DroppedStaleGeneration);
+            }
+            if !loopback_candidate_allowed(&self.network_policy, &candidate.candidate.candidate) {
+                return Ok(CandidateOutcome::DroppedPolicy);
+            }
             self.hub
                 .record_remote_candidate(&self.local_device, candidate.candidate.candidate.clone());
             if self.require_remote_candidate {

@@ -535,41 +535,92 @@ impl Drop for DirectListener {
     }
 }
 
+const ACCEPT_ERROR_BACKOFF_INITIAL: Duration = Duration::from_millis(10);
+const ACCEPT_ERROR_BACKOFF_MAX: Duration = Duration::from_millis(250);
+
+struct AcceptErrorBackoff {
+    next: Duration,
+}
+
+impl AcceptErrorBackoff {
+    fn new() -> Self {
+        Self {
+            next: ACCEPT_ERROR_BACKOFF_INITIAL,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.next = ACCEPT_ERROR_BACKOFF_INITIAL;
+    }
+
+    fn next_delay(&mut self) -> Duration {
+        let delay = self.next;
+        self.next = (delay * 2).min(ACCEPT_ERROR_BACKOFF_MAX);
+        delay
+    }
+}
+
+/// Wait out a persistent accept failure unless shutdown arrives first.
+/// Returns `true` when the listener should stop.
+async fn wait_accept_error_backoff(
+    shutdown_rx: &mut watch::Receiver<bool>,
+    backoff: &mut AcceptErrorBackoff,
+) -> bool {
+    let delay = backoff.next_delay();
+    tokio::select! {
+        biased;
+        _ = wait_true(shutdown_rx) => true,
+        _ = tokio::time::sleep(delay) => false,
+    }
+}
+
 async fn accept_loop(
     listener: TcpListener,
     shared: Arc<SharedState>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    let mut error_backoff = AcceptErrorBackoff::new();
     loop {
-        tokio::select! {
+        let accepted = tokio::select! {
             biased;
             _ = wait_true(&mut shutdown_rx) => break,
-            accepted = listener.accept() => {
-                let Ok((tcp, _peer_addr)) = accepted else { continue; };
-                let Ok(connection_permit) = shared.connections.clone().try_acquire_owned() else {
-                    shared.pending_rejections.fetch_add(1, Ordering::Relaxed);
-                    drop(tcp);
-                    continue;
-                };
-                let Ok(permit) = shared.semaphore.clone().try_acquire_owned() else {
-                    shared.pending_rejections.fetch_add(1, Ordering::Relaxed);
-                    drop(connection_permit);
-                    drop(tcp);
-                    continue;
-                };
-                shared.pending_handshakes.fetch_add(1, Ordering::Relaxed);
-                let task_shared = shared.clone();
-                let handle = tokio::spawn(async move {
-                    handle_connection(tcp, connection_permit, permit, task_shared).await;
-                });
-                let mut tasks = shared
-                    .connection_tasks
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                tasks.retain(|task| !task.is_finished());
-                tasks.push(handle);
+            accepted = listener.accept() => accepted,
+        };
+        let (tcp, _peer_addr) = match accepted {
+            Ok(accepted) => {
+                error_backoff.reset();
+                accepted
             }
-        }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                if wait_accept_error_backoff(&mut shutdown_rx, &mut error_backoff).await {
+                    break;
+                }
+                continue;
+            }
+        };
+        let Ok(connection_permit) = shared.connections.clone().try_acquire_owned() else {
+            shared.pending_rejections.fetch_add(1, Ordering::Relaxed);
+            drop(tcp);
+            continue;
+        };
+        let Ok(permit) = shared.semaphore.clone().try_acquire_owned() else {
+            shared.pending_rejections.fetch_add(1, Ordering::Relaxed);
+            drop(connection_permit);
+            drop(tcp);
+            continue;
+        };
+        shared.pending_handshakes.fetch_add(1, Ordering::Relaxed);
+        let task_shared = shared.clone();
+        let handle = tokio::spawn(async move {
+            handle_connection(tcp, connection_permit, permit, task_shared).await;
+        });
+        let mut tasks = shared
+            .connection_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        tasks.retain(|task| !task.is_finished());
+        tasks.push(handle);
     }
 }
 
@@ -1848,8 +1899,13 @@ fn validate_refusal_binding(
     if response.request_id.as_ref() != Some(&RequestId::from(request_message_id.clone())) {
         return Err(LocalError::UnexpectedEnvelope("refusal request id"));
     }
-    if response.instance.is_none()
-        || expected_instance.is_some_and(|instance| response.instance.as_ref() != Some(instance))
+    let stale_instance_refusal = response.kind == EnvelopeKind::Reject
+        && response.reason == Some(RefusalReason::StaleInstance)
+        && response.instance.is_some();
+    if !stale_instance_refusal
+        && (response.instance.is_none()
+            || expected_instance
+                .is_some_and(|instance| response.instance.as_ref() != Some(instance)))
     {
         return Err(LocalError::UnexpectedEnvelope("refusal instance"));
     }
@@ -2060,5 +2116,43 @@ mod tests {
             "peer must observe close_notify/EOF while Session is still alive"
         );
         drop(session);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn accept_error_backoff_grows_caps_and_resets() {
+        let mut backoff = AcceptErrorBackoff::new();
+        assert_eq!(backoff.next_delay(), ACCEPT_ERROR_BACKOFF_INITIAL);
+        assert_eq!(backoff.next_delay(), ACCEPT_ERROR_BACKOFF_INITIAL * 2);
+        let mut last = Duration::ZERO;
+        for _ in 0..16 {
+            last = backoff.next_delay();
+        }
+        assert_eq!(last, ACCEPT_ERROR_BACKOFF_MAX);
+        backoff.reset();
+        assert_eq!(backoff.next_delay(), ACCEPT_ERROR_BACKOFF_INITIAL);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn accept_error_backoff_waits_and_honors_shutdown() {
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let mut backoff = AcceptErrorBackoff::new();
+        let started = Instant::now();
+        let stop = wait_accept_error_backoff(&mut shutdown_rx, &mut backoff).await;
+        assert!(!stop);
+        assert_eq!(started.elapsed(), ACCEPT_ERROR_BACKOFF_INITIAL);
+
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let stopper = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let _ = shutdown_tx.send(true);
+        });
+        let expected_delay = backoff.next;
+        assert_eq!(expected_delay, ACCEPT_ERROR_BACKOFF_INITIAL * 2);
+        let started = Instant::now();
+        let stop = wait_accept_error_backoff(&mut shutdown_rx, &mut backoff).await;
+        stopper.await.unwrap();
+        assert!(stop);
+        assert!(started.elapsed() < expected_delay);
+        assert!(started.elapsed() >= Duration::from_millis(5));
     }
 }
