@@ -234,7 +234,10 @@ mod tests {
             retry_max_ms: u64::MAX,
             ..short_policy()
         };
+        assert_eq!(retry_delay_ms(1, policy), 1u64 << 63);
         assert_eq!(retry_delay_ms(2, policy), u64::MAX);
+        assert_eq!(retry_delay_ms(3, policy), u64::MAX);
+        assert_eq!(retry_delay_ms(64, policy), u64::MAX);
 
         let max_policy = RefreshPolicy {
             retry_initial_ms: u64::MAX,
