@@ -359,9 +359,16 @@ struct ParsedHttpsUrl {
 }
 
 fn parse_https_url(input: &str) -> Result<ParsedHttpsUrl, IdentityError> {
+    parse_https_url_with_query(input, false)
+}
+
+fn parse_https_url_with_query(
+    input: &str,
+    allow_query: bool,
+) -> Result<ParsedHttpsUrl, IdentityError> {
     if input.is_empty()
         || input.chars().any(|c| c.is_whitespace() || c.is_control())
-        || input.contains('?')
+        || (!allow_query && input.contains('?'))
         || input.contains('#')
     {
         return Err(IdentityError::InvalidHomeserverUrl);
@@ -376,10 +383,8 @@ fn parse_https_url(input: &str) -> Result<ParsedHttpsUrl, IdentityError> {
     if rest.is_empty() || rest.contains('@') {
         return Err(IdentityError::InvalidHomeserverUrl);
     }
-    let (authority, path) = match rest.find('/') {
-        Some(index) => (&rest[..index], &rest[index..]),
-        None => (rest, ""),
-    };
+    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (authority, suffix) = rest.split_at(authority_end);
     if authority.is_empty() {
         return Err(IdentityError::InvalidHomeserverUrl);
     }
@@ -393,8 +398,12 @@ fn parse_https_url(input: &str) -> Result<ParsedHttpsUrl, IdentityError> {
         normalized.push(':');
         normalized.push_str(&port.to_string());
     }
-    let trimmed_path = path.trim_end_matches('/');
-    normalized.push_str(trimmed_path);
+    if let Some(query_index) = suffix.find('?') {
+        normalized.push_str(suffix[..query_index].trim_end_matches('/'));
+        normalized.push_str(&suffix[query_index..]);
+    } else {
+        normalized.push_str(suffix.trim_end_matches('/'));
+    }
     let host = host.to_ascii_lowercase();
     let mut display_authority = host.clone();
     if let Some(port) = port {
@@ -409,19 +418,14 @@ fn parse_https_url(input: &str) -> Result<ParsedHttpsUrl, IdentityError> {
 }
 
 fn parse_authority(authority: &str) -> Result<(String, Option<u16>), IdentityError> {
-    let (host, port_text) = if let Some(stripped) = authority.strip_prefix('[') {
+    let (host, port_text, bracketed) = if let Some(stripped) = authority.strip_prefix('[') {
         let end = stripped
             .find(']')
             .ok_or(IdentityError::InvalidHomeserverUrl)?;
         let host = &stripped[..end];
+        host.parse::<std::net::Ipv6Addr>()
+            .map_err(|_| IdentityError::InvalidHomeserverUrl)?;
         let after = &stripped[end + 1..];
-        if host.is_empty()
-            || !host
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
-        {
-            return Err(IdentityError::InvalidHomeserverUrl);
-        }
         let port = if after.is_empty() {
             None
         } else {
@@ -430,19 +434,28 @@ fn parse_authority(authority: &str) -> Result<(String, Option<u16>), IdentityErr
                 .ok_or(IdentityError::InvalidHomeserverUrl)?;
             Some(value)
         };
-        (format!("[{host}]"), port)
+        (format!("[{host}]"), port, true)
     } else {
-        match authority.rsplit_once(':') {
-            Some((host, port)) if !host.contains(':') => (host.to_owned(), Some(port)),
-            _ => (authority.to_owned(), None),
+        if authority.contains(['[', ']']) {
+            return Err(IdentityError::InvalidHomeserverUrl);
+        }
+        match authority.split_once(':') {
+            Some((host, port)) => {
+                if port.contains(':') {
+                    return Err(IdentityError::InvalidHomeserverUrl);
+                }
+                (host.to_owned(), Some(port), false)
+            }
+            None => (authority.to_owned(), None, false),
         }
     };
-    if host.is_empty()
-        || !host.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'[' | b']' | b':' | b'_')
-        })
-        || host.starts_with('.')
-        || host.ends_with('.')
+    if !bracketed
+        && (host.is_empty()
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+            || host.starts_with('.')
+            || host.ends_with('.'))
     {
         return Err(IdentityError::InvalidHomeserverUrl);
     }
@@ -622,7 +635,7 @@ impl AuthMetadata {
             match object.get(key) {
                 None | Some(serde_json::Value::Null) => Ok(None),
                 Some(serde_json::Value::String(s)) => {
-                    validate_https_endpoint(s)?;
+                    validate_https_endpoint(s, key != "issuer")?;
                     Ok(Some(s.clone()))
                 }
                 Some(_) => Err(IdentityError::MalformedJson),
@@ -701,14 +714,12 @@ impl AuthMetadata {
     }
 }
 
-fn validate_https_endpoint(value: &str) -> Result<(), IdentityError> {
-    // Matrix/OAuth metadata endpoints may include paths but never credentials.
-    if !value.starts_with("https://") || value.contains('@') {
-        return Err(IdentityError::InsecureAuthMetadataUrl);
-    }
-    if value.chars().any(|c| c.is_whitespace() || c.is_control()) || value.contains('#') {
-        return Err(IdentityError::InsecureAuthMetadataUrl);
-    }
+fn validate_https_endpoint(value: &str, allow_query: bool) -> Result<(), IdentityError> {
+    // Matrix/OAuth metadata endpoints may include paths and (except for the
+    // issuer identifier) query components, but never credentials, fragments or
+    // malformed authorities.
+    parse_https_url_with_query(value, allow_query)
+        .map_err(|_| IdentityError::InsecureAuthMetadataUrl)?;
     Ok(())
 }
 
@@ -1042,6 +1053,8 @@ pub struct CredentialManager<S: SecureStore> {
 }
 
 fn validate_credentials(credentials: &Credentials) -> Result<(), CredentialError> {
+    UserId::parse(credentials.user_id.as_str()).map_err(CredentialError::Identity)?;
+    DeviceId::parse(credentials.device_id.as_str()).map_err(CredentialError::Identity)?;
     if credentials.access_token.is_empty() {
         return Err(CredentialError::MalformedCredentials);
     }
@@ -1104,10 +1117,12 @@ impl<S: SecureStore> CredentialManager<S> {
             return Ok(());
         }
         let credentials = match raw {
-            Some(bytes) => Some(
-                serde_json::from_slice::<Credentials>(&bytes)
-                    .map_err(|_| CredentialError::MalformedCredentials)?,
-            ),
+            Some(bytes) => {
+                let credentials = serde_json::from_slice::<Credentials>(&bytes)
+                    .map_err(|_| CredentialError::MalformedCredentials)?;
+                validate_credentials(&credentials)?;
+                Some(credentials)
+            }
             None => None,
         };
         state.credentials = credentials;
@@ -2180,6 +2195,44 @@ mod tests {
             LoginMethod::Unsupported { .. }
         ));
         assert!(AuthMetadata::parse(r#"{"issuer":"http://auth.example.org"}"#).is_err());
+        let query_endpoint = r#"{"authorization_endpoint":"https://auth.example.org/authorize?client_id=mxcat","token_endpoint":"https://auth.example.org/token?tenant=1","code_challenge_methods_supported":["S256"]}"#;
+        let metadata = AuthMetadata::parse(query_endpoint).unwrap();
+        assert!(metadata.browser_pkce_supported());
+        assert_eq!(
+            AuthMetadata::parse(r#"{"issuer":"https://auth.example.org?tenant=1"}"#),
+            Err(IdentityError::InsecureAuthMetadataUrl)
+        );
+        for url in [
+            "https://",
+            "https:///path",
+            "https://auth.example.org:0",
+            "https://auth.example.org:99999",
+            "https://auth.example.org:443:8443",
+            "https://auth.example.org:port",
+            "https://auth.example.org:",
+            "https://:443",
+            "https://[dead]",
+            "https://[2001:db8::1",
+            "https://[2001:db8::1]extra",
+            "https://2001:db8::1",
+            "https://2001:db8::1:8448",
+            "https://[]",
+            "https://user:pass@auth.example.org",
+            "https://auth.example.org/#fragment",
+            "https://auth.example.org/path#fragment",
+            "https://.auth.example.org",
+            "HTTPS://auth.example.org/device\n",
+        ] {
+            let body = format!(
+                r#"{{"authorization_endpoint":{}}}"#,
+                serde_json::Value::String(url.to_owned())
+            );
+            assert_eq!(
+                AuthMetadata::parse(&body),
+                Err(IdentityError::InsecureAuthMetadataUrl),
+                "{url:?} must be rejected"
+            );
+        }
     }
 
     #[test]
@@ -2370,6 +2423,51 @@ mod tests {
             manager.refresh_single_owner(&current, generation + 2, |_| Ok(creds.clone())),
             Err(CredentialError::LoginRequired)
         ));
+    }
+
+    #[test]
+    fn load_rejects_malformed_serialized_credentials() {
+        let valid = serde_json::json!({
+            "user_id": "@alice:example.org",
+            "device_id": "DEVICE1",
+            "homeserver": "https://matrix.example.org",
+            "access_token": "secret-token",
+            "refresh_token": "secret-refresh",
+            "saved_at_ms": 1
+        });
+        let invalid_cases = [
+            ("user_id", serde_json::json!("not-a-user")),
+            ("user_id", serde_json::json!("@alice:bad server")),
+            ("device_id", serde_json::json!("bad device")),
+            ("device_id", serde_json::json!("")),
+            ("homeserver", serde_json::json!("http://matrix.example.org")),
+            (
+                "homeserver",
+                serde_json::json!("https://matrix.example.org?x=1"),
+            ),
+            ("access_token", serde_json::json!("")),
+            ("oauth_session_json", serde_json::json!("")),
+        ];
+        for (field, value) in invalid_cases {
+            let mut malformed = valid.clone();
+            malformed[field] = value;
+            let store = mem_store();
+            store
+                .save("credentials", &serde_json::to_vec(&malformed).unwrap())
+                .unwrap();
+            let manager = CredentialManager::new(store);
+            assert!(
+                manager.load().is_err(),
+                "malformed {field} must fail closed"
+            );
+        }
+        let store = mem_store();
+        store
+            .save("credentials", &serde_json::to_vec(&valid).unwrap())
+            .unwrap();
+        let loaded = CredentialManager::new(store).load().unwrap().unwrap();
+        assert_eq!(loaded.user_id, UserId::parse("@alice:example.org").unwrap());
+        assert_eq!(loaded.access_token, "secret-token");
     }
 
     #[derive(Clone)]

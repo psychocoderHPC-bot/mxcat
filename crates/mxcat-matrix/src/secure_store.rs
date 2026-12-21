@@ -43,12 +43,16 @@ pub const MIN_PBKDF2_ITERATIONS: u32 = 100_000;
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 16;
 const TAG_LEN: usize = 32;
+const HEADER_LEN: usize = 4 + 1 + 4 + SALT_LEN + NONCE_LEN;
 const MAGIC: &[u8; 4] = b"MXC1";
 const ENVELOPE_VERSION: u8 = 1;
 const ENTRY_SUFFIX: &str = ".enc";
 /// Maximum entry name length so `"{name}.enc"` stays within the 128-byte
 /// target filename limit enforced by the atomic replacement helper.
 const MAX_ENTRY_NAME_BYTES: usize = 128 - ENTRY_SUFFIX.len();
+/// Maximum plaintext size accepted for a single encrypted store entry.
+pub const MAX_STORE_VALUE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ENVELOPE_BYTES: usize = HEADER_LEN + MAX_STORE_VALUE_BYTES + TAG_LEN;
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Storage errors. Messages never include secret material.
@@ -278,6 +282,9 @@ fn encrypt_envelope(
     key_provider: &dyn KeyProvider,
     plaintext: &[u8],
 ) -> Result<Vec<u8>, StoreError> {
+    if plaintext.len() > MAX_STORE_VALUE_BYTES {
+        return Err(StoreError::Corrupt);
+    }
     let mut salt = [0u8; SALT_LEN];
     let mut nonce = [0u8; NONCE_LEN];
     getrandom::fill(&mut salt).map_err(|_| StoreError::Randomness)?;
@@ -286,8 +293,7 @@ fn encrypt_envelope(
     key_provider.derive_keys(&salt, &mut keys)?;
     let mut ciphertext = plaintext.to_vec();
     keystream_xor(&keys[32..], &nonce, &mut ciphertext);
-    let mut envelope =
-        Vec::with_capacity(4 + 1 + 4 + SALT_LEN + NONCE_LEN + ciphertext.len() + TAG_LEN);
+    let mut envelope = Vec::with_capacity(HEADER_LEN + ciphertext.len() + TAG_LEN);
     envelope.extend_from_slice(MAGIC);
     envelope.push(ENVELOPE_VERSION);
     let iterations = key_provider_iterations_hint();
@@ -310,10 +316,10 @@ fn decrypt_envelope(
     key_provider: &dyn KeyProvider,
     envelope: &[u8],
 ) -> Result<Vec<u8>, StoreError> {
-    let header_len = 4 + 1 + 4 + SALT_LEN + NONCE_LEN;
-    if envelope.len() < header_len + TAG_LEN {
+    if envelope.len() > MAX_ENVELOPE_BYTES || envelope.len() < HEADER_LEN + TAG_LEN {
         return Err(StoreError::Corrupt);
     }
+    let header_len = HEADER_LEN;
     if &envelope[..4] != MAGIC || envelope[4] != ENVELOPE_VERSION {
         return Err(StoreError::Corrupt);
     }
@@ -411,11 +417,18 @@ impl<K: KeyProvider> SecureStore for EncryptedFileStore<K> {
                 Err(Errno::ELOOP) => return Err(StoreError::Symlink),
                 Err(errno) => return Err(StoreError::Io(errno.to_string())),
             };
-            let mut file = File::from(fd);
+            let file = File::from(fd);
             let meta = file.metadata()?;
             validate_private_file(&path, &meta)?;
-            let mut envelope = Vec::new();
-            file.read_to_end(&mut envelope)?;
+            if meta.len() > MAX_ENVELOPE_BYTES as u64 {
+                return Err(StoreError::Corrupt);
+            }
+            let mut envelope = Vec::with_capacity(meta.len() as usize);
+            file.take(MAX_ENVELOPE_BYTES as u64 + 1)
+                .read_to_end(&mut envelope)?;
+            if envelope.len() > MAX_ENVELOPE_BYTES {
+                return Err(StoreError::Corrupt);
+            }
             let plaintext = decrypt_envelope(&self.key_provider, &envelope)?;
             Ok(Some(plaintext))
         }
@@ -430,13 +443,20 @@ impl<K: KeyProvider> SecureStore for EncryptedFileStore<K> {
                 Err(err) => return Err(err.into()),
             };
             validate_private_file(&path, &meta)?;
-            let mut file = match File::open(&path) {
+            if meta.len() > MAX_ENVELOPE_BYTES as u64 {
+                return Err(StoreError::Corrupt);
+            }
+            let file = match File::open(&path) {
                 Ok(file) => file,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 Err(err) => return Err(err.into()),
             };
-            let mut envelope = Vec::new();
-            file.read_to_end(&mut envelope)?;
+            let mut envelope = Vec::with_capacity(meta.len() as usize);
+            file.take(MAX_ENVELOPE_BYTES as u64 + 1)
+                .read_to_end(&mut envelope)?;
+            if envelope.len() > MAX_ENVELOPE_BYTES {
+                return Err(StoreError::Corrupt);
+            }
             let plaintext = decrypt_envelope(&self.key_provider, &envelope)?;
             Ok(Some(plaintext))
         }
@@ -1136,6 +1156,53 @@ mod tests {
             good_store.load("session"),
             Err(StoreError::Corrupt)
         ));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    struct PanicKeyProvider;
+
+    impl KeyProvider for PanicKeyProvider {
+        fn derive_keys(&self, _salt: &[u8], _out: &mut [u8; 64]) -> Result<(), StoreError> {
+            panic!("key derivation must not run for oversized encrypted entries");
+        }
+    }
+
+    #[test]
+    fn rejects_oversized_entries_before_reading_or_authenticating() {
+        let root = std::env::temp_dir().join(format!(
+            "mxcat-store-oversized-{}-{}",
+            std::process::id(),
+            hex::encode(random_bytes::<4>().unwrap())
+        ));
+        let provider = PassphraseKeyProvider::with_iterations("p", 1000).unwrap();
+        let store = EncryptedFileStore::open(&root, provider).unwrap();
+
+        let oversized = vec![0u8; MAX_STORE_VALUE_BYTES + 1];
+        assert_eq!(
+            store.save("too-large", &oversized),
+            Err(StoreError::Corrupt)
+        );
+        assert!(!root.join("too-large.enc").exists());
+
+        let path = root.join("oversized-file.enc");
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            options.mode(0o600);
+            let file = options.open(&path).unwrap();
+            file.set_len(MAX_ENVELOPE_BYTES as u64 + 1).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            let file = options.open(&path).unwrap();
+            file.set_len(MAX_ENVELOPE_BYTES as u64 + 1).unwrap();
+        }
+        assert_eq!(store.load("oversized-file"), Err(StoreError::Corrupt));
+        let spy_store = EncryptedFileStore::open(&root, PanicKeyProvider).unwrap();
+        assert_eq!(spy_store.load("oversized-file"), Err(StoreError::Corrupt));
         let _ = fs::remove_dir_all(&root);
     }
 
