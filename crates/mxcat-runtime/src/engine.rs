@@ -1040,8 +1040,8 @@ impl EngineInner {
     pub(crate) async fn clear_session_for_logout(
         &self,
         store: &dyn StateStore,
+        _credential: tokio::sync::MutexGuard<'_, ()>,
     ) -> ClearedSessionOutcome {
-        let _credential = self.credential_lock.lock().await;
         let _operation = self.approval_gate.lock_raw().await;
         let (had_credentials, session, expected_fingerprint, credentials_epoch) = {
             let mut auth = self.auth.lock().expect("auth mutex poisoned");

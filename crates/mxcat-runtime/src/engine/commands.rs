@@ -2344,8 +2344,10 @@ async fn logout(
     actor_tx: &mpsc::Sender<ActorMsg>,
     ctx: &EngineContext,
 ) -> Result<IpcResult, EngineError> {
-    // Serialize with login start through rejected-login restore so logout
-    // cannot race a start and then have the prior session restored afterwards.
+    // Serialize with login start through rejected-login restore, acquire the
+    // credential lock, then release login_start_lock before the slow store
+    // delete. A concurrent fresh login may then start and wait on
+    // credential_lock instead of being rejected as busy while logout deletes.
     let _login_start = inner.login_start_lock.lock().await;
     // Cancel any pending interactive login flow before clearing the session so
     // an old poll cannot install credentials or a backend session after logout.
@@ -2354,7 +2356,11 @@ async fn logout(
     // approval gate before actor cleanup or remote network I/O. Capture the
     // exact cleared backend session binding and credential epoch so a fresh
     // login that installs a new session during logout is never logged out.
-    let outcome = inner.clear_session_for_logout(ctx.store.as_ref()).await;
+    let credential = inner.credential_lock.lock().await;
+    drop(_login_start);
+    let outcome = inner
+        .clear_session_for_logout(ctx.store.as_ref(), credential)
+        .await;
     let (reply_tx, reply_rx) = oneshot::channel();
     actor_tx
         .send(ActorMsg::Logout { reply: reply_tx })
