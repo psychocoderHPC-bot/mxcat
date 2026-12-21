@@ -302,7 +302,7 @@ fn secret_fragments_straddling_truncation_boundary_are_redacted() {
         ..LogOptions::default()
     })
     .unwrap();
-    let token = "ZXCVBNMASDFGHJKLQWERTYUIOP1234567890abcd";
+    let token = format!("{}{}", "ZXCVBNMASDFGH", "JKLQWERTYUIOP1234567890abcd");
     let uri = "https://alice:URI-SECRET@turn.example.org/path";
     tracing::dispatcher::with_default(&dispatch, || {
         for delta in (-256isize..=256).step_by(8) {
@@ -339,10 +339,13 @@ fn over_limit_log_lines_emit_bounded_placeholder_without_secret_fragments() {
         ..LogOptions::default()
     })
     .unwrap();
-    let token = "OVERFLOW-TOKEN-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let token = format!(
+        "{}{}{}",
+        "OVERFLOW-TOKEN-", "0123456789", "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    );
     tracing::dispatcher::with_default(&dispatch, || {
         let huge = "filler ".repeat(10_000);
-        tracing::warn!("start access_token={token} {huge} end");
+        tracing::warn!("start access_token={} {huge} end", token);
     });
     let contents = fs::read_to_string(&log_path).unwrap();
     assert!(contents.contains("<redacted-long-line>"), "{contents}");
