@@ -27,8 +27,9 @@ stun = ["stun:stun.cloudflare.com:3478"]
 
 # "off" is the default. Use "matrix" to add authenticated homeserver
 # relays, or pass --turn matrix on the command line. --relay-only requires
-# an effective matrix relay policy and an empty STUN policy (stun = [] here or
-# --no-stun on the command line), and never falls back to a direct path.
+# an effective turn=matrix policy, suppresses default/config/env STUN and
+# standalone STUN without needing stun = [] or --no-stun, rejects only
+# explicit --stun, and never falls back to direct.
 turn = "off"
 
 [session]
