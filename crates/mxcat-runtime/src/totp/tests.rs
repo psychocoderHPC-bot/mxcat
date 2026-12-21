@@ -1753,11 +1753,17 @@ fn wrong_and_failed_rotate_confirm_preserve_old_generation() {
 
     // Wrong confirmation codes keep failing closed and discard the pending
     // seed after the third invalid confirmation; the old secret remains live.
-    let wrong_new = if code_for(new_seed, now + 60) == "000000" {
-        "999999"
-    } else {
-        "000000"
-    };
+    let accepted_window_codes = [
+        code_for(new_seed, now),
+        code_for(new_seed, now + 30),
+        code_for(new_seed, now + 60),
+        code_for(new_seed, now + 90),
+        code_for(new_seed, now + 120),
+    ];
+    let wrong_new = (0..=999_999u32)
+        .map(|value| format!("{value:06}"))
+        .find(|candidate| !accepted_window_codes.contains(candidate))
+        .expect("a wrong TOTP code exists");
     for _ in 0..3 {
         assert_eq!(
             service
