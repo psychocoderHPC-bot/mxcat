@@ -2197,17 +2197,16 @@ async fn run_foreground(
         }
     };
 
+    let mut waiting_for_queued_terminal = false;
     let attached = match with_cancel(client::attach(client, &job), cancel).await {
         Some(Ok(_)) => true,
         Some(Err(error)) if error.code == "NOT_FOUND" => {
-            let event = ErrorEvent::new(
-                "DAEMON_FAILURE",
-                format!("job {job} ended before attach; terminal status is unavailable"),
-            )
-            .with_recovery(
-                "Inspect `mxcat status` or rerun the foreground command to observe a fresh job outcome.",
-            );
-            return write_stderr_error(output, &event);
+            // A fast-failing job can finish and leave the registry before
+            // Attach; its terminal JobEnded event is already queued on this
+            // owner connection. Wait briefly for that queued outcome instead
+            // of hanging forever on a job that has truly disappeared.
+            waiting_for_queued_terminal = true;
+            false
         }
         Some(Err(error)) => {
             let event = render::error_event_from_ipc(&error);
@@ -2227,7 +2226,22 @@ async fn run_foreground(
                 return interrupt_foreground(client, &job, attached, &kind, output).await;
             }
             event = client.next_event() => event,
+            () = tokio::time::sleep(Duration::from_secs(2)), if waiting_for_queued_terminal => {
+                let event = ErrorEvent::new(
+                    "DAEMON_FAILURE",
+                    format!("job {job} ended before attach; terminal status is unavailable"),
+                )
+                .with_recovery(
+                    "Inspect `mxcat status` or rerun the foreground command to observe a fresh job outcome.",
+                );
+                return write_stderr_error(output, &event);
+            }
         };
+        if waiting_for_queued_terminal {
+            if let Ok(IpcEvent::JobEnded { .. }) = &next {
+                waiting_for_queued_terminal = false;
+            }
+        }
 
         match next {
             Ok(IpcEvent::LanWarning {
