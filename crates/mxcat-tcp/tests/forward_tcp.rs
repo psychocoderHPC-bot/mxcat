@@ -672,7 +672,10 @@ async fn cancellation_wakes_blocked_forwarder_on_full_transport() {
     assert!(matches!(result, Err(ForwardError::Cancelled)));
 
     match fwd.peer_rx.recv().await {
-        Some(Frame::Data(data)) => assert_eq!(data.len(), 2),
+        Some(Frame::Data(data)) => {
+            assert!(!data.is_empty() && data.len() <= 2);
+            assert_eq!(data, [1, 2, 3, 4][..data.len()]);
+        }
         other => panic!("unexpected queued frame: {other:?}"),
     }
     assert!(

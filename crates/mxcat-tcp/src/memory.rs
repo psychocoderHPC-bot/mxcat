@@ -34,6 +34,34 @@ struct MemoryEndpoint {
     link: Arc<MemoryLink>,
 }
 
+/// Reserves a stream identifier until the channel open is committed.
+///
+/// Dropping the guard before [`commit`](Self::commit) releases the identifier
+/// so a cancelled or failed open does not burn it permanently.
+struct StreamIdReservation<'a> {
+    endpoint: &'a MemoryEndpoint,
+    id: u64,
+    committed: bool,
+}
+
+impl StreamIdReservation<'_> {
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for StreamIdReservation<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.endpoint
+                .used_ids
+                .lock()
+                .expect("memory transport used ids mutex poisoned")
+                .remove(&self.id);
+        }
+    }
+}
+
 /// One endpoint of an in-memory transport pair.
 pub struct MemoryTransport {
     inner: Arc<MemoryEndpoint>,
@@ -140,6 +168,11 @@ impl StreamTransport for MemoryTransport {
                     return Err(TransportError::DuplicateStream { id });
                 }
             }
+            let mut reservation = StreamIdReservation {
+                endpoint: self.inner.as_ref(),
+                id,
+                committed: false,
+            };
 
             let capacity = self.inner.link.frame_queue_capacity;
             let (to_remote_tx, to_remote_rx) = mpsc::channel(capacity);
@@ -167,6 +200,7 @@ impl StreamTransport for MemoryTransport {
             };
             match result {
                 Ok(()) => {
+                    reservation.commit();
                     self.inner
                         .opened_ids
                         .lock()
@@ -195,5 +229,66 @@ impl StreamTransport for MemoryTransport {
         Box::pin(async move {
             self.inner.link.closed.cancel();
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn cancelled_open_releases_reserved_stream_id() {
+        let (connector, listener) = MemoryTransport::pair_with_capacities(2, 1);
+        let connector = Arc::new(connector);
+        let first = connector.open_stream(1).await.expect("open stream 1");
+
+        let blocked = {
+            let connector = Arc::clone(&connector);
+            tokio::spawn(async move { connector.open_stream(2).await })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !blocked.is_finished(),
+            "second open must block on full inbox"
+        );
+        blocked.abort();
+        let _ = blocked.await;
+        assert_eq!(connector.open_count(), 1);
+
+        let accepted = listener
+            .accept_stream()
+            .await
+            .expect("accept stream 1")
+            .expect("stream 1 present");
+        assert_eq!(accepted.id(), 1);
+
+        let second = connector
+            .open_stream(2)
+            .await
+            .expect("cancelled open must not burn id 2");
+        assert_eq!(second.id(), 2);
+        assert_eq!(connector.opened_ids(), vec![1, 2]);
+        assert_eq!(connector.open_count(), 2);
+        drop(first);
+    }
+
+    #[tokio::test]
+    async fn duplicate_stream_id_stays_rejected_after_commit() {
+        let (connector, listener) = MemoryTransport::pair();
+        let _first = connector.open_stream(7).await.expect("open stream 7");
+        let duplicate = connector.open_stream(7).await;
+        assert_eq!(
+            duplicate.err(),
+            Some(TransportError::DuplicateStream { id: 7 })
+        );
+        let again = connector.open_stream(7).await;
+        assert_eq!(again.err(), Some(TransportError::DuplicateStream { id: 7 }));
+        let accepted = listener
+            .accept_stream()
+            .await
+            .expect("accept stream 7")
+            .expect("stream 7 present");
+        assert_eq!(accepted.id(), 7);
     }
 }
