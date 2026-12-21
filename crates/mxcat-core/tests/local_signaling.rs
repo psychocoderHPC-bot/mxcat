@@ -730,8 +730,14 @@ fn policy_method_substitution_is_rejected_without_weakening_matrix() {
         let error = LocalListenerPolicy::from_method_identifier(totp, expected.clone())
             .expect_err("TOTP rejected");
         assert_eq!(error.code(), ErrorCode::AuthUnsupported, "{totp}");
+        assert!(
+            error.recovery().action.contains("local-mtls-v1"),
+            "local TOTP recovery must point at local-mtls-v1: {}",
+            error.recovery().action
+        );
         let parse_error = LocalAuthorizationMethod::parse(totp).expect_err("TOTP parse");
         assert_eq!(parse_error.code(), ErrorCode::AuthUnsupported, "{totp}");
+        assert!(parse_error.recovery().action.contains("local-mtls-v1"));
     }
     let unknown =
         LocalListenerPolicy::from_method_identifier("other", expected.clone()).expect_err("other");
