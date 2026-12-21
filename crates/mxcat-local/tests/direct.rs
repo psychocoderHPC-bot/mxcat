@@ -794,6 +794,140 @@ async fn wrong_alpn_is_rejected_before_any_envelope() {
     listener.shutdown().await;
 }
 
+fn raw_tls_connector_without_alpn(lab: &Lab) -> tokio_rustls::TlsConnector {
+    use rustls_pki_types::pem::PemObject;
+    use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+
+    let ca = CertificateDer::pem_file_iter(lab.connector_dir.join("ca.pem"))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let chain = CertificateDer::pem_file_iter(lab.connector_dir.join("cert.pem"))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let key = PrivateKeyDer::from_pem_file(lab.connector_dir.join("key.pem")).unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    let (added, invalid) = roots.add_parsable_certificates(ca);
+    assert!(added > 0 && invalid == 0);
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(chain, key)
+        .unwrap();
+    assert!(tls.alpn_protocols.is_empty());
+    tokio_rustls::TlsConnector::from(Arc::new(tls))
+}
+
+fn raw_tls_acceptor_without_alpn(lab: &Lab) -> tokio_rustls::TlsAcceptor {
+    use rustls_pki_types::pem::PemObject;
+    use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+
+    let ca = CertificateDer::pem_file_iter(lab.listener_dir.join("ca.pem"))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let chain = CertificateDer::pem_file_iter(lab.listener_dir.join("cert.pem"))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let key = PrivateKeyDer::from_pem_file(lab.listener_dir.join("key.pem")).unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    let (added, invalid) = roots.add_parsable_certificates(ca);
+    assert!(added > 0 && invalid == 0);
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(roots),
+        provider.clone(),
+    )
+    .build()
+    .unwrap();
+    let tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(chain, key)
+        .unwrap();
+    assert!(tls.alpn_protocols.is_empty());
+    tokio_rustls::TlsAcceptor::from(Arc::new(tls))
+}
+
+#[tokio::test]
+async fn missing_alpn_is_rejected_by_accept_tls_and_connect_tls() {
+    use rustls_pki_types::ServerName;
+
+    let lab = Lab::new();
+
+    // accept_tls rejects a client that completes the handshake without ALPN.
+    let raw = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = raw.local_addr().unwrap();
+    let listener_identity = mxcat_local::Identity::load(&lab.listener_dir).unwrap();
+    let acceptor = mxcat_local::tls::build_server_tls(&listener_identity).unwrap();
+    let names = vec![lab.connector_san.clone()];
+    let server = tokio::spawn(async move {
+        let (tcp, _) = raw.accept().await.unwrap();
+        mxcat_local::tls::accept_tls(&acceptor, tcp, &names).await
+    });
+    let connector = raw_tls_connector_without_alpn(&lab);
+    let server_name = ServerName::try_from(lab.listener_san.clone()).unwrap();
+    let tcp = TcpStream::connect(address).await.unwrap();
+    let client = timeout(Duration::from_secs(2), connector.connect(server_name, tcp))
+        .await
+        .expect("raw client handshake deadline")
+        .expect("raw client handshake without ALPN");
+    assert!(client.get_ref().1.alpn_protocol().is_none());
+    let result = timeout(Duration::from_secs(2), server)
+        .await
+        .expect("accept_tls deadline")
+        .expect("join accept_tls task");
+    let err = match result {
+        Ok(_) => panic!("accept_tls must reject a missing ALPN"),
+        Err(err) => err,
+    };
+    assert_eq!(err, LocalError::PeerRejected("ALPN mismatch"));
+    drop(client);
+
+    // connect_tls rejects a server that completes the handshake without ALPN.
+    let raw = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = raw.local_addr().unwrap();
+    let raw_acceptor = raw_tls_acceptor_without_alpn(&lab);
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (tcp, _) = raw.accept().await.unwrap();
+        let stream = raw_acceptor
+            .accept(tcp)
+            .await
+            .expect("raw server handshake without ALPN");
+        assert!(stream.get_ref().1.alpn_protocol().is_none());
+        let _ = done_rx.await;
+        drop(stream);
+    });
+    let connector_identity = mxcat_local::Identity::load(&lab.connector_dir).unwrap();
+    let (connector, server_name, expected) =
+        mxcat_local::tls::build_client_tls(&connector_identity).unwrap();
+    let tcp = TcpStream::connect(address).await.unwrap();
+    let result = timeout(
+        Duration::from_secs(2),
+        mxcat_local::tls::connect_tls(&connector, &server_name, &expected, tcp),
+    )
+    .await
+    .expect("connect_tls deadline");
+    let err = match result {
+        Ok(_) => panic!("connect_tls must reject a missing ALPN"),
+        Err(err) => err,
+    };
+    assert_eq!(err, LocalError::PeerRejected("ALPN mismatch"));
+    let _ = done_tx.send(());
+    timeout(Duration::from_secs(2), server)
+        .await
+        .expect("raw server deadline")
+        .expect("join raw server task");
+}
+
 async fn raw_tls_stream(lab: &Lab, address: SocketAddr) -> tokio_rustls::TlsStream<TcpStream> {
     let identity = mxcat_local::Identity::load(&lab.connector_dir).unwrap();
     let (connector, server_name, expected) = mxcat_local::tls::build_client_tls(&identity).unwrap();
