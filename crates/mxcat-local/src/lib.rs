@@ -6,14 +6,20 @@
 //!
 //! The crate implements identity directory validation, mutual TLS with ALPN
 //! `mxcat-signal/1`, a bounded length-prefixed UTF-8 JSON envelope protocol,
-//! direct listener/client state with bounded retry, and an optional Linux mDNS
-//! discovery adapter behind the `mdns` feature. It never carries application
-//! bytes and never writes private keys to errors or `Debug` output.
+//! direct listener/client state with bounded retry, and an optional mDNS
+//! discovery adapter behind the `mdns` feature, which is supported only on
+//! Linux. It never carries application bytes and never writes private keys to
+//! errors or `Debug` output.
 
 #![forbid(unsafe_code)]
 
 #[cfg(not(unix))]
 compile_error!("mxcat-local requires a Unix platform (Linux or Android)");
+
+// Android cross-checks enable all features but disable the Linux-only mDNS
+// adapter, so only reject the feature on other non-Linux targets.
+#[cfg(all(feature = "mdns", not(any(target_os = "linux", target_os = "android"))))]
+compile_error!("mxcat-local's `mdns` feature is supported only on Linux");
 
 pub mod channel;
 pub mod direct;

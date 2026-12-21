@@ -881,9 +881,10 @@ async fn signal_channel_peer_reset_maps_to_connection_closed() {
         LocalError::ConnectionClosed,
         "peer reset must map to ConnectionClosed, not frame/protocol corruption"
     );
-    let _ = timeout(Duration::from_secs(2), server)
+    timeout(Duration::from_secs(2), server)
         .await
-        .expect("scripted server done");
+        .expect("scripted server done")
+        .expect("scripted server task");
 }
 
 #[tokio::test]
@@ -1182,7 +1183,10 @@ async fn client_rejects_unbound_discover_busy_and_reject_responses() {
         .await
         .unwrap_err();
     assert!(matches!(err, LocalError::UnexpectedEnvelope(_)), "{err:?}");
-    let _ = timeout(Duration::from_secs(1), server).await;
+    timeout(Duration::from_secs(1), server)
+        .await
+        .expect("scripted server timed out")
+        .expect("scripted server task");
 
     let (address, server) = spawn_scripted_tls_server(&lab, |mut channel| {
         Box::pin(async move {
@@ -1200,7 +1204,10 @@ async fn client_rejects_unbound_discover_busy_and_reject_responses() {
         .await
         .unwrap_err();
     assert!(matches!(err, LocalError::UnexpectedEnvelope(_)), "{err:?}");
-    let _ = timeout(Duration::from_secs(1), server).await;
+    timeout(Duration::from_secs(1), server)
+        .await
+        .expect("scripted server timed out")
+        .expect("scripted server task");
 }
 
 #[tokio::test]
@@ -1235,7 +1242,10 @@ async fn client_rejects_unbound_reserve_busy_and_reject_responses() {
         .await
         .unwrap_err();
     assert!(matches!(err, LocalError::UnexpectedEnvelope(_)), "{err:?}");
-    let _ = timeout(Duration::from_secs(1), server).await;
+    timeout(Duration::from_secs(1), server)
+        .await
+        .expect("scripted server timed out")
+        .expect("scripted server task");
 
     let (address, server) = spawn_scripted_tls_server(&lab, |mut channel| {
         Box::pin(async move {
@@ -1263,11 +1273,22 @@ async fn client_rejects_unbound_reserve_busy_and_reject_responses() {
         .await
         .unwrap_err();
     assert!(matches!(err, LocalError::UnexpectedEnvelope(_)), "{err:?}");
-    let _ = timeout(Duration::from_secs(1), server).await;
+    timeout(Duration::from_secs(1), server)
+        .await
+        .expect("scripted server timed out")
+        .expect("scripted server task");
 }
 
 #[tokio::test]
 async fn pinned_connect_rejects_same_san_replayed_instance_with_different_key() {
+    #[derive(Debug)]
+    struct EvilListenerReport {
+        connections: usize,
+        frames_per_connection: Vec<Vec<EnvelopeKind>>,
+        plain_reserve_seen: bool,
+        plain_grant_sent: bool,
+    }
+
     let lab = Lab::new();
     let listener = DirectListener::bind(config(&lab, ServiceMode::Exclusive))
         .await
@@ -1298,48 +1319,91 @@ async fn pinned_connect_rejects_same_san_replayed_instance_with_different_key() 
     let replay_instance = offer.instance.clone();
     let service_name = service("foo");
     let server = tokio::spawn(async move {
-        for _ in 0..2 {
-            let Ok(Ok((tcp, _))) = timeout(Duration::from_secs(3), raw.accept()).await else {
-                break;
-            };
-            let Ok(Ok((mut stream, _peer))) = timeout(
-                Duration::from_secs(2),
-                mxcat_local::tls::accept_tls(&acceptor, tcp, &names),
-            )
+        let mut report = EvilListenerReport {
+            connections: 0,
+            frames_per_connection: Vec::new(),
+            plain_reserve_seen: false,
+            plain_grant_sent: false,
+        };
+
+        // Connection 1: unpinned replay connection completes discover/offer and
+        // reserve/grant, which demonstrates the server is otherwise functional.
+        let (tcp, _) = timeout(Duration::from_secs(3), raw.accept())
             .await
-            else {
-                continue;
-            };
-            // The pinned connection must reject the certificate before sending
-            // any service name.
-            let Ok(payload) = mxcat_local::read_frame(&mut stream).await else {
-                continue;
-            };
-            let discover = mxcat_local::decode_envelope(&payload).unwrap();
-            assert_eq!(discover.kind, EnvelopeKind::Discover);
-            let mut offer_env = Envelope::new(EnvelopeKind::Offer, service_name.clone()).unwrap();
-            offer_env.request_id = Some(RequestId::from(discover.id.clone()));
-            offer_env.instance = Some(replay_instance.clone());
-            offer_env.port = Some(Port::new(18080).unwrap());
-            offer_env.mode = Some(ServiceMode::Exclusive);
-            offer_env.availability = Some(Availability::Available);
-            let bytes = mxcat_local::encode_envelope(&offer_env).unwrap();
-            mxcat_local::write_frame(&mut stream, &bytes).await.unwrap();
-            let payload = mxcat_local::read_frame(&mut stream).await.unwrap();
-            let reserve = mxcat_local::decode_envelope(&payload).unwrap();
-            assert_eq!(reserve.kind, EnvelopeKind::Reserve);
-            let mut grant = Envelope::new(EnvelopeKind::Grant, service_name.clone()).unwrap();
-            grant.request_id = Some(RequestId::from(reserve.id.clone()));
-            grant.instance = Some(replay_instance.clone());
-            grant.attempt = reserve.attempt.clone();
-            grant.session = Some(fresh_session_id().unwrap());
-            grant.auth_method = Some(mxcat_local::LocalAuthMethod::CertificateV1);
-            grant.handshake_limit_ms = Some(mxcat_protocol::DurationMs::from_millis(30_000));
-            grant.heartbeat_ms = Some(mxcat_protocol::DurationMs::from_millis(20_000));
-            grant.lease_timeout_ms = Some(mxcat_protocol::DurationMs::from_millis(120_000));
-            let bytes = mxcat_local::encode_envelope(&grant).unwrap();
-            mxcat_local::write_frame(&mut stream, &bytes).await.unwrap();
+            .expect("unpinned accept timed out")
+            .expect("unpinned accept");
+        report.connections += 1;
+        report.frames_per_connection.push(Vec::new());
+        let (mut stream, _peer) = timeout(
+            Duration::from_secs(2),
+            mxcat_local::tls::accept_tls(&acceptor, tcp, &names),
+        )
+        .await
+        .expect("unpinned TLS accept timed out")
+        .expect("unpinned TLS accept");
+        let payload = mxcat_local::read_frame(&mut stream)
+            .await
+            .expect("unpinned discover frame");
+        let discover = mxcat_local::decode_envelope(&payload).unwrap();
+        assert_eq!(discover.kind, EnvelopeKind::Discover);
+        report.frames_per_connection[0].push(discover.kind);
+        let mut offer_env = Envelope::new(EnvelopeKind::Offer, service_name.clone()).unwrap();
+        offer_env.request_id = Some(RequestId::from(discover.id.clone()));
+        offer_env.instance = Some(replay_instance.clone());
+        offer_env.port = Some(Port::new(18080).unwrap());
+        offer_env.mode = Some(ServiceMode::Exclusive);
+        offer_env.availability = Some(Availability::Available);
+        let bytes = mxcat_local::encode_envelope(&offer_env).unwrap();
+        mxcat_local::write_frame(&mut stream, &bytes).await.unwrap();
+        let payload = mxcat_local::read_frame(&mut stream)
+            .await
+            .expect("unpinned reserve frame");
+        let reserve = mxcat_local::decode_envelope(&payload).unwrap();
+        assert_eq!(reserve.kind, EnvelopeKind::Reserve);
+        report.frames_per_connection[0].push(reserve.kind);
+        report.plain_reserve_seen = true;
+        let mut grant = Envelope::new(EnvelopeKind::Grant, service_name.clone()).unwrap();
+        grant.request_id = Some(RequestId::from(reserve.id.clone()));
+        grant.instance = Some(replay_instance.clone());
+        grant.attempt = reserve.attempt.clone();
+        grant.session = Some(fresh_session_id().unwrap());
+        grant.auth_method = Some(mxcat_local::LocalAuthMethod::CertificateV1);
+        grant.handshake_limit_ms = Some(mxcat_protocol::DurationMs::from_millis(30_000));
+        grant.heartbeat_ms = Some(mxcat_protocol::DurationMs::from_millis(20_000));
+        grant.lease_timeout_ms = Some(mxcat_protocol::DurationMs::from_millis(120_000));
+        let bytes = mxcat_local::encode_envelope(&grant).unwrap();
+        mxcat_local::write_frame(&mut stream, &bytes).await.unwrap();
+        report.plain_grant_sent = true;
+        drop(stream);
+
+        // Connection 2: the pinned connection must reject the certificate before
+        // sending any frame (no Discover, Reserve or Grant request).
+        let (tcp, _) = timeout(Duration::from_secs(3), raw.accept())
+            .await
+            .expect("pinned accept timed out")
+            .expect("pinned accept");
+        report.connections += 1;
+        report.frames_per_connection.push(Vec::new());
+        match timeout(
+            Duration::from_secs(2),
+            mxcat_local::tls::accept_tls(&acceptor, tcp, &names),
+        )
+        .await
+        {
+            Ok(Ok((mut stream, _peer))) => {
+                match timeout(Duration::from_secs(2), mxcat_local::read_frame(&mut stream)).await {
+                    Ok(Ok(payload)) => {
+                        let envelope = mxcat_local::decode_envelope(&payload).unwrap();
+                        report.frames_per_connection[1].push(envelope.kind);
+                    }
+                    Ok(Err(_)) => {}
+                    Err(_) => panic!("pinned connection stayed open without a frame or close"),
+                }
+            }
+            Ok(Err(_)) => {}
+            Err(_) => panic!("pinned TLS accept timed out"),
         }
+        report
     });
 
     // Without pinning, a trusted certificate with the same SAN that replays the
@@ -1360,9 +1424,29 @@ async fn pinned_connect_rejects_same_san_replayed_instance_with_different_key() 
         matches!(pinned, Err(LocalError::PeerRejected(_))),
         "pinned connect must reject a different key: {pinned:?}"
     );
-    let _ = timeout(Duration::from_secs(3), server).await;
+    let report = timeout(Duration::from_secs(3), server)
+        .await
+        .expect("evil listener timed out")
+        .expect("evil listener task");
+    assert_eq!(report.connections, 2, "{report:?}");
+    assert!(report.plain_reserve_seen, "{report:?}");
+    assert!(report.plain_grant_sent, "{report:?}");
+    assert_eq!(
+        report.frames_per_connection[0],
+        vec![EnvelopeKind::Discover, EnvelopeKind::Reserve],
+        "unpinned replay flow must complete discovery and reserve: {report:?}"
+    );
+    assert!(
+        report.frames_per_connection[1].is_empty(),
+        "pinned connect must not send any frame before rejection: {report:?}"
+    );
+    assert!(
+        !report.frames_per_connection[1]
+            .iter()
+            .any(|kind| matches!(kind, EnvelopeKind::Reserve | EnvelopeKind::Grant)),
+        "pinned connect must not send Reserve or Grant: {report:?}"
+    );
 }
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn active_session_recv_survives_split_frame_across_stats_tick() {
     let lab = Lab::new();

@@ -157,8 +157,12 @@ pub async fn accept_tls(
     Ok((stream, peer))
 }
 
-/// Perform one outbound TLS connection within the 5 second handshake deadline
-/// and verify the listener certificate EKU, SAN and fingerprint.
+/// Perform one outbound TLS connection within the 5 second handshake deadline.
+///
+/// Verifies the listener certificate EKU and SAN, then returns the verified
+/// peer including its certificate fingerprint. Fingerprint pinning against a
+/// previously probed peer is enforced by
+/// [`DirectClient::connect_pinned`](crate::DirectClient::connect_pinned).
 pub async fn connect_tls(
     connector: &TlsConnector,
     server_name: &ServerName<'static>,
