@@ -156,22 +156,28 @@ fn e01_role_and_selector_canonicalization() {
 
     let lookup = MockInterfaces::with_loopback();
     let offered = port(8080);
-    for (selectors, offered_port) in [
+    for (selectors, offered_port, expected_port) in [
         (
-            EndpointSelectors::connect(Some("127.0.0.1:8080"), None, None),
+            EndpointSelectors::connect(Some("127.0.0.1:9090"), None, None),
             offered,
+            port(9090),
         ),
         (
-            EndpointSelectors::connect(None, None, Some("8080")),
+            EndpointSelectors::connect(None, None, Some("8081")),
+            offered,
+            port(8081),
+        ),
+        (
+            EndpointSelectors::connect(None, None, None),
+            offered,
             offered,
         ),
-        (EndpointSelectors::connect(None, None, None), offered),
     ] {
         let bind = resolve_connect_bind(&selectors).expect("bind");
         let effective = prepare_bind(&bind, &[], Some(offered_port), &lookup).expect("prepared");
         assert_eq!(
             effective.socket_addr(),
-            SocketAddr::from(([127, 0, 0, 1], 8080))
+            SocketAddr::from(([127, 0, 0, 1], expected_port.get()))
         );
         assert!(effective.is_loopback());
         assert!(effective.lan_sharing_warning().is_none());
@@ -193,24 +199,28 @@ fn e01_role_and_selector_canonicalization() {
     let interface_with_port = resolve_connect_bind(&EndpointSelectors::connect(
         None,
         Some("enp3s0"),
-        Some("18080"),
+        Some("18081"),
     ))
     .expect("interface bind");
     let interface_with_offered =
         resolve_connect_bind(&EndpointSelectors::connect(None, Some("enp3s0"), None))
             .expect("interface bind");
     let explicit = resolve_connect_bind(&EndpointSelectors::connect(
-        Some("192.168.50.10:18080"),
+        Some("192.168.50.10:19090"),
         None,
         None,
     ))
     .expect("explicit bind");
-    for bind in [&interface_with_port, &interface_with_offered, &explicit] {
+    for (bind, expected) in [
+        (&interface_with_port, "192.168.50.10:18081"),
+        (&interface_with_offered, "192.168.50.10:18080"),
+        (&explicit, "192.168.50.10:19090"),
+    ] {
         let effective =
             prepare_bind(bind, &allow, Some(port(18080)), &iface_lookup).expect("prepared bind");
         assert_eq!(
             effective.socket_addr(),
-            "192.168.50.10:18080".parse::<SocketAddr>().unwrap()
+            expected.parse::<SocketAddr>().unwrap()
         );
     }
     let interface_effective = prepare_bind(
@@ -220,6 +230,10 @@ fn e01_role_and_selector_canonicalization() {
         &iface_lookup,
     )
     .expect("prepared interface");
+    assert_eq!(
+        interface_effective.socket_addr(),
+        "192.168.50.10:18081".parse::<SocketAddr>().unwrap()
+    );
     assert!(
         interface_effective
             .effective_bind_description()
@@ -879,7 +893,19 @@ fn e15_local_bind_address_in_use_and_ipv6_only() {
     let bound = effective.bind_listener().expect("bind after release");
     assert_eq!(bound.local_addr().unwrap(), addr);
     assert!(!bound.ipv6_only().unwrap());
-    assert!(format!("{bound:?}").contains("<redacted>"));
+    let debug = format!("{bound:?}");
+    assert!(
+        debug.contains("<redacted>"),
+        "missing redaction marker: {debug}"
+    );
+    assert!(
+        !debug.contains(&addr.ip().to_string()),
+        "bound listener debug leaked address: {debug}"
+    );
+    assert!(
+        !debug.contains(&addr.to_string()),
+        "bound listener debug leaked socket address: {debug}"
+    );
 
     let os_lookup = OsInterfaceLookup;
     let local = os_lookup.local_addresses().expect("OS local addresses");

@@ -748,6 +748,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancellation_during_pending_connect_returns_promptly_and_stops_retries() {
+        let plan =
+            plan_with_answers_budget(&["127.0.0.2", "127.0.0.1"], 80, Duration::from_secs(30));
+        let (session, permit, bind, generation) = fixture();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let context = DialContext::new(
+            &session,
+            &permit,
+            &bind,
+            &plan,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            generation,
+        )
+        .with_cancel(&cancel);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let mut started_tx = Some(started_tx);
+        let cancel_task = {
+            let cancel = cancel.clone();
+            tokio::spawn(async move {
+                started_rx.await.expect("connect attempt did not start");
+                cancel.cancel();
+            })
+        };
+        let attempts = AtomicUsize::new(0);
+        let attempts_ref = &attempts;
+        let started = Instant::now();
+        let error = dial_pinned_target_with_connector(&context, started, |_addr| {
+            attempts_ref.fetch_add(1, Ordering::SeqCst);
+            if let Some(tx) = started_tx.take() {
+                let _ = tx.send(());
+            }
+            std::future::pending::<io::Result<TcpStream>>()
+        })
+        .await
+        .expect_err("cancelled pending connect must fail promptly");
+        cancel_task.await.expect("cancel task panicked");
+        assert_eq!(error.code(), OpenErrCode::Refused);
+        assert!(
+            error.detail().contains("cancel"),
+            "unexpected cancellation detail: {}",
+            error.detail()
+        );
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "cancellation must not try remaining pinned addresses"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "cancellation took too long: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
     async fn per_address_timeouts_return_timeout_after_all_pinned_addresses() {
         let plan = plan_with_answers(&["127.0.0.2", "127.0.0.3"], 80);
         let (session, permit, bind, generation) = fixture();
