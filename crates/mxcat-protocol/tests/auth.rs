@@ -278,15 +278,26 @@ fn duplicate_json_keys_are_rejected_in_auth_frames() {
 }
 
 #[test]
-fn totp_code_zeroizes_and_deserializes_through_visitor() {
+fn totp_code_zeroizes_and_rejects_escaped_deserialization() {
     fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
     assert_zeroize_on_drop::<TotpCode>();
 
     let code: TotpCode = serde_json::from_str("\"012345\"").expect("deserialize code");
     assert_eq!(code.expose(), "012345");
-    let escaped: TotpCode = serde_json::from_str(r#""\u0030\u0031\u0032\u0033\u0034\u0035""#)
-        .expect("deserialize escaped code");
-    assert_eq!(escaped, code);
+    for escaped in [
+        r#""\u0030\u0031\u0032\u0033\u0034\u0035""#,
+        r#""01234\u0035""#,
+        r#""01234\t""#,
+    ] {
+        let error = serde_json::from_str::<TotpCode>(escaped)
+            .expect_err("escaped code must not decode through scratch");
+        assert!(
+            error
+                .to_string()
+                .contains("escaped TOTP code strings are rejected"),
+            "unexpected error for {escaped}: {error}"
+        );
+    }
 
     let mut zeroized = code.clone();
     zeroize::Zeroize::zeroize(&mut zeroized);
@@ -302,19 +313,28 @@ fn totp_code_zeroizes_and_deserializes_through_visitor() {
 }
 
 #[test]
-fn auth_response_escaped_code_decodes_after_strict_duplicate_scan() {
-    let escaped = format!(
-        r#"{{"v":1,"type":"AUTH_RESPONSE","session":"{}","challenge":"{}","code":"\u0031\u0032\u0033\u0034\u0035\u0036"}}"#,
-        session(),
-        challenge()
-    );
-    for decoded in [
-        AuthMessage::from_json_bytes(escaped.as_bytes()).expect("bytes decode"),
-        AuthMessage::from_json_str(&escaped).expect("str decode"),
+fn auth_response_escaped_codes_are_rejected_before_string_decoding() {
+    for code in [
+        r#""\u0031\u0032\u0033\u0034\u0035\u0036""#,
+        r#""12345\u0036""#,
+        r#""1234\t6""#,
     ] {
-        let AuthMessage::AuthResponse { code, .. } = decoded else {
-            panic!("expected AUTH_RESPONSE");
-        };
-        assert_eq!(code.expose(), "123456");
+        let escaped = format!(
+            r#"{{"v":1,"type":"AUTH_RESPONSE","session":"{}","challenge":"{}","code":{code}}}"#,
+            session(),
+            challenge()
+        );
+        for result in [
+            AuthMessage::from_json_bytes(escaped.as_bytes()),
+            AuthMessage::from_json_str(&escaped),
+        ] {
+            match result {
+                Err(ProtocolError::MalformedJson(message)) => assert!(
+                    message.contains("escaped TOTP code strings are rejected"),
+                    "unexpected error for {code}: {message}"
+                ),
+                other => panic!("escaped code {code} must fail: {other:?}"),
+            }
+        }
     }
 }
