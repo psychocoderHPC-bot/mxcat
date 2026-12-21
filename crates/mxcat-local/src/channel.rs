@@ -10,7 +10,7 @@ use tokio_rustls::TlsStream;
 use crate::envelope::Envelope;
 use crate::error::{LocalError, LocalResult};
 use crate::frame::{
-    LENGTH_PREFIX_BYTES, decode_envelope, encode_envelope, validate_length_prefix, write_frame,
+    FrameWriter, LENGTH_PREFIX_BYTES, decode_envelope, encode_envelope, validate_length_prefix,
 };
 use crate::identity::VerifiedPeer;
 use crate::tls::export_channel_binding;
@@ -22,6 +22,8 @@ pub struct SignalChannel {
     channel_binding: [u8; 32],
     /// Decoded stream bytes retained across cancelled `recv` futures.
     read_buf: Vec<u8>,
+    /// Outgoing frame bytes retained across cancelled `send` futures.
+    write_state: FrameWriter,
 }
 
 impl std::fmt::Debug for SignalChannel {
@@ -41,6 +43,7 @@ impl SignalChannel {
             peer,
             channel_binding,
             read_buf: Vec::new(),
+            write_state: FrameWriter::new(),
         })
     }
 
@@ -55,9 +58,15 @@ impl SignalChannel {
     }
 
     /// Send one validated envelope as a bounded JSON frame.
+    ///
+    /// Partial frame bytes are retained across cancelled sends, so dropping
+    /// this future on a `select!` branch does not desynchronize the stream:
+    /// the next send finishes the interrupted frame before writing the next.
     pub async fn send(&mut self, envelope: &Envelope) -> LocalResult<()> {
         let payload = encode_envelope(envelope)?;
-        write_frame(&mut self.stream, &payload).await?;
+        self.write_state
+            .write_payload(&mut self.stream, &payload)
+            .await?;
         Ok(())
     }
 
