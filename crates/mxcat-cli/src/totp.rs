@@ -535,10 +535,7 @@ mod tests {
             );
             self.echo_disabled_during_write = true;
             if self.fail_write {
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    "injected prompt write failure",
-                ));
+                return Err(io::Error::other("injected prompt write failure"));
             }
             self.inner.write(buf)
         }
