@@ -3,10 +3,10 @@
 # SPDX-License-Identifier: MPL-2.0
 """Self-tests for 2FA disposable-fixture cleanup safety guards.
 
-Exercises marker-content validation, symlink targets (including trailing
-slashes), filesystem root, repository root, ancestor directories containing
-the repository, and cleanup invoked through a symlinked repository path. Uses
-temporary directories and synthetic marker text only.
+Exercises marker-content validation, symlinked marker files, symlink targets
+(including trailing slashes), filesystem root, repository root, ancestor
+directories containing the repository, and cleanup invoked through a symlinked
+repository path. Uses temporary directories and synthetic marker text only.
 """
 
 from __future__ import annotations
@@ -90,6 +90,25 @@ def main() -> int:
             and missing.is_dir()
             and (missing / "secret-material.txt").is_file(),
             "cleanup must refuse a markerless interrupted fixture directory",
+        )
+
+        symlink_marker = tmp / "symlink-marker"
+        symlink_marker.mkdir(mode=0o700)
+        marker_source = tmp / "valid-marker-source.txt"
+        marker_source.write_text(MARKER_TEXT, encoding="utf-8")
+        marker_link = symlink_marker / ".mxcat-2fa-disposable-fixture"
+        marker_link.symlink_to(marker_source)
+        (symlink_marker / "sentinel").write_text("keep\n", encoding="utf-8")
+        result = run_cleanup(SCRIPT, symlink_marker)
+        check(
+            checks,
+            "symlink_marker_refused",
+            result.returncode != 0
+            and symlink_marker.is_dir()
+            and marker_link.is_symlink()
+            and (symlink_marker / "sentinel").is_file()
+            and marker_source.is_file(),
+            "cleanup must refuse a symlinked marker even when it points to valid marker content",
         )
 
         valid = tmp / "valid-marker"

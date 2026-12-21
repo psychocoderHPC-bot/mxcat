@@ -30,9 +30,17 @@ LOCAL_SIGNALING_DEFAULT_CRATES = ("mxcat-cli", "mxcat-runtime")
 
 def feature_data(crate: str, root: Path = REPO) -> dict[str, list[str]]:
     path = root / "crates" / crate / "Cargo.toml"
+    if not path.is_file():
+        return {}
     data = tomllib.loads(path.read_text(encoding="utf-8"))
     features = data.get("features", {})
-    return {key: list(value) for key, value in features.items()}
+    if not isinstance(features, dict):
+        return {}
+    return {
+        key: list(value)
+        for key, value in features.items()
+        if isinstance(value, list)
+    }
 
 
 def closure(features: dict[str, list[str]], start: list[str]) -> set[str]:
@@ -68,15 +76,56 @@ def _dependency_tables(data: dict[str, Any]) -> list[dict[str, Any]]:
     return tables
 
 
-def _dependency_packages(data: dict[str, Any]) -> dict[str, str]:
-    packages: dict[str, str] = {}
+def _dependency_specs(data: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Merge dependency specs from all dependency and build-dependency tables."""
+    specs: dict[str, dict[str, Any]] = {}
     for table in _dependency_tables(data):
         for key, spec in table.items():
-            if isinstance(spec, dict) and isinstance(spec.get("package"), str):
-                packages[key] = spec["package"]
+            is_table = isinstance(spec, dict)
+            entry_optional = bool(spec.get("optional", False)) if is_table else False
+            entry_default = True
+            if is_table and spec.get("default-features") is False:
+                entry_default = False
+            entry_features: list[str] = []
+            if is_table and isinstance(spec.get("features"), list):
+                entry_features = [
+                    str(feature)
+                    for feature in spec["features"]
+                    if isinstance(feature, str)
+                ]
+            current = specs.get(key)
+            if current is None:
+                packages = key
+                if is_table and isinstance(spec.get("package"), str):
+                    packages = spec["package"]
+                specs[key] = {
+                    "package": packages,
+                    "optional": entry_optional,
+                    "default_features": entry_default,
+                    "features": list(entry_features),
+                }
             else:
-                packages[key] = key
-    return packages
+                current["optional"] = current["optional"] and entry_optional
+                current["default_features"] = (
+                    current["default_features"] and entry_default
+                )
+                for feature in entry_features:
+                    if feature not in current["features"]:
+                        current["features"].append(feature)
+                if (
+                    is_table
+                    and isinstance(spec.get("package"), str)
+                    and current["package"] == key
+                ):
+                    current["package"] = spec["package"]
+    return specs
+
+
+def _dependency_packages(data: dict[str, Any]) -> dict[str, str]:
+    return {
+        key: spec["package"]
+        for key, spec in _dependency_specs(data).items()
+    }
 
 
 def _target_dependency_features(data: dict[str, Any]) -> dict[str, list[str]]:
@@ -135,26 +184,56 @@ def resolve_closure(
     deps_map: dict[str, dict[str, str]],
     start: list[str],
     target_dep_features: dict[str, dict[str, list[str]]] | None = None,
+    dep_specs: dict[str, dict[str, dict[str, Any]]] | None = None,
 ) -> set[tuple[str, str]]:
     """Resolve crate/feature entries across workspace manifests.
 
-    Optional dependencies activated by a feature also contribute any
-    target-specific dependency features (for example Linux-only mdns/keyring
-    entries) so default-off checks cannot be weakened by moving a Linux feature
-    into a target-scoped dependency table.
+    Non-optional dependencies always contribute their dependency-spec features
+    and, unless default-features=false, their default feature closure across all
+    dependency/build-dependency tables (including target-scoped entries).
+    Optional dependencies contribute dependency-spec features, target-scoped
+    features and their default closure only once activated by a feature.
     """
     target_dep_features = target_dep_features or {}
+    dep_specs = dep_specs or {}
     seen: set[tuple[str, str]] = set()
     stack: list[tuple[str, str]] = []
+    activated: set[tuple[str, str]] = set()
+    initialized_crates: set[str] = set()
+    pending_weak: dict[tuple[str, str], list[str]] = {}
 
-    def push_target_dep_features(current_crate: str, dep_key: str) -> None:
-        target = deps_map.get(current_crate, {}).get(dep_key, dep_key)
-        for feature in target_dep_features.get(current_crate, {}).get(dep_key, []):
+    def activate_dependency(owner: str, dep_key: str) -> None:
+        if (owner, dep_key) in activated:
+            return
+        activated.add((owner, dep_key))
+        target = deps_map.get(owner, {}).get(dep_key, dep_key)
+        ensure_crate(target)
+        spec = dep_specs.get(owner, {}).get(dep_key)
+        if spec is not None:
+            for feature in spec.get("features", []):
+                stack.append((target, str(feature)))
+            default_features = spec.get("default_features", True)
+        else:
+            default_features = True
+        if default_features:
+            for feature in feature_map.get(target, {}).get("default", []):
+                stack.append((target, feature))
+        for feature in target_dep_features.get(owner, {}).get(dep_key, []):
             stack.append((target, feature))
+        for feature in pending_weak.pop((owner, dep_key), []):
+            stack.append((target, feature))
+
+    def ensure_crate(owner: str) -> None:
+        if owner in initialized_crates:
+            return
+        initialized_crates.add(owner)
+        for dep_key, spec in dep_specs.get(owner, {}).items():
+            if not spec.get("optional", False):
+                activate_dependency(owner, dep_key)
 
     def push_entry(current_crate: str, entry: str) -> None:
         if entry.startswith("dep:"):
-            push_target_dep_features(current_crate, entry[4:])
+            activate_dependency(current_crate, entry[4:])
             return
         if ":" in entry and "/" not in entry:
             return
@@ -163,16 +242,33 @@ def resolve_closure(
             weak = dep_key.endswith("?")
             dep_key = dep_key.removesuffix("?")
             target = deps_map.get(current_crate, {}).get(dep_key, dep_key)
-            stack.append((target, dep_feature))
-            if not weak:
-                push_target_dep_features(current_crate, dep_key)
+            if weak:
+                if (current_crate, dep_key) in activated:
+                    stack.append((target, dep_feature))
+                else:
+                    pending_weak.setdefault((current_crate, dep_key), []).append(
+                        dep_feature
+                    )
+            else:
+                stack.append((target, dep_feature))
+                activate_dependency(current_crate, dep_key)
         else:
+            spec = dep_specs.get(current_crate, {}).get(entry)
+            if (
+                entry not in feature_map.get(current_crate, {})
+                and spec is not None
+                and spec.get("optional", False)
+            ):
+                activate_dependency(current_crate, entry)
+                return
             stack.append((current_crate, entry))
 
+    ensure_crate(crate)
     for item in start:
         push_entry(crate, item)
     while stack:
         current_crate, item = stack.pop()
+        ensure_crate(current_crate)
         if (current_crate, item) in seen:
             continue
         seen.add((current_crate, item))
@@ -186,18 +282,23 @@ def detect(root: Path = REPO) -> dict[str, Any]:
     features: dict[str, dict[str, list[str]]] = {}
     deps_map: dict[str, dict[str, str]] = {}
     target_dep_features: dict[str, dict[str, list[str]]] = {}
+    dep_specs: dict[str, dict[str, dict[str, Any]]] = {}
     for name, (_, data) in manifests.items():
         feature_table = data.get("features", {})
         features[name] = {
-            key: list(value) for key, value in feature_table.items()
+            key: list(value)
+            for key, value in feature_table.items()
+            if isinstance(value, list)
         }
         deps_map[name] = _dependency_packages(data)
         target_dep_features[name] = _target_dependency_features(data)
+        dep_specs[name] = _dependency_specs(data)
     for crate in TRACKED_CRATES:
         if crate not in features:
             features[crate] = feature_data(crate, root)
             deps_map[crate] = {}
             target_dep_features[crate] = {}
+            dep_specs[crate] = {}
 
     resolutions: dict[str, set[tuple[str, str]]] = {}
     default_closures: dict[str, list[str]] = {}
@@ -208,6 +309,7 @@ def detect(root: Path = REPO) -> dict[str, Any]:
             deps_map,
             data.get("default", []),
             target_dep_features,
+            dep_specs,
         )
         resolutions[crate] = resolved
         default_closures[crate] = sorted(

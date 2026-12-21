@@ -94,6 +94,23 @@ def main() -> int:
             "current manifests keep totp-v1, local-signaling and keyring default-off",
         )
 
+        def missing_totp_crate(root: Path) -> None:
+            (root / "crates" / "mxcat-totp" / "Cargo.toml").unlink()
+
+        result = mutated_detect(tmp, "missing-tracked-crate", missing_totp_crate)
+        missing_root = tmp / "missing-tracked-crate" / "workspace"
+        check(
+            checks,
+            "absent_tracked_crate_reported_absent",
+            features.feature_data("mxcat-totp", missing_root) == {}
+            and result["totp_v1_totp_crate"] is False
+            and result["mxcat_totp_keyring_feature"] is False
+            and result["mxcat_totp_keyring_default_on"] is False
+            and result["totp_v1_default_on"] is False
+            and default_off_passes(result),
+            "missing tracked crate manifest must not crash and must report its features absent",
+        )
+
         def cli_local(root: Path) -> None:
             edit_manifest(
                 root, "mxcat-cli", "default = []", 'default = ["local-signaling"]'
@@ -187,6 +204,57 @@ def main() -> int:
             and "mxcat-totp/keyring"
             in result["default_feature_closures"]["mxcat-runtime"],
             "runtime default totp-v1 is detected including target-scoped keyring",
+        )
+
+        def cli_dep_feature_totp(root: Path) -> None:
+            edit_manifest(
+                root,
+                "mxcat-cli",
+                'mxcat-runtime = { path = "../mxcat-runtime" }',
+                'mxcat-runtime = { path = "../mxcat-runtime", features = ["totp-v1"] }',
+            )
+
+        result = mutated_detect(tmp, "cli-dep-feature-totp", cli_dep_feature_totp)
+        check(
+            checks,
+            "default_dependency_spec_feature_totp_v1_fails",
+            not default_off_passes(result)
+            and result["totp_v1_default_on"] is True
+            and "mxcat-cli" in result["totp_v1_default_on_crates"]
+            and "mxcat-runtime/totp-v1"
+            in result["default_feature_closures"]["mxcat-cli"],
+            "non-optional dependency spec features=['totp-v1'] enable totp-v1 by default",
+        )
+
+        def runtime_optional_dep_default_keyring(root: Path) -> None:
+            edit_manifest(
+                root, "mxcat-totp", "default = []", 'default = ["keyring"]'
+            )
+            edit_manifest(
+                root,
+                "mxcat-runtime",
+                'default = ["matrix-sdk", "webrtc-backend"]',
+                'default = ["matrix-sdk", "webrtc-backend", "totp-v1"]',
+            )
+            edit_manifest(
+                root,
+                "mxcat-runtime",
+                'mxcat-totp = { path = "../mxcat-totp", optional = true, features = ["keyring"] }',
+                'mxcat-totp = { path = "../mxcat-totp", optional = true }',
+            )
+
+        result = mutated_detect(
+            tmp, "runtime-optional-dep-default-keyring", runtime_optional_dep_default_keyring
+        )
+        check(
+            checks,
+            "activated_optional_dependency_default_keyring_fails",
+            not default_off_passes(result)
+            and result["mxcat_totp_keyring_default_on"] is True
+            and "mxcat-runtime" in result["mxcat_totp_keyring_default_on_crates"]
+            and "mxcat-totp/keyring"
+            in result["default_feature_closures"]["mxcat-runtime"],
+            "activated optional mxcat-totp pulls its default keyring closure",
         )
 
         def totp_keyring(root: Path) -> None:
