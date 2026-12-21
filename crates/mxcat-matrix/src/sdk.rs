@@ -567,6 +567,68 @@ fn device_trust(verified_with_cross_signing: bool, cross_signed_by_owner: bool) 
     (verified, cross_signed_by_owner)
 }
 
+fn apply_device_directory_refresh(
+    directory: &mut DeviceDirectory,
+    fetched: &[FetchedDevice],
+) -> Vec<DeviceUpdate> {
+    let before_ids: Vec<DeviceId> = directory
+        .list()
+        .into_iter()
+        .map(|summary| summary.device_id)
+        .collect();
+    let mut seen = BTreeSet::new();
+    let mut updates = Vec::with_capacity(fetched.len());
+    for device in fetched {
+        seen.insert(device.device_id.clone());
+        if directory
+            .get(&device.device_id)
+            .is_some_and(|record| record.session_revoked)
+        {
+            continue;
+        }
+        updates.push(directory.update_device(
+            device.device_id.clone(),
+            device.label.clone(),
+            device.key.clone(),
+            device.verified,
+            device.cross_signed_by_owner,
+        ));
+    }
+    for device_id in before_ids {
+        if seen.contains(&device_id) {
+            continue;
+        }
+        if directory
+            .get(&device_id)
+            .is_some_and(|record| record.session_revoked)
+        {
+            continue;
+        }
+        if let Ok(update) = directory.revoke_matrix_session(&device_id) {
+            updates.push(update);
+        }
+    }
+    updates
+}
+
+fn apply_adapter_device_directory_refresh(
+    adapter: &mut MatrixAdapter,
+    mut updates: Vec<DeviceUpdate>,
+) -> Vec<DeviceUpdate> {
+    for update in &mut updates {
+        if update.cancels_attempts()
+            && let Some(device_id) = update.device_id.clone()
+        {
+            adapter
+                .enrollment
+                .remove_approver(&mut adapter.directory, &device_id);
+        }
+        let _ = adapter.enrollment.handle_device_update(update);
+        update.epoch = adapter.directory.epoch();
+    }
+    updates
+}
+
 /// Logged-in account confirmation from `whoami`.
 pub struct SdkSessionInfo {
     pub whoami: WhoAmI,
@@ -1216,27 +1278,19 @@ impl SdkMatrix {
     }
 
     /// Fetches refreshed device keys and applies them to the pinned directory.
+    /// Devices missing from the fetched directory have their sessions revoked.
     pub async fn refresh_device_directory(
         &self,
         own_user: &UserId,
         directory: &mut DeviceDirectory,
     ) -> Result<Vec<DeviceUpdate>, SdkError> {
         let fetched = self.fetch_device_directory(own_user).await?;
-        let mut updates = Vec::with_capacity(fetched.len());
-        for device in fetched {
-            updates.push(directory.update_device(
-                device.device_id,
-                device.label,
-                device.key,
-                device.verified,
-                device.cross_signed_by_owner,
-            ));
-        }
-        Ok(updates)
+        Ok(apply_device_directory_refresh(directory, &fetched))
     }
 
-    /// Refreshes device keys directly into the adapter directory and cancels
-    /// enrollment attempts for devices whose key or verification changed.
+    /// Refreshes device keys directly into the adapter directory, removes
+    /// approver authority, revokes derived grants and cancels enrollment
+    /// attempts for devices whose key, verification or session changed.
     pub async fn refresh_adapter_device_directory(
         &self,
         adapter: &mut MatrixAdapter,
@@ -1244,10 +1298,7 @@ impl SdkMatrix {
         let updates = self
             .refresh_device_directory(&adapter.own_user, &mut adapter.directory)
             .await?;
-        for update in &updates {
-            let _ = adapter.enrollment.handle_device_update(update);
-        }
-        Ok(updates)
+        Ok(apply_adapter_device_directory_refresh(adapter, updates))
     }
 
     /// Requests SAS verification with an existing verified client device.
@@ -3468,11 +3519,34 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
-    #[test]
-    fn sdk_browser_prompt_debug_redacts_state() {
-        // No network; just check registration metadata construction helper.
-        let data = client_registration_data(vec![OAuthGrantType::DeviceCode]).unwrap();
-        assert!(format!("{data:?}").contains("metadata"));
+    #[tokio::test]
+    async fn sdk_browser_prompt_debug_redacts_state() {
+        let base = std::env::temp_dir().join(format!(
+            "mxcat-sdk-pkce-debug-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        ensure_private_directory(&base).unwrap();
+        let sdk = connect_offline(&base).await.expect("offline connect");
+        let secret_state = "test-fixture-pkce-csrf-state-secret";
+        let login = SdkBrowserPkceLogin {
+            client: sdk.client.clone(),
+            url: "https://example.org/oauth/authorize?client_id=mxcat".to_owned(),
+            state: matrix_sdk::authentication::oauth::CsrfToken::new(secret_state.to_owned()),
+            expected_user: None,
+            homeserver: sdk.homeserver.base_url().to_owned(),
+            state_dir: base.clone(),
+        };
+        let debug = format!("{login:?}");
+        assert!(debug.contains("SdkBrowserPkceLogin"));
+        assert!(debug.contains("https://example.org/oauth/authorize?client_id=mxcat"));
+        assert!(debug.contains("<redacted>"));
+        assert!(!debug.contains(secret_state));
+        drop(sdk);
+        let _ = fs::remove_dir_all(&base);
     }
 
     struct ScriptedMockServer {
@@ -4021,6 +4095,117 @@ mod tests {
         assert!(
             confirmation_action(&SasState::Confirmed, false).is_err(),
             "subsequent confirm must not treat Confirmed as success"
+        );
+    }
+    #[test]
+    fn directory_refresh_revokes_devices_missing_from_fetch() {
+        let mut directory = DeviceDirectory::new();
+        let stale = DeviceId::parse("STALE").unwrap();
+        let stale_key = DeviceKey::parse("stale-key").unwrap();
+        let fresh = DeviceId::parse("FRESH").unwrap();
+        let fresh_key = DeviceKey::parse("fresh-key").unwrap();
+        directory.update_device(stale.clone(), None, Some(stale_key.clone()), false, false);
+        directory.mark_verified(&stale, &stale_key, true).unwrap();
+        directory.trust_device(&stale, &stale_key, 1).unwrap();
+        assert!(directory.is_approved_with_key(&stale, &stale_key));
+
+        let updates = apply_device_directory_refresh(
+            &mut directory,
+            &[FetchedDevice {
+                device_id: fresh.clone(),
+                label: Some("Fresh".into()),
+                key: Some(fresh_key.clone()),
+                verified: true,
+                cross_signed_by_owner: true,
+            }],
+        );
+        assert!(
+            updates
+                .iter()
+                .any(|update| update.device_id.as_ref() == Some(&stale) && update.session_revoked),
+            "missing device must yield a revocation update: {updates:?}"
+        );
+        let record = directory.get(&stale).unwrap();
+        assert!(record.session_revoked);
+        assert!(!directory.is_approved_with_key(&stale, &stale_key));
+        assert!(directory.is_verified_with_key(&fresh, &fresh_key));
+        assert!(directory.get(&fresh).unwrap().cross_signed_by_owner);
+    }
+
+    #[test]
+    fn adapter_directory_refresh_removes_approver_and_revokes_derived_grants() {
+        let user = UserId::parse("@alice:example.org").unwrap();
+        let local = DeviceId::parse("LOCAL").unwrap();
+        let admin = DeviceId::parse("ADMIN").unwrap();
+        let old_admin_key = DeviceKey::parse("admin-key-old").unwrap();
+        let new_admin_key = DeviceKey::parse("admin-key-new").unwrap();
+        let peer = DeviceId::parse("PEER").unwrap();
+        let peer_key = DeviceKey::parse("peer-key").unwrap();
+        let mut adapter = MatrixAdapter::new(
+            user,
+            local,
+            5,
+            crate::adapter::EnrollmentConfig::default(),
+            Box::new(crate::OsRandom),
+        );
+        for (id, key) in [(&admin, &old_admin_key), (&peer, &peer_key)] {
+            adapter.update_device(id.clone(), None, Some(key.clone()), false, false);
+            adapter.directory.mark_verified(id, key, true).unwrap();
+        }
+        adapter.trust_device(&admin, &old_admin_key, 1).unwrap();
+        adapter
+            .enrollment
+            .add_approver(&adapter.directory, &admin)
+            .unwrap();
+        adapter
+            .directory
+            .apply_delegated_grant(
+                &peer,
+                &peer_key,
+                admin.clone(),
+                crate::identity::RequestId::from_bytes([3u8; 16]),
+                2,
+            )
+            .unwrap();
+        assert!(adapter.directory.is_approved_with_key(&peer, &peer_key));
+        assert_eq!(adapter.enrollment.list_approvers().len(), 1);
+
+        let updates = apply_device_directory_refresh(
+            &mut adapter.directory,
+            &[
+                FetchedDevice {
+                    device_id: admin.clone(),
+                    label: None,
+                    key: Some(new_admin_key.clone()),
+                    verified: true,
+                    cross_signed_by_owner: false,
+                },
+                FetchedDevice {
+                    device_id: peer.clone(),
+                    label: None,
+                    key: Some(peer_key.clone()),
+                    verified: true,
+                    cross_signed_by_owner: false,
+                },
+            ],
+        );
+        assert!(
+            updates
+                .iter()
+                .any(|update| update.device_id.as_ref() == Some(&admin) && update.key_changed)
+        );
+        let updates = apply_adapter_device_directory_refresh(&mut adapter, updates);
+        assert!(adapter.enrollment.list_approvers().is_empty());
+        assert!(!adapter.directory.is_approved_with_key(&peer, &peer_key));
+        assert!(
+            !adapter
+                .directory
+                .is_approved_with_key(&admin, &new_admin_key)
+        );
+        assert!(
+            updates
+                .iter()
+                .all(|update| update.epoch == adapter.directory.epoch())
         );
     }
 }
