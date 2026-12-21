@@ -25,6 +25,10 @@ use tokio_util::sync::CancellationToken;
 /// Default wait for an auto-started daemon to accept connections.
 pub const DEFAULT_DAEMON_START_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Maximum passphrase length accepted from the controlling terminal, matching
+/// the IPC and TOTP vault validation bound.
+pub const MAX_PASSPHRASE_BYTES: usize = 1024;
+
 /// Options forwarded to an auto-started `mxcat daemon` child.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DaemonSpawnOptions {
@@ -287,8 +291,9 @@ pub(crate) fn install_action_signals() -> ActionSignalsGuard {
 ///
 /// The caller's cancellation token is set by the action-scoped signal listener.
 /// On cancellation the token-aware prompt observes it, drops its terminal
-/// guard and returns; this function always drains the blocking task before
-/// returning so terminal echo is restored and no prompt task is left detached.
+/// guard and returns; this function waits for the blocking task to finish
+/// before returning, without a fixed drain timeout, so terminal echo is
+/// restored and no prompt task is left detached.
 pub async fn run_prompt_with_cancel<T, F>(
     cancel: CancellationToken,
     f: F,
@@ -309,8 +314,9 @@ where
         }
         () = cancel.cancelled() => {
             // The token is already cancelled. Wait for the blocking prompt to
-            // observe it and restore any terminal state before we return.
-            let _ = tokio::time::timeout(Duration::from_secs(2), &mut handle).await;
+            // observe it, drop its RAII terminal guard and restore echo before
+            // returning; a fixed timeout could return while echo is still off.
+            let _ = (&mut handle).await;
             Err(PromptInterrupted)
         }
     }
@@ -587,6 +593,13 @@ pub fn prompt_passphrase_blocking(
     tcsetattr(tty.as_fd(), SetArg::TCSANOW, &quiet)?;
     let mut bytes = Vec::new();
     let mut buffer = [0u8; 1];
+    let mut overlong = false;
+    let overlong_error = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "passphrase exceeds the maximum length",
+        )
+    };
     let read_result: io::Result<()> = loop {
         if cancel.is_cancelled() {
             break Err(io::Error::new(
@@ -602,17 +615,31 @@ pub fn prompt_passphrase_blocking(
             Err(error) => break Err(io::Error::from(error)),
         }
         match tty.read(&mut buffer) {
-            Ok(0) => break Ok(()),
+            Ok(0) => {
+                break if overlong {
+                    Err(overlong_error())
+                } else {
+                    Ok(())
+                };
+            }
             Ok(_) => {
-                if buffer[0] == b'\n' {
-                    break Ok(());
+                let byte = buffer[0];
+                if byte == b'\n' {
+                    break if overlong {
+                        Err(overlong_error())
+                    } else {
+                        Ok(())
+                    };
                 }
-                if buffer[0] != b'\r' {
-                    bytes.push(buffer[0]);
+                if byte == b'\r' || overlong {
+                    continue;
                 }
-                if bytes.len() > 1024 {
-                    break Ok(());
+                if bytes.len() >= MAX_PASSPHRASE_BYTES {
+                    overlong = true;
+                    bytes.fill(0);
+                    continue;
                 }
+                bytes.push(byte);
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => break Err(error),
@@ -652,4 +679,55 @@ pub async fn prompt_local_confirmation_async(
         prompt_tty_confirmation(&prompt, &cancel)
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct RestoreFlag(Arc<AtomicBool>);
+
+    impl Drop for RestoreFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_prompt_waits_for_slow_blocking_guard_restore() {
+        let cancel = CancellationToken::new();
+        let started = Arc::new(AtomicBool::new(false));
+        let restored = Arc::new(AtomicBool::new(false));
+        let task_cancel = cancel.clone();
+        let task_started = started.clone();
+        let task_restored = restored.clone();
+        let task = tokio::spawn(async move {
+            run_prompt_with_cancel(task_cancel, move |block_cancel| {
+                let _guard = RestoreFlag(task_restored);
+                task_started.store(true, Ordering::SeqCst);
+                while !block_cancel.is_cancelled() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                // Exceed the former two-second drain timeout so returning early
+                // leaves the simulated terminal guard unrestored.
+                std::thread::sleep(Duration::from_millis(2200));
+            })
+            .await
+        });
+        while !started.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(6), task)
+            .await
+            .expect("prompt wrapper timed out")
+            .expect("prompt task panicked");
+        assert!(matches!(result, Err(PromptInterrupted)));
+        assert!(
+            restored.load(Ordering::SeqCst),
+            "wrapper returned before the blocking prompt dropped its terminal guard"
+        );
+    }
 }

@@ -2546,7 +2546,7 @@ mod feature_on {
             result.output
         );
         assert!(
-            result.output.contains("INVALID_REQUEST"),
+            result.output.contains("INVALID_REQUEST") && result.output.contains("1024"),
             "overlong passphrase output: {}",
             result.output
         );
@@ -2555,14 +2555,56 @@ mod feature_on {
             "queued passphrase input was echoed or rendered: {}",
             result.output
         );
-        let guard = state.lock().unwrap();
-        assert_eq!(guard.list_calls, 1);
-        assert!(
-            guard.bind_reauth.is_empty(),
-            "overlong passphrase must not reach TotpBind: {:?}",
-            guard.bind_reauth
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.list_calls, 1);
+            assert!(
+                guard.bind_reauth.is_empty(),
+                "overlong passphrase must not reach TotpBind: {:?}",
+                guard.bind_reauth
+            );
+        }
+
+        let mut exact = "B".repeat(1024);
+        exact.push('\n');
+        let mut session = common::PtySession::spawn(
+            &env,
+            &[
+                "--json", "2fa", "bind", "--name", "open", "--factor", "work",
+            ],
+            &[],
         );
-        drop(guard);
+        assert!(
+            session.wait_echo(false, std::time::Duration::from_secs(5)),
+            "passphrase prompt did not disable echo: {}",
+            session.output_text()
+        );
+        session.write_input(&exact);
+        let status = session
+            .wait_exit(std::time::Duration::from_secs(10))
+            .expect("child did not exit")
+            .expect("exit code");
+        let pending = session.read_pending_input(std::time::Duration::from_millis(100));
+        assert!(
+            pending.is_empty(),
+            "1024-byte passphrase left queued tty bytes: {pending:?}"
+        );
+        let result = session.finish(std::time::Duration::from_secs(5));
+        assert_eq!(
+            status, 0,
+            "1024-byte passphrase must be accepted: {}",
+            result.output
+        );
+        assert!(
+            !result.output.contains("BBBB"),
+            "passphrase input was echoed or rendered: {}",
+            result.output
+        );
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.list_calls, 2);
+            assert_eq!(guard.bind_reauth, vec![Some("B".repeat(1024))]);
+        }
         server.abort();
     }
 }
