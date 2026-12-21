@@ -624,7 +624,10 @@ fn apply_adapter_device_directory_refresh(
                 .remove_approver(&mut adapter.directory, &device_id);
         }
         let _ = adapter.enrollment.handle_device_update(update);
-        update.epoch = adapter.directory.epoch();
+    }
+    let epoch = adapter.directory.epoch();
+    for update in &mut updates {
+        update.epoch = epoch;
     }
     updates
 }
@@ -1923,8 +1926,9 @@ impl SdkDeviceCodeLogin {
     }
 }
 
-/// Browser PKCE login handle. The URL is safe to open in the browser; the
-/// CSRF state is kept internal.
+/// Browser PKCE login handle. The authorization URL is intended to be opened
+/// in the browser and includes the OAuth `state` query parameter; Debug output
+/// removes that parameter and redacts the internal CSRF state field.
 pub struct SdkBrowserPkceLogin {
     client: Client,
     url: String,
@@ -1934,10 +1938,30 @@ pub struct SdkBrowserPkceLogin {
     state_dir: PathBuf,
 }
 
+fn redacted_authorization_url_for_debug(url: &str) -> String {
+    let Ok(mut parsed) = reqwest::Url::parse(url) else {
+        return "<invalid-url>".to_owned();
+    };
+    let retained: Vec<(String, String)> = parsed
+        .query_pairs()
+        .filter(|(key, _)| key != "state")
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    parsed.set_query(None);
+    if !retained.is_empty() {
+        let mut query = parsed.query_pairs_mut();
+        for (key, value) in retained {
+            query.append_pair(&key, &value);
+        }
+    }
+    parsed.set_fragment(None);
+    parsed.to_string()
+}
+
 impl std::fmt::Debug for SdkBrowserPkceLogin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SdkBrowserPkceLogin")
-            .field("url", &self.url)
+            .field("url", &redacted_authorization_url_for_debug(&self.url))
             .field("state", &"<redacted>")
             .finish()
     }
@@ -3534,7 +3558,12 @@ mod tests {
         let secret_state = "test-fixture-pkce-csrf-state-secret";
         let login = SdkBrowserPkceLogin {
             client: sdk.client.clone(),
-            url: "https://example.org/oauth/authorize?client_id=mxcat".to_owned(),
+            url: format!(
+                "https://matrix.example.org/oauth/authorize?response_type=code\
+                 &client_id=mxcat&redirect_uri=https%3A%2F%2Fapp.example.org%2Fcallback\
+                 &state={secret_state}&code_challenge=test-fixture-challenge\
+                 &code_challenge_method=S256"
+            ),
             state: matrix_sdk::authentication::oauth::CsrfToken::new(secret_state.to_owned()),
             expected_user: None,
             homeserver: sdk.homeserver.base_url().to_owned(),
@@ -3542,8 +3571,11 @@ mod tests {
         };
         let debug = format!("{login:?}");
         assert!(debug.contains("SdkBrowserPkceLogin"));
-        assert!(debug.contains("https://example.org/oauth/authorize?client_id=mxcat"));
+        assert!(debug.contains("https://matrix.example.org/oauth/authorize?"));
+        assert!(debug.contains("client_id=mxcat"));
+        assert!(debug.contains("code_challenge_method=S256"));
         assert!(debug.contains("<redacted>"));
+        assert!(!debug.contains("state="));
         assert!(!debug.contains(secret_state));
         drop(sdk);
         let _ = fs::remove_dir_all(&base);
@@ -4134,78 +4166,82 @@ mod tests {
 
     #[test]
     fn adapter_directory_refresh_removes_approver_and_revokes_derived_grants() {
-        let user = UserId::parse("@alice:example.org").unwrap();
-        let local = DeviceId::parse("LOCAL").unwrap();
-        let admin = DeviceId::parse("ADMIN").unwrap();
-        let old_admin_key = DeviceKey::parse("admin-key-old").unwrap();
-        let new_admin_key = DeviceKey::parse("admin-key-new").unwrap();
-        let peer = DeviceId::parse("PEER").unwrap();
-        let peer_key = DeviceKey::parse("peer-key").unwrap();
-        let mut adapter = MatrixAdapter::new(
-            user,
-            local,
-            5,
-            crate::adapter::EnrollmentConfig::default(),
-            Box::new(crate::OsRandom),
-        );
-        for (id, key) in [(&admin, &old_admin_key), (&peer, &peer_key)] {
-            adapter.update_device(id.clone(), None, Some(key.clone()), false, false);
-            adapter.directory.mark_verified(id, key, true).unwrap();
-        }
-        adapter.trust_device(&admin, &old_admin_key, 1).unwrap();
-        adapter
-            .enrollment
-            .add_approver(&adapter.directory, &admin)
-            .unwrap();
-        adapter
-            .directory
-            .apply_delegated_grant(
-                &peer,
-                &peer_key,
-                admin.clone(),
-                crate::identity::RequestId::from_bytes([3u8; 16]),
-                2,
-            )
-            .unwrap();
-        assert!(adapter.directory.is_approved_with_key(&peer, &peer_key));
-        assert_eq!(adapter.enrollment.list_approvers().len(), 1);
-
-        let updates = apply_device_directory_refresh(
-            &mut adapter.directory,
-            &[
-                FetchedDevice {
-                    device_id: admin.clone(),
-                    label: None,
-                    key: Some(new_admin_key.clone()),
-                    verified: true,
-                    cross_signed_by_owner: false,
-                },
-                FetchedDevice {
-                    device_id: peer.clone(),
-                    label: None,
-                    key: Some(peer_key.clone()),
-                    verified: true,
-                    cross_signed_by_owner: false,
-                },
-            ],
-        );
-        assert!(
-            updates
-                .iter()
-                .any(|update| update.device_id.as_ref() == Some(&admin) && update.key_changed)
-        );
-        let updates = apply_adapter_device_directory_refresh(&mut adapter, updates);
-        assert!(adapter.enrollment.list_approvers().is_empty());
-        assert!(!adapter.directory.is_approved_with_key(&peer, &peer_key));
-        assert!(
-            !adapter
+        for admin_first in [true, false] {
+            let user = UserId::parse("@alice:example.org").unwrap();
+            let local = DeviceId::parse("LOCAL").unwrap();
+            let admin = DeviceId::parse("ADMIN").unwrap();
+            let old_admin_key = DeviceKey::parse("admin-key-old").unwrap();
+            let new_admin_key = DeviceKey::parse("admin-key-new").unwrap();
+            let peer = DeviceId::parse("PEER").unwrap();
+            let peer_key = DeviceKey::parse("peer-key").unwrap();
+            let mut adapter = MatrixAdapter::new(
+                user,
+                local,
+                5,
+                crate::adapter::EnrollmentConfig::default(),
+                Box::new(crate::OsRandom),
+            );
+            for (id, key) in [(&admin, &old_admin_key), (&peer, &peer_key)] {
+                adapter.update_device(id.clone(), None, Some(key.clone()), false, false);
+                adapter.directory.mark_verified(id, key, true).unwrap();
+            }
+            adapter.trust_device(&admin, &old_admin_key, 1).unwrap();
+            adapter
+                .enrollment
+                .add_approver(&adapter.directory, &admin)
+                .unwrap();
+            adapter
                 .directory
-                .is_approved_with_key(&admin, &new_admin_key)
-        );
-        assert!(
-            updates
-                .iter()
-                .all(|update| update.epoch == adapter.directory.epoch())
-        );
+                .apply_delegated_grant(
+                    &peer,
+                    &peer_key,
+                    admin.clone(),
+                    crate::identity::RequestId::from_bytes([3u8; 16]),
+                    2,
+                )
+                .unwrap();
+            assert!(adapter.directory.is_approved_with_key(&peer, &peer_key));
+            assert_eq!(adapter.enrollment.list_approvers().len(), 1);
+
+            let admin_fetch = FetchedDevice {
+                device_id: admin.clone(),
+                label: None,
+                key: Some(new_admin_key.clone()),
+                verified: true,
+                cross_signed_by_owner: false,
+            };
+            let peer_fetch = FetchedDevice {
+                device_id: peer.clone(),
+                label: None,
+                key: Some(peer_key.clone()),
+                verified: true,
+                cross_signed_by_owner: false,
+            };
+            let fetched = if admin_first {
+                [admin_fetch, peer_fetch]
+            } else {
+                [peer_fetch, admin_fetch]
+            };
+            let updates = apply_device_directory_refresh(&mut adapter.directory, &fetched);
+            assert!(
+                updates
+                    .iter()
+                    .any(|update| update.device_id.as_ref() == Some(&admin) && update.key_changed)
+            );
+            let updates = apply_adapter_device_directory_refresh(&mut adapter, updates);
+            assert!(adapter.enrollment.list_approvers().is_empty());
+            assert!(!adapter.directory.is_approved_with_key(&peer, &peer_key));
+            assert!(
+                !adapter
+                    .directory
+                    .is_approved_with_key(&admin, &new_admin_key)
+            );
+            assert!(
+                updates
+                    .iter()
+                    .all(|update| update.epoch == adapter.directory.epoch()),
+                "all updates must carry the final epoch for admin_first={admin_first}: {updates:?}"
+            );
+        }
     }
 }
