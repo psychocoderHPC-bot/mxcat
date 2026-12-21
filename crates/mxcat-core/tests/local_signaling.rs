@@ -140,7 +140,7 @@ fn matrix_is_default_and_local_modes_are_explicit() {
 }
 
 #[test]
-fn local_signal_endpoints_accept_loopback_private_ula_and_link_local() {
+fn local_signal_endpoints_accept_loopback_private_ula_and_ipv4_link_local() {
     for good in [
         "127.0.0.1:19000",
         "10.77.0.1:19000",
@@ -149,7 +149,6 @@ fn local_signal_endpoints_accept_loopback_private_ula_and_link_local() {
         "169.254.10.20:19000",
         "[::1]:19000",
         "[fd00::1]:19000",
-        "[fe80::1]:19000",
     ] {
         let bind = SignalBind::parse(good).expect(good);
         assert!(bind.validate().is_ok(), "{good}");
@@ -164,6 +163,7 @@ fn local_signal_endpoints_accept_loopback_private_ula_and_link_local() {
         "8.8.8.8:19000",
         "2001:db8::1:19000",
         "[::]:19000",
+        "[fe80::1]:19000",
         "[ff02::1]:19000",
         "[2001:db8::1]:19000",
         "[::ffff:8.8.8.8]:19000",
