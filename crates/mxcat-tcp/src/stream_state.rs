@@ -120,6 +120,7 @@ pub struct QueueLimitError {
     limit: usize,
     data_limit: usize,
     used: usize,
+    control_used: usize,
     requested: usize,
 }
 
@@ -139,9 +140,14 @@ impl QueueLimitError {
         self.data_limit
     }
 
-    /// Bytes already reserved at rejection time.
+    /// Data bytes already reserved at rejection time.
     pub const fn used(&self) -> usize {
         self.used
+    }
+
+    /// Control bytes already reserved at rejection time.
+    pub const fn control_used(&self) -> usize {
+        self.control_used
     }
 
     /// Bytes requested by the rejected reservation.
@@ -154,8 +160,8 @@ impl fmt::Display for QueueLimitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{} queue limit {} exceeded: used {} requested {}",
-            self.scope, self.data_limit, self.used, self.requested
+            "{} queue limit {} (data limit {}) exceeded: used {} control used {} requested {}",
+            self.scope, self.limit, self.data_limit, self.used, self.control_used, self.requested
         )
     }
 }
@@ -371,17 +377,27 @@ impl QueueBudget {
         self.control_used
     }
 
-    /// Remaining data capacity.
+    /// Remaining data capacity, including any control borrow beyond the reserve.
     pub const fn available(&self) -> usize {
-        self.data_limit().saturating_sub(self.used)
+        let data_remaining = self.data_limit().saturating_sub(self.used);
+        let total_remaining = self
+            .limit
+            .saturating_sub(self.used)
+            .saturating_sub(self.control_used);
+        if data_remaining < total_remaining {
+            data_remaining
+        } else {
+            total_remaining
+        }
     }
 
-    fn limit_error(&self, requested: usize, data_limit: usize) -> QueueLimitError {
+    fn limit_error(&self, requested: usize) -> QueueLimitError {
         QueueLimitError {
             scope: self.scope,
             limit: self.limit,
-            data_limit,
+            data_limit: self.data_limit(),
             used: self.used,
+            control_used: self.control_used,
             requested,
         }
     }
@@ -390,13 +406,13 @@ impl QueueBudget {
     pub fn try_reserve(&mut self, bytes: usize) -> Result<(), QueueLimitError> {
         let data_limit = self.data_limit();
         let Some(new_used) = self.used.checked_add(bytes) else {
-            return Err(self.limit_error(bytes, data_limit));
+            return Err(self.limit_error(bytes));
         };
         let total_fits = new_used
             .checked_add(self.control_used)
             .is_some_and(|total| total <= self.limit);
         if new_used > data_limit || !total_fits {
-            return Err(self.limit_error(bytes, data_limit));
+            return Err(self.limit_error(bytes));
         }
         self.used = new_used;
         Ok(())
@@ -422,10 +438,10 @@ impl QueueBudget {
             .checked_add(self.control_used)
             .and_then(|value| value.checked_add(bytes))
         else {
-            return Err(self.limit_error(bytes, self.limit));
+            return Err(self.limit_error(bytes));
         };
         if total > self.limit {
-            return Err(self.limit_error(bytes, self.limit));
+            return Err(self.limit_error(bytes));
         }
         self.control_used += bytes;
         Ok(())

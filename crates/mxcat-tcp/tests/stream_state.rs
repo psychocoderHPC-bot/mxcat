@@ -355,6 +355,79 @@ fn queue_budget_control_reserve_is_protected() {
 }
 
 #[test]
+fn queue_budget_control_beyond_reserve_borrows_data_capacity() {
+    let mut session = QueueBudget::with_control_reserve(QueueScope::Session, 1000, 300).unwrap();
+    session.try_reserve_control(700).unwrap();
+    assert_eq!(session.control_used(), 700);
+    assert_eq!(session.data_limit(), 700);
+    assert_eq!(session.available(), 300);
+
+    session.try_reserve(200).unwrap();
+    assert_eq!(session.used(), 200);
+    assert_eq!(session.available(), 100);
+
+    let error = session.try_reserve(101).unwrap_err();
+    assert_eq!(error.scope(), QueueScope::Session);
+    assert_eq!(error.limit(), 1000);
+    assert_eq!(error.data_limit(), 700);
+    assert_eq!(error.used(), 200);
+    assert_eq!(error.control_used(), 700);
+    assert_eq!(error.requested(), 101);
+    let diagnostic = error.to_string();
+    assert!(diagnostic.contains("limit 1000"));
+    assert!(diagnostic.contains("data limit 700"));
+    assert!(diagnostic.contains("used 200"));
+    assert!(diagnostic.contains("control used 700"));
+    assert!(diagnostic.contains("requested 101"));
+
+    session.try_reserve(100).unwrap();
+    assert_eq!(session.used(), 300);
+    assert_eq!(session.available(), 0);
+    assert_eq!(session.try_reserve(1).unwrap_err().used(), 300);
+}
+
+#[test]
+fn queue_budget_control_failure_reports_data_and_control_usage() {
+    let mut session = QueueBudget::with_control_reserve(QueueScope::Session, 1000, 300).unwrap();
+    session.try_reserve(500).unwrap();
+    session.try_reserve_control(300).unwrap();
+    assert_eq!(session.available(), 200);
+
+    let error = session.try_reserve_control(201).unwrap_err();
+    assert_eq!(error.scope(), QueueScope::Session);
+    assert_eq!(error.limit(), 1000);
+    assert_eq!(error.data_limit(), 700);
+    assert_eq!(error.used(), 500);
+    assert_eq!(error.control_used(), 300);
+    assert_eq!(error.requested(), 201);
+    let diagnostic = error.to_string();
+    assert!(diagnostic.contains("limit 1000"));
+    assert!(diagnostic.contains("data limit 700"));
+    assert!(diagnostic.contains("used 500"));
+    assert!(diagnostic.contains("control used 300"));
+    assert!(diagnostic.contains("requested 201"));
+    assert_eq!(session.control_used(), 300);
+
+    session.try_reserve_control(200).unwrap();
+    assert_eq!(session.control_used(), 500);
+    assert_eq!(session.available(), 0);
+
+    let control_error = session.try_reserve_control(1).unwrap_err();
+    assert_eq!(control_error.used(), 500);
+    assert_eq!(control_error.control_used(), 500);
+    let data_error = session.try_reserve(1).unwrap_err();
+    assert_eq!(data_error.used(), 500);
+    assert_eq!(data_error.control_used(), 500);
+
+    let overflow = session.try_reserve_control(usize::MAX).unwrap_err();
+    assert_eq!(overflow.limit(), 1000);
+    assert_eq!(overflow.data_limit(), 700);
+    assert_eq!(overflow.used(), 500);
+    assert_eq!(overflow.control_used(), 500);
+    assert_eq!(overflow.requested(), usize::MAX);
+}
+
+#[test]
 fn queue_budgets_reserve_atomically_and_release_all() {
     let mut budgets = QueueBudgets::from_config(&StreamConfig::default()).unwrap();
     assert_eq!(budgets.stream().limit(), STREAM_QUEUE_LIMIT);
